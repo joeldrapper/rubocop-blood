@@ -3,7 +3,8 @@
 //! store rooted at `$RN_DIFF_ROOT` and writes one bridge document per line
 //! (or `{"dir":..,"error":..}`) to `$RN_DIFF_OUT`, the same lines a batch
 //! run of `ruby/dump_config.rb`'s logic prints, so the two files can be
-//! compared byte for byte. Warnings go to `$RN_DIFF_OUT.stderr`, other output to `$RN_DIFF_OUT.stdout`.
+//! compared byte for byte (`FORCE_DEFAULT` and `CONFIG_FILE` stand for
+//! `--force-default-config` and `-c`). Warnings go to `$RN_DIFF_OUT.stderr`, other output to `$RN_DIFF_OUT.stdout`.
 //!
 //!   RN_DIFF_ROOT=/repo RN_DIFF_DIRS=dirs.txt RN_DIFF_OUT=native.jsonl \
 //!     RUBOCOP_NATIVE_RUBOCOP_HOME=$(gem contents rubocop -v 1.92.3 | ...) \
@@ -43,6 +44,7 @@ fn dump_configs() {
     let make_store = |cwd: &str| {
         let mut opts = ConfigOptions::new(PathBuf::from(cwd));
         opts.force_default_config = std::env::var("FORCE_DEFAULT").is_ok();
+        opts.config_file = std::env::var("CONFIG_FILE").ok();
         let (err_sink, out_sink) = (stderr.clone(), stdout.clone());
         opts.output = Some(Arc::new(move |s, _c, t: &str| match s {
             super::Stream::Stdout => out_sink.lock().unwrap().push_str(t),

@@ -56,7 +56,6 @@ struct StoreState {
     options_config: Option<Arc<Config>>,
     path_cache: HashMap<String, String>,
     object_cache: HashMap<String, Arc<Config>>,
-    gem_paths: HashMap<String, String>,
 }
 
 impl ConfigStore {
@@ -86,10 +85,7 @@ impl ConfigStore {
         }
         let mut st = store.state.lock().unwrap();
         if let Some(file) = store.ctx.opts.config_file.clone() {
-            let mut loader = Loader {
-                ctx: &store.ctx,
-                gem_paths: &mut st.gem_paths,
-            };
+            let mut loader = Loader { ctx: &store.ctx };
             let (hash, _) = loader.load_file(&file, true)?;
             let config = merge_with_default(&store.ctx, hash, &file, true)?;
             st.options_config = Some(Arc::new(config));
@@ -157,10 +153,7 @@ impl ConfigStore {
             self.ctx
                 .out(Stream::Stdout, Color::None, &format!("For {dir}: "));
         }
-        let mut loader = Loader {
-            ctx: &self.ctx,
-            gem_paths: &mut st.gem_paths,
-        };
+        let mut loader = Loader { ctx: &self.ctx };
         let config = Arc::new(loader.configuration_from_file(&path, self.ctx.opts.validate)?);
         st.object_cache.insert(path, config.clone());
         Ok(config)
@@ -259,11 +252,7 @@ pub(crate) fn default_configuration(ctx: &Arc<Ctx>) -> Result<Arc<Hash>, ConfigE
     if ctx.opts.debug {
         ctx.out(Stream::Stdout, Color::None, "Default ");
     }
-    let mut gem_paths = HashMap::new();
-    let mut loader = Loader {
-        ctx,
-        gem_paths: &mut gem_paths,
-    };
+    let mut loader = Loader { ctx };
     let (hash, _) = loader.load_file(&ctx.default_file(), true)?;
     let hash = Arc::new(hash);
     let mut g = ctx.globals.write().unwrap();
@@ -645,7 +634,6 @@ fn to_plain_json(v: &Value) -> serde_json::Value {
 
 struct Loader<'a> {
     ctx: &'a Arc<Ctx>,
-    gem_paths: &'a mut HashMap<String, String>,
 }
 
 impl Loader<'_> {

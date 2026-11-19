@@ -83,10 +83,6 @@ pub struct ConfigOptions {
     pub disable_all_cops: bool,
     /// `--preview` / `--no-preview`.
     pub preview: Option<bool>,
-    /// `--require`, in order.
-    pub cli_requires: Vec<String>,
-    /// `--plugin`, in order.
-    pub cli_plugins: Vec<String>,
     /// `ConfigStore#unvalidated`.
     pub validate: bool,
     /// `FileFinder.root_level`: upward searches stop here (tests only).
@@ -117,8 +113,6 @@ impl ConfigOptions {
             enable_all_cops: false,
             disable_all_cops: false,
             preview: None,
-            cli_requires: vec![],
-            cli_plugins: vec![],
             validate: true,
             root_level: None,
             rubocop_home: std::env::var("RUBOCOP_NATIVE_RUBOCOP_HOME").unwrap_or_else(|_| {

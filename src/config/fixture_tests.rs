@@ -257,3 +257,10 @@ fn globs_and_enabled_nil() {
         Some(Value::Bool(true))
     );
 }
+
+#[test]
+fn store_and_config_are_shareable_across_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<ConfigStore>();
+    check::<Config>();
+}
