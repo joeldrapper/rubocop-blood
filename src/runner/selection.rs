@@ -101,7 +101,7 @@ impl ConfigPlan {
         if !sel.bridge_only {
             for n in &names {
                 if let Some(cop) = crate::cops::find(n) {
-                    let cop_config = config.for_badge_owned(n);
+                    let cop_config = config.for_badge_arc(n);
                     if let Ok(c) = cop.configure(&cop_config, &config) {
                         native.insert(n.clone(), Arc::from(c));
                     }
@@ -142,7 +142,7 @@ impl ConfigPlan {
     pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
         let mut m = self.badge_configs.lock().unwrap();
         m.entry(cop.to_string())
-            .or_insert_with(|| Arc::new(self.config.for_badge_owned(cop)))
+            .or_insert_with(|| self.config.for_badge_arc(cop))
             .clone()
     }
 
