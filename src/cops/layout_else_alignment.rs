@@ -27,10 +27,13 @@
 //! `Layout/IndentationStyle: tabs` it makes no edits (the cop does not pass
 //! `tab_indentation`), so the offense is not correctable.
 //!
-//! Upstream crashes (`nil.loc`) where a base is missing: a `rescue` whose
-//! parent is none of the above (unreachable in valid Ruby) and a `def`
-//! passed to `recv.()` (no selector). The cop's error handling drops that
-//! one check; so does this port.
+//! Upstream raises where a base is missing: for a `def` passed to
+//! `recv.()` (no selector), `on_rescue` gets a `nil` base range and
+//! `effective_column` raises `NoMethodError` (undefined method `line' for
+//! nil); `Commissioner` rescues it and reports it at the `rescue` node. This
+//! port records the same error ([`super::FileContext::cop_error`]) and skips
+//! that one check. (A `rescue` whose parent is none of the above would
+//! raise too, but is unreachable in valid Ruby.)
 
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::is_space;
@@ -377,8 +380,11 @@ impl Walker<'_, '_> {
             if let Some(e) = rescue_else(d.body()) {
                 let base = match self.def_selector.get(&key(node)) {
                     Some(&Some(sel)) => sel,
-                    // `recv.(def ...)`: no selector, upstream crashes.
-                    Some(None) => return,
+                    // `recv.(def ...)`: no selector, `on_rescue` raises.
+                    Some(None) => {
+                        self.rescue_error(d.body());
+                        return;
+                    }
                     None => range(&d.def_keyword_loc()),
                 };
                 self.check_alignment(base, e);
@@ -435,6 +441,30 @@ impl Walker<'_, '_> {
         {
             self.check_alignment(range(&i.in_keyword_loc()), range(&e.else_keyword_loc()));
         }
+    }
+
+    /// Records the `NoMethodError` `on_rescue` raises for the Parser `rescue`
+    /// node of `body`: it starts at the body's first statement, or at the
+    /// first `rescue` keyword when the body is empty.
+    fn rescue_error(&self, body: Option<Node<'_>>) {
+        let Some(b) = body.and_then(|b| b.as_begin_node()) else {
+            return;
+        };
+        let start = match b.statements().and_then(|s| s.body().iter().next()) {
+            Some(first) => first.location().start() as usize,
+            None => match b.rescue_clause() {
+                Some(r) => r.location().start() as usize,
+                None => return,
+            },
+        };
+        let (line, column) = self.idx.line_col(start);
+        self.file.cop_error(super::CopError {
+            cop: COP_NAME,
+            line: Some(line as u64),
+            column: Some(column as u64),
+            class: "NoMethodError".into(),
+            message: "undefined method `line' for nil".into(),
+        });
     }
 
     /// `on_rescue` for a block (Parser `block`/`numblock`/`itblock`)
