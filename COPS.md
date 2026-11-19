@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 384 | 0 | 10 | 0 | 394 |
+| true | 382 | 0 | 10 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -22,11 +22,11 @@ Default-enabled first, then by cost.
 | Style/StringLiterals | true | safe | 13345 | 2.48% | ported | spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness |
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | bridge |  |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | bridge |  |
-| Layout/IndentationWidth | true | safe | 9886 | 1.84% | bridge |  |
+| Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
 | Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | bridge |  |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | bridge |  |
 | Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
-| Layout/IndentationConsistency | true | safe | 7870 | 1.46% | bridge |  |
+| Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
 | Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | bridge |  |
 | Style/RedundantSelf | true | safe | 6150 | 1.14% | ported | zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4 |
