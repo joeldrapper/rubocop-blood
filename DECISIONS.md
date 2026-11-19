@@ -79,3 +79,13 @@ files Prism rejects, are inspected by a Ruby worker, so Lint/Syntax output
 divergences. Ruby starts only in projects that have such files; on the corpus
 at real targets that is none. The gate must flag exactly the files upstream
 flags on the corpus with the target forced to every version from 2.0 to 3.2.
+
+## 2026-11-19: rubydex crate for the native project index (signed off by Joel, 2026-11-19)
+
+When the project index goes native (Phase B in `docs/project-index.md`,
+after the first release), Rust builds it with Shopify's `rubydex` crate, the
+same library the `rubydex` gem wraps, rather than our own index. The crate is
+pinned to an exact version (`=0.4.4` as of this decision) and upgraded only
+deliberately, like the RuboCop pin. Accepted costs: about 62 transitive
+crates (including a C build of RBS) and a Rust toolchain of at least 1.99.1.
+Not added before Phase B.
