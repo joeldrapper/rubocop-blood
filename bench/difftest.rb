@@ -218,7 +218,13 @@ def compare(up, nat)
 
     ak = a.map { offense_key(_1) }
     bk = b.map { offense_key(_1) }
-    if ak.sort_by(&:to_s) == bk.sort_by(&:to_s)
+    if ak == bk
+      # Only what OFFENSE_FIELDS leaves out differs: the correction edits.
+      edits = a.zip(b).reject { |x, y| x == y }.map { |x, y| "#{describe(x)}: #{x['correction'].to_json} vs #{y['correction'].to_json}" }
+      diffs << "#{f['path']}: correction edits differ: #{edits.first}"
+      counts[:offense_diffs] += 1
+      next
+    elsif ak.sort_by(&:to_s) == bk.sort_by(&:to_s)
       diffs << "#{f['path']}: same offenses, different order"
       counts[:offense_diffs] += 1
       next
