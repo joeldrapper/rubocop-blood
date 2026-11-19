@@ -67,6 +67,7 @@
 //! bridge for that configuration, so upstream's own behaviour (including
 //! its error) is reproduced.
 
+pub mod layout_multiline_method_call_indentation;
 pub mod style_string_literals;
 
 use crate::config::{Config, CopConfig};
@@ -104,7 +105,10 @@ pub trait ConfiguredCop: Send + Sync {
 }
 
 /// Every native cop.
-pub static REGISTRY: &[&dyn NativeCop] = &[&style_string_literals::StringLiterals];
+pub static REGISTRY: &[&dyn NativeCop] = &[
+    &layout_multiline_method_call_indentation::MultilineMethodCallIndentation,
+    &style_string_literals::StringLiterals,
+];
 
 /// The native implementation of `name`, if any.
 pub fn find(name: &str) -> Option<&'static dyn NativeCop> {
