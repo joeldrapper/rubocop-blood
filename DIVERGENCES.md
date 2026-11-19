@@ -44,3 +44,8 @@ were fixed or reproduced instead.
   rubocop-native has no result cache yet, so it matches upstream's fresh
   (and the harness's cold-cache) runs. The result cache has to reproduce the
   `to_s` form.
+- **Layout/MultilineMethodCallIndentation shifts `=begin`/`=end` lines in a
+  block body.** `correct_block` corrects each block line as its own range,
+  so `AlignmentCorrector`'s document-comment guard never sees the whole
+  comment, and an indenting correction moves `=begin` off column 0 (the
+  comment stops being one). The native cop makes the same edits.
