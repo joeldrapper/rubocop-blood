@@ -138,15 +138,25 @@ impl super::NativeCop for StringLiterals {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self)
+        check_with(
+            &file.source.raw,
+            &file.parse.node(),
+            self,
+            ValueEncoding::of(file.source),
+        )
     }
 }
 
 /// Runs the cop over one parsed file.
 pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+    check_with(src, root, cfg, ValueEncoding::Utf8)
+}
+
+fn check_with(src: &[u8], root: &Node<'_>, cfg: &Config, enc: ValueEncoding<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,
         cfg,
+        enc,
         interpolation: 0,
         ignored: 0,
         offenses: vec![],
@@ -177,6 +187,7 @@ struct Child<'s> {
 struct Checker<'a> {
     src: &'a [u8],
     cfg: &'a Config,
+    enc: ValueEncoding<'a>,
     /// Depth of interpolations of `dstr`/`dsym`/`regexp` nodes we are in.
     interpolation: u32,
     /// Depth of ignored nodes (regexps, inspected multiline `dstr`s).
@@ -271,12 +282,12 @@ impl<'a> Checker<'a> {
         }
         let source = &self.src[begin..end];
         if wrong_quotes(source, self.cfg.style) && self.interpolation == 0 {
-            let edits = correction(node.unescaped(), self.cfg.style)
+            let edits = node_correction(node, self.enc, self.cfg.style)
                 .map(|replacement| {
                     vec![Edit {
                         begin,
                         end,
-                        replacement: replacement.into(),
+                        replacement,
                         replacement_json: None,
                     }]
                 })
@@ -461,7 +472,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 /// literal into `tSTRING_CONTENT` tokens: after every newline, except a
 /// newline escaped by an odd number of backslashes in an interpolating
 /// literal (a line continuation). Returns byte ranges.
-fn line_chunks(src: &[u8], begin: usize, end: usize, interpolating: bool) -> Vec<(usize, usize)> {
+pub(crate) fn line_chunks(
+    src: &[u8],
+    begin: usize,
+    end: usize,
+    interpolating: bool,
+) -> Vec<(usize, usize)> {
     let mut chunks = vec![];
     let mut start = begin;
     for i in begin..end {
@@ -528,24 +544,170 @@ pub fn double_quotes_required(s: &[u8]) -> bool {
     false
 }
 
-/// The replacement `StringLiteralCorrector` makes for a `str` with value
-/// `value`, or `None` where emulating Ruby's `String#inspect` is out of scope
-/// (invalid UTF-8).
+/// Whether Ruby's `Encoding.default_external` (the locale's charmap) is
+/// UTF-8; otherwise it is US-ASCII. Upstream's corrections depend on it:
+/// `String#inspect` escapes every non-ASCII character when its result
+/// encoding is not UTF-8, and `Util#compatible_external_encoding_for?`.
+fn utf8_external() -> bool {
+    static UTF8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UTF8.get_or_init(|| {
+        matches!(
+            crate::source::encodings::Encoding::find("external"),
+            Ok(Some(e)) if e.name == "UTF-8"
+        )
+    })
+}
+
+/// The replacement `StringLiteralCorrector` makes for a UTF-8 `str` with
+/// value `value`, or `None` for invalid UTF-8.
 fn correction(value: &[u8], style: EnforcedStyle) -> Option<String> {
     let value = std::str::from_utf8(value).ok()?;
-    let inspected = inspect(value);
+    let utf8 = utf8_external();
+    let inspected = inspect(value, utf8);
     Some(match style {
         EnforcedStyle::DoubleQuotes => inspected,
         EnforcedStyle::SingleQuotes => {
-            // Util#to_string_literal (assuming a UTF-8 external encoding).
+            // Util#to_string_literal: `needs_escaping? && compatible_external_encoding_for?`.
             let escaped = replace_escaped_quote(&inspected[1..inspected.len() - 1]);
-            if double_quotes_required(escaped.as_bytes()) {
+            if double_quotes_required(escaped.as_bytes()) && (utf8 || value.is_ascii()) {
                 inspected
             } else {
                 format!("'{}'", replace_escaped_quote(&value.replace('\\', "\\\\")))
             }
         }
     })
+}
+
+/// What upstream's Ruby string for a `str` value is, given the source's
+/// encoding. RuboCop re-encodes a source to UTF-8 before parsing, except a
+/// binary (ASCII-8BIT) one, whose strings keep their bytes.
+#[derive(Clone, Copy)]
+pub(crate) enum ValueEncoding<'a> {
+    Utf8,
+    Binary,
+    /// Another encoding: values are this source's text, decoded.
+    Transcoded(&'a crate::source::SourceFile),
+}
+
+impl<'a> ValueEncoding<'a> {
+    pub(crate) fn of(source: &'a crate::source::SourceFile) -> ValueEncoding<'a> {
+        let enc = source.encoding();
+        if enc.is_binary() {
+            ValueEncoding::Binary
+        } else if enc.name == "UTF-8" {
+            ValueEncoding::Utf8
+        } else {
+            ValueEncoding::Transcoded(source)
+        }
+    }
+}
+
+/// The replacement `StringLiteralCorrector` makes for an offending `'`/`"`
+/// `StringNode`, as the bytes upstream's corrector holds (UTF-8, or the
+/// value's own bytes in a binary source).
+pub(crate) fn node_correction(
+    node: &StringNode<'_>,
+    enc: ValueEncoding<'_>,
+    style: EnforcedStyle,
+) -> Option<Vec<u8>> {
+    let value = node.unescaped();
+    if value.is_ascii() {
+        return correction(value, style).map(String::into_bytes);
+    }
+    match enc {
+        ValueEncoding::Utf8 => correction(value, style).map(String::into_bytes),
+        ValueEncoding::Binary => Some(binary_correction(value, style)),
+        ValueEncoding::Transcoded(source) => {
+            // An offending literal's only escapes are `\\` and an escaped
+            // quote (anything else needs, or keeps, its quotes), so its
+            // value is its decoded content with those two undone.
+            let content = node.content_loc();
+            let text = source.text(content.start() as usize, content.end() as usize);
+            let quote = node.opening_loc()?.as_slice().first().copied()? as char;
+            let mut value = String::with_capacity(text.len());
+            let mut chars = text.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some(n) if n == '\\' || n == quote => value.push(n),
+                        Some(n) => {
+                            value.push(c);
+                            value.push(n);
+                        }
+                        None => value.push(c),
+                    }
+                } else {
+                    value.push(c);
+                }
+            }
+            correction(value.as_bytes(), style).map(String::into_bytes)
+        }
+    }
+}
+
+/// `StringLiteralCorrector` on an ASCII-8BIT string: `String#inspect`
+/// escapes every non-ASCII byte, and `Util#to_string_literal` single-quotes
+/// the raw bytes unless the inspected form needs escaping and the bytes are
+/// valid UTF-8 (`compatible_external_encoding_for?`).
+fn binary_correction(value: &[u8], style: EnforcedStyle) -> Vec<u8> {
+    let inspected = binary_inspect(value);
+    match style {
+        EnforcedStyle::DoubleQuotes => inspected.into_bytes(),
+        EnforcedStyle::SingleQuotes => {
+            let escaped = replace_escaped_quote(&inspected[1..inspected.len() - 1]);
+            let compatible = if utf8_external() {
+                std::str::from_utf8(value).is_ok()
+            } else {
+                value.is_ascii()
+            };
+            if double_quotes_required(escaped.as_bytes()) && compatible {
+                return inspected.into_bytes();
+            }
+            let mut out = vec![b'\''];
+            let mut i = 0;
+            while i < value.len() {
+                match value[i] {
+                    b'\\' if value.get(i + 1) == Some(&b'"') => {
+                        // gsub('\\') doubles it, then gsub('\\"', '"') undoes
+                        // the second backslash: `\\"` becomes `\\"`.
+                        out.extend_from_slice(b"\\\"");
+                        i += 2;
+                        continue;
+                    }
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b => out.push(b),
+                }
+                i += 1;
+            }
+            out.push(b'\'');
+            out
+        }
+    }
+}
+
+/// Ruby's `String#inspect` for an ASCII-8BIT string.
+fn binary_inspect(s: &[u8]) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for (i, &b) in s.iter().enumerate() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'#' if matches!(s.get(i + 1), Some(b'{' | b'$' | b'@')) => out.push_str("\\#"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            0x0c => out.push_str("\\f"),
+            0x0b => out.push_str("\\v"),
+            0x08 => out.push_str("\\b"),
+            0x07 => out.push_str("\\a"),
+            0x1b => out.push_str("\\e"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02X}")),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// `gsub('\"', '"')`.
@@ -555,8 +717,9 @@ fn replace_escaped_quote(s: &str) -> String {
 
 /// Ruby's `String#inspect` for a UTF-8 string. Printability of non-ASCII
 /// characters is approximated: C1 controls and U+2028/U+2029 are escaped,
-/// everything else is printed as is.
-fn inspect(s: &str) -> String {
+/// everything else is printed as is. With a non-UTF-8 result encoding
+/// (`utf8_external` false) every non-ASCII character is escaped.
+fn inspect(s: &str, utf8_external: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     let mut chars = s.chars().peekable();
@@ -573,8 +736,12 @@ fn inspect(s: &str) -> String {
             '\x08' => out.push_str("\\b"),
             '\x07' => out.push_str("\\a"),
             '\x1b' => out.push_str("\\e"),
+            c if !utf8_external && (c as u32) > 0xffff => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
             c if (c as u32) < 0x20
                 || (0x7f..=0x9f).contains(&(c as u32))
+                || (!utf8_external && !c.is_ascii())
                 || c == '\u{2028}'
                 || c == '\u{2029}' =>
             {
@@ -591,6 +758,33 @@ fn inspect(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::source::LineIndex;
+
+    #[test]
+    fn inspect_by_external_encoding() {
+        assert_eq!(
+            inspect("\u{e9}\u{1F600}\u{85}a", true),
+            "\"\u{e9}\u{1F600}\\u0085a\""
+        );
+        assert_eq!(
+            inspect("\u{e9}\u{1F600}\u{85}a", false),
+            "\"\\u00E9\\u{1F600}\\u0085a\""
+        );
+        assert_eq!(
+            binary_inspect(b"\x01\x7f\xe9a\"\\#{"),
+            "\"\\x01\\x7F\\xE9a\\\"\\\\\\#{\""
+        );
+    }
+
+    #[test]
+    fn binary_corrections() {
+        let sq = EnforcedStyle::SingleQuotes;
+        assert_eq!(binary_correction(b"\xe9t\xe9", sq), b"'\xe9t\xe9'");
+        assert_eq!(binary_correction(b"a\\\"\xe9", sq), b"'a\\\"\xe9'");
+        assert_eq!(
+            binary_correction(b"\xe9", EnforcedStyle::DoubleQuotes),
+            b"\"\\xE9\""
+        );
+    }
 
     fn cfg(style: EnforcedStyle, cm: bool) -> Config {
         Config {

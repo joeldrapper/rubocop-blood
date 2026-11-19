@@ -61,3 +61,8 @@ were fixed or reproduced instead.
   a construct on the first line is compared from byte 0, so a correctly
   placed `end` is flagged and the message quotes the BOM. The native cop
   does the same.
+- **Layout/DotPosition leaves a blank line for a lone `&.`.**
+  `removed_dot_range` removes the operator's whole line only when the
+  stripped line is `'.'`, so moving a `&.` that sits alone on its line
+  removes just the `&.` and leaves its indentation and newline behind.
+  The native cop makes the same edit.
