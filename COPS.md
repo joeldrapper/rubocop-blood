@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 377 | 0 | 15 | 2 | 394 |
+| true | 376 | 0 | 16 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -50,7 +50,7 @@ Default-enabled first, then by cost.
 | Layout/ClosingParenthesisIndentation | true | safe | 3438 | 0.64% | bridge |  |
 | Metrics/CyclomaticComplexity | true |  | 3399 | 0.63% | bridge |  |
 | Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | ported | nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
-| Layout/CommentIndentation | true | safe | 3386 | 0.63% | bridge |  |
+| Layout/CommentIndentation | true | safe | 3386 | 0.63% | ported | 0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense) |
 | Layout/ElseAlignment | true | safe | 3313 | 0.62% | bridge |  |
 | Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | bridge |  |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
