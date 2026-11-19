@@ -252,7 +252,9 @@ pub fn suggest_extensions(opts: &Options, store: &ConfigStore, pwd_config: &Conf
     };
     let installed: Vec<&String> = all.iter().filter(|e| gems.contains(e)).collect();
     let mut not_installed: Vec<&String> = all.iter().filter(|e| !gems.contains(e)).collect();
-    let loaded = pwd_config.requires();
+    // Upstream: loaded plugins' names plus loaded features.
+    let mut loaded = pwd_config.plugins();
+    loaded.extend(pwd_config.requires());
     let mut not_loaded: Vec<&String> = installed
         .into_iter()
         .filter(|e| !loaded.contains(e))

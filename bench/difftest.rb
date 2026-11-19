@@ -197,7 +197,14 @@ def compare(up, nat)
   counts = { files: uj&.dig('summary', 'inspected_file_count'), offenses: uj&.dig('summary', 'offense_count'),
              native_offenses: nj&.dig('summary', 'offense_count'), offense_diffs: 0 }
   if uj.nil? || nj.nil?
-    diffs << "json output missing (upstream: #{!uj.nil?}, native: #{!nj.nil?})" unless uj.nil? && nj.nil?
+    if !uj.nil? || !nj.nil?
+      diffs << "json output missing (upstream: #{!uj.nil?}, native: #{!nj.nil?})"
+    elsif up['status'] != 2
+      # Neither side wrote JSON, yet neither reported an error: nothing was
+      # compared, which must not pass as "no diffs". (Identical errors,
+      # status 2, are compared through stderr.)
+      diffs << "json output missing on both sides (exit status #{up['status']})"
+    end
     return [diffs, counts]
   end
   diffs << "metadata: #{uj['metadata']} vs #{nj['metadata']}" if uj['metadata'] != nj['metadata']
