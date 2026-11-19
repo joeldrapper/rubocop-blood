@@ -24,7 +24,8 @@
 //! after it (`def a\nend; def b; end` at the end of a file without a final
 //! newline) the correction raises (`nil > Integer`), which aborts the cop's
 //! `on_begin` for the rest of that `begin` node; no offense is added for
-//! that pair or any later pair of the same node.
+//! that pair or any later pair of the same node. The error is reported as
+//! upstream's `Commissioner` does, at the `begin` node's line and column.
 
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
@@ -111,17 +112,32 @@ impl super::NativeCop for EmptyLineBetweenDefs {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
-            &file.source.raw,
-            file.source.line_index(),
-            &file.parse.node(),
-            self,
-        )
+        let idx = file.source.line_index();
+        let enabled = |b, e| file.offense_enabled(COP_NAME, b, e);
+        let (offenses, errors) = check(&file.source.raw, idx, &file.parse.node(), self, &enabled);
+        for begin in errors {
+            let (line, column) = idx.line_col(begin);
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line as u64),
+                column: Some(column as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `>' for nil".into(),
+            });
+        }
+        offenses
     }
 }
 
-/// Runs the cop over one parsed file.
-pub fn check(src: &[u8], idx: &LineIndex, root: &Node<'_>, cfg: &Settings) -> Vec<Offense> {
+/// Runs the cop over one parsed file: the offenses, and the start of each
+/// `begin` node whose `on_begin` raised upstream.
+pub fn check(
+    src: &[u8],
+    idx: &LineIndex,
+    root: &Node<'_>,
+    cfg: &Settings,
+    enabled: &dyn Fn(usize, usize) -> bool,
+) -> (Vec<Offense>, Vec<usize>) {
     let mut v = Checker {
         src,
         idx,
@@ -131,9 +147,12 @@ pub fn check(src: &[u8], idx: &LineIndex, root: &Node<'_>, cfg: &Settings) -> Ve
         stack: Vec::new(),
         offenses: Vec::new(),
         seen: HashSet::new(),
+        opener: None,
+        errors: Vec::new(),
+        enabled,
     };
     v.visit(root);
-    v.offenses
+    (v.offenses, v.errors)
 }
 
 /// What a candidate is, for the message and the offense range.
@@ -180,6 +199,13 @@ struct Checker<'a> {
     stack: Vec<bool>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    /// Where the `begin` of the next statements starts when it has a
+    /// `loc.begin` (`(`, `#{`); otherwise it starts at its first child.
+    opener: Option<usize>,
+    /// Start of each `begin` whose `on_begin` raised.
+    errors: Vec<usize>,
+    /// `enabled_lines?` for an offense range.
+    enabled: &'a dyn Fn(usize, usize) -> bool,
 }
 
 fn range(n: &Node<'_>) -> (usize, usize) {
@@ -362,7 +388,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `on_begin` for a Parser `begin` with these children.
-    fn check_begin(&mut self, body: &NodeList<'_>, scope: bool) {
+    fn check_begin(&mut self, body: &NodeList<'_>, scope: bool, begin: usize) {
         let mut prev: Option<Candidate<'_>> = None;
         for n in body.iter() {
             let cur = self.candidate(n, scope);
@@ -370,6 +396,7 @@ impl<'a> Checker<'a> {
                 && !self.check_defs(p, c)
             {
                 // Upstream raised: the rest of this `on_begin` is skipped.
+                self.errors.push(begin);
                 return;
             }
             prev = cur;
@@ -440,45 +467,14 @@ impl<'a> Checker<'a> {
         }
         self.seen.insert(node.loc);
 
-        // `autocorrect`: the first line break after the first definition.
-        let Some(nl) = self.src[end_pos..].iter().position(|&b| b == b'\n') else {
-            // `nil > begin_pos` raises NoMethodError.
-            return false;
-        };
-        let nl = end_pos + nl;
-        // (byte where the newline character starts, byte just after it)
-        let (nl_start, nl_after) = if nl > node.start {
-            // `newline_pos = begin_pos - 1`: the character before the node.
-            let mut b = node.start - 1;
-            while b > 0 && (self.src[b] & 0xC0) == 0x80 {
-                b -= 1;
-            }
-            (b, node.start)
-        } else if nl > 0 && self.src[nl - 1] == b'\r' {
-            (nl - 1, nl + 1)
-        } else {
-            (nl, nl + 1)
-        };
-        let edit = if count > self.cfg.max {
-            let difference = (count - self.cfg.max) as usize;
-            let mut e = nl_start;
-            for _ in 0..difference {
-                e = self.next_char(e);
-            }
-            Edit {
-                begin: nl_start,
-                end: e,
-                replacement: vec![],
-                replacement_json: None,
+        // `add_offense` runs the corrector block only on enabled lines.
+        let edits = if (self.enabled)(node.loc.0, node.loc.1) {
+            match self.correction(end_pos, node, count) {
+                Some(e) => vec![e],
+                None => return false,
             }
         } else {
-            let difference = (self.cfg.min - count) as usize;
-            Edit {
-                begin: nl_after,
-                end: nl_after,
-                replacement: vec![b'\n'; difference],
-                replacement_json: None,
-            }
+            vec![]
         };
 
         let expected = if self.cfg.min != self.cfg.max {
@@ -499,10 +495,54 @@ impl<'a> Checker<'a> {
             begin: node.loc.0,
             end: node.loc.1,
             correctable: true,
-            edits: vec![edit],
+            edits,
             ..Default::default()
         });
         true
+    }
+
+    /// `autocorrect`'s edit; `None` when upstream raises.
+    fn correction(&self, end_pos: usize, node: &Candidate<'_>, count: i64) -> Option<Edit> {
+        // `autocorrect`: the first line break after the first definition.
+        let Some(nl) = self.src[end_pos..].iter().position(|&b| b == b'\n') else {
+            // `nil > begin_pos` raises NoMethodError.
+            return None;
+        };
+        let nl = end_pos + nl;
+        // (byte where the newline character starts, byte just after it)
+        let (nl_start, nl_after) = if nl > node.start {
+            // `newline_pos = begin_pos - 1`: the character before the node.
+            let mut b = node.start - 1;
+            while b > 0 && (self.src[b] & 0xC0) == 0x80 {
+                b -= 1;
+            }
+            (b, node.start)
+        } else if nl > 0 && self.src[nl - 1] == b'\r' {
+            (nl - 1, nl + 1)
+        } else {
+            (nl, nl + 1)
+        };
+        Some(if count > self.cfg.max {
+            let difference = (count - self.cfg.max) as usize;
+            let mut e = nl_start;
+            for _ in 0..difference {
+                e = self.next_char(e);
+            }
+            Edit {
+                begin: nl_start,
+                end: e,
+                replacement: vec![],
+                replacement_json: None,
+            }
+        } else {
+            let difference = (self.cfg.min - count) as usize;
+            Edit {
+                begin: nl_after,
+                end: nl_after,
+                replacement: vec![b'\n'; difference],
+                replacement_json: None,
+            }
+        })
     }
 
     /// The byte after the buffer character at `b` (a CRLF is one `\n`).
@@ -561,11 +601,29 @@ impl<'pr> Visit<'pr> for Checker<'_> {
     }
 
     fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+        let opener = self.opener.take();
         let body = node.body();
         if body.len() >= 2 {
-            self.check_begin(&body, self.scope);
+            let begin = opener.unwrap_or(node.location().start() as usize);
+            self.check_begin(&body, self.scope, begin);
         }
         self.visit_children(node);
+    }
+
+    fn visit_parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'pr>) {
+        if let Some(b) = node.body() {
+            if b.as_statements_node().is_some() {
+                self.opener = Some(node.location().start() as usize);
+            }
+            self.visit(&b);
+        }
+    }
+
+    fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+        if let Some(st) = node.statements() {
+            self.opener = Some(node.location().start() as usize);
+            self.visit_statements_node(&st);
+        }
     }
 
     fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
