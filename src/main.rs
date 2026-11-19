@@ -12,6 +12,8 @@
 
 mod bridge;
 mod cops;
+#[allow(dead_code, unused_imports)] // wired into the runner at integration
+mod directives;
 mod offense;
 mod source;
 
