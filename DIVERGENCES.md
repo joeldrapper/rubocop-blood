@@ -25,11 +25,20 @@ Upstream bugs are reproduced, not fixed; they are listed under
   `rubydex`. Accepted for now, until the index-aware Lint cops go native
   (then port the index). Signed off by Joel, 2026-11-19 ("Accept for now").
 
+- **Regexp Unicode tables are 16.0, Ruby 3.3.6's are 15.0.** Regexps from
+  config (`AllowedPatterns`, `Include` regexps, ...) and from upstream cops'
+  source run on Oniguruma 6.9.10 (`src/config/regex.rs`), whose property
+  tables are Unicode 16.0. About 5k code points assigned in Unicode 15.1 and
+  16.0 (e.g. U+0897 ARABIC PEPET, CJK Extension I) match `[[:alpha:]]`,
+  `[[:word:]]`, `\b`, `\p{...}` or case folding there and not in Ruby. No
+  corpus file contains one. Hand-written checks use `src/unicode`, which is
+  generated from Ruby 3.3.6 and matches exactly. The alternative is a
+  vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
+  2026-11-19 ("log it").
+
 ## Proposed (awaiting sign-off)
 
-None. The milestone 1 harness diffs (ranges past the end of the buffer,
-corrections next to directive-disabled offenses, a non-string replacement)
-were fixed or reproduced instead.
+None.
 
 ## Upstream bugs reproduced
 
