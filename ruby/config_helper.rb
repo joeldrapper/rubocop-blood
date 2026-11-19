@@ -165,6 +165,26 @@ module RuboCopNativeConfigHelper
       state
     when 'state'
       state
+    when 'target_finder'
+      # TargetFinder methods a loaded plugin or feature redefined (e.g.
+      # rubocop-md prepends `ruby_file?`).
+      tf = RuboCop::TargetFinder
+      names = (tf.instance_methods(false) + tf.private_instance_methods(false)).uniq
+      { 'patched' => names.reject { |m| tf.instance_method(m).owner == tf }.map(&:to_s).sort }
+    when 'plugin_ruby_files'
+      # What a redefined `ruby_file?` says beyond upstream's own checks: the
+      # original's checks are stubbed out, so only the plugin's part decides.
+      finder = RuboCop::TargetFinder.allocate
+      finder.instance_variable_set(:@options, {})
+      %i[stdin? ruby_extension? ruby_filename? ruby_executable?].each do |m|
+        finder.define_singleton_method(m) { |*| false }
+      end
+      ruby = req['files'].map do |f|
+        finder.send(:ruby_file?, f) ? true : false
+      rescue StandardError
+        false
+      end
+      { 'ruby' => ruby }
     when 'cop_meta'
       reg = RuboCop::Cop::Registry.global
       { 'cops' => req['names'].map { |n| cop_meta(n, (reg.find_by_cop_name(n) rescue nil)) } }

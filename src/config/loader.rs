@@ -194,6 +194,22 @@ impl ConfigStore {
     pub(crate) fn ctx(&self) -> &Arc<Ctx> {
         &self.ctx
     }
+
+    /// A request to the running Ruby helper, for what only Ruby can answer
+    /// once plugins are loaded (e.g. a plugin's `TargetFinder` patches).
+    pub(crate) fn ruby_request(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, ConfigError> {
+        helper::call(&self.ctx, req)
+    }
+
+    /// How many plugins and features are loaded (changes when a
+    /// configuration loads more).
+    pub(crate) fn loaded_extension_count(&self) -> usize {
+        let g = self.ctx.globals();
+        g.loaded_plugins.len() + g.loaded_features.len()
+    }
 }
 
 /// `ConfigFinder.find_config_path`.

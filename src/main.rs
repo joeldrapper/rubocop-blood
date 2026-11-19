@@ -13,6 +13,7 @@
 mod bridge;
 mod config;
 mod cops;
+mod discovery;
 mod offense;
 mod source;
 

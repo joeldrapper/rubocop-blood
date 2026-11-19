@@ -45,8 +45,8 @@ fn error(name: &str) -> String {
     let r = store(name);
     r.store
         .for_dir(&fixture(name))
-        .err()
-        .expect("an error")
+        .map(|_| ())
+        .expect_err("an error")
         .message
 }
 
