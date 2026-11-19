@@ -331,9 +331,16 @@ impl LineIndex {
 
     /// Character offset of `byte` from the start of the file, as Parser's
     /// `begin_pos` / `end_pos` (used for JSON `correction` edits).
+    ///
+    /// An offset past the end of the file stands for that many characters
+    /// past the end of the buffer: upstream ranges can end there (a range
+    /// built from a raw line's length over the CRLF-normalised buffer, or
+    /// from tab-expanded widths), and `Range#length`, `last_line` and
+    /// `last_column` count the overflow.
     pub fn char_offset(&self, byte: usize) -> usize {
+        let over = byte.saturating_sub(self.len);
         let byte = byte.min(self.len);
-        byte - self.skips.partition_point(|&s| (s as usize) < byte)
+        byte - self.skips.partition_point(|&s| (s as usize) < byte) + over
     }
 
     /// (1-based line, 0-based character column) of a byte offset.
@@ -384,6 +391,16 @@ mod tests {
         let f = file(src);
         assert_eq!(f.line_text(0), "a = 1");
         assert_eq!(f.text(0, 8), "a = 1\nb");
+    }
+
+    #[test]
+    fn offsets_past_the_end_count_the_overflow() {
+        // Parser sees "a\nb\n" (4 characters); a range from "b" to 2 past
+        // the end of the raw bytes is 4 characters long.
+        let idx = LineIndex::new(b"a\r\nb\r\n");
+        assert_eq!(idx.char_offset(6), 4);
+        assert_eq!(idx.char_offset(8), 6);
+        assert_eq!(idx.char_len(3, 8), 4);
     }
 
     #[test]

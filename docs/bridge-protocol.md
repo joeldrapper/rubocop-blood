@@ -248,6 +248,11 @@ The worker converts every offset (offense ranges and edit ranges) back to a
   *k* characters, decoded in the file's encoding. A position at the end of a
   CRLF line (on the `\n` of the normalised text) maps to the `\r`; a range
   that covers the line break covers both bytes.
+- A position past the end of the buffer (upstream ranges can end there:
+  `Layout/EndOfLine` builds a range from a raw CRLF line's
+  length, or `Layout/LineLength` from tab-expanded widths) maps to the
+  payload's length plus the overflow in characters, so the client can count
+  `length`, `last_line` and `last_column` as upstream does.
 - A source RuboCop can't decode (invalid UTF-8) has no buffer; its only
   offense is `Lint/Syntax` at 0...0.
 

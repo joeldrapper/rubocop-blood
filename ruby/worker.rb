@@ -277,7 +277,15 @@ module RuboCopNativeWorker
     # Lines are the same in both (LF only splits lines, CRLF just loses its
     # CR), and a line's first N characters are the same characters whatever
     # the encoding, so map (line, char column) onto the raw line's bytes.
+    #
+    # A position past the end of the buffer (a range built from a raw
+    # line's length over the CRLF-normalised buffer, or from tab-expanded
+    # widths) maps past the end of the bytes by the same overflow; the
+    # client counts it in `length` and `last_column` as Parser does.
     def byte(pos)
+      @size ||= @buffer.source.size
+      return @raw.bytesize + (pos - @size) if pos > @size
+
       line, col = @buffer.decompose_position(pos)
       start = @line_starts.fetch(line - 1)
       return start if col.zero?
