@@ -1,11 +1,14 @@
 //! Helpers shared by native cops: positions as upstream's `Util`,
 //! `RangeHelp` and `Alignment` see them, upstream's `AlignmentCorrector`,
-//! Parser-AST shapes (`shapes`) and Parser node equality (`parser_eq`).
+//! Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`) and
+//! the nil-methods list (`nil_methods`).
 
 pub mod alignment_corrector;
+mod nil_methods;
 mod parser_eq;
 mod shapes;
 
+pub use nil_methods::{nil_methods, operator_method};
 pub use parser_eq::*;
 pub use shapes::*;
 
