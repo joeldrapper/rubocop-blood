@@ -17,6 +17,7 @@ mod context;
 mod error;
 pub mod fnmatch;
 mod helper;
+mod libyaml;
 mod loader;
 mod lockfile;
 mod obsoletion;
