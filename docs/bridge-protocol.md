@@ -149,14 +149,20 @@ Response:
     "b":39,"e":69,"correctable":true,
     "safe":true,"edits":[[39,69,"'active_support/benchmarkable'"]]}],
  "errors":[],
+ "valid":true,
  "t":{"parse_us":812,"cops_us":2390,"convert_us":12,"ran":1,"total_us":3220}}
 ```
 
 - `b`/`e`: the offense's range as **byte offsets into the payload**, half-open.
 - `sev`: `info`, `refactor`, `convention`, `warning`, `error`, `fatal`.
-- `msg`: the message as RuboCop's JSON formatter prints it: no `Cop/Name:`
-  prefix (the client's formatters add it), but with style guide URLs or extra
-  details when the config asks (`DisplayStyleGuide`, `ExtraDetails`).
+- `msg`: the bare message, before `MessageAnnotator`: no `Cop/Name:`
+  prefix, no `Details`, no style guide URLs. The client annotates every
+  message (native cops' too) with the run's options (`-D`, `-E`, `-S`, the
+  JSON formatter rule) and the config (`DisplayCopNames`, `ExtraDetails`,
+  `DisplayStyleGuide`).
+- `global`: present (`true`) for an `add_global_offense` offense, which has
+  no location (`b` = `e` = 0); formatters print no source line for it.
+- `sev` already reflects the cop's `Severity` override.
 - `correctable`: `Offense#correctable?` as RuboCop reports it without
   `--autocorrect`.
 - `edits` (absent when the cop offers no correction, or its config says
@@ -169,6 +175,9 @@ Response:
   fourth element, base64.
 - Offenses are not sorted; the worker never marks any as disabled (cops run
   with `ignore_disable_comments`).
+- `valid`: `ProcessedSource#valid_syntax?` with the target Ruby's parser.
+  When it is false upstream runs no cop but `Lint/Syntax` on the file, so
+  the client drops its native cops' offenses for it.
 - `errors`: exceptions cops raised, caught by the Commissioner, classified like
   `Team#process_errors`:
   `{"kind":"error"|"warning","cop":"Lint/Foo","line":12,"column":4,"class":"NoMethodError","message":"...","backtrace":[...]}`.

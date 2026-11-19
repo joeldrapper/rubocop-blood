@@ -65,6 +65,9 @@ pub struct FileResult {
     pub failure: Option<String>,
     /// Cop names the worker does not know (first registration only).
     pub unknown_cops: Vec<String>,
+    /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
+    /// request failed).
+    pub valid: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +102,8 @@ struct State {
     idle: Vec<Slot>,
     /// Workers alive or being spawned.
     count: usize,
+    /// Workers checked out by `inspect` calls.
+    busy: usize,
 }
 
 pub struct Pool {
@@ -126,6 +131,7 @@ impl Pool {
             state: Mutex::new(State {
                 idle: vec![],
                 count: 0,
+                busy: 0,
             }),
             freed: Condvar::new(),
             spawn_error: Mutex::new(None),
@@ -183,8 +189,18 @@ impl Pool {
         self.freed.notify_all();
     }
 
+    /// A freshly spawned (prewarmed) worker joins the idle list.
     fn put_back(&self, slot: Slot) {
         self.state.lock().unwrap().idle.push(slot);
+        self.freed.notify_one();
+    }
+
+    /// A checked-out worker is returned after a request.
+    fn check_in(&self, slot: Slot) {
+        let mut st = self.state.lock().unwrap();
+        st.busy -= 1;
+        st.idle.push(slot);
+        drop(st);
         self.freed.notify_one();
     }
 
@@ -192,6 +208,7 @@ impl Pool {
         let mut st = self.state.lock().unwrap();
         loop {
             if let Some(slot) = st.idle.pop() {
+                st.busy += 1;
                 return Ok(slot);
             }
             if st.count == 0
@@ -199,10 +216,17 @@ impl Pool {
             {
                 return Err(e);
             }
-            if st.count < self.opts.max_workers.max(1) {
+            // Workers still booting (prewarmed) will come free: wait for
+            // them rather than starting more than the run asked for.
+            let booting = st.count - st.busy - st.idle.len();
+            if booting == 0 && st.count < self.opts.max_workers.max(1) {
                 st.count += 1;
+                st.busy += 1;
                 drop(st);
-                return self.spawn().inspect_err(|e| self.spawn_failed(e.clone()));
+                return self.spawn().inspect_err(|e| {
+                    self.state.lock().unwrap().busy -= 1;
+                    self.spawn_failed(e.clone())
+                });
             }
             st = self.freed.wait(st).unwrap();
         }
@@ -210,7 +234,10 @@ impl Pool {
 
     fn discard(&self, mut slot: Slot) {
         slot.worker.kill();
-        self.state.lock().unwrap().count -= 1;
+        let mut st = self.state.lock().unwrap();
+        st.count -= 1;
+        st.busy -= 1;
+        drop(st);
         self.freed.notify_all();
     }
 
@@ -267,7 +294,7 @@ impl Pool {
         })();
         let resp = match resp {
             Ok(r) => {
-                self.put_back(slot);
+                self.check_in(slot);
                 r
             }
             Err(e) => {
@@ -291,6 +318,7 @@ impl Pool {
         if let Some(list) = resp["errors"].as_array() {
             result.diagnostics = list.iter().map(diagnostic).collect();
         }
+        result.valid = resp["valid"].as_bool();
         result
     }
 
@@ -337,6 +365,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
             correction_safe: o["safe"].as_bool().unwrap_or(true),
+            global: o["global"] == true,
             edits,
             ..Offense::default()
         },

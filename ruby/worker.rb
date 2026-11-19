@@ -48,6 +48,16 @@ module RuboCopNativeWorker
 
   def self.now_us = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
+  # Messages go back bare: the client annotates them (cop name, `Details`,
+  # style guide URLs) with the run's options, as `MessageAnnotator` does, so
+  # native cops and this worker's cops are annotated the same way.
+  module BareMessages
+    private
+
+    def annotate(message) = message
+  end
+  RuboCop::Cop::Base.prepend(BareMessages)
+
   class ProtocolError < StandardError; end
 
   # Decodes the tagged values dump_config.rb uses for what JSON can't express.
@@ -366,6 +376,10 @@ module RuboCopNativeWorker
         'ok' => true,
         'offenses' => offenses,
         'errors' => errors,
+        # Upstream runs no other cop on a file with invalid syntax (for the
+        # target Ruby, with the target's parser), so the client drops its
+        # native cops' offenses for it.
+        'valid' => ps.valid_syntax?,
         't' => { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
       }
     end
@@ -380,6 +394,8 @@ module RuboCopNativeWorker
         'e' => map.byte(loc.end_pos),
         'correctable' => offense.correctable?
       }
+      # `add_global_offense`: no location (formatters print no source line).
+      data['global'] = true if loc.equal?(RuboCop::Cop::Offense::NO_LOCATION)
       unless offense.corrections.empty?
         data['safe'] = offense.correction_safe ? true : false
         data['edits'] = offense.corrections.map do |c|
