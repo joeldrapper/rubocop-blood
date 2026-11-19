@@ -1,13 +1,11 @@
 # Plan
 
-Current milestone: **0 (spike) done, pending Joel's sign-off on N** (see
-"Decisions needed"). Milestone 1 starts next. RuboCop 1.92.3 is pinned
-(signed off 2026-11-19).
+Current milestone: **0 (spike) done.** Milestone 1 starts next. RuboCop
+1.92.3 is pinned and N = 20 is set (both signed off 2026-11-19).
 
 ## Decisions needed from Joel
 
-1. Speedup target **N = 20** for the release gate (`DECISIONS.md`,
-   evidence in `docs/spike-findings.md`).
+None.
 
 ## Distance from the release gate
 
@@ -15,7 +13,7 @@ Current milestone: **0 (spike) done, pending Joel's sign-off on N** (see
 |---|---|
 | Every default-enabled cop native and verified | 0 of 394 verified; 1 ported with zero diffs (Style/StringLiterals) |
 | No Ruby process with default config | not yet (no CLI) |
-| Cold runs ≥ N× faster on the benchmark corpus | N not set; spike projection 25-50× |
+| Cold runs ≥ 20× faster on the benchmark corpus (≤ 5.4 s vs 109.0 s) | spike projection 30-70× |
 | Zero unexplained diffs (offenses + autocorrect) | harness not built (milestone 1) |
 
 ## Milestone 0: spike (done)
@@ -62,7 +60,6 @@ Milestone 3 ports can start as soon as step 6 works, highest cost first
 
 | Task | Owner | Blocker |
 |---|---|---|
-| Sign off N | Joel | none |
 | Milestone 1 step 1 (positions) | lead (to delegate) | none |
 
 ## Risks

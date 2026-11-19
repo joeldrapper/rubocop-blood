@@ -35,9 +35,12 @@ exactly `gem 'rubocop', '1.92.3'`; every cop port reads the 1.92.3 source
 (the `v1.92.3` tag of rubocop/rubocop); upgrading is a deliberate, separate
 task with its own differential run, never a side effect.
 
-## 2026-11-19: Speedup target N (PROPOSED)
+## 2026-11-19: Speedup target N = 20 (signed off by Joel, 2026-11-19)
 
-Proposed: **N = 20**, measured as below. See `docs/spike-findings.md` for
+**N = 20**, measured as below: with default config, cold rubocop-native must
+finish the benchmark corpus in at most 109.0 s / 20 = 5.4 s total wall on
+the reference machine class (4 cores). Revisit once the 50 costliest cops are
+ported and the number is measured rather than projected. See `docs/spike-findings.md` for
 the evidence and projection.
 
 ## 2026-11-19: Benchmark corpus and how speed is measured

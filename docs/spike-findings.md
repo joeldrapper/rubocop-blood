@@ -24,7 +24,7 @@ container, 15 GB RAM, Ruby 3.3.6 (no YJIT), Rust 1.97, `ruby-prism` 2.1.0.
   first result with all 394 default cops. All default cops through 4 workers
   run rails in 64 s against upstream's 69 s cold, so the milestone 1 baseline
   is already at parity.
-- **Proposed N = 20** (projection: 30-60×). See the end of this page.
+- **N = 20** (proposed here, signed off by Joel 2026-11-19; projection 30-70×). See the end of this page.
 
 ## Benchmark corpus
 
