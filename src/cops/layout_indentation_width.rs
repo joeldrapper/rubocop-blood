@@ -1173,6 +1173,24 @@ impl<'a, 'f, 'pr> Visit<'pr> for Checker<'a, 'f, 'pr> {
         ruby_prism::visit_parentheses_node(self, node);
     }
 
+    /// `^(expr)`: Parser's `pin(begin(expr))`, a parenthesized `begin`.
+    fn visit_pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'pr>) {
+        let here = self.here_of(&node.as_node());
+        let close = node.rparen_loc().start() as usize;
+        if begins_its_line(self.file.source, close) {
+            let open = node.lparen_loc().start() as usize;
+            let ls = line_start_of(self.file.source, open);
+            let first_non_space = self.src()[ls..]
+                .iter()
+                .position(|&b| !super::util::is_space(b))
+                .map_or(open, |p| ls + p);
+            let first = Some(single(self.src(), &node.expression(), here));
+            self.check_indentation(Some(first_non_space), first, false);
+        }
+        self.scope = here;
+        ruby_prism::visit_pinned_expression_node(self, node);
+    }
+
     fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
         let kw = node.for_keyword_loc().start() as usize;
         let body = stmts_body(self.src(), node.statements(), false);
