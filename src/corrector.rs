@@ -171,10 +171,19 @@ impl Action {
     }
 
     fn with_children(&self, children: Vec<Arc<Action>>) -> Result<Arc<Action>, Clobbering> {
-        Ok(Arc::new(self.with(None, Some(children), None, None, None)?))
+        Ok(Arc::new(self.with(
+            None,
+            Some(children),
+            None,
+            None,
+            None,
+        )?))
     }
 
-    fn place_in_hierarchy(self: &Arc<Self>, action: &Arc<Action>) -> Result<Arc<Action>, Clobbering> {
+    fn place_in_hierarchy(
+        self: &Arc<Self>,
+        action: &Arc<Action>,
+    ) -> Result<Arc<Action>, Clobbering> {
         let family = self.analyse_hierarchy(action)?;
         if let Some(fusible) = family.fusible {
             let mut others = family.left;
@@ -500,14 +509,20 @@ impl Corrector {
     /// index); see [`Corrector::rewrite_with`] for upstream's line ending and
     /// encoding conversion.
     pub fn rewrite(&self, source: &[u8]) -> Vec<u8> {
-        self.rewrite_with(source.len(), |b, e, out| out.extend_from_slice(&source[b..e]))
+        self.rewrite_with(source.len(), |b, e, out| {
+            out.extend_from_slice(&source[b..e])
+        })
     }
 
     /// `TreeRewriter#process` over a source of `len` bytes, with `chunk`
     /// writing each unchanged run `begin..end` of it into the output (so a
     /// caller can convert it the way Parser's buffer had it). Replacements
     /// are written as they are.
-    pub fn rewrite_with(&self, len: usize, mut chunk: impl FnMut(usize, usize, &mut Vec<u8>)) -> Vec<u8> {
+    pub fn rewrite_with(
+        &self,
+        len: usize,
+        mut chunk: impl FnMut(usize, usize, &mut Vec<u8>),
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let mut last_end = 0usize;
         for (b, e, text) in self.as_replacements() {
@@ -529,7 +544,10 @@ impl Corrector {
 mod tests {
     use super::*;
 
-    fn apply(src: &str, f: impl FnOnce(&mut Corrector) -> Result<(), CorrectorError>) -> Result<String, CorrectorError> {
+    fn apply(
+        src: &str,
+        f: impl FnOnce(&mut Corrector) -> Result<(), CorrectorError>,
+    ) -> Result<String, CorrectorError> {
         let mut c = Corrector::new(src.len());
         f(&mut c)?;
         Ok(String::from_utf8(c.rewrite(src.as_bytes())).unwrap())
@@ -604,8 +622,14 @@ mod tests {
     #[test]
     fn swap_adjacent_and_apart() {
         let src = "ab cd";
-        assert_eq!(apply(src, |c| c.swap(src.as_bytes(), (0, 2), (3, 5))).unwrap(), "cd ab");
-        assert_eq!(apply(src, |c| c.swap(src.as_bytes(), (0, 2), (2, 3))).unwrap(), " abcd");
+        assert_eq!(
+            apply(src, |c| c.swap(src.as_bytes(), (0, 2), (3, 5))).unwrap(),
+            "cd ab"
+        );
+        assert_eq!(
+            apply(src, |c| c.swap(src.as_bytes(), (0, 2), (2, 3))).unwrap(),
+            " abcd"
+        );
     }
 }
 
@@ -635,10 +659,8 @@ mod upstream_cases {
 
     #[test]
     fn matches_upstream() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!(
-            "../tests/fixtures/corrector/cases.json"
-        ))
-        .unwrap();
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/corrector/cases.json")).unwrap();
         assert!(cases.len() > 1000);
         for (i, case) in cases.iter().enumerate() {
             let src = case["src"].as_str().unwrap();

@@ -177,9 +177,7 @@ fn file_offenses(
     if plan.autocorrect.is_some() {
         if ctx.stdin.is_some() {
             rep.corrected_stdin = Some(source.raw.clone());
-        } else if changed
-            && let Err(e) = correct::replace_file_contents(path, &source.raw)
-        {
+        } else if changed && let Err(e) = correct::replace_file_contents(path, &source.raw) {
             let msg = format!("{}: {e}", path.display());
             rep.fatal = Some(Fatal::error(msg));
         }
@@ -440,7 +438,6 @@ fn run_native(
         }
     }
 }
-
 
 /// One pass of the team over `src` (`Team#investigate_with_corrector`),
 /// and on the last pass (`with_redundant`, nothing corrected)
@@ -732,7 +729,10 @@ fn pass(
     // `Runner#add_redundant_disables`, on the source the loop ended with.
     let mut redundant: Vec<Offense> = vec![];
     let mut redundant_corrector = None;
-    if let Some(cc) = cc.as_ref().filter(|_| with_redundant && corrector.is_none()) {
+    if let Some(cc) = cc
+        .as_ref()
+        .filter(|_| with_redundant && corrector.is_none())
+    {
         let ropts = RedundantOptions {
             only: ctx.sel.registry.only.is_some(),
             except: ctx.sel.except.clone(),
@@ -757,9 +757,8 @@ fn pass(
             let res =
                 directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
             let cop_config = plan.badge_config(REDUNDANT_DIRECTIVE_COP);
-            let corrects = ac.is_some_and(|m| {
-                correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode)
-            });
+            let corrects =
+                ac.is_some_and(|m| correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode));
             let mut rc = Corrector::new(src.raw.len());
             for d in res.offenses {
                 let mut o = d.offense;
@@ -781,8 +780,7 @@ fn pass(
                 }
                 if corrects && !o.disabled {
                     o.correctable = false;
-                    if let Some(oc) =
-                        offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
+                    if let Some(oc) = offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
                     {
                         if rc.merge(&oc).is_err() {
                             clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr);

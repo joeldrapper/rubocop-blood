@@ -29,7 +29,11 @@ fn meta() -> &'static Meta {
                 .expect("vendored autocorrect metadata is valid");
         let strings = |v: &serde_json::Value| -> Vec<String> {
             v.as_array()
-                .map(|l| l.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         Meta {
@@ -54,7 +58,11 @@ pub fn incompatible_with(cop: &str) -> Vec<String> {
 
 /// `AutocorrectLogic#autocorrect?` for a cop that supports autocorrect,
 /// in an autocorrecting run.
-pub fn autocorrect_enabled(cop_config: &CopConfig, mode: AutocorrectMode, editor_mode: bool) -> bool {
+pub fn autocorrect_enabled(
+    cop_config: &CopConfig,
+    mode: AutocorrectMode,
+    editor_mode: bool,
+) -> bool {
     let v = cop_config.get("AutoCorrect");
     if matches!(v, Some(Value::Bool(false))) || v == Some(&Value::str("disabled")) {
         return false;
@@ -97,9 +105,10 @@ pub fn collate(len: usize, mut cops: Vec<CopCorrection>) -> Option<Corrector> {
         if c.corrector.is_empty() {
             continue;
         }
-        if applied.iter().any(|a| {
-            c.incompatible.iter().any(|n| *n == a.cop) || a.incompatible.iter().any(|n| *n == c.cop)
-        }) {
+        if applied
+            .iter()
+            .any(|a| c.incompatible.contains(&a.cop) || a.incompatible.contains(&c.cop))
+        {
             continue;
         }
         let _ = team.merge(&c.corrector);
@@ -125,7 +134,10 @@ pub fn replace_file_contents(path: &Path, contents: &[u8]) -> std::io::Result<()
     if !writable {
         return std::fs::write(&real, contents);
     }
-    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = real.with_file_name(format!(
         "{name}.{}.{}.rubocop.tmp",
         std::process::id(),
@@ -161,7 +173,10 @@ pub fn infinite_loop_message(path: &str, by_iteration: &[Vec<String>], start: us
                 .join(", ")
         })
         .collect();
-    format!("Infinite loop detected in {path} and caused by {}", cause.join(" -> "))
+    format!(
+        "Infinite loop detected in {path} and caused by {}",
+        cause.join(" -> ")
+    )
 }
 
 #[cfg(test)]
@@ -207,7 +222,10 @@ mod tests {
         let src = SourceFile::from_bytes("t.rb".into(), raw);
         let mut c = Corrector::new(src.raw.len());
         c.replace(23, 24, "y").unwrap();
-        assert_eq!(corrected_source(&src, &c), "# encoding: iso-8859-1\ny = 'é'\n".as_bytes());
+        assert_eq!(
+            corrected_source(&src, &c),
+            "# encoding: iso-8859-1\ny = 'é'\n".as_bytes()
+        );
     }
 
     #[test]

@@ -583,6 +583,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                 justification: o["justification"].as_str().map(String::from),
                 correction_safe: o["safe"].as_bool().unwrap(),
                 edits,
+                corrector: None,
                 global,
                 source,
             }

@@ -1,8 +1,10 @@
 # Ruby bridge protocol
 
-Status: **v0, a spike. Not frozen.** Any change to anything on this page bumps
-the version, and client and worker must agree on it exactly (see
-[Versioning](#versioning)).
+Status: **v1, not frozen.** Any change to anything on this page bumps the
+version, and client and worker must agree on it exactly (see
+[Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
+registered with `autocorrect`, the inspect request's `others`, and the
+response's `st`, `correctors` and `others` (see [Autocorrect](#autocorrect)).
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -16,7 +18,7 @@ The split of responsibilities:
 | finding files, config resolution, which cops are enabled for a file | building a `RuboCop::Config` from the resolved hash it is given |
 | reading sources | parsing (`RuboCop::ProcessedSource`), running the requested cops through RuboCop's `Commissioner` (with their forces) |
 | `rubocop:disable` / `rubocop:todo` handling, `Lint/RedundantCopDisableDirective` | returning offenses and corrections as data |
-| applying corrections, the autocorrect loop, writing files | never writes files, never reads disable comments (the client sends each file's disabled line ranges) |
+| merging and applying corrections, the autocorrect loop, writing files | returns each cop's corrector as data; never writes files, never reads disable comments (the client sends each file's disabled line ranges) |
 | formatters, cop-name prefixes, exit status | |
 
 ## Framing
@@ -46,7 +48,7 @@ both are ~47 µs), so binary is the format.
 Sent once, as soon as RuboCop is loaded. Receiving it is "ready".
 
 ```json
-{"op":"hello","protocol":0,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
+{"op":"hello","protocol":1,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
  "ruby_engine":"ruby","yjit":false,"pid":1234,"boot_us":431000}
 ```
 
@@ -129,6 +131,16 @@ Response: `{"ok":true,"seq":2,"unknown":[]}`; `unknown` lists names the
 registry doesn't know (they are dropped from the set). Cop sets are per config
 because cops are instantiated with their config. The worker instantiates the
 cops once and validates their config (`validate_config`), like `Cop::Team`.
+
+For an autocorrecting run the set carries the run's autocorrect options,
+which the cops are instantiated with (`options[:autocorrect]`,
+`:safe_autocorrect` for `-a`, `:autocorrect_all` for `-A`,
+`:disable_uncorrectable`):
+
+```json
+{"op":"cops","seq":2,"config":1,"set":1,"names":["..."],
+ "autocorrect":{"safe":true,"disable_uncorrectable":false}}
+```
 
 ### `inspect`: run cops on one file
 
@@ -228,6 +240,49 @@ Response:
   everything from having read the request to before writing the response.
   `ran` is the number of cops that were relevant to the file.
 
+### Autocorrect
+
+The worker never applies a correction. For a cop set registered with
+`autocorrect`, `inspect` does what `Team#investigate_with_corrector` does
+and returns the correctors for the client's single corrector to merge:
+
+- The correcting cops (`autocorrect?`, or
+  `skipped_unsafe_correction_with_disable_uncorrectable?`) run first. The
+  other cops run only if none of them corrected anything (the client runs
+  another pass otherwise, as upstream does) and the request does not say
+  `"others":"skip"`. The client sends `skip` when its native cops already
+  corrected something; the worker ignores it for a file with invalid syntax
+  (the client drops native results for such files).
+- Every offense has `"st"`, its `Offense#status`: `corrected`,
+  `corrected_with_todo`, `uncorrected`, `unsupported` or `disabled`.
+- `"others"`: whether the non-correcting cops ran.
+- `"correctors"`: each cop's corrector (`Base#current_corrector`, the merge
+  of its offenses' corrections), non-empty ones only, in the order the cops
+  ran, with the class's `autocorrect_incompatible_with` when it has any:
+
+```json
+"correctors":[
+  {"cop":"Style/StringLiterals","nodes":[[39,69,"","'x'",""]]},
+  {"cop":"Layout/ExtraSpacing","incompatible":["Layout/RedundantLineBreak"],
+   "nodes":[[5,9,"",null,"",[[6,7,"","",""]]]]}]
+```
+
+A corrector is sent as its action tree (Parser's `TreeRewriter::Action`),
+not as replacements, because merging is where conflicts are decided and the
+tree decides it (two insertions at one position combine, two different
+replacements of one range clobber). `nodes` are the root's children, each
+`[begin, end, insert_before, replacement, insert_after, children]` in
+payload byte offsets; `replacement` is `null` for none and `children` is
+left out when empty. Text that is not valid UTF-8 is `{"b64": "..."}`; a
+replacement that is not a String (a cop bug) is sent as Parser writes it
+(`[replacement].join`).
+
+The client merges the cops' correctors (its native cops' and these) in team
+order, skipping a cop incompatible with one already applied and dropping one
+that clobbers (`Team#collate_corrections`), rewrites the source, and runs the
+next pass on the result, until a pass corrects nothing. It writes the file
+(or prints the `--stdin` source) itself.
+
 ### `parse`, `echo`, `shutdown`
 
 - `parse` (`path`, `config`, payload): parse only, no cops. `{"ok":true,"valid":true,"t":{"parse_us":...}}`.
@@ -290,17 +345,14 @@ would, are exactly upstream's range text, and applying the edits to the raw
 bytes gives exactly upstream's corrected text (except non-ASCII replacements
 into a non-UTF-8 source, the first gap below).
 
-Known gaps, for the client side:
+How the client applies corrections: upstream rewrites the buffer's source,
+so a corrected file comes out as UTF-8 (a Shift_JIS file keeps its magic
+comment and becomes UTF-8) with every CRLF turned into LF. The client does
+the same: the unchanged runs between replacements are converted the way
+Parser's buffer has them (`SourceFile::buffer_bytes`), and replacements,
+which are buffer text already, are written as they are.
 
-- **Edit replacements are UTF-8 text.** For a source in another encoding, a
-  non-ASCII replacement spliced into the raw bytes mixes encodings. (Upstream
-  writes the whole corrected buffer back, so a corrected Shift_JIS file comes
-  out as UTF-8 with its magic comment intact.) The client has to transcode
-  replacements to the file's encoding, or do what upstream does.
-- **Upstream corrects CRLF files to LF.** RuboCop rewrites the normalised
-  buffer, so the first correction turns every CRLF in the file into LF; edits
-  applied to the raw bytes keep the other CRLFs. Replacements themselves use
-  `\n`.
+Known gaps, for the client side:
 - `crate::source::LineIndex` (used for the JSON output's lines and columns)
   counts UTF-8 characters in raw bytes, so its `length`/`last_column` are off
   for ranges that span a CRLF, and its columns are off for non-UTF-8 files.
@@ -308,7 +360,7 @@ Known gaps, for the client side:
 
 ## Versioning
 
-`protocol` is a single integer. While it is 0 the protocol is unstable: any
+`protocol` is a single integer. Until it is frozen the protocol is unstable: any
 change to a message, field, framing or semantics bumps it, there is no
 negotiation, and a client refuses a worker with a different number (they ship
 together: `worker.rb` lives in this repository). Once frozen, additive changes

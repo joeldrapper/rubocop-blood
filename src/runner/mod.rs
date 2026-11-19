@@ -25,8 +25,8 @@
 //! wall time and worker boot time on stderr.
 
 pub mod annotate;
-pub mod correct;
 pub mod commands;
+pub mod correct;
 pub mod inspect;
 mod processed;
 pub mod selection;
@@ -754,7 +754,8 @@ fn execute_runner(
     }
 
     // `maybe_print_corrected_source`.
-    const INTEGRATION_FORMATTERS: &[&str] = &["h", "html", "j", "json", "ju", "junit", "sa", "sarif"];
+    const INTEGRATION_FORMATTERS: &[&str] =
+        &["h", "html", "j", "json", "ju", "junit", "sa", "sarif"];
     if let Some(src) = corrected_stdin
         && !opts
             .format

@@ -27,6 +27,13 @@
 //!   parser rejects for the target Ruby (upstream runs no cop but
 //!   `Lint/Syntax` on those); such files go to the bridge whole.
 //! - Disable comments, `Lint/RedundantCopDisableDirective`, sorting.
+//! - Autocorrect: whether the cop corrects in this run (`-a`/`-A`,
+//!   `AutoCorrect`, `Safe`/`SafeAutoCorrect`, from the cop's
+//!   `support_autocorrect?` recorded in `vendor/rubocop/autocorrect.json`),
+//!   offense status (`[Corrected]`), merging each offense's correction into
+//!   the cop's corrector and the cops' correctors in team order
+//!   (`autocorrect_incompatible_with` included), and the correction loop.
+//!   A cop's `investigate` is the same with and without autocorrect.
 //! - Configuration overrides of the generic keys: `Severity` (as
 //!   `Cop::Base#find_severity`), `AutoCorrect` (`false`/`disabled` makes the
 //!   offense uncorrectable and drops its edits, as `Cop::Base#use_corrector`
@@ -48,8 +55,15 @@
 //! - `begin`/`end`: the offense range as byte offsets into
 //!   `SourceFile::raw` (upstream's character offsets are converted at the
 //!   reporting boundary; CRLF and non-UTF-8 encodings are handled there);
-//! - `correctable: true` and `edits` when upstream's cop yields a corrector
-//!   for the offense (byte ranges into the raw source, non-overlapping);
+//! - `correctable: true` and its correction when upstream's cop yields a
+//!   corrector for the offense: either `edits` (byte ranges into the raw
+//!   source, non-overlapping), when upstream only calls `replace`/`remove`
+//!   on it, or `corrector` (a [`crate::corrector::Corrector`], built with
+//!   the same calls upstream's makes: `insert_before`, `insert_after`,
+//!   `wrap`, `swap`, ...) when it inserts. The difference matters when
+//!   corrections are merged: two insertions at one position combine, while
+//!   two different replacements of one range clobber. Replacement text is
+//!   UTF-8, as upstream's buffer text is;
 //! - `global: true` for `add_global_offense` (begin = end = 0).
 //!
 //! A cop drops a second offense at a range it already reported, as
