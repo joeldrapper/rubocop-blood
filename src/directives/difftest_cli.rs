@@ -127,6 +127,7 @@ fn cli_differential() {
                 end: advance_chars(&src, begin, loc["length"].as_i64().unwrap_or(0)),
                 correctable: false,
                 edits: vec![],
+                ..Default::default()
             }
         };
         let raw: Vec<Offense> = rf["offenses"]

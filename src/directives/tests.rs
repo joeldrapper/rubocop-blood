@@ -89,6 +89,7 @@ fn offense(src: &str, cop: &str, line: usize) -> Offense {
         end: begin + 1,
         correctable: false,
         edits: vec![],
+        ..Default::default()
     }
 }
 

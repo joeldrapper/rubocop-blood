@@ -15,6 +15,7 @@ mod cli;
 mod cops;
 #[allow(dead_code, unused_imports)] // wired into the runner at integration
 mod directives;
+mod formatter;
 mod offense;
 mod source;
 

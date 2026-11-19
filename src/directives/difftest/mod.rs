@@ -300,6 +300,7 @@ fn differential() {
                         ),
                         correctable: false,
                         edits: vec![],
+                        ..Default::default()
                     })
                     .collect()
             })

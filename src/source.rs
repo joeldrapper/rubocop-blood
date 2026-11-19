@@ -1,25 +1,319 @@
-//! Source positions.
+//! Source files and positions.
 //!
-//! Everything inside the engine works in byte offsets into the file's source.
-//! RuboCop reports 1-based lines and 0-based *character* columns (Parser's
-//! convention), so conversion happens only at the reporting boundary, here.
+//! Everything inside the engine works in byte offsets into the file's raw
+//! bytes. RuboCop reports positions the way Parser's `Source::Buffer` sees
+//! the file: re-encoded to UTF-8 (see [`encodings`]), with every CRLF
+//! replaced by LF, 1-based lines and 0-based *character* columns. Conversion
+//! happens only at the reporting boundary, here.
+//!
+//! How upstream reads a file (`ProcessedSource.from_file`): `File.read(path,
+//! mode: 'rb')`, forced to UTF-8, then `Buffer#source=`. When that raises
+//! (an invalid byte sequence, an unknown encoding name in the magic comment,
+//! an unconvertible character) the file has no buffer and RuboCop reports
+//! only the error, as `Lint/Syntax` at 1:1 with no source line;
+//! [`SourceFile::encoding_error`] gives Ruby's message for it.
+//!
+//! Upstream quirks reproduced: a UTF-8 BOM is a character (columns on line
+//! 1 are one higher than the BOM-less file's); a CR not followed by LF is a
+//! character and does not end a line.
 
-/// Maps byte offsets to RuboCop's line / character-column convention.
-pub struct LineIndex<'a> {
-    src: &'a [u8],
-    /// Byte offset at which each line starts. `line_starts[0] == 0`.
-    line_starts: Vec<usize>,
+// Parts of the API are for modules integrated later (runner, directives).
+#![allow(dead_code)]
+
+pub mod encodings;
+
+use encodings::{Char, Encoding, Kind};
+use std::borrow::Cow;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// One file to inspect: its raw bytes and how upstream positions them.
+#[derive(PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub raw: Vec<u8>,
+    /// The encoding Parser decoded the file with (UTF-8 when there is no BOM
+    /// or magic comment).
+    encoding: Encoding,
+    /// Why Parser rejected the file, as Ruby's exception message.
+    encoding_error: Option<String>,
+    index: LineIndex,
 }
 
-impl<'a> LineIndex<'a> {
-    pub fn new(src: &'a [u8]) -> Self {
-        let mut line_starts = vec![0];
-        for (i, b) in src.iter().enumerate() {
-            if *b == b'\n' {
-                line_starts.push(i + 1);
+impl std::fmt::Debug for SourceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceFile")
+            .field("path", &self.path)
+            .field("bytes", &self.raw.len())
+            .field("encoding", &self.encoding.name)
+            .finish()
+    }
+}
+
+impl SourceFile {
+    pub fn read(path: &Path) -> io::Result<SourceFile> {
+        Ok(SourceFile::from_bytes(
+            path.to_path_buf(),
+            std::fs::read(path)?,
+        ))
+    }
+
+    pub fn from_bytes(path: PathBuf, raw: Vec<u8>) -> SourceFile {
+        let (encoding, encoding_error) = match encodings::recognize_encoding(&raw) {
+            Ok(Some(enc)) => (enc, enc.conversion_error(&raw)),
+            Ok(None) => (Encoding::UTF_8, Encoding::UTF_8.conversion_error(&raw)),
+            Err(unknown) => (Encoding::UTF_8, Some(unknown)),
+        };
+        let index = LineIndex::with_encoding(&raw, encoding);
+        SourceFile {
+            path,
+            raw,
+            encoding,
+            encoding_error,
+            index,
+        }
+    }
+
+    /// A source as Parser's buffer already holds it (`Buffer#source`):
+    /// UTF-8 text, or raw bytes when `binary`, with LF line endings, taken
+    /// as is (no BOM or magic comment detection, no encoding error).
+    pub fn from_decoded(path: PathBuf, text: Vec<u8>, binary: bool) -> SourceFile {
+        let encoding = if binary {
+            Encoding::BINARY
+        } else {
+            Encoding::UTF_8
+        };
+        let index = LineIndex::with_encoding(&text, encoding);
+        SourceFile {
+            path,
+            raw: text,
+            encoding,
+            encoding_error: None,
+            index,
+        }
+    }
+
+    pub fn line_index(&self) -> &LineIndex {
+        &self.index
+    }
+
+    /// The encoding Parser decodes the file with (`Encoding#name`).
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// The message of the exception Parser's `Buffer#source=` raises for
+    /// this file, if any, e.g. `invalid byte sequence in UTF-8` or
+    /// `unknown encoding name - foo`. Upstream reports it (capitalised, with
+    /// a period) as the file's only offense, `Lint/Syntax`.
+    pub fn encoding_error(&self) -> Option<&str> {
+        self.encoding_error.as_deref()
+    }
+
+    /// Byte range of the 0-based line `line0` as `Buffer#source_lines` has
+    /// it: Parser turns CRLF into LF, splits after each LF, then
+    /// `chomp!("\n")`s each line, which also removes one CR before the LF
+    /// (upstream quirk: "a\r\r\n" shows as "a") or ending the last line.
+    fn line_range(&self, line0: usize) -> Option<(usize, usize)> {
+        let start = *self.index.line_starts.get(line0)?;
+        let mut end = match self.index.line_starts.get(line0 + 1) {
+            Some(&next) => {
+                let mut e = next - 1;
+                if e > start && self.raw[e - 1] == b'\r' {
+                    e -= 1;
+                }
+                e
+            }
+            None => self.raw.len(),
+        };
+        if end > start && self.raw[end - 1] == b'\r' {
+            end -= 1;
+        }
+        Some((start, end))
+    }
+
+    /// The 0-based line `line0` as UTF-8 text, as upstream's
+    /// `Buffer#source_line` gives it: re-encoded, without the line break.
+    /// Empty when the line does not exist or the file has an encoding error
+    /// (upstream has no buffer then). Lines of binary files, which upstream
+    /// prints as raw bytes, come out lossily here; see [`Self::line_bytes`].
+    pub fn line_text(&self, line0: usize) -> Cow<'_, str> {
+        if self.encoding_error.is_some() {
+            return Cow::Borrowed("");
+        }
+        match self.line_range(line0) {
+            Some((b, e)) => self.decode(b, e),
+            None => Cow::Borrowed(""),
+        }
+    }
+
+    /// The bytes upstream writes when it prints line `line0`: the UTF-8
+    /// text of [`Self::line_text`], or the raw bytes for a binary file.
+    pub fn line_bytes(&self, line0: usize) -> Cow<'_, [u8]> {
+        if self.encoding.is_binary()
+            && self.encoding_error.is_none()
+            && let Some((b, e)) = self.line_range(line0)
+        {
+            return Cow::Borrowed(&self.raw[b..e]);
+        }
+        match self.line_text(line0) {
+            Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+            Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+        }
+    }
+
+    /// Number of lines as `Buffer#source_lines` counts them (a trailing
+    /// newline starts one more, empty, line).
+    pub fn line_count(&self) -> usize {
+        if self.raw.is_empty() {
+            return 0;
+        }
+        self.index.line_count()
+    }
+
+    /// The source of the byte range `begin..end` as upstream's
+    /// `Range#source` gives it: re-encoded to UTF-8, CRLF as LF.
+    pub fn text(&self, begin: usize, end: usize) -> Cow<'_, str> {
+        let decoded = self.decode(begin, end);
+        if !decoded.contains("\r\n") {
+            return decoded;
+        }
+        Cow::Owned(decoded.replace("\r\n", "\n"))
+    }
+
+    /// Byte offset of the 0-based character column `col` on line `line0`,
+    /// the inverse of [`LineIndex::line_col`]; clamped to the line's end.
+    pub fn byte_at(&self, line0: usize, col: usize) -> usize {
+        let Some(&start) = self.index.line_starts.get(line0) else {
+            return self.raw.len();
+        };
+        let end = self
+            .index
+            .line_starts
+            .get(line0 + 1)
+            .map_or(self.raw.len(), |&next| next - 1);
+        let mut i = start;
+        for _ in 0..col {
+            if i >= end {
+                break;
+            }
+            i += match self.encoding.kind {
+                Kind::Binary | Kind::SingleByte(_) | Kind::NoConverter => 1,
+                Kind::Utf8 => {
+                    1 + self.raw[i + 1..end]
+                        .iter()
+                        .take_while(|&&b| (b & 0xC0) == 0x80)
+                        .count()
+                }
+                Kind::MultiByte(_) | Kind::Unsupported => match self.encoding.char_at(&self.raw, i)
+                {
+                    Char::Ok { len, .. } => len,
+                    _ => 1,
+                },
+            };
+        }
+        i.min(end)
+    }
+
+    /// `raw[begin..end]` as UTF-8 (lossy where Ruby could not convert).
+    fn decode(&self, begin: usize, end: usize) -> Cow<'_, str> {
+        let bytes = &self.raw[begin..end];
+        match self.encoding.kind {
+            Kind::Utf8 | Kind::Binary | Kind::NoConverter | Kind::Unsupported => {
+                String::from_utf8_lossy(bytes)
+            }
+            Kind::SingleByte(_) | Kind::MultiByte(_) => {
+                if bytes.is_ascii() {
+                    return Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII"));
+                }
+                let mut out = String::with_capacity(bytes.len() * 2);
+                let mut i = begin;
+                while i < end {
+                    match self.encoding.char_at(&self.raw, i) {
+                        Char::Ok { len, cp } => {
+                            out.push(cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+                            i += len;
+                        }
+                        Char::Invalid { .. } | Char::Incomplete => {
+                            out.push('\u{FFFD}');
+                            i += 1;
+                        }
+                    }
+                }
+                Cow::Owned(out)
             }
         }
-        LineIndex { src, line_starts }
+    }
+}
+
+/// Maps byte offsets to RuboCop's line / character-column convention.
+///
+/// Built once per file; keeps the offset of every line start and of every
+/// byte that does not begin a character as upstream counts characters
+/// (continuation bytes of multi-byte characters, and the CR of each CRLF),
+/// so ASCII files with LF line endings cost one `Vec` of line starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineIndex {
+    /// Byte offset at which each line starts. `line_starts[0] == 0`.
+    line_starts: Vec<usize>,
+    /// Sorted byte offsets that are not characters of their own.
+    skips: Vec<u32>,
+    len: usize,
+}
+
+impl LineIndex {
+    /// A line index for UTF-8 (or unknown) bytes, counting characters as
+    /// UTF-8 lead bytes. [`SourceFile`] builds one for the file's encoding.
+    pub fn new(src: &[u8]) -> Self {
+        LineIndex::with_encoding(src, Encoding::UTF_8)
+    }
+
+    fn with_encoding(src: &[u8], encoding: Encoding) -> Self {
+        let mut line_starts = vec![0];
+        let mut skips = Vec::new();
+        let n = src.len();
+        let mut i = 0;
+        while i < n {
+            let b = src[i];
+            if b < 0x80 {
+                if b == b'\n' {
+                    line_starts.push(i + 1);
+                } else if b == b'\r' && src.get(i + 1) == Some(&b'\n') {
+                    skips.push(i as u32);
+                }
+                i += 1;
+                continue;
+            }
+            let len = match encoding.kind {
+                Kind::Binary | Kind::SingleByte(_) | Kind::NoConverter => 1,
+                // Count lead bytes, valid or not (an invalid file has no
+                // positions upstream except 1:1).
+                Kind::Utf8 => {
+                    if (b & 0xC0) == 0x80 {
+                        skips.push(i as u32);
+                    }
+                    1
+                }
+                Kind::MultiByte(_) | Kind::Unsupported => match encoding.char_at(src, i) {
+                    Char::Ok { len, .. } => len,
+                    Char::Invalid { .. } | Char::Incomplete => 1,
+                },
+            };
+            for k in 1..len {
+                // Line breaks are never trail bytes in the supported
+                // encodings, but stay safe for the heuristic ones.
+                if src[i + k] == b'\n' {
+                    break;
+                }
+                skips.push((i + k) as u32);
+            }
+            i += len;
+        }
+        LineIndex {
+            line_starts,
+            skips,
+            len: n,
+        }
     }
 
     /// 0-based line index containing `byte`.
@@ -30,40 +324,45 @@ impl<'a> LineIndex<'a> {
         }
     }
 
-    /// Byte offset where the 0-based line `line` starts.
-    pub fn line_start(&self, line: usize) -> usize {
-        self.line_starts[line]
+    /// Byte offset where the 0-based line `line0` starts.
+    pub fn line_start(&self, line0: usize) -> usize {
+        self.line_starts[line0]
+    }
+
+    /// Character offset of `byte` from the start of the file, as Parser's
+    /// `begin_pos` / `end_pos` (used for JSON `correction` edits).
+    pub fn char_offset(&self, byte: usize) -> usize {
+        let byte = byte.min(self.len);
+        byte - self.skips.partition_point(|&s| (s as usize) < byte)
     }
 
     /// (1-based line, 0-based character column) of a byte offset.
     pub fn line_col(&self, byte: usize) -> (usize, usize) {
         let line = self.line_of(byte);
-        let col = self.char_len(self.line_starts[line], byte);
+        let col = self.char_offset(byte) - self.char_offset(self.line_starts[line]);
         (line + 1, col)
     }
 
     /// Number of characters in the byte range `begin..end`, as RuboCop
-    /// counts them: Parser's source buffer replaces every CRLF with LF, so a
-    /// `\r` directly followed by `\n` is not a character.
+    /// counts them (a CR directly followed by LF is not a character).
     pub fn char_len(&self, begin: usize, end: usize) -> usize {
-        let crs = self.src[begin..end]
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| **b == b'\r' && self.src.get(begin + i + 1) == Some(&b'\n'))
-            .count();
-        char_count(&self.src[begin..end]) - crs
+        self.char_offset(end) - self.char_offset(begin)
     }
-}
 
-/// Counts UTF-8 characters (every byte that is not a continuation byte).
-/// Non-UTF-8 encodings are a milestone 1 concern.
-pub fn char_count(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+    /// Number of lines, as `Buffer#source_lines` counts them.
+    pub fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::LineIndex;
+    use super::{LineIndex, SourceFile};
+    use std::path::PathBuf;
+
+    fn file(raw: &[u8]) -> SourceFile {
+        SourceFile::from_bytes(PathBuf::from("t.rb"), raw.to_vec())
+    }
 
     #[test]
     fn columns_are_characters() {
@@ -82,5 +381,159 @@ mod tests {
         // Column of the position just before LF is the line length.
         assert_eq!(idx.line_col(6), (1, 5));
         assert_eq!(idx.line_col(7), (2, 0));
+        let f = file(src);
+        assert_eq!(f.line_text(0), "a = 1");
+        assert_eq!(f.text(0, 8), "a = 1\nb");
+    }
+
+    #[test]
+    fn lone_cr_is_a_character() {
+        let f = file(b"x = \"a\"\ry\n");
+        assert_eq!(f.line_index().line_col(8), (1, 8));
+        assert_eq!(f.line_text(0), "x = \"a\"\ry");
+        assert_eq!(f.line_count(), 2);
+        assert_eq!(f.line_text(1), "");
+    }
+
+    #[test]
+    fn bom_is_a_character() {
+        let f = file(b"\xEF\xBB\xBFx = 1\n");
+        assert_eq!(f.line_index().line_col(3), (1, 1));
+        assert_eq!(f.line_text(0), "\u{FEFF}x = 1");
+        assert_eq!(f.encoding_error(), None);
+    }
+
+    #[test]
+    fn latin1() {
+        let f = file(b"# encoding: iso-8859-1\nx = '\xE9'\n");
+        assert_eq!(f.encoding().name, "ISO-8859-1");
+        assert_eq!(f.line_text(1), "x = 'é'");
+        assert_eq!(f.line_index().line_col(f.raw.len() - 1), (2, 7));
+    }
+
+    #[test]
+    fn shift_jis() {
+        // 日本 is 93 FA 96 7B; 0x7B is '{' as a single byte.
+        let f = file(b"# encoding: shift_jis\nx = '\x93\xFA\x96\x7B'\n");
+        assert_eq!(f.encoding_error(), None);
+        assert_eq!(f.line_text(1), "x = '日本'");
+        let quote = f.raw.len() - 2;
+        assert_eq!(f.line_index().line_col(quote), (2, 7));
+        assert_eq!(f.byte_at(1, 7), quote);
+    }
+
+    #[test]
+    fn binary_counts_bytes() {
+        let f = file("# encoding: binary\nx = 'é'\n".as_bytes());
+        assert_eq!(f.line_index().line_col(f.raw.len() - 2), (2, 7));
+        assert_eq!(&*f.line_bytes(1), "x = 'é'".as_bytes());
+    }
+
+    #[test]
+    fn invalid_utf8() {
+        let f = file(b"x = \"\xff\"\n");
+        assert_eq!(f.encoding_error(), Some("invalid byte sequence in UTF-8"));
+        assert_eq!(f.line_text(0), "");
+        let f = file(b"# encoding: nope\nx = 1\n");
+        assert_eq!(f.encoding_error(), Some("unknown encoding name - nope"));
+    }
+
+    /// Differential check against upstream's ProcessedSource on the files
+    /// ruby/test_source_positions.rb writes. Needs Ruby with RuboCop:
+    /// `cargo test -- --ignored upstream_positions`.
+    #[test]
+    #[ignore]
+    fn upstream_positions() {
+        let dir = std::env::temp_dir().join(format!("rubocop-native-pos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/ruby/test_source_positions.rb");
+        let out = std::process::Command::new("ruby")
+            .arg(script)
+            .arg(&dir)
+            .output()
+            .expect("run ruby");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cases: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut failures = Vec::new();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let f = SourceFile::read(&dir.join(name)).unwrap();
+            if let Some(want) = case["error"].as_str() {
+                if f.encoding_error() != Some(want) {
+                    failures.push(format!(
+                        "{name}: error {:?}, want {want:?}",
+                        f.encoding_error()
+                    ));
+                }
+                continue;
+            }
+            if let Some(err) = f.encoding_error() {
+                failures.push(format!("{name}: unexpected error {err:?}"));
+                continue;
+            }
+            let lines = case["lines"].as_array().unwrap();
+            if lines.len() != f.line_count() {
+                failures.push(format!(
+                    "{name}: {} lines, want {}",
+                    f.line_count(),
+                    lines.len()
+                ));
+            }
+            for (i, want) in lines.iter().enumerate() {
+                let want: Vec<u8> = want
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.as_u64().unwrap() as u8)
+                    .collect();
+                let got = f.line_bytes(i);
+                if *got != *want {
+                    failures.push(format!(
+                        "{name}: line {i}: {:?}, want {:?}",
+                        String::from_utf8_lossy(&got),
+                        String::from_utf8_lossy(&want)
+                    ));
+                }
+            }
+            let idx = f.line_index();
+            let mut prev = 0;
+            for p in case["positions"].as_array().unwrap() {
+                let p: Vec<usize> = p
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as usize)
+                    .collect();
+                let (byte, line, col) = (p[0], p[1], p[2]);
+                if idx.line_col(byte) != (line, col) {
+                    failures.push(format!(
+                        "{name}: byte {byte}: {:?}, want {:?}",
+                        idx.line_col(byte),
+                        (line, col)
+                    ));
+                }
+                if f.byte_at(line - 1, col) != byte && !f.raw[prev..byte].ends_with(b"\r\n") {
+                    failures.push(format!("{name}: byte_at({line}, {col}) != {byte}"));
+                }
+                prev = byte;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn byte_at_inverts_line_col() {
+        let src = "aé\r\n日本x\n".as_bytes();
+        let f = file(src);
+        let idx = f.line_index();
+        for b in [0, 1, 3, 5, 8, 11, 12] {
+            let (l, c) = idx.line_col(b);
+            assert_eq!(f.byte_at(l - 1, c), b, "byte {b}");
+        }
     }
 }

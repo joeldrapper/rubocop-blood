@@ -576,6 +576,8 @@ impl<'a> Pass<'a> {
                 end: range.1,
                 correctable: edit.is_some(),
                 edits,
+                disabled,
+                ..Offense::default()
             },
             disabled,
         });

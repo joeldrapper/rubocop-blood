@@ -336,7 +336,9 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
             begin: u(&o["b"]),
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
+            correction_safe: o["safe"].as_bool().unwrap_or(true),
             edits,
+            ..Offense::default()
         },
     }
 }
