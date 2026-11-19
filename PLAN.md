@@ -69,7 +69,7 @@ Milestone 1 runs as parallel workers on disjoint modules (contract:
 | Step 2 (CLI): option parsing, help/version, exit codes | worker D | in progress |
 | Runner integration (all cops via bridge), bridge hardening (step 7) | lead | after A-D |
 | Step 6: differential harness + CI job | lead | after integration |
-| Lint/Syntax for TargetRubyVersion < 3.3: measure, propose to Joel | lead | open |
+| Lint/Syntax for TargetRubyVersion < 3.3 | decided (option A, DECISIONS.md); gate built in M3 | done |
 
 ## Risks
 

@@ -69,3 +69,13 @@ raw source bytes as a length-prefixed payload (no escaping, any encoding),
 config registered once per worker and referenced by id, byte offsets into the
 bytes as sent, edits as `[begin, end, replacement]`, errors as data. It may
 change freely until the end of milestone 1, then changes need Joel's sign-off.
+
+## 2026-11-19: Lint/Syntax for TargetRubyVersion below 3.3 (signed off by Joel, 2026-11-19)
+
+Option A from `docs/old-target-syntax.md`. A native version gate on Prism's
+AST decides which files are syntax errors for the target; those files, and
+files Prism rejects, are inspected by a Ruby worker, so Lint/Syntax output
+(and everything else upstream reports for them) is upstream's own. Zero
+divergences. Ruby starts only in projects that have such files; on the corpus
+at real targets that is none. The gate must flag exactly the files upstream
+flags on the corpus with the target forced to every version from 2.0 to 3.2.
