@@ -117,6 +117,14 @@ impl ConfigPlan {
         if !sel.bridge_only && !disable_uncorrectable {
             for n in &names {
                 if let Some(cop) = crate::cops::find(n) {
+                    // Corrections stay in the bridge until the port's are
+                    // verified (`NativeCop::native_autocorrect`).
+                    if sel.autocorrect.is_some()
+                        && super::correct::supports_autocorrect(n)
+                        && !crate::cops::native_autocorrect(cop)
+                    {
+                        continue;
+                    }
                     let cop_config = config.for_badge_owned(n);
                     if let Ok(c) = cop.configure(&cop_config, &config) {
                         native.insert(n.clone(), Arc::from(c));

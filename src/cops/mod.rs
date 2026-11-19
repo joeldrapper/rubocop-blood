@@ -197,6 +197,34 @@ pub trait NativeCop: Send + Sync {
         cop_config: &CopConfig,
         config: &Config,
     ) -> Result<Box<dyn ConfiguredCop>, String>;
+    /// Whether the cop's corrections run natively in `-a`/`-A` runs. Until
+    /// a port says so, a cop that supports autocorrect runs in the bridge
+    /// whenever the run autocorrects (it stays native otherwise): its
+    /// corrections must build the same corrector tree as upstream's
+    /// (`Offense::corrector`, or `edits` where upstream only replaces), and
+    /// flattened edits that rewrite to the same text are not enough, because
+    /// the team's merge decides clobbering on the tree. Return `true` once
+    /// `bench/difftest.rb --autocorrect a` and `--autocorrect A` show 0 diffs
+    /// with the cop native (`RUBOCOP_NATIVE_AUTOCORRECT=Dept/Name,...` or
+    /// `=all` forces native corrections for a trial run).
+    fn native_autocorrect(&self) -> bool {
+        false
+    }
+}
+
+/// Whether `cop` corrects natively in an autocorrecting run
+/// ([`NativeCop::native_autocorrect`], or `RUBOCOP_NATIVE_AUTOCORRECT`).
+pub fn native_autocorrect(cop: &dyn NativeCop) -> bool {
+    static FORCED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let forced = FORCED.get_or_init(|| {
+        std::env::var("RUBOCOP_NATIVE_AUTOCORRECT")
+            .ok()
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+    });
+    cop.native_autocorrect()
+        || forced
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|n| n == "all" || n == cop.name()))
 }
 
 /// A native cop with its configuration read, shared by the runner's threads.
