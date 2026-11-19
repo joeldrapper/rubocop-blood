@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 373 | 0 | 19 | 2 | 394 |
+| true | 369 | 0 | 23 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -60,19 +60,19 @@ Default-enabled first, then by cost.
 | Layout/HashAlignment | true | safe | 2930 | 0.54% | bridge |  |
 | Style/Semicolon | true | safe | 2892 | 0.54% | bridge |  |
 | Layout/BlockAlignment | true | safe | 2884 | 0.54% | bridge |  |
-| Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | bridge |  |
+| Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | ported | 0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses) |
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
 | Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
 | Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | bridge |  |
-| Lint/SelfAssignment | true |  | 2412 | 0.45% | bridge |  |
-| Lint/Debugger | true |  | 2402 | 0.45% | bridge |  |
+| Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
+| Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | bridge |  |
 | Style/HashSyntax | true | safe | 2348 | 0.44% | bridge |  |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | bridge |  |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | bridge |  |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | bridge |  |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
-| Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | bridge |  |
+| Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | bridge |  |
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | bridge |  |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | bridge |  |
