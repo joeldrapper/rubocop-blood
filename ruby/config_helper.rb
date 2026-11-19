@@ -1,0 +1,223 @@
+# frozen_string_literal: true
+
+# The parts of RuboCop's configuration loading that need Ruby, for
+# rubocop-native's Rust config resolution (src/config/helper.rs). The Rust
+# side starts this only when a configuration needs it: ERB with Ruby code in
+# it, `inherit_gem`, `require`, `plugins` (or `--require`/`--plugin`).
+#
+#   ruby ruby/config_helper.rb            # serve requests, one JSON line each
+#   ruby ruby/config_helper.rb --registry # print vendor/rubocop/registry.json
+#
+# Requests are JSON lines on stdin; each gets one JSON line on stdout:
+# `{"ok":true,...}` or `{"ok":false,"error":{"class":...,"message":...}}`.
+# Everything RuboCop writes to $stderr/$stdout during a request is captured
+# and returned in "stderr"/"stdout", so the Rust side can print it in order.
+#
+# Requests that can change RuboCop's global state (plugins, requires) return
+# that state afterwards, so the Rust side can mirror it: the default
+# configuration (plugins merge their defaults into it), the cop registry and
+# the obsoletion rule files. Values are encoded as ruby/dump_config.rb
+# encodes them, except that every hash is `{"!h": [[key, value], ...]}`.
+
+PROTO_IN = $stdin.dup
+PROTO_OUT = $stdout.dup
+PROTO_OUT.sync = true
+$stdin.reopen(File::NULL)
+
+require 'json'
+require 'stringio'
+require 'rubocop'
+
+module RuboCopNativeConfigHelper
+  module_function
+
+  def encode(value)
+    case value
+    when Hash
+      if value.keys.all?(String)
+        value.to_h { |k, v| [k, encode(v)] }
+      else
+        { '!hash' => value.map { |k, v| [encode(k), encode(v)] } }
+      end
+    when Array then value.map { |v| encode(v) }
+    when Symbol then { '!sym' => value.to_s }
+    when Regexp then { '!regexp' => value.source, 'options' => value.options }
+    when Float then value.finite? ? value : { '!float' => value.to_s }
+    when String, Integer, true, false, nil then value
+    else raise "can't encode #{value.class} in config: #{value.inspect}"
+    end
+  end
+
+  # The encoding above, but with every hash as `{"!h": [[key, value], ...]}`
+  # so that key order survives any JSON parser.
+  def encode_ordered(value)
+    case value
+    when Hash then { '!h' => value.map { |k, v| [encode_ordered(k), encode_ordered(v)] } }
+    when Array then value.map { |v| encode_ordered(v) }
+    else encode(value)
+    end
+  end
+
+  def cop_meta(name, klass)
+    entry = { 'name' => name }
+    return entry unless klass
+
+    min = klass.instance_variable_get(:@minimum_target_ruby_version)
+    max = klass.instance_variable_get(:@maximum_target_ruby_version)
+    entry['min_ruby'] = min if min
+    entry['max_ruby'] = max if max
+    entry['gems'] = klass.gem_requirements.transform_values(&:as_list) unless klass.gem_requirements.empty?
+    if klass.respond_to?(:minimum_target_rails_version)
+      rails = klass.instance_variable_get(:@minimum_target_rails_version)
+      entry['min_rails'] = rails if rails
+    end
+    entry
+  end
+
+  # The registry in order. A cop registered for lazy loading is not loaded
+  # here (loading it early can fail where upstream would not, e.g. a plugin
+  # cop whose mixin comes from a plugin loaded later); it is marked `lazy`
+  # and its class is looked at only when asked for (`cop_meta`).
+  def registry
+    reg = RuboCop::Cop::Registry.global
+    names = reg.names
+    by_badge = reg.instance_variable_get(:@cops_by_badge)
+    cops = names.map do |name|
+      cop = by_badge && by_badge[RuboCop::Cop::Badge.parse(name)]
+      if cop.is_a?(String)
+        { 'name' => name, 'lazy' => true }
+      else
+        cop_meta(name, cop.is_a?(Class) ? cop : reg.find_by_cop_name(name))
+      end
+    end
+    { 'departments' => reg.departments.map(&:to_s), 'cops' => cops }
+  end
+
+  def state
+    {
+      'default_config' => encode_ordered(RuboCop::ConfigLoader.default_configuration.to_h),
+      'registry' => registry,
+      'obsoletion_files' => RuboCop::ConfigObsoletion.files.map(&:to_s),
+      'loaded_plugins' => RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+    }
+  end
+
+  # What `Plugin.integrate_plugins` reads from the configuration it is given.
+  TargetRubyOnly = Struct.new(:target_ruby_version)
+
+  def handle(req)
+    case req['op']
+    when 'init'
+      loader = RuboCop::ConfigLoader
+      loader.debug = req['debug']
+      loader.ignore_parent_exclusion = req['ignore_parent_exclusion']
+      loader.ignore_unrecognized_cops = req['ignore_unrecognized_cops']
+      loader.disable_pending_cops = req['disable_pending_cops']
+      loader.enable_pending_cops = req['enable_pending_cops']
+      loader.enabled_by_default = req['enabled_by_default']
+      loader.disabled_by_default = req['disabled_by_default']
+      loader.preview = req['preview']
+      {}
+    when 'erb'
+      text = Dir.chdir(File.dirname(req['path'])) { ERB.new(req['text']).result }
+      { 'text' => text }
+    when 'gem_path'
+      { 'path' => gem_path(req['gem']) }
+    when 'plugins'
+      config = TargetRubyOnly.new(req['target_ruby_version'])
+      plugins = Array(req['plugins']) - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+      unless plugins.empty?
+        loaded = RuboCop::Plugin.integrate_plugins(config, plugins)
+        RuboCop::ConfigLoader.add_loaded_plugins(loaded)
+      end
+      state
+    when 'require'
+      feature = req['feature']
+      if RuboCop::Plugin.plugin_capable?(feature)
+        warn Rainbow(<<~MESSAGE).yellow
+          #{feature} extension supports plugin, specify `plugins: #{feature}` instead of `require: #{feature}` in #{req['path']}.
+          For more information, see https://docs.rubocop.org/rubocop/plugin_migration_guide.html.
+        MESSAGE
+        config = TargetRubyOnly.new(req['target_ruby_version'])
+        plugins = [feature] - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+        unless plugins.empty?
+          loaded = RuboCop::Plugin.integrate_plugins(config, plugins)
+          RuboCop::ConfigLoader.add_loaded_plugins(loaded)
+        end
+      else
+        RuboCop::FeatureLoader.load(config_directory_path: req['config_dir'], feature: feature)
+      end
+      state
+    when 'cli_require'
+      # Options#require_feature
+      file = req['feature']
+      if RuboCop::Plugin.plugin_capable?(file)
+        warn Rainbow(<<~MESSAGE).yellow
+          #{file} gem supports plugin, use `--plugin` instead of `--require`.
+        MESSAGE
+        RuboCop::ConfigLoaderResolver.new.resolve_plugins(RuboCop::Config.new, file)
+      else
+        require file
+      end
+      state
+    when 'cli_plugin'
+      RuboCop::ConfigLoaderResolver.new.resolve_plugins(RuboCop::Config.new, req['feature'])
+      state
+    when 'state'
+      state
+    when 'cop_meta'
+      reg = RuboCop::Cop::Registry.global
+      { 'cops' => req['names'].map { |n| cop_meta(n, (reg.find_by_cop_name(n) rescue nil)) } }
+    else
+      raise ArgumentError, "unknown op #{req['op'].inspect}"
+    end
+  end
+
+  # ConfigLoaderResolver#gem_config_path, without the relative config path.
+  def gem_path(gem_name)
+    if defined?(Bundler)
+      begin
+        gem = Bundler.load.specs[gem_name].first
+        gem_path = gem.full_gem_path if gem
+      rescue StandardError
+        # As upstream: no usable Gemfile.
+      end
+    end
+
+    gem_path || Gem::Specification.find_by_name(gem_name).gem_dir
+  rescue Gem::LoadError => e
+    raise Gem::LoadError, "Unable to find gem #{gem_name}; is the gem installed? #{e}"
+  end
+
+  def serve
+    while (line = PROTO_IN.gets)
+      req = JSON.parse(line)
+      err = StringIO.new
+      out = StringIO.new
+      saved_err = $stderr
+      saved_out = $stdout
+      $stderr = err
+      $stdout = out
+      begin
+        resp = { 'ok' => true }.merge(handle(req))
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        resp = { 'ok' => false, 'error' => { 'class' => e.class.name, 'message' => e.message } }
+      ensure
+        $stderr = saved_err
+        $stdout = saved_out
+      end
+      resp['stderr'] = err.string
+      resp['stdout'] = out.string
+      PROTO_OUT.write(JSON.generate(resp))
+      PROTO_OUT.write("\n")
+    end
+  end
+end
+
+if ARGV.first == '--registry'
+  RuboCop::Cop::Registry.global.send(:load_all_lazy_cops)
+  PROTO_OUT.write(JSON.pretty_generate(RuboCopNativeConfigHelper.registry))
+  PROTO_OUT.write("\n")
+else
+  RuboCopNativeConfigHelper.serve
+end

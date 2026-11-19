@@ -11,6 +11,7 @@
 //!       Run one cop through the Ruby bridge; print RuboCop-style JSON on stdout.
 
 mod bridge;
+mod config;
 mod cops;
 mod offense;
 mod source;
