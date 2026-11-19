@@ -54,3 +54,8 @@ were fixed or reproduced instead.
   so `AlignmentCorrector`'s document-comment guard never sees the whole
   comment, and an indenting correction moves `=begin` off column 0 (the
   comment stops being one). The native cop makes the same edits.
+- **Layout/DotPosition leaves a blank line for a lone `&.`.**
+  `removed_dot_range` removes the operator's whole line only when the
+  stripped line is `'.'`, so moving a `&.` that sits alone on its line
+  removes just the `&.` and leaves its indentation and newline behind.
+  The native cop makes the same edit.
