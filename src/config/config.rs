@@ -776,17 +776,18 @@ impl Config {
             .unwrap_or(5.0)
     }
 
-    /// `ConfigLoader.loaded_features` and plugin names, as the bridge
-    /// worker requires them.
+    /// `ConfigLoader.loaded_features`, resolved as `FeatureLoader` resolves
+    /// them, for the bridge worker to require.
     pub fn requires(&self) -> Vec<String> {
-        let g = self.ctx.globals();
-        let mut out: Vec<String> = vec![];
-        for f in g.loaded_features.iter().chain(g.loaded_plugins.iter()) {
-            if !out.contains(f) {
-                out.push(f.clone());
-            }
-        }
-        out
+        self.ctx.globals().feature_targets.clone()
+    }
+
+    /// `ConfigLoader.loaded_plugins` (their names), for the bridge worker to
+    /// integrate as `Plugin.integrate_plugins` does: their cops register
+    /// and their defaults join `ConfigLoader.default_configuration`, which
+    /// cops read through `default_cop_config`.
+    pub fn plugins(&self) -> Vec<String> {
+        self.ctx.globals().loaded_plugins.clone()
     }
 }
 

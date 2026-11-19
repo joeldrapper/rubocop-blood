@@ -740,8 +740,17 @@ impl Loader<'_> {
         let features = self.resolve_requires(&path, &mut hash)?;
         {
             let mut g = ctx.globals.write().unwrap();
+            let config_dir = pathutil::dirname(&path);
             for f in features {
                 let s = f.to_s();
+                let target = if s.starts_with('.') {
+                    pathutil::join(&config_dir, &s)
+                } else {
+                    s.clone()
+                };
+                if !g.feature_targets.contains(&target) {
+                    g.feature_targets.push(target);
+                }
                 if !g.loaded_features.contains(&s) {
                     g.loaded_features.push(s);
                 }

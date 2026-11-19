@@ -152,6 +152,8 @@ impl Config {
         }
         out.push_str("},\"requires\":");
         write_strings(&mut out, &self.requires());
+        out.push_str(",\"plugins\":");
+        write_strings(&mut out, &self.plugins());
         out.push_str(",\"enabled_cops\":");
         write_strings(&mut out, &self.enabled_cops(&RegistryOptions::default()));
         out.push_str(",\"config\":");

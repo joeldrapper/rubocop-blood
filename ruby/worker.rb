@@ -119,7 +119,7 @@ module RuboCopNativeWorker
 
     def initialize(doc)
       pinned = doc.fetch('pinned')
-      (doc['requires'] || []).each { |feature| require feature }
+      (doc['requires'] || []).each { |feature| require_feature(feature) }
       integrate_plugins(doc['plugins'])
       hash = ConfigCodec.decode(doc.fetch('config'))
       @config = RuboCop::Config.new(hash, doc['loaded_path'])
@@ -132,6 +132,17 @@ module RuboCopNativeWorker
         badge.department != :Test && !@config.missing_default_config_for?(badge)
       end
       @cop_sets = {}
+    end
+
+    # `FeatureLoader#load` for a feature the client already resolved
+    # (relative ones are joined to their config's directory): `a-b` falls
+    # back to `a/b`.
+    def require_feature(feature)
+      require feature
+    rescue LoadError => e
+      raise if e.path != feature || feature.start_with?('/')
+
+      require feature.tr('-', '/')
     end
 
     def cop_set(id) = @cop_sets.fetch(id) { raise ProtocolError, "unknown cop set #{id}" }

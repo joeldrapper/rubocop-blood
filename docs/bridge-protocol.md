@@ -102,8 +102,13 @@ resolution will produce the same shape.
   lockfile's gem versions (`requires_gem`, `Lint/NameTypo`), the Rails version.
   The worker installs these on the `Config` and never looks for `.rubocop.yml`,
   `.ruby-version`, `Gemfile.lock` or gemspecs.
-- `requires`: features/plugins to `require` so their cops register (their
-  defaults are already merged into `config`).
+- `requires`: features to `require` (`ConfigLoader.loaded_features`), a
+  relative one (`./x`, `../x`) already joined to its config file's directory
+  as `FeatureLoader` does; `a-b` falls back to `a/b`.
+- `plugins`: plugin names (`ConfigLoader.loaded_plugins`), integrated with
+  `Plugin.integrate_plugins` so their cops register and their defaults join
+  `ConfigLoader.default_configuration`, which cops read through
+  `default_cop_config` (their settings are already merged into `config`).
 - `enabled_cops`: what a plain `rubocop` run would mobilise
   (`Registry#enabled`). The client uses it for `--cop @enabled`; the worker
   ignores it.
