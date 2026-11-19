@@ -466,13 +466,17 @@ module RuboCopNativeWorker
       correcting, others = cops.partition do |cop|
         cop.autocorrect? || cop.skipped_unsafe_correction_with_disable_uncorrectable?
       end
-      report = commissioner(correcting, cop_set).investigate(ps) unless correcting.empty?
-      corrected = report && cop_set.autocorrect? && !ps.parser_error &&
+      report = if correcting.empty?
+                 RuboCop::Cop::Commissioner::InvestigationReport.new(ps, [], [])
+               else
+                 commissioner(correcting, cop_set).investigate(ps)
+               end
+      corrected = cop_set.autocorrect? && !ps.parser_error &&
                   report.cop_reports.any? { |r| r.corrector && !r.corrector.empty? }
       return [report, false] if corrected || (skip_others && ps.valid_syntax?)
 
       rest = commissioner(others, cop_set).investigate(ps)
-      [report ? report.merge(rest) : rest, true]
+      [report.merge(rest), true]
     end
 
     def commissioner(cops, cop_set)

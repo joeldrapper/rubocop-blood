@@ -1,6 +1,6 @@
 # Plan
 
-Current milestone: **2 (Rust autocorrect) and 3 (native default cops), starting.** Milestone 0 merged (PR #1); milestone 1 merged (PRs #2-#4). RuboCop
+Current milestone: **3 (native default cops).** Milestone 0 merged (PR #1); milestone 1 merged (PRs #2-#4); milestone 2 (Rust autocorrect) done in PR #9. RuboCop
 1.92.3 is pinned and N = 20 is set (both signed off 2026-11-19).
 
 ## Decisions needed from Joel
@@ -14,7 +14,7 @@ None.
 | Every default-enabled cop native and verified | 0 of 394 verified; 1 ported with zero diffs (Style/StringLiterals) |
 | No Ruby process with default config | CLI in place; Ruby still starts (one native cop, and Lint/Syntax is always on) |
 | Cold runs ≥ 20× faster on the benchmark corpus (≤ 5.4 s vs 109.0 s) | spike projection 30-70× |
-| Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes) and on the spec corpus (4 suites); autocorrect not built |
+| Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes) and on the spec corpus (4 suites); autocorrect `-a` and `-A`: 0 diffs on the same corpus and spec suites (offenses, output, every corrected file byte for byte) |
 
 ## Milestone 0: spike (done)
 
@@ -52,7 +52,7 @@ upstream measured in the same session):
 | sinatra | 4.00 s | 3.99 s | 3.20 s | 93% |
 | total | 80.7 s | 73.3 s | 70.2 s | |
 
-The first worker is ready after ~0.45 s. Not supported yet: autocorrect,
+The first worker is ready after ~0.45 s. Not supported yet (milestone 2 added autocorrect, below):
 the result cache (cache flags are accepted and ignored), `--auto-gen-config`,
 `--show-cops`/`--show-docs-url`, `--explain`, server, LSP and MCP modes,
 extension versions in `-V`.
@@ -87,6 +87,26 @@ Serialised (shared infrastructure), in this order; reviewer on each:
 Milestone 3 ports can start as soon as step 6 works, highest cost first
 (`COPS.md`).
 
+## Milestone 2: Rust-owned autocorrect (done, PR #9)
+
+`-a`, `-A`, `-x` and `--stdin` with autocorrect. Rust owns the single
+corrector (`src/corrector.rs`, a port of Parser's `TreeRewriter` with
+RuboCop's `Corrector` policy, checked against upstream's on 1,200 random
+call/merge cases), collation in team order with
+`autocorrect_incompatible_with`, the iterate-until-stable loop (infinite
+loop detection, 200 iterations), `Lint/RedundantCopDisableDirective`
+corrections, and writing files. Workers return each cop's corrector as an
+action tree (bridge protocol v1) and never apply it. Native cops return
+`edits` (replacements) or an `Offense::corrector`; `src/cops/mod.rs`
+describes both.
+
+Results (`bench/difftest.rb --autocorrect a|A`: offenses, progress output,
+exit status and every corrected file byte for byte): **0 diffs** for `-a`
+and `-A` on rails, mastodon, rubocop-rspec, sinatra and discourse (own and
+default config, bridge-only and native; 15,821 files corrected under `-a`,
+16,512 under `-A`) and on the 4 spec suites (47,003 files; 16,063 corrected
+under `-a`, 22,420 under `-A`). CI runs `-A` on sinatra.
+
 ## Open tasks
 
 Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
@@ -94,7 +114,8 @@ Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
 
 | Task | Owner | Status |
 |---|---|---|
-| Milestone 2: single corrector + iterate-until-stable loop, `-a`/`-A` byte-identical | unassigned | next |
+| Milestone 2: single corrector + iterate-until-stable loop, `-a`/`-A` byte-identical | M2 thread | done (PR #9) |
+| M2 follow-ups: `--diff` (needs `UnifiedDiff`), native todo comments for `--disable-uncorrectable` (until then every cop runs in the bridge under it), Markdown (rubocop-md) autocorrect untested | unassigned | open |
 | Milestone 3: port default cops, costliest first (`COPS.md`). Every core cop has a stub file `src/cops/<dept>_<cop>.rs` already registered; a port edits only that file (claim it with `Status::Porting`), never `mod.rs` or `COPS.md` (see `src/cops/mod.rs`) | porting threads | next |
 | M3 shared helper: Parser-compatible token stream on Prism (needed by ExtraSpacing, SpaceAroundOperators and most Layout cops) | unassigned | next, before token-based ports |
 | M3: native Lint/Syntax + old-target version gate (DECISIONS.md option A) | unassigned | needed for "no Ruby with default config" |
