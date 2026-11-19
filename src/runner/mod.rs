@@ -731,7 +731,13 @@ fn execute_runner(
         for e in &errors {
             eprint_str(&format!("{}\n", cli::paint_red(color, e)));
         }
-        let verbose = commands::verbose_version(&ctx.store, pwd_config);
+        // `ExecuteRunner#display_error_summary` calls `Version.verbose`
+        // without an env, so the target Ruby is `TargetRuby.new(Config.new)`:
+        // the default configuration in the working directory (a
+        // `.ruby-version` counts, `AllCops: TargetRubyVersion` doesn't).
+        let default_config = ctx.store.default_config().ok();
+        let verbose =
+            commands::verbose_version(&ctx.store, default_config.as_ref().unwrap_or(pwd_config));
         eprint_str(&format!(
             "{}\n",
             cli::paint_yellow(
