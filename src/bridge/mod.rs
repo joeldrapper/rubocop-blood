@@ -27,9 +27,9 @@ pub mod pool;
 mod protocol;
 mod worker;
 
-use crate::Args;
 use crate::offense::{Edit, Offense, Severity, sort};
 use crate::source::LineIndex;
+use crate::spike::Args;
 use protocol::SourceFraming;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ pub fn spike_bridge(args: &Args) {
             .collect();
         let stdout = std::io::stdout().lock();
         let mut w = std::io::BufWriter::new(stdout);
-        serde_json::to_writer(&mut w, &crate::files_json(results)).expect("write stdout");
+        serde_json::to_writer(&mut w, &crate::spike::files_json(results)).expect("write stdout");
         std::io::Write::write_all(&mut w, b"\n").expect("write stdout");
     }
     let output_time = tw.elapsed();

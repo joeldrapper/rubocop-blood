@@ -402,6 +402,37 @@ impl Config {
             .collect()
     }
 
+    /// The global cop registry (plugins loaded so far included).
+    pub fn registry(&self) -> Arc<super::registry::Registry> {
+        self.ctx.globals().registry.clone()
+    }
+
+    /// The global cop registry's names, in registration order (plugins
+    /// loaded so far included).
+    pub fn registry_names(&self) -> Vec<String> {
+        self.ctx
+            .globals()
+            .registry
+            .names()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `ConfigLoader.default_configuration[cop]['Preview']['Enabled'] == false`.
+    pub fn default_preview_disabled(&self, cop: &str) -> bool {
+        let g = self.ctx.globals();
+        let Some(d) = g.default_config.as_ref() else {
+            return false;
+        };
+        match hget(d, cop) {
+            Some(Value::Hash(c)) => match hget(c, "Preview") {
+                Some(Value::Hash(p)) => hget(p, "Enabled") == Some(&Value::Bool(false)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// `Config#preview?`.
     pub fn preview(&self, option: Option<bool>) -> bool {
         match option {

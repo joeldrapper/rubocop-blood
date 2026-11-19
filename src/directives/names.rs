@@ -159,6 +159,12 @@ pub fn find_similar_name(target: &str, names: &[&str]) -> Option<String> {
     spell_correct(target, &dictionary).into_iter().next()
 }
 
+/// `NameSimilarity.find_similar_names`: every correction, best first.
+pub fn find_similar_names(target: &str, names: &[&str]) -> Vec<String> {
+    let dictionary: Vec<&str> = names.iter().copied().filter(|n| *n != target).collect();
+    spell_correct(target, &dictionary)
+}
+
 fn normalize(s: &str) -> Vec<char> {
     s.to_lowercase().chars().filter(|&c| c != '@').collect()
 }

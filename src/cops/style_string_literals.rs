@@ -96,6 +96,45 @@ impl Config {
     }
 }
 
+/// The native-cop hook ([`super::NativeCop`]).
+pub struct StringLiterals;
+
+impl super::NativeCop for StringLiterals {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        cop_config: &crate::config::CopConfig,
+        _config: &crate::config::Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let mut cfg = Config::default();
+        match cop_config.get("EnforcedStyle") {
+            None => {}
+            Some(v) => {
+                cfg.style = match v.as_str() {
+                    Some("single_quotes") => EnforcedStyle::SingleQuotes,
+                    Some("double_quotes") => EnforcedStyle::DoubleQuotes,
+                    _ => return Err(format!("unsupported EnforcedStyle {}", v.to_s())),
+                }
+            }
+        }
+        // Upstream tests truthiness (`cop_config['ConsistentQuotesInMultiline']`).
+        cfg.consistent_quotes_in_multiline = cop_config
+            .get("ConsistentQuotesInMultiline")
+            .is_some_and(|v| v.truthy());
+        // `Severity` and `AutoCorrect` are applied by the runner.
+        Ok(Box::new(cfg))
+    }
+}
+
+impl super::ConfiguredCop for Config {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        check(&file.source.raw, &file.parse.node(), self)
+    }
+}
+
 /// Runs the cop over one parsed file.
 pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {

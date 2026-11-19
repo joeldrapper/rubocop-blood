@@ -41,6 +41,7 @@ pub struct CopSet {
 pub struct BridgeOffense {
     pub offense: Offense,
     /// Whether the cop considers its correction safe (`None`: no correction).
+    #[allow(dead_code)] // for the corrector (milestone 2)
     pub safe: Option<bool>,
 }
 
@@ -139,6 +140,7 @@ impl Pool {
         })
     }
 
+    #[allow(dead_code)]
     pub fn started(&self) -> bool {
         self.stats.workers_started.load(Ordering::Relaxed) > 0
     }
@@ -397,7 +399,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         } as u32)
     }
     let s = s.as_bytes();
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
@@ -417,21 +419,6 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edit_bytes_prefers_exact_base64_bytes() {
-        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
-        assert_eq!(edit_bytes(&e), vec![0xff]);
-        let e = serde_json::json!([0, 1, "ok"]);
-        assert_eq!(edit_bytes(&e), b"ok".to_vec());
-        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
-        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
-    }
-}
-
 fn diagnostic(e: &Value) -> Diagnostic {
     let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
     Diagnostic {
@@ -449,5 +436,20 @@ fn diagnostic(e: &Value) -> Diagnostic {
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_bytes_prefers_exact_base64_bytes() {
+        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
+        assert_eq!(edit_bytes(&e), vec![0xff]);
+        let e = serde_json::json!([0, 1, "ok"]);
+        assert_eq!(edit_bytes(&e), b"ok".to_vec());
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
     }
 }

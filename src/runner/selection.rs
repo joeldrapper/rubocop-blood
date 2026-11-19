@@ -1,0 +1,267 @@
+//! Which cops run, per configuration and per file, as upstream's
+//! `Runner#mobilized_cop_classes`, `Registry#enabled` and
+//! `Team#roundup_relevant_cops` decide; and the adapters the directive
+//! machinery needs (`CopRegistry`, `DirectiveConfig`).
+
+use crate::bridge::pool::{ConfigDoc, CopSet};
+use crate::config::value::hget;
+use crate::config::{Config, CopConfig, RegistryOptions, Value};
+use crate::cops::ConfiguredCop;
+use crate::directives::{CopIndex, DirectiveConfig};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const REDUNDANT_DIRECTIVE_COP: &str = "Lint/RedundantCopDisableDirective";
+
+/// The run options that select cops (qualified `--only`/`--except`).
+#[derive(Clone, Debug, Default)]
+pub struct Selection {
+    pub registry: RegistryOptions,
+    pub except: Option<Vec<String>>,
+    pub only_guide_cops: bool,
+    /// `RUBOCOP_NATIVE_BRIDGE_ONLY=1`.
+    pub bridge_only: bool,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `Badge#match_name?`.
+fn match_name(cop: &str, names: &[String]) -> bool {
+    let dept = cop.rfind('/').map(|i| &cop[..i]);
+    names.iter().any(|n| n == cop || Some(n.as_str()) == dept)
+}
+
+/// Everything about one resolved configuration that is the same for every
+/// file it applies to.
+pub struct ConfigPlan {
+    pub config: Arc<Config>,
+    /// `mobilized_cop_classes(config)`: registry order.
+    pub mobilized: Vec<String>,
+    /// The team: mobilized cops that are enabled.
+    pub enabled: Vec<String>,
+    enabled_set: HashSet<String>,
+    /// `Registry#disabled_names` of the mobilized registry.
+    pub disabled_names: Vec<String>,
+    /// Native cops (mobilized, configured for this config).
+    native: HashMap<String, Arc<dyn ConfiguredCop>>,
+    /// The `for_badge` configuration of every cop Rust reports for.
+    badge_configs: Mutex<HashMap<String, Arc<CopConfig>>>,
+    doc: OnceLock<ConfigDoc>,
+    sets: Mutex<HashMap<Vec<String>, CopSet>>,
+    pub index: Arc<CopIndex>,
+}
+
+impl ConfigPlan {
+    pub fn new(config: Arc<Config>, sel: &Selection, index: Arc<CopIndex>) -> ConfigPlan {
+        let style_guide_only = sel.only_guide_cops
+            || config
+                .all_cops("StyleGuideCopsOnly")
+                .is_some_and(Value::truthy);
+        let names: Vec<String> = config
+            .registry_names()
+            .into_iter()
+            .filter(|n| {
+                if n.starts_with("Test/") {
+                    return false;
+                }
+                if sel.except.as_ref().is_some_and(|e| match_name(n, e)) {
+                    return false;
+                }
+                if config.missing_default_config_for(n) {
+                    return false;
+                }
+                match &sel.registry.only {
+                    Some(only) => match_name(n, only),
+                    None => {
+                        !style_guide_only
+                            || config
+                                .for_cop(n)
+                                .and_then(|c| c.get("StyleGuide"))
+                                .is_some_and(Value::truthy)
+                    }
+                }
+            })
+            .collect();
+        let mut enabled = vec![];
+        let mut disabled_names = vec![];
+        for n in &names {
+            if config.cop_enabled(n, &sel.registry) {
+                enabled.push(n.clone());
+            } else {
+                disabled_names.push(n.clone());
+            }
+        }
+        let mut native = HashMap::new();
+        if !sel.bridge_only {
+            for n in &names {
+                if let Some(cop) = crate::cops::find(n) {
+                    let cop_config = config.for_badge_owned(n);
+                    if let Ok(c) = cop.configure(&cop_config, &config) {
+                        native.insert(n.clone(), Arc::from(c));
+                    }
+                }
+            }
+        }
+        ConfigPlan {
+            enabled_set: enabled.iter().cloned().collect(),
+            mobilized: names,
+            enabled,
+            disabled_names,
+            native,
+            config,
+            badge_configs: Mutex::new(HashMap::new()),
+            doc: OnceLock::new(),
+            sets: Mutex::new(HashMap::new()),
+            index,
+        }
+    }
+
+    pub fn native(&self, cop: &str) -> Option<&Arc<dyn ConfiguredCop>> {
+        self.native.get(cop)
+    }
+
+    /// Opted-in cops (`# rubocop:enable` of a cop the config disables) that
+    /// the team picks up from its standby registry, in registry order.
+    pub fn standby_opt_ins(&self, opt_in: &HashSet<String>) -> Vec<String> {
+        if opt_in.is_empty() {
+            return vec![];
+        }
+        self.mobilized
+            .iter()
+            .filter(|n| opt_in.contains(*n) && !self.enabled_set.contains(*n))
+            .cloned()
+            .collect()
+    }
+
+    pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
+        let mut m = self.badge_configs.lock().unwrap();
+        m.entry(cop.to_string())
+            .or_insert_with(|| Arc::new(self.config.for_badge_owned(cop)))
+            .clone()
+    }
+
+    pub fn doc(&self) -> &ConfigDoc {
+        self.doc.get_or_init(|| ConfigDoc {
+            id: next_id(),
+            bytes: Arc::new(self.config.bridge_document()),
+        })
+    }
+
+    pub fn cop_set(&self, names: Vec<String>) -> CopSet {
+        let mut m = self.sets.lock().unwrap();
+        m.entry(names.clone())
+            .or_insert_with(|| CopSet {
+                id: next_id(),
+                names: Arc::new(names),
+            })
+            .clone()
+    }
+}
+
+/// Per-config plans, keyed by the config's identity (upstream's
+/// `compare_by_identity` caches).
+#[derive(Default)]
+pub struct Plans {
+    plans: Mutex<Vec<(Arc<Config>, Arc<ConfigPlan>)>>,
+    indexes: Mutex<Vec<(usize, Arc<CopIndex>)>>,
+}
+
+impl Plans {
+    pub fn get(&self, config: &Arc<Config>, sel: &Selection) -> Arc<ConfigPlan> {
+        if let Some((_, p)) = self
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(c, _)| Arc::ptr_eq(c, config))
+        {
+            return p.clone();
+        }
+        let index = self.index(config);
+        let plan = Arc::new(ConfigPlan::new(config.clone(), sel, index));
+        let mut plans = self.plans.lock().unwrap();
+        if let Some((_, p)) = plans.iter().find(|(c, _)| Arc::ptr_eq(c, config)) {
+            return p.clone();
+        }
+        plans.push((config.clone(), plan.clone()));
+        plan
+    }
+
+    /// The global registry as a `CopRegistry` (it grows when a nested
+    /// configuration loads a plugin).
+    pub fn index(&self, config: &Config) -> Arc<CopIndex> {
+        let names = config.registry_names();
+        let mut ix = self.indexes.lock().unwrap();
+        if let Some((_, i)) = ix.iter().find(|(n, _)| *n == names.len()) {
+            return i.clone();
+        }
+        let i = Arc::new(CopIndex::new(names.iter().cloned()));
+        ix.push((names.len(), i.clone()));
+        i
+    }
+}
+
+/// The run's view of one file's configuration, for directives.
+pub struct FileDirectiveConfig<'a> {
+    pub plan: &'a ConfigPlan,
+    pub sel: &'a Selection,
+    pub path: &'a Path,
+}
+
+impl FileDirectiveConfig<'_> {
+    fn config(&self) -> &Config {
+        &self.plan.config
+    }
+
+    fn enabled_pending_cop(&self, cop: &str) -> bool {
+        let o = &self.sel.registry;
+        if o.disable_pending_cops {
+            return false;
+        }
+        if *self.config().for_cop_owned(cop).enabled() != Value::str("pending") {
+            return false;
+        }
+        o.enable_pending_cops || self.config().enabled_new_cop(cop)
+    }
+}
+
+impl DirectiveConfig for FileDirectiveConfig<'_> {
+    fn config_disabled_cops(&self) -> Vec<String> {
+        self.plan.disabled_names.clone()
+    }
+
+    fn enabled_set_to_true(&self, cop: &str) -> bool {
+        match self.config().get(cop) {
+            Some(Value::Hash(h)) => hget(h, "Enabled") == Some(&Value::Bool(true)),
+            _ => false,
+        }
+    }
+
+    fn cop_enabled(&self, cop: &str) -> bool {
+        self.config().cop_enabled(cop, &self.sel.registry)
+    }
+
+    fn pending_not_enabled(&self, cop: &str) -> bool {
+        *self.config().for_cop_owned(cop).enabled() == Value::str("pending")
+            && !self.enabled_pending_cop(cop)
+    }
+
+    fn disabled_by_preview(&self, cop: &str) -> bool {
+        let config = self.config();
+        if !config.preview(self.sel.registry.preview) {
+            return false;
+        }
+        let preview_disabled = config.default_preview_disabled(cop);
+        preview_disabled && !config.cop_enabled_in_config(cop)
+    }
+
+    fn cop_excluded_for_file(&self, cop: &str) -> bool {
+        !self.config().cop_relevant_file(cop, self.path)
+    }
+}

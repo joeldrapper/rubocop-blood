@@ -256,6 +256,16 @@ pub fn parse_with(args: &[OsString], env: &ParseEnv) -> Result<Options, CliExit>
     }
 }
 
+/// `Rainbow(s).red` when `enabled`.
+pub fn paint_red(enabled: bool, s: &str) -> String {
+    rainbow::paint(enabled, s, rainbow::Sgr::Red)
+}
+
+/// `Rainbow(s).yellow` when `enabled`.
+pub fn paint_yellow(enabled: bool, s: &str) -> String {
+    rainbow::paint(enabled, s, rainbow::Sgr::Yellow)
+}
+
 /// The `--help` text (as `rubocop --help` prints it on stdout).
 pub fn help_text(color: bool) -> String {
     options::build_parser(color).help()

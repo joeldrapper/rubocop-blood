@@ -38,7 +38,10 @@ mod tests;
 pub use comment_config::{CommentConfig, DirRef, DirectiveRange, NEG_INF, POS_INF};
 pub use comments::{Comment, comments};
 pub use directive::{DirectiveComment, Mode, before_comment};
-pub use names::{AmbiguousCopName, Badge, find_similar_name, qualified_cop_name, similar_cop_name};
+pub use names::{
+    AmbiguousCopName, Badge, find_similar_name, find_similar_names, qualified_cop_name,
+    similar_cop_name,
+};
 pub use redundant::{
     DirectiveOffense, RedundantOptions, RedundantResult, redundant_check_runs, redundant_disables,
 };
