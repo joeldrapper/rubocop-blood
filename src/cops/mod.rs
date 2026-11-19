@@ -55,6 +55,14 @@
 //! A cop drops a second offense at a range it already reported, as
 //! `Cop::Base#add_offense` does (`current_offense_locations`).
 //!
+//! # Tokens
+//!
+//! A cop that walks `processed_source.tokens` (most of `Layout`) calls
+//! [`FileContext::tokens`]: the same token types, ranges, texts and order
+//! upstream's cops get, for the file's target Ruby and `ParserEngine`. The
+//! API and how it was verified are in `src/tokens/mod.rs` and
+//! `docs/tokens.md`.
+//!
 //! # Configuration
 //!
 //! [`NativeCop::configure`] is called once per distinct resolved
@@ -84,6 +92,40 @@ pub struct FileContext<'a> {
     /// Prism's parse of `source.raw`, without errors.
     pub parse: &'a ruby_prism::ParseResult<'a>,
     pub config: &'a Config,
+    /// `processed_source.tokens`, built on first use by [`Self::tokens`].
+    pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+}
+
+impl<'a> FileContext<'a> {
+    pub fn new(
+        path: &'a Path,
+        source: &'a SourceFile,
+        parse: &'a ruby_prism::ParseResult<'a>,
+        config: &'a Config,
+    ) -> FileContext<'a> {
+        FileContext {
+            path,
+            source,
+            parse,
+            config,
+            tokens: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The file's tokens as upstream's cops see them (Parser gem types and
+    /// texts, upstream's order), lexed once per file on first use. See
+    /// [`crate::tokens`] and `docs/tokens.md`.
+    #[allow(dead_code)] // used by token-based cops as they are ported
+    pub fn tokens(&self) -> &crate::tokens::Tokens<'a> {
+        self.tokens.get_or_init(|| {
+            crate::tokens::Tokens::for_file(
+                &self.source.raw,
+                self.source.line_index(),
+                &self.parse.node(),
+                self.config,
+            )
+        })
+    }
 }
 
 /// A native cop (stateless; registered in [`REGISTRY`]).

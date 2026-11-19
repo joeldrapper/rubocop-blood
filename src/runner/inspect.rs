@@ -231,12 +231,7 @@ fn inspect_source(
 
     // Native cops, unless upstream's parser rejects the file.
     if prism_ok && valid {
-        let fctx = FileContext {
-            path,
-            source: src,
-            parse: &parse,
-            config,
-        };
+        let fctx = FileContext::new(path, src, &parse, config);
         for name in native {
             let opted_in = cc.as_ref().is_some_and(|c| c.cop_opted_in(name));
             if !config.cop_relevant_file(name, path) {

@@ -16,6 +16,8 @@ mod offense;
 mod runner;
 mod source;
 mod spike;
+#[allow(dead_code)] // the token API is wider than the cops ported so far use
+mod tokens;
 
 fn main() {
     if std::env::var_os("RUBOCOP_NATIVE_SPIKE").is_some_and(|v| v == "1") {
@@ -23,6 +25,9 @@ fn main() {
         return;
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if std::env::var_os("RUBOCOP_NATIVE_DUMP_TOKENS").is_some_and(|v| v == "1") {
+        std::process::exit(tokens::dump_main(&args));
+    }
     let status = runner::main(args);
     std::process::exit(status);
 }
