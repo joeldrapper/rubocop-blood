@@ -13,9 +13,17 @@ for name in $(grep -v '^#' "$HERE/corpus.txt" | awk '$4 == "bench" {print $1}');
   for _ in $(seq "$RUNS"); do
     cache=$(mktemp -d)
     s=$(date +%s.%N)
-    (cd "$CORPUS/default/$name" && rubocop -P --cache-root "$cache" --format quiet . >/dev/null 2>&1) || true
+    # Exit 0 = no offenses, 1 = offenses; anything else is a failed run and
+    # must not be recorded as a timing sample.
+    status=0
+    (cd "$CORPUS/default/$name" && rubocop -P --cache-root "$cache" --format quiet . >/dev/null 2>"$cache.err") || status=$?
     e=$(date +%s.%N)
-    rm -rf "$cache"
+    if [ "$status" -gt 1 ]; then
+      echo "$name: rubocop exited $status; aborting" >&2
+      cat "$cache.err" >&2
+      exit 1
+    fi
+    rm -rf "$cache" "$cache.err"
     times+=("$(echo "$e - $s" | bc)")
   done
   med=$(printf '%s\n' "${times[@]}" | sort -n | sed -n "$(( (RUNS + 1) / 2 ))p")

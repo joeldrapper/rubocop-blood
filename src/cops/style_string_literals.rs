@@ -44,6 +44,11 @@ pub enum EnforcedStyle {
 pub struct Config {
     pub style: EnforcedStyle,
     pub consistent_quotes_in_multiline: bool,
+    /// `Severity:` override; the department default is `convention`.
+    pub severity: Severity,
+    /// `AutoCorrect: false` (or `disabled`): upstream then reports offenses
+    /// as not correctable and offers no edits.
+    pub autocorrect: bool,
 }
 
 impl Default for Config {
@@ -51,6 +56,8 @@ impl Default for Config {
         Config {
             style: EnforcedStyle::SingleQuotes,
             consistent_quotes_in_multiline: false,
+            severity: Severity::Convention,
+            autocorrect: true,
         }
     }
 }
@@ -71,6 +78,19 @@ impl Config {
             cfg.consistent_quotes_in_multiline = b
                 .as_bool()
                 .ok_or("ConsistentQuotesInMultiline must be a boolean")?;
+        }
+        if let Some(sev) = v.get("Severity") {
+            cfg.severity = sev
+                .as_str()
+                .and_then(Severity::parse)
+                .ok_or_else(|| format!("invalid Severity {sev}"))?;
+        }
+        if let Some(ac) = v.get("AutoCorrect") {
+            cfg.autocorrect = match ac {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::String(s) => s != "disabled",
+                _ => return Err(format!("invalid AutoCorrect {ac}")),
+            };
         }
         Ok(cfg)
     }
@@ -134,12 +154,12 @@ impl<'a> Checker<'a> {
         }
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
-            severity: Severity::Convention,
+            severity: self.cfg.severity,
             message: message.to_string(),
             begin,
             end,
-            correctable,
-            edits,
+            correctable: correctable && self.cfg.autocorrect,
+            edits: if self.cfg.autocorrect { edits } else { vec![] },
         });
     }
 
@@ -528,7 +548,22 @@ mod tests {
         Config {
             style,
             consistent_quotes_in_multiline: cm,
+            ..Config::default()
         }
+    }
+
+    #[test]
+    fn severity_and_autocorrect_overrides() {
+        let c =
+            Config::from_json(&serde_json::json!({"Severity": "warning", "AutoCorrect": false}))
+                .unwrap();
+        let src = b"x = \"a\"\n";
+        let result = ruby_prism::parse(src);
+        let offs = check(src, &result.node(), &c);
+        assert_eq!(offs.len(), 1);
+        assert_eq!(offs[0].severity, Severity::Warning);
+        assert!(!offs[0].correctable);
+        assert!(offs[0].edits.is_empty());
     }
     const SQ: EnforcedStyle = EnforcedStyle::SingleQuotes;
     const DQ: EnforcedStyle = EnforcedStyle::DoubleQuotes;
