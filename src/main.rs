@@ -12,9 +12,11 @@
 
 mod bridge;
 mod cli;
+mod config;
 mod cops;
 #[allow(dead_code, unused_imports)] // wired into the runner at integration
 mod directives;
+mod discovery;
 mod formatter;
 mod offense;
 mod source;
