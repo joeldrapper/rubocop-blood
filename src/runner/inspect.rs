@@ -261,9 +261,11 @@ fn inspect_source(
     // Native cops, unless upstream's parser rejects the file.
     if prism_ok && valid {
         let mut fctx = FileContext::new(path, src, &parse, config);
-        if !ctx.ignore_disable_comments {
-            fctx.comment_config = cc.as_ref();
-        }
+        // Upstream's cops read `processed_source.comment_config` even under
+        // `--ignore-disable-comments`. Autocorrection is not supported yet
+        // (milestone 2), so `autocorrect` stays false.
+        fctx.comment_config = cc.as_ref();
+        fctx.ignore_disable_comments = ctx.ignore_disable_comments;
         for name in native {
             let opted_in = cc.as_ref().is_some_and(|c| c.cop_opted_in(name));
             if !config.cop_relevant_file(name, path) {

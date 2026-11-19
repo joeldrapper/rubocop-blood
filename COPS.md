@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 391 | 0 | 3 | 0 | 394 |
+| true | 382 | 0 | 10 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -22,28 +22,28 @@ Default-enabled first, then by cost.
 | Style/StringLiterals | true | safe | 13345 | 2.48% | ported | spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness |
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | bridge |  |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | bridge |  |
-| Layout/IndentationWidth | true | safe | 9886 | 1.84% | bridge |  |
+| Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
 | Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | bridge |  |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | bridge |  |
 | Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
-| Layout/IndentationConsistency | true | safe | 7870 | 1.46% | bridge |  |
+| Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
 | Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | bridge |  |
-| Style/RedundantSelf | true | safe | 6150 | 1.14% | bridge |  |
+| Style/RedundantSelf | true | safe | 6150 | 1.14% | ported | zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4 |
 | Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | bridge |  |
-| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | bridge |  |
+| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/MissingCopEnableDirective | true |  | 5212 | 0.97% | bridge |  |
 | Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | bridge |  |
-| Layout/DotPosition | true | safe | 4489 | 0.83% | bridge |  |
+| Layout/DotPosition | true | safe | 4489 | 0.83% | ported | 0 diffs incl. edits: spec corpus (g01-g02, both styles, 37 offenses) and all 10 corpus variants (85 offenses) |
 | Layout/SpaceBeforeFirstArg | true | safe | 4455 | 0.83% | bridge |  |
 | Lint/CopDirectiveSyntax | true | safe | 4345 | 0.81% | bridge |  |
 | Style/BlockDelimiters | true | safe | 4158 | 0.77% | bridge |  |
 | Naming/VariableNumber | true |  | 3943 | 0.73% | bridge |  |
-| Layout/EndAlignment | true | safe | 3927 | 0.73% | bridge |  |
+| Layout/EndAlignment | true | safe | 3927 | 0.73% | ported | 0 diffs incl. edits: spec corpus (g01-g07, all 3 styles) and all 10 corpus variants (251 offenses) |
 | Lint/Void | true | safe | 3874 | 0.72% | bridge |  |
 | Metrics/BlockNesting | true |  | 3741 | 0.70% | bridge |  |
-| Style/TrailingCommaInArguments | true | safe | 3685 | 0.68% | bridge |  |
-| Style/StringLiteralsInInterpolation | true | safe | 3501 | 0.65% | bridge |  |
+| Style/TrailingCommaInArguments | true | safe | 3685 | 0.68% | ported | zero diffs (offenses + edits): spec corpus, 5 repos default/src, 4 styles x Ruby 2.7/3.4 on lib trees and adversarial inputs |
+| Style/StringLiteralsInInterpolation | true | safe | 3501 | 0.65% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Metrics/BlockLength | true |  | 3499 | 0.65% | bridge |  |
 | Layout/ClosingParenthesisIndentation | true | safe | 3438 | 0.64% | bridge |  |
 | Metrics/CyclomaticComplexity | true |  | 3399 | 0.63% | bridge |  |
@@ -60,7 +60,7 @@ Default-enabled first, then by cost.
 | Layout/BlockAlignment | true | safe | 2884 | 0.54% | bridge |  |
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | bridge |  |
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
-| Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | bridge |  |
+| Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
 | Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | bridge |  |
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | bridge |  |
 | Lint/Debugger | true |  | 2402 | 0.45% | bridge |  |
