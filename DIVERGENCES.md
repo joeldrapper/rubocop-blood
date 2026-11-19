@@ -49,3 +49,8 @@ were fixed or reproduced instead.
   `const_name` on the namespace `(const (cbase) :A)`, which returns `"A"`,
   so the correction assigns `A::B = if ...` (a possibly different constant).
   The native cop builds the same correction.
+- **Layout/MultilineMethodCallIndentation shifts `=begin`/`=end` lines in a
+  block body.** `correct_block` corrects each block line as its own range,
+  so `AlignmentCorrector`'s document-comment guard never sees the whole
+  comment, and an indenting correction moves `=begin` off column 0 (the
+  comment stops being one). The native cop makes the same edits.
