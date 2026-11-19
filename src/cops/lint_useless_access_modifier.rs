@@ -253,7 +253,14 @@ impl<'a> Walker<'a> {
         let saved = self.frame.take();
         if let Some(body) = body {
             match body.as_statements_node() {
-                Some(s) if s.body().len() >= 2 => {
+                // A multi-statement body, or a lone parenthesized one (`(a; b)`
+                // and `(a)` are Parser `begin`s too).
+                Some(s)
+                    if s.body().len() >= 2
+                        || s.body().iter().next().is_some_and(|n| {
+                            n.as_parentheses_node().is_some_and(|p| p.body().is_some())
+                        }) =>
+                {
                     self.frame = Some(Frame::new());
                     self.visit_in(&body, body_macro);
                     let inner = self.frame.take();
