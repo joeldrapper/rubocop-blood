@@ -216,7 +216,7 @@ impl Value {
             Value::Int(i) => i.to_string(),
             Value::Float(f) => ruby_float_to_s(*f),
             Value::Str(s) | Value::Sym(s) => s.clone(),
-            Value::Regexp(r) => format!("(?{}-mix:{})", regexp_flag_str(r.options), r.source),
+            Value::Regexp(r) => regexp_to_s(r),
             Value::Array(_) | Value::Hash(_) => self.inspect(),
         }
     }
@@ -268,6 +268,18 @@ impl Value {
             }
             v => v.to_s(),
         }
+    }
+}
+
+/// `Regexp#to_s`: `(?on-off:source)`, e.g. `(?i-mx:a)`. (Ruby also
+/// unwraps a source that is itself one `(?...)` group; not reproduced.)
+fn regexp_to_s(r: &Regexp) -> String {
+    let on = regexp_flag_str(r.options);
+    let off: String = "mix".chars().filter(|c| !on.contains(*c)).collect();
+    if off.is_empty() {
+        format!("(?{on}:{})", r.source)
+    } else {
+        format!("(?{on}-{off}:{})", r.source)
     }
 }
 
