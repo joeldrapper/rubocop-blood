@@ -44,3 +44,8 @@ were fixed or reproduced instead.
   rubocop-native has no result cache yet, so it matches upstream's fresh
   (and the harness's cold-cache) runs. The result cache has to reproduce the
   `to_s` form.
+- **Style/ConditionalAssignment drops the leading `::` of a nested absolute
+  constant.** For `::A::B = 1` in every branch, `lhs_for_casgn` calls
+  `const_name` on the namespace `(const (cbase) :A)`, which returns `"A"`,
+  so the correction assigns `A::B = if ...` (a possibly different constant).
+  The native cop builds the same correction.
