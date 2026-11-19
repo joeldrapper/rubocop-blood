@@ -1,16 +1,27 @@
-//! Ruby regexps on Oniguruma, configured to behave like Onigmo in Ruby:
-//! Ruby syntax, `\d`, `\s`, `\w`, `\h` and `\b` ASCII-only (POSIX brackets
-//! and `\p{...}` stay Unicode), `m` meaning "dot matches newline".
+//! Ruby regexps on Oniguruma, translated to behave like Onigmo in Ruby
+//! 3.3.6: Ruby syntax, `m` meaning "dot matches newline", and Ruby's
+//! default `(?d)` character set: `\w`, `\d`, `\s` (and their negations)
+//! ASCII-only, while `\b`, POSIX brackets and `\p{...}` stay Unicode.
+//!
+//! Oniguruma's `ONIG_OPTION_WORD_IS_ASCII` and friends can't express that
+//! split (they make `\b`, `[[:word:]]`, `[[:digit:]]` and `\p{Word}` ASCII
+//! too), and its Ruby syntax rejects the `(?u)`, `(?a)` and `(?d)` options.
+//! So [`translate`] rewrites the source first: `\w` becomes
+//! `(?-i:[a-zA-Z0-9_])` (ASCII, and not case-folded, as Onigmo's ASCII-range
+//! `\w` isn't), `(?u)` regions keep Oniguruma's Unicode classes, `(?a)`
+//! regions also get an ASCII `\b`, and the `a`/`d`/`u` flags are dropped
+//! from option groups.
+//!
+//! Known gaps: inside a bracket under `i`, an ASCII `\w` is case-folded
+//! (`[\w]` with `i` matches U+212A KELVIN SIGN, Ruby's doesn't); POSIX
+//! brackets under `(?a)` stay Unicode; and Oniguruma's Unicode tables are
+//! 16.0 where Ruby 3.3.6's are 15.0 (see `DIVERGENCES.md`).
 
 use onig::{Regex, RegexOptions, Syntax};
 
-const WORD_IS_ASCII: u32 = 65536;
-const DIGIT_IS_ASCII: u32 = 131072;
-const SPACE_IS_ASCII: u32 = 262144;
-
 /// Compiles a Ruby regexp source with `Regexp#options` bits.
 pub fn compile(source: &str, options: i64) -> Result<Regex, onig::Error> {
-    let mut opts = RegexOptions::from_bits_retain(WORD_IS_ASCII | DIGIT_IS_ASCII | SPACE_IS_ASCII);
+    let mut opts = RegexOptions::REGEX_OPTION_NONE;
     if options & 1 != 0 {
         opts |= RegexOptions::REGEX_OPTION_IGNORECASE;
     }
@@ -20,7 +31,228 @@ pub fn compile(source: &str, options: i64) -> Result<Regex, onig::Error> {
     if options & 4 != 0 {
         opts |= RegexOptions::REGEX_OPTION_MULTILINE;
     }
-    Regex::with_options(source, opts, Syntax::ruby())
+    let source = translate(source, options & 1 != 0, options & 2 != 0);
+    Regex::with_options(&source, opts, Syntax::ruby())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharSet {
+    /// `(?d)`, Ruby's default: ASCII `\w\d\s`, Unicode `\b`.
+    Default,
+    /// `(?u)`: everything Unicode (Oniguruma's own behaviour).
+    Unicode,
+    /// `(?a)`: ASCII `\w\d\s` and `\b`.
+    Ascii,
+}
+
+#[derive(Clone, Copy)]
+struct Flags {
+    icase: bool,
+    extended: bool,
+    set: CharSet,
+}
+
+const W: &str = "a-zA-Z0-9_";
+const D: &str = "0-9";
+const S: &str = "\\t\\n\\v\\f\\r\\x20";
+
+/// The class contents of an ASCII `\w`, `\d` or `\s`.
+fn ascii_class(c: char) -> Option<&'static str> {
+    match c.to_ascii_lowercase() {
+        'w' => Some(W),
+        'd' => Some(D),
+        's' => Some(S),
+        _ => None,
+    }
+}
+
+/// Rewrites a Ruby regexp source so Oniguruma (Ruby syntax, no ASCII
+/// options) matches what Onigmo matches; see the module docs.
+pub fn translate(source: &str, icase: bool, extended: bool) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut stack = vec![Flags {
+        icase,
+        extended,
+        set: CharSet::Default,
+    }];
+    let mut i = 0;
+    let mut class_depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let top = *stack.last().unwrap();
+        if class_depth > 0 {
+            match c {
+                '\\' if i + 1 < chars.len() => {
+                    let e = chars[i + 1];
+                    match ascii_class(e).filter(|_| top.set != CharSet::Unicode) {
+                        Some(cls) if e.is_ascii_lowercase() => out.push_str(cls),
+                        Some(cls) => {
+                            out.push_str("[^");
+                            out.push_str(cls);
+                            out.push(']');
+                        }
+                        None => {
+                            out.push(c);
+                            out.push(e);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                '[' if chars.get(i + 1) == Some(&':') => {
+                    // A POSIX bracket: copy through `:]`.
+                    let end = (i + 2..chars.len().saturating_sub(1))
+                        .find(|&j| chars[j] == ':' && chars[j + 1] == ']');
+                    let stop = end.map_or(i + 1, |j| j + 2);
+                    out.extend(&chars[i..stop]);
+                    i = stop;
+                    continue;
+                }
+                '[' => {
+                    class_depth += 1;
+                    out.push(c);
+                    i += 1;
+                    if chars.get(i) == Some(&'^') {
+                        out.push('^');
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&']') {
+                        out.push(']');
+                        i += 1;
+                    }
+                    continue;
+                }
+                ']' => class_depth -= 1,
+                _ => {}
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' if i + 1 < chars.len() => {
+                let e = chars[i + 1];
+                let neg = e.is_ascii_uppercase();
+                if let Some(cls) = ascii_class(e).filter(|_| top.set != CharSet::Unicode) {
+                    let caret = if neg { "^" } else { "" };
+                    if top.icase {
+                        out.push_str(&format!("(?-i:[{caret}{cls}])"));
+                    } else {
+                        out.push_str(&format!("[{caret}{cls}]"));
+                    }
+                } else if (e == 'b' || e == 'B') && top.set == CharSet::Ascii {
+                    let w = format!("[{W}]");
+                    let b = if e == 'b' {
+                        format!("(?:(?<={w})(?!{w})|(?<!{w})(?={w}))")
+                    } else {
+                        format!("(?:(?<={w})(?={w})|(?<!{w})(?!{w}))")
+                    };
+                    out.push_str(&format!("(?-i:{b})"));
+                } else {
+                    out.push(c);
+                    out.push(e);
+                }
+                i += 2;
+            }
+            '[' => {
+                class_depth = 1;
+                out.push(c);
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    out.push(']');
+                    i += 1;
+                }
+            }
+            '#' if top.extended => {
+                let end = (i..chars.len())
+                    .find(|&j| chars[j] == '\n')
+                    .unwrap_or(chars.len());
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            '(' if chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&'#') => {
+                // `(?#...)`: copy through the closing paren.
+                let end = (i..chars.len())
+                    .find(|&j| chars[j] == ')')
+                    .map_or(chars.len(), |j| j + 1);
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            '(' if chars.get(i + 1) == Some(&'?') => {
+                // An option group: `(?flags)` or `(?flags:`.
+                let mut j = i + 2;
+                while j < chars.len() && "imxadu-".contains(chars[j]) {
+                    j += 1;
+                }
+                let terminator = chars.get(j).copied();
+                if j > i + 2 && matches!(terminator, Some(')') | Some(':')) {
+                    let mut f = top;
+                    let mut on = true;
+                    let mut kept = String::new();
+                    for &fc in &chars[i + 2..j] {
+                        match fc {
+                            '-' => {
+                                on = false;
+                                kept.push('-');
+                            }
+                            'i' => {
+                                f.icase = on;
+                                kept.push('i');
+                            }
+                            'x' => {
+                                f.extended = on;
+                                kept.push('x');
+                            }
+                            'm' => kept.push('m'),
+                            // Ruby rejects them after `-`; so will Oniguruma.
+                            'a' | 'd' | 'u' if !on => kept.push(fc),
+                            'a' => f.set = CharSet::Ascii,
+                            'd' => f.set = CharSet::Default,
+                            'u' => f.set = CharSet::Unicode,
+                            _ => {}
+                        }
+                    }
+                    let kept = kept.trim_end_matches('-').to_string();
+                    if terminator == Some(')') {
+                        if !kept.is_empty() {
+                            out.push_str(&format!("(?{kept})"));
+                        }
+                        *stack.last_mut().unwrap() = f;
+                    } else {
+                        out.push_str(&format!("(?{kept}:"));
+                        stack.push(f);
+                    }
+                    i = j + 1;
+                } else {
+                    out.push(c);
+                    stack.push(top);
+                    i += 1;
+                }
+            }
+            '(' => {
+                out.push(c);
+                stack.push(top);
+                i += 1;
+            }
+            ')' => {
+                out.push(c);
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A regexp compiled once, for patterns that are constants in upstream's
@@ -63,5 +295,57 @@ mod tests {
         assert!(dot.find("a\nb").is_some());
         let nodot = compile(r"a.b", 0).unwrap();
         assert!(nodot.find("a\nb").is_none());
+    }
+
+    fn m(re: &str, opts: i64, s: &str) -> bool {
+        compile(re, opts).unwrap().find(s).is_some()
+    }
+
+    #[test]
+    fn character_sets_like_onigmo() {
+        // Each checked against Ruby 3.3.6.
+        assert!(!m(r"\w", 0, "é"));
+        assert!(m(r"\W", 0, "é"));
+        assert!(!m(r"a\b", 0, "aé")); // `\b` is Unicode
+        assert!(!m(r"a\b", 0, "a²"));
+        assert!(m(r"a\B", 0, "aé"));
+        assert!(m(r"\p{Word}", 0, "é"));
+        assert!(m(r"[[:word:]]", 0, "é"));
+        assert!(m(r"[[:digit:]]", 0, "\u{0661}"));
+        assert!(!m(r"\d", 0, "\u{0661}"));
+        assert!(m(r"[[:space:]]", 0, "\u{3000}"));
+        assert!(!m(r"\s", 0, "\u{3000}"));
+        assert!(m(r"\s", 0, "\u{0B}"));
+        assert!(!m(r"[\w]", 0, "é"));
+        assert!(m(r"[^\W]", 0, "a") && !m(r"[^\W]", 0, "é"));
+        assert!(!m(r"[\w&&[^_]]", 0, "_"));
+        // Not case-folded: KELVIN SIGN and LONG S.
+        assert!(!m(r"\w", 1, "\u{212A}"));
+        assert!(m(r"\W", 1, "\u{212A}"));
+        assert!(!m(r"\w", 1, "\u{017F}"));
+        assert!(m(r"\w", 1, "K"));
+        // `(?u)`, `(?a)`, `(?d)`.
+        assert!(m(r"(?u)\w", 0, "é"));
+        assert!(m(r"(?u:\w)", 0, "é"));
+        assert!(!m(r"(?u:x)\w", 0, "xé"));
+        assert!(m(r"(?a)a\b", 0, "aé"));
+        assert!(compile(r"(?-u)x", 0).is_err());
+        assert!(m(r"(?u-i)\w", 0, "é"));
+        // Extended mode: comments and whitespace.
+        assert!(m("a # [\n b", 2, "ab"));
+        assert!(m(r"(?#[)\w", 0, "a"));
+        // A literal `]` first in a class.
+        assert!(m(r"[]a]", 0, "]"));
+    }
+
+    #[test]
+    fn translation() {
+        assert_eq!(translate(r"\w+", false, false), "[a-zA-Z0-9_]+");
+        assert_eq!(translate(r"\w", true, false), "(?-i:[a-zA-Z0-9_])");
+        assert_eq!(translate(r"[\d.]", false, false), "[0-9.]");
+        assert_eq!(translate(r"\\w", false, false), r"\\w");
+        assert_eq!(translate(r"(?mu)\w", false, false), r"(?m)\w");
+        assert_eq!(translate(r"(?u:\w)\w", false, false), r"(?:\w)[a-zA-Z0-9_]");
+        assert_eq!(translate(r"\p{Word}\b", false, false), r"\p{Word}\b");
     }
 }
