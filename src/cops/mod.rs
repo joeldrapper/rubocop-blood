@@ -67,7 +67,9 @@
 //! bridge for that configuration, so upstream's own behaviour (including
 //! its error) is reproduced.
 
+pub mod style_conditional_assignment;
 pub mod style_string_literals;
+pub mod tree_rewriter;
 
 use crate::config::{Config, CopConfig};
 use crate::offense::Offense;
@@ -104,7 +106,10 @@ pub trait ConfiguredCop: Send + Sync {
 }
 
 /// Every native cop.
-pub static REGISTRY: &[&dyn NativeCop] = &[&style_string_literals::StringLiterals];
+pub static REGISTRY: &[&dyn NativeCop] = &[
+    &style_conditional_assignment::ConditionalAssignment,
+    &style_string_literals::StringLiterals,
+];
 
 /// The native implementation of `name`, if any.
 pub fn find(name: &str) -> Option<&'static dyn NativeCop> {
