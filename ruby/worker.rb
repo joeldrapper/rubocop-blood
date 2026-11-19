@@ -40,7 +40,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 1
+  PROTOCOL_VERSION = 2
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -134,11 +134,34 @@ module RuboCopNativeWorker
       @ruby_version = @config.target_ruby_version
       @parser_engine = @config.parser_engine
       # What Runner#mobilized_cop_classes gives ProcessedSource#registry
-      # (some cops ask it whether another cop is enabled), without --only.
-      @registry = RuboCop::Cop::Registry.global.filter_by_badge(COP_OPTIONS.dup) do |badge|
-        badge.department != :Test && !@config.missing_default_config_for?(badge)
+      # (CommentConfig asks it which cops the config disables, some cops
+      # whether another cop is enabled): the client's mobilized cops, with
+      # the run's options (--only, --safe, pending flags, --preview).
+      # Without `registry`, every cop and no options.
+      @cop_options = COP_OPTIONS.dup
+      if (reg = doc['registry'])
+        options = registry_options(reg)
+        @cop_options[:preview] = options[:preview] if options.key?(:preview)
+        names = reg.fetch('names').to_set
+        @registry = RuboCop::Cop::Registry.global.filter_by_badge(options) { |badge| names.include?(badge.to_s) }
+      else
+        @registry = RuboCop::Cop::Registry.global.filter_by_badge(COP_OPTIONS.dup) do |badge|
+          badge.department != :Test && !@config.missing_default_config_for?(badge)
+        end
       end
       @cop_sets = {}
+    end
+
+    # The registry's share of the run's options, as `Registry#enabled_cop_name?`
+    # and `Config#preview?` read them.
+    def registry_options(reg)
+      options = {}
+      options[:only] = reg['only'] if reg['only']
+      options[:safe] = true if reg['safe']
+      options[:disable_pending_cops] = true if reg['disable_pending_cops']
+      options[:enable_pending_cops] = true if reg['enable_pending_cops']
+      options[:preview] = reg['preview'] unless reg['preview'].nil?
+      options
     end
 
     # `FeatureLoader#load` for a feature the client already resolved
@@ -161,7 +184,7 @@ module RuboCopNativeWorker
         unknown << name unless klass
         klass
       end
-      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect))
+      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect, @cop_options))
       unknown
     end
 
@@ -206,9 +229,9 @@ module RuboCopNativeWorker
   class CopSet
     # The cops' options for an autocorrecting run (`cops` with
     # `autocorrect`), as `Options` derives them from `-a`/`-A`/`-x` and
-    # `--disable-uncorrectable`.
-    def self.options_for(autocorrect)
-      options = COP_OPTIONS.dup
+    # `--disable-uncorrectable`, on top of the config's `base` options.
+    def self.options_for(autocorrect, base = COP_OPTIONS)
+      options = base.dup
       return options unless autocorrect
 
       options[:autocorrect] = true
