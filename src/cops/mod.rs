@@ -69,7 +69,6 @@
 
 pub mod style_conditional_assignment;
 pub mod style_string_literals;
-pub mod tree_rewriter;
 
 use crate::config::{Config, CopConfig};
 use crate::offense::Offense;

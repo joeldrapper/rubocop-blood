@@ -4,8 +4,7 @@
 //! crossing_deletions: :accept` (and `crossing_insertions`, which has no
 //! policy, raising).
 //!
-//! Cops whose corrections combine several edits that may touch or nest use
-//! it to produce exactly the edit list upstream reports
+//! `Style/ConditionalAssignment` uses it to produce exactly the edit list upstream reports
 //! (`Corrector#as_replacements`, i.e. `ordered_replacements`) and to detect
 //! the `Parser::ClobberingError`s upstream raises. It only collects edits
 //! for one offense; it is not the run's corrector (milestone 2 owns that).
