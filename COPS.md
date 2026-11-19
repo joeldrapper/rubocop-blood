@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 376 | 0 | 16 | 2 | 394 |
+| true | 375 | 0 | 17 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -55,7 +55,7 @@ Default-enabled first, then by cost.
 | Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | bridge |  |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
 | Naming/VariableName | true |  | 3047 | 0.57% | bridge |  |
-| Layout/DefEndAlignment | true | safe | 2967 | 0.55% | bridge |  |
+| Layout/DefEndAlignment | true | safe | 2967 | 0.55% | ported | 0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses) |
 | Layout/SpaceAroundMethodCallOperator | true | safe | 2949 | 0.55% | bridge |  |
 | Layout/HashAlignment | true | safe | 2930 | 0.54% | bridge |  |
 | Style/Semicolon | true | safe | 2892 | 0.54% | bridge |  |
