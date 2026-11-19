@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 391 | 0 | 3 | 0 | 394 |
+| true | 390 | 0 | 4 | 0 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -31,7 +31,7 @@ Default-enabled first, then by cost.
 | Metrics/AbcSize | true |  | 6499 | 1.21% | bridge |  |
 | Style/RedundantSelf | true | safe | 6150 | 1.14% | bridge |  |
 | Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | bridge |  |
-| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | bridge |  |
+| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/MissingCopEnableDirective | true |  | 5212 | 0.97% | bridge |  |
 | Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | bridge |  |
 | Layout/DotPosition | true | safe | 4489 | 0.83% | bridge |  |
