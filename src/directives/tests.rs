@@ -3,6 +3,7 @@
 //! against `rubocop _1.92.3_`.
 
 use super::*;
+use crate::offense::Offense;
 
 fn build(src: &str, cfg: &StaticConfig) -> CommentConfig {
     let parse = ruby_prism::parse(src.as_bytes());
@@ -78,3 +79,76 @@ fn enable_opts_in_config_disabled_cop() {
     assert!(cc.extra_enabled_comments().is_empty());
 }
 
+fn offense(src: &str, cop: &str, line: usize) -> Offense {
+    let begin: usize = src.split_inclusive('\n').take(line - 1).map(str::len).sum();
+    Offense {
+        cop_name: cop.to_string(),
+        severity: crate::offense::Severity::Convention,
+        message: String::new(),
+        begin,
+        end: begin + 1,
+        correctable: false,
+        edits: vec![],
+    }
+}
+
+fn redundant(src: &str, offenses: &[Offense]) -> Vec<(String, String)> {
+    let cfg = StaticConfig::rubocop_1_92_3();
+    let cc = build(src, &cfg);
+    let reg = CopIndex::rubocop_1_92_3();
+    let opts = RedundantOptions::default();
+    assert!(redundant_check_runs(&cc, &cfg, &opts, true));
+    let res = redundant_disables(src.as_bytes(), &cc, &reg, &cfg, &opts, offenses);
+    assert_eq!(res.error, None);
+    res.offenses
+        .iter()
+        .filter(|o| !o.disabled)
+        .map(|o| {
+            let mut fixed = src.as_bytes().to_vec();
+            for e in o.offense.edits.iter().rev() {
+                fixed.splice(e.begin..e.end, e.replacement.bytes());
+            }
+            (o.offense.message.clone(), String::from_utf8(fixed).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn redundant_whole_comment() {
+    let src = "# rubocop:disable Layout/LineLength\nx = 1\n# rubocop:enable Layout/LineLength\n";
+    let r = redundant(src, &[]);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0, "Unnecessary disabling of `Layout/LineLength`.");
+    assert_eq!(r[0].1, "x = 1\n# rubocop:enable Layout/LineLength\n");
+}
+
+#[test]
+fn redundant_some_cops_in_list() {
+    let src = "x = 1 # rubocop:disable Style/NumericLiterals, Lint/UselessAssignment, Foo/Bar\n";
+    let off = offense(src, "Lint/UselessAssignment", 1);
+    let r = redundant(src, &[off]);
+    let msgs: Vec<&str> = r.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        msgs,
+        [
+            "Unnecessary disabling of `Style/NumericLiterals`.",
+            "Unnecessary disabling of `Foo/Bar` (unknown cop)."
+        ]
+    );
+    assert_eq!(
+        r[0].1,
+        "x = 1 # rubocop:disable Lint/UselessAssignment, Foo/Bar\n"
+    );
+}
+
+#[test]
+fn redundant_did_you_mean() {
+    let src = "x = 1 # rubocop:disable Lint/LineLength\n";
+    let r = redundant(src, &[]);
+    assert_eq!(
+        r[0].0,
+        "Unnecessary disabling of `Lint/LineLength` (did you mean `Layout/LineLength`?)."
+    );
+    // Unknown cops are reported, not removed.
+    assert_eq!(r[0].1, src);
+}
