@@ -4,8 +4,8 @@ use super::protocol::{self, PROTOCOL_VERSION, SourceFraming};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// The worker script, embedded so the binary works from any directory.
@@ -62,7 +62,9 @@ pub fn ruby_flags() -> Vec<String> {
 
 pub struct Worker {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    /// Encoded requests, written by a dedicated thread so that a worker
+    /// that stops reading can't block the caller past the timeout.
+    tx: Option<Sender<Vec<u8>>>,
     /// Responses, read by a dedicated thread so that a wait can time out.
     rx: Receiver<io::Result<Value>>,
     timeout: Option<Duration>,
@@ -97,7 +99,18 @@ impl Worker {
             cmd.current_dir(dir);
         }
         let mut child = cmd.spawn()?;
-        let stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
+        let mut stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
+        let (req_tx, req_rx) = channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("bridge-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                for msg in req_rx {
+                    if stdin.write_all(&msg).and_then(|_| stdin.flush()).is_err() {
+                        break;
+                    }
+                }
+            })?;
         let mut stdout = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
         let (tx, rx) = channel();
         std::thread::Builder::new()
@@ -122,7 +135,7 @@ impl Worker {
             })?;
         let mut w = Worker {
             child,
-            stdin,
+            tx: Some(req_tx),
             rx,
             timeout: opts.timeout,
             seq: 0,
@@ -192,7 +205,15 @@ impl Worker {
         };
         map.insert("op".into(), op.into());
         map.insert("seq".into(), self.seq.into());
-        protocol::write_message(&mut self.stdin, map, payload, self.framing)?;
+        let mut msg = Vec::with_capacity(256 + payload.map_or(0, <[u8]>::len));
+        protocol::write_message(&mut msg, map, payload, self.framing)?;
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok());
+        if !sent {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "worker input closed",
+            ));
+        }
         let resp = self.read()?;
         if resp["seq"].as_u64() != Some(self.seq) {
             return Err(io::Error::new(
@@ -239,7 +260,44 @@ impl Worker {
     }
 
     pub fn kill(&mut self) {
+        self.tx = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that says hello, then stops reading: a request bigger than
+    /// the pipe buffer must still time out rather than block in the write.
+    #[test]
+    fn timeout_covers_a_blocked_write() {
+        let dir = std::env::temp_dir().join(format!("rbn-stuck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stuck.rb");
+        std::fs::write(
+            &script,
+            format!(
+                "$stdout.sync = true\nputs %({{\"op\":\"hello\",\"protocol\":{PROTOCOL_VERSION}}})\nsleep 30\n"
+            ),
+        )
+        .unwrap();
+        // SAFETY: tests in this module are the only readers of this variable.
+        unsafe { std::env::set_var("RUBOCOP_NATIVE_WORKER", &script) };
+        let mut w = Worker::spawn_with(&SpawnOptions {
+            framing: SourceFraming::Binary,
+            cwd: None,
+            timeout: Some(Duration::from_millis(1500)),
+        })
+        .expect("spawn stub worker");
+        unsafe { std::env::remove_var("RUBOCOP_NATIVE_WORKER") };
+        let big = vec![b'x'; 4 << 20];
+        let t0 = Instant::now();
+        let err = w.request("inspect", json!({}), Some(&big)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

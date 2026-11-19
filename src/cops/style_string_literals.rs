@@ -230,7 +230,7 @@ impl<'a> Checker<'a> {
                     vec![Edit {
                         begin,
                         end,
-                        replacement,
+                        replacement: replacement.into(),
                     }]
                 })
                 .unwrap_or_default();
@@ -594,7 +594,7 @@ mod tests {
         let mut edits: Vec<Edit> = run(src, cfg).into_iter().flat_map(|o| o.edits).collect();
         edits.sort_by_key(|e| std::cmp::Reverse(e.begin));
         for e in edits {
-            out.replace_range(e.begin..e.end, &e.replacement);
+            out.replace_range(e.begin..e.end, &e.replacement_str());
         }
         out
     }

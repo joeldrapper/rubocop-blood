@@ -62,7 +62,15 @@ impl Severity {
 pub struct Edit {
     pub begin: usize,
     pub end: usize,
-    pub replacement: String,
+    /// Exact bytes, in the source's encoding (not always UTF-8).
+    pub replacement: Vec<u8>,
+}
+
+impl Edit {
+    /// The replacement as text, for display.
+    pub fn replacement_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.replacement)
+    }
 }
 
 /// An offense. Ranges are byte offsets into the file's source.

@@ -565,7 +565,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                 .map(|e| Edit {
                     begin: at(&e[0]),
                     end: at(&e[1]),
-                    replacement: e[2].as_str().unwrap().to_string(),
+                    replacement: e[2].as_str().unwrap().into(),
                 })
                 .collect();
             Offense {

@@ -319,7 +319,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
                 .map(|e| Edit {
                     begin: u(&e[0]),
                     end: u(&e[1]),
-                    replacement: e[2].as_str().unwrap_or("").to_string(),
+                    replacement: edit_bytes(e),
                 })
                 .collect()
         })
@@ -340,6 +340,66 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
             edits,
             ..Offense::default()
         },
+    }
+}
+
+/// An edit's replacement bytes: the worker sends text as element 2, and for
+/// a replacement that is not valid UTF-8 (a binary-encoded source) the exact
+/// bytes as base64 in element 3, with element 2 scrubbed for display.
+pub fn edit_bytes(e: &Value) -> Vec<u8> {
+    if let Some(b64) = e[3].as_str()
+        && let Some(bytes) = base64_decode(b64)
+    {
+        return bytes;
+    }
+    e[2].as_str().unwrap_or("").as_bytes().to_vec()
+}
+
+/// Standard base64 (RFC 4648, padded), as Ruby's `strict_encode64` writes it.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let s = s.as_bytes();
+    if s.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for chunk in s.chunks(4) {
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = (n << 6) | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_bytes_prefers_exact_base64_bytes() {
+        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
+        assert_eq!(edit_bytes(&e), vec![0xff]);
+        let e = serde_json::json!([0, 1, "ok"]);
+        assert_eq!(edit_bytes(&e), b"ok".to_vec());
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
     }
 }
 

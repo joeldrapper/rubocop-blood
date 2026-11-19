@@ -409,7 +409,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                         .map(|e| Edit {
                             begin: u(&e[0]),
                             end: u(&e[1]),
-                            replacement: e[2].as_str().unwrap_or("").to_string(),
+                            replacement: pool::edit_bytes(e),
                         })
                         .collect()
                 })

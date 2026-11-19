@@ -107,7 +107,7 @@ fn redundant(src: &str, offenses: &[Offense]) -> Vec<(String, String)> {
         .map(|o| {
             let mut fixed = src.as_bytes().to_vec();
             for e in o.offense.edits.iter().rev() {
-                fixed.splice(e.begin..e.end, e.replacement.bytes());
+                fixed.splice(e.begin..e.end, e.replacement.iter().copied());
             }
             (o.offense.message.clone(), String::from_utf8(fixed).unwrap())
         })

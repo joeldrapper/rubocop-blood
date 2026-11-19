@@ -171,7 +171,7 @@ fn cli_differential() {
                         (
                             char_pos(&src, e.begin),
                             char_pos(&src, e.end),
-                            e.replacement.clone(),
+                            e.replacement_str().into_owned(),
                         )
                     })
                     .collect();

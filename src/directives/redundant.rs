@@ -407,13 +407,13 @@ impl<'a> Pass<'a> {
             Some(Edit {
                 begin: b,
                 end: e,
-                replacement: " # ".to_string(),
+                replacement: b" # ".to_vec(),
             })
         } else {
             Some(Edit {
                 begin: b,
                 end: e,
-                replacement: String::new(),
+                replacement: Vec::new(),
             })
         }
     }
@@ -469,7 +469,7 @@ impl<'a> Pass<'a> {
                     Some(Edit {
                         begin: b,
                         end: e,
-                        replacement: String::new(),
+                        replacement: Vec::new(),
                     }),
                 );
             }

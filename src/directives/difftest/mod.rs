@@ -85,7 +85,7 @@ fn apply_edits(src: &[u8], edits: &[crate::offense::Edit]) -> Vec<u8> {
     }
     let mut out = src.to_vec();
     for e in merged.iter().rev() {
-        out.splice(e.begin..e.end, e.replacement.bytes());
+        out.splice(e.begin..e.end, e.replacement.iter().copied());
     }
     out
 }
