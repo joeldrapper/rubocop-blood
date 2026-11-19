@@ -1,12 +1,12 @@
 # Plan
 
-Current milestone: **0 (spike) done, pending Joel's sign-off on the pinned
-version and N** (see "Decisions needed"). Milestone 1 starts next.
+Current milestone: **0 (spike) done, pending Joel's sign-off on N** (see
+"Decisions needed"). Milestone 1 starts next. RuboCop 1.92.3 is pinned
+(signed off 2026-11-19).
 
 ## Decisions needed from Joel
 
-1. Pin RuboCop **1.92.3** (`DECISIONS.md`).
-2. Speedup target **N = 20** for the release gate (`DECISIONS.md`,
+1. Speedup target **N = 20** for the release gate (`DECISIONS.md`,
    evidence in `docs/spike-findings.md`).
 
 ## Distance from the release gate
@@ -62,7 +62,7 @@ Milestone 3 ports can start as soon as step 6 works, highest cost first
 
 | Task | Owner | Blocker |
 |---|---|---|
-| Sign off pinned version and N | Joel | none |
+| Sign off N | Joel | none |
 | Milestone 1 step 1 (positions) | lead (to delegate) | none |
 
 ## Risks

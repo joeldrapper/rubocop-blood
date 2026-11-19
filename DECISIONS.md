@@ -14,9 +14,9 @@ the single corrector and correction loop, formatters, exit codes, caching and
 parallelism; Onigmo-compatible regex semantics for user-supplied regexes.
 Changing any of this needs Joel's sign-off.
 
-## 2026-11-19: Pin RuboCop 1.92.3 (PROPOSED)
+## 2026-11-19: Pin RuboCop 1.92.3 (signed off by Joel, 2026-11-19)
 
-Proposed target: **RuboCop 1.92.3** (rubygems, released 2026-11-17, the
+Target: **RuboCop 1.92.3** (rubygems, released 2026-11-17, the
 latest release), with the dependency versions it resolves to here:
 rubocop-ast 1.53.0, parser 3.3.14.0, prism 2.1.0, regexp_parser 2.13.4.
 
