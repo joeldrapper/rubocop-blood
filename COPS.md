@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 385 | 0 | 9 | 0 | 394 |
+| true | 384 | 0 | 10 | 0 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -39,7 +39,7 @@ Default-enabled first, then by cost.
 | Lint/CopDirectiveSyntax | true | safe | 4345 | 0.81% | bridge |  |
 | Style/BlockDelimiters | true | safe | 4158 | 0.77% | bridge |  |
 | Naming/VariableNumber | true |  | 3943 | 0.73% | bridge |  |
-| Layout/EndAlignment | true | safe | 3927 | 0.73% | bridge |  |
+| Layout/EndAlignment | true | safe | 3927 | 0.73% | ported | 0 diffs incl. edits: spec corpus (g01-g07, all 3 styles) and all 10 corpus variants (251 offenses) |
 | Lint/Void | true | safe | 3874 | 0.72% | bridge |  |
 | Metrics/BlockNesting | true |  | 3741 | 0.70% | bridge |  |
 | Style/TrailingCommaInArguments | true | safe | 3685 | 0.68% | ported | zero diffs (offenses + edits): spec corpus, 5 repos default/src, 4 styles x Ruby 2.7/3.4 on lib trees and adversarial inputs |
