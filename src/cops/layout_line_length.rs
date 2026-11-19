@@ -359,8 +359,23 @@ impl super::ConfiguredCop for Config {
         // `processed_source.lines[i].length`, exact whenever it exceeds Max.
         let mut line_len = Vec::with_capacity(nlines);
         let mut long = vec![];
+        // A binary (ASCII-8BIT) source's lines are byte strings: lengths and
+        // match offsets count bytes. Each non-ASCII byte becomes one
+        // non-word character, which no ASCII pattern matches.
+        let binary = src.encoding().is_binary();
         for l in 0..nlines {
-            let t = src.line_text(l);
+            let t = if binary {
+                let start = idx.line_start(l);
+                let end = super::util::line_end_of(&src.raw, start);
+                std::borrow::Cow::Owned(
+                    src.raw[start..end]
+                        .iter()
+                        .map(|&b| if b < 0x80 { b as char } else { '\u{80}' })
+                        .collect::<String>(),
+                )
+            } else {
+                src.line_text(l)
+            };
             let bytes = t.len() as i64;
             if bytes <= max && !t.starts_with('\t') {
                 line_len.push(t.len());
