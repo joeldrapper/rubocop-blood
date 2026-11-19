@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 mod color;
-mod display_width;
+pub(crate) mod display_width;
 mod json;
 mod others;
 mod path;

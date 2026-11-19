@@ -54,6 +54,13 @@ were fixed or reproduced instead.
   so `AlignmentCorrector`'s document-comment guard never sees the whole
   comment, and an indenting correction moves `=begin` off column 0 (the
   comment stops being one). The native cop makes the same edits.
+- **Layout/EndAlignment and a UTF-8 BOM on the first line.** The
+  keyword and variable corrections build their indentation from the raw
+  column, which counts the BOM, so they misalign `end` by one and
+  `rubocop -a` stops with an infinite-loop error. Under `start_of_line`,
+  a construct on the first line is compared from byte 0, so a correctly
+  placed `end` is flagged and the message quotes the BOM. The native cop
+  does the same.
 - **Layout/DotPosition leaves a blank line for a lone `&.`.**
   `removed_dot_range` removes the operator's whole line only when the
   stripped line is `'.'`, so moving a `&.` that sits alone on its line

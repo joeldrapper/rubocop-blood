@@ -507,7 +507,13 @@ fn pass(
             bridged.push(name.to_string());
         }
     }
-    let fctx = FileContext::new(path, src, &parse, config);
+    let mut fctx = FileContext::new(path, src, &parse, config);
+    // Upstream's cops read `processed_source.comment_config` even under
+    // `--ignore-disable-comments`.
+    fctx.comment_config = cc.as_ref();
+    fctx.ignore_disable_comments = ctx.ignore_disable_comments;
+    // `Base#autocorrect?` is per cop: true only for the correcting ones.
+    fctx.autocorrect = true;
 
     // Correcting native cops first: whether they corrected anything decides
     // whether the bridge runs its non-correcting cops.
@@ -641,6 +647,7 @@ fn pass(
         None
     };
     if native_ok && corrector.is_none() && !native_others.is_empty() {
+        fctx.autocorrect = false;
         run_native(
             ctx,
             plan,
