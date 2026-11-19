@@ -14,7 +14,7 @@ None.
 | Every default-enabled cop native and verified | 0 of 394 verified; 1 ported with zero diffs (Style/StringLiterals) |
 | No Ruby process with default config | CLI in place; Ruby still starts (one native cop, and Lint/Syntax is always on) |
 | Cold runs ≥ 20× faster on the benchmark corpus (≤ 5.4 s vs 109.0 s) | spike projection 30-70× |
-| Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes); 19 explained on the spec corpus; autocorrect not built |
+| Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes) and on the spec corpus (4 suites); autocorrect not built |
 
 ## Milestone 0: spike (done)
 
@@ -37,8 +37,9 @@ progress` byte for byte); CI runs it on sinatra.
 Results (bridge-only and native, every repo, its own config and default
 config): **0 diffs** on rails, mastodon, rubocop-rspec, sinatra and
 discourse, stderr identical as a set of lines. Spec corpus: 0 diffs on
-rubocop-performance, rubocop-rails and rubocop-rspec; 19 on rubocop core
-(DIVERGENCES.md proposals 1-3).
+rubocop-performance, rubocop-rails, rubocop-rspec and rubocop core (31,234
+files, both modes; its earlier 19 diffs were fixed, or reproduced as an
+upstream bug, see DIVERGENCES.md).
 
 Cold wall time, default config, 4 cores, median of 3 (`bench/bench_cold.sh`,
 upstream measured in the same session):
