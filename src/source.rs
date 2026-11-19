@@ -38,18 +38,49 @@ impl<'a> LineIndex<'a> {
     /// (1-based line, 0-based character column) of a byte offset.
     pub fn line_col(&self, byte: usize) -> (usize, usize) {
         let line = self.line_of(byte);
-        let col = char_count(&self.src[self.line_starts[line]..byte]);
+        let col = self.char_len(self.line_starts[line], byte);
         (line + 1, col)
     }
 
-    /// Number of characters in the byte range `begin..end`.
+    /// Number of characters in the byte range `begin..end`, as RuboCop
+    /// counts them: Parser's source buffer replaces every CRLF with LF, so a
+    /// `\r` directly followed by `\n` is not a character.
     pub fn char_len(&self, begin: usize, end: usize) -> usize {
-        char_count(&self.src[begin..end])
+        let crs = self.src[begin..end]
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| **b == b'\r' && self.src.get(begin + i + 1) == Some(&b'\n'))
+            .count();
+        char_count(&self.src[begin..end]) - crs
     }
 }
 
 /// Counts UTF-8 characters (every byte that is not a continuation byte).
-/// Non-UTF-8 encodings and CRLF normalisation are milestone 1 concerns.
+/// Non-UTF-8 encodings are a milestone 1 concern.
 pub fn char_count(bytes: &[u8]) -> usize {
     bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LineIndex;
+
+    #[test]
+    fn columns_are_characters() {
+        let src = "x = 'é'\ny".as_bytes();
+        let idx = LineIndex::new(src);
+        assert_eq!(idx.line_col(src.len() - 1), (2, 0));
+        assert_eq!(idx.char_len(4, 8), 3); // 'é' is 4 bytes, 3 chars
+    }
+
+    #[test]
+    fn crlf_counts_as_one_character() {
+        let src = b"a = 1\r\nb";
+        let idx = LineIndex::new(src);
+        // Range over "1\r\n": Parser sees "1\n".
+        assert_eq!(idx.char_len(4, 7), 2);
+        // Column of the position just before LF is the line length.
+        assert_eq!(idx.line_col(6), (1, 5));
+        assert_eq!(idx.line_col(7), (2, 0));
+    }
 }
