@@ -11,7 +11,8 @@
 # Requests are JSON lines on stdin; each gets one JSON line on stdout:
 # `{"ok":true,...}` or `{"ok":false,"error":{"class":...,"message":...}}`.
 # Everything RuboCop writes to $stderr/$stdout during a request is captured
-# and returned in "stderr"/"stdout", so the Rust side can print it in order.
+# and returned in "output" as [stream, text] pairs in write order, so the
+# Rust side can print it in order.
 #
 # Requests that can change RuboCop's global state (plugins, requires) return
 # that state afterwards, so the Rust side can mirror it: the default
@@ -209,11 +210,32 @@ module RuboCopNativeConfigHelper
     raise Gem::LoadError, "Unable to find gem #{gem_name}; is the gem installed? #{e}"
   end
 
+  # A stream that records each write, tagged with its stream name, in one
+  # list shared by $stdout and $stderr, so output keeps its write order.
+  class OrderedCapture < StringIO
+    def initialize(name, events)
+      super()
+      @name = name
+      @events = events
+    end
+
+    def write(*strings)
+      text = strings.join
+      if (last = @events.last) && last[0] == @name
+        last[1] << text
+      else
+        @events << [@name, +text]
+      end
+      text.bytesize
+    end
+  end
+
   def serve
     while (line = PROTO_IN.gets)
       req = JSON.parse(line)
-      err = StringIO.new
-      out = StringIO.new
+      events = []
+      err = OrderedCapture.new('stderr', events)
+      out = OrderedCapture.new('stdout', events)
       saved_err = $stderr
       saved_out = $stdout
       $stderr = err
@@ -226,8 +248,7 @@ module RuboCopNativeConfigHelper
         $stderr = saved_err
         $stdout = saved_out
       end
-      resp['stderr'] = err.string
-      resp['stdout'] = out.string
+      resp['output'] = events
       PROTO_OUT.write(JSON.generate(resp))
       PROTO_OUT.write("\n")
     end
