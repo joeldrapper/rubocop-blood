@@ -392,7 +392,7 @@ fn upstream_formatters() {
             &[],
             &[
                 "progress", "simple", "clang", "emacs", "files", "quiet", "offenses", "worst",
-                "github",
+                "github", "pacman",
             ],
             false,
             false,
@@ -491,14 +491,22 @@ fn upstream_formatters() {
         for key in keys {
             let mut a = with(&["-D", "--no-color", "--format"]);
             a.push(key);
+            // In parallel mode upstream calls file_started for files ahead of
+            // their file_finished as workers pick them up; pacman shows it.
+            if *key == "pacman" {
+                a.push("--no-parallel");
+            }
             check(key.to_string(), ours(key, Some(false), false), a);
         }
-        for key in ["progress", "simple", "offenses"]
+        for key in ["progress", "simple", "offenses", "pacman"]
             .iter()
             .filter(|k| keys.contains(k))
         {
             let mut a = with(&["-D", "--color", "--format"]);
             a.push(key);
+            if *key == "pacman" {
+                a.push("--no-parallel");
+            }
             check(format!("{key} --color"), ours(key, Some(true), false), a);
         }
     }

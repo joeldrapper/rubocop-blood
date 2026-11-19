@@ -20,7 +20,25 @@ pub enum Style {
     Progress,
     /// `quiet`: `simple` without the summary when there are no offenses.
     Quiet,
+    /// `pacman`: a line of dots eaten file by file, the clang listing as it
+    /// goes.
+    Pacman,
 }
+
+/// `PacmanFormatter`'s progress line.
+struct Pacman {
+    line: String,
+    total_files: usize,
+    repetitions: usize,
+    cols: usize,
+    /// `PACMAN` and `PACDOT`, colored with the global Rainbow (the constants
+    /// are built when the class is autoloaded, after the CLI has applied
+    /// `--[no-]color`).
+    pacman: String,
+    pacdot: String,
+}
+
+const GHOST: &str = "\u{15E3}";
 
 pub struct TextFormatter {
     style: Style,
@@ -34,6 +52,7 @@ pub struct TextFormatter {
     /// `progress`: the offense listing, written by `finished`.
     report: Vec<u8>,
     any_offenses: bool,
+    pacman: Option<Pacman>,
 }
 
 /// `SimpleTextFormatter::COLOR_FOR_SEVERITY`.
@@ -53,6 +72,27 @@ impl TextFormatter {
         rainbow: Rainbow,
         opts: &FormatterOptions,
     ) -> TextFormatter {
+        let pacman = (style == Style::Pacman).then(|| {
+            let global = Rainbow {
+                enabled: opts.global_color,
+            };
+            // Rainbow(s).yellow.bright
+            let bright = |s: &str| {
+                if global.enabled {
+                    super::color::wrap_with_sgr(&global.paint(s, Color::Yellow), "1")
+                } else {
+                    s.to_string()
+                }
+            };
+            Pacman {
+                line: String::new(),
+                total_files: 0,
+                repetitions: 0,
+                cols: pacman_cols(out.tty),
+                pacman: bright("\u{15E7}"),
+                pacdot: bright("\u{2022}"),
+            }
+        });
         TextFormatter {
             style,
             out,
@@ -64,7 +104,49 @@ impl TextFormatter {
             total_correctable_count: 0,
             report: Vec::new(),
             any_offenses: false,
+            pacman,
         }
+    }
+
+    /// `PacmanFormatter#update_progress_line`.
+    fn update_progress_line(&mut self) {
+        let p = self.pacman.as_mut().expect("pacman");
+        let n = if p.total_files <= p.cols {
+            p.total_files
+        } else if p.total_files / p.cols != p.repetitions {
+            p.cols
+        } else {
+            p.total_files - p.cols * p.repetitions
+        };
+        p.line = p.pacdot.repeat(n);
+    }
+
+    /// `PacmanFormatter#step`: the first pacman or dot becomes `character`.
+    fn step(&mut self, character: &str) -> io::Result<()> {
+        let p = self.pacman.as_mut().expect("pacman");
+        let at = [p.line.find(&p.pacman), p.line.find(&p.pacdot)]
+            .into_iter()
+            .flatten()
+            .min();
+        if let Some(i) = at {
+            let len = if p.line[i..].starts_with(&p.pacman) {
+                p.pacman.len()
+            } else {
+                p.pacdot.len()
+            };
+            p.line.replace_range(i..i + len, character);
+        }
+        self.out.write_all(p.line.as_bytes())?;
+        self.out.write_all(b"\r")?;
+        // Upstream tests the last character, so a colored ghost (which ends
+        // in an escape sequence) never ends a line.
+        if !(p.line.ends_with(GHOST) || p.line.ends_with('.')) {
+            return Ok(());
+        }
+        p.repetitions += 1;
+        self.out.write_all(b"\n")?;
+        self.update_progress_line();
+        Ok(())
     }
 
     fn count_stats(&mut self, offenses: &[Offense]) {
@@ -335,6 +417,21 @@ pub(super) fn summary(
     }
 }
 
+/// `PacmanFormatter#cols`: the terminal's width, else 80.
+///
+/// Not reproduced: upstream asks the terminal (`IO#winsize`); this reads
+/// `COLUMNS` instead.
+fn pacman_cols(tty: bool) -> usize {
+    if !tty {
+        return 80;
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(80)
+}
+
 impl Formatter for TextFormatter {
     fn started(&mut self, target_files: &[PathBuf]) -> io::Result<()> {
         self.total_offense_count = 0;
@@ -347,10 +444,20 @@ impl Formatter for TextFormatter {
             );
             self.out.write_all(s.as_bytes())?;
         }
+        if let Some(p) = self.pacman.as_mut() {
+            p.total_files = target_files.len();
+            let s = format!("Eating {}\n", pluralize(target_files.len(), "file", false));
+            self.out.write_all(s.as_bytes())?;
+            self.update_progress_line();
+        }
         Ok(())
     }
 
     fn file_started(&mut self, _path: &Path) -> io::Result<()> {
+        if let Some(p) = &self.pacman {
+            let pacman = p.pacman.clone();
+            self.step(&pacman)?;
+        }
         Ok(())
     }
 
@@ -377,6 +484,24 @@ impl Formatter for TextFormatter {
                     Some(o) => self.colored_severity_code(o),
                 };
                 self.out.write_all(mark.as_bytes())
+            }
+            Style::Pacman => {
+                if !offenses.is_empty() {
+                    self.count_stats(offenses);
+                }
+                // next_step: the ghost takes the last offense's color.
+                match offenses.last() {
+                    None => self.step(".")?,
+                    Some(o) => {
+                        let ghost = self.rainbow.paint(GHOST, severity_color(o.severity));
+                        self.step(&ghost)?;
+                    }
+                }
+                let mut w = Vec::new();
+                for o in offenses {
+                    self.report_offense(&mut w, path, o, source);
+                }
+                self.out.write_all(&w)
             }
             _ if offenses.is_empty() => Ok(()),
             Style::Simple | Style::Quiet => {

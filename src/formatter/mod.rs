@@ -4,9 +4,9 @@
 //! The runner builds a [`FormatterSet`] from the `-f`/`-o` pairs (see
 //! [`FormatterSet::from_specs`]) and calls the [`Formatter`] methods in
 //! target-file order. Built in: `progress` (the default), `json`, `simple`,
-//! `clang`, `emacs`, `files`, `quiet`, `offenses`, `worst`, `github`.
+//! `clang`, `emacs`, `files`, `quiet`, `offenses`, `worst`, `github`, `pacman`.
 //! The other upstream formatters (`autogenconf`, `fuubar`, `html`, `junit`,
-//! `markdown`, `pacman`, `sarif`, `tap`) and custom formatter classes give
+//! `markdown`, `sarif`, `tap`) and custom formatter classes give
 //! [`FormatterError::NotImplemented`].
 
 // The runner (milestone 1 integration) is the user of this API.
@@ -353,6 +353,12 @@ pub fn create(
         )),
         "quiet" => Box::new(text::TextFormatter::new(
             text::Style::Quiet,
+            output,
+            rainbow,
+            opts,
+        )),
+        "pacman" => Box::new(text::TextFormatter::new(
+            text::Style::Pacman,
             output,
             rainbow,
             opts,
