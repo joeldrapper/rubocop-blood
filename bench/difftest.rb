@@ -5,7 +5,11 @@
 #
 #   ruby bench/difftest.rb [options]
 #
-#   --repos a,b         corpus repos (default: every repo in bench/corpus.txt)
+#   --repos a,b         corpus repos (default: every repo in bench/corpus.txt;
+#                       `--repos none` for spec suites only)
+#   --specs a,b         spec-suite corpus (docs/spec-corpus.md): each suite in
+#                       <corpus>/specs/<suite> is one more variant, `spec`, run
+#                       with its plugins on the gem path (bench/specs/env.sh)
 #   --variants src,default
 #                       src = the repo's own config (/home/user/corpus/src/<repo>),
 #                       default = default config (/home/user/corpus/default/<repo>)
@@ -58,7 +62,8 @@ opts = {
   show: 10
 }
 OptionParser.new do |o|
-  o.on('--repos LIST') { |v| opts[:repos] = v.split(',') }
+  o.on('--repos LIST') { |v| opts[:repos] = v == 'none' ? [] : v.split(',') }
+  o.on('--specs LIST') { |v| opts[:specs] = v.split(',') }
   o.on('--variants LIST') { |v| opts[:variants] = v.split(',') }
   o.on('--modes LIST') { |v| opts[:modes] = v.split(',') }
   o.on('--native BIN') { |v| opts[:native] = File.expand_path(v) }
@@ -79,10 +84,34 @@ end
 repos = opts[:repos] ? CORPUS.select { |r| opts[:repos].include?(r[:name]) } : CORPUS
 abort "unknown repos: #{opts[:repos] - repos.map { _1[:name] }}" if opts[:repos] && repos.size != opts[:repos].size
 
+# Spec suites: the variant `spec` of a pseudo-repo per suite, keyed by the
+# spec sources' commit and the generated corpus's manifest.
+SPEC_SUITES = File.readlines(File.join(HERE, 'specs', 'sources.txt')).filter_map do |l|
+  next if l.start_with?('#') || l.strip.empty?
+
+  name, repo, _tag, sha = l.split
+  { name: name, repo: repo, sha: sha, spec: true }
+end
+if opts[:specs]
+  specs = SPEC_SUITES.select { |s| opts[:specs].include?(s[:name]) }
+  abort "unknown spec suites: #{opts[:specs] - specs.map { _1[:name] }}" if specs.size != opts[:specs].size
+  specs.each do |s|
+    manifest = File.join(opts[:corpus], 'specs', "#{s[:name]}.manifest.jsonl")
+    s[:sha] += "+#{Digest::SHA256.file(manifest).hexdigest[0, 16]}" if File.exist?(manifest)
+  end
+  repos += specs
+end
+
 # Environment a variant needs on both sides. rubocop-rspec's own config loads
 # the repo's unreleased plugin code (Bundler's `gemspec`); prepare_corpus.sh
 # installs it as a gem into its own GEM_HOME.
 def variant_env(corpus, repo, variant)
+  if variant == 'spec'
+    # bench/specs/env.sh
+    system_gems = Gem.default_dir
+    home = File.join(corpus, 'specs-gems')
+    return { 'GEM_HOME' => home, 'GEM_PATH' => [home, system_gems].join(File::PATH_SEPARATOR) }
+  end
   return {} unless repo == 'rubocop-rspec' && variant == 'src'
 
   gems = File.join(corpus, 'gems', 'rubocop-rspec')
@@ -225,8 +254,8 @@ FileUtils.mkdir_p(opts[:out])
 rows = []
 total_diffs = 0
 repos.each do |repo|
-  opts[:variants].each do |variant|
-    dir = File.join(opts[:corpus], variant, repo[:name])
+  (repo[:spec] ? ['spec'] : opts[:variants]).each do |variant|
+    dir = File.join(opts[:corpus], variant == 'spec' ? 'specs' : variant, repo[:name])
     unless Dir.exist?(dir)
       warn "skipping #{repo[:name]} (#{variant}): #{dir} missing (bench/prepare_corpus.sh)"
       next
