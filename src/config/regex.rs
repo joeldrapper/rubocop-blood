@@ -176,10 +176,12 @@ pub fn translate(source: &str, icase: bool, extended: bool) -> String {
                 i = end;
             }
             '(' if chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&'#') => {
-                // `(?#...)`: copy through the closing paren.
-                let end = (i..chars.len())
-                    .find(|&j| chars[j] == ')')
-                    .map_or(chars.len(), |j| j + 1);
+                // `(?#...)`: copy through the first unescaped `)`.
+                let mut j = i + 3;
+                while j < chars.len() && chars[j] != ')' {
+                    j += if chars[j] == '\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(chars.len());
                 out.extend(&chars[i..end]);
                 i = end;
             }
@@ -334,6 +336,8 @@ mod tests {
         // Extended mode: comments and whitespace.
         assert!(m("a # [\n b", 2, "ab"));
         assert!(m(r"(?#[)\w", 0, "a"));
+        assert!(!m(r"(?#a\)(?u)\w", 0, "é") && m(r"(?#a\)(?u)\w", 0, "a"));
+        assert!(m(r"(?#a\\)x", 0, "x"));
         // A literal `]` first in a class.
         assert!(m(r"[]a]", 0, "]"));
     }
