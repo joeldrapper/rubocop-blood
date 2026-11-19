@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 361 | 0 | 30 | 3 | 394 |
+| true | 354 | 0 | 37 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -23,20 +23,20 @@ Default-enabled first, then by cost.
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | ported | Upstream raises `NoMethodError` (reported as a cop error on stderr) when a heredoc on the last token's line holds a `__END__` line before blank lines inside an interpolation; native keeps the offenses found before that point but prints no error. |
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
-| Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | bridge |  |
+| Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | bridge |  |
 | Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
 | Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
 | Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Style/RedundantSelf | true | safe | 6150 | 1.14% | ported | zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4 |
-| Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | bridge |  |
+| Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | ported | 0 diffs incl. edits: spec corpus (g01-g12) and all 10 corpus variants (1,091 offenses); also 5 repos x {with_fixed_indentation, + HashAlignment separator, + Width 4, tabs} (~139k offenses) |
 | Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/MissingCopEnableDirective | true |  | 5212 | 0.97% | ported | 0 diffs: spec corpus, corpus (own/default config). Assumes default run options 
             (--only/--except/--safe/pending/preview flags) for config-disabled cops |
-| Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | bridge |  |
+| Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | ported | 0 diffs incl. edits: spec corpus (g01-g11) and all 10 corpus variants (236 offenses) |
 | Layout/DotPosition | true | safe | 4489 | 0.83% | ported | 0 diffs incl. edits: spec corpus (g01-g02, both styles, 37 offenses) and all 10 corpus variants (85 offenses) |
-| Layout/SpaceBeforeFirstArg | true | safe | 4455 | 0.83% | bridge |  |
+| Layout/SpaceBeforeFirstArg | true | safe | 4455 | 0.83% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
 | Lint/CopDirectiveSyntax | true | safe | 4345 | 0.81% | ported | 0 diffs: spec corpus, corpus (own/default config). An ambiguous cop name 
             (upstream raises) ends the investigation silently |
 | Style/BlockDelimiters | true | safe | 4158 | 0.77% | bridge |  |
@@ -47,11 +47,11 @@ Default-enabled first, then by cost.
 | Style/TrailingCommaInArguments | true | safe | 3685 | 0.68% | ported | zero diffs (offenses + edits): spec corpus, 5 repos default/src, 4 styles x Ruby 2.7/3.4 on lib trees and adversarial inputs |
 | Style/StringLiteralsInInterpolation | true | safe | 3501 | 0.65% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Metrics/BlockLength | true |  | 3499 | 0.65% | bridge |  |
-| Layout/ClosingParenthesisIndentation | true | safe | 3438 | 0.64% | bridge |  |
+| Layout/ClosingParenthesisIndentation | true | safe | 3438 | 0.64% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 17 offenses) and all 10 corpus variants (3 offenses); edge cases (interpolation, pins, patterns, not(), tabs, Width, CRLF, BOM, Ruby 3.4) match |
 | Metrics/CyclomaticComplexity | true |  | 3399 | 0.63% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | ported | nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
 | Layout/CommentIndentation | true | safe | 3386 | 0.63% | ported | 0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense) |
-| Layout/ElseAlignment | true | safe | 3313 | 0.62% | bridge |  |
+| Layout/ElseAlignment | true | safe | 3313 | 0.62% | ported | 0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses) |
 | Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | bridge |  |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
 | Naming/VariableName | true |  | 3047 | 0.57% | bridge |  |
@@ -63,7 +63,7 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | ported | 0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses) |
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
 | Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
-| Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | bridge |  |
+| Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | ported | 0 diffs incl. edits: spec corpus (g01-g06, 69 offenses), extra edge cases (2.7/3.3/3.4 prism, no_space braces, CRLF, BOM, Shift_JIS) and all 10 corpus variants (258 offenses) |
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
