@@ -184,7 +184,8 @@ pub fn autocorrect_policy(cop_config: &CopConfig, editor_mode: bool) -> (bool, b
     (always || (contextual && !editor_mode), !disabled)
 }
 
-/// Applies `Severity` and `AutoCorrect` to an offense Rust produced.
+/// Applies `Severity`, `AutoCorrect` and `Safe`/`SafeAutoCorrect` to an
+/// offense Rust produced.
 /// `warn` receives an invalid-severity warning (upstream prints it once per
 /// offense).
 pub fn apply_overrides(
@@ -198,6 +199,10 @@ pub fn apply_overrides(
         Ok(None) => {}
         Err(w) => warn(w),
     }
+    // `Offense#correction_safe` is `safe_autocorrect?`:
+    // `cop_config.fetch('Safe', true) && cop_config.fetch('SafeAutoCorrect', true)`.
+    let flag = |k: &str| cop_config.get(k).is_none_or(Value::truthy);
+    o.correction_safe = flag("Safe") && flag("SafeAutoCorrect");
     if o.correctable {
         let (correctable, keep_edits) = autocorrect_policy(cop_config, editor_mode);
         o.correctable = correctable;
