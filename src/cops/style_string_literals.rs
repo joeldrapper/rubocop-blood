@@ -461,7 +461,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 /// literal into `tSTRING_CONTENT` tokens: after every newline, except a
 /// newline escaped by an odd number of backslashes in an interpolating
 /// literal (a line continuation). Returns byte ranges.
-fn line_chunks(src: &[u8], begin: usize, end: usize, interpolating: bool) -> Vec<(usize, usize)> {
+pub(crate) fn line_chunks(
+    src: &[u8],
+    begin: usize,
+    end: usize,
+    interpolating: bool,
+) -> Vec<(usize, usize)> {
     let mut chunks = vec![];
     let mut start = begin;
     for i in begin..end {
@@ -531,7 +536,7 @@ pub fn double_quotes_required(s: &[u8]) -> bool {
 /// The replacement `StringLiteralCorrector` makes for a `str` with value
 /// `value`, or `None` where emulating Ruby's `String#inspect` is out of scope
 /// (invalid UTF-8).
-fn correction(value: &[u8], style: EnforcedStyle) -> Option<String> {
+pub(crate) fn correction(value: &[u8], style: EnforcedStyle) -> Option<String> {
     let value = std::str::from_utf8(value).ok()?;
     let inspected = inspect(value);
     Some(match style {
