@@ -404,9 +404,9 @@ fn else_body<'pr>(src: &[u8], e: Option<ruby_prism::ElseNode<'pr>>, scope: bool)
 // ---------------------------------------------------------------------------
 // The checker
 
-struct Checker<'a, 'pr> {
+struct Checker<'a, 'f, 'pr> {
     cfg: &'a Config,
-    file: &'a super::FileContext<'a>,
+    file: &'a super::FileContext<'f>,
     autocorrect: bool,
     strings: StringRanges,
     bom_line1: bool,
@@ -423,7 +423,7 @@ struct Checker<'a, 'pr> {
     offenses: Vec<Offense>,
 }
 
-impl<'a, 'pr> Checker<'a, 'pr> {
+impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
     fn src(&self) -> &'a [u8] {
         &self.file.source.raw
     }
@@ -997,7 +997,7 @@ fn class_constructor(node: &Node<'_>) -> bool {
     }
 }
 
-impl<'a, 'pr> Visit<'pr> for Checker<'a, 'pr> {
+impl<'a, 'f, 'pr> Visit<'pr> for Checker<'a, 'f, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.here = self.scope;
         self.scopes.push(self.scope);

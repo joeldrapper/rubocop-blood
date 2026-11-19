@@ -126,9 +126,9 @@ struct Item {
     bare_access_modifier: bool,
 }
 
-struct Checker<'a, 'pr> {
+struct Checker<'a, 'f, 'pr> {
     cfg: &'a Config,
-    file: &'a super::FileContext<'a>,
+    file: &'a super::FileContext<'f>,
     strings: StringRanges,
     /// Prism nodes entered through `visit`.
     stack: Vec<Node<'pr>>,
@@ -161,7 +161,7 @@ fn bare_access_modifier(node: &Node<'_>, scope: bool) -> bool {
         && ACCESS_MODIFIERS.contains(&call.name().as_slice())
 }
 
-impl<'a, 'pr> Checker<'a, 'pr> {
+impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
     fn items(&self, nodes: &[Node<'pr>], scope: bool) -> Vec<Item> {
         nodes
             .iter()
@@ -370,7 +370,7 @@ fn body_nodes<'pr>(body: Option<Node<'pr>>) -> Vec<Node<'pr>> {
     }
 }
 
-impl<'a, 'pr> Visit<'pr> for Checker<'a, 'pr> {
+impl<'a, 'f, 'pr> Visit<'pr> for Checker<'a, 'f, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.here = self.scope;
         self.scopes.push(self.scope);

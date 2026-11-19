@@ -1,8 +1,11 @@
 //! Helpers shared by native cops: positions as upstream's `Util`,
-//! `RangeHelp` and `Alignment` see them, and upstream's
-//! `AlignmentCorrector`.
+//! `RangeHelp` and `Alignment` see them, upstream's `AlignmentCorrector`,
+//! and Parser-AST shapes (`shapes`).
 
 pub mod alignment_corrector;
+mod shapes;
+
+pub use shapes::*;
 
 use crate::source::SourceFile;
 
