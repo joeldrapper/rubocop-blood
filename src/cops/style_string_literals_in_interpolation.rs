@@ -10,7 +10,9 @@
 //! strings are Parser `str`s is as in `Style/StringLiterals`: a `'`/`"`
 //! literal whose content spans several physical lines is a `dstr` there.
 
-use super::style_string_literals::{EnforcedStyle, correction, line_chunks, wrong_quotes};
+use super::style_string_literals::{
+    EnforcedStyle, ValueEncoding, line_chunks, node_correction, wrong_quotes,
+};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
     InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode,
@@ -59,14 +61,25 @@ impl super::NativeCop for StringLiteralsInInterpolation {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self.style)
+        check(
+            &file.source.raw,
+            &file.parse.node(),
+            self.style,
+            ValueEncoding::of(file.source),
+        )
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, style: EnforcedStyle) -> Vec<Offense> {
+pub fn check(
+    src: &[u8],
+    root: &Node<'_>,
+    style: EnforcedStyle,
+    enc: ValueEncoding<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         src,
         style,
+        enc,
         interpolation: 0,
         offenses: vec![],
     };
@@ -77,6 +90,7 @@ pub fn check(src: &[u8], root: &Node<'_>, style: EnforcedStyle) -> Vec<Offense> 
 struct Checker<'a> {
     src: &'a [u8],
     style: EnforcedStyle,
+    enc: ValueEncoding<'a>,
     /// Depth of interpolations of `dstr`/`dsym`/`regexp` nodes we are in.
     interpolation: u32,
     offenses: Vec<Offense>,
@@ -125,12 +139,12 @@ impl Checker<'_> {
         if !wrong_quotes(&self.src[begin..end], self.style) {
             return;
         }
-        let edits = correction(node.unescaped(), self.style)
+        let edits = node_correction(node, self.enc, self.style)
             .map(|replacement| {
                 vec![Edit {
                     begin,
                     end,
-                    replacement: replacement.into(),
+                    replacement,
                     replacement_json: None,
                 }]
             })
@@ -187,7 +201,7 @@ mod tests {
     fn run(src: &str, style: EnforcedStyle) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), style)
+        check(src.as_bytes(), &result.node(), style, ValueEncoding::Utf8)
             .into_iter()
             .map(|o| src[o.begin..o.end].to_string())
             .collect()
