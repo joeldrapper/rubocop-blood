@@ -95,7 +95,7 @@ Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
 | Task | Owner | Status |
 |---|---|---|
 | Milestone 2: single corrector + iterate-until-stable loop, `-a`/`-A` byte-identical | unassigned | next |
-| Milestone 3: port default cops, costliest first (`COPS.md`), via `src/cops/mod.rs` hook | porting threads | next |
+| Milestone 3: port default cops, costliest first (`COPS.md`). Every core cop has a stub file `src/cops/<dept>_<cop>.rs` already registered; a port edits only that file (claim it with `Status::Porting`), never `mod.rs` or `COPS.md` (see `src/cops/mod.rs`) | porting threads | next |
 | M3 shared helper: Parser-compatible token stream on Prism (needed by ExtraSpacing, SpaceAroundOperators and most Layout cops) | unassigned | next, before token-based ports |
 | M3: native Lint/Syntax + old-target version gate (DECISIONS.md option A) | unassigned | needed for "no Ruby with default config" |
 | Result cache, `-V` without Ruby, remote `inherit_from`, `--changed` | later | open |
