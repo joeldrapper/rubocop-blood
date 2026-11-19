@@ -27,6 +27,7 @@
 pub mod annotate;
 pub mod commands;
 pub mod inspect;
+mod processed;
 pub mod selection;
 
 use crate::bridge::pool::{Pool, PoolOptions};

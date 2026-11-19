@@ -10,15 +10,18 @@
 //!    the worker's parser rejects keeps only the worker's offenses
 //!    (`Lint/Syntax`), as upstream runs no other cop on it.
 //! 4. `Severity`/`AutoCorrect` overrides for Rust's offenses; annotation of
-//!    every message; directives mark disabled offenses.
+//!    every message; directives mark disabled offenses. For a file a plugin
+//!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
+//!    the worker returns (`processed`).
 //! 5. `Lint/RedundantCopDisableDirective`, then drop disabled offenses and
 //!    sort as upstream (`Offense#<=>`).
 
 use super::annotate::{Annotator, apply_overrides};
+use super::processed::LineMap;
 use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
-use crate::directives::{self, CommentConfig, RedundantOptions};
+use crate::directives::{self, Comment, CommentConfig, RedundantOptions};
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use std::collections::HashSet;
@@ -121,7 +124,7 @@ fn inspect_source(
     };
 
     // Directives. Upstream has no comments for a file it can't decode.
-    let cc = if decodable {
+    let mut cc = if decodable {
         let comments = directives::comments(&parse);
         match CommentConfig::new(&src.raw, &parse, &comments, &pstr, &*plan.index, &dcfg) {
             Ok(cc) => Some(cc),
@@ -133,12 +136,6 @@ fn inspect_source(
     } else {
         None
     };
-    if let Some(cc) = &cc {
-        for w in cc.warnings() {
-            rep.stderr
-                .push_str(&format!("{}: Warning: {w}\n", ctx.smart_path(&pstr)));
-        }
-    }
     let empty = HashSet::new();
     let opt_in = cc.as_ref().map_or(&empty, |c| c.opt_in_cops());
     let standby = plan.standby_opt_ins(opt_in);
@@ -159,6 +156,7 @@ fn inspect_source(
 
     let mut offenses: Vec<Offense> = vec![];
     let mut valid = prism_ok;
+    let mut processed = None;
     if !bridged.is_empty() {
         let set = plan.cop_set(bridged);
         let t0 = Instant::now();
@@ -212,6 +210,7 @@ fn inspect_source(
             }
         }
         valid = result.valid.unwrap_or(prism_ok);
+        processed = result.processed;
         for b in result.offenses {
             let mut o = b.offense;
             let cop_config = plan.badge_config(&o.cop_name);
@@ -268,21 +267,61 @@ fn inspect_source(
         }
     }
 
+    // The directives of a preprocessed file are those of its Ruby.
+    let dir_src: &[u8] = processed.as_ref().map_or(&src.raw, |p| &p.source);
+    let line_map = processed
+        .as_ref()
+        .map(|p| LineMap::new(&src.raw, &p.source));
+    if let Some(p) = &processed
+        && decodable
+    {
+        let pparse = ruby_prism::parse(&p.source);
+        let comments: Vec<Comment> = p
+            .comments
+            .iter()
+            .map(|&(begin, end)| Comment { begin, end })
+            .collect();
+        let tokens = directives::comments(&pparse);
+        match CommentConfig::with_token_comments(
+            &p.source,
+            &pparse,
+            &comments,
+            &tokens,
+            &pstr,
+            &*plan.index,
+            &dcfg,
+        ) {
+            Ok(c) => cc = Some(c),
+            Err(e) => {
+                rep.fatal = Some(Fatal::error(e.message));
+                return;
+            }
+        }
+    }
+    if let Some(cc) = &cc {
+        for w in cc.warnings() {
+            rep.stderr
+                .push_str(&format!("{}: Warning: {w}\n", ctx.smart_path(&pstr)));
+        }
+    }
+    let to_dir = |off: usize| line_map.as_ref().map_or(off, |m| m.to_processed(off));
+
     // Disable directives (`Cop::Base#enabled_lines?`).
     if let Some(cc) = &cc
         && !ctx.ignore_disable_comments
     {
         for o in &mut offenses {
+            let (begin, end) = (to_dir(o.begin), to_dir(o.end));
             let disabled = if o.global {
                 !cc.cop_enabled_at_line(&o.cop_name, 0)
             } else {
-                cc.offense_disabled(&o.cop_name, o.begin, o.end)
+                cc.offense_disabled(&o.cop_name, begin, end)
             };
             if disabled {
                 o.disabled = true;
                 o.edits.clear();
                 if !o.global {
-                    o.justification = cc.suppression_reason(&o.cop_name, o.begin, o.end);
+                    o.justification = cc.suppression_reason(&o.cop_name, begin, end);
                 }
             }
         }
@@ -297,17 +336,32 @@ fn inspect_source(
             ignore_disable_comments: ctx.ignore_disable_comments,
         };
         if directives::redundant_check_runs(cc, &dcfg, &ropts, valid) {
-            let res = directives::redundant_disables(
-                &src.raw,
-                cc,
-                &*plan.index,
-                &dcfg,
-                &ropts,
-                &offenses,
-            );
+            let moved: Vec<Offense>;
+            let seen = match &line_map {
+                Some(_) => {
+                    moved = offenses
+                        .iter()
+                        .map(|o| {
+                            let mut o = o.clone();
+                            (o.begin, o.end) = (to_dir(o.begin), to_dir(o.end));
+                            o
+                        })
+                        .collect();
+                    &moved
+                }
+                None => &offenses,
+            };
+            let res =
+                directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
             let cop_config = plan.badge_config(REDUNDANT_DIRECTIVE_COP);
             for d in res.offenses {
                 let mut o = d.offense;
+                if let Some(m) = &line_map {
+                    (o.begin, o.end) = (m.to_raw(o.begin), m.to_raw(o.end));
+                    for e in &mut o.edits {
+                        (e.begin, e.end) = (m.to_raw(e.begin), m.to_raw(e.end));
+                    }
+                }
                 o.disabled = d.disabled;
                 let mut warns = vec![];
                 apply_overrides(&mut o, &cop_config, ctx.editor_mode, &mut |w| warns.push(w));

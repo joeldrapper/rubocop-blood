@@ -400,12 +400,12 @@ module RuboCopNativeWorker
       t2 = RuboCopNativeWorker.now_us
       # rubocop-md reports offenses in the Markdown file's own buffer
       # (`range_for_original`), not in the Ruby it parsed.
-      buffer = ps.respond_to?(:markdown_document) && ps.markdown_document ? ps.markdown_document.buffer : ps.buffer
-      map = OffsetMap.for(src, buffer)
+      document = ps.markdown_document if ps.respond_to?(:markdown_document)
+      map = OffsetMap.for(src, document ? document.buffer : ps.buffer)
       offenses = report.offenses.map { |o| offense_data(o, map) }
       errors = report.errors.map { |e| cop_error_data(e) }
       t3 = RuboCopNativeWorker.now_us
-      {
+      response = {
         'ok' => true,
         'offenses' => offenses,
         'errors' => errors,
@@ -415,6 +415,30 @@ module RuboCopNativeWorker
         'valid' => ps.valid_syntax?,
         't' => { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
       }
+      response['processed'] = processed_ruby(ps) if document
+      response
+    end
+
+    # The Ruby rubocop-md made of a Markdown file and its comments (with
+    # `<!-- # rubocop:... -->` prose already narrowed to the directive), in
+    # bytes: the client reads the directives from these.
+    def processed_ruby(ps)
+      source = ps.buffer.source
+      bytes = nil
+      unless source.ascii_only?
+        bytes = []
+        b = 0
+        source.each_char do |ch|
+          bytes << b
+          b += ch.bytesize
+        end
+        bytes << b
+      end
+      comments = ps.comments.map do |c|
+        r = c.source_range
+        bytes ? [bytes[r.begin_pos], bytes[r.end_pos]] : [r.begin_pos, r.end_pos]
+      end
+      { 'source' => source, 'comments' => comments }
     end
 
     def offense_data(offense, map)

@@ -148,9 +148,25 @@ impl CommentConfig {
         reg: &dyn CopRegistry,
         cfg: &dyn DirectiveConfig,
     ) -> Result<CommentConfig, AmbiguousCopName> {
+        Self::with_token_comments(src, parse, comments, comments, path, reg, cfg)
+    }
+
+    /// `new` for a source whose `ProcessedSource#comments` are not its
+    /// comment tokens (rubocop-md narrows a `<!-- # rubocop:... -->` prose
+    /// comment to the directive): directives come from `comments`, which
+    /// lines hold only comments from `tokens`.
+    pub fn with_token_comments(
+        src: &[u8],
+        parse: &ParseResult<'_>,
+        comments: &[Comment],
+        tokens: &[Comment],
+        path: &str,
+        reg: &dyn CopRegistry,
+        cfg: &dyn DirectiveConfig,
+    ) -> Result<CommentConfig, AmbiguousCopName> {
         let no_directives = !contains(src, b"rubocop");
         let data_start = parse.data_loc().map(|l| l.start() as usize);
-        let lines = SourceLines::new(src, comments, data_start);
+        let lines = SourceLines::new(src, tokens, data_start);
         let mut directives = Vec::new();
         if !no_directives {
             for c in comments {

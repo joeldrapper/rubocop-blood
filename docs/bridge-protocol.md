@@ -183,6 +183,13 @@ Response:
 - `valid`: `ProcessedSource#valid_syntax?` with the target Ruby's parser.
   When it is false upstream runs no cop but `Lint/Syntax` on the file, so
   the client drops its native cops' offenses for it.
+- `processed` (only for a file a plugin turns into Ruby: rubocop-md's
+  Markdown): `{"source": "...", "comments": [[b, e], ...]}`, the Ruby that
+  was parsed (`buffer.source`) and `ProcessedSource#comments` as byte ranges
+  into it (rubocop-md narrows a `<!-- # rubocop:... -->` line to the
+  directive). Its lines are the file's lines. The client reads directives
+  from these, as upstream does; offense positions are in the file's own
+  bytes (rubocop-md's `range_for_original`).
 - `errors`: exceptions cops raised, caught by the Commissioner, classified like
   `Team#process_errors`:
   `{"kind":"error"|"warning","cop":"Lint/Foo","line":12,"column":4,"class":"NoMethodError","message":"...","backtrace":[...]}`.

@@ -69,6 +69,19 @@ pub struct FileResult {
     /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
     /// request failed).
     pub valid: Option<bool>,
+    /// The Ruby a plugin made of the file (rubocop-md: Markdown with its
+    /// prose commented out), when it is not the file itself. Directives
+    /// apply to it, as upstream reads them from its comments.
+    pub processed: Option<ProcessedRuby>,
+}
+
+/// `ProcessedSource#buffer.source` and `#comments` of a preprocessed file,
+/// comment ranges in bytes of `source`. Lines correspond one to one with
+/// the file's lines.
+#[derive(Debug, Default)]
+pub struct ProcessedRuby {
+    pub source: Vec<u8>,
+    pub comments: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +334,17 @@ impl Pool {
             result.diagnostics = list.iter().map(diagnostic).collect();
         }
         result.valid = resp["valid"].as_bool();
+        let p = &resp["processed"];
+        if let Some(source) = p["source"].as_str() {
+            let u = |v: &Value| v.as_u64().unwrap_or(0) as usize;
+            result.processed = Some(ProcessedRuby {
+                source: source.as_bytes().to_vec(),
+                comments: p["comments"]
+                    .as_array()
+                    .map(|cs| cs.iter().map(|c| (u(&c[0]), u(&c[1]))).collect())
+                    .unwrap_or_default(),
+            });
+        }
         result
     }
 
