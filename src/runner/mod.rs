@@ -513,6 +513,21 @@ fn execute_runner(
         }
     };
 
+    // `Runner#build_project_index`: rubocop-native has no project index, so
+    // it says what upstream says when it cannot build one (`rubydex` not
+    // installed; the pinned Ruby is new enough for it).
+    if pwd_config
+        .all_cops("UseProjectIndex")
+        .is_some_and(Value::truthy)
+    {
+        let _ = out.flush();
+        eprint_str(&cli::paint_yellow(
+            color,
+            "`AllCops/UseProjectIndex` is enabled but the `rubydex` gem is not installed.\n\
+             Analyses that use the project index will be skipped. Add `gem 'rubydex'` to your Gemfile.\n",
+        ));
+    }
+
     if opts.list_target_files {
         for f in &files {
             let rel = ctx.env.relative_path(&f.to_string_lossy(), &ctx.env.cwd);
