@@ -507,12 +507,7 @@ fn pass(
             bridged.push(name.to_string());
         }
     }
-    let fctx = FileContext {
-        path,
-        source: src,
-        parse: &parse,
-        config,
-    };
+    let fctx = FileContext::new(path, src, &parse, config);
 
     // Correcting native cops first: whether they corrected anything decides
     // whether the bridge runs its non-correcting cops.
