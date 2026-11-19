@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 374 | 0 | 18 | 2 | 394 |
+| true | 373 | 0 | 19 | 2 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -20,7 +20,7 @@ Default-enabled first, then by cost.
 |---|---|---|---:|---:|---|---|
 | Layout/LineLength | true | safe | 14708 | 2.73% | bridge |  |
 | Style/StringLiterals | true | safe | 13345 | 2.48% | ported | spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness |
-| Layout/ExtraSpacing | true | safe | 11770 | 2.19% | bridge |  |
+| Layout/ExtraSpacing | true | safe | 11770 | 2.19% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | ported | Upstream raises `NoMethodError` (reported as a cop error on stderr) when a heredoc on the last token's line holds a `__END__` line before blank lines inside an interpolation; native keeps the offenses found before that point but prints no error. |
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
 | Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | bridge |  |
