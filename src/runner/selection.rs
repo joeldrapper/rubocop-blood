@@ -23,6 +23,20 @@ pub struct Selection {
     pub only_guide_cops: bool,
     /// `RUBOCOP_NATIVE_BRIDGE_ONLY=1`.
     pub bridge_only: bool,
+    /// `-a`/`-A`/`-x` (and `--disable-uncorrectable`): the run corrects.
+    pub autocorrect: Option<AutocorrectMode>,
+}
+
+/// How an autocorrecting run corrects (`options[:safe_autocorrect]`,
+/// `options[:disable_uncorrectable]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutocorrectMode {
+    /// `-a`: only cops whose correction is safe correct.
+    pub safe: bool,
+    /// `--disable-uncorrectable`: offenses that can't be corrected get a
+    /// `# rubocop:todo` comment. Native cops don't do this yet, so every
+    /// cop runs in the bridge under it.
+    pub disable_uncorrectable: bool,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -55,6 +69,7 @@ pub struct ConfigPlan {
     doc: OnceLock<ConfigDoc>,
     sets: Mutex<HashMap<Vec<String>, CopSet>>,
     pub index: Arc<CopIndex>,
+    pub autocorrect: Option<AutocorrectMode>,
 }
 
 impl ConfigPlan {
@@ -98,7 +113,8 @@ impl ConfigPlan {
             }
         }
         let mut native = HashMap::new();
-        if !sel.bridge_only {
+        let disable_uncorrectable = sel.autocorrect.is_some_and(|a| a.disable_uncorrectable);
+        if !sel.bridge_only && !disable_uncorrectable {
             for n in &names {
                 if let Some(cop) = crate::cops::find(n) {
                     let cop_config = config.for_badge_owned(n);
@@ -119,6 +135,7 @@ impl ConfigPlan {
             doc: OnceLock::new(),
             sets: Mutex::new(HashMap::new()),
             index,
+            autocorrect: sel.autocorrect,
         }
     }
 
@@ -159,6 +176,9 @@ impl ConfigPlan {
             .or_insert_with(|| CopSet {
                 id: next_id(),
                 names: Arc::new(names),
+                autocorrect: self.autocorrect.map(|a| {
+                    serde_json::json!({"safe": a.safe, "disable_uncorrectable": a.disable_uncorrectable})
+                }),
             })
             .clone()
     }

@@ -1,5 +1,14 @@
 //! One file through the pipeline: `Runner#file_offenses` without the result
-//! cache or autocorrection.
+//! cache.
+//!
+//! The file goes through `do_inspection_loop`: each pass is
+//! `Team#investigate_with_corrector` on the current source. With
+//! autocorrect, the correcting cops (native and bridged) run first; their
+//! correctors are collated in team order (`correct.rs`) and, if anything
+//! changed, the corrected source is inspected again, keeping only the
+//! corrected offenses of the pass before, until a pass corrects nothing
+//! (or the source repeats: an infinite loop). Without autocorrect that is
+//! one pass. The steps of a pass:
 //!
 //! 1. Read the source and resolve its config.
 //! 2. Parse with Prism; build the `CommentConfig`.
@@ -13,18 +22,22 @@
 //!    every message; directives mark disabled offenses. For a file a plugin
 //!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
 //!    the worker returns (`processed`).
-//! 5. `Lint/RedundantCopDisableDirective`, then drop disabled offenses and
-//!    sort as upstream (`Offense#<=>`).
+//! 5. On the last pass, `Lint/RedundantCopDisableDirective`
+//!    (`Runner#add_redundant_disables`; when it corrects, the corrected
+//!    source goes through the loop once more). Then drop disabled offenses
+//!    and sort as upstream (`Offense#<=>`).
 
 use super::annotate::{Annotator, apply_overrides};
+use super::correct::{self, CopCorrection};
 use super::processed::LineMap;
 use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
+use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
-use crate::offense::Offense;
+use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,6 +59,9 @@ pub struct FileReport {
     pub fatal: Option<Fatal>,
     /// Time spent waiting for the bridge (µs).
     pub bridge_us: u64,
+    /// `--stdin` with autocorrect: the source after correction, which
+    /// upstream prints after the report.
+    pub corrected_stdin: Option<Vec<u8>>,
 }
 
 impl FileReport {
@@ -60,6 +76,7 @@ impl FileReport {
             stdout: String::new(),
             fatal: None,
             bridge_us: 0,
+            corrected_stdin: None,
         }
     }
 }
@@ -101,18 +118,343 @@ pub fn inspect_file(ctx: &RunCtx, path: &Path) -> FileReport {
     };
     let src = Arc::new(src);
     rep.source = src.clone();
-    inspect_source(ctx, &plan, path, &src, &mut rep);
+    file_offenses(ctx, &plan, path, src, &mut rep);
     rep
 }
 
-fn inspect_source(
+/// `Runner#file_offenses` (and `process_file`'s rescue of an infinite
+/// correction loop), then the write `finalize_corrections` does.
+fn file_offenses(
     ctx: &RunCtx,
     plan: &ConfigPlan,
     path: &Path,
-    src: &SourceFile,
+    src: Arc<SourceFile>,
+    rep: &mut FileReport,
+) {
+    let Some(first) = inspection_loop(ctx, plan, path, src, rep, true) else {
+        return;
+    };
+    let mut changed = first.changed;
+    let mut source = first.source.clone();
+    let mut offenses = first.offenses;
+    let mut infinite = first.infinite;
+    if infinite.is_none() {
+        // `add_redundant_disables`: its offenses join the loop's; when it
+        // corrected, the corrected source goes through the loop again and
+        // only the corrected offenses from before are kept.
+        offenses.extend(first.redundant);
+        if let Some(rc) = first.redundant_corrector {
+            changed = true;
+            let next = Arc::new(SourceFile::from_bytes(
+                path.to_path_buf(),
+                correct::corrected_source(&source, &rc),
+            ));
+            let Some(second) = inspection_loop(ctx, plan, path, next, rep, false) else {
+                return;
+            };
+            changed |= second.changed;
+            source = second.source.clone();
+            if second.infinite.is_some() {
+                offenses = second.offenses;
+                infinite = second.infinite;
+            } else {
+                offenses.retain(Offense::is_corrected);
+                offenses = union(offenses, second.offenses, &source);
+            }
+        }
+    }
+    if let Some(msg) = infinite {
+        // `process_file`: the error, and the offenses so far as they are.
+        rep.stderr.push_str(&ctx.red(&msg));
+        rep.stderr.push('\n');
+        rep.errors.push(msg);
+    } else if !ctx.display_suppressed {
+        offenses.retain(|o| !o.disabled);
+    }
+    sort(&mut offenses, &source);
+    rep.offenses = offenses;
+    rep.source = source.clone();
+    if plan.autocorrect.is_some() {
+        if ctx.stdin.is_some() {
+            rep.corrected_stdin = Some(source.raw.clone());
+        } else if changed
+            && let Err(e) = correct::replace_file_contents(path, &source.raw)
+        {
+            let msg = format!("{}: {e}", path.display());
+            rep.fatal = Some(Fatal::error(msg));
+        }
+    }
+}
+
+/// What `do_inspection_loop` leaves.
+struct LoopOut {
+    /// `offenses_by_iteration.flatten.uniq`.
+    offenses: Vec<Offense>,
+    /// The source of the last pass.
+    source: Arc<SourceFile>,
+    /// A pass corrected the source.
+    changed: bool,
+    /// `InfiniteCorrectionLoop#message`, when the loop ended in one.
+    infinite: Option<String>,
+    /// `Lint/RedundantCopDisableDirective` on the last pass, and its
+    /// corrections.
+    redundant: Vec<Offense>,
+    redundant_corrector: Option<Corrector>,
+}
+
+/// `Runner#do_inspection_loop` / `iterate_until_no_changes`. `None` on a
+/// fatal error (in `rep`).
+fn inspection_loop(
+    ctx: &RunCtx,
+    plan: &ConfigPlan,
+    path: &Path,
+    src: Arc<SourceFile>,
+    rep: &mut FileReport,
+    with_redundant: bool,
+) -> Option<LoopOut> {
+    let mut by_iteration: Vec<Vec<Offense>> = vec![];
+    let mut seen: Vec<Arc<SourceFile>> = vec![];
+    let mut current = src;
+    let mut out = LoopOut {
+        offenses: vec![],
+        source: current.clone(),
+        changed: false,
+        infinite: None,
+        redundant: vec![],
+        redundant_corrector: None,
+    };
+    loop {
+        // `check_for_infinite_loop`: a source seen before.
+        let repeat = seen.iter().position(|s| s.raw == current.raw);
+        let start = match repeat {
+            Some(i) => Some(i),
+            None if seen.len() >= correct::MAX_ITERATIONS => Some(by_iteration.len() - 1),
+            None => None,
+        };
+        if let Some(start) = start {
+            let cops: Vec<Vec<String>> = by_iteration
+                .iter()
+                .map(|it| it.iter().map(|o| o.cop_name.clone()).collect())
+                .collect();
+            let pstr = current.path.to_string_lossy();
+            out.infinite = Some(correct::infinite_loop_message(&pstr, &cops, start));
+            break;
+        }
+        seen.push(current.clone());
+        // `inspect_and_correct`: the offenses that weren't corrected will
+        // be found again.
+        if let Some(last) = by_iteration.last_mut() {
+            last.retain(Offense::is_corrected);
+        }
+        let p = pass(ctx, plan, path, &current, rep, with_redundant)?;
+        by_iteration.push(p.offenses);
+        match p.corrector {
+            Some(c) => {
+                out.changed = true;
+                current = Arc::new(SourceFile::from_bytes(
+                    path.to_path_buf(),
+                    correct::corrected_source(&current, &c),
+                ));
+            }
+            None => {
+                out.redundant = p.redundant;
+                out.redundant_corrector = p.redundant_corrector;
+                break;
+            }
+        }
+    }
+    let mut flat: Vec<Offense> = by_iteration.into_iter().flatten().collect();
+    uniq(&mut flat, &current);
+    out.offenses = flat;
+    out.source = current;
+    Some(out)
+}
+
+/// `Offense#==` (`COMPARISON_ATTRIBUTES`): line, column, cop name, message,
+/// severity, each offense located in the source it was found in.
+fn identity(o: &Offense, default: &SourceFile) -> (usize, usize, String, String, Severity) {
+    let (line, col) = position(o, default);
+    (line, col, o.cop_name.clone(), o.message.clone(), o.severity)
+}
+
+fn position(o: &Offense, default: &SourceFile) -> (usize, usize) {
+    if o.global {
+        (1, 0)
+    } else {
+        o.source
+            .as_deref()
+            .unwrap_or(default)
+            .line_index()
+            .line_col(o.begin)
+    }
+}
+
+/// `Array#uniq`: the first of equal offenses stays.
+fn uniq(offenses: &mut Vec<Offense>, default: &SourceFile) {
+    let mut seen = HashSet::new();
+    offenses.retain(|o| seen.insert(identity(o, default)));
+}
+
+/// `Array#|`.
+fn union(mut left: Vec<Offense>, right: Vec<Offense>, default: &SourceFile) -> Vec<Offense> {
+    left.extend(right);
+    uniq(&mut left, default);
+    left
+}
+
+/// One pass's results.
+struct PassOut {
+    offenses: Vec<Offense>,
+    /// The team's corrector, when it corrects anything.
+    corrector: Option<Corrector>,
+    redundant: Vec<Offense>,
+    redundant_corrector: Option<Corrector>,
+}
+
+/// The correction a native offense carries, as a corrector.
+fn offense_corrector(o: &Offense, len: usize) -> Option<Corrector> {
+    if let Some(c) = &o.corrector {
+        return Some(c.clone());
+    }
+    let mut c = Corrector::new(len);
+    for e in &o.edits {
+        if e.replacement_json.is_some() {
+            return None;
+        }
+        c.replace(e.begin, e.end, e.replacement.clone()).ok()?;
+    }
+    Some(c)
+}
+
+/// `Offense#corrections` of a corrector.
+fn edits_of(c: &Corrector) -> Vec<Edit> {
+    c.as_replacements()
+        .into_iter()
+        .map(|(begin, end, replacement)| Edit {
+            begin,
+            end,
+            replacement,
+            replacement_json: None,
+        })
+        .collect()
+}
+
+/// `Base#enabled_lines?` the way the runner marks disabled offenses.
+fn directive_disabled(ctx: &RunCtx, cc: Option<&CommentConfig>, o: &Offense) -> bool {
+    let Some(cc) = cc.filter(|_| !ctx.ignore_disable_comments) else {
+        return false;
+    };
+    if o.global {
+        !cc.cop_enabled_at_line(&o.cop_name, 0)
+    } else {
+        cc.offense_disabled(&o.cop_name, o.begin, o.end)
+    }
+}
+
+/// An offense whose correction clobbered the cop's own earlier ones:
+/// upstream's `add_offense` raises `ClobberingError`, which the
+/// Commissioner reports as the cop's error (and the offense is lost).
+fn clobbered(ctx: &RunCtx, rep: &mut FileReport, cop: &str, pstr: &str) {
+    let msg = format!("An error occurred while {cop} cop was inspecting {pstr}.");
+    rep.stderr.push_str(&ctx.red(&msg));
+    rep.stderr
+        .push_str("\nTo see the complete backtrace run rubocop -d.\n");
+    rep.errors.push(msg);
+}
+
+/// Native cops on one source. With `correcting`, each offense's correction
+/// is merged into its cop's corrector (`Base#attempt_correction`) and the
+/// non-empty ones are added to `corrections`.
+#[allow(clippy::too_many_arguments)]
+fn run_native(
+    ctx: &RunCtx,
+    plan: &ConfigPlan,
+    fctx: &FileContext<'_>,
+    cc: Option<&CommentConfig>,
+    names: &[&str],
+    correcting: bool,
+    order: &HashMap<&str, usize>,
+    offenses: &mut Vec<Offense>,
+    corrections: &mut Vec<CopCorrection>,
     rep: &mut FileReport,
 ) {
     let config = &plan.config;
+    let path = fctx.path;
+    let len = fctx.source.raw.len();
+    for &name in names {
+        let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
+        if !config.cop_relevant_file(name, path) {
+            continue;
+        }
+        if !opted_in
+            && !(config.cop_supports_target_ruby(name) && config.cop_supports_target_rails(name))
+        {
+            continue;
+        }
+        let Some(cop) = plan.native(name) else {
+            continue;
+        };
+        let cop_config = plan.badge_config(name);
+        let mut cop_corrector = Corrector::new(len);
+        for mut o in cop.investigate(fctx) {
+            if o.edits.is_empty()
+                && let Some(c) = &o.corrector
+            {
+                o.edits = edits_of(c);
+            }
+            let mut warns = vec![];
+            apply_overrides(&mut o, &cop_config, ctx.editor_mode, &mut |w| warns.push(w));
+            for w in warns {
+                rep.stderr.push_str(&ctx.red(&w));
+                rep.stderr.push('\n');
+            }
+            o.message = Annotator {
+                config,
+                cop_name: name,
+                cop_config: &cop_config,
+                opts: &ctx.annotate,
+            }
+            .annotate(&o.message);
+            if correcting {
+                o.correctable = false;
+                if directive_disabled(ctx, cc, &o) {
+                    // `:disabled`: no correction.
+                } else if let Some(oc) = offense_corrector(&o, len).filter(|c| !c.is_empty()) {
+                    if cop_corrector.merge(&oc).is_err() {
+                        clobbered(ctx, rep, name, &path.to_string_lossy());
+                        continue;
+                    }
+                    o.correctable = true;
+                    o.corrected = true;
+                }
+            }
+            offenses.push(o);
+        }
+        if !cop_corrector.is_empty() {
+            corrections.push(CopCorrection {
+                order: order.get(name).copied().unwrap_or(usize::MAX),
+                cop: name.to_string(),
+                corrector: cop_corrector,
+                incompatible: correct::incompatible_with(name),
+            });
+        }
+    }
+}
+
+
+/// One pass of the team over `src` (`Team#investigate_with_corrector`),
+/// and on the last pass (`with_redundant`, nothing corrected)
+/// `Lint/RedundantCopDisableDirective`. `None` on a fatal error (in `rep`).
+fn pass(
+    ctx: &RunCtx,
+    plan: &ConfigPlan,
+    path: &Path,
+    src: &Arc<SourceFile>,
+    rep: &mut FileReport,
+    with_redundant: bool,
+) -> Option<PassOut> {
+    let config = &plan.config;
+    let ac = plan.autocorrect;
     let pstr = path_str(path);
     let decodable = src.encoding_error().is_none();
     let parse = ruby_prism::parse(&src.raw);
@@ -130,7 +472,7 @@ fn inspect_source(
             Ok(cc) => Some(cc),
             Err(e) => {
                 rep.fatal = Some(Fatal::error(e.message));
-                return;
+                return None;
             }
         }
     } else {
@@ -140,21 +482,62 @@ fn inspect_source(
     let opt_in = cc.as_ref().map_or(&empty, |c| c.opt_in_cops());
     let standby = plan.standby_opt_ins(opt_in);
 
-    // Split the team between native cops and the bridge.
-    let mut native: Vec<&str> = vec![];
+    // The team, in order, split between native cops and the bridge, and
+    // the native ones between correcting cops and the rest.
+    let team: Vec<&str> = plan
+        .enabled
+        .iter()
+        .chain(standby.iter())
+        .map(String::as_str)
+        .filter(|n| *n != REDUNDANT_DIRECTIVE_COP)
+        .collect();
+    let order: HashMap<&str, usize> = team.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    let mut native_correcting: Vec<&str> = vec![];
+    let mut native_others: Vec<&str> = vec![];
     let mut bridged: Vec<String> = vec![];
-    for name in plan.enabled.iter().chain(standby.iter()) {
-        if name == REDUNDANT_DIRECTIVE_COP {
-            continue;
-        }
+    for &name in &team {
         if prism_ok && plan.native(name).is_some() {
-            native.push(name);
+            let correcting = ac.is_some_and(|m| {
+                correct::supports_autocorrect(name)
+                    && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
+            });
+            if correcting {
+                native_correcting.push(name);
+            } else {
+                native_others.push(name);
+            }
         } else {
-            bridged.push(name.clone());
+            bridged.push(name.to_string());
         }
+    }
+    let fctx = FileContext {
+        path,
+        source: src,
+        parse: &parse,
+        config,
+    };
+
+    // Correcting native cops first: whether they corrected anything decides
+    // whether the bridge runs its non-correcting cops.
+    let mut native_offenses: Vec<Offense> = vec![];
+    let mut native_corrections: Vec<CopCorrection> = vec![];
+    if !native_correcting.is_empty() {
+        run_native(
+            ctx,
+            plan,
+            &fctx,
+            cc.as_ref(),
+            &native_correcting,
+            true,
+            &order,
+            &mut native_offenses,
+            &mut native_corrections,
+            rep,
+        );
     }
 
     let mut offenses: Vec<Offense> = vec![];
+    let mut corrections: Vec<CopCorrection> = vec![];
     let mut valid = prism_ok;
     let mut processed = None;
     if !bridged.is_empty() {
@@ -164,7 +547,10 @@ fn inspect_source(
             .as_ref()
             .filter(|_| !ctx.ignore_disable_comments)
             .map(disabled_ranges);
-        let result = ctx.pool.inspect(path, &src.raw, plan.doc(), &set, disabled);
+        let skip_others = !native_corrections.is_empty();
+        let result = ctx
+            .pool
+            .inspect(path, &src.raw, plan.doc(), &set, disabled, skip_others);
         rep.bridge_us += t0.elapsed().as_micros() as u64;
         if let Some(f) = result.failure {
             let msg = format!("An error occurred while inspecting {pstr} in the Ruby bridge: {f}.");
@@ -217,6 +603,14 @@ fn inspect_source(
         processed = result.processed;
         for b in result.offenses {
             let mut o = b.offense;
+            match b.status.as_deref() {
+                Some("corrected") => o.corrected = true,
+                Some("corrected_with_todo") => {
+                    o.corrected = true;
+                    o.corrected_with_todo = true;
+                }
+                _ => {}
+            }
             let cop_config = plan.badge_config(&o.cop_name);
             o.message = Annotator {
                 config,
@@ -227,63 +621,52 @@ fn inspect_source(
             .annotate(&o.message);
             offenses.push(o);
         }
+        for c in result.correctors {
+            corrections.push(CopCorrection {
+                order: order.get(c.cop.as_str()).copied().unwrap_or(usize::MAX),
+                incompatible: if c.incompatible.is_empty() {
+                    correct::incompatible_with(&c.cop)
+                } else {
+                    c.incompatible
+                },
+                cop: c.cop,
+                corrector: c.corrector,
+            });
+        }
     }
 
-    // Native cops, unless upstream's parser rejects the file.
-    if prism_ok && valid {
-        let fctx = FileContext {
-            path,
-            source: src,
-            parse: &parse,
-            config,
-        };
-        for name in native {
-            let opted_in = cc.as_ref().is_some_and(|c| c.cop_opted_in(name));
-            if !config.cop_relevant_file(name, path) {
-                continue;
-            }
-            if !opted_in
-                && !(config.cop_supports_target_ruby(name)
-                    && config.cop_supports_target_rails(name))
-            {
-                continue;
-            }
-            let Some(cop) = plan.native(name) else {
-                continue;
-            };
-            let cop_config = plan.badge_config(name);
-            for mut o in cop.investigate(&fctx) {
-                let mut warns = vec![];
-                apply_overrides(&mut o, &cop_config, ctx.editor_mode, &mut |w| warns.push(w));
-                for w in warns {
-                    rep.stderr.push_str(&ctx.red(&w));
-                    rep.stderr.push('\n');
-                }
-                o.message = Annotator {
-                    config,
-                    cop_name: name,
-                    cop_config: &cop_config,
-                    opts: &ctx.annotate,
-                }
-                .annotate(&o.message);
-                offenses.push(o);
-            }
-        }
+    // Native cops, unless upstream's parser rejects the file. The others
+    // run only when nothing was corrected (the next pass finds their
+    // offenses otherwise).
+    let native_ok = prism_ok && valid;
+    if native_ok {
+        offenses.append(&mut native_offenses);
+        corrections.append(&mut native_corrections);
+    }
+    let corrector = if ac.is_some() {
+        correct::collate(src.raw.len(), corrections)
+    } else {
+        None
+    };
+    if native_ok && corrector.is_none() && !native_others.is_empty() {
+        run_native(
+            ctx,
+            plan,
+            &fctx,
+            cc.as_ref(),
+            &native_others,
+            false,
+            &order,
+            &mut offenses,
+            &mut vec![],
+            rep,
+        );
     }
 
     // `offenses_by_iteration.flatten.uniq`: `Offense#==` compares line,
     // column, cop name, message and severity, so of offenses that differ
     // only in where they end the first one stays.
-    let mut seen = HashSet::new();
-    offenses.retain(|o| {
-        seen.insert((
-            o.global,
-            o.begin,
-            o.cop_name.clone(),
-            o.message.clone(),
-            o.severity,
-        ))
-    });
+    uniq(&mut offenses, src);
 
     // The directives of a preprocessed file are those of its Ruby.
     let dir_src: &[u8] = processed.as_ref().map_or(&src.raw, |p| &p.source);
@@ -312,7 +695,7 @@ fn inspect_source(
             Ok(c) => cc = Some(c),
             Err(e) => {
                 rep.fatal = Some(Fatal::error(e.message));
-                return;
+                return None;
             }
         }
     }
@@ -346,8 +729,10 @@ fn inspect_source(
     }
     sort(&mut offenses, src);
 
-    // `Runner#add_redundant_disables`.
-    if let Some(cc) = &cc {
+    // `Runner#add_redundant_disables`, on the source the loop ended with.
+    let mut redundant: Vec<Offense> = vec![];
+    let mut redundant_corrector = None;
+    if let Some(cc) = cc.as_ref().filter(|_| with_redundant && corrector.is_none()) {
         let ropts = RedundantOptions {
             only: ctx.sel.registry.only.is_some(),
             except: ctx.sel.except.clone(),
@@ -372,6 +757,10 @@ fn inspect_source(
             let res =
                 directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
             let cop_config = plan.badge_config(REDUNDANT_DIRECTIVE_COP);
+            let corrects = ac.is_some_and(|m| {
+                correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode)
+            });
+            let mut rc = Corrector::new(src.raw.len());
             for d in res.offenses {
                 let mut o = d.offense;
                 if let Some(m) = &line_map {
@@ -390,6 +779,19 @@ fn inspect_source(
                 if o.disabled {
                     o.edits.clear();
                 }
+                if corrects && !o.disabled {
+                    o.correctable = false;
+                    if let Some(oc) =
+                        offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
+                    {
+                        if rc.merge(&oc).is_err() {
+                            clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr);
+                            continue;
+                        }
+                        o.correctable = true;
+                        o.corrected = true;
+                    }
+                }
                 o.message = Annotator {
                     config,
                     cop_name: REDUNDANT_DIRECTIVE_COP,
@@ -397,7 +799,7 @@ fn inspect_source(
                     opts: &ctx.annotate,
                 }
                 .annotate(&o.message);
-                offenses.push(o);
+                redundant.push(o);
             }
             if res.error.is_some() {
                 let msg = format!(
@@ -408,25 +810,27 @@ fn inspect_source(
                     .push_str("\nTo see the complete backtrace run rubocop -d.\n");
                 rep.errors.push(msg);
             }
+            redundant_corrector = (!rc.is_empty()).then_some(rc);
         }
     }
-    if !ctx.display_suppressed {
-        offenses.retain(|o| !o.disabled);
+    if ac.is_some() {
+        for o in offenses.iter_mut().chain(redundant.iter_mut()) {
+            o.source = Some(src.clone());
+        }
     }
-    sort(&mut offenses, src);
-    rep.offenses = offenses;
+    Some(PassOut {
+        offenses,
+        corrector,
+        redundant,
+        redundant_corrector,
+    })
 }
 
 /// `Offense#<=>`: line, column, cop name, message, severity.
+/// Each offense is located in the source it was found in (autocorrect
+/// reports offenses of every pass).
 fn sort(offenses: &mut [Offense], src: &SourceFile) {
-    let idx = src.line_index();
-    let key = |o: &Offense| {
-        if o.global {
-            (1usize, 0usize)
-        } else {
-            idx.line_col(o.begin)
-        }
-    };
+    let key = |o: &Offense| position(o, src);
     offenses.sort_by(|a, b| {
         key(a)
             .cmp(&key(b))

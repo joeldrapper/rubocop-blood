@@ -102,8 +102,14 @@ pub struct Offense {
     pub end: usize,
     /// The cop could correct it (status is not `:unsupported`).
     pub correctable: bool,
-    /// Edits autocorrect would make. Empty when there is no correction.
+    /// Edits autocorrect would make (`Offense#corrections`, the corrector's
+    /// flattened replacements). Empty when there is no correction.
     pub edits: Vec<Edit>,
+    /// The offense's correction as a corrector, for a native cop whose
+    /// correction is more than replacements (insertions combine with other
+    /// cops' insertions where replacements of an empty range clobber).
+    /// `None`: the correction is `edits`, each a `Corrector#replace`.
+    pub corrector: Option<crate::corrector::Corrector>,
     /// Autocorrect fixed it (`[Corrected]`).
     pub corrected: bool,
     /// Fixed by disabling the cop in a TODO file (`--auto-gen-config`).
@@ -136,6 +142,7 @@ impl Default for Offense {
             end: 0,
             correctable: false,
             edits: Vec::new(),
+            corrector: None,
             corrected: false,
             corrected_with_todo: false,
             disabled: false,

@@ -215,6 +215,28 @@ impl SourceFile {
         i.min(end)
     }
 
+    /// `raw[begin..end]` as Parser's buffer holds it (`Buffer#source`):
+    /// re-encoded to UTF-8 from the magic comment's encoding (bytes as they
+    /// are for UTF-8 and binary sources), with every CRLF turned into LF.
+    /// Autocorrection writes the unchanged parts of a file this way, as
+    /// upstream rewrites the buffer's source.
+    pub fn buffer_bytes(&self, begin: usize, end: usize, out: &mut Vec<u8>) {
+        let bytes = &self.raw[begin..end];
+        let text: Cow<'_, [u8]> = match self.encoding.kind {
+            Kind::SingleByte(_) | Kind::MultiByte(_) if !bytes.is_ascii() => {
+                Cow::Owned(self.decode(begin, end).into_owned().into_bytes())
+            }
+            _ => Cow::Borrowed(bytes),
+        };
+        let mut i = 0;
+        while let Some(j) = text[i..].windows(2).position(|w| w == b"\r\n") {
+            out.extend_from_slice(&text[i..i + j]);
+            out.push(b'\n');
+            i += j + 2;
+        }
+        out.extend_from_slice(&text[i..]);
+    }
+
     /// `raw[begin..end]` as UTF-8 (lossy where Ruby could not convert).
     fn decode(&self, begin: usize, end: usize) -> Cow<'_, str> {
         let bytes = &self.raw[begin..end];
