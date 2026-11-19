@@ -177,7 +177,13 @@ Response:
   merging them (and `autocorrect_incompatible_with`) is the client's job.
   A replacement that is not valid UTF-8 (possible only for a
   `# encoding: binary` source) is sent scrubbed, with its exact bytes in a
-  fourth element, base64.
+  fourth element, base64 (`null` when the replacement is valid UTF-8 but
+  the edit has a fifth element).
+  A replacement that is not a String at all (a cop bug: `Lint/UselessTimes`
+  passes an Array to `corrector.replace`) is sent as `[begin, end, "", null,
+  json]`, where `json` is the object's `to_json`: upstream's JSON formatter
+  prints the object, so the client prints that text verbatim. Such an edit
+  cannot be applied (upstream raises when it tries).
 - Offenses are not sorted; the worker never marks any as disabled (cops run
   with `ignore_disable_comments`).
 - `valid`: `ProcessedSource#valid_syntax?` with the target Ruby's parser.

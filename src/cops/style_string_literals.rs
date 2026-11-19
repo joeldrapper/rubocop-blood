@@ -270,6 +270,7 @@ impl<'a> Checker<'a> {
                         begin,
                         end,
                         replacement: replacement.into(),
+                        replacement_json: None,
                     }]
                 })
                 .unwrap_or_default();

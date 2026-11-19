@@ -468,7 +468,12 @@ module RuboCopNativeWorker
       unless offense.corrections.empty?
         data['safe'] = offense.correction_safe ? true : false
         data['edits'] = offense.corrections.map do |c|
-          [map.byte(c.begin_pos), map.byte(c.end_pos), c.replacement]
+          r = c.replacement
+          next [map.byte(c.begin_pos), map.byte(c.end_pos), r] if r.is_a?(String)
+
+          # A cop passed a non-string to `corrector.replace` (upstream bug):
+          # `--format json` prints the object, so send its JSON text.
+          [map.byte(c.begin_pos), map.byte(c.end_pos), '', nil, r.to_json]
         end
       end
       data
@@ -518,7 +523,7 @@ module RuboCopNativeWorker
       when Hash
         value.to_h do |k, v|
           if k == 'edits'
-            [k, v.map { |b, e, r| utf8?(r) ? [b, e, r] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
+            [k, v.map { |b, e, r, *rest| utf8?(r) ? [b, e, r, *rest] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
           else
             [k, sanitize(v)]
           end

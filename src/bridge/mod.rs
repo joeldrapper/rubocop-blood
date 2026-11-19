@@ -410,6 +410,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                             begin: u(&e[0]),
                             end: u(&e[1]),
                             replacement: pool::edit_bytes(e),
+                            replacement_json: e[4].as_str().map(String::from),
                         })
                         .collect()
                 })

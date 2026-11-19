@@ -374,6 +374,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
                     begin: u(&e[0]),
                     end: u(&e[1]),
                     replacement: edit_bytes(e),
+                    replacement_json: e[4].as_str().map(String::from),
                 })
                 .collect()
         })

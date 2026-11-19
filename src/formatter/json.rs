@@ -219,7 +219,10 @@ fn offense(w: &mut Vec<u8>, o: &Offense, source: &SourceFile) {
             w.extend_from_slice(b",\"end_pos\":");
             number(w, idx.char_offset(e.end));
             w.extend_from_slice(b",\"replacement\":");
-            string(w, &e.replacement_str());
+            match &e.replacement_json {
+                Some(json) => w.extend_from_slice(json.as_bytes()),
+                None => string(w, &e.replacement_str()),
+            }
             w.push(b'}');
         }
         w.extend_from_slice(b"]}");

@@ -408,12 +408,14 @@ impl<'a> Pass<'a> {
                 begin: b,
                 end: e,
                 replacement: b" # ".to_vec(),
+                replacement_json: None,
             })
         } else {
             Some(Edit {
                 begin: b,
                 end: e,
                 replacement: Vec::new(),
+                replacement_json: None,
             })
         }
     }
@@ -470,6 +472,7 @@ impl<'a> Pass<'a> {
                         begin: b,
                         end: e,
                         replacement: Vec::new(),
+                        replacement_json: None,
                     }),
                 );
             }
