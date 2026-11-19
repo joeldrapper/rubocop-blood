@@ -94,6 +94,19 @@
 //! A cop drops a second offense at a range it already reported, as
 //! `Cop::Base#add_offense` does (`current_offense_locations`).
 //!
+//! # Errors
+//!
+//! A native cop that reproduces an upstream exception rescued by
+//! `Commissioner` (`with_cop_error_handling`) records it here with
+//! [`FileContext::cop_error`]: the cop name, the line and column upstream
+//! prints (`node.loc.line` / `node.loc.column` of the node whose callback
+//! raised), and the exception's class and message. The runner reports it as
+//! it reports a bridge cop's error (the stderr line, the end-of-run summary).
+//! Whatever upstream's callback had added before raising stays added; the
+//! cop stops where upstream's callback stopped. When the exception comes
+//! from a corrector block, ask [`FileContext::offense_enabled`] first:
+//! upstream does not run the block for an offense a directive disables.
+//!
 //! # Tokens
 //!
 //! A cop that walks `processed_source.tokens` (most of `Layout`) calls
@@ -132,6 +145,9 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
+    /// drained by the runner after each cop.
+    pub errors: std::cell::RefCell<Vec<CopError>>,
     /// The file's directives (`processed_source.comment_config`), for cops
     /// that ask whether another cop is enabled at a line.
     pub comment_config: Option<&'a CommentConfig>,
@@ -141,6 +157,21 @@ pub struct FileContext<'a> {
     /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
     /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
     pub autocorrect: bool,
+}
+
+/// An exception upstream's cop raises and `Commissioner` rescues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopError {
+    /// The qualified cop name.
+    pub cop: &'static str,
+    /// 1-based line of the node whose callback raised (`node.loc.line`).
+    pub line: Option<u64>,
+    /// 0-based character column of that node (`node.loc.column`).
+    pub column: Option<u64>,
+    /// The exception's class, e.g. `NoMethodError`.
+    pub class: String,
+    /// The exception's message.
+    pub message: String,
 }
 
 impl<'a> FileContext<'a> {
@@ -156,10 +187,29 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
             autocorrect: false,
         }
+    }
+
+    /// `Cop::Base#enabled_lines?` for an offense at bytes `begin..end`:
+    /// whether upstream's `add_offense` runs the cop's corrector block (the
+    /// runner marks disabled offenses itself). Only a cop whose corrector
+    /// has side effects upstream (an exception) needs to ask.
+    #[allow(dead_code)]
+    pub fn offense_enabled(&self, cop: &str, begin: usize, end: usize) -> bool {
+        self.ignore_disable_comments
+            || self
+                .comment_config
+                .is_none_or(|cc| !cc.offense_disabled(cop, begin, end))
+    }
+
+    /// Records an upstream cop error (see the module docs, "Errors").
+    #[allow(dead_code)] // used by cops that reproduce upstream exceptions
+    pub fn cop_error(&self, error: CopError) {
+        self.errors.borrow_mut().push(error);
     }
 
     /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
@@ -2389,7 +2439,7 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Layout/LineLength").is_none());
+        assert!(find("Style/ZeroLengthPredicate").is_none());
         assert!(find("Custom/NotACop").is_none());
     }
 }

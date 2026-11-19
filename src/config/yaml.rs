@@ -8,12 +8,12 @@
 //! base 60, `:symbols`, `.inf`/`.nan`), and loading a `Time`, `Date` or any
 //! other class fails with Psych's `DisallowedClass` message.
 //!
-//! Divergence: syntax error messages come from saphyr-parser, not libyaml,
-//! so their wording differs from upstream's.
+//! Events come from libyaml itself ([`super::libyaml`]), so what parses and
+//! every syntax error's wording and position are Psych's.
 
+use super::libyaml::{Event, Parser};
 use super::regex::Lazy;
 use super::value::{Hash, Regexp, Value};
-use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,48 +59,63 @@ impl YamlError {
     }
 }
 
-fn full_tag(tag: Option<std::borrow::Cow<'_, Tag>>) -> Option<String> {
-    tag.map(|t| format!("{}{}", t.handle, t.suffix))
-}
-
 /// Parses `text` and returns the first document as a Ruby value (`None` for
 /// an empty stream), plus the duplicated keys found, in the order Psych's
 /// tree builder reports them.
+///
+/// As `YAMLDuplicationChecker.check`, the whole stream is parsed: a syntax
+/// error or a duplicated key in a later document counts too.
 pub fn load(text: &str) -> Result<(Option<Value>, Vec<Duplicate>), YamlError> {
-    let mut parser = Parser::new_from_str(text);
+    let mut parser = Parser::new(text);
     let mut stack: Vec<Node> = vec![];
     let mut pending_key: Vec<Option<Node>> = vec![];
     let mut docs: Vec<Node> = vec![];
     let mut dups = vec![];
-    while let Some(ev) = parser.next_event() {
-        let (ev, span) = ev.map_err(|e| YamlError::Syntax(e.to_string()))?;
-        let node = match ev {
-            Event::StreamStart | Event::StreamEnd | Event::Nothing => continue,
-            Event::DocumentStart(_) | Event::DocumentEnd => continue,
-            Event::Scalar(value, style, anchor, tag) => {
-                let tag = full_tag(tag);
-                Node::Scalar {
-                    value: value.into_owned(),
-                    quoted: style != ScalarStyle::Plain && tag.is_none(),
-                    tag,
-                    anchor,
-                    line: span.start.line(),
-                }
+    // Anchor names, interned: id = index + 1 (0 is "no anchor"). Psych keys
+    // anchors by name, so a redefinition replaces the earlier one.
+    let mut names: Vec<String> = vec![];
+    let mut intern = |name: Option<String>| -> usize {
+        let Some(name) = name else { return 0 };
+        match names.iter().position(|n| *n == name) {
+            Some(i) => i + 1,
+            None => {
+                names.push(name);
+                names.len()
             }
-            Event::Alias(id) => Node::Alias(id),
-            Event::SequenceStart(anchor, tag) => {
+        }
+    };
+    while let Some(ev) = parser.next_event() {
+        let ev = ev.map_err(|e| YamlError::Syntax(e.message))?;
+        let node = match ev {
+            Event::StreamStart | Event::StreamEnd => continue,
+            Event::DocumentStart | Event::DocumentEnd => continue,
+            Event::Scalar {
+                anchor,
+                tag,
+                value,
+                quoted,
+                line,
+            } => Node::Scalar {
+                value,
+                quoted,
+                tag,
+                anchor: intern(anchor),
+                line,
+            },
+            Event::Alias { anchor } => Node::Alias(intern(Some(anchor))),
+            Event::SequenceStart { anchor, tag } => {
                 stack.push(Node::Seq {
-                    tag: full_tag(tag),
-                    anchor,
+                    tag,
+                    anchor: intern(anchor),
                     children: vec![],
                 });
                 pending_key.push(None);
                 continue;
             }
-            Event::MappingStart(anchor, tag) => {
+            Event::MappingStart { anchor, tag } => {
                 stack.push(Node::Map {
-                    tag: full_tag(tag),
-                    anchor,
+                    tag,
+                    anchor: intern(anchor),
                     children: vec![],
                 });
                 pending_key.push(None);
@@ -131,7 +146,10 @@ pub fn load(text: &str) -> Result<(Option<Value>, Vec<Duplicate>), YamlError> {
     let Some(root) = docs.into_iter().next() else {
         return Ok((None, dups));
     };
-    let mut visitor = ToRuby::default();
+    let mut visitor = ToRuby {
+        names,
+        ..ToRuby::default()
+    };
     let value = visitor.accept(&root)?;
     Ok((Some(value), dups))
 }
@@ -151,6 +169,8 @@ fn check_duplicates(children: &[(Node, Node)], dups: &mut Vec<Duplicate>) {
 #[derive(Default)]
 struct ToRuby {
     anchors: HashMap<usize, Value>,
+    /// Anchor names by id - 1 (for the unknown-anchor error).
+    names: Vec<String>,
 }
 
 fn disallowed(class: &str) -> YamlError {
@@ -170,7 +190,10 @@ impl ToRuby {
     fn accept(&mut self, node: &Node) -> Result<Value, YamlError> {
         match node {
             Node::Alias(id) => self.anchors.get(id).cloned().ok_or_else(|| {
-                YamlError::Other(format!("An alias referenced an unknown anchor: {id}"))
+                YamlError::Other(format!(
+                    "An alias referenced an unknown anchor: {}",
+                    self.names[id - 1]
+                ))
             }),
             Node::Scalar {
                 value,
@@ -695,5 +718,39 @@ mod tests {
             load("a: |\n  x\n").unwrap().0.unwrap().get("a"),
             Some(&Value::str("x\n"))
         );
+    }
+
+    #[test]
+    fn errors_match_psych() {
+        // Each checked against `YAMLDuplicationChecker.check` and
+        // `YAML.safe_load` (Psych 5.1.2, libyaml 0.2.5).
+        let msg = |s: &str| load(s).unwrap_err().message("f");
+        assert_eq!(
+            msg("A:\n  B: [:be, 1]\n"),
+            "(f): did not find expected node content while parsing a flow node at line 2 column 7"
+        );
+        assert_eq!(
+            msg("a: \"\\q\"\n"),
+            "(f): found unknown escape character while parsing a quoted scalar at line 1 column 4"
+        );
+        assert_eq!(
+            msg("a: b: c\n"),
+            "(f): mapping values are not allowed in this context at line 1 column 5"
+        );
+        // The whole stream is parsed, not just the first document.
+        assert_eq!(
+            msg("a: 1\n---\nb: [\n"),
+            "(f): did not find expected node content while parsing a flow node at line 4 column 1"
+        );
+        assert_eq!(
+            msg("a: *nope\n"),
+            "An alias referenced an unknown anchor: nope"
+        );
+        let (v, dups) = load("a: 1\n---\nx: 1\nx: 2\n").unwrap();
+        assert_eq!(v.unwrap().get("a"), Some(&Value::Int(1)));
+        assert_eq!(dups, vec![("x".to_string(), 3, 4)]);
+        // A redefined anchor replaces the earlier one.
+        let (v, _) = load("a: &x 1\nb: &x 2\nc: *x\n").unwrap();
+        assert_eq!(v.unwrap().get("c"), Some(&Value::Int(2)));
     }
 }
