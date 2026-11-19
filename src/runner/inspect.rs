@@ -267,6 +267,20 @@ fn inspect_source(
         }
     }
 
+    // `offenses_by_iteration.flatten.uniq`: `Offense#==` compares line,
+    // column, cop name, message and severity, so of offenses that differ
+    // only in where they end the first one stays.
+    let mut seen = HashSet::new();
+    offenses.retain(|o| {
+        seen.insert((
+            o.global,
+            o.begin,
+            o.cop_name.clone(),
+            o.message.clone(),
+            o.severity,
+        ))
+    });
+
     // The directives of a preprocessed file are those of its Ruby.
     let dir_src: &[u8] = processed.as_ref().map_or(&src.raw, |p| &p.source);
     let line_map = processed
