@@ -132,7 +132,7 @@ impl super::NativeCop for Documentation {
 pub struct Configured {
     settings: Settings,
     /// `AnnotationComment#regex` (`None`: no keywords, never matches).
-    annotation: Option<Regex>,
+    annotation: Option<onig::Regex>,
 }
 
 impl Configured {
@@ -165,9 +165,9 @@ impl super::ConfiguredCop for Configured {
 const WS: &str = r"[ \t\n\x0B\x0C\r]";
 
 /// `AnnotationComment#regex`:
-/// `/^(# ?)(\b#{Regexp.union(keywords sorted by -length)}\b)(\s*:)?(\s+)?(\S+)?/i`.
-/// `\b` and `/i` are Unicode-aware in Ruby; `\s`/`\S` are not.
-fn annotation_regex(keywords: &[String]) -> Option<Regex> {
+/// `/^(# ?)(\b#{Regexp.union(keywords sorted by -length)}\b)(\s*:)?(\s+)?(\S+)?/i`,
+/// compiled with Ruby's semantics (Unicode `\b`, ASCII `\s`).
+fn annotation_regex(keywords: &[String]) -> Option<onig::Regex> {
     if keywords.is_empty() {
         return None; // `Regexp.union([])` is `/(?!)/`
     }
@@ -175,11 +175,31 @@ fn annotation_regex(keywords: &[String]) -> Option<Regex> {
     sorted.sort_by_key(|k| std::cmp::Reverse(k.chars().count()));
     let alts = sorted
         .iter()
-        .map(|k| regex::escape(k))
+        .map(|k| ruby_escape(k))
         .collect::<Vec<_>>()
         .join("|");
-    let pat = format!(r"(?im)^(# ?)(\b(?:{alts})\b)({WS}*:)?({WS}+)?([^ \t\n\x0B\x0C\r]+)?");
-    Regex::new(&pat).ok()
+    let pat = format!(r"^(# ?)(\b(?:{alts})\b)(\s*:)?(\s+)?(\S+)?");
+    crate::config::regex::compile(&pat, 1).ok()
+}
+
+/// `Regexp.escape`, as far as the compiled pattern is concerned.
+fn ruby_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x0C' => out.push_str("\\f"),
+            '\x0B' => out.push_str("\\v"),
+            c if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn ascii_re(pat: &str) -> Regex {
@@ -1794,13 +1814,14 @@ impl Ctx<'_, '_, '_> {
         let Some(re) = &self.cop.annotation else {
             return false;
         };
-        let Some(caps) = re.captures(text) else {
+        let text = String::from_utf8_lossy(text);
+        let Some(caps) = re.captures(&text) else {
             return false;
         };
-        let keyword = caps.get(2).map(|m| m.as_bytes()).unwrap_or_default();
-        let colon = caps.get(3).is_some();
-        let space = caps.get(4).is_some();
-        let note = caps.get(5).is_some();
+        let keyword = caps.at(2).unwrap_or_default().as_bytes();
+        let colon = caps.at(3).is_some();
+        let space = caps.at(4).is_some();
+        let note = caps.at(5).is_some();
         if !(colon || space) {
             return false;
         }
