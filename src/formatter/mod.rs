@@ -183,6 +183,8 @@ impl Write for SharedBuffer {
 pub struct StdStream {
     inner: Rc<RefCell<io::BufWriter<Box<dyn Write>>>>,
     tty: bool,
+    /// Warnings go to stderr too, so no formatter has it to itself.
+    stderr: bool,
 }
 
 impl StdStream {
@@ -193,6 +195,7 @@ impl StdStream {
                 Box::new(io::stdout()),
             ))),
             tty: io::stdout().is_terminal(),
+            stderr: false,
         }
     }
 
@@ -204,6 +207,7 @@ impl StdStream {
                 Box::new(io::stderr()),
             ))),
             tty: io::stderr().is_terminal(),
+            stderr: true,
         }
     }
 
@@ -394,7 +398,11 @@ impl FormatterSet {
             // Fail on an unknown key before creating its file.
             resolve_name(key)?;
             let output = match path {
-                None => Output::new(Box::new(stream.clone()), stream.is_tty(), on_stream == 1),
+                None => Output::new(
+                    Box::new(stream.clone()),
+                    stream.is_tty(),
+                    on_stream == 1 && !stream.stderr,
+                ),
                 Some(p) => {
                     if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                         std::fs::create_dir_all(dir)

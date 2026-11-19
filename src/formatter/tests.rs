@@ -579,3 +579,82 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
         })
         .collect()
 }
+
+/// Throughput of the json and progress formatters on 100k offenses
+/// (`cargo test --release -- --ignored formatter_throughput --nocapture`).
+#[test]
+#[ignore]
+fn formatter_throughput() {
+    let line = "  x = \"héllo wörld\" + y # a comment\n";
+    let raw = line.repeat(100);
+    let s = src(raw.as_bytes());
+    let offenses: Vec<Offense> = (0..100)
+        .map(|i| {
+            let b = i * line.len() + 6;
+            let mut o = offense(
+                "Style/StringLiterals",
+                Severity::Convention,
+                "Prefer `'`.",
+                b,
+                b + 15,
+            );
+            o.edits = vec![Edit {
+                begin: b,
+                end: b + 15,
+                replacement: "'héllo wörld'".into(),
+            }];
+            o
+        })
+        .collect();
+    let paths: Vec<PathBuf> = (0..1000)
+        .map(|i| PathBuf::from(format!("/p/f{i}.rb")))
+        .collect();
+    for key in ["json", "progress"] {
+        let t = std::time::Instant::now();
+        let mut f = create(
+            key,
+            Output::new(Box::new(io::sink()), false, true),
+            &opts("/p"),
+        )
+        .unwrap();
+        f.started(&paths).unwrap();
+        for p in &paths {
+            f.file_finished(p, &s, &offenses).unwrap();
+        }
+        f.finished(&paths).unwrap();
+        eprintln!("{key}: 100k offenses in {:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn from_specs_writes_files() {
+    let dir = std::env::temp_dir().join(format!("rubocop-native-specs-{}", std::process::id()));
+    let out = dir.join("nested/dir/out.txt");
+    let specs = vec![
+        ("files".to_string(), Some(out.clone())),
+        ("q".to_string(), Some(dir.join("q.txt"))),
+    ];
+    let mut set = FormatterSet::from_specs(&specs, &opts("/p"), StdStream::stdout()).unwrap();
+    let s = src(b"x\n");
+    let path = Path::new("/p/a.rb");
+    set.started(&[path.to_path_buf()]).unwrap();
+    set.file_started(path).unwrap();
+    set.file_finished(path, &s, &[offense("A/B", Severity::Warning, "m", 0, 1)])
+        .unwrap();
+    set.finished(&[path.to_path_buf()]).unwrap();
+    set.close().unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "/p/a.rb\n");
+    assert!(
+        std::fs::read_to_string(dir.join("q.txt"))
+            .unwrap()
+            .starts_with("== a.rb ==\n")
+    );
+    let err = FormatterSet::from_specs(
+        &[("nope".into(), Some(dir.join("x")))],
+        &opts("/p"),
+        StdStream::stdout(),
+    );
+    assert!(matches!(err, Err(FormatterError::NotFound { .. })));
+    assert!(!dir.join("x").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
