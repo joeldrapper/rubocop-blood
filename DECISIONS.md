@@ -1,0 +1,71 @@
+# Decisions
+
+Dated architectural decisions and why. Newest last. Anything marked
+**PROPOSED** is waiting on Joel and must not be treated as settled.
+
+## 2026-11-19: Architecture is fixed by the project brief
+
+Prism (`ruby-prism` crate) for parsing; byte offsets internally, RuboCop's
+line / character-column convention only at the reporting boundary; native
+cops match Prism's AST directly (no NodePattern in Rust); a lazy pool of
+long-lived Ruby workers runs every non-native cop through RuboCop's own
+Commissioner; Rust owns CLI, discovery, config resolution, disable comments,
+the single corrector and correction loop, formatters, exit codes, caching and
+parallelism; Onigmo-compatible regex semantics for user-supplied regexes.
+Changing any of this needs Joel's sign-off.
+
+## 2026-11-19: Pin RuboCop 1.92.3 (signed off by Joel, 2026-11-19)
+
+Target: **RuboCop 1.92.3** (rubygems, released 2026-11-17, the
+latest release), with the dependency versions it resolves to here:
+rubocop-ast 1.53.0, parser 3.3.14.0, prism 2.1.0, regexp_parser 2.13.4.
+
+Why:
+- It is the newest release, so the port starts on current behaviour and the
+  first upgrade is as far away as possible.
+- The prism gem it runs with (2.1.0) is the same Prism release as the
+  `ruby-prism` 2.1.0 crate, so upstream's Prism-translation path and our
+  native parser agree on syntax.
+- Pin the released gem, not `joeldrapper/rubocop` master: the fork's master is
+  already ahead of 1.92.3 (unreleased changelog entries, e.g. parsing gemspecs
+  with Prism). Upstream behaviour is defined by what users actually run.
+
+What "pinned" means in practice: the differential harness runs against
+exactly `gem 'rubocop', '1.92.3'`; every cop port reads the 1.92.3 source
+(the `v1.92.3` tag of rubocop/rubocop); upgrading is a deliberate, separate
+task with its own differential run, never a side effect.
+
+## 2026-11-19: Speedup target N = 20 (signed off by Joel, 2026-11-19)
+
+**N = 20**, measured as below: with default config, cold rubocop-native must
+finish the benchmark corpus in at most 109.0 s / 20 = 5.4 s total wall on
+the reference machine class (4 cores). Revisit once the 50 costliest cops are
+ported and the number is measured rather than projected. See `docs/spike-findings.md` for
+the evidence and projection.
+
+## 2026-11-19: Benchmark corpus and how speed is measured
+
+- Corpus pinned in `bench/corpus.txt`. Benchmark corpus (release gate N):
+  rails, mastodon, rubocop-rspec, sinatra (7,449 files, ~860k lines).
+  Differential-only (too big to benchmark every change): discourse
+  (13,578 files). More real-world repos with varied configs join the
+  differential corpus in milestone 1.
+- "Default config" = the repo with every `.rubocop*.yml` removed
+  (`bench/prepare_corpus.sh`), so only RuboCop's defaults apply. Target Ruby
+  version is still inferred from each repo's own files, as upstream does.
+- "Cold" = no result cache. Upstream is run the way users run it:
+  `rubocop -P --cache-root <empty dir>` (parallel is the default, and
+  RuboCop's parallel mode needs the cache, so `--cache false` silently runs
+  single-process). rubocop-native runs with no cache.
+- The gate number is the sum of per-repo median wall times over 3 runs, on
+  the same machine, idle (`bench/bench_cold.sh`).
+- Per-cop cost is measured in-process with `bench/cop_cost.rb` (timer around
+  every Commissioner callback). It is for ordering ports, not for the gate.
+
+## 2026-11-19: Bridge protocol v0 (spike, not frozen)
+
+Documented in `docs/bridge-protocol.md`: newline-terminated JSON headers,
+raw source bytes as a length-prefixed payload (no escaping, any encoding),
+config registered once per worker and referenced by id, byte offsets into the
+bytes as sent, edits as `[begin, end, replacement]`, errors as data. It may
+change freely until the end of milestone 1, then changes need Joel's sign-off.

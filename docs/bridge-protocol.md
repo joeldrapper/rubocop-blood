@@ -1,0 +1,277 @@
+# Ruby bridge protocol
+
+Status: **v0, a spike. Not frozen.** Any change to anything on this page bumps
+the version, and client and worker must agree on it exactly (see
+[Versioning](#versioning)).
+
+Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
+long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
+talks to each worker over the worker's stdin and stdout. Workers start lazily,
+only once a file needs a non-native cop, and live for the whole run.
+
+The split of responsibilities:
+
+| Rust (client) | Ruby (worker) |
+| --- | --- |
+| finding files, config resolution, which cops are enabled for a file | building a `RuboCop::Config` from the resolved hash it is given |
+| reading sources | parsing (`RuboCop::ProcessedSource`), running the requested cops through RuboCop's `Commissioner` (with their forces) |
+| `rubocop:disable` / `rubocop:todo` handling, `Lint/RedundantCopDisableDirective` | returning offenses and corrections as data |
+| applying corrections, the autocorrect loop, writing files | never writes files, never applies disable comments |
+| formatters, cop-name prefixes, exit status | |
+
+## Framing
+
+Every message is a **header**: one line of JSON (UTF-8, no raw newlines,
+terminated by `\n`). A request header with `"len": N` is followed by exactly
+**N raw bytes**, the payload: a file's source or a config document. The
+payload is not escaped or encoded in any way, so a source in any encoding
+(`# encoding: shift_jis`, invalid UTF-8) arrives byte for byte. Responses are
+one header line and never have a payload.
+
+Requests carry `"op"` and a client-chosen integer `"seq"`; the response
+echoes `"seq"`. A worker handles one request at a time, in order, and answers
+every request exactly once, so a client may pipeline requests; the reference
+client sends one and waits.
+
+For measurement only, a request may instead carry the source as a JSON string
+in `"source"` (no `len`). It can't carry non-UTF-8 bytes, costs an escape and
+an unescape, and is 4-6x slower from 64 KB up (echo round trip, 1 MB: 1.0 ms
+binary vs 5.6 ms JSON; 8 MB: 9 ms vs 56 ms; at the median rails file size
+both are ~47 µs), so binary is the format.
+
+## Messages
+
+### `hello` (worker -> client, unsolicited)
+
+Sent once, as soon as RuboCop is loaded. Receiving it is "ready".
+
+```json
+{"op":"hello","protocol":0,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
+ "ruby_engine":"ruby","yjit":false,"pid":1234,"boot_us":431000}
+```
+
+`boot_us` is the worker's own time from the top of `worker.rb` to the hello
+(mostly `require 'rubocop'`); it excludes starting the VM. The client must
+refuse a worker whose `protocol` differs from its own.
+
+### `config`: register a resolved config
+
+```json
+{"op":"config","seq":1,"config":1,"len":156000}
+<payload: the config document>
+```
+
+`config` is a client-chosen id that later requests use; re-registering an id
+replaces it. The payload is the config document (below). Response:
+`{"ok":true,"seq":1,"t":{...}}`. Configs are ~150 KB, so they are sent once
+per worker, never per file.
+
+#### Config document
+
+Produced by `ruby/dump_config.rb DIR` for the spike; milestone 1's Rust config
+resolution will produce the same shape.
+
+```json
+{
+  "rubocop_native_config": 0,
+  "rubocop_version": "1.92.3",
+  "dir": "/path/to/project",
+  "loaded_path": "/…/rubocop-1.92.3/config/default.yml",
+  "pinned": {
+    "base_dir_for_path_parameters": "/path/to/project",
+    "target_ruby_version": 3.3,
+    "parser_engine": "parser_prism",
+    "target_rails_version": 8.2,
+    "gem_versions_in_target": {"railties": "8.2.0.alpha", "...": "..."},
+    "path_sourced_gems_in_target": ["..."]
+  },
+  "requires": [],
+  "enabled_cops": ["Bundler/DuplicatedGem", "..."],
+  "config": { "AllCops": {"TargetRubyVersion": 3.3, "ParserEngine": "parser_prism", "...": "..."},
+              "Style/StringLiterals": {"Enabled": true, "EnforcedStyle": "single_quotes", "...": "..."} }
+}
+```
+
+- `config` is the fully resolved hash (`RuboCop::Config#to_h`: defaults,
+  inheritance and the user's files merged; AllCops `Exclude` already absolute).
+  `AllCops.TargetRubyVersion` and `AllCops.ParserEngine` are pinned to the
+  values upstream resolves (`ParserEngine: default` is normalised, since its
+  meaning depends on the Ruby version).
+- `pinned` holds everything else the worker would otherwise derive from the
+  filesystem: the directory Include/Exclude patterns are relative to, the
+  lockfile's gem versions (`requires_gem`, `Lint/NameTypo`), the Rails version.
+  The worker installs these on the `Config` and never looks for `.rubocop.yml`,
+  `.ruby-version`, `Gemfile.lock` or gemspecs.
+- `requires`: features/plugins to `require` so their cops register (their
+  defaults are already merged into `config`).
+- `enabled_cops`: what a plain `rubocop` run would mobilise
+  (`Registry#enabled`). The client uses it for `--cop @enabled`; the worker
+  ignores it.
+- Values JSON can't express are tagged: `{"!sym": "name"}`,
+  `{"!regexp": "source", "options": 0}`, `{"!float": "Infinity"}`, and
+  `{"!hash": [[key, value], ...]}` for a hash with non-string keys. (The
+  default config has all four: `Style/InverseMethods` uses symbols as keys and
+  values, `Lint/MissingCopEnableDirective` an infinite `MaxRangeSize`, several
+  cops regexps.)
+
+### `cops`: register a cop set
+
+```json
+{"op":"cops","seq":2,"config":1,"set":1,"names":["Style/StringLiterals","Layout/LineLength"]}
+```
+
+Response: `{"ok":true,"seq":2,"unknown":[]}`; `unknown` lists names the
+registry doesn't know (they are dropped from the set). Cop sets are per config
+because cops are instantiated with their config. The worker instantiates the
+cops once and validates their config (`validate_config`), like `Cop::Team`.
+
+### `inspect`: run cops on one file
+
+```json
+{"op":"inspect","seq":3,"path":"/abs/path/app/models/user.rb","config":1,"cops":1,"len":5120}
+<payload: the file's bytes>
+```
+
+- `path` is absolute (cops match Include/Exclude and some look at file names);
+  it is not read. The client keeps the path as the user gave it for output.
+- The worker runs the cop set's cops that are relevant to the file, filtered
+  the way `Team#roundup_relevant_cops` filters (per-cop Include/Exclude, target
+  Ruby/Rails version support) but **not** by `Enabled`: the client already
+  chose the cops.
+
+Response:
+
+```json
+{"ok":true,"seq":3,
+ "offenses":[
+   {"cop":"Style/StringLiterals","sev":"convention",
+    "msg":"Prefer single-quoted strings when you don't need string interpolation or special symbols.",
+    "b":39,"e":69,"correctable":true,
+    "safe":true,"edits":[[39,69,"'active_support/benchmarkable'"]]}],
+ "errors":[],
+ "t":{"parse_us":812,"cops_us":2390,"convert_us":12,"ran":1,"total_us":3220}}
+```
+
+- `b`/`e`: the offense's range as **byte offsets into the payload**, half-open.
+- `sev`: `info`, `refactor`, `convention`, `warning`, `error`, `fatal`.
+- `msg`: the message as RuboCop's JSON formatter prints it: no `Cop/Name:`
+  prefix (the client's formatters add it), but with style guide URLs or extra
+  details when the config asks (`DisplayStyleGuide`, `ExtraDetails`).
+- `correctable`: `Offense#correctable?` as RuboCop reports it without
+  `--autocorrect`.
+- `edits` (absent when the cop offers no correction, or its config says
+  `AutoCorrect: false`): `[begin, end, replacement]` byte-range replacements,
+  in the payload's byte offsets; `safe` is `Offense#correction_safe`. Edits of
+  one offense never overlap one another; edits of different offenses may, and
+  merging them (and `autocorrect_incompatible_with`) is the client's job.
+  A replacement that is not valid UTF-8 (possible only for a
+  `# encoding: binary` source) is sent scrubbed, with its exact bytes in a
+  fourth element, base64.
+- Offenses are not sorted; the worker never marks any as disabled (cops run
+  with `ignore_disable_comments`).
+- `errors`: exceptions cops raised, caught by the Commissioner, classified like
+  `Team#process_errors`:
+  `{"kind":"error"|"warning","cop":"Lint/Foo","line":12,"column":4,"class":"NoMethodError","message":"...","backtrace":[...]}`.
+  The other cops' offenses are still returned.
+- `t`: the worker's own time, in µs. `parse_us` is `ProcessedSource.new`
+  (Prism/Parser plus the AST; token conversion is deferred and lands in
+  `cops_us` if a cop needs tokens), `cops_us` is cop instantiation for the file
+  plus the Commissioner, `convert_us` the offset conversion, `total_us`
+  everything from having read the request to before writing the response.
+  `ran` is the number of cops that were relevant to the file.
+
+### `parse`, `echo`, `shutdown`
+
+- `parse` (`path`, `config`, payload): parse only, no cops. `{"ok":true,"valid":true,"t":{"parse_us":...}}`.
+- `echo` (payload): no parse. `{"ok":true,"len":N}`. For measuring the framing.
+- `shutdown`: the worker answers `{"ok":true}` and exits 0. EOF on stdin also
+  makes it exit.
+
+## Errors
+
+- **A cop raises**: returned in `errors` of that file's response, as above.
+- **A request fails** (unknown config or cop set id, a crash outside cops,
+  `SystemStackError`, a `LoadError` from a cop's lazy load): the response is
+  `{"ok":false,"seq":N,"error":{"class":...,"message":...,"backtrace":[...]}}`
+  and the worker carries on with the next request.
+- **The stream is unusable** (a header that isn't JSON, a short payload): the
+  worker can't know where the next message starts, so it writes a line to
+  stderr and exits with status 3. The client sees EOF, reports the file it was
+  inspecting as failed, and starts a fresh worker for the remaining files.
+- The worker's stdout is the protocol channel only: before loading RuboCop it
+  moves its own `$stdout` (fd 1) to stderr and `$stdin` to `/dev/null`, so a
+  cop that prints or reads can't corrupt the stream. Worker stderr is passed
+  through to the client's stderr.
+- Not handled in v0: a cop that never returns. The client has no per-request
+  timeout yet; it would have to kill the worker and report the file.
+
+## Offsets
+
+RuboCop's ranges (`Parser::Source::Range#begin_pos`) are **character** offsets
+into `buffer.source`, which is the file after two transformations:
+
+1. a magic comment (`# encoding: shift_jis`, `# -*- coding: latin-1 -*-`)
+   makes Parser transcode the source to UTF-8 (a BOM means UTF-8; `binary` /
+   `ascii-8bit` keeps bytes as characters);
+2. every `\r\n` becomes `\n` (a lone `\r` stays).
+
+The worker converts every offset (offense ranges and edit ranges) back to a
+**byte offset into the payload as sent**:
+
+- Fast path: a payload that is ASCII and has no `\r` maps unchanged.
+- Otherwise by line: lines are the same in both views (only `\n` ends a line,
+  and CRLF only loses its CR), and a line's first *k* characters are the same
+  characters in the original encoding as in the transcoded text. So a position
+  decomposes into (line, character column) in the buffer, and maps to the
+  payload's byte offset of that line plus the byte length of the line's first
+  *k* characters, decoded in the file's encoding. A position at the end of a
+  CRLF line (on the `\n` of the normalised text) maps to the `\r`; a range
+  that covers the line break covers both bytes.
+- A source RuboCop can't decode (invalid UTF-8) has no buffer; its only
+  offense is `Lint/Syntax` at 0...0.
+
+`ruby/test_offsets.rb CONFIG.json` checks this on CRLF, multi-byte UTF-8, BOM,
+ISO-8859-1, Shift_JIS (with and without CRLF), binary and invalid UTF-8
+sources: for every offense the payload bytes in `b...e`, decoded as Parser
+would, are exactly upstream's range text, and applying the edits to the raw
+bytes gives exactly upstream's corrected text (except non-ASCII replacements
+into a non-UTF-8 source, the first gap below).
+
+Known gaps, for the client side:
+
+- **Edit replacements are UTF-8 text.** For a source in another encoding, a
+  non-ASCII replacement spliced into the raw bytes mixes encodings. (Upstream
+  writes the whole corrected buffer back, so a corrected Shift_JIS file comes
+  out as UTF-8 with its magic comment intact.) The client has to transcode
+  replacements to the file's encoding, or do what upstream does.
+- **Upstream corrects CRLF files to LF.** RuboCop rewrites the normalised
+  buffer, so the first correction turns every CRLF in the file into LF; edits
+  applied to the raw bytes keep the other CRLFs. Replacements themselves use
+  `\n`.
+- `crate::source::LineIndex` (used for the JSON output's lines and columns)
+  counts UTF-8 characters in raw bytes, so its `length`/`last_column` are off
+  for ranges that span a CRLF, and its columns are off for non-UTF-8 files.
+  The byte offsets themselves are right.
+
+## Versioning
+
+`protocol` is a single integer. While it is 0 the protocol is unstable: any
+change to a message, field, framing or semantics bumps it, there is no
+negotiation, and a client refuses a worker with a different number (they ship
+together: `worker.rb` lives in this repository). Once frozen, additive changes
+(new optional fields, new ops) will keep the number and be advertised in
+`hello`, and anything else will bump it.
+
+## Lifecycle and caching
+
+- A worker is spawned when a pool thread gets its first file and is kept for
+  the run; `--workers N` starts at most N (never more than there are files).
+  Files are handed out one at a time from a shared queue.
+- Per worker, `config` and `cops` are sent once; per file only the path, the
+  ids and the bytes.
+- What the worker caches per (config, cop set): the `Config` (and its
+  per-cop config memo), the cop classes, one set of instances with validated
+  config. What it can't cache: instances across files. Like `Team#be_ready`, it
+  calls `Cop::Base#ready` between files, which returns a **fresh instance**
+  unless the cop declares `support_multiple_source?` (no core cop does), and
+  the Commissioner and forces are rebuilt per file, as `Team` does.

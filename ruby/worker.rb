@@ -1,0 +1,438 @@
+# frozen_string_literal: true
+
+# rubocop-native bridge worker. Protocol v0: a spike, NOT FROZEN; see
+# docs/bridge-protocol.md for the wire format.
+#
+#   ruby ruby/worker.rb
+#
+# Reads requests on stdin and writes one response line per request on stdout.
+# The process is long-lived: it loads RuboCop once, then inspects any number
+# of files with configs the client registers once and refers to by id.
+#
+# The worker never writes files and never applies `rubocop:disable` comments
+# (cops run with `ignore_disable_comments`); the Rust side owns both.
+
+BOOT_T0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
+
+# Keep the protocol channels to ourselves: anything a cop prints with `puts`
+# (or C code writes to fd 1) goes to stderr, and nothing can read our input.
+PROTO_IN = $stdin.dup.binmode
+PROTO_OUT = $stdout.dup.binmode
+$stdout.reopen($stderr)
+$stdin.reopen(File::NULL)
+
+require 'json'
+require 'base64'
+require 'rubocop'
+
+module RuboCopNativeWorker
+  PROTOCOL_VERSION = 0
+
+  # Options every cop instance gets. Disable comments are the client's job,
+  # cop names are added by the client's formatters, and autocorrect is off:
+  # corrections come back as data (`Offense#corrections`) regardless.
+  COP_OPTIONS = {
+    ignore_disable_comments: true,
+    display_cop_names: false,
+    autocorrect: false
+  }.freeze
+
+  def self.now_us = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
+
+  class ProtocolError < StandardError; end
+
+  # Decodes the tagged values dump_config.rb uses for what JSON can't express.
+  module ConfigCodec
+    module_function
+
+    def decode(value)
+      case value
+      when Hash then decode_hash(value)
+      when Array then value.map { |v| decode(v) }
+      else value
+      end
+    end
+
+    def decode_hash(hash)
+      if hash.size <= 2 && (tag = hash.keys.find { |k| k.start_with?('!') })
+        case tag
+        when '!sym' then return hash[tag].to_sym
+        when '!regexp' then return Regexp.new(hash[tag], hash.fetch('options', 0))
+        when '!float' then return parse_float(hash[tag])
+        when '!hash' then return hash[tag].to_h { |k, v| [decode(k), decode(v)] }
+        end
+      end
+      hash.transform_values { |v| decode(v) }
+    end
+
+    def parse_float(str)
+      case str
+      when 'Infinity' then Float::INFINITY
+      when '-Infinity' then -Float::INFINITY
+      when 'NaN' then Float::NAN
+      else Kernel.Float(str)
+      end
+    end
+  end
+
+  # A registered config: the RuboCop::Config plus everything the worker would
+  # otherwise derive from the filesystem, pinned to what dump_config resolved.
+  class ConfigEntry
+    attr_reader :config, :registry, :ruby_version, :parser_engine
+
+    def initialize(doc)
+      pinned = doc.fetch('pinned')
+      (doc['requires'] || []).each { |feature| require feature }
+      hash = ConfigCodec.decode(doc.fetch('config'))
+      @config = RuboCop::Config.new(hash, doc['loaded_path'])
+      pin(pinned)
+      @ruby_version = @config.target_ruby_version
+      @parser_engine = @config.parser_engine
+      # What Runner#mobilized_cop_classes gives ProcessedSource#registry
+      # (some cops ask it whether another cop is enabled), without --only.
+      @registry = RuboCop::Cop::Registry.global.filter_by_badge(COP_OPTIONS.dup) do |badge|
+        badge.department != :Test && !@config.missing_default_config_for?(badge)
+      end
+      @cop_sets = {}
+    end
+
+    def cop_set(id) = @cop_sets.fetch(id) { raise ProtocolError, "unknown cop set #{id}" }
+
+    def register_cop_set(id, names)
+      unknown = []
+      classes = names.filter_map do |name|
+        klass = RuboCop::Cop::Registry.global.find_by_cop_name(name)
+        unknown << name unless klass
+        klass
+      end
+      @cop_sets[id] = CopSet.new(classes, @config)
+      unknown
+    end
+
+    private
+
+    def pin(pinned)
+      config = @config
+      base_dir = pinned.fetch('base_dir_for_path_parameters')
+      config.instance_variable_set(:@base_dir_for_path_parameters, base_dir)
+      if pinned.key?('gem_versions_in_target')
+        versions = pinned['gem_versions_in_target']&.transform_values { |v| Gem::Version.new(v) }
+        config.instance_variable_set(:@gem_versions_in_target, versions)
+        # `||=` would re-read the lockfile for a nil value; define it outright.
+        config.define_singleton_method(:gem_versions_in_target) { versions }
+      end
+      if pinned.key?('path_sourced_gems_in_target')
+        gems = pinned['path_sourced_gems_in_target']
+        config.define_singleton_method(:path_sourced_gems_in_target) { gems }
+      end
+      rails = pinned['target_rails_version']
+      config.define_singleton_method(:target_rails_version) { rails } if rails
+    end
+  end
+
+  # The cops of one (config, cop list) pair. Like Cop::Team, the cops are
+  # instantiated (and their config validated) once, then made `ready` between
+  # files: a cop that does not `support_multiple_source?` (all core cops)
+  # comes back as a fresh instance, so per-file state never leaks.
+  class CopSet
+    def initialize(classes, config)
+      @config = config
+      @options = COP_OPTIONS.dup
+      @cops = classes.map { |klass| klass.new(config, @options) }
+      @cops.each { |cop| cop.validate_config if cop.respond_to?(:validate_config) }
+      @used = false
+    end
+
+    attr_reader :options
+
+    def size = @cops.size
+
+    # The cops to run on `path`, filtered the way Team#roundup_relevant_cops
+    # does (Include/Exclude, target Ruby/Rails version) but not by `Enabled`:
+    # the client decides which cops are enabled.
+    def cops_for(path)
+      @cops.map!(&:ready) if @used
+      @used = true
+      @cops.select do |cop|
+        !cop.excluded_file?(path) &&
+          support_target_ruby_version?(cop) && support_target_rails_version?(cop)
+      end
+    end
+
+    private
+
+    def support_target_ruby_version?(cop)
+      return true unless cop.class.respond_to?(:support_target_ruby_version?)
+
+      cop.class.support_target_ruby_version?(cop.target_ruby_version)
+    end
+
+    def support_target_rails_version?(cop)
+      return true if defined?(RuboCop::Rails::TargetRailsVersion::USES_REQUIRES_GEM_API)
+      return true unless cop.class.respond_to?(:support_target_rails_version?)
+
+      cop.class.support_target_rails_version?(cop.target_rails_version)
+    end
+  end
+
+  # Converts Parser source positions (character offsets into the buffer's
+  # source: CRLF normalised to LF, transcoded to UTF-8 from a magic-comment
+  # encoding) into byte offsets into the source bytes the client sent.
+  class OffsetMap
+    IDENTITY = Object.new.tap { |o| o.define_singleton_method(:byte) { |pos| pos } }
+
+    def self.for(raw, buffer)
+      # Fast path: ASCII without CR, so characters are bytes and nothing was
+      # normalised. (An unparseable encoding leaves the buffer without a
+      # source; its only offense is Lint/Syntax at 0...0.)
+      return IDENTITY if (raw.ascii_only? && !raw.include?("\r")) || !populated?(buffer)
+
+      new(raw, buffer)
+    end
+
+    def self.populated?(buffer)
+      buffer.source
+      true
+    rescue RuntimeError # "Cannot extract source from uninitialized Source::Buffer"
+      false
+    end
+
+    def initialize(raw, buffer)
+      @raw = raw
+      @buffer = buffer
+      @encoding = Parser::Source::Buffer.recognize_encoding(raw.dup) || Encoding::UTF_8
+      @line_starts = [0]
+      i = 0
+      while (j = raw.index("\n", i))
+        @line_starts << (i = j + 1)
+      end
+    end
+
+    # Lines are the same in both (LF only splits lines, CRLF just loses its
+    # CR), and a line's first N characters are the same characters whatever
+    # the encoding, so map (line, char column) onto the raw line's bytes.
+    def byte(pos)
+      line, col = @buffer.decompose_position(pos)
+      start = @line_starts.fetch(line - 1)
+      return start if col.zero?
+
+      stop = @line_starts[line] || @raw.bytesize
+      text = @raw.byteslice(start, stop - start).force_encoding(@encoding)
+      text.ascii_only? ? start + col : start + text[0, col].bytesize
+    end
+  end
+
+  class Server
+    def initialize(input, output)
+      @in = input
+      @out = output
+      @configs = {}
+    end
+
+    def run
+      hello
+      while (line = @in.gets)
+        header = JSON.parse(line)
+        payload = read_payload(header)
+        t0 = RuboCopNativeWorker.now_us
+        response = handle(header, payload)
+        response['seq'] = header['seq']
+        response['t'] ||= {}
+        response['t']['total_us'] = RuboCopNativeWorker.now_us - t0
+        write(response)
+        break if header['op'] == 'shutdown'
+      end
+    end
+
+    private
+
+    def hello
+      write(
+        'op' => 'hello',
+        'protocol' => PROTOCOL_VERSION,
+        'rubocop_version' => RuboCop::Version::STRING,
+        'ruby_version' => RUBY_VERSION,
+        'ruby_engine' => RUBY_ENGINE,
+        'yjit' => defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? true : false,
+        'pid' => Process.pid,
+        'boot_us' => RuboCopNativeWorker.now_us - BOOT_T0
+      )
+    end
+
+    def read_payload(header)
+      len = header['len']
+      return nil unless len
+
+      data = @in.read(len)
+      raise ProtocolError, "short payload: wanted #{len}, got #{data&.bytesize.to_i}" unless data&.bytesize == len
+
+      data
+    end
+
+    def handle(header, payload)
+      case header['op']
+      when 'inspect' then inspect_file(header, source_of(header, payload))
+      when 'parse' then parse_only(header, source_of(header, payload))
+      when 'echo' then { 'ok' => true, 'len' => (payload || header['source'] || '').bytesize }
+      when 'config' then register_config(header, payload)
+      when 'cops' then register_cops(header)
+      when 'shutdown' then { 'ok' => true }
+      else raise ProtocolError, "unknown op #{header['op'].inspect}"
+      end
+    rescue StandardError, ScriptError, SystemStackError => e
+      { 'ok' => false, 'error' => error_data(e) }
+    end
+
+    def source_of(header, payload)
+      src = payload || header['source']&.b
+      raise ProtocolError, 'request has no source' unless src
+
+      src
+    end
+
+    def register_config(header, payload)
+      t0 = RuboCopNativeWorker.now_us
+      doc = JSON.parse(payload)
+      @configs[header.fetch('config')] = ConfigEntry.new(doc)
+      { 'ok' => true, 't' => { 'config_us' => RuboCopNativeWorker.now_us - t0 } }
+    end
+
+    def register_cops(header)
+      t0 = RuboCopNativeWorker.now_us
+      unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'))
+      { 'ok' => true, 'unknown' => unknown, 't' => { 'cops_us' => RuboCopNativeWorker.now_us - t0 } }
+    end
+
+    def config_entry(header)
+      @configs.fetch(header.fetch('config')) { raise ProtocolError, "unknown config #{header['config']}" }
+    end
+
+    def processed_source(entry, path, src)
+      # ProcessedSource.from_file reads in binary and forces UTF-8; do the same.
+      ps = RuboCop::ProcessedSource.new(src.dup.force_encoding(Encoding::UTF_8), entry.ruby_version, path,
+                                        parser_engine: entry.parser_engine)
+      ps.config = entry.config
+      ps.registry = entry.registry
+      ps
+    end
+
+    def parse_only(header, src)
+      entry = config_entry(header)
+      t0 = RuboCopNativeWorker.now_us
+      ps = processed_source(entry, header.fetch('path'), src)
+      { 'ok' => true, 'valid' => ps.valid_syntax?, 't' => { 'parse_us' => RuboCopNativeWorker.now_us - t0 } }
+    end
+
+    def inspect_file(header, src)
+      entry = config_entry(header)
+      cop_set = entry.cop_set(header.fetch('cops'))
+      path = header.fetch('path')
+
+      t0 = RuboCopNativeWorker.now_us
+      ps = processed_source(entry, path, src)
+      t1 = RuboCopNativeWorker.now_us
+      cops = cop_set.cops_for(path)
+      forces = RuboCop::Cop::Team.forces_for(cops)
+      report = RuboCop::Cop::Commissioner.new(cops, forces, cop_set.options).investigate(ps)
+      t2 = RuboCopNativeWorker.now_us
+      map = OffsetMap.for(src, ps.buffer)
+      offenses = report.offenses.map { |o| offense_data(o, map) }
+      errors = report.errors.map { |e| cop_error_data(e) }
+      t3 = RuboCopNativeWorker.now_us
+      {
+        'ok' => true,
+        'offenses' => offenses,
+        'errors' => errors,
+        't' => { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
+      }
+    end
+
+    def offense_data(offense, map)
+      loc = offense.location
+      data = {
+        'cop' => offense.cop_name,
+        'sev' => offense.severity.name.to_s,
+        'msg' => offense.message,
+        'b' => map.byte(loc.begin_pos),
+        'e' => map.byte(loc.end_pos),
+        'correctable' => offense.correctable?
+      }
+      unless offense.corrections.empty?
+        data['safe'] = offense.correction_safe ? true : false
+        data['edits'] = offense.corrections.map do |c|
+          [map.byte(c.begin_pos), map.byte(c.end_pos), c.replacement]
+        end
+      end
+      data
+    end
+
+    # A cop error caught by the Commissioner, classified like Team#process_errors.
+    def cop_error_data(error)
+      cause = error.cause
+      kind = 'error'
+      cop = error.cop
+      if cause.is_a?(RuboCop::Warning)
+        kind = 'warning'
+      elsif cause.is_a?(RuboCop::Cop::Force::HookError)
+        cop = cause.joining_cop
+        cause = cause.cause
+      end
+      {
+        'kind' => kind,
+        'cop' => cop.respond_to?(:cop_name) ? cop.cop_name : cop.class.name,
+        'line' => error.line,
+        'column' => error.column,
+        'class' => cause.class.name,
+        'message' => cause.message,
+        'backtrace' => Array(cause.backtrace).first(5)
+      }
+    end
+
+    def error_data(error)
+      { 'class' => error.class.name, 'message' => error.message, 'backtrace' => Array(error.backtrace).first(8) }
+    end
+
+    def write(response)
+      json = begin
+        JSON.generate(response)
+      rescue JSON::GeneratorError, EncodingError
+        JSON.generate(sanitize(response))
+      end
+      @out.write(json, "\n")
+      @out.flush
+    end
+
+    # Strings JSON can't carry (invalid UTF-8, e.g. from a `# encoding: binary`
+    # file) are scrubbed; an edit's replacement also keeps its exact bytes as
+    # base64 in a fourth element.
+    def sanitize(value)
+      case value
+      when Hash
+        value.to_h do |k, v|
+          if k == 'edits'
+            [k, v.map { |b, e, r| utf8?(r) ? [b, e, r] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
+          else
+            [k, sanitize(v)]
+          end
+        end
+      when Array then value.map { |v| sanitize(v) }
+      when String then utf8?(value) ? value : scrub(value)
+      else value
+      end
+    end
+
+    def utf8?(str) = str.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+
+    def scrub(str) = str.dup.force_encoding(Encoding::UTF_8).scrub("�")
+  end
+end
+
+begin
+  RuboCopNativeWorker::Server.new(PROTO_IN, PROTO_OUT).run
+rescue RuboCopNativeWorker::ProtocolError, JSON::ParserError => e
+  # The stream is out of sync; there is no way to answer the request.
+  warn "rubocop-native worker #{Process.pid}: protocol error: #{e.message}"
+  exit 3
+rescue Errno::EPIPE
+  exit 0
+end

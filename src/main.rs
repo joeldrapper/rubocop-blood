@@ -38,7 +38,13 @@ fn parse_args() -> Args {
         eprintln!("{usage}");
         std::process::exit(2)
     });
-    let mut args = Args { cmd, cop: None, files: vec![], config: None, workers: 1 };
+    let mut args = Args {
+        cmd,
+        cop: None,
+        files: vec![],
+        config: None,
+        workers: 1,
+    };
     while let Some(flag) = it.next() {
         let val = it.next().unwrap_or_else(|| {
             eprintln!("missing value for {flag}");
@@ -50,7 +56,11 @@ fn parse_args() -> Args {
             "--workers" => args.workers = val.parse().expect("--workers N"),
             "--files-from" => {
                 let list = std::fs::read_to_string(&val).expect("read --files-from");
-                args.files = list.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+                args.files = list
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
             }
             _ => {
                 eprintln!("unknown flag {flag}\n{usage}");
