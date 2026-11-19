@@ -139,12 +139,17 @@ does, which narrows its speedup but does not touch the release gate.
    does with default config. Each such native cop is flagged
    `uses_project_index` in the cop registry.
 2. **Detect "upstream would have an index".** If `UseProjectIndex` is true in
-   the working-directory config, decide availability the way upstream would:
-   `rubydex` is in the project's `Gemfile.lock` (found as Bundler finds it:
-   `BUNDLE_GEMFILE`, else `Gemfile` upward from the working directory). With
-   no lockfile, ask Ruby once (`gem 'rubydex'` resolvable); this starts Ruby
-   only for projects that opted in, so the release gate is unaffected. If
-   unavailable, print upstream's warning text and run file-locally.
+   the working-directory config, decide availability exactly as upstream
+   does: by running `require 'rubydex'` (and the Ruby >= 3.2 check) in the
+   Ruby environment the bridge workers run in. Workers inherit our
+   environment (`RUBYOPT`, `BUNDLE_GEMFILE`, `GEM_PATH`), so under
+   `bundle exec` they see the project's bundle, as upstream would. A
+   `Gemfile.lock` entry is not a substitute: outside `bundle exec` a locked
+   gem may be missing from the active `GEM_PATH`, and an unlocked global
+   install may still load. The worker reports the result (and
+   `Rubydex::VERSION`) when it handles the `index` op below. This starts
+   Ruby only for projects that opted in, so the release gate is unaffected.
+   If unavailable, print upstream's warning text and run file-locally.
 3. **Bridge the index-aware cops when the index is available.** Every cop
    flagged `uses_project_index` runs in the bridge for that run, even if it is
    native, and the workers get an index. Each worker builds its own
@@ -186,10 +191,14 @@ stopgap.
    with the index on (the differential harness runs the corpus with
    `UseProjectIndex: true` and `rubydex` installed). A cop drops its bridge
    routing once its index path is verified.
-5. **Version mismatch.** Upstream uses whichever `rubydex` the project has
-   locked, and results can change between 0.x releases (RuboCop's own Gemfile
-   excludes 0.4.3 for a `Lint/DeprecatedReference` bug). If the lockfile's
-   version differs from our pinned crate, route index-aware cops to the bridge
+5. **Availability and version.** Upstream uses whichever `rubydex` its Ruby
+   process can load, and results can change between 0.x releases (RuboCop's
+   own Gemfile excludes 0.4.3 for a `Lint/DeprecatedReference` bug). The
+   native path still needs the same answer, so it runs one small probe in
+   the workers' Ruby environment (`require 'rubydex'`, print
+   `Rubydex::VERSION`); once the result cache exists, the answer can be
+   cached keyed on that environment and the lockfile. If the loadable version
+   differs from our pinned crate, route index-aware cops to the bridge
    instead of using the native index. This keeps fidelity at the price of
    speed for those projects.
 6. **`ProjectIndexIncludesGems`.** Gem source paths come from
@@ -218,7 +227,7 @@ stopgap.
    exact version recorded in `DECISIONS.md`.
 2. **Bridge protocol:** add an `index` op for Phase A before the
    milestone 1 protocol freeze. Recommended.
-3. **Version mismatch policy:** bridge when the project's locked `rubydex`
+3. **Version mismatch policy:** bridge when the project's loadable `rubydex`
    differs from our pinned crate (recommended), versus always using our pinned
    version and logging a divergence.
 
