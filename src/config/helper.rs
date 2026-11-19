@@ -103,15 +103,22 @@ pub fn call(ctx: &Ctx, req: Json) -> Result<Json, ConfigError> {
     }
     let resp = guard.as_mut().unwrap().request(&req)?;
     drop(guard);
-    if let Some(s) = resp.get("stdout").and_then(Json::as_str)
-        && !s.is_empty()
+    // [stream, text] pairs, in the order Ruby wrote them.
+    for ev in resp
+        .get("output")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
     {
-        ctx.out(Stream::Stdout, Color::None, s);
-    }
-    if let Some(s) = resp.get("stderr").and_then(Json::as_str)
-        && !s.is_empty()
-    {
-        ctx.out(Stream::Stderr, Color::None, s);
+        let stream = match ev.get(0).and_then(Json::as_str) {
+            Some("stdout") => Stream::Stdout,
+            _ => Stream::Stderr,
+        };
+        if let Some(s) = ev.get(1).and_then(Json::as_str)
+            && !s.is_empty()
+        {
+            ctx.out(stream, Color::None, s);
+        }
     }
     if resp.get("ok") == Some(&Json::Bool(true)) {
         Ok(resp)
