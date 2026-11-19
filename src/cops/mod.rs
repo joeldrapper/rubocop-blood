@@ -112,6 +112,11 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// The file's directives, for a cop whose corrector block has side
+    /// effects (upstream runs it only when `enabled_lines?` holds for the
+    /// offense). `None` with `--ignore-disable-comments` (or no directives),
+    /// when every line counts as enabled.
+    pub comment_config: Option<&'a crate::directives::CommentConfig>,
 }
 
 impl<'a> FileContext<'a> {
@@ -127,6 +132,7 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            comment_config: None,
         }
     }
 
