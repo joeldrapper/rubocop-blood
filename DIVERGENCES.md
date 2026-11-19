@@ -9,6 +9,15 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Accepted divergences
 
+- **No Ruby backtrace for a native cop's reproduced error under `-d`.**
+  When a native cop reproduces an upstream exception (`FileContext::cop_error`,
+  e.g. `Layout/EmptyLineBetweenDefs` with no newline after the first def),
+  the error line, summary and exit status match upstream, but `-d` prints
+  the exception without upstream's Ruby backtrace: those frames are
+  upstream's own source paths and line numbers, which the native cop does
+  not run.
+  Signed off by Joel, 2026-11-19 ("Accept the -d gap").
+
 - **No project index.** With `AllCops: UseProjectIndex` and the `rubydex`
   gem installed, upstream builds a project-wide index that changes what
   several Lint cops report. rubocop-native always behaves as upstream does
@@ -18,15 +27,9 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Proposed (awaiting sign-off)
 
-- **No Ruby backtrace for a native cop's reproduced error under `-d`.**
-  When a native cop reproduces an upstream exception (`FileContext::cop_error`,
-  e.g. `Layout/EmptyLineBetweenDefs` with no newline after the first def),
-  the error line, summary and exit status match upstream, but `-d` prints
-  the exception without upstream's Ruby backtrace: those frames are
-  upstream's own source paths and line numbers, which the native cop does
-  not run. The milestone 1 harness diffs (ranges past the end of the buffer,
-  corrections next to directive-disabled offenses, a non-string replacement)
-  were fixed or reproduced instead.
+None. The milestone 1 harness diffs (ranges past the end of the buffer,
+corrections next to directive-disabled offenses, a non-string replacement)
+were fixed or reproduced instead.
 
 ## Upstream bugs reproduced
 

@@ -132,12 +132,12 @@ pub struct FileContext<'a> {
     /// The file's directives (`processed_source.comment_config`), for cops
     /// that ask whether another cop is enabled at a line.
     pub comment_config: Option<&'a CommentConfig>,
+    /// `--ignore-disable-comments`: upstream's `enabled_line?` is then true
+    /// for every line.
+    pub ignore_disable_comments: bool,
     /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
     /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
     pub autocorrect: bool,
-    /// `--ignore-disable-comments`: every line counts as enabled for
-    /// [`Self::offense_enabled`].
-    pub ignore_disable_comments: bool,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -170,8 +170,8 @@ impl<'a> FileContext<'a> {
             tokens: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
-            autocorrect: false,
             ignore_disable_comments: false,
+            autocorrect: false,
         }
     }
 
@@ -191,6 +191,18 @@ impl<'a> FileContext<'a> {
     #[allow(dead_code)] // used by cops that reproduce upstream exceptions
     pub fn cop_error(&self, error: CopError) {
         self.errors.borrow_mut().push(error);
+    }
+
+    /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
+    /// whether no directive disables it there. `add_offense` yields the
+    /// corrector block only on such a line, so a cop whose block has side
+    /// effects (state other offenses read) runs them only when this holds.
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn enabled_line(&self, cop: &str, line0: usize) -> bool {
+        self.ignore_disable_comments
+            || self
+                .comment_config
+                .is_none_or(|cc| cc.cop_enabled_at_line(cop, line0))
     }
 
     /// The file's tokens as upstream's cops see them (Parser gem types and
@@ -267,6 +279,8 @@ pub fn bridge_only() -> bool {
     std::env::var_os("RUBOCOP_NATIVE_BRIDGE_ONLY").is_some_and(|v| v == "1")
 }
 
+/// Mixins shared by native cops.
+pub mod mixins;
 /// Helpers shared by native cops.
 pub mod util;
 
@@ -2378,7 +2392,7 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Layout/LineLength").is_none());
+        assert!(find("Style/ZeroLengthPredicate").is_none());
         assert!(find("Custom/NotACop").is_none());
     }
 }
