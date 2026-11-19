@@ -16,8 +16,6 @@ Upstream bugs are reproduced, not fixed; they are listed under
   `rubydex`. Accepted for now, until the index-aware Lint cops go native
   (then port the index). Signed off by Joel, 2026-11-19 ("Accept for now").
 
-## Proposed (awaiting sign-off)
-
 - **Regexp Unicode tables are 16.0, Ruby 3.3.6's are 15.0.** Regexps from
   config (`AllowedPatterns`, `Include` regexps, ...) and from upstream cops'
   source run on Oniguruma 6.9.10 (`src/config/regex.rs`), whose property
@@ -26,8 +24,12 @@ Upstream bugs are reproduced, not fixed; they are listed under
   `[[:word:]]`, `\b`, `\p{...}` or case folding there and not in Ruby. No
   corpus file contains one. Hand-written checks use `src/unicode`, which is
   generated from Ruby 3.3.6 and matches exactly. The alternative is a
-  vendored onig_sys with tables regenerated from Ruby. Proposed 2026-11-19;
-  awaiting Joel.
+  vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
+  2026-11-19 ("log it").
+
+## Proposed (awaiting sign-off)
+
+None.
 
 ## Upstream bugs reproduced
 
