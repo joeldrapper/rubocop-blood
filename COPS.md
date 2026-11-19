@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 392 | 0 | 2 | 0 | 394 |
+| true | 391 | 0 | 3 | 0 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -27,7 +27,7 @@ Default-enabled first, then by cost.
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | bridge |  |
 | Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
 | Layout/IndentationConsistency | true | safe | 7870 | 1.46% | bridge |  |
-| Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | bridge |  |
+| Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | bridge |  |
 | Style/RedundantSelf | true | safe | 6150 | 1.14% | bridge |  |
 | Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | bridge |  |
