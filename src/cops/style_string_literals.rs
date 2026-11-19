@@ -22,14 +22,15 @@
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode, InterpolatedSymbolNode, Node, NodeList,
-    StringNode, Visit,
+    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode,
+    InterpolatedSymbolNode, Node, NodeList, StringNode, Visit,
 };
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/StringLiterals";
 
-const MSG_SINGLE: &str = "Prefer single-quoted strings when you don't need string interpolation or special symbols.";
+const MSG_SINGLE: &str =
+    "Prefer single-quoted strings when you don't need string interpolation or special symbols.";
 const MSG_DOUBLE: &str = "Prefer double-quoted strings unless you need single quotes to avoid extra backslashes for escaping.";
 const MSG_INCONSISTENT: &str = "Inconsistent quote style.";
 
@@ -47,7 +48,10 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { style: EnforcedStyle::SingleQuotes, consistent_quotes_in_multiline: false }
+        Config {
+            style: EnforcedStyle::SingleQuotes,
+            consistent_quotes_in_multiline: false,
+        }
     }
 }
 
@@ -64,7 +68,9 @@ impl Config {
             };
         }
         if let Some(b) = v.get("ConsistentQuotesInMultiline") {
-            cfg.consistent_quotes_in_multiline = b.as_bool().ok_or("ConsistentQuotesInMultiline must be a boolean")?;
+            cfg.consistent_quotes_in_multiline = b
+                .as_bool()
+                .ok_or("ConsistentQuotesInMultiline must be a boolean")?;
         }
         Ok(cfg)
     }
@@ -72,7 +78,14 @@ impl Config {
 
 /// Runs the cop over one parsed file.
 pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
-    let mut v = Checker { src, cfg, interpolation: 0, ignored: 0, offenses: vec![], seen: HashSet::new() };
+    let mut v = Checker {
+        src,
+        cfg,
+        interpolation: 0,
+        ignored: 0,
+        offenses: vec![],
+        seen: HashSet::new(),
+    };
     v.visit(root);
     v.offenses
 }
@@ -108,7 +121,14 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn add(&mut self, begin: usize, end: usize, message: &str, correctable: bool, edits: Vec<Edit>) {
+    fn add(
+        &mut self,
+        begin: usize,
+        end: usize,
+        message: &str,
+        correctable: bool,
+        edits: Vec<Edit>,
+    ) {
         if !self.seen.insert((begin, end)) {
             return;
         }
@@ -147,7 +167,9 @@ impl<'a> Checker<'a> {
 
     /// A delimited `StringNode`: Parser `str` (`on_str`), or a multi-line `dstr`.
     fn on_string(&mut self, node: &StringNode<'_>) {
-        let Some(opening) = node.opening_loc() else { return };
+        let Some(opening) = node.opening_loc() else {
+            return;
+        };
         let opening = opening.as_slice();
         // Heredocs have no `loc.begin`; `?a` and `%q()` never have wrong quotes.
         if opening != b"'" && opening != b"\"" {
@@ -156,13 +178,22 @@ impl<'a> Checker<'a> {
         let loc = node.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let content = node.content_loc();
-        let chunks = line_chunks(self.src, content.start() as usize, content.end() as usize, opening == b"\"");
+        let chunks = line_chunks(
+            self.src,
+            content.start() as usize,
+            content.end() as usize,
+            opening == b"\"",
+        );
         if chunks.len() > 1 {
             // Parser: (dstr (str ...) (str ...)) with the quotes on the dstr.
             if self.cfg.consistent_quotes_in_multiline {
                 let children: Vec<Child> = chunks
                     .iter()
-                    .map(|&(s, e)| Child { kind: ChildKind::Str, begin: None, source: &self.src[s..e] })
+                    .map(|&(s, e)| Child {
+                        kind: ChildKind::Str,
+                        begin: None,
+                        source: &self.src[s..e],
+                    })
                     .collect();
                 self.check_multiline_quote_style(begin, end, opening, &children);
             }
@@ -174,7 +205,13 @@ impl<'a> Checker<'a> {
         let source = &self.src[begin..end];
         if wrong_quotes(source, self.cfg.style) && self.interpolation == 0 {
             let edits = correction(node.unescaped(), self.cfg.style)
-                .map(|replacement| vec![Edit { begin, end, replacement }])
+                .map(|replacement| {
+                    vec![Edit {
+                        begin,
+                        end,
+                        replacement,
+                    }]
+                })
                 .unwrap_or_default();
             self.add(begin, end, self.message(), true, edits);
         }
@@ -186,33 +223,72 @@ impl<'a> Checker<'a> {
         let source = &self.src[loc.start() as usize..loc.end() as usize];
         if let Some(s) = part.as_string_node() {
             let Some(open) = s.opening_loc() else {
-                return Child { kind: ChildKind::Str, begin: None, source };
+                return Child {
+                    kind: ChildKind::Str,
+                    begin: None,
+                    source,
+                };
             };
             let open = &self.src[open.start() as usize..open.end() as usize];
             if open.starts_with(b"<<") {
-                return Child { kind: ChildKind::Heredoc, begin: None, source };
+                return Child {
+                    kind: ChildKind::Heredoc,
+                    begin: None,
+                    source,
+                };
             }
             let multi = (open == b"'" || open == b"\"" || open.starts_with(b"%")) && {
                 let c = s.content_loc();
                 let interpolating = !(open == b"'" || open.starts_with(b"%q"));
-                line_chunks(self.src, c.start() as usize, c.end() as usize, interpolating).len() > 1
+                line_chunks(
+                    self.src,
+                    c.start() as usize,
+                    c.end() as usize,
+                    interpolating,
+                )
+                .len()
+                    > 1
             };
             // Empty `%q()` is a childless dstr in Parser.
             let empty_percent = open.starts_with(b"%") && s.unescaped().is_empty();
-            let kind = if multi || empty_percent { ChildKind::Dstr } else { ChildKind::Str };
-            return Child { kind, begin: Some(open), source };
+            let kind = if multi || empty_percent {
+                ChildKind::Dstr
+            } else {
+                ChildKind::Str
+            };
+            return Child {
+                kind,
+                begin: Some(open),
+                source,
+            };
         }
         if let Some(i) = part.as_interpolated_string_node() {
             return match i.opening_loc() {
                 Some(open) => {
                     let open = &self.src[open.start() as usize..open.end() as usize];
-                    let kind = if open.starts_with(b"<<") { ChildKind::Heredoc } else { ChildKind::Dstr };
-                    Child { kind, begin: Some(open), source }
+                    let kind = if open.starts_with(b"<<") {
+                        ChildKind::Heredoc
+                    } else {
+                        ChildKind::Dstr
+                    };
+                    Child {
+                        kind,
+                        begin: Some(open),
+                        source,
+                    }
                 }
-                None => Child { kind: ChildKind::Dstr, begin: None, source },
+                None => Child {
+                    kind: ChildKind::Dstr,
+                    begin: None,
+                    source,
+                },
             };
         }
-        Child { kind: ChildKind::Other, begin: None, source }
+        Child {
+            kind: ChildKind::Other,
+            begin: None,
+            source,
+        }
     }
 
     /// Upstream `on_dstr` for a non-heredoc `InterpolatedStringNode`.
@@ -248,12 +324,20 @@ impl<'a> Checker<'a> {
         true
     }
 
-    fn check_multiline_quote_style(&mut self, begin: usize, end: usize, quote: &[u8], children: &[Child]) {
+    fn check_multiline_quote_style(
+        &mut self,
+        begin: usize,
+        end: usize,
+        quote: &[u8],
+        children: &[Child],
+    ) {
         let offense = match self.cfg.style {
-            EnforcedStyle::DoubleQuotes if quote == b"'" => children.iter().all(|c| wrong_quotes(c.source, self.cfg.style)),
-            EnforcedStyle::SingleQuotes if quote == b"\"" => {
-                !children.iter().any(|c| c.kind == ChildKind::Dstr || double_quotes_required(c.source))
-            }
+            EnforcedStyle::DoubleQuotes if quote == b"'" => children
+                .iter()
+                .all(|c| wrong_quotes(c.source, self.cfg.style)),
+            EnforcedStyle::SingleQuotes if quote == b"\"" => !children
+                .iter()
+                .any(|c| c.kind == ChildKind::Dstr || double_quotes_required(c.source)),
             _ => false,
         };
         if offense {
@@ -269,7 +353,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
     }
 
     fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        let heredoc = node.opening_loc().is_some_and(|o| o.as_slice().starts_with(b"<<"));
+        let heredoc = node
+            .opening_loc()
+            .is_some_and(|o| o.as_slice().starts_with(b"<<"));
         let ignore = !heredoc && self.cfg.consistent_quotes_in_multiline && self.on_dstr(node);
         if ignore {
             self.ignored += 1;
@@ -284,13 +370,19 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         self.visit_parts(&node.parts(), true);
     }
 
-    fn visit_interpolated_regular_expression_node(&mut self, node: &InterpolatedRegularExpressionNode<'pr>) {
+    fn visit_interpolated_regular_expression_node(
+        &mut self,
+        node: &InterpolatedRegularExpressionNode<'pr>,
+    ) {
         self.ignored += 1;
         self.visit_parts(&node.parts(), true);
         self.ignored -= 1;
     }
 
-    fn visit_interpolated_match_last_line_node(&mut self, node: &InterpolatedMatchLastLineNode<'pr>) {
+    fn visit_interpolated_match_last_line_node(
+        &mut self,
+        node: &InterpolatedMatchLastLineNode<'pr>,
+    ) {
         self.ignored += 1;
         self.visit_parts(&node.parts(), true);
         self.ignored -= 1;
@@ -313,7 +405,11 @@ fn line_chunks(src: &[u8], begin: usize, end: usize, interpolating: bool) -> Vec
             if j > begin && src[j - 1] == b'\r' {
                 j -= 1;
             }
-            let backslashes = src[begin..j].iter().rev().take_while(|b| **b == b'\\').count();
+            let backslashes = src[begin..j]
+                .iter()
+                .rev()
+                .take_while(|b| **b == b'\\')
+                .count();
             if backslashes % 2 == 1 {
                 continue;
             }
@@ -409,7 +505,11 @@ fn inspect(s: &str) -> String {
             '\x08' => out.push_str("\\b"),
             '\x07' => out.push_str("\\a"),
             '\x1b' => out.push_str("\\e"),
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) || c == '\u{2028}' || c == '\u{2029}' => {
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || c == '\u{2028}'
+                || c == '\u{2029}' =>
+            {
                 out.push_str(&format!("\\u{:04X}", c as u32));
             }
             c => out.push(c),
@@ -425,7 +525,10 @@ mod tests {
     use crate::source::LineIndex;
 
     fn cfg(style: EnforcedStyle, cm: bool) -> Config {
-        Config { style, consistent_quotes_in_multiline: cm }
+        Config {
+            style,
+            consistent_quotes_in_multiline: cm,
+        }
     }
     const SQ: EnforcedStyle = EnforcedStyle::SingleQuotes;
     const DQ: EnforcedStyle = EnforcedStyle::DoubleQuotes;
@@ -475,16 +578,25 @@ mod tests {
         let c = cfg(SQ, false);
         let src = "s = \"abc\"\nx = \"a\\\\b\"\ny =\"\\\\b\"\nz = \"a\\\\\"\nt = \"{\\\"[\\\\\\\"*\\\\\\\"]\\\"\"\n";
         let offs = offenses(src, &c);
-        assert_eq!(offs.iter().map(|o| (o.0, o.1)).collect::<Vec<_>>(), vec![(1, 4), (2, 4), (3, 3), (4, 4), (5, 4)]);
+        assert_eq!(
+            offs.iter().map(|o| (o.0, o.1)).collect::<Vec<_>>(),
+            vec![(1, 4), (2, 4), (3, 3), (4, 4), (5, 4)]
+        );
         assert!(offs.iter().all(|o| o.3 == MSG_SINGLE));
-        assert_eq!(corrected(src, &c), "s = 'abc'\nx = 'a\\\\b'\ny ='\\\\b'\nz = 'a\\\\'\nt = '{\"[\\\"*\\\"]\"'\n");
+        assert_eq!(
+            corrected(src, &c),
+            "s = 'abc'\nx = 'a\\\\b'\ny ='\\\\b'\nz = 'a\\\\'\nt = '{\"[\\\"*\\\"]\"'\n"
+        );
     }
 
     #[test]
     fn sq_correct_plus_opposite() {
         let c = cfg(SQ, false);
         assert_eq!(sources("s = \"abc\"\nx = 'abc'\n", &c), vec!["\"abc\""]);
-        assert_eq!(corrected("s = \"abc\"\nx = 'abc'\n", &c), "s = 'abc'\nx = 'abc'\n");
+        assert_eq!(
+            corrected("s = \"abc\"\nx = 'abc'\n", &c),
+            "s = 'abc'\nx = 'abc'\n"
+        );
     }
 
     #[test]
@@ -521,7 +633,10 @@ mod tests {
     fn sq_concatenated() {
         let c = cfg(SQ, false);
         let src = "\"#{x}\" \\\n\"y\"\n";
-        assert_eq!(offenses(src, &c), vec![(2, 0, "\"y\"".into(), MSG_SINGLE.into())]);
+        assert_eq!(
+            offenses(src, &c),
+            vec![(2, 0, "\"y\"".into(), MSG_SINGLE.into())]
+        );
         assert_eq!(corrected(src, &c), "\"#{x}\" \\\n'y'\n");
     }
 
@@ -548,7 +663,10 @@ mod tests {
     #[test]
     fn dq_single_quotes() {
         let c = cfg(DQ, false);
-        assert_eq!(offenses("s = 'abc'\n", &c), vec![(1, 4, "'abc'".into(), MSG_DOUBLE.into())]);
+        assert_eq!(
+            offenses("s = 'abc'\n", &c),
+            vec![(1, 4, "'abc'".into(), MSG_DOUBLE.into())]
+        );
         assert_eq!(corrected("s = 'abc'\n", &c), "s = \"abc\"\n");
         assert_eq!(sources("s = \"abc\"\nx = 'abc'\n", &c), vec!["'abc'"]);
     }
@@ -560,7 +678,10 @@ mod tests {
         assert_eq!(corrected("'\\''\n'\\\\'\n", &c), "\"'\"\n\"\\\\\"\n");
         let src = "'This \\'string\\' has \\'multiple\\' escaped quotes'\n";
         assert_eq!(sources(src, &c).len(), 1);
-        assert_eq!(corrected(src, &c), "\"This 'string' has 'multiple' escaped quotes\"\n");
+        assert_eq!(
+            corrected(src, &c),
+            "\"This 'string' has 'multiple' escaped quotes\"\n"
+        );
     }
 
     #[test]
@@ -599,11 +720,23 @@ mod tests {
         let src = "\"--\nSELECT *\n  LEFT JOIN X on Y\n  FROM Models\"\n";
         let offs = run(src, &c);
         assert_eq!(offs.len(), 1);
-        assert_eq!((offs[0].begin, offs[0].end, offs[0].correctable), (0, src.len() - 1, false));
+        assert_eq!(
+            (offs[0].begin, offs[0].end, offs[0].correctable),
+            (0, src.len() - 1, false)
+        );
         no_offenses("'abc' \\\n'def'\n", &c);
-        assert_eq!(offenses("'abc' \\\n\"def\"\n", &c), vec![(1, 0, "'abc' \\\n\"def\"".into(), MSG_INCONSISTENT.into())]);
-        assert_eq!(offenses("\"abc\" \\\n\"def\"\n", &c), vec![(1, 0, "\"abc\" \\\n\"def\"".into(), MSG_SINGLE.into())]);
-        assert_eq!(corrected("\"abc\" \\\n\"def\"\n", &c), "\"abc\" \\\n\"def\"\n");
+        assert_eq!(
+            offenses("'abc' \\\n\"def\"\n", &c),
+            vec![(1, 0, "'abc' \\\n\"def\"".into(), MSG_INCONSISTENT.into())]
+        );
+        assert_eq!(
+            offenses("\"abc\" \\\n\"def\"\n", &c),
+            vec![(1, 0, "\"abc\" \\\n\"def\"".into(), MSG_SINGLE.into())]
+        );
+        assert_eq!(
+            corrected("\"abc\" \\\n\"def\"\n", &c),
+            "\"abc\" \\\n\"def\"\n"
+        );
         no_offenses("\"abc\" \\\n\"def#{1}\"\n", &c);
         no_offenses("\"abc'\" \\\n\"def\"\n", &c);
         no_offenses("\"abc\\t\" \\\n\"def\"\n", &c);
@@ -617,8 +750,14 @@ mod tests {
     fn cm_dq() {
         let c = cfg(DQ, true);
         no_offenses("\"abc\" \\\n\"def\"\n", &c);
-        assert_eq!(sources("'abc' \\\n\"def\"\n", &c), vec!["'abc' \\\n\"def\""]);
-        assert_eq!(offenses("'abs' \\\n'def'\n", &c), vec![(1, 0, "'abs' \\\n'def'".into(), MSG_DOUBLE.into())]);
+        assert_eq!(
+            sources("'abc' \\\n\"def\"\n", &c),
+            vec!["'abc' \\\n\"def\""]
+        );
+        assert_eq!(
+            offenses("'abs' \\\n'def'\n", &c),
+            vec![(1, 0, "'abs' \\\n'def'".into(), MSG_DOUBLE.into())]
+        );
         no_offenses("'abc\"' \\\n'def'\n", &c);
     }
 
@@ -630,20 +769,38 @@ mod tests {
         assert_eq!(sources(src, &cfg(SQ, false)), vec!["\"abc\n\"", "\"x\""]);
         assert_eq!(
             sources(src, &cfg(SQ, true)),
-            vec!["\"foo\nbar\"", "\"abc\n\"", "\"y\nz\"", "'x' \"y\nz\"", "\"y\nz\"", "\"a\\\\\nb\""]
+            vec![
+                "\"foo\nbar\"",
+                "\"abc\n\"",
+                "\"y\nz\"",
+                "'x' \"y\nz\"",
+                "\"y\nz\"",
+                "\"a\\\\\nb\""
+            ]
         );
         assert_eq!(sources(src, &cfg(DQ, false)), vec!["'x'"]);
-        assert_eq!(sources(src, &cfg(DQ, true)), vec!["'foo\nbar'", "'x' \"y\nz\""]);
+        assert_eq!(
+            sources(src, &cfg(DQ, true)),
+            vec!["'foo\nbar'", "'x' \"y\nz\""]
+        );
     }
 
     #[test]
     fn interpolation_contexts() {
         let src = "a = \"a\" \"b\" \"c\"\nb = \"a\" \"b#{x}\" 'c'\nd = %W[#{\"q\"} a#{\"r\"}]\ne = `ls #{\"z\"}`\nf = :\"s#{\"t\"}\"\ng = /re#{\"u\"}/\nh = ?a\ni = \"#{\"v\" \"w\"}\"\n";
-        assert_eq!(sources(src, &cfg(SQ, false)), vec!["\"a\"", "\"b\"", "\"c\"", "\"a\"", "\"z\""]);
+        assert_eq!(
+            sources(src, &cfg(SQ, false)),
+            vec!["\"a\"", "\"b\"", "\"c\"", "\"a\"", "\"z\""]
+        );
         // In-interpolation dstr checked by on_dstr: upstream reports it.
         assert_eq!(
             sources(src, &cfg(SQ, true)),
-            vec!["\"a\" \"b\" \"c\"", "\"a\" \"b#{x}\" 'c'", "\"z\"", "\"v\" \"w\""]
+            vec![
+                "\"a\" \"b\" \"c\"",
+                "\"a\" \"b#{x}\" 'c'",
+                "\"z\"",
+                "\"v\" \"w\""
+            ]
         );
     }
 
@@ -672,7 +829,10 @@ mod tests {
     fn chunks() {
         let s = b"a\nb\\\nc\n";
         assert_eq!(line_chunks(s, 0, s.len(), true), vec![(0, 2), (2, 7)]);
-        assert_eq!(line_chunks(s, 0, s.len(), false), vec![(0, 2), (2, 5), (5, 7)]);
+        assert_eq!(
+            line_chunks(s, 0, s.len(), false),
+            vec![(0, 2), (2, 5), (5, 7)]
+        );
         assert_eq!(line_chunks(b"", 0, 0, true), vec![(0, 0)]);
     }
 }

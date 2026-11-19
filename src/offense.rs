@@ -86,5 +86,7 @@ impl Offense {
 
 /// Sorts offenses the way RuboCop does: by line, then column, then cop name.
 pub fn sort(offenses: &mut [Offense]) {
-    offenses.sort_by(|a, b| (a.begin, &a.cop_name, &a.message).cmp(&(b.begin, &b.cop_name, &b.message)));
+    offenses.sort_by(|a, b| {
+        (a.begin, &a.cop_name, &a.message).cmp(&(b.begin, &b.cop_name, &b.message))
+    });
 }

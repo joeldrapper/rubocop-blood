@@ -12,7 +12,9 @@ pub fn worker_script() -> String {
 
 /// Extra `ruby` flags, e.g. `RUBOCOP_NATIVE_RUBY_FLAGS="--yjit"`.
 pub fn ruby_flags() -> Vec<String> {
-    std::env::var("RUBOCOP_NATIVE_RUBY_FLAGS").map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default()
+    std::env::var("RUBOCOP_NATIVE_RUBY_FLAGS")
+        .map(|s| s.split_whitespace().map(String::from).collect())
+        .unwrap_or_default()
 }
 
 pub struct Worker {
@@ -41,7 +43,16 @@ impl Worker {
             .spawn()?;
         let stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
         let stdout = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
-        let mut w = Worker { child, stdin, stdout, seq: 0, buf: Vec::new(), framing, hello: Value::Null, boot: Duration::ZERO };
+        let mut w = Worker {
+            child,
+            stdin,
+            stdout,
+            seq: 0,
+            buf: Vec::new(),
+            framing,
+            hello: Value::Null,
+            boot: Duration::ZERO,
+        };
         let hello = w.read()?;
         w.boot = t0.elapsed();
         if hello["op"] != "hello" || hello["protocol"].as_u64() != Some(PROTOCOL_VERSION) {
@@ -60,7 +71,10 @@ impl Worker {
             Some(v) => Ok(v),
             None => {
                 let status = self.child.wait().map(|s| s.to_string()).unwrap_or_default();
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("worker exited ({status})")))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("worker exited ({status})"),
+                ))
             }
         }
     }
@@ -68,7 +82,12 @@ impl Worker {
     /// Sends one request and waits for its response. `Err` means the worker
     /// is unusable (died or desynchronised); a failed request is `Ok` with
     /// `"ok": false`.
-    pub fn request(&mut self, op: &str, header: Value, payload: Option<&[u8]>) -> io::Result<Value> {
+    pub fn request(
+        &mut self,
+        op: &str,
+        header: Value,
+        payload: Option<&[u8]>,
+    ) -> io::Result<Value> {
         self.seq += 1;
         let mut map = match header {
             Value::Object(m) => m,
@@ -80,13 +99,21 @@ impl Worker {
         protocol::write_message(&mut self.stdin, map, payload, self.framing)?;
         let resp = self.read()?;
         if resp["seq"].as_u64() != Some(self.seq) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("response out of sequence: {resp}")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("response out of sequence: {resp}"),
+            ));
         }
         Ok(resp)
     }
 
     /// Like `request`, but a `"ok": false` response is an error too.
-    pub fn request_ok(&mut self, op: &str, header: Value, payload: Option<&[u8]>) -> io::Result<Value> {
+    pub fn request_ok(
+        &mut self,
+        op: &str,
+        header: Value,
+        payload: Option<&[u8]>,
+    ) -> io::Result<Value> {
         let resp = self.request(op, header, payload)?;
         if resp["ok"] != true {
             return Err(io::Error::other(format!("{op} failed: {}", resp["error"])));
@@ -103,7 +130,11 @@ impl Worker {
     }
 
     pub fn register_cops(&mut self, config: u64, set: u64, names: &[String]) -> io::Result<Value> {
-        self.request_ok("cops", json!({"config": config, "set": set, "names": names}), None)
+        self.request_ok(
+            "cops",
+            json!({"config": config, "set": set, "names": names}),
+            None,
+        )
     }
 
     pub fn shutdown(mut self) {

@@ -24,7 +24,12 @@ pub enum SourceFraming {
 }
 
 /// Writes one request: header line, then the payload if any.
-pub fn write_message(w: &mut impl Write, mut header: Map<String, Value>, payload: Option<&[u8]>, framing: SourceFraming) -> io::Result<()> {
+pub fn write_message(
+    w: &mut impl Write,
+    mut header: Map<String, Value>,
+    payload: Option<&[u8]>,
+    framing: SourceFraming,
+) -> io::Result<()> {
     let mut payload = payload;
     if let Some(p) = payload {
         match (framing, std::str::from_utf8(p)) {
@@ -51,5 +56,10 @@ pub fn read_message(r: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Optio
     if r.read_until(b'\n', buf)? == 0 {
         return Ok(None);
     }
-    serde_json::from_slice(buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad response from worker: {e}")))
+    serde_json::from_slice(buf).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad response from worker: {e}"),
+        )
+    })
 }

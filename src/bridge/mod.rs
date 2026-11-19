@@ -63,7 +63,10 @@ fn die(msg: impl std::fmt::Display) -> ! {
 
 pub fn spike_bridge(args: &Args) {
     let t0 = Instant::now();
-    let cop = args.cop.as_deref().unwrap_or_else(|| die("--cop is required"));
+    let cop = args
+        .cop
+        .as_deref()
+        .unwrap_or_else(|| die("--cop is required"));
     let framing = match std::env::var("RUBOCOP_NATIVE_SOURCE_FRAMING").as_deref() {
         Ok("json") => SourceFraming::JsonString,
         _ => SourceFraming::Binary,
@@ -97,7 +100,15 @@ pub fn spike_bridge(args: &Args) {
         std::io::Write::write_all(&mut w, b"\n").expect("write stdout");
     }
     let output_time = tw.elapsed();
-    report(&config, &mode, framing, &run.threads, t0.elapsed(), output_time, run.first_result);
+    report(
+        &config,
+        &mode,
+        framing,
+        &run.threads,
+        t0.elapsed(),
+        output_time,
+        run.first_result,
+    );
 }
 
 /// The resolved config (dump_config.rb output), sent verbatim to workers.
@@ -111,7 +122,10 @@ impl Config {
     fn load(args: &Args) -> Config {
         let t = Instant::now();
         let (bytes, origin) = match &args.config {
-            Some(p) => (std::fs::read(p).unwrap_or_else(|e| die(format!("read {}: {e}", p.display()))), p.display().to_string()),
+            Some(p) => (
+                std::fs::read(p).unwrap_or_else(|e| die(format!("read {}: {e}", p.display()))),
+                p.display().to_string(),
+            ),
             None => {
                 let cwd = std::env::current_dir().expect("cwd");
                 let script = format!("{}/ruby/dump_config.rb", env!("CARGO_MANIFEST_DIR"));
@@ -127,7 +141,11 @@ impl Config {
                 (out.stdout, format!("dump_config.rb {}", cwd.display()))
             }
         };
-        Config { bytes, origin, load_time: t.elapsed() }
+        Config {
+            bytes,
+            origin,
+            load_time: t.elapsed(),
+        }
     }
 
     /// Expands a `--cop` value: comma-separated names, `@enabled` for every
@@ -136,8 +154,11 @@ impl Config {
         let mut names: Vec<String> = Vec::new();
         for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if part == "@enabled" {
-                let doc: Value = serde_json::from_slice(&self.bytes).unwrap_or_else(|e| die(format!("config is not JSON: {e}")));
-                let enabled = doc["enabled_cops"].as_array().unwrap_or_else(|| die("config has no enabled_cops"));
+                let doc: Value = serde_json::from_slice(&self.bytes)
+                    .unwrap_or_else(|e| die(format!("config is not JSON: {e}")));
+                let enabled = doc["enabled_cops"]
+                    .as_array()
+                    .unwrap_or_else(|| die("config has no enabled_cops"));
                 names.extend(enabled.iter().filter_map(|v| v.as_str().map(String::from)));
             } else {
                 names.push(part.to_string());
@@ -182,7 +203,12 @@ struct Run {
     first_result: Option<Duration>,
 }
 
-fn start_worker(config: &Config, mode: &Mode, framing: SourceFraming, rep: &mut ThreadReport) -> std::io::Result<Worker> {
+fn start_worker(
+    config: &Config,
+    mode: &Mode,
+    framing: SourceFraming,
+    rep: &mut ThreadReport,
+) -> std::io::Result<Worker> {
     let mut w = Worker::spawn(framing)?;
     rep.boot.get_or_insert(w.boot);
     if rep.boot_internal_us == 0 {
@@ -199,7 +225,10 @@ fn start_worker(config: &Config, mode: &Mode, framing: SourceFraming, rep: &mut 
         if let Some(unknown) = r["unknown"].as_array().filter(|u| !u.is_empty())
             && rep.respawns == 0
         {
-            eprintln!("rubocop-native bridge: unknown cops: {}", Value::from(unknown.clone()));
+            eprintln!(
+                "rubocop-native bridge: unknown cops: {}",
+                Value::from(unknown.clone())
+            );
         }
     }
     rep.setup += t.elapsed();
@@ -211,7 +240,11 @@ fn run_pool(args: &Args, config: &Config, mode: &Mode, framing: SourceFraming, t
     let next = AtomicUsize::new(0);
     let first = std::sync::Mutex::new(None::<Duration>);
     // Lazily: no cops to run means no Ruby at all.
-    let n = if matches!(mode, Mode::Inspect(c) if c.is_empty()) { 0 } else { args.workers.max(1).min(files.len()) };
+    let n = if matches!(mode, Mode::Inspect(c) if c.is_empty()) {
+        0
+    } else {
+        args.workers.max(1).min(files.len())
+    };
     let threads: Vec<ThreadReport> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..n)
             .map(|_| {
@@ -252,7 +285,10 @@ fn run_pool(args: &Args, config: &Config, mode: &Mode, framing: SourceFraming, t
                             Err(e) => {
                                 // The worker is gone or out of sync: report the
                                 // file, start a fresh worker for the next one.
-                                eprintln!("rubocop-native bridge: worker failed on {}: {e}", path.display());
+                                eprintln!(
+                                    "rubocop-native bridge: worker failed on {}: {e}",
+                                    path.display()
+                                );
                                 rep.errors += 1;
                                 rep.respawns += 1;
                                 w.take().unwrap().kill();
@@ -266,7 +302,10 @@ fn run_pool(args: &Args, config: &Config, mode: &Mode, framing: SourceFraming, t
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("bridge thread panicked")).collect()
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("bridge thread panicked"))
+            .collect()
     });
     let mut outputs: Vec<Option<Vec<Value>>> = vec![None; files.len()];
     let mut threads = threads;
@@ -275,11 +314,20 @@ fn run_pool(args: &Args, config: &Config, mode: &Mode, framing: SourceFraming, t
             outputs[i] = Some(o);
         }
     }
-    Run { outputs, threads, first_result: first.into_inner().unwrap() }
+    Run {
+        outputs,
+        threads,
+        first_result: first.into_inner().unwrap(),
+    }
 }
 
 /// One request for one file; returns its stats, JSON offenses and error lines.
-fn inspect_one(w: &mut Worker, mode: &Mode, path: &Path, src: &[u8]) -> std::io::Result<(Stat, Vec<Value>, Vec<String>)> {
+fn inspect_one(
+    w: &mut Worker,
+    mode: &Mode,
+    path: &Path,
+    src: &[u8],
+) -> std::io::Result<(Stat, Vec<Value>, Vec<String>)> {
     let abs: PathBuf = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let abs = abs.to_string_lossy();
     let header = match mode {
@@ -303,7 +351,14 @@ fn inspect_one(w: &mut Worker, mode: &Mode, path: &Path, src: &[u8]) -> std::io:
     let shown = path.display();
     if resp["ok"] != true {
         let e = &resp["error"];
-        return Ok((stat, vec![], vec![format!("An error occurred while inspecting {shown}: {}: {}", e["class"], e["message"])]));
+        return Ok((
+            stat,
+            vec![],
+            vec![format!(
+                "An error occurred while inspecting {shown}: {}: {}",
+                e["class"], e["message"]
+            )],
+        ));
     }
     let errors = resp["errors"]
         .as_array()
@@ -338,14 +393,25 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
         .iter()
         .map(|o| Offense {
             cop_name: o["cop"].as_str().unwrap_or("").to_string(),
-            severity: o["sev"].as_str().and_then(Severity::parse).unwrap_or(Severity::Warning),
+            severity: o["sev"]
+                .as_str()
+                .and_then(Severity::parse)
+                .unwrap_or(Severity::Warning),
             message: o["msg"].as_str().unwrap_or("").to_string(),
             begin: u(&o["b"]),
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
             edits: o["edits"]
                 .as_array()
-                .map(|es| es.iter().map(|e| Edit { begin: u(&e[0]), end: u(&e[1]), replacement: e[2].as_str().unwrap_or("").to_string() }).collect())
+                .map(|es| {
+                    es.iter()
+                        .map(|e| Edit {
+                            begin: u(&e[0]),
+                            end: u(&e[1]),
+                            replacement: e[2].as_str().unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
         })
         .collect();
@@ -364,21 +430,43 @@ fn pct(sorted: &[u64], p: f64) -> u64 {
 
 fn median_d(v: &mut [Duration]) -> Duration {
     v.sort();
-    if v.is_empty() { Duration::ZERO } else { v[v.len() / 2] }
+    if v.is_empty() {
+        Duration::ZERO
+    } else {
+        v[v.len() / 2]
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn report(config: &Config, mode: &Mode, framing: SourceFraming, threads: &[ThreadReport], wall: Duration, output: Duration, first: Option<Duration>) {
-    let stats: Vec<Stat> = threads.iter().flat_map(|t| t.stats.iter().copied()).collect();
+fn report(
+    config: &Config,
+    mode: &Mode,
+    framing: SourceFraming,
+    threads: &[ThreadReport],
+    wall: Duration,
+    output: Duration,
+    first: Option<Duration>,
+) {
+    let stats: Vec<Stat> = threads
+        .iter()
+        .flat_map(|t| t.stats.iter().copied())
+        .collect();
     let s = |f: fn(&Stat) -> u64| stats.iter().map(f).sum::<u64>() as f64 / 1e6;
-    let mut overhead: Vec<u64> = stats.iter().map(|s| s.rtt_us.saturating_sub(s.worker_us)).collect();
+    let mut overhead: Vec<u64> = stats
+        .iter()
+        .map(|s| s.rtt_us.saturating_sub(s.worker_us))
+        .collect();
     overhead.sort_unstable();
     let mut rtt: Vec<u64> = stats.iter().map(|s| s.rtt_us).collect();
     rtt.sort_unstable();
     let mut boots: Vec<Duration> = threads.iter().filter_map(|t| t.boot).collect();
     let boot_max = boots.iter().max().copied().unwrap_or_default();
     let boot_med = median_d(&mut boots);
-    let mut setups: Vec<Duration> = threads.iter().filter(|t| t.boot.is_some()).map(|t| t.setup).collect();
+    let mut setups: Vec<Duration> = threads
+        .iter()
+        .filter(|t| t.boot.is_some())
+        .map(|t| t.setup)
+        .collect();
     let setup_med = median_d(&mut setups);
     let bytes: usize = stats.iter().map(|s| s.bytes).sum();
     let what = match mode {
@@ -387,14 +475,28 @@ fn report(config: &Config, mode: &Mode, framing: SourceFraming, threads: &[Threa
         Mode::Echo => "echo".into(),
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    eprintln!("bridge: {what}; {} files ({:.1} MB), {} workers started, source framing {framing:?}", stats.len(), bytes as f64 / 1e6, boots.len());
-    eprintln!("  config: {} ({:.0} ms, {:.0} KB)", config.origin, ms(config.load_time), config.bytes.len() as f64 / 1e3);
+    eprintln!(
+        "bridge: {what}; {} files ({:.1} MB), {} workers started, source framing {framing:?}",
+        stats.len(),
+        bytes as f64 / 1e6,
+        boots.len()
+    );
+    eprintln!(
+        "  config: {} ({:.0} ms, {:.0} KB)",
+        config.origin,
+        ms(config.load_time),
+        config.bytes.len() as f64 / 1e3
+    );
     eprintln!(
         "  worker boot (spawn -> hello): median {:.0} ms, max {:.0} ms (in-Ruby require: median {:.0} ms); config+cops registration: median {:.0} ms",
         ms(boot_med),
         ms(boot_max),
         {
-            let mut v: Vec<u64> = threads.iter().filter(|t| t.boot.is_some()).map(|t| t.boot_internal_us).collect();
+            let mut v: Vec<u64> = threads
+                .iter()
+                .filter(|t| t.boot.is_some())
+                .map(|t| t.boot_internal_us)
+                .collect();
             v.sort_unstable();
             pct(&v, 0.5) as f64 / 1e3
         },
@@ -403,15 +505,26 @@ fn report(config: &Config, mode: &Mode, framing: SourceFraming, threads: &[Threa
     if let Some(f) = first {
         eprintln!("  time to first result: {:.0} ms", ms(f));
     }
-    eprintln!("  wall: {:.3} s (output {:.0} ms); {:.0} files/s", wall.as_secs_f64(), ms(output), stats.len() as f64 / wall.as_secs_f64());
-    eprintln!("  waiting on workers (sum of round trips over {} threads): {:.3} s", threads.len(), s(|s| s.rtt_us));
+    eprintln!(
+        "  wall: {:.3} s (output {:.0} ms); {:.0} files/s",
+        wall.as_secs_f64(),
+        ms(output),
+        stats.len() as f64 / wall.as_secs_f64()
+    );
+    eprintln!(
+        "  waiting on workers (sum of round trips over {} threads): {:.3} s",
+        threads.len(),
+        s(|s| s.rtt_us)
+    );
     eprintln!(
         "  in-worker: {:.3} s = parse {:.3} s + cops {:.3} s + offset/convert {:.3} s + other {:.3} s",
         s(|s| s.worker_us),
         s(|s| s.parse_us),
         s(|s| s.cops_us),
         s(|s| s.convert_us),
-        s(|s| s.worker_us.saturating_sub(s.parse_us + s.cops_us + s.convert_us))
+        s(|s| s
+            .worker_us
+            .saturating_sub(s.parse_us + s.cops_us + s.convert_us))
     );
     eprintln!(
         "  per-file round trip: median {} us, p99 {} us; overhead (round trip - in-worker): median {} us, p99 {} us, max {} us, total {:.3} s",
@@ -425,7 +538,10 @@ fn report(config: &Config, mode: &Mode, framing: SourceFraming, threads: &[Threa
     let read: Duration = threads.iter().map(|t| t.read_time).sum();
     let respawns: usize = threads.iter().map(|t| t.respawns).sum();
     let errors: usize = threads.iter().map(|t| t.errors).sum();
-    eprintln!("  file reads {:.0} ms; errors {errors}; worker respawns {respawns}", ms(read));
+    eprintln!(
+        "  file reads {:.0} ms; errors {errors}; worker respawns {respawns}",
+        ms(read)
+    );
     for (i, t) in threads.iter().enumerate() {
         let busy: u64 = t.stats.iter().map(|s| s.worker_us).sum();
         eprintln!(
@@ -453,12 +569,16 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
         let t0 = Instant::now();
         let mut w = Worker::spawn(framing).unwrap_or_else(|e| die(e));
         boot.push(w.boot);
-        internal.push(Duration::from_micros(w.hello["boot_us"].as_u64().unwrap_or(0)));
+        internal.push(Duration::from_micros(
+            w.hello["boot_us"].as_u64().unwrap_or(0),
+        ));
         if let (Some(cops), Some(file)) = (&cops, file) {
             let src = std::fs::read(file).unwrap_or_else(|e| die(e));
             let ts = Instant::now();
-            w.register_config(CONFIG_ID, &config.bytes).unwrap_or_else(|e| die(e));
-            w.register_cops(CONFIG_ID, COP_SET_ID, cops).unwrap_or_else(|e| die(e));
+            w.register_config(CONFIG_ID, &config.bytes)
+                .unwrap_or_else(|e| die(e));
+            w.register_cops(CONFIG_ID, COP_SET_ID, cops)
+                .unwrap_or_else(|e| die(e));
             setup.push(ts.elapsed());
             let tf = Instant::now();
             let mode = Mode::Inspect(cops.clone());
@@ -473,7 +593,10 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
         if v.is_empty() {
             return;
         }
-        let all: Vec<String> = v.iter().map(|d| format!("{:.0}", d.as_secs_f64() * 1e3)).collect();
+        let all: Vec<String> = v
+            .iter()
+            .map(|d| format!("{:.0}", d.as_secs_f64() * 1e3))
+            .collect();
         let med = median_d(v);
         eprintln!(
             "  {name}: median {:.1} ms, min {:.1}, max {:.1}  [{}]",
@@ -483,11 +606,18 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
             all.join(" ")
         );
     };
-    eprintln!("boot bench: {n} workers, ruby flags {:?}", worker::ruby_flags());
+    eprintln!(
+        "boot bench: {n} workers, ruby flags {:?}",
+        worker::ruby_flags()
+    );
     show("spawn -> hello", &mut boot);
     show("in-Ruby (script start -> hello)", &mut internal);
     if let Some(c) = &cops {
-        eprintln!("  first file: {} ({} cops)", file.map(|f| f.display().to_string()).unwrap_or_default(), c.len());
+        eprintln!(
+            "  first file: {} ({} cops)",
+            file.map(|f| f.display().to_string()).unwrap_or_default(),
+            c.len()
+        );
     }
     show("config + cop set registration", &mut setup);
     show("first inspect round trip", &mut first);
@@ -525,7 +655,9 @@ fn framing_bench(args: &Args) {
             let mut v = Vec::with_capacity(reps);
             for _ in 0..reps {
                 let t = Instant::now();
-                let r = w.request_ok("echo", json!({}), Some(payload)).unwrap_or_else(|e| die(e));
+                let r = w
+                    .request_ok("echo", json!({}), Some(payload))
+                    .unwrap_or_else(|e| die(e));
                 v.push(t.elapsed().as_micros() as u64);
                 assert_eq!(r["len"].as_u64(), Some(payload.len() as u64));
             }

@@ -32,12 +32,12 @@ impl Cop {
             None => serde_json::json!({}),
         };
         match name {
-            style_string_literals::COP_NAME => {
-                Cop::StringLiterals(style_string_literals::Config::from_json(&config).unwrap_or_else(|e| {
+            style_string_literals::COP_NAME => Cop::StringLiterals(
+                style_string_literals::Config::from_json(&config).unwrap_or_else(|e| {
                     eprintln!("{name}: {e}");
                     std::process::exit(2)
-                }))
-            }
+                }),
+            ),
             other => {
                 eprintln!("no native implementation of {other}");
                 std::process::exit(2)
@@ -79,7 +79,8 @@ pub fn spike_native(args: &Args) {
     // offenses' edits (use on a scratch copy of a corpus).
     let autocorrect = std::env::var_os("SPIKE_AUTOCORRECT").is_some_and(|v| v == "1");
     let t0 = Instant::now();
-    let (mut parse_time, mut cop_time, mut json_time) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (mut parse_time, mut cop_time, mut json_time) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let (mut skipped, mut count) = (0usize, 0usize);
     let mut results = Vec::with_capacity(args.files.len());
     for path in &args.files {
