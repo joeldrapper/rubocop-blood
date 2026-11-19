@@ -570,6 +570,9 @@ impl CommentConfig {
     }
 
     fn compute_extra_enabled(&mut self, reg: &dyn CopRegistry, cfg: &dyn DirectiveConfig) {
+        if self.directives.is_empty() {
+            return;
+        }
         let mut names: Vec<(String, i64)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for cop in cfg.config_disabled_cops() {

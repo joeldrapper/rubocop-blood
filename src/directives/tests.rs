@@ -152,3 +152,85 @@ fn redundant_did_you_mean() {
     // Unknown cops are reported, not removed.
     assert_eq!(r[0].1, src);
 }
+
+#[test]
+fn ambiguous_bare_name_is_an_error() {
+    let src = "x = 1 # rubocop:disable MultipleComparison\n";
+    let parse = ruby_prism::parse(src.as_bytes());
+    let comments = comments(&parse);
+    let reg = CopIndex::rubocop_1_92_3();
+    let cfg = StaticConfig::rubocop_1_92_3();
+    let err = CommentConfig::new(src.as_bytes(), &parse, &comments, "/p/t.rb", &reg, &cfg)
+        .err()
+        .expect("error");
+    assert_eq!(
+        err.message,
+        "Ambiguous cop name `MultipleComparison` used in /p/t.rb needs department qualifier. \
+         Did you mean Lint/MultipleComparison or Style/MultipleComparison?"
+    );
+}
+
+#[test]
+fn bare_names_warn_and_syntax_quirk() {
+    // As upstream prints for this file: one warning per lookup.
+    let src = "x = 1 # rubocop:disable LineLength, line_length\n\
+               # rubocop:disable Syntax\n\
+               # rubocop:enable Syntax\n";
+    let cc = build(src, &StaticConfig::rubocop_1_92_3());
+    let w = "Run `rubocop -a --only Migration/DepartmentName` to fix.";
+    assert_eq!(
+        cc.warnings(),
+        [
+            format!("no department given for LineLength. {w}"),
+            format!("no department given for Syntax. {w}"),
+            format!("no department given for Syntax. {w}"),
+        ]
+    );
+    // `Syntax` resolves to Lint/Syntax, which a qualified name can't disable.
+    assert!(!cc.cop_enabled_at_line("Lint/Syntax", 1));
+    assert!(!cc.cop_enabled_at_line("Layout/LineLength", 0));
+}
+
+#[test]
+fn no_rubocop_in_source_means_no_ranges() {
+    let cc = build("x = 1 # nothing here\n", &StaticConfig::rubocop_1_92_3());
+    assert!(cc.cop_disabled_line_ranges().is_empty());
+    // A config-disabled cop is not reported as disabled either.
+    assert!(cc.cop_enabled_at_line("Style/Copyright", 0));
+}
+
+#[test]
+fn redundant_pass_conditions() {
+    let src = "x = 1 # rubocop:disable Style/For\n";
+    let mut cfg = StaticConfig::rubocop_1_92_3();
+    let cc = build(src, &cfg);
+    let opts = RedundantOptions::default();
+    assert!(redundant_check_runs(&cc, &cfg, &opts, true));
+    assert!(!redundant_check_runs(&cc, &cfg, &opts, false));
+    let only = RedundantOptions {
+        only: true,
+        ..RedundantOptions::default()
+    };
+    assert!(!redundant_check_runs(&cc, &cfg, &only, true));
+    let except = RedundantOptions {
+        except: Some(vec!["Lint".to_string()]),
+        ..RedundantOptions::default()
+    };
+    assert!(!redundant_check_runs(&cc, &cfg, &except, true));
+    cfg.set_enabled("Lint/RedundantCopDisableDirective", "false");
+    assert!(!redundant_check_runs(&cc, &cfg, &opts, true));
+    // An enable directive opts the cop back in.
+    let src =
+        "# rubocop:enable Lint/RedundantCopDisableDirective\nx = 1 # rubocop:disable Style/For\n";
+    let cc = build(src, &cfg);
+    assert!(redundant_check_runs(&cc, &cfg, &opts, true));
+}
+
+#[test]
+fn redundant_crlf_correction() {
+    let src = "# rubocop:disable Style/For\r\nx = 1 # rubocop:disable Style/NumericLiterals\r\n";
+    let r = redundant(src, &[]);
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].1, "x = 1 # rubocop:disable Style/NumericLiterals\r\n");
+    assert_eq!(r[1].1, "# rubocop:disable Style/For\r\nx = 1\r\n");
+}

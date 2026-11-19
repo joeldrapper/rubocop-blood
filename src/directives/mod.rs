@@ -29,6 +29,10 @@ mod redundant;
 mod registry;
 
 #[cfg(test)]
+mod difftest;
+#[cfg(test)]
+mod difftest_cli;
+#[cfg(test)]
 mod tests;
 
 pub use comment_config::{CommentConfig, DirRef, DirectiveRange, NEG_INF, POS_INF};

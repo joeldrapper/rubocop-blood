@@ -73,7 +73,9 @@ impl SourceLines {
         let blank_line = (0..buffer_line_count)
             .map(|i| {
                 let end = line_starts.get(i + 1).map_or(src.len(), |n| n - 1);
-                src[line_starts[i]..end].iter().all(|c| is_space(*c))
+                src[line_starts[i]..end]
+                    .iter()
+                    .all(|c| is_space(*c) || *c == 0)
             })
             .collect();
         SourceLines {
