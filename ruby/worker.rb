@@ -33,6 +33,10 @@ unless defined?(Bundler)
   end
 end
 require 'rubocop'
+# Upstream's parallel run (the default) has `timeout` loaded when it
+# inspects files, and cops that resolve constants (Lint/ShadowedException:
+# `Timeout::Error, RuntimeError`) see it.
+require 'timeout'
 
 module RuboCopNativeWorker
   PROTOCOL_VERSION = 0
