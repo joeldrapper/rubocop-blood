@@ -118,12 +118,7 @@ impl<'a> FileContext<'a> {
     #[allow(dead_code)] // used by token-based cops as they are ported
     pub fn tokens(&self) -> &crate::tokens::Tokens<'a> {
         self.tokens.get_or_init(|| {
-            crate::tokens::Tokens::for_file(
-                &self.source.raw,
-                self.source.line_index(),
-                &self.parse.node(),
-                self.config,
-            )
+            crate::tokens::Tokens::for_file(self.source, &self.parse.node(), self.config)
         })
     }
 }

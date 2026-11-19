@@ -550,12 +550,30 @@ pub fn float_text(value: &[u8]) -> String {
     float_to_s(ruby_float(value).unwrap_or(0.0))
 }
 
-fn gcd(a: u128, b: u128) -> u128 {
-    if b == 0 { a } else { gcd(b, a % b) }
+/// Decimal digits (most significant first) divided by a small `d`, if
+/// exact.
+fn div_small(digits: &[u8], d: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(digits.len());
+    let mut rem: u32 = 0;
+    for &x in digits {
+        let cur = rem * 10 + u32::from(x);
+        out.push((cur / d) as u8);
+        rem = cur % d;
+    }
+    if rem != 0 {
+        return None;
+    }
+    let lead = out
+        .iter()
+        .take_while(|&&x| x == 0)
+        .count()
+        .min(out.len().saturating_sub(1));
+    Some(out[lead..].to_vec())
 }
 
-/// `Rational(value)` for a decimal literal (`1`, `1.5`, `1_000`), reduced.
-fn rational_parts(value: &[u8]) -> Option<(bool, u128, u128)> {
+/// `Rational(value)` for a decimal literal (`1`, `1.5`, `1_000`), reduced,
+/// in arbitrary precision: numerator and denominator digits.
+fn rational_parts(value: &[u8]) -> Option<(bool, String, String)> {
     let s: String = std::str::from_utf8(value)
         .ok()?
         .chars()
@@ -566,10 +584,54 @@ fn rational_parts(value: &[u8]) -> Option<(bool, u128, u128)> {
         None => (false, s.strip_prefix('+').unwrap_or(&s).to_string()),
     };
     let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
-    let num: u128 = format!("{int}{frac}").parse().ok()?;
-    let den: u128 = 10u128.checked_pow(frac.len() as u32)?;
-    let g = gcd(num, den).max(1);
-    Some((neg, num / g, den / g))
+    if int.is_empty() || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut num: Vec<u8> = int.bytes().chain(frac.bytes()).map(|b| b - b'0').collect();
+    let lead = num
+        .iter()
+        .take_while(|&&x| x == 0)
+        .count()
+        .min(num.len() - 1);
+    num.drain(..lead);
+    // The denominator is 10^k = 2^k * 5^k: cancel the common 2s and 5s.
+    let (mut twos, mut fives) = (frac.len(), frac.len());
+    if num == [0] {
+        return Some((false, "0".into(), "1".into()));
+    }
+    while twos > 0 {
+        match div_small(&num, 2) {
+            Some(n) => {
+                num = n;
+                twos -= 1;
+            }
+            None => break,
+        }
+    }
+    while fives > 0 {
+        match div_small(&num, 5) {
+            Some(n) => {
+                num = n;
+                fives -= 1;
+            }
+            None => break,
+        }
+    }
+    let mut den: Vec<u8> = vec![1];
+    for f in std::iter::repeat_n(2u32, twos).chain(std::iter::repeat_n(5u32, fives)) {
+        let mut carry = 0u32;
+        for d in den.iter_mut().rev() {
+            let v = u32::from(*d) * f + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            den.insert(0, (carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    let digits = |v: &[u8]| v.iter().map(|d| (b'0' + d) as char).collect::<String>();
+    Some((neg, digits(&num), digits(&den)))
 }
 
 /// `parse_rational(value).to_s`.
@@ -579,7 +641,7 @@ pub fn rational_text(value: &[u8]) -> String {
         return format!("{}/1", integer_text(v));
     }
     match rational_parts(v) {
-        Some((neg, n, d)) => format!("{}{n}/{d}", if neg && n != 0 { "-" } else { "" }),
+        Some((neg, n, d)) => format!("{}{n}/{d}", if neg && n != "0" { "-" } else { "" }),
         None => "0/1".into(),
     }
 }
@@ -626,6 +688,16 @@ mod tests {
         assert_eq!(float_text(b"1.5"), "1.5");
         assert_eq!(rational_text(b"1.5r"), "3/2");
         assert_eq!(rational_text(b"3r"), "3/1");
+        assert_eq!(rational_text(b"0.25r"), "1/4");
+        assert_eq!(rational_text(b"1_0.50r"), "21/2");
+        assert_eq!(
+            rational_text(b"1234567890123456789012345678901234567890r"),
+            "1234567890123456789012345678901234567890/1"
+        );
+        assert_eq!(
+            rational_text(b"0.1234567890123456789012345678901234567890r"),
+            "123456789012345678901234567890123456789/1000000000000000000000000000000000000000"
+        );
         assert_eq!(imaginary_text(b"1i"), "0+1i");
         assert_eq!(imaginary_text(b"1.5i"), "0+1.5i");
         assert_eq!(imaginary_text(b"3ri"), "0+3/1i");

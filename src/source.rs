@@ -132,6 +132,53 @@ impl SourceFile {
         Some((start, end))
     }
 
+    /// The source as Parser's buffer holds it (`Buffer#source`), when that
+    /// differs from `raw`: transcoded to UTF-8 (unless binary or already
+    /// UTF-8) and with CRLF turned into LF. Comes with the raw byte offset of
+    /// every byte of the result, plus one for its end, so offsets into it map
+    /// back to `raw`. `None` when `raw` is already the buffer's source.
+    pub fn buffer_source(&self) -> Option<(Vec<u8>, Vec<u32>)> {
+        let transcode = matches!(self.encoding.kind, Kind::SingleByte(_) | Kind::MultiByte(_))
+            && !self.raw.is_ascii();
+        let crlf = self.raw.windows(2).any(|w| w == b"\r\n");
+        if !transcode && !crlf {
+            return None;
+        }
+        let raw = &self.raw;
+        let mut out = Vec::with_capacity(raw.len() + raw.len() / 4);
+        let mut map = Vec::with_capacity(raw.len() + raw.len() / 4 + 1);
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+                // The LF stands for the whole CRLF: a range ending before it
+                // ends before the CR.
+                out.push(b'\n');
+                map.push(i as u32);
+                i += 2;
+                continue;
+            }
+            if b < 0x80 || !transcode {
+                out.push(b);
+                map.push(i as u32);
+                i += 1;
+                continue;
+            }
+            let (c, len) = match self.encoding.char_at(raw, i) {
+                Char::Ok { len, cp } => (cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'), len),
+                Char::Invalid { .. } | Char::Incomplete => ('\u{FFFD}', 1),
+            };
+            let mut buf = [0u8; 4];
+            for &u in c.encode_utf8(&mut buf).as_bytes() {
+                out.push(u);
+                map.push(i as u32);
+            }
+            i += len;
+        }
+        map.push(raw.len() as u32);
+        Some((out, map))
+    }
+
     /// The 0-based line `line0` as UTF-8 text, as upstream's
     /// `Buffer#source_line` gives it: re-encoded, without the line break.
     /// Empty when the line does not exist or the file has an encoding error

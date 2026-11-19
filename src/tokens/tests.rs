@@ -1,8 +1,12 @@
 use super::*;
 
+fn file(src: &str) -> SourceFile {
+    SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), src.as_bytes().to_vec())
+}
+
 fn dump(src: &str) -> Vec<(String, usize, usize, String)> {
-    let idx = LineIndex::new(src.as_bytes());
-    let t = Tokens::new(src.as_bytes(), &idx);
+    let f = file(src);
+    let t = Tokens::new(&f);
     t.as_slice()
         .iter()
         .map(|k| {
@@ -77,12 +81,29 @@ fn crlf_offsets_are_raw() {
 #[test]
 fn within_and_sorted() {
     let src = "foo(<<~A, b)\n  x\nA\nc\n";
-    let idx = LineIndex::new(src.as_bytes());
-    let t = Tokens::new(src.as_bytes(), &idx);
+    let f = file(src);
+    let t = Tokens::new(&f);
     let sorted: Vec<_> = t.sorted().map(|k| k.begin).collect();
     let mut s2 = sorted.clone();
     s2.sort();
     assert_eq!(sorted, s2);
     let w: Vec<_> = t.within(0, 3).map(|k| k.kind).collect();
     assert_eq!(w, [Kind::tIDENTIFIER]);
+}
+
+#[test]
+fn legacy_encodings_lex_utf8_text_at_raw_offsets() {
+    // "# encoding: iso-8859-1\nx = 'é'\n" with é as the single byte 0xE9.
+    let mut raw = b"# encoding: iso-8859-1\nx = '".to_vec();
+    raw.push(0xe9);
+    raw.extend_from_slice(b"'\n");
+    let f = SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), raw);
+    let t = Tokens::new(&f);
+    let s = t
+        .as_slice()
+        .iter()
+        .find(|k| k.kind == Kind::tSTRING)
+        .unwrap();
+    assert_eq!((s.begin, s.end), (27, 30));
+    assert_eq!(t.text_str(s), "é");
 }

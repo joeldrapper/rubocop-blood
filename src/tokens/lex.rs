@@ -11,7 +11,8 @@ use super::prism_types as pt;
 use super::values::*;
 use super::{Kind, Text, Token};
 use ruby_prism_sys::{
-    pm_arena_free, pm_arena_new, pm_parse, pm_parser_free, pm_parser_new, pm_parser_t,
+    pm_arena_free, pm_arena_new, pm_options_encoding_locked_set, pm_options_free, pm_options_new,
+    pm_parse, pm_parser_free, pm_parser_new, pm_parser_t,
 };
 use std::ffi::c_void;
 
@@ -63,20 +64,24 @@ unsafe extern "C" fn on_token(_parser: *mut pm_parser_t, tok: *mut PmToken, data
     }
 }
 
-/// Every token Prism's lexer produces for `src`, in lexing order.
-pub fn prism_lex(src: &[u8]) -> Vec<PTok> {
+/// Every token Prism's lexer produces for `src`, in lexing order. With
+/// `encoding_locked`, a magic comment does not change the encoding (UTF-8).
+pub fn prism_lex(src: &[u8], encoding_locked: bool) -> Vec<PTok> {
     let mut c = Collect {
         base: src.as_ptr(),
         out: Vec::with_capacity(src.len() / 4 + 8),
     };
     // SAFETY: the parser borrows `src` and `c` only until it is freed below.
     unsafe {
+        let options = pm_options_new();
+        pm_options_encoding_locked_set(options, encoding_locked);
         let arena = pm_arena_new();
-        let parser = pm_parser_new(arena, src.as_ptr(), src.len(), std::ptr::null());
+        let parser = pm_parser_new(arena, src.as_ptr(), src.len(), options);
         pm_parser_lex_callback_set(parser, on_token, &mut c as *mut Collect as *mut c_void);
         pm_parse(parser);
         pm_parser_free(parser);
         pm_arena_free(arena);
+        pm_options_free(options);
     }
     c.out
 }

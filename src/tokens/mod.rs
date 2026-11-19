@@ -48,7 +48,7 @@ mod lex;
 mod prism_types;
 mod values;
 
-use crate::source::LineIndex;
+use crate::source::{LineIndex, SourceFile};
 use std::borrow::Cow;
 
 macro_rules! kinds {
@@ -297,89 +297,65 @@ pub struct Tokens<'a> {
     tokens: Vec<Token>,
     /// Indices of `tokens` by `begin` (stable), when not already sorted.
     order: Option<Vec<u32>>,
-    /// The source as Prism lexed it (`Buffer#source`: CRLF turned into LF),
-    /// which `Text::Slice` indexes.
+    /// The source as Prism lexed it (`Buffer#source`: UTF-8 with CRLF turned
+    /// into LF), which `Text::Slice` indexes.
     lexed: Cow<'a, [u8]>,
     raw: &'a [u8],
     index: &'a LineIndex,
 }
 
 impl<'a> Tokens<'a> {
-    /// Lexes `raw` (a file Prism parses without errors) as upstream does
-    /// for target Ruby 3.3+. `index` is the file's [`LineIndex`].
-    pub fn new(raw: &'a [u8], index: &'a LineIndex) -> Tokens<'a> {
-        Tokens::build(raw, index, None)
+    /// Lexes `file` (one Prism parses without errors) as upstream does for
+    /// target Ruby 3.3+.
+    pub fn new(file: &'a SourceFile) -> Tokens<'a> {
+        Tokens::build(file, None)
     }
 
     /// The tokens upstream gets from the Parser gem's lexer (target Ruby
     /// below 3.3, or `ParserEngine: parser_whitequark`). `root` is Prism's
-    /// parse of `raw`.
-    pub fn whitequark(
-        raw: &'a [u8],
-        index: &'a LineIndex,
-        root: &ruby_prism::Node<'_>,
-    ) -> Tokens<'a> {
-        Tokens::build(raw, index, Some(root))
+    /// parse of `file.raw`.
+    pub fn whitequark(file: &'a SourceFile, root: &ruby_prism::Node<'_>) -> Tokens<'a> {
+        Tokens::build(file, Some(root))
     }
 
     /// The tokens a cop sees for `file` under its configuration.
     pub fn for_file(
-        raw: &'a [u8],
-        index: &'a LineIndex,
+        file: &'a SourceFile,
         root: &ruby_prism::Node<'_>,
         config: &crate::config::Config,
     ) -> Tokens<'a> {
         if config.parser_engine() == "parser_whitequark" {
-            Tokens::whitequark(raw, index, root)
+            Tokens::whitequark(file, root)
         } else {
-            Tokens::new(raw, index)
+            Tokens::new(file)
         }
     }
 
-    fn build(
-        raw: &'a [u8],
-        index: &'a LineIndex,
-        whitequark: Option<&ruby_prism::Node<'_>>,
-    ) -> Tokens<'a> {
-        // Parser's buffer replaces CRLF with LF before Prism sees it.
-        let crs: Vec<u32> = raw
-            .windows(2)
-            .enumerate()
-            .filter(|(_, w)| *w == b"\r\n")
-            .map(|(i, _)| i as u32)
-            .collect();
-        let lexed: Cow<'a, [u8]> = if crs.is_empty() {
-            Cow::Borrowed(raw)
-        } else {
-            let mut v = Vec::with_capacity(raw.len());
-            let mut last = 0;
-            for &cr in &crs {
-                v.extend_from_slice(&raw[last..cr as usize]);
-                last = cr as usize + 1;
-            }
-            v.extend_from_slice(&raw[last..]);
-            Cow::Owned(v)
+    fn build(file: &'a SourceFile, whitequark: Option<&ruby_prism::Node<'_>>) -> Tokens<'a> {
+        let raw = &file.raw[..];
+        // Upstream lexes `Buffer#source`: UTF-8, with LF line endings.
+        let (lexed, map): (Cow<'a, [u8]>, Option<Vec<u32>>) = match file.buffer_source() {
+            Some((src, map)) => (Cow::Owned(src), Some(map)),
+            None => (Cow::Borrowed(raw), None),
         };
-        let ptoks = lex::prism_lex(&lexed);
+        // `encoding: false` (upstream's Prism option for every non-binary
+        // buffer): the magic comment does not change the encoding.
+        let ptoks = lex::prism_lex(&lexed, !file.encoding().is_binary());
+        let to_lexed = |r: usize| match &map {
+            Some(m) => m.partition_point(|&x| (x as usize) < r),
+            None => r,
+        };
         let wq = whitequark.map(|root| lex::Whitequark {
             lvar_reads: fname::lvar_reads(root)
                 .into_iter()
-                .map(|raw| (raw - crs.partition_point(|&c| (c as usize) < raw)) as u32)
+                .map(|r| to_lexed(r) as u32)
                 .collect(),
         });
         let mut tokens = lex::translate(&lexed, &ptoks, wq.as_ref());
-        if !crs.is_empty() {
-            // Normalised offset -> raw offset: add one for every CR removed
-            // before it (the CR of the n-th CRLF sat at normalised `cr - n`).
-            let norm_crs: Vec<usize> = crs
-                .iter()
-                .enumerate()
-                .map(|(n, &c)| c as usize - n)
-                .collect();
-            let to_raw = |p: usize| p + norm_crs.partition_point(|&c| c < p);
+        if let Some(m) = &map {
             for t in &mut tokens {
-                t.begin = to_raw(t.begin);
-                t.end = to_raw(t.end);
+                t.begin = m[t.begin.min(m.len() - 1)] as usize;
+                t.end = m[t.end.min(m.len() - 1)] as usize;
             }
         }
         if let Some(root) = whitequark {
@@ -403,7 +379,7 @@ impl<'a> Tokens<'a> {
             order,
             lexed,
             raw,
-            index,
+            index: file.line_index(),
         }
     }
 
@@ -542,9 +518,9 @@ pub fn dump_main(paths: &[std::ffi::OsString]) -> i32 {
             continue;
         }
         let toks = if whitequark {
-            Tokens::whitequark(&src.raw, src.line_index(), &parse.node())
+            Tokens::whitequark(&src, &parse.node())
         } else {
-            Tokens::new(&src.raw, src.line_index())
+            Tokens::new(&src)
         };
         let idx = src.line_index();
         let arr: Vec<serde_json::Value> = toks
