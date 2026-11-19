@@ -65,7 +65,9 @@ mod rainbow;
 pub mod server;
 mod shellwords;
 mod spell;
+pub mod status;
 mod table;
+pub mod version;
 
 
 use std::collections::HashMap;
