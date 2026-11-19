@@ -34,23 +34,38 @@ fn dump_configs() {
         eprintln!("set RN_DIFF_ROOT, RN_DIFF_DIRS and RN_DIFF_OUT");
         return;
     };
-    let mut opts = ConfigOptions::new(PathBuf::from(&root));
-    opts.force_default_config = std::env::var("FORCE_DEFAULT").is_ok();
+    // With RN_DIFF_PER_DIR, each directory gets its own store with that
+    // directory as the working directory (what `ruby/dump_config.rb DIR`
+    // does); otherwise one store rooted at RN_DIFF_ROOT serves them all.
+    let per_dir = std::env::var("RN_DIFF_PER_DIR").is_ok();
     let stderr = Arc::new(Mutex::new(String::new()));
     let stdout = Arc::new(Mutex::new(String::new()));
-    let (err_sink, out_sink) = (stderr.clone(), stdout.clone());
-    opts.output = Some(Arc::new(move |s, _c, t: &str| match s {
-        super::Stream::Stdout => out_sink.lock().unwrap().push_str(t),
-        _ => err_sink.lock().unwrap().push_str(t),
-    }));
+    let make_store = |cwd: &str| {
+        let mut opts = ConfigOptions::new(PathBuf::from(cwd));
+        opts.force_default_config = std::env::var("FORCE_DEFAULT").is_ok();
+        let (err_sink, out_sink) = (stderr.clone(), stdout.clone());
+        opts.output = Some(Arc::new(move |s, _c, t: &str| match s {
+            super::Stream::Stdout => out_sink.lock().unwrap().push_str(t),
+            _ => err_sink.lock().unwrap().push_str(t),
+        }));
+        ConfigStore::new(opts)
+    };
     let mut file = std::fs::File::create(&out).unwrap();
     let t0 = std::time::Instant::now();
-    let store = ConfigStore::new(opts);
+    let shared = make_store(&root);
     let list = std::fs::read_to_string(dirs).unwrap();
     let mut n = 0;
+    let mut ruby = false;
     for dir in list.lines().filter(|l| !l.is_empty()) {
         n += 1;
-        let line = match &store {
+        let own;
+        let store = if per_dir {
+            own = make_store(dir);
+            &own
+        } else {
+            &shared
+        };
+        let line = match store {
             Err(e) => error_line(dir, &e.message),
             Ok(store) => match store.for_dir(std::path::Path::new(dir)) {
                 Ok(c) => String::from_utf8(c.bridge_document())
@@ -60,10 +75,10 @@ fn dump_configs() {
                 Err(e) => error_line(dir, &e.message),
             },
         };
+        ruby |= store.as_ref().is_ok_and(|s| s.started_ruby());
         writeln!(file, "{line}").unwrap();
     }
     std::fs::write(format!("{out}.stderr"), stderr.lock().unwrap().as_bytes()).unwrap();
     std::fs::write(format!("{out}.stdout"), stdout.lock().unwrap().as_bytes()).unwrap();
-    let ruby = store.as_ref().map(|s| s.started_ruby()).unwrap_or(false);
     eprintln!("{n} dirs in {:?}, ruby started: {ruby}", t0.elapsed());
 }

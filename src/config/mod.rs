@@ -31,6 +31,8 @@ pub mod yaml;
 
 #[cfg(test)]
 mod difftest;
+#[cfg(test)]
+mod fixture_tests;
 
 pub use config::{Config, CopConfig, RegistryOptions};
 pub use context::{Color, ConfigOptions, OutputSink, RubyCommand, Stream};
