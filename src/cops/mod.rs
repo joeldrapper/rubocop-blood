@@ -66,7 +66,7 @@ fn write_corrected(path: &std::path::Path, src: &[u8], offenses: &[Offense]) {
             continue;
         }
         out.extend_from_slice(&src[pos..e.begin]);
-        out.extend_from_slice(e.replacement.as_bytes());
+        out.extend_from_slice(&e.replacement);
         pos = e.end;
     }
     out.extend_from_slice(&src[pos..]);

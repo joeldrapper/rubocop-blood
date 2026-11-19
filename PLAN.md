@@ -1,6 +1,6 @@
 # Plan
 
-Current milestone: **0 (spike) done.** Milestone 1 starts next. RuboCop
+Current milestone: **1 (bridge baseline), in progress.** Milestone 0 merged (PR #1). RuboCop
 1.92.3 is pinned and N = 20 is set (both signed off 2026-11-19).
 
 ## Decisions needed from Joel
@@ -58,9 +58,18 @@ Milestone 3 ports can start as soon as step 6 works, highest cost first
 
 ## Open tasks
 
-| Task | Owner | Blocker |
+Milestone 1 runs as parallel workers on disjoint modules (contract:
+`docs/m1-modules.md`), then one integration into the runner.
+
+| Task | Owner | Status |
 |---|---|---|
-| Milestone 1 step 1 (positions) | lead (to delegate) | none |
+| Steps 1 + 5: source positions/encodings, streaming formatters | worker A | in progress |
+| Steps 2 (discovery) + 3: config resolution, target finder | worker B | in progress |
+| Step 4: disable comments, Lint/RedundantCopDisableDirective | worker C | in progress |
+| Step 2 (CLI): option parsing, help/version, exit codes | worker D | in progress |
+| Runner integration (all cops via bridge), bridge hardening (step 7) | lead | after A-D |
+| Step 6: differential harness + CI job | lead | after integration |
+| Lint/Syntax for TargetRubyVersion < 3.3 | decided (option A, DECISIONS.md); gate built in M3 | done |
 
 ## Risks
 

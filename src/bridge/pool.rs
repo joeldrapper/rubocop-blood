@@ -1,0 +1,424 @@
+//! The production bridge client: a lazily started pool of Ruby workers.
+//!
+//! Any number of runner threads call [`Pool::inspect`] concurrently. A call
+//! takes an idle worker, or starts one if fewer than `max_workers` exist, or
+//! waits for one to come free. No worker is started until the first call (or
+//! [`Pool::prewarm`]), so a run that needs no Ruby cop never starts Ruby.
+//!
+//! Each worker remembers which configs and cop sets it has registered, so a
+//! config document (~150 KB) and a cop list cross the pipe once per worker.
+//! A worker that dies, desynchronises or exceeds the per-request timeout is
+//! killed and replaced; the file it was working on reports a failure.
+
+use super::protocol::SourceFraming;
+use super::worker::{SpawnOptions, Worker};
+use crate::offense::{Edit, Offense, Severity};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// A resolved config as the worker takes it. `id` must be unique per
+/// distinct document within a run.
+#[derive(Clone, Debug)]
+pub struct ConfigDoc {
+    pub id: u64,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// A list of cop names to run, registered once per (worker, config).
+/// `id` must be unique per distinct list within a run.
+#[derive(Clone, Debug)]
+pub struct CopSet {
+    pub id: u64,
+    pub names: Arc<Vec<String>>,
+}
+
+/// One offense from a worker, with what the corrector needs beyond `Offense`.
+#[derive(Clone, Debug)]
+pub struct BridgeOffense {
+    pub offense: Offense,
+    /// Whether the cop considers its correction safe (`None`: no correction).
+    pub safe: Option<bool>,
+}
+
+/// A cop error or warning the worker caught (upstream prints these).
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    /// `"error"` or `"warning"`.
+    pub kind: String,
+    pub cop: String,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    pub class: String,
+    pub message: String,
+    pub backtrace: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct FileResult {
+    pub offenses: Vec<BridgeOffense>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// The whole request failed (worker error, crash or timeout).
+    pub failure: Option<String>,
+    /// Cop names the worker does not know (first registration only).
+    pub unknown_cops: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PoolOptions {
+    pub max_workers: usize,
+    pub cwd: Option<PathBuf>,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for PoolOptions {
+    fn default() -> Self {
+        let timeout = std::env::var("RUBOCOP_NATIVE_BRIDGE_TIMEOUT")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(Duration::from_secs_f64)
+            .or(Some(Duration::from_secs(300)));
+        PoolOptions {
+            max_workers: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            cwd: None,
+            timeout,
+        }
+    }
+}
+
+struct Slot {
+    worker: Worker,
+    configs: HashSet<u64>,
+    sets: HashSet<(u64, u64)>,
+}
+
+struct State {
+    idle: Vec<Slot>,
+    /// Workers alive or being spawned.
+    count: usize,
+}
+
+pub struct Pool {
+    opts: PoolOptions,
+    state: Mutex<State>,
+    freed: Condvar,
+    spawn_error: Mutex<Option<String>>,
+    pub stats: Stats,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub workers_started: AtomicUsize,
+    pub requests: AtomicUsize,
+    /// Wall time inside `inspect` calls, summed over threads (µs).
+    pub busy_us: AtomicU64,
+    /// Time from first spawn to first worker ready (µs).
+    pub first_boot_us: AtomicU64,
+}
+
+impl Pool {
+    pub fn new(opts: PoolOptions) -> Arc<Pool> {
+        Arc::new(Pool {
+            opts,
+            state: Mutex::new(State {
+                idle: vec![],
+                count: 0,
+            }),
+            freed: Condvar::new(),
+            spawn_error: Mutex::new(None),
+            stats: Stats::default(),
+        })
+    }
+
+    pub fn started(&self) -> bool {
+        self.stats.workers_started.load(Ordering::Relaxed) > 0
+    }
+
+    /// Starts up to `n` workers in the background, so their boot overlaps
+    /// with whatever the caller does next (discovery, native cops).
+    pub fn prewarm(self: &Arc<Self>, n: usize) {
+        let n = n.min(self.opts.max_workers);
+        for _ in 0..n {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.count >= n {
+                    return;
+                }
+                st.count += 1;
+            }
+            let pool = Arc::clone(self);
+            std::thread::spawn(move || match pool.spawn() {
+                Ok(slot) => pool.put_back(slot),
+                Err(e) => pool.spawn_failed(e),
+            });
+        }
+    }
+
+    fn spawn(&self) -> Result<Slot, String> {
+        let t0 = Instant::now();
+        let w = Worker::spawn_with(&SpawnOptions {
+            framing: SourceFraming::Binary,
+            cwd: self.opts.cwd.clone(),
+            timeout: self.opts.timeout,
+        })
+        .map_err(|e| format!("cannot start Ruby worker: {e}"))?;
+        if self.stats.workers_started.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.stats
+                .first_boot_us
+                .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        Ok(Slot {
+            worker: w,
+            configs: HashSet::new(),
+            sets: HashSet::new(),
+        })
+    }
+
+    fn spawn_failed(&self, e: String) {
+        self.spawn_error.lock().unwrap().get_or_insert(e);
+        self.state.lock().unwrap().count -= 1;
+        self.freed.notify_all();
+    }
+
+    fn put_back(&self, slot: Slot) {
+        self.state.lock().unwrap().idle.push(slot);
+        self.freed.notify_one();
+    }
+
+    fn checkout(&self) -> Result<Slot, String> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(slot) = st.idle.pop() {
+                return Ok(slot);
+            }
+            if st.count == 0
+                && let Some(e) = self.spawn_error.lock().unwrap().clone()
+            {
+                return Err(e);
+            }
+            if st.count < self.opts.max_workers.max(1) {
+                st.count += 1;
+                drop(st);
+                return self.spawn().inspect_err(|e| self.spawn_failed(e.clone()));
+            }
+            st = self.freed.wait(st).unwrap();
+        }
+    }
+
+    fn discard(&self, mut slot: Slot) {
+        slot.worker.kill();
+        self.state.lock().unwrap().count -= 1;
+        self.freed.notify_all();
+    }
+
+    /// Runs `cops` (under `config`) on one file's source.
+    pub fn inspect(
+        &self,
+        path: &Path,
+        src: &[u8],
+        config: &ConfigDoc,
+        cops: &CopSet,
+    ) -> FileResult {
+        let t0 = Instant::now();
+        let r = self.inspect_inner(path, src, config, cops);
+        self.stats.requests.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .busy_us
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        r
+    }
+
+    fn inspect_inner(
+        &self,
+        path: &Path,
+        src: &[u8],
+        config: &ConfigDoc,
+        cops: &CopSet,
+    ) -> FileResult {
+        let mut slot = match self.checkout() {
+            Ok(s) => s,
+            Err(e) => return failure(e),
+        };
+        let mut result = FileResult::default();
+        let resp = (|| -> std::io::Result<Value> {
+            if !slot.configs.contains(&config.id) {
+                slot.worker.register_config(config.id, &config.bytes)?;
+                slot.configs.insert(config.id);
+            }
+            if !slot.sets.contains(&(config.id, cops.id)) {
+                let r = slot.worker.register_cops(config.id, cops.id, &cops.names)?;
+                if let Some(u) = r["unknown"].as_array() {
+                    result.unknown_cops = u
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                }
+                slot.sets.insert((config.id, cops.id));
+            }
+            let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            slot.worker.request(
+                "inspect",
+                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id}),
+                Some(src),
+            )
+        })();
+        let resp = match resp {
+            Ok(r) => {
+                self.put_back(slot);
+                r
+            }
+            Err(e) => {
+                self.discard(slot);
+                result.failure = Some(e.to_string());
+                return result;
+            }
+        };
+        if resp["ok"] != true {
+            let e = &resp["error"];
+            result.failure = Some(format!(
+                "{}: {}",
+                e["class"].as_str().unwrap_or("Error"),
+                e["message"].as_str().unwrap_or("")
+            ));
+            return result;
+        }
+        if let Some(list) = resp["offenses"].as_array() {
+            result.offenses = list.iter().map(bridge_offense).collect();
+        }
+        if let Some(list) = resp["errors"].as_array() {
+            result.diagnostics = list.iter().map(diagnostic).collect();
+        }
+        result
+    }
+
+    /// Shuts every idle worker down cleanly.
+    pub fn shutdown(&self) {
+        let idle = std::mem::take(&mut self.state.lock().unwrap().idle);
+        for slot in idle {
+            slot.worker.shutdown();
+        }
+    }
+}
+
+fn failure(e: String) -> FileResult {
+    FileResult {
+        failure: Some(e),
+        ..FileResult::default()
+    }
+}
+
+fn bridge_offense(o: &Value) -> BridgeOffense {
+    let u = |v: &Value| v.as_u64().unwrap_or(0) as usize;
+    let edits: Vec<Edit> = o["edits"]
+        .as_array()
+        .map(|es| {
+            es.iter()
+                .map(|e| Edit {
+                    begin: u(&e[0]),
+                    end: u(&e[1]),
+                    replacement: edit_bytes(e),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    BridgeOffense {
+        safe: o["safe"].as_bool(),
+        offense: Offense {
+            cop_name: o["cop"].as_str().unwrap_or("").to_string(),
+            severity: o["sev"]
+                .as_str()
+                .and_then(Severity::parse)
+                .unwrap_or(Severity::Warning),
+            message: o["msg"].as_str().unwrap_or("").to_string(),
+            begin: u(&o["b"]),
+            end: u(&o["e"]),
+            correctable: o["correctable"] == true,
+            correction_safe: o["safe"].as_bool().unwrap_or(true),
+            edits,
+            ..Offense::default()
+        },
+    }
+}
+
+/// An edit's replacement bytes: the worker sends text as element 2, and for
+/// a replacement that is not valid UTF-8 (a binary-encoded source) the exact
+/// bytes as base64 in element 3, with element 2 scrubbed for display.
+pub fn edit_bytes(e: &Value) -> Vec<u8> {
+    if let Some(b64) = e[3].as_str()
+        && let Some(bytes) = base64_decode(b64)
+    {
+        return bytes;
+    }
+    e[2].as_str().unwrap_or("").as_bytes().to_vec()
+}
+
+/// Standard base64 (RFC 4648, padded), as Ruby's `strict_encode64` writes it.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let s = s.as_bytes();
+    if s.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for chunk in s.chunks(4) {
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &chunk[..4 - pad] {
+            n = (n << 6) | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_bytes_prefers_exact_base64_bytes() {
+        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
+        assert_eq!(edit_bytes(&e), vec![0xff]);
+        let e = serde_json::json!([0, 1, "ok"]);
+        assert_eq!(edit_bytes(&e), b"ok".to_vec());
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
+    }
+}
+
+fn diagnostic(e: &Value) -> Diagnostic {
+    let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+    Diagnostic {
+        kind: s("kind"),
+        cop: s("cop"),
+        line: e["line"].as_u64(),
+        column: e["column"].as_u64(),
+        class: s("class"),
+        message: s("message"),
+        backtrace: e["backtrace"]
+            .as_array()
+            .map(|b| {
+                b.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}

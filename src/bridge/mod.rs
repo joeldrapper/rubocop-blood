@@ -23,6 +23,7 @@
 //! Output: RuboCop `--format json`-shaped results on stdout (inspect mode),
 //! timings on stderr.
 
+pub mod pool;
 mod protocol;
 mod worker;
 
@@ -408,11 +409,12 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                         .map(|e| Edit {
                             begin: u(&e[0]),
                             end: u(&e[1]),
-                            replacement: e[2].as_str().unwrap_or("").to_string(),
+                            replacement: pool::edit_bytes(e),
                         })
                         .collect()
                 })
                 .unwrap_or_default(),
+            ..Default::default()
         })
         .collect();
     sort(&mut offenses);
