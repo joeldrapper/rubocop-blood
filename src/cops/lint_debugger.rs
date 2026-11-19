@@ -1,6 +1,533 @@
-//! `Lint/Debugger`: not native yet, so it runs in the Ruby bridge.
+//! `Lint/Debugger`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) checks every Parser `send` (not `csend`): its
+//! chained name (`chained_method_name`) must be one of `DebuggerMethods`, or
+//! it is `require` with one `str` argument listed in `DebuggerRequires`.
+//! Both options are an array (used as is) or a hash of groups (values
+//! flattened; a `nil` group drops out); only strings can match. Any other
+//! shape raises upstream, so `configure` returns `Err` and the bridge runs it.
+//!
+//! Parser shapes over Prism:
+//!
+//! * `send` nodes: non-safe-navigation `CallNode`s (except the one inside a
+//!   `MatchWriteNode`, Parser's `match_with_lvasgn`), plus the sends Parser
+//!   builds for `a.b op= v` / `a[i] op= v` (`Call*WriteNode`,
+//!   `Index*WriteNode`: `b`, `[]`) and for multiple-assignment targets
+//!   (`CallTargetNode` `b=`, `IndexTargetNode` `[]=`).
+//! * The chain walks receivers: a `send` gives its method name, a `const` its
+//!   `const_name` and stops, a block (`CallNode` with a literal block) or a
+//!   `csend` gives an empty name and goes on with the call's receiver,
+//!   anything else gives an empty name and stops.
+//! * `assumed_usage_context?` needs the Parser parent and ancestors: a call
+//!   is an ancestor of its receiver and arguments but not of its literal
+//!   block's body, and a literal block is an ancestor of the call's receiver
+//!   and arguments too (Parser's `block` wraps the `send`). `any_block` is a
+//!   `BlockNode` or `LambdaNode`, `kwbegin` a `BeginNode` with `begin`
+//!   (the `lambda_or_proc?` alternative is covered by `any_block`). Literal
+//!   parents are arrays (including a rescue's exception list, which Parser
+//!   wraps in one) and ranges; `pair` is an `AssocNode` (its `ImplicitNode`
+//!   value is transparent; the implicit call's range ends before the `:`).
+//!   Parentheses and interpolation are Parser `begin`s, not the call.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::{has_parser_args, literal_block, offense, send_range};
+use crate::config::value::Value;
+use crate::config::{Config, CopConfig};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{CallNode, Node, Visit};
+use std::collections::HashSet;
+
+pub const COP_NAME: &str = "Lint/Debugger";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&Debugger),
+    notes: "0 diffs: spec corpus, corpus (own/default config)",
+};
+
+pub struct Debugger;
+
+pub struct Cfg {
+    methods: HashSet<Vec<u8>>,
+    /// The last `.` segment of each method: a cheap filter on the name.
+    last_names: HashSet<Vec<u8>>,
+    requires: HashSet<Vec<u8>>,
+}
+
+/// `cop_config.fetch(key, [])`, then the array, or the hash's values
+/// flattened; the strings in it.
+fn entries(cop_config: &CopConfig, key: &str) -> Result<HashSet<Vec<u8>>, String> {
+    fn flatten(v: &Value, out: &mut HashSet<Vec<u8>>) {
+        match v {
+            Value::Str(s) => {
+                out.insert(s.as_bytes().to_vec());
+            }
+            Value::Array(items) => items.iter().for_each(|i| flatten(i, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    match cop_config.get(key) {
+        None => {}
+        Some(Value::Array(items)) => {
+            // Not flattened: only top-level strings match.
+            for i in items {
+                if let Value::Str(s) = i {
+                    out.insert(s.as_bytes().to_vec());
+                }
+            }
+        }
+        Some(Value::Hash(h)) => h.values().for_each(|v| flatten(v, &mut out)),
+        // `nil.values` / `"x".values` raise upstream.
+        Some(v) => {
+            return Err(format!(
+                "{key} is neither an array nor a hash: {}",
+                v.to_s()
+            ));
+        }
+    }
+    Ok(out)
+}
+
+impl super::NativeCop for Debugger {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let methods = entries(cop_config, "DebuggerMethods")?;
+        let last_names = methods
+            .iter()
+            .map(|m| match m.iter().rposition(|&b| b == b'.') {
+                Some(i) => m[i + 1..].to_vec(),
+                None => m.clone(),
+            })
+            .collect();
+        Ok(Box::new(Cfg {
+            methods,
+            last_names,
+            requires: entries(cop_config, "DebuggerRequires")?,
+        }))
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut w = Walker {
+            src: file.source,
+            cfg: self,
+            parent: Parent::Other,
+            cur_parent: Parent::Other,
+            implicit: false,
+            calls: 0,
+            blocks: 0,
+            offenses: vec![],
+        };
+        w.visit(&file.parse.node());
+        w.offenses
+    }
+}
+
+/// The Parser parent of a node, as far as `assumed_argument?` cares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    Call,
+    Literal,
+    Pair,
+    Other,
+}
+
+/// A Parser `send` node.
+struct Send<'a, 'pr> {
+    name: &'a [u8],
+    receiver: Option<Node<'pr>>,
+    args: Vec<Node<'pr>>,
+    range: (usize, usize),
+}
+
+struct Walker<'a> {
+    src: &'a crate::source::SourceFile,
+    cfg: &'a Cfg,
+    /// The Parser parent of the next node visited.
+    parent: Parent,
+    /// The Parser parent of the node being entered.
+    cur_parent: Parent,
+    /// The next call is an `ImplicitNode`'s value (`{pry:}`).
+    implicit: bool,
+    /// Parser `call` ancestors.
+    calls: usize,
+    /// Parser `any_block` and `kwbegin` ancestors.
+    blocks: usize,
+    offenses: Vec<Offense>,
+}
+
+/// `const_name`.
+fn const_name(node: &Node<'_>) -> Option<Vec<u8>> {
+    if let Some(c) = node.as_constant_read_node() {
+        return Some(c.name().as_slice().to_vec());
+    }
+    let p = node.as_constant_path_node()?;
+    let short = p.name().map(|n| n.as_slice().to_vec()).unwrap_or_default();
+    let mut out = match p.parent() {
+        Some(parent) => {
+            let mut ns = const_name(&parent).unwrap_or_default();
+            ns.extend_from_slice(b"::");
+            ns
+        }
+        None => vec![],
+    };
+    out.extend(short);
+    Some(out)
+}
+
+/// One receiver's part of `chained_method_name`, and the next receiver.
+fn segment<'pr>(r: &Node<'pr>) -> (Vec<u8>, Option<Node<'pr>>) {
+    match r.as_call_node() {
+        Some(c) if literal_block(&c).is_some() || c.is_safe_navigation() => (vec![], c.receiver()),
+        Some(c) => (c.name().as_slice().to_vec(), c.receiver()),
+        None => (const_name(r).unwrap_or_default(), None),
+    }
+}
+
+/// `chained_method_name`.
+fn chained_name(name: &[u8], receiver: Option<&Node<'_>>) -> Vec<u8> {
+    let mut chain = name.to_vec();
+    let Some(first) = receiver else {
+        return chain;
+    };
+    let (mut seg, mut next) = segment(first);
+    loop {
+        seg.push(b'.');
+        seg.extend_from_slice(&chain);
+        chain = seg;
+        let Some(n) = next else {
+            return chain;
+        };
+        (seg, next) = segment(&n);
+    }
+}
+
+fn call_args<'pr>(
+    args: Option<ruby_prism::ArgumentsNode<'pr>>,
+    block_arg: Option<Node<'pr>>,
+) -> Vec<Node<'pr>> {
+    let mut out: Vec<Node<'pr>> = args
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    out.extend(block_arg);
+    out
+}
+
+impl Walker<'_> {
+    fn check(&mut self, send: &Send<'_, '_>, parent: Parent) {
+        let method = self.cfg.last_names.contains(send.name)
+            && self
+                .cfg
+                .methods
+                .contains(&chained_name(send.name, send.receiver.as_ref()));
+        let require = send.name == b"require"
+            && send.args.len() == 1
+            && send.args[0]
+                .as_string_node()
+                .is_some_and(|s| self.cfg.requires.contains(s.unescaped()));
+        if !method && !require {
+            return;
+        }
+        // `assumed_usage_context?`
+        if send.args.is_empty() && self.calls > 0 && (parent != Parent::Other || self.blocks == 0) {
+            return;
+        }
+        let (begin, end) = send.range;
+        let msg = format!(
+            "Remove debugger entry point `{}`.",
+            self.src.text(begin, end)
+        );
+        self.offenses
+            .push(offense(COP_NAME, Severity::Warning, msg, begin, end, None));
+    }
+
+    fn visit_as(&mut self, node: &Node<'_>, parent: Parent) {
+        self.parent = parent;
+        self.visit(node);
+    }
+
+    /// Visits a Parser `send`'s receiver and arguments.
+    fn visit_send_children(&mut self, send: &Send<'_, '_>) {
+        self.calls += 1;
+        if let Some(r) = &send.receiver {
+            self.visit_as(r, Parent::Call);
+        }
+        for a in &send.args {
+            self.visit_as(a, Parent::Call);
+        }
+        self.calls -= 1;
+    }
+
+    /// The `send` inside an `op-asgn`/`or-asgn`/`and-asgn` or `mlhs`.
+    fn emulated(&mut self, send: Send<'_, '_>, safe_nav: bool, value: Option<Node<'_>>) {
+        if !safe_nav {
+            self.check(&send, Parent::Other);
+        }
+        self.visit_send_children(&send);
+        if let Some(v) = value {
+            self.visit_as(&v, Parent::Other);
+        }
+    }
+}
+
+fn start_of(receiver: &Option<Node<'_>>, fallback: usize) -> usize {
+    receiver
+        .as_ref()
+        .map_or(fallback, |r| r.location().start() as usize)
+}
+
+fn is_safe(loc: Option<ruby_prism::Location<'_>>) -> bool {
+    loc.is_some_and(|l| l.as_slice() == b"&.")
+}
+
+impl<'pr> Visit<'pr> for Walker<'_> {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        self.cur_parent = self.parent;
+        if node.as_implicit_node().is_none() {
+            self.parent = Parent::Other;
+        }
+    }
+
+    fn visit_branch_node_leave(&mut self) {
+        self.parent = Parent::Other;
+    }
+
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        let parent = self.cur_parent;
+        let implicit = std::mem::take(&mut self.implicit);
+        let mut range = send_range(node);
+        if implicit && let Some(m) = node.message_loc() {
+            range.1 = m.end() as usize;
+        }
+        let block_arg = node
+            .block()
+            .filter(|b| b.as_block_argument_node().is_some());
+        let send = Send {
+            name: node.name().as_slice(),
+            receiver: node.receiver(),
+            args: call_args(node.arguments(), block_arg),
+            range,
+        };
+        debug_assert_eq!(send.args.is_empty(), !has_parser_args(node));
+        let block = literal_block(node);
+        if block.is_some() {
+            // The `send`'s parent is its `block`.
+            self.blocks += 1;
+        }
+        if !node.is_safe_navigation() {
+            let parent = if block.is_some() {
+                Parent::Other
+            } else {
+                parent
+            };
+            self.check(&send, parent);
+        }
+        self.visit_send_children(&send);
+        if let Some(b) = block {
+            self.parent = Parent::Other;
+            self.visit_block_node(&b);
+            self.blocks -= 1;
+        }
+    }
+
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.blocks += 1;
+        ruby_prism::visit_block_node(self, node);
+        self.blocks -= 1;
+    }
+
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.blocks += 1;
+        ruby_prism::visit_lambda_node(self, node);
+        self.blocks -= 1;
+    }
+
+    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+        // `(block (super ...) ...)`: the block wraps the arguments too.
+        let block = node.block().is_some_and(|b| b.as_block_node().is_some());
+        self.blocks += usize::from(block);
+        ruby_prism::visit_super_node(self, node);
+        self.blocks -= usize::from(block);
+    }
+
+    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+        let kw = usize::from(node.begin_keyword_loc().is_some());
+        self.blocks += kw;
+        ruby_prism::visit_begin_node(self, node);
+        self.blocks -= kw;
+    }
+
+    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
+        // `match_with_lvasgn`: its operands' parent, not a `send`.
+        let call = node.call();
+        if let Some(r) = call.receiver() {
+            self.visit_as(&r, Parent::Other);
+        }
+        for a in call_args(call.arguments(), None) {
+            self.visit_as(&a, Parent::Other);
+        }
+    }
+
+    fn visit_implicit_node(&mut self, node: &ruby_prism::ImplicitNode<'pr>) {
+        let value = node.value();
+        self.implicit = value.as_call_node().is_some();
+        self.parent = self.cur_parent;
+        self.visit(&value);
+        self.implicit = false;
+    }
+
+    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
+        for e in node.elements().iter() {
+            self.visit_as(&e, Parent::Literal);
+        }
+    }
+
+    fn visit_range_node(&mut self, node: &ruby_prism::RangeNode<'pr>) {
+        if let Some(l) = node.left() {
+            self.visit_as(&l, Parent::Literal);
+        }
+        if let Some(r) = node.right() {
+            self.visit_as(&r, Parent::Literal);
+        }
+    }
+
+    fn visit_assoc_node(&mut self, node: &ruby_prism::AssocNode<'pr>) {
+        self.visit_as(&node.key(), Parent::Pair);
+        self.visit_as(&node.value(), Parent::Pair);
+    }
+
+    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+        // `(resbody (array exceptions...) ...)`
+        for e in node.exceptions().iter() {
+            self.visit_as(&e, Parent::Literal);
+        }
+        self.parent = Parent::Other;
+        if let Some(r) = node.reference() {
+            self.visit(&r);
+        }
+        if let Some(s) = node.statements() {
+            self.visit_statements_node(&s);
+        }
+        if let Some(s) = node.subsequent() {
+            self.visit_rescue_node(&s);
+        }
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let msg = node.message_loc();
+        let end = msg.map_or(node.location().start() as usize, |m| m.end() as usize);
+        let send = Send {
+            name: node.read_name().as_slice(),
+            range: (start_of(&receiver, end), end),
+            receiver,
+            args: vec![],
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let end = node
+            .message_loc()
+            .map_or(node.location().start() as usize, |m| m.end() as usize);
+        let send = Send {
+            name: node.read_name().as_slice(),
+            range: (start_of(&receiver, end), end),
+            receiver,
+            args: vec![],
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let end = node
+            .message_loc()
+            .map_or(node.location().start() as usize, |m| m.end() as usize);
+        let send = Send {
+            name: node.read_name().as_slice(),
+            range: (start_of(&receiver, end), end),
+            receiver,
+            args: vec![],
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+        let receiver = Some(node.receiver());
+        let end = node.message_loc().end() as usize;
+        let send = Send {
+            name: node.name().as_slice(),
+            range: (start_of(&receiver, end), end),
+            receiver,
+            args: vec![],
+        };
+        self.emulated(send, is_safe(Some(node.call_operator_loc())), None);
+    }
+
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let end = node.closing_loc().end() as usize;
+        let send = Send {
+            name: b"[]",
+            range: (
+                start_of(&receiver, node.opening_loc().start() as usize),
+                end,
+            ),
+            receiver,
+            args: call_args(node.arguments(), node.block().map(|b| b.as_node())),
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let end = node.closing_loc().end() as usize;
+        let send = Send {
+            name: b"[]",
+            range: (
+                start_of(&receiver, node.opening_loc().start() as usize),
+                end,
+            ),
+            receiver,
+            args: call_args(node.arguments(), node.block().map(|b| b.as_node())),
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        let receiver = node.receiver();
+        let end = node.closing_loc().end() as usize;
+        let send = Send {
+            name: b"[]",
+            range: (
+                start_of(&receiver, node.opening_loc().start() as usize),
+                end,
+            ),
+            receiver,
+            args: call_args(node.arguments(), node.block().map(|b| b.as_node())),
+        };
+        self.emulated(send, is_safe(node.call_operator_loc()), Some(node.value()));
+    }
+
+    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+        let receiver = Some(node.receiver());
+        let end = node.closing_loc().end() as usize;
+        let send = Send {
+            name: b"[]=",
+            range: (start_of(&receiver, end), end),
+            receiver,
+            args: call_args(node.arguments(), node.block().map(|b| b.as_node())),
+        };
+        self.emulated(send, false, None);
+    }
+}
