@@ -96,6 +96,7 @@
 //! its error) is reproduced.
 
 use crate::config::{Config, CopConfig};
+use crate::directives::CommentConfig;
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use std::path::Path;
@@ -112,6 +113,12 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// The file's directives (`processed_source.comment_config`), for cops
+    /// that ask whether another cop is enabled at a line.
+    pub comment_config: Option<&'a CommentConfig>,
+    /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
+    /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
+    pub autocorrect: bool,
 }
 
 impl<'a> FileContext<'a> {
@@ -127,6 +134,8 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            comment_config: None,
+            autocorrect: false,
         }
     }
 
