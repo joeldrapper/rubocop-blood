@@ -1,6 +1,304 @@
-//! `Layout/EmptyLinesAroundArguments`: not native yet, so it runs in the Ruby bridge.
+//! `Layout/EmptyLinesAroundArguments`, matched directly on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) checks every multi-line `send`/`csend` with
+//! arguments whose receiver ends on the selector's line: for each argument's
+//! start, and the closing parenthesis (`loc.end`), it walks left over
+//! whitespace (`range_with_surrounding_space(side: :left, whitespace:
+//! true)`) and, when that crosses more than one line break, reports and
+//! removes the whole line just above the starting point.
+//!
+//! Parser's sends, in Prism: `CallNode` (except the one inside a
+//! `MatchWriteNode`, which Parser builds as `match_with_lvasgn`), plus the
+//! `a[i]` send Parser builds inside `a[i] op= v` (`Index*WriteNode`) and the
+//! `a[i]=` send of `a[i], b = ...` targets (`IndexTargetNode`). A Prism block
+//! argument is Parser's last argument (`block_pass`); a literal block is not
+//! part of Parser's send, so the send's range stops before it. Index sends
+//! have no `loc.end` in Parser (the brackets are the selector), and `l.()`
+//! has no selector, so upstream always skips it when there is a receiver.
+//!
+//! No tokens: `RangeHelp#range_with_surrounding_space` reads the buffer's
+//! source only.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
+use ruby_prism::{
+    ArgumentsNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
+    IndexTargetNode, Location, MatchWriteNode, Node, Visit,
+};
+use std::collections::HashSet;
+
+pub const COP_NAME: &str = "Layout/EmptyLinesAroundArguments";
+const MSG: &str = "Empty line detected around arguments.";
+
+/// This cop's entry ([`super::Cop`]).
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&EmptyLinesAroundArguments),
+    notes: "0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses)",
+};
+
+/// The native-cop hook ([`super::NativeCop`]).
+pub struct EmptyLinesAroundArguments;
+
+struct Settings;
+
+impl super::NativeCop for EmptyLinesAroundArguments {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &crate::config::CopConfig,
+        _config: &crate::config::Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
+        Ok(Box::new(Settings))
+    }
+}
+
+impl super::ConfiguredCop for Settings {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut v = Checker {
+            src: file.source,
+            offenses: vec![],
+            seen: HashSet::new(),
+            match_write_call: None,
+        };
+        v.visit(&file.parse.node());
+        v.offenses
+    }
+}
+
+/// One Parser send, as the cop looks at it.
+struct Send {
+    /// `node.source_range` (begin, end).
+    expr: (usize, usize),
+    /// `node.receiver`'s end offset.
+    receiver_end: Option<usize>,
+    /// `node.loc.selector`'s begin offset.
+    selector: Option<usize>,
+    /// Each argument's begin offset, in Parser's order.
+    args: Vec<usize>,
+    /// `node.loc.end`'s begin offset.
+    end: Option<usize>,
+}
+
+struct Checker<'a> {
+    src: &'a SourceFile,
+    offenses: Vec<Offense>,
+    /// `Cop::Base#add_offense` drops a second offense at a reported range.
+    seen: HashSet<(usize, usize)>,
+    /// The `CallNode` of the `MatchWriteNode` being visited (by range):
+    /// Parser has no send there.
+    match_write_call: Option<(usize, usize)>,
+}
+
+fn range(loc: &Location<'_>) -> (usize, usize) {
+    (loc.start() as usize, loc.end() as usize)
+}
+
+fn arg_starts(args: Option<ArgumentsNode<'_>>, block_arg: Option<Location<'_>>) -> Vec<usize> {
+    let mut out: Vec<usize> = args
+        .map(|a| {
+            a.arguments()
+                .iter()
+                .map(|n| n.location().start() as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(b) = block_arg {
+        out.push(b.start() as usize);
+    }
+    out
+}
+
+/// Ruby's `/\s/`.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+impl Checker<'_> {
+    fn line(&self, byte: usize) -> usize {
+        self.src.line_index().line_of(byte)
+    }
+
+    /// `on_send`.
+    fn check(&mut self, send: Send) {
+        if self.line(send.expr.0) == self.line(send.expr.1) || send.args.is_empty() {
+            return;
+        }
+        // `receiver_and_method_call_on_different_lines?`
+        if let Some(recv_end) = send.receiver_end
+            && send.selector.map(|s| self.line(s)) != Some(self.line(recv_end))
+        {
+            return;
+        }
+        for &start in &send.args {
+            self.empty_range_for_starting_point(start);
+        }
+        if let Some(end) = send.end {
+            self.empty_range_for_starting_point(end);
+        }
+    }
+
+    fn empty_range_for_starting_point(&mut self, start: usize) {
+        // `range_with_surrounding_space(start, whitespace: true, side:
+        // :left)`: spaces/tabs, then newlines, then any `\s`, which together
+        // is any `\s` (a CRLF's CR is one too, so raw bytes give the same
+        // begin as the LF-normalised buffer).
+        let raw = &self.src.raw;
+        let mut begin = start;
+        while begin > 0 && is_space(raw[begin - 1]) {
+            begin -= 1;
+        }
+        let first = self.line(begin);
+        let last = self.line(start);
+        if last - first <= 1 {
+            return;
+        }
+        // `line_range(last_line - 1).adjust(end_pos: 1)`: that whole line
+        // with its line break (the CRLF in the raw source).
+        let idx = self.src.line_index();
+        let r = (idx.line_start(last - 1), idx.line_start(last));
+        if !self.seen.insert(r) {
+            return;
+        }
+        self.offenses.push(Offense {
+            cop_name: COP_NAME.to_string(),
+            severity: Severity::Convention,
+            message: MSG.to_string(),
+            begin: r.0,
+            end: r.1,
+            correctable: true,
+            edits: vec![Edit {
+                begin: r.0,
+                end: r.1,
+                replacement: vec![],
+                replacement_json: None,
+            }],
+            ..Offense::default()
+        });
+    }
+
+    /// An `a[i]` send of an index write or target: receiver to `]`, the
+    /// brackets as selector, no `loc.end`.
+    fn check_index(
+        &mut self,
+        receiver: Option<Node<'_>>,
+        opening: Location<'_>,
+        closing: Location<'_>,
+        args: Option<ArgumentsNode<'_>>,
+        block: Option<Location<'_>>,
+    ) {
+        let receiver_end = receiver.as_ref().map(|r| r.location().end() as usize);
+        let begin = receiver
+            .as_ref()
+            .map_or(opening.start() as usize, |r| r.location().start() as usize);
+        self.check(Send {
+            expr: (begin, closing.end() as usize),
+            receiver_end,
+            selector: Some(opening.start() as usize),
+            args: arg_starts(args, block),
+            end: None,
+        });
+    }
+}
+
+impl<'pr> Visit<'pr> for Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        let loc = range(&node.location());
+        if self.match_write_call != Some(loc) {
+            let block = node.block();
+            let block_arg = block
+                .as_ref()
+                .and_then(|b| b.as_block_argument_node())
+                .map(|b| b.location());
+            let literal_block = block.as_ref().is_some_and(|b| b.as_block_node().is_some());
+            let receiver = node.receiver();
+            let receiver_end = receiver.as_ref().map(|r| r.location().end() as usize);
+            let opening = node.opening_loc();
+            let paren = opening.as_ref().is_some_and(|o| o.as_slice() == b"(");
+            let end = if literal_block {
+                // Parser's send stops before the block.
+                [
+                    receiver_end,
+                    node.message_loc().map(|l| l.end() as usize),
+                    node.arguments().map(|a| a.location().end() as usize),
+                    block_arg.as_ref().map(|b| b.end() as usize),
+                    node.closing_loc().map(|l| l.end() as usize),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(loc.0)
+            } else {
+                loc.1
+            };
+            self.check(Send {
+                expr: (loc.0, end),
+                receiver_end,
+                selector: node.message_loc().map(|l| l.start() as usize),
+                args: arg_starts(node.arguments(), block_arg),
+                end: if paren {
+                    node.closing_loc().map(|l| l.start() as usize)
+                } else {
+                    None
+                },
+            });
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
+        let saved = self
+            .match_write_call
+            .replace(range(&node.call().location()));
+        ruby_prism::visit_match_write_node(self, node);
+        self.match_write_call = saved;
+    }
+
+    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+        self.check_index(
+            node.receiver(),
+            node.opening_loc(),
+            node.closing_loc(),
+            node.arguments(),
+            node.block().map(|b| b.location()),
+        );
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+
+    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+        self.check_index(
+            node.receiver(),
+            node.opening_loc(),
+            node.closing_loc(),
+            node.arguments(),
+            node.block().map(|b| b.location()),
+        );
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+
+    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+        self.check_index(
+            node.receiver(),
+            node.opening_loc(),
+            node.closing_loc(),
+            node.arguments(),
+            node.block().map(|b| b.location()),
+        );
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+
+    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
+        self.check_index(
+            Some(node.receiver()),
+            node.opening_loc(),
+            node.closing_loc(),
+            node.arguments(),
+            node.block().map(|b| b.location()),
+        );
+        ruby_prism::visit_index_target_node(self, node);
+    }
+}
