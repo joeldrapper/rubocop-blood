@@ -398,7 +398,10 @@ module RuboCopNativeWorker
       forces = RuboCop::Cop::Team.forces_for(cops)
       report = RuboCop::Cop::Commissioner.new(cops, forces, cop_set.options).investigate(ps)
       t2 = RuboCopNativeWorker.now_us
-      map = OffsetMap.for(src, ps.buffer)
+      # rubocop-md reports offenses in the Markdown file's own buffer
+      # (`range_for_original`), not in the Ruby it parsed.
+      buffer = ps.respond_to?(:markdown_document) && ps.markdown_document ? ps.markdown_document.buffer : ps.buffer
+      map = OffsetMap.for(src, buffer)
       offenses = report.offenses.map { |o| offense_data(o, map) }
       errors = report.errors.map { |e| cop_error_data(e) }
       t3 = RuboCopNativeWorker.now_us
