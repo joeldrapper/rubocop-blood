@@ -222,9 +222,8 @@ stopgap.
 
 ## Decisions needed from Joel
 
-1. **Add the `rubydex` crate** (MIT, 62 transitive crates including a C build
-   of RBS, needs Rust 1.99.1) when Phase B starts. Recommended, with a pinned
-   exact version recorded in `DECISIONS.md`.
+1. ~~Add the `rubydex` crate~~ Decided by Joel, 2026-11-19: yes, pinned to an
+   exact version, when Phase B starts (see `DECISIONS.md`).
 2. **Bridge protocol:** add an `index` op for Phase A before the
    milestone 1 protocol freeze. Recommended.
 3. **Version mismatch policy:** bridge when the project's loadable `rubydex`
