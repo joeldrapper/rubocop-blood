@@ -69,6 +69,8 @@ pub mod status;
 mod table;
 pub mod version;
 
+#[cfg(test)]
+mod difftest;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
