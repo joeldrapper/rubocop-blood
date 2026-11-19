@@ -256,16 +256,19 @@ impl Pool {
         self.freed.notify_all();
     }
 
-    /// Runs `cops` (under `config`) on one file's source.
+    /// Runs `cops` (under `config`) on one file's source. `disabled` is the
+    /// file's disabled line ranges as the protocol's `disabled` field
+    /// (docs/bridge-protocol.md); `None` leaves every line enabled.
     pub fn inspect(
         &self,
         path: &Path,
         src: &[u8],
         config: &ConfigDoc,
         cops: &CopSet,
+        disabled: Option<Value>,
     ) -> FileResult {
         let t0 = Instant::now();
-        let r = self.inspect_inner(path, src, config, cops);
+        let r = self.inspect_inner(path, src, config, cops, disabled);
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         self.stats
             .busy_us
@@ -279,6 +282,7 @@ impl Pool {
         src: &[u8],
         config: &ConfigDoc,
         cops: &CopSet,
+        disabled: Option<Value>,
     ) -> FileResult {
         let mut slot = match self.checkout() {
             Ok(s) => s,
@@ -301,11 +305,12 @@ impl Pool {
                 slot.sets.insert((config.id, cops.id));
             }
             let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            slot.worker.request(
-                "inspect",
-                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id}),
-                Some(src),
-            )
+            let mut header =
+                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id});
+            if let Some(d) = disabled {
+                header["disabled"] = d;
+            }
+            slot.worker.request("inspect", header, Some(src))
         })();
         let resp = match resp {
             Ok(r) => {

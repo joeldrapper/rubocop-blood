@@ -16,7 +16,7 @@ The split of responsibilities:
 | finding files, config resolution, which cops are enabled for a file | building a `RuboCop::Config` from the resolved hash it is given |
 | reading sources | parsing (`RuboCop::ProcessedSource`), running the requested cops through RuboCop's `Commissioner` (with their forces) |
 | `rubocop:disable` / `rubocop:todo` handling, `Lint/RedundantCopDisableDirective` | returning offenses and corrections as data |
-| applying corrections, the autocorrect loop, writing files | never writes files, never applies disable comments |
+| applying corrections, the autocorrect loop, writing files | never writes files, never reads disable comments (the client sends each file's disabled line ranges) |
 | formatters, cop-name prefixes, exit status | |
 
 ## Framing
@@ -133,7 +133,8 @@ cops once and validates their config (`validate_config`), like `Cop::Team`.
 ### `inspect`: run cops on one file
 
 ```json
-{"op":"inspect","seq":3,"path":"/abs/path/app/models/user.rb","config":1,"cops":1,"len":5120}
+{"op":"inspect","seq":3,"path":"/abs/path/app/models/user.rb","config":1,"cops":1,
+ "disabled":{"Style/For":[[3,9]],"Layout/LineLength":[[12,null]]},"len":5120}
 <payload: the file's bytes>
 ```
 
@@ -143,6 +144,25 @@ cops once and validates their config (`validate_config`), like `Cop::Team`.
   the way `Team#roundup_relevant_cops` filters (per-cop Include/Exclude, target
   Ruby/Rails version support) but **not** by `Enabled`: the client already
   chose the cops.
+- `disabled` (optional; added in v0 without a bump): the file's
+  `CommentConfig#cop_disabled_line_ranges` as the client computed them from
+  its directives and config, `{cop name: [[first, last], ...]}` with 1-based
+  inclusive lines and `null` for an open end (`Float::INFINITY`), for every
+  cop, not only the requested ones: cops ask about other cops' lines too
+  (`Style/IfUnlessModifier` about `Layout/LineLength`). The worker answers
+  the file's `comment_config.cop_enabled_at_lines?` (and so
+  `cop_enabled_at_line?`) from them and runs cops without
+  `ignore_disable_comments`, so `Base#enabled_line?` and `enabled_lines?`
+  answer as upstream's do: an offense on a disabled line gets no correction,
+  and a correction that stops at a disabled neighbour
+  (`Style/CombinableLoops`) stops there. `cop_disabled_line_ranges` itself
+  stays RuboCop's own analysis, because cops that inspect directives
+  (`Style/DirectiveScope`, `Lint/MissingCopEnableDirective`) need its
+  `DirectiveRange` objects. Absent, every line is enabled (the
+  client sends none under `--ignore-disable-comments`). A Markdown document
+  (rubocop-md) ignores it and uses RuboCop's own analysis of the Ruby made
+  from it, since its directives are only known once that Ruby exists (see
+  `processed`).
 
 Response:
 
@@ -184,8 +204,9 @@ Response:
   json]`, where `json` is the object's `to_json`: upstream's JSON formatter
   prints the object, so the client prints that text verbatim. Such an edit
   cannot be applied (upstream raises when it tries).
-- Offenses are not sorted; the worker never marks any as disabled (cops run
-  with `ignore_disable_comments`).
+- Offenses are not sorted. Offenses on lines `disabled` covers come back like
+  the others, without edits (`Offense#status` `:disabled`); marking them
+  disabled, and their justification, is the client's job.
 - `valid`: `ProcessedSource#valid_syntax?` with the target Ruby's parser.
   When it is false upstream runs no cop but `Lint/Syntax` on the file, so
   the client drops its native cops' offenses for it.

@@ -21,7 +21,7 @@ use super::processed::LineMap;
 use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
-use crate::directives::{self, Comment, CommentConfig, RedundantOptions};
+use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use std::collections::HashSet;
@@ -160,7 +160,11 @@ fn inspect_source(
     if !bridged.is_empty() {
         let set = plan.cop_set(bridged);
         let t0 = Instant::now();
-        let result = ctx.pool.inspect(path, &src.raw, plan.doc(), &set);
+        let disabled = cc
+            .as_ref()
+            .filter(|_| !ctx.ignore_disable_comments)
+            .map(disabled_ranges);
+        let result = ctx.pool.inspect(path, &src.raw, plan.doc(), &set, disabled);
         rep.bridge_us += t0.elapsed().as_micros() as u64;
         if let Some(f) = result.failure {
             let msg = format!("An error occurred while inspecting {pstr} in the Ruby bridge: {f}.");
@@ -430,4 +434,22 @@ fn sort(offenses: &mut [Offense], src: &SourceFile) {
             .then_with(|| a.message.cmp(&b.message))
             .then_with(|| a.severity.cmp(&b.severity))
     });
+}
+
+/// The file's disabled line ranges for the bridge (`disabled` in the inspect
+/// request): every cop's, since cops ask about other cops' lines too.
+fn disabled_ranges(cc: &CommentConfig) -> serde_json::Value {
+    let line = |l: i64| (l != NEG_INF && l != POS_INF).then_some(l);
+    serde_json::Value::Object(
+        cc.cop_disabled_line_ranges()
+            .iter()
+            .map(|(cop, ranges)| {
+                let list = ranges
+                    .iter()
+                    .map(|r| serde_json::json!([line(r.begin), line(r.end)]))
+                    .collect();
+                (cop.clone(), serde_json::Value::Array(list))
+            })
+            .collect(),
+    )
 }

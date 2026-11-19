@@ -9,8 +9,9 @@
 # The process is long-lived: it loads RuboCop once, then inspects any number
 # of files with configs the client registers once and refers to by id.
 #
-# The worker never writes files and never applies `rubocop:disable` comments
-# (cops run with `ignore_disable_comments`); the Rust side owns both.
+# The worker never writes files and never reads `rubocop:disable` comments:
+# the client sends each file's disabled line ranges, which cops consult
+# (`Base#enabled_line?`), and marks disabled offenses itself.
 
 BOOT_T0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
@@ -41,11 +42,12 @@ require 'timeout'
 module RuboCopNativeWorker
   PROTOCOL_VERSION = 0
 
-  # Options every cop instance gets. Disable comments are the client's job,
-  # cop names are added by the client's formatters, and autocorrect is off:
-  # corrections come back as data (`Offense#corrections`) regardless.
+  # Options every cop instance gets. Disable comments come from the client
+  # (`disabled` in the inspect request), cop names are added by the client's
+  # formatters, and autocorrect is off: corrections come back as data
+  # (`Offense#corrections`) regardless.
   COP_OPTIONS = {
-    ignore_disable_comments: true,
+    ignore_disable_comments: false,
     display_cop_names: false,
     autocorrect: false
   }.freeze
@@ -405,6 +407,7 @@ module RuboCopNativeWorker
 
       t0 = RuboCopNativeWorker.now_us
       ps = processed_source(entry, path, src)
+      install_disabled_ranges(ps, header['disabled'])
       t1 = RuboCopNativeWorker.now_us
       cops = cop_set.cops_for(path)
       forces = RuboCop::Cop::Team.forces_for(cops)
@@ -429,6 +432,29 @@ module RuboCopNativeWorker
       }
       response['processed'] = processed_ruby(ps) if document
       response
+    end
+
+    # Answers `CommentConfig#cop_enabled_at_lines?` (and so
+    # `cop_enabled_at_line?`, `Base#enabled_line?`) from the client's ranges
+    # (`{cop => [[first, last], ...]}`, 1-based lines, null for infinity), so
+    # a cop sees its own and other cops' disabled lines as upstream's do:
+    # offenses there come back without corrections, and corrections that
+    # stop at disabled neighbours stop there. No ranges: every line enabled.
+    # `cop_disabled_line_ranges` stays RuboCop's own analysis: cops that
+    # inspect directives (Style/DirectiveScope,
+    # Lint/MissingCopEnableDirective) need its `DirectiveRange`s.
+    # A Markdown document keeps its own answers too: its directives are in
+    # the Ruby rubocop-md makes of it, which the client has not seen yet.
+    def install_disabled_ranges(ps, ranges)
+      return if ranges && ps.respond_to?(:markdown_document) && ps.markdown_document
+
+      table = (ranges || {}).to_h do |cop, list|
+        [cop, list.map { |b, e| [b || -Float::INFINITY, e || Float::INFINITY] }]
+      end
+      ps.comment_config.define_singleton_method(:cop_enabled_at_lines?) do |cop, first_line, last_line|
+        cop = cop.cop_name if cop.respond_to?(:cop_name)
+        table.fetch(cop, []).none? { |b, e| e >= first_line && b <= last_line }
+      end
     end
 
     # The Ruby rubocop-md made of a Markdown file and its comments (with
