@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 359 | 0 | 32 | 3 | 394 |
+| true | 358 | 0 | 33 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -63,7 +63,7 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | ported | 0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses) |
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
 | Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
-| Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | bridge |  |
+| Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | ported | 0 diffs incl. edits: spec corpus (g01-g06, 69 offenses), extra edge cases (2.7/3.3/3.4 prism, no_space braces, CRLF, BOM, Shift_JIS) and all 10 corpus variants (258 offenses) |
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
