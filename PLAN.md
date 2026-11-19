@@ -1,6 +1,6 @@
 # Plan
 
-Current milestone: **1 (bridge baseline), in progress.** Milestone 0 merged (PR #1). RuboCop
+Current milestone: **2 (Rust autocorrect) and 3 (native default cops), starting.** Milestone 0 merged (PR #1); milestone 1 merged (PRs #2-#4). RuboCop
 1.92.3 is pinned and N = 20 is set (both signed off 2026-11-19).
 
 ## Decisions needed from Joel
@@ -26,7 +26,7 @@ None.
 - [x] Boot / round-trip / per-cop measurements, findings and risks
       (`docs/spike-findings.md`)
 
-## Milestone 1: internal baseline via the bridge (integrated, in review)
+## Milestone 1: internal baseline via the bridge (done, PRs #2-#4)
 
 Status: `rubocop-native [options] [files]` runs as `rubocop` 1.92.3 for
 inspection, with Style/StringLiterals native and every other cop in the
@@ -89,19 +89,16 @@ Milestone 3 ports can start as soon as step 6 works, highest cost first
 
 ## Open tasks
 
-Milestone 1 runs as parallel workers on disjoint modules (contract:
-`docs/m1-modules.md`), then one integration into the runner.
+Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
+`docs/m1-modules.md` and `docs/m1-integration-notes.md`.
 
 | Task | Owner | Status |
 |---|---|---|
-| Steps 1 + 5: source positions/encodings, streaming formatters | worker A | merged (PR #2) |
-| Step 4: disable comments, Lint/RedundantCopDisableDirective | worker C | merged (PR #2) |
-| Step 2 (CLI): option parsing, help/version, exit codes | worker D | merged (PR #2) |
-| Step 7: bridge pool, timeouts, prewarm, plugins | lead | merged (PR #2) |
-| Steps 2 (discovery) + 3: config resolution, target finder | worker B | PR #3 |
-| Runner integration, native-cop hook, differential harness + CI (step 6) | worker E | integrated, in review |
-| Spec-suite input extraction (step 6) | worker F | in progress |
-| Lint/Syntax for TargetRubyVersion < 3.3 | Joel decided option A (DECISIONS.md); gate built in M3 | done |
+| Milestone 2: single corrector + iterate-until-stable loop, `-a`/`-A` byte-identical | unassigned | next |
+| Milestone 3: port default cops, costliest first (`COPS.md`), via `src/cops/mod.rs` hook | porting threads | next |
+| M3 shared helper: Parser-compatible token stream on Prism (needed by ExtraSpacing, SpaceAroundOperators and most Layout cops) | unassigned | next, before token-based ports |
+| M3: native Lint/Syntax + old-target version gate (DECISIONS.md option A) | unassigned | needed for "no Ruby with default config" |
+| Result cache, `-V` without Ruby, remote `inherit_from`, `--changed` | later | open |
 
 ## Risks
 
