@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 365 | 0 | 26 | 3 | 394 |
+| true | 361 | 0 | 30 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -69,7 +69,7 @@ Default-enabled first, then by cost.
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Style/HashSyntax | true | safe | 2348 | 0.44% | bridge |  |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | bridge |  |
-| Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | bridge |  |
+| Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | bridge |  |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
@@ -77,10 +77,10 @@ Default-enabled first, then by cost.
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | bridge |  |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | bridge |  |
 | Metrics/ClassLength | true |  | 2021 | 0.38% | bridge |  |
-| Lint/RequireParentheses | true |  | 1893 | 0.35% | bridge |  |
+| Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | bridge |  |
 | Style/HashEachMethods | true | unsafe | 1883 | 0.35% | bridge |  |
-| Lint/UnreachableCode | true |  | 1878 | 0.35% | bridge |  |
+| Lint/UnreachableCode | true |  | 1878 | 0.35% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Naming/PredicatePrefix | true |  | 1824 | 0.34% | bridge |  |
 | Layout/SpaceBeforeComma | true | safe | 1816 | 0.34% | bridge |  |
 | Style/SoleNestedConditional | true | safe | 1808 | 0.34% | bridge |  |
@@ -102,7 +102,8 @@ Default-enabled first, then by cost.
 | Style/BarePercentLiterals | true | safe | 1195 | 0.22% | bridge |  |
 | Lint/RedundantCopDisableDirective | true | safe | 1176 | 0.22% | bridge |  |
 | Style/GuardClause | true | safe | 1165 | 0.22% | bridge |  |
-| Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | bridge |  |
+| Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | ported | 0 diffs: spec corpus, corpus (own/default config); the re-parse 
+            emulates Parser below Ruby 3.3 on Prism |
 | Metrics/ParameterLists | true |  | 1121 | 0.21% | bridge |  |
 | Naming/FileName | true |  | 1112 | 0.21% | bridge |  |
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
