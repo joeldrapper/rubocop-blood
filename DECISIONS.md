@@ -90,7 +90,7 @@ deliberately, like the RuboCop pin. Accepted costs: about 62 transitive
 crates (including a C build of RBS) and a Rust toolchain of at least 1.99.1.
 Not added before Phase B.
 
-## 2026-11-19: Bridge protocol v1 for autocorrect (PROPOSED, needs Joel's sign-off)
+## 2026-11-19: Bridge protocol v1 for autocorrect (APPROVED by Joel, 2026-11-19)
 
 Milestone 2 bumps the protocol to v1 (`docs/bridge-protocol.md`,
 Autocorrect): a cop set can be registered with the run's autocorrect
