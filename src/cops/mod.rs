@@ -2342,7 +2342,7 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Layout/LineLength").is_none());
+        assert!(find("Style/ZeroLengthPredicate").is_none());
         assert!(find("Custom/NotACop").is_none());
     }
 }
