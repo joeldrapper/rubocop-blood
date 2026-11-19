@@ -190,6 +190,7 @@ fn json_document() {
         begin: 5,
         end: 10,
         replacement: "'x\"'".into(),
+        replacement_json: None,
     }];
     o.correction_safe = false;
     let out = run("json", &opts("/p"), &[("/p/a.rb", &s, vec![o])]);
@@ -566,6 +567,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                     begin: at(&e[0]),
                     end: at(&e[1]),
                     replacement: e[2].as_str().unwrap().into(),
+                    replacement_json: None,
                 })
                 .collect();
             Offense {
@@ -610,6 +612,7 @@ fn formatter_throughput() {
                 begin: b,
                 end: b + 15,
                 replacement: "'héllo wörld'".into(),
+                replacement_json: None,
             }];
             o
         })

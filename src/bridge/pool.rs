@@ -41,6 +41,7 @@ pub struct CopSet {
 pub struct BridgeOffense {
     pub offense: Offense,
     /// Whether the cop considers its correction safe (`None`: no correction).
+    #[allow(dead_code)] // for the corrector (milestone 2)
     pub safe: Option<bool>,
 }
 
@@ -65,6 +66,22 @@ pub struct FileResult {
     pub failure: Option<String>,
     /// Cop names the worker does not know (first registration only).
     pub unknown_cops: Vec<String>,
+    /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
+    /// request failed).
+    pub valid: Option<bool>,
+    /// The Ruby a plugin made of the file (rubocop-md: Markdown with its
+    /// prose commented out), when it is not the file itself. Directives
+    /// apply to it, as upstream reads them from its comments.
+    pub processed: Option<ProcessedRuby>,
+}
+
+/// `ProcessedSource#buffer.source` and `#comments` of a preprocessed file,
+/// comment ranges in bytes of `source`. Lines correspond one to one with
+/// the file's lines.
+#[derive(Debug, Default)]
+pub struct ProcessedRuby {
+    pub source: Vec<u8>,
+    pub comments: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +116,8 @@ struct State {
     idle: Vec<Slot>,
     /// Workers alive or being spawned.
     count: usize,
+    /// Workers checked out by `inspect` calls.
+    busy: usize,
 }
 
 pub struct Pool {
@@ -126,6 +145,7 @@ impl Pool {
             state: Mutex::new(State {
                 idle: vec![],
                 count: 0,
+                busy: 0,
             }),
             freed: Condvar::new(),
             spawn_error: Mutex::new(None),
@@ -133,6 +153,7 @@ impl Pool {
         })
     }
 
+    #[allow(dead_code)]
     pub fn started(&self) -> bool {
         self.stats.workers_started.load(Ordering::Relaxed) > 0
     }
@@ -183,8 +204,18 @@ impl Pool {
         self.freed.notify_all();
     }
 
+    /// A freshly spawned (prewarmed) worker joins the idle list.
     fn put_back(&self, slot: Slot) {
         self.state.lock().unwrap().idle.push(slot);
+        self.freed.notify_one();
+    }
+
+    /// A checked-out worker is returned after a request.
+    fn check_in(&self, slot: Slot) {
+        let mut st = self.state.lock().unwrap();
+        st.busy -= 1;
+        st.idle.push(slot);
+        drop(st);
         self.freed.notify_one();
     }
 
@@ -192,6 +223,7 @@ impl Pool {
         let mut st = self.state.lock().unwrap();
         loop {
             if let Some(slot) = st.idle.pop() {
+                st.busy += 1;
                 return Ok(slot);
             }
             if st.count == 0
@@ -199,10 +231,17 @@ impl Pool {
             {
                 return Err(e);
             }
-            if st.count < self.opts.max_workers.max(1) {
+            // Workers still booting (prewarmed) will come free: wait for
+            // them rather than starting more than the run asked for.
+            let booting = st.count - st.busy - st.idle.len();
+            if booting == 0 && st.count < self.opts.max_workers.max(1) {
                 st.count += 1;
+                st.busy += 1;
                 drop(st);
-                return self.spawn().inspect_err(|e| self.spawn_failed(e.clone()));
+                return self.spawn().inspect_err(|e| {
+                    self.state.lock().unwrap().busy -= 1;
+                    self.spawn_failed(e.clone())
+                });
             }
             st = self.freed.wait(st).unwrap();
         }
@@ -210,20 +249,26 @@ impl Pool {
 
     fn discard(&self, mut slot: Slot) {
         slot.worker.kill();
-        self.state.lock().unwrap().count -= 1;
+        let mut st = self.state.lock().unwrap();
+        st.count -= 1;
+        st.busy -= 1;
+        drop(st);
         self.freed.notify_all();
     }
 
-    /// Runs `cops` (under `config`) on one file's source.
+    /// Runs `cops` (under `config`) on one file's source. `disabled` is the
+    /// file's disabled line ranges as the protocol's `disabled` field
+    /// (docs/bridge-protocol.md); `None` leaves every line enabled.
     pub fn inspect(
         &self,
         path: &Path,
         src: &[u8],
         config: &ConfigDoc,
         cops: &CopSet,
+        disabled: Option<Value>,
     ) -> FileResult {
         let t0 = Instant::now();
-        let r = self.inspect_inner(path, src, config, cops);
+        let r = self.inspect_inner(path, src, config, cops, disabled);
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         self.stats
             .busy_us
@@ -237,6 +282,7 @@ impl Pool {
         src: &[u8],
         config: &ConfigDoc,
         cops: &CopSet,
+        disabled: Option<Value>,
     ) -> FileResult {
         let mut slot = match self.checkout() {
             Ok(s) => s,
@@ -259,15 +305,16 @@ impl Pool {
                 slot.sets.insert((config.id, cops.id));
             }
             let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            slot.worker.request(
-                "inspect",
-                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id}),
-                Some(src),
-            )
+            let mut header =
+                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id});
+            if let Some(d) = disabled {
+                header["disabled"] = d;
+            }
+            slot.worker.request("inspect", header, Some(src))
         })();
         let resp = match resp {
             Ok(r) => {
-                self.put_back(slot);
+                self.check_in(slot);
                 r
             }
             Err(e) => {
@@ -290,6 +337,18 @@ impl Pool {
         }
         if let Some(list) = resp["errors"].as_array() {
             result.diagnostics = list.iter().map(diagnostic).collect();
+        }
+        result.valid = resp["valid"].as_bool();
+        let p = &resp["processed"];
+        if let Some(source) = p["source"].as_str() {
+            let u = |v: &Value| v.as_u64().unwrap_or(0) as usize;
+            result.processed = Some(ProcessedRuby {
+                source: source.as_bytes().to_vec(),
+                comments: p["comments"]
+                    .as_array()
+                    .map(|cs| cs.iter().map(|c| (u(&c[0]), u(&c[1]))).collect())
+                    .unwrap_or_default(),
+            });
         }
         result
     }
@@ -320,6 +379,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
                     begin: u(&e[0]),
                     end: u(&e[1]),
                     replacement: edit_bytes(e),
+                    replacement_json: e[4].as_str().map(String::from),
                 })
                 .collect()
         })
@@ -337,6 +397,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
             correction_safe: o["safe"].as_bool().unwrap_or(true),
+            global: o["global"] == true,
             edits,
             ..Offense::default()
         },
@@ -368,7 +429,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         } as u32)
     }
     let s = s.as_bytes();
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
@@ -388,21 +449,6 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edit_bytes_prefers_exact_base64_bytes() {
-        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
-        assert_eq!(edit_bytes(&e), vec![0xff]);
-        let e = serde_json::json!([0, 1, "ok"]);
-        assert_eq!(edit_bytes(&e), b"ok".to_vec());
-        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
-        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
-    }
-}
-
 fn diagnostic(e: &Value) -> Diagnostic {
     let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
     Diagnostic {
@@ -420,5 +466,20 @@ fn diagnostic(e: &Value) -> Diagnostic {
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_bytes_prefers_exact_base64_bytes() {
+        let e = serde_json::json!([0, 1, "\u{fffd}", "/w=="]);
+        assert_eq!(edit_bytes(&e), vec![0xff]);
+        let e = serde_json::json!([0, 1, "ok"]);
+        assert_eq!(edit_bytes(&e), b"ok".to_vec());
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
     }
 }

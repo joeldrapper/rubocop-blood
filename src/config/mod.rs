@@ -38,6 +38,6 @@ pub use config::{Config, CopConfig, RegistryOptions};
 pub use context::{Color, ConfigOptions, OutputSink, RubyCommand, Stream};
 pub use error::{ConfigError, ConfigErrorKind};
 pub use loader::{CliLoad, ConfigStore};
-pub use registry::Badge;
+pub use registry::{Badge, Registry};
 pub use target_ruby::TargetRuby;
 pub use value::{Hash, Value};

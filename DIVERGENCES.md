@@ -9,12 +9,38 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Accepted divergences
 
-None.
+- **No project index.** With `AllCops: UseProjectIndex` and the `rubydex`
+  gem installed, upstream builds a project-wide index that changes what
+  several Lint cops report. rubocop-native always behaves as upstream does
+  without `rubydex` and prints the same warning. No corpus repo has
+  `rubydex`. Accepted for now, until the index-aware Lint cops go native
+  (then port the index). Signed off by Joel, 2026-11-19 ("Accept for now").
 
 ## Proposed (awaiting sign-off)
 
-None.
+None. The milestone 1 harness diffs (ranges past the end of the buffer,
+corrections next to directive-disabled offenses, a non-string replacement)
+were fixed or reproduced instead.
 
 ## Upstream bugs reproduced
 
-None yet.
+- **Lint/ShadowedException depends on what the process has loaded.** It
+  resolves rescued constants with `Kernel.const_get` at run time, so
+  `rescue Timeout::Error, RuntimeError` is an offense only once `timeout`
+  is loaded. That is true of upstream's parallel run (the default) and not
+  of a serial one (`--cache false`, one file). The worker loads `timeout`
+  as the default run does (discourse, default config).
+- **Duplicate offenses collapse to the first.** `Runner` returns
+  `offenses.uniq`, and `Offense#==` ignores where an offense ends, so of
+  `Style/MultilineBlockChain`'s offenses for one chain (same start,
+  different ends) only the first is reported. rubocop-native does the same.
+- **A non-string correction replacement.** `Lint/UselessTimes` passes an
+  Array to `corrector.replace` for `1.times(&:something)`, and
+  upstream's `--format json` prints the object as the edit's `replacement`
+  (`["something"]`); applying it raises. The worker sends the object's JSON
+  and the formatter prints it verbatim; the edit is never applied. Upstream
+  prints a String instead (`"[:something]"`, `Array#to_s`) when the offense
+  comes from its result cache, which `CachedData` serializes with `to_s`;
+  rubocop-native has no result cache yet, so it matches upstream's fresh
+  (and the harness's cold-cache) runs. The result cache has to reproduce the
+  `to_s` form.

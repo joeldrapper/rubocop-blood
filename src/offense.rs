@@ -64,6 +64,12 @@ pub struct Edit {
     pub end: usize,
     /// Exact bytes, in the source's encoding (not always UTF-8).
     pub replacement: Vec<u8>,
+    /// A replacement that is not a string (a cop passed an array to
+    /// `corrector.replace`, an upstream bug): upstream's `--format json`
+    /// prints the object as JSON, kept here as that JSON text. Such an edit
+    /// cannot be applied (upstream raises when it tries); `replacement` is
+    /// empty.
+    pub replacement_json: Option<String>,
 }
 
 impl Edit {

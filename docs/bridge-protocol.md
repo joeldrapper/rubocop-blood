@@ -16,7 +16,7 @@ The split of responsibilities:
 | finding files, config resolution, which cops are enabled for a file | building a `RuboCop::Config` from the resolved hash it is given |
 | reading sources | parsing (`RuboCop::ProcessedSource`), running the requested cops through RuboCop's `Commissioner` (with their forces) |
 | `rubocop:disable` / `rubocop:todo` handling, `Lint/RedundantCopDisableDirective` | returning offenses and corrections as data |
-| applying corrections, the autocorrect loop, writing files | never writes files, never applies disable comments |
+| applying corrections, the autocorrect loop, writing files | never writes files, never reads disable comments (the client sends each file's disabled line ranges) |
 | formatters, cop-name prefixes, exit status | |
 
 ## Framing
@@ -102,8 +102,13 @@ resolution will produce the same shape.
   lockfile's gem versions (`requires_gem`, `Lint/NameTypo`), the Rails version.
   The worker installs these on the `Config` and never looks for `.rubocop.yml`,
   `.ruby-version`, `Gemfile.lock` or gemspecs.
-- `requires`: features/plugins to `require` so their cops register (their
-  defaults are already merged into `config`).
+- `requires`: features to `require` (`ConfigLoader.loaded_features`), a
+  relative one (`./x`, `../x`) already joined to its config file's directory
+  as `FeatureLoader` does; `a-b` falls back to `a/b`.
+- `plugins`: plugin names (`ConfigLoader.loaded_plugins`), integrated with
+  `Plugin.integrate_plugins` so their cops register and their defaults join
+  `ConfigLoader.default_configuration`, which cops read through
+  `default_cop_config` (their settings are already merged into `config`).
 - `enabled_cops`: what a plain `rubocop` run would mobilise
   (`Registry#enabled`). The client uses it for `--cop @enabled`; the worker
   ignores it.
@@ -128,7 +133,8 @@ cops once and validates their config (`validate_config`), like `Cop::Team`.
 ### `inspect`: run cops on one file
 
 ```json
-{"op":"inspect","seq":3,"path":"/abs/path/app/models/user.rb","config":1,"cops":1,"len":5120}
+{"op":"inspect","seq":3,"path":"/abs/path/app/models/user.rb","config":1,"cops":1,
+ "disabled":{"Style/For":[[3,9]],"Layout/LineLength":[[12,null]]},"len":5120}
 <payload: the file's bytes>
 ```
 
@@ -138,6 +144,25 @@ cops once and validates their config (`validate_config`), like `Cop::Team`.
   the way `Team#roundup_relevant_cops` filters (per-cop Include/Exclude, target
   Ruby/Rails version support) but **not** by `Enabled`: the client already
   chose the cops.
+- `disabled` (optional; added in v0 without a bump): the file's
+  `CommentConfig#cop_disabled_line_ranges` as the client computed them from
+  its directives and config, `{cop name: [[first, last], ...]}` with 1-based
+  inclusive lines and `null` for an open end (`Float::INFINITY`), for every
+  cop, not only the requested ones: cops ask about other cops' lines too
+  (`Style/IfUnlessModifier` about `Layout/LineLength`). The worker answers
+  the file's `comment_config.cop_enabled_at_lines?` (and so
+  `cop_enabled_at_line?`) from them and runs cops without
+  `ignore_disable_comments`, so `Base#enabled_line?` and `enabled_lines?`
+  answer as upstream's do: an offense on a disabled line gets no correction,
+  and a correction that stops at a disabled neighbour
+  (`Style/CombinableLoops`) stops there. `cop_disabled_line_ranges` itself
+  stays RuboCop's own analysis, because cops that inspect directives
+  (`Style/DirectiveScope`, `Lint/MissingCopEnableDirective`) need its
+  `DirectiveRange` objects. Absent, every line is enabled (the
+  client sends none under `--ignore-disable-comments`). A Markdown document
+  (rubocop-md) ignores it and uses RuboCop's own analysis of the Ruby made
+  from it, since its directives are only known once that Ruby exists (see
+  `processed`).
 
 Response:
 
@@ -149,14 +174,20 @@ Response:
     "b":39,"e":69,"correctable":true,
     "safe":true,"edits":[[39,69,"'active_support/benchmarkable'"]]}],
  "errors":[],
+ "valid":true,
  "t":{"parse_us":812,"cops_us":2390,"convert_us":12,"ran":1,"total_us":3220}}
 ```
 
 - `b`/`e`: the offense's range as **byte offsets into the payload**, half-open.
 - `sev`: `info`, `refactor`, `convention`, `warning`, `error`, `fatal`.
-- `msg`: the message as RuboCop's JSON formatter prints it: no `Cop/Name:`
-  prefix (the client's formatters add it), but with style guide URLs or extra
-  details when the config asks (`DisplayStyleGuide`, `ExtraDetails`).
+- `msg`: the bare message, before `MessageAnnotator`: no `Cop/Name:`
+  prefix, no `Details`, no style guide URLs. The client annotates every
+  message (native cops' too) with the run's options (`-D`, `-E`, `-S`, the
+  JSON formatter rule) and the config (`DisplayCopNames`, `ExtraDetails`,
+  `DisplayStyleGuide`).
+- `global`: present (`true`) for an `add_global_offense` offense, which has
+  no location (`b` = `e` = 0); formatters print no source line for it.
+- `sev` already reflects the cop's `Severity` override.
 - `correctable`: `Offense#correctable?` as RuboCop reports it without
   `--autocorrect`.
 - `edits` (absent when the cop offers no correction, or its config says
@@ -166,9 +197,26 @@ Response:
   merging them (and `autocorrect_incompatible_with`) is the client's job.
   A replacement that is not valid UTF-8 (possible only for a
   `# encoding: binary` source) is sent scrubbed, with its exact bytes in a
-  fourth element, base64.
-- Offenses are not sorted; the worker never marks any as disabled (cops run
-  with `ignore_disable_comments`).
+  fourth element, base64 (`null` when the replacement is valid UTF-8 but
+  the edit has a fifth element).
+  A replacement that is not a String at all (a cop bug: `Lint/UselessTimes`
+  passes an Array to `corrector.replace`) is sent as `[begin, end, "", null,
+  json]`, where `json` is the object's `to_json`: upstream's JSON formatter
+  prints the object, so the client prints that text verbatim. Such an edit
+  cannot be applied (upstream raises when it tries).
+- Offenses are not sorted. Offenses on lines `disabled` covers come back like
+  the others, without edits (`Offense#status` `:disabled`); marking them
+  disabled, and their justification, is the client's job.
+- `valid`: `ProcessedSource#valid_syntax?` with the target Ruby's parser.
+  When it is false upstream runs no cop but `Lint/Syntax` on the file, so
+  the client drops its native cops' offenses for it.
+- `processed` (only for a file a plugin turns into Ruby: rubocop-md's
+  Markdown): `{"source": "...", "comments": [[b, e], ...]}`, the Ruby that
+  was parsed (`buffer.source`) and `ProcessedSource#comments` as byte ranges
+  into it (rubocop-md narrows a `<!-- # rubocop:... -->` line to the
+  directive). Its lines are the file's lines. The client reads directives
+  from these, as upstream does; offense positions are in the file's own
+  bytes (rubocop-md's `range_for_original`).
 - `errors`: exceptions cops raised, caught by the Commissioner, classified like
   `Team#process_errors`:
   `{"kind":"error"|"warning","cop":"Lint/Foo","line":12,"column":4,"class":"NoMethodError","message":"...","backtrace":[...]}`.
@@ -227,6 +275,11 @@ The worker converts every offset (offense ranges and edit ranges) back to a
   *k* characters, decoded in the file's encoding. A position at the end of a
   CRLF line (on the `\n` of the normalised text) maps to the `\r`; a range
   that covers the line break covers both bytes.
+- A position past the end of the buffer (upstream ranges can end there:
+  `Layout/EndOfLine` builds a range from a raw CRLF line's
+  length, or `Layout/LineLength` from tab-expanded widths) maps to the
+  payload's length plus the overflow in characters, so the client can count
+  `length`, `last_line` and `last_column` as upstream does.
 - A source RuboCop can't decode (invalid UTF-8) has no buffer; its only
   offense is `Lint/Syntax` at 0...0.
 

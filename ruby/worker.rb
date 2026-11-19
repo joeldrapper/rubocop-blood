@@ -9,8 +9,9 @@
 # The process is long-lived: it loads RuboCop once, then inspects any number
 # of files with configs the client registers once and refers to by id.
 #
-# The worker never writes files and never applies `rubocop:disable` comments
-# (cops run with `ignore_disable_comments`); the Rust side owns both.
+# The worker never writes files and never reads `rubocop:disable` comments:
+# the client sends each file's disabled line ranges, which cops consult
+# (`Base#enabled_line?`), and marks disabled offenses itself.
 
 BOOT_T0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
@@ -33,22 +34,55 @@ unless defined?(Bundler)
   end
 end
 require 'rubocop'
+# Upstream's parallel run (the default) has `timeout` loaded when it
+# inspects files, and cops that resolve constants (Lint/ShadowedException:
+# `Timeout::Error, RuntimeError`) see it.
+require 'timeout'
 
 module RuboCopNativeWorker
   PROTOCOL_VERSION = 0
 
-  # Options every cop instance gets. Disable comments are the client's job,
-  # cop names are added by the client's formatters, and autocorrect is off:
-  # corrections come back as data (`Offense#corrections`) regardless.
+  # Options every cop instance gets. Disable comments come from the client
+  # (`disabled` in the inspect request), cop names are added by the client's
+  # formatters, and autocorrect is off: corrections come back as data
+  # (`Offense#corrections`) regardless.
   COP_OPTIONS = {
-    ignore_disable_comments: true,
+    ignore_disable_comments: false,
     display_cop_names: false,
     autocorrect: false
   }.freeze
 
   def self.now_us = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
+  # Messages go back bare: the client annotates them (cop name, `Details`,
+  # style guide URLs) with the run's options, as `MessageAnnotator` does, so
+  # native cops and this worker's cops are annotated the same way.
+  module BareMessages
+    private
+
+    def annotate(message) = message
+  end
+  RuboCop::Cop::Base.prepend(BareMessages)
+
   class ProtocolError < StandardError; end
+
+  # Plugins that read the run's ConfigStore (rubocop-md's preprocessing asks
+  # `Markdown.config_store.for(file)`, which `Runner#get_processed_source`
+  # sets) get the config of the file being processed.
+  module CurrentConfigStore
+    class << self
+      attr_accessor :config
+
+      def for(_file) = config
+      alias for_file for
+      alias for_pwd for
+    end
+
+    def self.install(config)
+      self.config = config
+      RuboCop::Markdown.config_store = self if defined?(RuboCop::Markdown) && RuboCop::Markdown.respond_to?(:config_store=)
+    end
+  end
 
   # Decodes the tagged values dump_config.rb uses for what JSON can't express.
   module ConfigCodec
@@ -91,7 +125,7 @@ module RuboCopNativeWorker
 
     def initialize(doc)
       pinned = doc.fetch('pinned')
-      (doc['requires'] || []).each { |feature| require feature }
+      (doc['requires'] || []).each { |feature| require_feature(feature) }
       integrate_plugins(doc['plugins'])
       hash = ConfigCodec.decode(doc.fetch('config'))
       @config = RuboCop::Config.new(hash, doc['loaded_path'])
@@ -104,6 +138,17 @@ module RuboCopNativeWorker
         badge.department != :Test && !@config.missing_default_config_for?(badge)
       end
       @cop_sets = {}
+    end
+
+    # `FeatureLoader#load` for a feature the client already resolved
+    # (relative ones are joined to their config's directory): `a-b` falls
+    # back to `a/b`.
+    def require_feature(feature)
+      require feature
+    rescue LoadError => e
+      raise if e.path != feature || feature.start_with?('/')
+
+      require feature.tr('-', '/')
     end
 
     def cop_set(id) = @cop_sets.fetch(id) { raise ProtocolError, "unknown cop set #{id}" }
@@ -234,7 +279,15 @@ module RuboCopNativeWorker
     # Lines are the same in both (LF only splits lines, CRLF just loses its
     # CR), and a line's first N characters are the same characters whatever
     # the encoding, so map (line, char column) onto the raw line's bytes.
+    #
+    # A position past the end of the buffer (a range built from a raw
+    # line's length over the CRLF-normalised buffer, or from tab-expanded
+    # widths) maps past the end of the bytes by the same overflow; the
+    # client counts it in `length` and `last_column` as Parser does.
     def byte(pos)
+      @size ||= @buffer.source.size
+      return @raw.bytesize + (pos - @size) if pos > @size
+
       line, col = @buffer.decompose_position(pos)
       start = @line_starts.fetch(line - 1)
       return start if col.zero?
@@ -331,6 +384,7 @@ module RuboCopNativeWorker
     end
 
     def processed_source(entry, path, src)
+      CurrentConfigStore.install(entry.config)
       # ProcessedSource.from_file reads in binary and forces UTF-8; do the same.
       ps = RuboCop::ProcessedSource.new(src.dup.force_encoding(Encoding::UTF_8), entry.ruby_version, path,
                                         parser_engine: entry.parser_engine)
@@ -353,21 +407,76 @@ module RuboCopNativeWorker
 
       t0 = RuboCopNativeWorker.now_us
       ps = processed_source(entry, path, src)
+      install_disabled_ranges(ps, header['disabled'])
       t1 = RuboCopNativeWorker.now_us
       cops = cop_set.cops_for(path)
       forces = RuboCop::Cop::Team.forces_for(cops)
       report = RuboCop::Cop::Commissioner.new(cops, forces, cop_set.options).investigate(ps)
       t2 = RuboCopNativeWorker.now_us
-      map = OffsetMap.for(src, ps.buffer)
+      # rubocop-md reports offenses in the Markdown file's own buffer
+      # (`range_for_original`), not in the Ruby it parsed.
+      document = ps.markdown_document if ps.respond_to?(:markdown_document)
+      map = OffsetMap.for(src, document ? document.buffer : ps.buffer)
       offenses = report.offenses.map { |o| offense_data(o, map) }
       errors = report.errors.map { |e| cop_error_data(e) }
       t3 = RuboCopNativeWorker.now_us
-      {
+      response = {
         'ok' => true,
         'offenses' => offenses,
         'errors' => errors,
+        # Upstream runs no other cop on a file with invalid syntax (for the
+        # target Ruby, with the target's parser), so the client drops its
+        # native cops' offenses for it.
+        'valid' => ps.valid_syntax?,
         't' => { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
       }
+      response['processed'] = processed_ruby(ps) if document
+      response
+    end
+
+    # Answers `CommentConfig#cop_enabled_at_lines?` (and so
+    # `cop_enabled_at_line?`, `Base#enabled_line?`) from the client's ranges
+    # (`{cop => [[first, last], ...]}`, 1-based lines, null for infinity), so
+    # a cop sees its own and other cops' disabled lines as upstream's do:
+    # offenses there come back without corrections, and corrections that
+    # stop at disabled neighbours stop there. No ranges: every line enabled.
+    # `cop_disabled_line_ranges` stays RuboCop's own analysis: cops that
+    # inspect directives (Style/DirectiveScope,
+    # Lint/MissingCopEnableDirective) need its `DirectiveRange`s.
+    # A Markdown document keeps its own answers too: its directives are in
+    # the Ruby rubocop-md makes of it, which the client has not seen yet.
+    def install_disabled_ranges(ps, ranges)
+      return if ranges && ps.respond_to?(:markdown_document) && ps.markdown_document
+
+      table = (ranges || {}).to_h do |cop, list|
+        [cop, list.map { |b, e| [b || -Float::INFINITY, e || Float::INFINITY] }]
+      end
+      ps.comment_config.define_singleton_method(:cop_enabled_at_lines?) do |cop, first_line, last_line|
+        cop = cop.cop_name if cop.respond_to?(:cop_name)
+        table.fetch(cop, []).none? { |b, e| e >= first_line && b <= last_line }
+      end
+    end
+
+    # The Ruby rubocop-md made of a Markdown file and its comments (with
+    # `<!-- # rubocop:... -->` prose already narrowed to the directive), in
+    # bytes: the client reads the directives from these.
+    def processed_ruby(ps)
+      source = ps.buffer.source
+      bytes = nil
+      unless source.ascii_only?
+        bytes = []
+        b = 0
+        source.each_char do |ch|
+          bytes << b
+          b += ch.bytesize
+        end
+        bytes << b
+      end
+      comments = ps.comments.map do |c|
+        r = c.source_range
+        bytes ? [bytes[r.begin_pos], bytes[r.end_pos]] : [r.begin_pos, r.end_pos]
+      end
+      { 'source' => source, 'comments' => comments }
     end
 
     def offense_data(offense, map)
@@ -380,10 +489,17 @@ module RuboCopNativeWorker
         'e' => map.byte(loc.end_pos),
         'correctable' => offense.correctable?
       }
+      # `add_global_offense`: no location (formatters print no source line).
+      data['global'] = true if loc.equal?(RuboCop::Cop::Offense::NO_LOCATION)
       unless offense.corrections.empty?
         data['safe'] = offense.correction_safe ? true : false
         data['edits'] = offense.corrections.map do |c|
-          [map.byte(c.begin_pos), map.byte(c.end_pos), c.replacement]
+          r = c.replacement
+          next [map.byte(c.begin_pos), map.byte(c.end_pos), r] if r.is_a?(String)
+
+          # A cop passed a non-string to `corrector.replace` (upstream bug):
+          # `--format json` prints the object, so send its JSON text.
+          [map.byte(c.begin_pos), map.byte(c.end_pos), '', nil, r.to_json]
         end
       end
       data
@@ -433,7 +549,7 @@ module RuboCopNativeWorker
       when Hash
         value.to_h do |k, v|
           if k == 'edits'
-            [k, v.map { |b, e, r| utf8?(r) ? [b, e, r] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
+            [k, v.map { |b, e, r, *rest| utf8?(r) ? [b, e, r, *rest] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
           else
             [k, sanitize(v)]
           end

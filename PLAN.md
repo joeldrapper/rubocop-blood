@@ -12,9 +12,9 @@ None.
 | Gate condition | Status |
 |---|---|
 | Every default-enabled cop native and verified | 0 of 394 verified; 1 ported with zero diffs (Style/StringLiterals) |
-| No Ruby process with default config | not yet (no CLI) |
+| No Ruby process with default config | CLI in place; Ruby still starts (one native cop, and Lint/Syntax is always on) |
 | Cold runs ≥ 20× faster on the benchmark corpus (≤ 5.4 s vs 109.0 s) | spike projection 30-70× |
-| Zero unexplained diffs (offenses + autocorrect) | harness not built (milestone 1) |
+| Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes) and on the spec corpus (4 suites); autocorrect not built |
 
 ## Milestone 0: spike (done)
 
@@ -26,7 +26,38 @@ None.
 - [x] Boot / round-trip / per-cop measurements, findings and risks
       (`docs/spike-findings.md`)
 
-## Milestone 1: internal baseline via the bridge (next)
+## Milestone 1: internal baseline via the bridge (integrated, in review)
+
+Status: `rubocop-native [options] [files]` runs as `rubocop` 1.92.3 for
+inspection, with Style/StringLiterals native and every other cop in the
+bridge. `bench/difftest.rb` compares it with upstream exactly (exit status,
+file list, every offense field, JSON summary and metadata, `--format
+progress` byte for byte); CI runs it on sinatra.
+
+Results (bridge-only and native, every repo, its own config and default
+config): **0 diffs** on rails, mastodon, rubocop-rspec, sinatra and
+discourse, stderr identical as a set of lines. Spec corpus: 0 diffs on
+rubocop-performance, rubocop-rails, rubocop-rspec and rubocop core (31,234
+files, both modes; its earlier 19 diffs were fixed, or reproduced as an
+upstream bug, see DIVERGENCES.md).
+
+Cold wall time, default config, 4 cores, median of 3 (`bench/bench_cold.sh`,
+upstream measured in the same session):
+
+| repo | upstream | bridge only | native (1 cop) | bridge share of thread time |
+|---|---:|---:|---:|---:|
+| rails | 50.9 s | 46.6 s | 45.7 s | 99% |
+| mastodon | 22.0 s | 19.2 s | 18.1 s | 97% |
+| rubocop-rspec | 3.85 s | 3.54 s | 3.19 s | 97% |
+| sinatra | 4.00 s | 3.99 s | 3.20 s | 93% |
+| total | 80.7 s | 73.3 s | 70.2 s | |
+
+The first worker is ready after ~0.45 s. Not supported yet: autocorrect,
+the result cache (cache flags are accepted and ignored), `--auto-gen-config`,
+`--show-cops`/`--show-docs-url`, `--explain`, server, LSP and MCP modes,
+extension versions in `-V`.
+
+Original plan:
 
 Serialised (shared infrastructure), in this order; reviewer on each:
 
@@ -68,7 +99,7 @@ Milestone 1 runs as parallel workers on disjoint modules (contract:
 | Step 2 (CLI): option parsing, help/version, exit codes | worker D | merged (PR #2) |
 | Step 7: bridge pool, timeouts, prewarm, plugins | lead | merged (PR #2) |
 | Steps 2 (discovery) + 3: config resolution, target finder | worker B | PR #3 |
-| Runner integration, native-cop hook, differential harness + CI (step 6) | worker E | in progress |
+| Runner integration, native-cop hook, differential harness + CI (step 6) | worker E | integrated, in review |
 | Spec-suite input extraction (step 6) | worker F | in progress |
 | Lint/Syntax for TargetRubyVersion < 3.3 | Joel decided option A (DECISIONS.md); gate built in M3 | done |
 

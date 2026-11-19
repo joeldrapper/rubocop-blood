@@ -136,6 +136,10 @@ pub struct Globals {
     pub loaded_plugins: Vec<String>,
     /// `ConfigLoader.loaded_features`.
     pub loaded_features: Vec<String>,
+    /// What `FeatureLoader` required for each of them: a relative feature
+    /// (`./x`, `../x`) joined to its config file's directory. The bridge
+    /// worker requires these.
+    pub feature_targets: Vec<String>,
 }
 
 pub struct Ctx {
@@ -165,6 +169,7 @@ impl Ctx {
                 default_config: None,
                 loaded_plugins: vec![],
                 loaded_features: vec![],
+                feature_targets: vec![],
             }),
             project_root: OnceLock::new(),
             helper: Mutex::new(None),
