@@ -63,13 +63,14 @@ Milestone 1 runs as parallel workers on disjoint modules (contract:
 
 | Task | Owner | Status |
 |---|---|---|
-| Steps 1 + 5: source positions/encodings, streaming formatters | worker A | in progress |
-| Steps 2 (discovery) + 3: config resolution, target finder | worker B | in progress |
-| Step 4: disable comments, Lint/RedundantCopDisableDirective | worker C | in progress |
-| Step 2 (CLI): option parsing, help/version, exit codes | worker D | in progress |
-| Runner integration (all cops via bridge), bridge hardening (step 7) | lead | after A-D |
-| Step 6: differential harness + CI job | lead | after integration |
-| Lint/Syntax for TargetRubyVersion < 3.3 | decided (option A, DECISIONS.md); gate built in M3 | done |
+| Steps 1 + 5: source positions/encodings, streaming formatters | worker A | merged (PR #2) |
+| Step 4: disable comments, Lint/RedundantCopDisableDirective | worker C | merged (PR #2) |
+| Step 2 (CLI): option parsing, help/version, exit codes | worker D | merged (PR #2) |
+| Step 7: bridge pool, timeouts, prewarm, plugins | lead | merged (PR #2) |
+| Steps 2 (discovery) + 3: config resolution, target finder | worker B | PR #3 |
+| Runner integration, native-cop hook, differential harness + CI (step 6) | worker E | in progress |
+| Spec-suite input extraction (step 6) | worker F | in progress |
+| Lint/Syntax for TargetRubyVersion < 3.3 | Joel decided option A (DECISIONS.md); gate built in M3 | done |
 
 ## Risks
 
