@@ -47,6 +47,11 @@ pub struct Encoding {
 }
 
 impl Encoding {
+    pub const BINARY: Encoding = Encoding {
+        name: "ASCII-8BIT",
+        kind: Kind::Binary,
+    };
+
     pub const UTF_8: Encoding = Encoding {
         name: "UTF-8",
         kind: Kind::Utf8,

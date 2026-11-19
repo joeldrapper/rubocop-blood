@@ -12,6 +12,7 @@
 
 mod bridge;
 mod cops;
+mod formatter;
 mod offense;
 mod source;
 

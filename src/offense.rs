@@ -3,8 +3,12 @@
 //! Formatters (src/formatter/) turn them into upstream's output formats;
 //! `to_json` remains for the milestone 0 spike commands.
 
-use crate::source::LineIndex;
+// Status fields are for the runner and formatters, integrated later.
+#![allow(dead_code)]
+
+use crate::source::{LineIndex, SourceFile};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -101,6 +105,11 @@ pub struct Offense {
     /// reported at 1:1 with length 0 and no source line (upstream's
     /// `NO_LOCATION`). `begin` and `end` are 0.
     pub global: bool,
+    /// The source the positions refer to when it is not the one the runner
+    /// passes to `Formatter::file_finished`. With autocorrect, upstream
+    /// reports the offenses of every iteration, each located in the source
+    /// that iteration inspected, and formatters show lines of that source.
+    pub source: Option<Arc<SourceFile>>,
 }
 
 impl Default for Offense {
@@ -119,6 +128,7 @@ impl Default for Offense {
             justification: None,
             correction_safe: true,
             global: false,
+            source: None,
         }
     }
 }

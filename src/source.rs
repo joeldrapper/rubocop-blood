@@ -17,6 +17,9 @@
 //! 1 are one higher than the BOM-less file's); a CR not followed by LF is a
 //! character and does not end a line.
 
+// Parts of the API are for modules integrated later (runner, directives).
+#![allow(dead_code)]
+
 pub mod encodings;
 
 use encodings::{Char, Encoding, Kind};
@@ -25,6 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// One file to inspect: its raw bytes and how upstream positions them.
+#[derive(PartialEq, Eq)]
 pub struct SourceFile {
     pub path: PathBuf,
     pub raw: Vec<u8>,
@@ -34,6 +38,16 @@ pub struct SourceFile {
     /// Why Parser rejected the file, as Ruby's exception message.
     encoding_error: Option<String>,
     index: LineIndex,
+}
+
+impl std::fmt::Debug for SourceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceFile")
+            .field("path", &self.path)
+            .field("bytes", &self.raw.len())
+            .field("encoding", &self.encoding.name)
+            .finish()
+    }
 }
 
 impl SourceFile {
@@ -56,6 +70,25 @@ impl SourceFile {
             raw,
             encoding,
             encoding_error,
+            index,
+        }
+    }
+
+    /// A source as Parser's buffer already holds it (`Buffer#source`):
+    /// UTF-8 text, or raw bytes when `binary`, with LF line endings, taken
+    /// as is (no BOM or magic comment detection, no encoding error).
+    pub fn from_decoded(path: PathBuf, text: Vec<u8>, binary: bool) -> SourceFile {
+        let encoding = if binary {
+            Encoding::BINARY
+        } else {
+            Encoding::UTF_8
+        };
+        let index = LineIndex::with_encoding(&text, encoding);
+        SourceFile {
+            path,
+            raw: text,
+            encoding,
+            encoding_error: None,
             index,
         }
     }
@@ -117,10 +150,11 @@ impl SourceFile {
     /// The bytes upstream writes when it prints line `line0`: the UTF-8
     /// text of [`Self::line_text`], or the raw bytes for a binary file.
     pub fn line_bytes(&self, line0: usize) -> Cow<'_, [u8]> {
-        if self.encoding.is_binary() && self.encoding_error.is_none() {
-            if let Some((b, e)) = self.line_range(line0) {
-                return Cow::Borrowed(&self.raw[b..e]);
-            }
+        if self.encoding.is_binary()
+            && self.encoding_error.is_none()
+            && let Some((b, e)) = self.line_range(line0)
+        {
+            return Cow::Borrowed(&self.raw[b..e]);
         }
         match self.line_text(line0) {
             Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
@@ -218,7 +252,7 @@ impl SourceFile {
 /// byte that does not begin a character as upstream counts characters
 /// (continuation bytes of multi-byte characters, and the CR of each CRLF),
 /// so ASCII files with LF line endings cost one `Vec` of line starts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineIndex {
     /// Byte offset at which each line starts. `line_starts[0] == 0`.
     line_starts: Vec<usize>,
