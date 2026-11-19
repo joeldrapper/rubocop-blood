@@ -49,6 +49,12 @@ pub struct Config {
     end_align_keyword: bool,
 }
 
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&ConditionalAssignment),
+    notes: "0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses)",
+};
+
 pub struct ConditionalAssignment;
 
 impl super::NativeCop for ConditionalAssignment {
