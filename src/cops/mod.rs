@@ -63,7 +63,12 @@
 //!   `wrap`, `swap`, ...) when it inserts. The difference matters when
 //!   corrections are merged: two insertions at one position combine, while
 //!   two different replacements of one range clobber. Replacement text is
-//!   UTF-8, as upstream's buffer text is;
+//!   UTF-8, as upstream's buffer text is. A cop that needs the corrected
+//!   text itself (upstream cops that build a correction and reparse it)
+//!   uses the same type in memory: `Corrector::new(source.raw.len())`, the
+//!   calls (each returns `Err` where upstream raises `ClobberingError` or
+//!   `IndexError`), `merge`, then `rewrite(&source.raw)`. Don't write a
+//!   separate rewriter;
 //! - `global: true` for `add_global_offense` (begin = end = 0).
 //!
 //! A cop drops a second offense at a range it already reported, as
