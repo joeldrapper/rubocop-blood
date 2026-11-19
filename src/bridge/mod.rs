@@ -23,6 +23,7 @@
 //! Output: RuboCop `--format json`-shaped results on stdout (inspect mode),
 //! timings on stderr.
 
+pub mod pool;
 mod protocol;
 mod worker;
 

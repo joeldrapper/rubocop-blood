@@ -3,11 +3,54 @@
 use super::protocol::{self, PROTOCOL_VERSION, SourceFraming};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufReader, BufWriter};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-pub fn worker_script() -> String {
-    format!("{}/ruby/worker.rb", env!("CARGO_MANIFEST_DIR"))
+/// The worker script, embedded so the binary works from any directory.
+const WORKER_RB: &str = include_str!("../../ruby/worker.rb");
+
+/// Path of the worker script on disk. `RUBOCOP_NATIVE_WORKER` overrides it
+/// (development); otherwise the embedded copy is written once to the user's
+/// cache directory, under a name that changes with its content.
+pub fn worker_script() -> PathBuf {
+    if let Some(p) = std::env::var_os("RUBOCOP_NATIVE_WORKER") {
+        return PathBuf::from(p);
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("ruby/worker.rb");
+    if dev.is_file() && std::fs::read(&dev).is_ok_and(|b| b == WORKER_RB.as_bytes()) {
+        return dev;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in WORKER_RB.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rubocop-native");
+    let path = base.join(format!("worker-{h:016x}.rb"));
+    if !path.is_file() {
+        let _ = std::fs::create_dir_all(&base);
+        let tmp = base.join(format!("worker-{h:016x}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, WORKER_RB).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    path
+}
+
+/// How to start a worker.
+#[derive(Clone, Debug)]
+pub struct SpawnOptions {
+    pub framing: SourceFraming,
+    /// Working directory of the worker (upstream's cwd, for cops that
+    /// resolve paths against it).
+    pub cwd: Option<PathBuf>,
+    /// Longest wait for any one response; `None` waits forever.
+    pub timeout: Option<Duration>,
 }
 
 /// Extra `ruby` flags, e.g. `RUBOCOP_NATIVE_RUBY_FLAGS="--yjit"`.
@@ -20,9 +63,10 @@ pub fn ruby_flags() -> Vec<String> {
 pub struct Worker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    /// Responses, read by a dedicated thread so that a wait can time out.
+    rx: Receiver<io::Result<Value>>,
+    timeout: Option<Duration>,
     seq: u64,
-    buf: Vec<u8>,
     pub framing: SourceFraming,
     /// The worker's `hello` message.
     pub hello: Value,
@@ -33,23 +77,56 @@ pub struct Worker {
 impl Worker {
     /// Spawns a worker and waits for its handshake.
     pub fn spawn(framing: SourceFraming) -> io::Result<Worker> {
+        Self::spawn_with(&SpawnOptions {
+            framing,
+            cwd: None,
+            timeout: None,
+        })
+    }
+
+    /// Spawns a worker and waits for its handshake (bounded by the timeout).
+    pub fn spawn_with(opts: &SpawnOptions) -> io::Result<Worker> {
         let t0 = Instant::now();
-        let mut child = Command::new("ruby")
-            .args(ruby_flags())
+        let mut cmd = Command::new("ruby");
+        cmd.args(ruby_flags())
             .arg(worker_script())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+            .stderr(Stdio::inherit());
+        if let Some(dir) = &opts.cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn()?;
         let stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
-        let stdout = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
+        let mut stdout = BufReader::with_capacity(1 << 16, child.stdout.take().unwrap());
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("bridge-reader".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                loop {
+                    let msg = protocol::read_message(&mut stdout, &mut buf);
+                    let stop = !matches!(msg, Ok(Some(_)));
+                    let item = match msg {
+                        Ok(Some(v)) => Ok(v),
+                        Ok(None) => Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "worker exited",
+                        )),
+                        Err(e) => Err(e),
+                    };
+                    if tx.send(item).is_err() || stop {
+                        break;
+                    }
+                }
+            })?;
         let mut w = Worker {
             child,
             stdin,
-            stdout,
+            rx,
+            timeout: opts.timeout,
             seq: 0,
-            buf: Vec::new(),
-            framing,
+            framing: opts.framing,
             hello: Value::Null,
             boot: Duration::ZERO,
         };
@@ -67,15 +144,34 @@ impl Worker {
     }
 
     fn read(&mut self) -> io::Result<Value> {
-        match protocol::read_message(&mut self.stdout, &mut self.buf)? {
-            Some(v) => Ok(v),
-            None => {
+        let got = match self.timeout {
+            Some(t) => self.rx.recv_timeout(t),
+            None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match got {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 let status = self.child.wait().map(|s| s.to_string()).unwrap_or_default();
                 Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!("worker exited ({status})"),
                 ))
             }
+            Ok(Err(e)) => Err(e),
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill();
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "worker did not answer within {:.0} s",
+                        self.timeout.unwrap_or_default().as_secs_f64()
+                    ),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "worker exited",
+            )),
         }
     }
 

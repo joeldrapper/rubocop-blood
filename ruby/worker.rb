@@ -23,6 +23,15 @@ $stdin.reopen(File::NULL)
 
 require 'json'
 require 'base64'
+# The pinned RuboCop (DECISIONS.md), unless a bundle already chose one: under
+# `bundle exec` the project's Gemfile.lock decides, as it does for upstream.
+unless defined?(Bundler)
+  begin
+    gem 'rubocop', ENV.fetch('RUBOCOP_NATIVE_RUBOCOP_VERSION', '1.92.3')
+  rescue Gem::LoadError
+    # Fall back to whatever is installed; the client checks `hello`.
+  end
+end
 require 'rubocop'
 
 module RuboCopNativeWorker
@@ -83,6 +92,7 @@ module RuboCopNativeWorker
     def initialize(doc)
       pinned = doc.fetch('pinned')
       (doc['requires'] || []).each { |feature| require feature }
+      integrate_plugins(doc['plugins'])
       hash = ConfigCodec.decode(doc.fetch('config'))
       @config = RuboCop::Config.new(hash, doc['loaded_path'])
       pin(pinned)
@@ -110,6 +120,19 @@ module RuboCopNativeWorker
     end
 
     private
+
+    INTEGRATED_PLUGINS = {} # rubocop:disable Style/MutableConstant
+
+    # Loads lint_roller plugins (their cops, and their defaults into
+    # ConfigLoader.default_configuration, which `missing_default_config_for?`
+    # consults), once per distinct plugin list. The resolved config already
+    # holds the plugins' settings.
+    def integrate_plugins(plugins)
+      return if plugins.nil? || plugins.empty?
+
+      INTEGRATED_PLUGINS[JSON.generate(plugins)] ||=
+        RuboCop::Plugin.integrate_plugins(RuboCop::Config.new({}, ''), plugins)
+    end
 
     def pin(pinned)
       config = @config
