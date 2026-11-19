@@ -60,6 +60,24 @@ module RuboCopNativeWorker
 
   class ProtocolError < StandardError; end
 
+  # Plugins that read the run's ConfigStore (rubocop-md's preprocessing asks
+  # `Markdown.config_store.for(file)`, which `Runner#get_processed_source`
+  # sets) get the config of the file being processed.
+  module CurrentConfigStore
+    class << self
+      attr_accessor :config
+
+      def for(_file) = config
+      alias for_file for
+      alias for_pwd for
+    end
+
+    def self.install(config)
+      self.config = config
+      RuboCop::Markdown.config_store = self if defined?(RuboCop::Markdown) && RuboCop::Markdown.respond_to?(:config_store=)
+    end
+  end
+
   # Decodes the tagged values dump_config.rb uses for what JSON can't express.
   module ConfigCodec
     module_function
@@ -341,6 +359,7 @@ module RuboCopNativeWorker
     end
 
     def processed_source(entry, path, src)
+      CurrentConfigStore.install(entry.config)
       # ProcessedSource.from_file reads in binary and forces UTF-8; do the same.
       ps = RuboCop::ProcessedSource.new(src.dup.force_encoding(Encoding::UTF_8), entry.ruby_version, path,
                                         parser_engine: entry.parser_engine)
