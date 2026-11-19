@@ -69,7 +69,7 @@ const AVAILABLE_MODES: [&[u8]; 9] = [
 /// `NEAR_MISS_KEYWORD_REGEXP`.
 static NEAR_MISS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?-u)\A#+\s*(?P<keyword>[A-Za-z][\w-]*)\s*:\s*(?:{MODES})\b"
+        r"(?-u)\A#+\s*(?P<keyword>[A-Za-z][\w-]*)\s*:\s*(?:{MODES})(?u:\b)"
     ))
     .expect("near-miss regex")
 });
