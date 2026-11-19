@@ -1,9 +1,12 @@
-//! Offenses as plain data, and RuboCop-compatible JSON output.
+//! Offenses as plain data.
+//!
+//! Formatters (src/formatter/) turn them into upstream's output formats;
+//! `to_json` remains for the milestone 0 spike commands.
 
 use crate::source::LineIndex;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     Info,
     Refactor,
@@ -22,6 +25,18 @@ impl Severity {
             Severity::Warning => "warning",
             Severity::Error => "error",
             Severity::Fatal => "fatal",
+        }
+    }
+
+    /// `Severity#code`: the upper-cased first letter of the name.
+    pub fn code(self) -> char {
+        match self {
+            Severity::Info => 'I',
+            Severity::Refactor => 'R',
+            Severity::Convention => 'C',
+            Severity::Warning => 'W',
+            Severity::Error => 'E',
+            Severity::Fatal => 'F',
         }
     }
 
@@ -47,21 +62,81 @@ pub struct Edit {
 }
 
 /// An offense. Ranges are byte offsets into the file's source.
+///
+/// Upstream's `Offense#status` is spread over `correctable`, `corrected`,
+/// `corrected_with_todo` and `disabled`:
+///
+/// | upstream status        | fields set                                        |
+/// |------------------------|---------------------------------------------------|
+/// | `:unsupported`         | none                                              |
+/// | `:uncorrected`         | `correctable`                                     |
+/// | `:corrected`           | `correctable`, `corrected`                        |
+/// | `:corrected_with_todo` | `correctable`, `corrected`, `corrected_with_todo` |
+/// | `:disabled` / `:todo`  | `disabled`                                        |
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offense {
     pub cop_name: String,
     pub severity: Severity,
+    /// The message as formatters print it: already annotated with the cop
+    /// name, details and style guide URL when those are on.
     pub message: String,
     pub begin: usize,
     pub end: usize,
+    /// The cop could correct it (status is not `:unsupported`).
     pub correctable: bool,
     /// Edits autocorrect would make. Empty when there is no correction.
     pub edits: Vec<Edit>,
+    /// Autocorrect fixed it (`[Corrected]`).
+    pub corrected: bool,
+    /// Fixed by disabling the cop in a TODO file (`--auto-gen-config`).
+    pub corrected_with_todo: bool,
+    /// Suppressed by a directive; formatters only see these with
+    /// `--display-suppressed`.
+    pub disabled: bool,
+    /// The directive's justification, for disabled offenses in JSON.
+    pub justification: Option<String>,
+    /// `Offense#correction_safe` (JSON `correction.safe`).
+    pub correction_safe: bool,
+    /// A global offense (`add_global_offense`), which has no source range:
+    /// reported at 1:1 with length 0 and no source line (upstream's
+    /// `NO_LOCATION`). `begin` and `end` are 0.
+    pub global: bool,
+}
+
+impl Default for Offense {
+    fn default() -> Offense {
+        Offense {
+            cop_name: String::new(),
+            severity: Severity::Convention,
+            message: String::new(),
+            begin: 0,
+            end: 0,
+            correctable: false,
+            edits: Vec::new(),
+            corrected: false,
+            corrected_with_todo: false,
+            disabled: false,
+            justification: None,
+            correction_safe: true,
+            global: false,
+        }
+    }
 }
 
 impl Offense {
+    /// `Offense#correctable?`.
+    pub fn is_correctable(&self) -> bool {
+        self.correctable && !self.disabled
+    }
+
+    /// `Offense#corrected?`.
+    pub fn is_corrected(&self) -> bool {
+        self.corrected || self.corrected_with_todo
+    }
+
     /// The offense in the shape of RuboCop's `--format json` offense hash
-    /// (minus `correction`, which the spike does not compare yet).
+    /// (minus `correction`), for the spike commands. The formatters write
+    /// JSON themselves (src/formatter/json.rs).
     pub fn to_json(&self, idx: &LineIndex) -> Value {
         let (start_line, start_col) = idx.line_col(self.begin);
         let (last_line, last_col) = idx.line_col(self.end);

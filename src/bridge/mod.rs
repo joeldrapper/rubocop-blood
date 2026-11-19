@@ -413,6 +413,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            ..Default::default()
         })
         .collect();
     sort(&mut offenses);

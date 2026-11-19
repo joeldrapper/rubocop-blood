@@ -160,6 +160,7 @@ impl<'a> Checker<'a> {
             end,
             correctable: correctable && self.cfg.autocorrect,
             edits: if self.cfg.autocorrect { edits } else { vec![] },
+            ..Default::default()
         });
     }
 
