@@ -12,13 +12,15 @@ pub const STYLE_DISABLE_COPS_DIRECTIVE_COP: &str = "Style/DisableCopsWithinSourc
 const TRAILING_COMMENT_MARKER: &[u8] = b"--";
 
 // Upstream builds these from pattern strings with every space replaced by
-// `\s*`. Ruby's `\w`, `\s` and `\b` are ASCII-only here, hence `(?-u)`.
-const MODES: &str = "disable-next|enable-next|todo-next|disable|enable|todo|push|next|pop";
+// `\s*`. Ruby's `\w` and `\s` are ASCII-only here, hence `(?-u)`; its `\b`
+// is not (`"disable\u00e9" =~ /disable\b/` is nil), hence `(?u:\b)`.
+/// `MODES_PATTERN`.
+pub const MODES: &str = "disable-next|enable-next|todo-next|disable|enable|todo|push|next|pop";
 const COP_NAME: &str = r"([A-Za-z]\w+/)*(?:[A-Za-z]\w+)";
 const COP_NAME_NC: &str = r"(?:[A-Za-z]\w+/)*[A-Za-z]\w+";
 
 fn header() -> String {
-    format!(r"#\s*rubocop\s*:\s*((?:{MODES}))\b")
+    format!(r"#\s*rubocop\s*:\s*((?:{MODES}))(?u:\b)")
 }
 
 fn directive_pattern() -> String {
@@ -369,6 +371,12 @@ fn exclude_lint_department_cops(names: Vec<&str>) -> Vec<String> {
         .filter(|n| *n != LINT_REDUNDANT_DIRECTIVE_COP && *n != LINT_SYNTAX_COP)
         .map(str::to_string)
         .collect()
+}
+
+/// `DIRECTIVE_COMMENT_REGEXP` (group 1 the mode, 2 the `COPS_PATTERN`
+/// list), for `Lint/CopDirectiveSyntax`, which scans comments with it.
+pub fn directive_regex() -> &'static Regex {
+    &DIRECTIVE_RE
 }
 
 /// `DirectiveComment.before_comment(line)`: the line up to the directive.
