@@ -13,7 +13,8 @@ Project state:
 
 - [`PLAN.md`](PLAN.md): current milestone, open tasks, distance from release
 - [`COPS.md`](COPS.md) / [`cops.json`](cops.json): every cop, default
-  enablement, measured cost, port status
+  enablement, measured cost, port status (generated from each cop's file in
+  `src/cops/`; CI regenerates them on `main`)
 - [`DECISIONS.md`](DECISIONS.md): pinned RuboCop version, speedup target,
   architectural decisions
 - [`DIVERGENCES.md`](DIVERGENCES.md): accepted differences from upstream
@@ -67,6 +68,7 @@ target/release/rubocop-native native --cop Style/StringLiterals --files-from fil
 target/release/rubocop-native bridge --cop @enabled --workers 4 --files-from files.txt
 ruby bench/diff_offenses.rb upstream.json native.json --root DIR
 ruby bench/cop_cost.rb cost.json .          # upstream per-cop cost, run in a repo
-ruby bench/cops_table.rb COST_DIR           # regenerate COPS.md / cops.json
+ruby bench/cops_table.rb [COST_DIR]         # regenerate COPS.md / cops.json
+ruby bench/cops_scaffold.rb [--check]       # one stub file per core cop in src/cops/
 bench/bench_cold.sh                         # upstream cold wall times
 ```

@@ -64,6 +64,12 @@ pub struct Settings {
 }
 
 /// The native-cop hook ([`super::NativeCop`]).
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&MultilineMethodCallIndentation),
+    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses)",
+};
+
 pub struct MultilineMethodCallIndentation;
 
 fn int_param(v: Option<&crate::config::value::Value>) -> Result<Option<i64>, String> {

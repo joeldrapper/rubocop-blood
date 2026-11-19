@@ -96,6 +96,13 @@ impl Config {
     }
 }
 
+/// This cop's entry ([`super::Cop`]).
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&StringLiterals),
+    notes: "spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness",
+};
+
 /// The native-cop hook ([`super::NativeCop`]).
 pub struct StringLiterals;
 
