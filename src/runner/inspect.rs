@@ -236,6 +236,7 @@ fn inspect_source(
         // `--ignore-disable-comments`. Autocorrection is not supported yet
         // (milestone 2), so `autocorrect` stays false.
         fctx.comment_config = cc.as_ref();
+        fctx.ignore_disable_comments = ctx.ignore_disable_comments;
         for name in native {
             let opted_in = cc.as_ref().is_some_and(|c| c.cop_opted_in(name));
             if !config.cop_relevant_file(name, path) {

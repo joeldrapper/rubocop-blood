@@ -116,6 +116,9 @@ pub struct FileContext<'a> {
     /// The file's directives (`processed_source.comment_config`), for cops
     /// that ask whether another cop is enabled at a line.
     pub comment_config: Option<&'a CommentConfig>,
+    /// `--ignore-disable-comments`: upstream's `enabled_line?` is then true
+    /// for every line.
+    pub ignore_disable_comments: bool,
     /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
     /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
     pub autocorrect: bool,
@@ -135,8 +138,21 @@ impl<'a> FileContext<'a> {
             config,
             tokens: std::cell::OnceCell::new(),
             comment_config: None,
+            ignore_disable_comments: false,
             autocorrect: false,
         }
+    }
+
+    /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
+    /// whether no directive disables it there. `add_offense` yields the
+    /// corrector block only on such a line, so a cop whose block has side
+    /// effects (state other offenses read) runs them only when this holds.
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn enabled_line(&self, cop: &str, line0: usize) -> bool {
+        self.ignore_disable_comments
+            || self
+                .comment_config
+                .is_none_or(|cc| cc.cop_enabled_at_line(cop, line0))
     }
 
     /// The file's tokens as upstream's cops see them (Parser gem types and

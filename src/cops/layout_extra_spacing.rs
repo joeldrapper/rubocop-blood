@@ -9,10 +9,10 @@
 //! keyword hashes and hash patterns), `remove_equals_in_def` and
 //! `definition_boundary_lines`.
 //!
-//! Known gap: upstream runs a `ForceEqualSignAlignment` offense's corrector
-//! only when the offense's line is not disabled by a directive, so a disabled
-//! offense does not mark its tokens as corrected (`@corrected`). The native
-//! cop does not see directives and marks them either way.
+//! Upstream runs a `ForceEqualSignAlignment` offense's corrector only when
+//! the offense's line is not disabled by a directive (`enabled_line?`), so a
+//! disabled offense does not mark its tokens as corrected (`@corrected`);
+//! [`FileContext::enabled_line`] gives the same answer here.
 
 use super::FileContext;
 use super::mixins::preceding_following_alignment::{
@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 pub const COP: super::Cop = super::Cop {
     native: Some(&ExtraSpacing),
     status: super::Status::Ported,
-    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). With `ForceEqualSignAlignment`, an offense disabled by a directive still marks its tokens corrected (upstream skips its corrector).",
+    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`).",
     ..super::Cop::BRIDGE
 };
 
@@ -115,7 +115,7 @@ pub fn check(file: &FileContext<'_>, cfg: &Cfg) -> Vec<Offense> {
         return vec![];
     }
     let a = Alignment::new(file);
-    let mut c = Checker::new(file.source, &a, cfg);
+    let mut c = Checker::new(file, &a, cfg);
     let n = a.toks.len();
     for i in 1..n {
         c.check_tokens(i - 1, i);
@@ -129,7 +129,8 @@ struct Profile {
     typed: HashMap<(usize, Kind), (Vec<usize>, Vec<i64>)>,
 }
 
-struct Checker<'a, 'f> {
+struct Checker<'a, 'f, 'c> {
+    file: &'a FileContext<'c>,
     src: &'a crate::source::SourceFile,
     a: &'a Alignment<'f>,
     cfg: &'a Cfg,
@@ -143,8 +144,9 @@ struct Checker<'a, 'f> {
     offenses: Vec<Offense>,
 }
 
-impl<'a, 'f> Checker<'a, 'f> {
-    fn new(src: &'a crate::source::SourceFile, a: &'a Alignment<'f>, cfg: &'a Cfg) -> Self {
+impl<'a, 'f, 'c> Checker<'a, 'f, 'c> {
+    fn new(file: &'a FileContext<'c>, a: &'a Alignment<'f>, cfg: &'a Cfg) -> Self {
+        let src = file.source;
         // `aligned_locations(processed_source.comments.map(&:loc))`.
         let comments: Vec<usize> = a.comment_tokens().collect();
         let mut aligned_comments = HashSet::new();
@@ -163,6 +165,7 @@ impl<'a, 'f> Checker<'a, 'f> {
             tokens_by_line[a.pos(i).line].push(i);
         }
         Checker {
+            file,
             src,
             a,
             cfg,
@@ -225,6 +228,11 @@ impl<'a, 'f> Checker<'a, 'f> {
         }
         let r = self.rng(token);
         if self.seen.contains(&(r.begin, r.end)) {
+            return;
+        }
+        // `add_offense` skips the corrector block on a disabled line.
+        if !self.file.enabled_line(COP_NAME, line - 1) {
+            self.add(r.begin, r.end, MSG_UNALIGNED_ASGN, vec![]);
             return;
         }
         let mut edits = Vec::new();
