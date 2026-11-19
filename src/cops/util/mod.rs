@@ -3,29 +3,14 @@
 //! `AlignmentCorrector`.
 
 pub mod alignment_corrector;
-mod display_width_table;
 
 use crate::source::SourceFile;
 
-/// `Unicode::DisplayWidth.of(text)` (unicode-display_width 3.3.0) as the
-/// sum of each character's width. The gem also folds emoji sequences
-/// (ZWJ sequences, modifiers) into one wide character; those are not
-/// modelled.
+/// `Unicode::DisplayWidth.of(text)` (unicode-display_width 3.3.0), with
+/// emoji sequences folded as `EmojiSupport.recommended` picks for the
+/// environment; shared with the formatters.
 pub fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
-}
-
-fn char_width(c: char) -> usize {
-    let cp = c as u32;
-    if (0x20..0x7F).contains(&cp) {
-        return 1;
-    }
-    let table = display_width_table::NON_ONE;
-    let i = table.partition_point(|&(_, last, _)| last < cp);
-    match table.get(i) {
-        Some(&(first, _, w)) if first <= cp => w as usize,
-        _ => 1,
-    }
+    crate::formatter::display_width::of(text)
 }
 
 /// `Alignment#display_column`: the display width of the line's text before
