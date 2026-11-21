@@ -21,7 +21,7 @@
 //! * `ignore_node(node)` after an offense runs inside the corrector block,
 //!   which upstream only yields when the offense's lines are not disabled by
 //!   a directive; hence `FileContext::comment_config`.
-//! * Corrections are built with a port of Parser's `TreeRewriter` action
+//! * Corrections are built with Parser's `TreeRewriter` action
 //!   tree, so the edit list is `as_replacements` exactly.
 
 use crate::directives::{Comment, CommentConfig};
@@ -1357,234 +1357,40 @@ impl<'pr> Visit<'pr> for HeredocEnds<'_> {
     }
 }
 
-// ---- Parser's TreeRewriter --------------------------------------------------
+// ---- Corrections -------------------------------------------------------------
 
-/// A `Parser::Source::TreeRewriter::Action`.
-#[derive(Clone, Debug, Default)]
-struct Action {
-    b: usize,
-    e: usize,
-    before: Vec<u8>,
-    repl: Option<Vec<u8>>,
-    after: Vec<u8>,
-    children: Vec<Action>,
-}
-
-/// A `ClobberingError` (RuboCop's policies raise on these).
-#[derive(Debug)]
-struct Clobber;
-
-impl Action {
-    fn is_empty(&self) -> bool {
-        self.before.is_empty()
-            && self.after.is_empty()
-            && self.children.is_empty()
-            && self
-                .repl
-                .as_ref()
-                .is_none_or(|r| r.is_empty() && self.b == self.e)
-    }
-
-    fn has_insertions(&self) -> bool {
-        !self.before.is_empty()
-            || !self.after.is_empty()
-            || self.repl.as_ref().is_some_and(|r| !r.is_empty())
-            || self.children.iter().any(Action::has_insertions)
-    }
-
-    fn combine(self, a: Action) -> Result<Action, Clobber> {
-        if a.is_empty() {
-            return Ok(self);
-        }
-        self.do_combine(a)
-    }
-
-    fn do_combine(self, a: Action) -> Result<Action, Clobber> {
-        if a.b == self.b && a.e == self.e {
-            self.merge(a)
-        } else {
-            self.place_in_hierarchy(a)
-        }
-    }
-
-    /// `with(children:)`: a replacement swallows its children.
-    fn with_children(mut self, children: Vec<Action>) -> Result<Action, Clobber> {
-        if self.repl.is_some() {
-            if children.iter().any(Action::has_insertions) {
-                return Err(Clobber);
-            }
-            self.children = vec![];
-        } else {
-            self.children = children;
-        }
-        Ok(self)
-    }
-
-    fn merge(self, a: Action) -> Result<Action, Clobber> {
-        if let (Some(x), Some(y)) = (&self.repl, &a.repl)
-            && x != y
-        {
-            return Err(Clobber);
-        }
-        let mut before = a.before.clone();
-        before.extend_from_slice(&self.before);
-        let mut after = self.after.clone();
-        after.extend_from_slice(&a.after);
-        let merged = Action {
-            b: self.b,
-            e: self.e,
-            before,
-            repl: a.repl.clone().or(self.repl),
-            after,
-            children: vec![],
-        };
-        merged
-            .with_children(self.children)?
-            .combine_children(a.children)
-    }
-
-    fn combine_children(self, kids: Vec<Action>) -> Result<Action, Clobber> {
-        let mut parent = self;
-        for k in kids {
-            parent = parent.place_in_hierarchy(k)?;
-        }
-        Ok(parent)
-    }
-
-    fn place_in_hierarchy(self, a: Action) -> Result<Action, Clobber> {
-        let n = self.children.len();
-        let mut left = (0..n).find(|&i| self.children[i].e > a.b).unwrap_or(n);
-        let start = left.saturating_sub(1);
-        let mut right = (start..n).find(|&i| self.children[i].b >= a.e).unwrap_or(n);
-        let center = right as isize - left as isize;
-        let mut parent = None;
-        let mut contained = false;
-        match center {
-            0 => {}
-            -1 => {
-                left -= 1;
-                right += 1;
-                parent = Some(left);
-            }
-            _ => {
-                let overlap_left = self.children[left].b.cmp(&a.b) as i8;
-                let overlap_right = self.children[right - 1].e.cmp(&a.e) as i8;
-                if center == 1 && overlap_left <= 0 && overlap_right >= 0 {
-                    parent = Some(left);
-                } else {
-                    if overlap_left < 0 || overlap_right > 0 {
-                        // Crossing ranges (`fuse_deletions`); not needed here.
-                        return Err(Clobber);
-                    }
-                    contained = true;
-                }
-            }
-        }
-        let mut children = self.children.clone();
-        let tail = children.split_off(right);
-        let middle = children.split_off(left);
-        let extra = if let Some(_p) = parent {
-            middle.into_iter().next().unwrap().do_combine(a)?
-        } else if contained {
-            let kids = a.children.clone();
-            Action {
-                children: vec![],
-                ..a
-            }
-            .with_children(middle)?
-            .combine_children(kids)?
-        } else {
-            a
-        };
-        children.push(extra);
-        children.extend(tail);
-        let me = Action {
-            children: vec![],
-            ..self
-        };
-        me.with_children(children)
-    }
-
-    fn ordered_replacements(&self, out: &mut Vec<Edit>) {
-        let edit = |b: usize, e: usize, r: &[u8]| Edit {
-            begin: b,
-            end: e,
-            replacement: r.to_vec(),
-            replacement_json: None,
-        };
-        if !self.before.is_empty() {
-            out.push(edit(self.b, self.b, &self.before));
-        }
-        if let Some(r) = &self.repl {
-            out.push(edit(self.b, self.e, r));
-        }
-        for c in &self.children {
-            c.ordered_replacements(out);
-        }
-        if !self.after.is_empty() {
-            out.push(edit(self.e, self.e, &self.after));
-        }
-    }
-}
-
-/// RuboCop's `Corrector` (a `TreeRewriter` with raising policies).
+/// Parser's `TreeRewriter` (shared with `Style/ConditionalAssignment` until
+/// `crate::corrector` lands). A clobbering error leaves no edits.
 struct Rewriter {
-    root: Result<Action, Clobber>,
-    len: usize,
+    inner: super::style_conditional_assignment::tree_rewriter::TreeRewriter,
+    clobbered: bool,
 }
 
 impl Rewriter {
     fn new(len: usize) -> Rewriter {
         Rewriter {
-            root: Ok(Action {
-                e: len,
-                ..Default::default()
-            }),
-            len,
+            inner: super::style_conditional_assignment::tree_rewriter::TreeRewriter::new(len),
+            clobbered: false,
         }
-    }
-
-    fn combine(&mut self, a: Action) {
-        let root = std::mem::replace(&mut self.root, Err(Clobber));
-        self.root = match root {
-            Ok(r) if a.b <= a.e && a.e <= self.len => r.combine(a),
-            _ => Err(Clobber),
-        };
     }
 
     fn insert_before(&mut self, r: (usize, usize), s: &[u8]) {
-        self.combine(Action {
-            b: r.0,
-            e: r.1,
-            before: s.to_vec(),
-            ..Default::default()
-        });
+        self.clobbered |= self.inner.insert_before(r.0, r.1, s).is_err();
     }
 
     fn insert_after(&mut self, r: (usize, usize), s: &[u8]) {
-        self.combine(Action {
-            b: r.0,
-            e: r.1,
-            after: s.to_vec(),
-            ..Default::default()
-        });
+        self.clobbered |= self.inner.insert_after(r.0, r.1, s).is_err();
     }
 
     fn replace(&mut self, r: (usize, usize), s: &[u8]) {
-        self.combine(Action {
-            b: r.0,
-            e: r.1,
-            repl: Some(s.to_vec()),
-            ..Default::default()
-        });
+        self.clobbered |= self.inner.replace(r.0, r.1, s).is_err();
     }
 
     fn edits(self) -> Vec<Edit> {
-        let mut out = vec![];
-        if let Ok(root) = self.root {
-            root.ordered_replacements(&mut out);
+        if self.clobbered {
+            return vec![];
         }
-        out
+        self.inner.edits()
     }
 }
 
