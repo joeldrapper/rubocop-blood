@@ -138,8 +138,9 @@ fn decimal(digits: &[u32]) -> String {
     while mag.len() > 1 && *mag.last().unwrap() == 0 {
         mag.pop();
     }
-    if mag.len() == 1 {
-        return mag[0].to_string();
+    // Prism may give zero as an empty magnitude.
+    if mag.len() <= 1 {
+        return mag.first().copied().unwrap_or(0).to_string();
     }
     let mut out = Vec::new();
     while !(mag.len() == 1 && mag[0] == 0) {
