@@ -38,6 +38,7 @@ use crate::config::value::Regexp;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Location, Node, Visit};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub const COP_NAME: &str = "Naming/VariableName";
@@ -85,6 +86,7 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             cfg: self,
             offenses: vec![],
+            seen: HashSet::new(),
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -94,6 +96,8 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'c> {
     cfg: &'c Cfg,
     offenses: Vec<Offense>,
+    /// Ranges already reported (`Base#add_offense` drops repeats).
+    seen: HashSet<(usize, usize)>,
 }
 
 impl Walker<'_> {
@@ -102,11 +106,7 @@ impl Walker<'_> {
     }
 
     fn add(&mut self, message: String, begin: usize, end: usize) {
-        if self
-            .offenses
-            .iter()
-            .any(|o| o.begin == begin && o.end == end)
-        {
+        if !self.seen.insert((begin, end)) {
             return;
         }
         self.offenses.push(offense(
