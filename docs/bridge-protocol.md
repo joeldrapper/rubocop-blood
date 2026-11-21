@@ -1,6 +1,6 @@
 # Ruby bridge protocol
 
-Status: **v4, not frozen.** Any change to anything on this page bumps the
+Status: **v5, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
@@ -9,6 +9,7 @@ v2 added the config document's `registry` (the run's cop selection and
 options, see [Config document](#config-document)).
 v3 added the `cops` request's `stdin`.
 v4 added the `inspect` response's `crash` (see [Errors](#errors)).
+v5 added the `config` request's `evict`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -71,6 +72,12 @@ refuse a worker whose `protocol` differs from its own.
 replaces it. The payload is the config document (below). Response:
 `{"ok":true,"seq":1,"t":{...}}`. Configs are ~150 KB, so they are sent once
 per worker, never per file.
+
+`evict` (optional) lists config ids the worker drops, with their cop sets,
+before registering this one: `{"op":"config","seq":9,"config":40,"evict":[7],"len":...}`.
+The client keeps each worker to its most recently used configs
+(`RUBOCOP_NATIVE_WORKER_CONFIGS`, default 32), and registers an evicted
+config again if it needs it later.
 
 #### Config document
 
@@ -402,8 +409,8 @@ together: `worker.rb` lives in this repository). Once frozen, additive changes
 - A worker is spawned when a pool thread gets its first file and is kept for
   the run; `--workers N` starts at most N (never more than there are files).
   Files are handed out one at a time from a shared queue.
-- Per worker, `config` and `cops` are sent once; per file only the path, the
-  ids and the bytes.
+- Per worker, `config` and `cops` are sent once (again only after an
+  eviction); per file only the path, the ids and the bytes.
 - What the worker caches per (config, cop set): the `Config` (and its
   per-cop config memo), the cop classes, one set of instances with validated
   config. What it can't cache: instances across files. Like `Team#be_ready`, it
