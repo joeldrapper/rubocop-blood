@@ -104,8 +104,29 @@
 //! it reports a bridge cop's error (the stderr line, the end-of-run summary).
 //! Whatever upstream's callback had added before raising stays added; the
 //! cop stops where upstream's callback stopped. When the exception comes
-//! from a corrector block, ask [`FileContext::offense_enabled`] first:
+//! from a corrector block, ask [`FileContext::enabled_lines`] first:
 //! upstream does not run the block for an offense a directive disables.
+//!
+//! # Directives
+//!
+//! The runner marks offenses on disabled lines itself, so a cop just
+//! reports them. A cop asks about directives only when upstream's behaviour
+//! depends on them, and then through one of three [`FileContext`] methods,
+//! named after what upstream calls:
+//!
+//! - [`FileContext::enabled_lines`]`(cop, begin, end)` is `Base#enabled_lines?`:
+//!   `add_offense` yields the corrector block only when this holds, so a
+//!   block with side effects (`ignore_node`, state that later offenses read,
+//!   an exception) runs them only then.
+//! - [`FileContext::enabled_line`]`(cop, line0)` is `Base#enabled_line?`, for
+//!   cops that call it, or `add_global_offense`-style checks of one line.
+//! - [`FileContext::cop_enabled_at_line`]`(cop, line0)` is
+//!   `processed_source.comment_config.cop_enabled_at_line?`, which some cops
+//!   call directly about another cop. Unlike the two above, it does not
+//!   become true everywhere under `--ignore-disable-comments`.
+//!
+//! Cops that inspect the directives themselves (`Style/DirectiveScope`,
+//! the redundant-directive cops) read [`FileContext::comment_config`].
 //!
 //! # Tokens
 //!
@@ -148,8 +169,11 @@ pub struct FileContext<'a> {
     /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
     /// drained by the runner after each cop.
     pub errors: std::cell::RefCell<Vec<CopError>>,
-    /// The file's directives (`processed_source.comment_config`), for cops
-    /// that ask whether another cop is enabled at a line.
+    /// The file's directives (`processed_source.comment_config`), even with
+    /// `--ignore-disable-comments`. Cops that ask whether a cop is enabled
+    /// use [`Self::enabled_line`], [`Self::enabled_lines`] or
+    /// [`Self::cop_enabled_at_line`]; this is for cops that inspect the
+    /// directives themselves.
     pub comment_config: Option<&'a CommentConfig>,
     /// `--ignore-disable-comments`: upstream's `enabled_line?` is then true
     /// for every line.
@@ -194,16 +218,23 @@ impl<'a> FileContext<'a> {
         }
     }
 
-    /// `Cop::Base#enabled_lines?` for an offense at bytes `begin..end`:
-    /// whether upstream's `add_offense` runs the cop's corrector block (the
-    /// runner marks disabled offenses itself). Only a cop whose corrector
-    /// has side effects upstream (an exception) needs to ask.
-    #[allow(dead_code)]
-    pub fn offense_enabled(&self, cop: &str, begin: usize, end: usize) -> bool {
+    /// Upstream's `Base#enabled_lines?` for an offense of `cop` at bytes
+    /// `begin..end`: whether no directive disables `cop` on any of its lines
+    /// (always true with `--ignore-disable-comments`). See "Directives" in
+    /// the module docs.
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn enabled_lines(&self, cop: &str, begin: usize, end: usize) -> bool {
         self.ignore_disable_comments
             || self
                 .comment_config
                 .is_none_or(|cc| !cc.offense_disabled(cop, begin, end))
+    }
+
+    /// The old name of [`Self::enabled_lines`].
+    #[deprecated(note = "use `enabled_lines`")]
+    #[allow(dead_code)]
+    pub fn offense_enabled(&self, cop: &str, begin: usize, end: usize) -> bool {
+        self.enabled_lines(cop, begin, end)
     }
 
     /// Records an upstream cop error (see the module docs, "Errors").
@@ -213,15 +244,23 @@ impl<'a> FileContext<'a> {
     }
 
     /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
-    /// whether no directive disables it there. `add_offense` yields the
-    /// corrector block only on such a line, so a cop whose block has side
-    /// effects (state other offenses read) runs them only when this holds.
+    /// whether no directive disables it there (always true with
+    /// `--ignore-disable-comments`). See "Directives" in the module docs.
     #[allow(dead_code)] // used by cops as they are ported
     pub fn enabled_line(&self, cop: &str, line0: usize) -> bool {
-        self.ignore_disable_comments
-            || self
-                .comment_config
-                .is_none_or(|cc| cc.cop_enabled_at_line(cop, line0))
+        self.ignore_disable_comments || self.cop_enabled_at_line(cop, line0)
+    }
+
+    /// `processed_source.comment_config.cop_enabled_at_line?` for `cop` at
+    /// the 0-based `line0`, which upstream cops call directly about another
+    /// cop (`IndentationConsistency` about `Layout/IndentationWidth`,
+    /// `StatementModifier` about `Layout/LineLength`). Unlike
+    /// [`Self::enabled_line`] it reads the directives even with
+    /// `--ignore-disable-comments`.
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn cop_enabled_at_line(&self, cop: &str, line0: usize) -> bool {
+        self.comment_config
+            .is_none_or(|cc| cc.cop_enabled_at_line(cop, line0))
     }
 
     /// The file's tokens as upstream's cops see them (Parser gem types and
