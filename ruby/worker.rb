@@ -454,11 +454,17 @@ module RuboCopNativeWorker
       cop_set.options[:stdin] = src if cop_set.options.key?(:stdin)
 
       t0 = RuboCopNativeWorker.now_us
-      ps = processed_source(entry, path, src)
-      install_disabled_ranges(ps, header['disabled'])
-      t1 = RuboCopNativeWorker.now_us
-      cops = cop_set.cops_for(path)
-      report, others_ran = investigate(cops, cop_set, ps, header['others'] == 'skip')
+      begin
+        ps = processed_source(entry, path, src)
+        install_disabled_ranges(ps, header['disabled'])
+        t1 = RuboCopNativeWorker.now_us
+        cops = cop_set.cops_for(path)
+        report, others_ran = investigate(cops, cop_set, ps, header['others'] == 'skip')
+      rescue StandardError, SyntaxError, LoadError => e
+        # Not a cop error (the Commissioner rescues those): upstream's run
+        # ends here, `CLI#run` printing the message and the backtrace.
+        return { 'ok' => false, 'crash' => true, 'error' => crash_data(e) }
+      end
       t2 = RuboCopNativeWorker.now_us
       # rubocop-md reports offenses in the Markdown file's own buffer
       # (`range_for_original`), not in the Ruby it parsed.
@@ -690,6 +696,14 @@ module RuboCopNativeWorker
         'message' => cause.message,
         'backtrace' => Array(cause.backtrace).first(5)
       }
+    end
+
+    # The backtrace as upstream's would start: its frames up to where the
+    # worker called into RuboCop (upstream's go on through Team, Runner and
+    # the CLI).
+    def crash_data(error)
+      frames = Array(error.backtrace).take_while { |f| !f.start_with?(__FILE__) }
+      { 'class' => error.class.name, 'message' => error.message, 'backtrace' => frames }
     end
 
     def error_data(error)
