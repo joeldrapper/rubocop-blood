@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 250 | 0 | 93 | 51 | 394 |
+| true | 249 | 0 | 94 | 51 | 394 |
 | pending | 159 | 0 | 1 | 3 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -183,7 +183,7 @@ Default-enabled first, then by cost.
 | Style/Next | true | safe | 419 | 0.08% | bridge |  |
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
 | Style/For | true | unsafe | 407 | 0.08% | bridge |  |
-| Layout/ArrayAlignment | true | safe | 407 | 0.08% | bridge |  |
+| Layout/ArrayAlignment | true | safe | 407 | 0.08% | ported | 0 diffs incl. edits: spec corpus (g01-g05) and all 10 corpus variants (960 offenses); native autocorrect 0 diffs with -a and -A |
 | Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | bridge |  |
 | Lint/RedundantWithObject | true | unsafe | 396 | 0.07% | verified | spec corpus, 5 repos own + default config (no options); 
             numblock/itblock by target Ruby; -a/-A difftest; 
