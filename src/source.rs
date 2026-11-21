@@ -286,7 +286,13 @@ impl SourceFile {
 
     /// `raw[begin..end]` as UTF-8 (lossy where Ruby could not convert).
     fn decode(&self, begin: usize, end: usize) -> Cow<'_, str> {
-        let bytes = &self.raw[begin..end];
+        self.decode_bytes(&self.raw[begin..end])
+    }
+
+    /// Bytes in the file's source encoding (a string literal's value, say)
+    /// as UTF-8, as Parser's buffer re-encodes them: lossy where Ruby could
+    /// not convert, and as they are (lossily) for UTF-8 and binary sources.
+    pub fn decode_bytes<'b>(&self, bytes: &'b [u8]) -> Cow<'b, str> {
         match self.encoding.kind {
             Kind::Utf8 | Kind::Binary | Kind::NoConverter | Kind::Unsupported => {
                 String::from_utf8_lossy(bytes)
@@ -296,9 +302,9 @@ impl SourceFile {
                     return Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII"));
                 }
                 let mut out = String::with_capacity(bytes.len() * 2);
-                let mut i = begin;
-                while i < end {
-                    match self.encoding.char_at(&self.raw, i) {
+                let mut i = 0;
+                while i < bytes.len() {
+                    match self.encoding.char_at(bytes, i) {
                         Char::Ok { len, cp } => {
                             out.push(cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
                             i += len;

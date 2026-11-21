@@ -30,7 +30,7 @@
 //! * The send's range is `util::send_range` (without the block); the dot
 //!   is `call_operator_loc` (`.`, `&.` or `::`).
 
-use super::util::{block_kind, literal_block, offense, send_range, BlockKind};
+use super::util::{BlockKind, block_kind, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
