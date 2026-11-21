@@ -391,18 +391,23 @@ fn directive_disabled(ctx: &RunCtx, cc: Option<&CommentConfig>, o: &Offense) -> 
 /// An offense whose correction clobbered the cop's own earlier ones:
 /// upstream's `add_offense` raises `ClobberingError`, which the
 /// Commissioner reports as the cop's error (and the offense is lost).
-fn clobbered(ctx: &RunCtx, rep: &mut FileReport, cop: &str, pstr: &str) {
-    let msg = format!("An error occurred while {cop} cop was inspecting {pstr}.");
+fn clobbered(
+    ctx: &RunCtx,
+    rep: &mut FileReport,
+    cop: &str,
+    pstr: &str,
+    at: Option<(usize, usize)>,
+) {
+    // `ErrorWithAnalyzedFileLocation`: the line and column of the node the
+    // cop was visiting, when there was one.
+    let loc = at.map_or(String::new(), |(l, c)| format!(":{l}:{c}"));
+    let msg = format!("An error occurred while {cop} cop was inspecting {pstr}{loc}.");
     rep.stderr.push_str(&ctx.red(&msg));
     rep.stderr
         .push_str("\nTo see the complete backtrace run rubocop -d.\n");
     rep.errors.push(msg);
 }
 
-/// Native cops on one source. With `correcting`, each offense's correction
-/// is merged into its cop's corrector (`Base#attempt_correction`) and the
-/// non-empty ones are added to `corrections`.
-#[allow(clippy::too_many_arguments)]
 /// Whether upstream's parser (Prism, at the config's target version) finds
 /// no syntax errors in `raw`. Only for a plain Ruby file: with a plugin or
 /// required feature loaded, only `.rb` files count, since a plugin may turn
@@ -439,6 +444,10 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
         .is_none()
 }
 
+/// Native cops on one source. With `correcting`, each offense's correction
+/// is merged into its cop's corrector (`Base#attempt_correction`) and the
+/// non-empty ones are added to `corrections`.
+#[allow(clippy::too_many_arguments)]
 fn run_native(
     ctx: &RunCtx,
     plan: &ConfigPlan,
@@ -494,7 +503,8 @@ fn run_native(
                     // `:disabled`: no correction.
                 } else if let Some(oc) = offense_corrector(&o, len).filter(|c| !c.is_empty()) {
                     if cop_corrector.merge(&oc).is_err() {
-                        clobbered(ctx, rep, name, &path.to_string_lossy());
+                        let at = fctx.source.line_index().line_col(o.begin);
+                        clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
                         continue;
                     }
                     o.correctable = true;
@@ -887,7 +897,7 @@ fn pass(
                     if let Some(oc) = offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
                     {
                         if rc.merge(&oc).is_err() {
-                            clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr);
+                            clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr, None);
                             continue;
                         }
                         o.correctable = true;
