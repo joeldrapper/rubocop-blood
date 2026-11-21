@@ -1,12 +1,13 @@
 # Ruby bridge protocol
 
-Status: **v2, not frozen.** Any change to anything on this page bumps the
+Status: **v3, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
 response's `st`, `correctors` and `others` (see [Autocorrect](#autocorrect)).
 v2 added the config document's `registry` (the run's cop selection and
 options, see [Config document](#config-document)).
+v3 added the `cops` request's `stdin`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -50,7 +51,7 @@ both are ~47 µs), so binary is the format.
 Sent once, as soon as RuboCop is loaded. Receiving it is "ready".
 
 ```json
-{"op":"hello","protocol":2,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
+{"op":"hello","protocol":3,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
  "ruby_engine":"ruby","yjit":false,"pid":1234,"boot_us":431000}
 ```
 
@@ -157,6 +158,10 @@ which the cops are instantiated with (`options[:autocorrect]`,
 {"op":"cops","seq":2,"config":1,"set":1,"names":["..."],
  "autocorrect":{"safe":true,"disable_uncorrectable":false}}
 ```
+
+With `--stdin` the set carries `"stdin":true`: the cops get
+`options[:stdin]` (upstream holds the source there; `Lint/ScriptPermission`
+only checks that the key is present).
 
 ### `inspect`: run cops on one file
 

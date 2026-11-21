@@ -563,6 +563,7 @@ fn pass(
     // `--ignore-disable-comments`.
     fctx.comment_config = cc.as_ref();
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
+    fctx.stdin = ctx.stdin.is_some();
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
