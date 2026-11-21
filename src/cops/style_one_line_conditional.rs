@@ -49,6 +49,8 @@
 //!   single-line `if` is corrected first and every `if` inside it then
 //!   yields an empty corrector, so it is reported uncorrectable, as
 //!   upstream does.
+//! * Source fragments in corrections are `node.source`, Parser's buffer
+//!   text: UTF-8 and CRLF-normalised (`SourceFile::buffer_bytes`).
 //! * `IfThenCorrector` indents with `' ' * node.source_range.column`, a
 //!   character column.
 
@@ -142,7 +144,6 @@ pub fn check(
 ) -> Vec<Offense> {
     let mut v = Checker {
         source,
-        src: &source.raw,
         settings,
         enabled,
         tight: HashSet::new(),
@@ -156,7 +157,6 @@ pub fn check(
 
 struct Checker<'a> {
     source: &'a SourceFile,
-    src: &'a [u8],
     settings: Settings,
     enabled: &'a dyn Fn(usize, usize) -> bool,
     /// Conditionals whose Parser parent makes `ternary_correction` wrap the
@@ -288,8 +288,9 @@ impl Checker<'_> {
         }
     }
 
-    fn slice(&self, (b, e): (usize, usize)) -> &[u8] {
-        &self.src[b..e]
+    /// Appends a range's `source` as Parser's buffer holds it (UTF-8, LF).
+    fn push_source(&self, out: &mut Vec<u8>, (b, e): (usize, usize)) {
+        self.source.buffer_bytes(b, e, out);
     }
 
     fn on_normal_if_unless(&mut self, cond: &Cond<'_>, modifier: bool) {
@@ -382,15 +383,15 @@ impl Checker<'_> {
         let Some(node) = node else {
             return b"nil".to_vec();
         };
-        let source = self.slice(range(node));
+        let mut out = Vec::new();
         if requires_parentheses(node) {
-            let mut out = b"(".to_vec();
-            out.extend_from_slice(source);
+            out.push(b'(');
+            self.push_source(&mut out, range(node));
             out.push(b')');
-            out
         } else {
-            source.to_vec()
+            self.push_source(&mut out, range(node));
         }
+        out
     }
 
     /// `IfThenCorrector#replacement`.
@@ -410,12 +411,12 @@ impl Checker<'_> {
         }
         out.extend_from_slice(cond.keyword);
         out.push(b' ');
-        out.extend_from_slice(self.slice(range(&cond.predicate)));
+        self.push_source(&mut out, range(&cond.predicate));
         out.push(b'\n');
         out.extend_from_slice(indentation);
         out.extend_from_slice(&body_indent);
         match body_range(&cond.then) {
-            Some(r) => out.extend_from_slice(self.slice(r)),
+            Some(r) => self.push_source(&mut out, r),
             None => out.extend_from_slice(b"nil"),
         }
         out.push(b'\n');
@@ -433,7 +434,7 @@ impl Checker<'_> {
                 out.extend_from_slice(indentation);
                 out.extend_from_slice(&body_indent);
                 if let Some(r) = body_range(body) {
-                    out.extend_from_slice(self.slice(r));
+                    self.push_source(&mut out, r);
                 }
                 out.push(b'\n');
                 out.extend_from_slice(indentation);
