@@ -2,6 +2,7 @@
 
 pub mod allowed_identifiers;
 pub mod allowed_methods;
+pub mod code_length;
 pub mod configurable_formatting;
 pub mod configurable_naming;
 pub mod configurable_numbering;
