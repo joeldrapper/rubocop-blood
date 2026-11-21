@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 271 | 0 | 87 | 36 | 394 |
+| true | 264 | 0 | 87 | 43 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -168,7 +168,7 @@ Default-enabled first, then by cost.
 | Lint/NestedMethodDefinition | true |  | 454 | 0.08% | bridge |  |
 | Style/ClassAndModuleChildren | true | unsafe | 447 | 0.08% | bridge |  |
 | Style/TrailingCommaInArrayLiteral | true | safe | 445 | 0.08% | bridge |  |
-| Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | bridge |  |
+| Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | verified | spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs |
 | Layout/EmptyLineAfterGuardClause | true | safe | 443 | 0.08% | bridge |  |
 | Style/CommentAnnotation | true | safe | 437 | 0.08% | bridge |  |
 | Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | bridge |  |
@@ -302,7 +302,9 @@ Default-enabled first, then by cost.
 | Style/MutableConstant | true | unsafe | 84 | 0.02% | bridge |  |
 | Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | bridge |  |
 | Style/NestedTernaryOperator | true | safe | 82 | 0.02% | bridge |  |
-| Lint/ScriptPermission | true | safe | 82 | 0.02% | bridge |  |
+| Lint/ScriptPermission | true | safe | 82 | 0.02% | verified | Verified: spec corpus, 5 real repos (own and default config), 
+            CRLF/BOM/lone-CR shebangs, symlinks, owner/group/other bits as root and non-root. 
+            No options. Autocorrect (chmod +x) stays in the bridge. |
 | Style/ModuleFunction | true | unsafe | 82 | 0.02% | bridge |  |
 | Style/MixinUsage | true |  | 77 | 0.01% | bridge |  |
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | bridge |  |
@@ -351,7 +353,7 @@ Default-enabled first, then by cost.
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | bridge |  |
 | Style/MultilineMemoization | true | safe | 23 | 0.00% | bridge |  |
 | Lint/RescueException | true |  | 23 | 0.00% | bridge |  |
-| Lint/SuppressedException | true |  | 22 | 0.00% | bridge |  |
+| Lint/SuppressedException | true |  | 22 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge |
 | Layout/SpaceAfterNot | true | safe | 21 | 0.00% | bridge |  |
 | Layout/EmptyLinesAroundBeginBody | true | safe | 21 | 0.00% | bridge |  |
 | Lint/FormatParameterMismatch | true |  | 20 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), and ~7.6k 
@@ -380,7 +382,8 @@ Default-enabled first, then by cost.
 | Style/ColonMethodDefinition | true | safe | 11 | 0.00% | bridge |  |
 | Gemspec/DuplicatedAssignment | true |  | 11 | 0.00% | bridge |  |
 | Style/GlobalVars | true |  | 10 | 0.00% | bridge |  |
-| Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | bridge |  |
+| Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | verified | 0 diffs: upstream spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), 
+            CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
 | Lint/EmptyEnsure | true | safe | 10 | 0.00% | bridge |  |
 | Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | bridge |  |
 | Lint/MultipleComparison | true | safe | 9 | 0.00% | bridge |  |
@@ -394,7 +397,8 @@ Default-enabled first, then by cost.
 | Style/StderrPuts | true | safe | 6 | 0.00% | bridge |  |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | bridge |  |
 | Security/MarshalLoad | true |  | 5 | 0.00% | bridge |  |
-| Lint/UriEscapeUnescape | true |  | 4 | 0.00% | bridge |  |
+| Lint/UriEscapeUnescape | true |  | 4 | 0.00% | verified | 0 diffs: spec corpus (9), edge cases (op-asgn targets, ::URI, URI::, &., blocks, Foo::URI), 
+            10 real-repo dirs own/default config (0 offenses); no config options, no autocorrect |
 | Style/ClassVars | true |  | 4 | 0.00% | bridge |  |
 | Security/JSONLoad | true | unsafe | 4 | 0.00% | bridge |  |
 | Style/NegatedWhile | true | safe | 3 | 0.00% | bridge |  |
@@ -418,7 +422,7 @@ Default-enabled first, then by cost.
 | Bundler/GemFilename | true |  | 0 | 0.00% | bridge |  |
 | Security/YAMLLoad | true | unsafe | 0 | 0.00% | bridge |  |
 | Bundler/InsecureProtocolSource | true | safe | 0 | 0.00% | bridge |  |
-| Lint/UriRegexp | true | safe | 0 | 0.00% | bridge |  |
+| Lint/UriRegexp | true | safe | 0 | 0.00% | verified | spec corpus, 5 repos (own and default config), TargetRubyVersion 3.3/3.4, -a/-A autocorrect |
 | Lint/FlipFlop | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo dirs (no offenses), 16-case edge file (if/unless/while/until/ternary/!/not/&&/||/and/when, nested, beginless/endless, integer literals); no options, no autocorrect |
 | Lint/RegexpAsCondition | true | safe | 0 | 0.00% | bridge |  |
 | Lint/ShadowedArgument | true |  | 0 | 0.00% | bridge |  |
@@ -427,7 +431,9 @@ Default-enabled first, then by cost.
 | Lint/UnusedBlockArgument | true | safe | 0 | 0.00% | bridge |  |
 | Lint/UnusedMethodArgument | true | safe | 0 | 0.00% | bridge |  |
 | Lint/UselessAssignment | true | safe | 0 | 0.00% | bridge |  |
-| Lint/UselessElseWithoutRescue | true |  | 0 | 0.00% | bridge |  |
+| Lint/UselessElseWithoutRescue | true |  | 0 | 0.00% | verified | native no-op: every source with the offense is rejected by Prism, so the runner 
+            bridges that file whole; 0 diffs: spec corpus (target 2.5), corpus (own and default 
+            config) |
 | Style/BeginBlock | true |  | 0 | 0.00% | bridge |  |
 | Style/EndBlock | true | safe | 0 | 0.00% | bridge |  |
 | Naming/PredicateMethod | pending |  | 4 | 0.00% | bridge |  |
