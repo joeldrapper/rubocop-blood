@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 309 | 0 | 74 | 11 | 394 |
+| true | 305 | 0 | 78 | 11 | 394 |
 | pending | 162 | 0 | 1 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -58,7 +58,7 @@ Default-enabled first, then by cost.
 | Layout/DefEndAlignment | true | safe | 2967 | 0.55% | ported | 0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses) |
 | Layout/SpaceAroundMethodCallOperator | true | safe | 2949 | 0.55% | ported | 0 diffs incl. edits: spec corpus (51 files, 44 offenses), extra edge cases (op-assign, casgn, CRLF, BOM) and all 10 corpus variants (1 offense) |
 | Layout/HashAlignment | true | safe | 2930 | 0.54% | bridge |  |
-| Style/Semicolon | true | safe | 2892 | 0.54% | bridge |  |
+| Style/Semicolon | true | safe | 2892 | 0.54% | ported | Token positions, `begin` nodes, heredoc, range and value-omission corrections and the `return x, a:;` `NoMethodError` verified against upstream on the spec and real-world corpora, with `AllowAsExpressionSeparator` both ways. |
 | Layout/BlockAlignment | true | safe | 2884 | 0.54% | ported | 0 diffs incl. edits: spec corpus (g01-g10, all 3 styles, tabs) and all 10 corpus variants |
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | ported | 0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses) |
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
@@ -86,12 +86,12 @@ Default-enabled first, then by cost.
 | Style/SoleNestedConditional | true | safe | 1808 | 0.34% | bridge |  |
 | Style/IfUnlessModifier | true | safe | 1733 | 0.32% | ported | zero diffs: spec corpus (all 19 config groups) and real-world corpus |
 | Style/LineEndConcatenation | true | unsafe | 1710 | 0.32% | ported | zero diffs: spec corpus and real-world corpus |
-| Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: no offense here, error not reproduced |
+| Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error |
 | Style/CharacterLiteral | true | safe | 1699 | 0.32% | ported | zero diffs: spec corpus and real-world corpus |
-| Style/Documentation | true |  | 1653 | 0.31% | ported | Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge |
+| Style/Documentation | true |  | 1653 | 0.31% | ported | Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error |
 | Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
 | Style/ColonMethodCall | true | safe | 1560 | 0.29% | ported | zero diffs: spec corpus and real-world corpus |
-| Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: no offense here, error not reproduced |
+| Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: same cop error |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
 | Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
@@ -108,12 +108,12 @@ Default-enabled first, then by cost.
 | Naming/FileName | true |  | 1112 | 0.21% | bridge |  |
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
-| Style/HashTransformKeys | true | unsafe | 989 | 0.18% | bridge |  |
+| Style/HashTransformKeys | true | unsafe | 989 | 0.18% | ported | 0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
 | Layout/EndOfLine | true |  | 988 | 0.18% | bridge |  |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | bridge |  |
 | Style/RedundantParentheses | true | safe | 960 | 0.18% | bridge |  |
 | Layout/TrailingWhitespace | true | safe | 933 | 0.17% | bridge |  |
-| Style/TrivialAccessors | true | safe | 927 | 0.17% | bridge |  |
+| Style/TrivialAccessors | true | safe | 927 | 0.17% | ported | zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped |
 | Style/RedundantBegin | true | safe | 921 | 0.17% | bridge |  |
 | Style/SignalException | true | safe | 909 | 0.17% | bridge |  |
 | Layout/SpaceInsideReferenceBrackets | true | safe | 899 | 0.17% | bridge |  |
@@ -145,7 +145,7 @@ Default-enabled first, then by cost.
 | Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | bridge |  |
 | Style/EmptyBlockParameter | true | safe | 620 | 0.12% | bridge |  |
 | Lint/UnifiedInteger | true | safe | 611 | 0.11% | bridge |  |
-| Style/HashTransformValues | true | unsafe | 602 | 0.11% | bridge |  |
+| Style/HashTransformValues | true | unsafe | 602 | 0.11% | ported | shares `hash_transform_method` with Style/HashTransformKeys; 0 diffs (offenses + edits): spec corpus, corpus default/ and src/ runs, scratch configs (Ruby 2.4/2.6/2.7/3.4, Safe/SafeAutoCorrect, AutoCorrect: false) |
 | Style/SymbolArray | true | safe | 583 | 0.11% | bridge |  |
 | Style/SymbolProc | true | unsafe | 563 | 0.10% | bridge |  |
 | Lint/RedundantWithIndex | true | safe | 559 | 0.10% | bridge |  |
