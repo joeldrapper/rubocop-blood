@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 354 | 0 | 37 | 3 | 394 |
+| true | 353 | 0 | 38 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -89,7 +89,7 @@ Default-enabled first, then by cost.
 | Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | bridge |  |
 | Style/CharacterLiteral | true | safe | 1699 | 0.32% | bridge |  |
 | Style/Documentation | true |  | 1653 | 0.31% | bridge |  |
-| Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | bridge |  |
+| Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
 | Style/ColonMethodCall | true | safe | 1560 | 0.29% | bridge |  |
 | Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | bridge |  |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | bridge |  |
