@@ -853,6 +853,23 @@ impl<'pr> Walker<'_, 'pr> {
                     }
                 }
             }
+            Kind::Yield => {
+                if let Some(a) = n.as_yield_node().and_then(|y| y.arguments()) {
+                    out.extend(a.arguments().iter());
+                }
+            }
+            Kind::Super => {
+                if let Some(s) = n.as_super_node() {
+                    if let Some(a) = s.arguments() {
+                        out.extend(a.arguments().iter());
+                    }
+                    if let Some(b) = s.block()
+                        && b.as_block_argument_node().is_some()
+                    {
+                        out.push(b);
+                    }
+                }
+            }
             _ => {}
         }
         out
