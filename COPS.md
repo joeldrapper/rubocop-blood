@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 243 | 0 | 98 | 53 | 394 |
+| true | 240 | 0 | 98 | 56 | 394 |
 | pending | 159 | 0 | 1 | 3 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -169,7 +169,8 @@ Default-enabled first, then by cost.
 | Style/EachForSimpleLoop | true | safe | 477 | 0.09% | ported | zero diffs: spec corpus and real-world corpus |
 | Layout/BlockEndNewline | true | safe | 473 | 0.09% | bridge |  |
 | Style/EmptyLiteral | true | safe | 470 | 0.09% | bridge |  |
-| Lint/NestedMethodDefinition | true |  | 454 | 0.08% | bridge |  |
+| Lint/NestedMethodDefinition | true |  | 454 | 0.08% | verified | Verified on the spec corpus and real repos (own and default config), 
+            with AllowedMethods and AllowedPatterns exercised. |
 | Style/ClassAndModuleChildren | true | unsafe | 447 | 0.08% | bridge |  |
 | Style/TrailingCommaInArrayLiteral | true | safe | 445 | 0.08% | ported | zero diffs (offenses + -a/-A corrections): spec corpus, corpus src/default, 4 styles and adversarial inputs; the put-comma correction is `insert_after(last_item, ',')` |
 | Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | verified | spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs |
@@ -240,7 +241,7 @@ Default-enabled first, then by cost.
 | Lint/ImplicitStringConcatenation | true | safe | 226 | 0.04% | verified | No options. 0 diffs: spec corpus (11 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (0 offenses), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus (54 offenses, 37 files corrected). |
 | Style/MissingRespondToMissing | true |  | 220 | 0.04% | verified | file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge |
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | bridge |  |
-| Lint/NestedPercentLiteral | true |  | 202 | 0.04% | bridge |  |
+| Lint/NestedPercentLiteral | true |  | 202 | 0.04% | verified | spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect |
 | Style/EmptyElse | true | safe | 199 | 0.04% | bridge |  |
 | Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
@@ -344,7 +345,7 @@ Default-enabled first, then by cost.
 | Layout/BeginEndAlignment | true | safe | 35 | 0.01% | bridge |  |
 | Lint/AmbiguousRegexpLiteral | true | safe | 34 | 0.01% | bridge |  |
 | Style/RandomWithOffset | true | safe | 34 | 0.01% | bridge |  |
-| Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | bridge |  |
+| Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config (cop has no options), edge cases (numblock/itblock by target Ruby 3.3/3.4, lambda/define_method, shadow args, **nil, blocks in receivers) |
 | Style/StabbyLambdaParentheses | true | safe | 32 | 0.01% | bridge |  |
 | Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | bridge |  |
 | Lint/IdentityComparison | true | safe | 30 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config, edge-case stress file 
