@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 296 | 0 | 83 | 15 | 394 |
+| true | 292 | 0 | 83 | 19 | 394 |
 | pending | 162 | 0 | 1 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -227,7 +227,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineArrayBraceLayout | true | safe | 232 | 0.04% | bridge |  |
 | Lint/DisjunctiveAssignmentInConstructor | true | unsafe | 230 | 0.04% | bridge |  |
 | Style/DefWithParentheses | true | safe | 228 | 0.04% | bridge |  |
-| Lint/ImplicitStringConcatenation | true | safe | 226 | 0.04% | bridge |  |
+| Lint/ImplicitStringConcatenation | true | safe | 226 | 0.04% | verified | No options. 0 diffs: spec corpus (11 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (0 offenses), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus (54 offenses, 37 files corrected). |
 | Style/MissingRespondToMissing | true |  | 220 | 0.04% | bridge |  |
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | bridge |  |
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | bridge |  |
@@ -347,7 +347,10 @@ Default-enabled first, then by cost.
 | Lint/SuppressedException | true |  | 22 | 0.00% | bridge |  |
 | Layout/SpaceAfterNot | true | safe | 21 | 0.00% | bridge |  |
 | Layout/EmptyLinesAroundBeginBody | true | safe | 21 | 0.00% | bridge |  |
-| Lint/FormatParameterMismatch | true |  | 20 | 0.00% | bridge |  |
+| Lint/FormatParameterMismatch | true |  | 20 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), and ~7.6k 
+            offenses from fuzzed format strings (Ruby 3.3 and 3.4/Prism engine); 
+            no options. Reproduces upstream's NoMethodError (`"..".%` without 
+            arguments) and Array#max ArgumentError (numbered sequences with `%%`). |
 | Layout/SpaceInsideRangeLiteral | true | safe | 20 | 0.00% | bridge |  |
 | Style/WhenThen | true | safe | 19 | 0.00% | bridge |  |
 | Lint/RedundantSplatExpansion | true | safe | 18 | 0.00% | bridge |  |
@@ -362,7 +365,9 @@ Default-enabled first, then by cost.
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | bridge |  |
 | Style/ExponentialNotation | true |  | 12 | 0.00% | bridge |  |
 | Style/Not | true | safe | 11 | 0.00% | bridge |  |
-| Lint/FloatOutOfRange | true |  | 11 | 0.00% | bridge |  |
+| Lint/FloatOutOfRange | true |  | 11 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), stress files under 
+            parser_whitequark and parser_prism (Ruby's Float() digit truncation reproduced, 
+            fuzzed against Ruby 3.3). No options, no autocorrect. |
 | Lint/RescueType | true | safe | 11 | 0.00% | bridge |  |
 | Lint/SendWithMixinArgument | true | safe | 11 | 0.00% | bridge |  |
 | Style/ColonMethodDefinition | true | safe | 11 | 0.00% | bridge |  |
@@ -407,7 +412,7 @@ Default-enabled first, then by cost.
 | Security/YAMLLoad | true | unsafe | 0 | 0.00% | bridge |  |
 | Bundler/InsecureProtocolSource | true | safe | 0 | 0.00% | bridge |  |
 | Lint/UriRegexp | true | safe | 0 | 0.00% | bridge |  |
-| Lint/FlipFlop | true |  | 0 | 0.00% | bridge |  |
+| Lint/FlipFlop | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo dirs (no offenses), 16-case edge file (if/unless/while/until/ternary/!/not/&&/||/and/when, nested, beginless/endless, integer literals); no options, no autocorrect |
 | Lint/RegexpAsCondition | true | safe | 0 | 0.00% | bridge |  |
 | Lint/ShadowedArgument | true |  | 0 | 0.00% | bridge |  |
 | Lint/Syntax | true |  | 0 | 0.00% | bridge |  |
