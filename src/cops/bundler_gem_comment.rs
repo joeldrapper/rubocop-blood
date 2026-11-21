@@ -124,18 +124,48 @@ pub mod gem_declaration {
         line_chunks(content, 0, content.len(), interpolating).len() == 1
     }
 
-    /// The value of a Parser `str` ([`is_parser_str`]): a `StringNode`'s
-    /// unescaped content, or for `__FILE__` the buffer name upstream gives
-    /// Parser, `path` (`processed_source.file_path`).
-    pub fn parser_str_value(node: &Node<'_>, path: &[u8]) -> Option<Vec<u8>> {
+    /// What [`parser_str_value`] needs from the file.
+    #[derive(Clone, Copy)]
+    pub struct StrCtx<'a> {
+        /// `processed_source.file_path`, the value of `__FILE__`.
+        pub path: &'a [u8],
+        pub source: &'a crate::source::SourceFile,
+    }
+
+    /// The value of a Parser `str` ([`is_parser_str`]) as upstream holds it:
+    /// for `__FILE__` the buffer name, `ctx.path`; else the `StringNode`'s
+    /// unescaped content as UTF-8 ([`utf8_value`]).
+    pub fn parser_str_value(node: &Node<'_>, ctx: StrCtx<'_>) -> Option<Vec<u8>> {
         if node.as_source_file_node().is_some() {
-            return Some(path.to_vec());
+            return Some(ctx.path.to_vec());
         }
-        Some(node.as_string_node()?.unescaped().to_vec())
+        Some(utf8_value(ctx.source, &node.as_string_node()?))
+    }
+
+    /// A string literal's value as Parser has it. Parser's buffer re-encodes
+    /// a non-UTF-8 source to UTF-8 before lexing, so literal characters are
+    /// UTF-8 there, while Prism's `unescaped` keeps them in the source
+    /// encoding; a `\u` escape (Prism's forced-UTF-8 flag) is UTF-8 in both.
+    pub fn utf8_value(
+        source: &crate::source::SourceFile,
+        s: &ruby_prism::StringNode<'_>,
+    ) -> Vec<u8> {
+        let v = s.unescaped();
+        let enc = source.encoding();
+        if v.is_ascii()
+            || s.is_forced_utf8_encoding()
+            || enc.is_binary()
+            || enc.name.eq_ignore_ascii_case("UTF-8")
+        {
+            return v.to_vec();
+        }
+        source.decode_bytes(v).into_owned().into_bytes()
     }
 }
 
-use gem_declaration::{is_gem_declaration, is_parser_str, parser_arguments, parser_str_value};
+use gem_declaration::{
+    StrCtx, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+};
 
 pub struct GemComment;
 
@@ -187,7 +217,7 @@ impl Cfg {
     }
 
     /// Everything upstream's `on_send` checks but the comments.
-    fn wants(&self, call: &CallNode<'_>, path: &[u8]) -> bool {
+    fn wants(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> bool {
         let args = parser_arguments(call);
         let name = parser_str_value(&args[0], path).expect("str");
         if self.allowed.iter().any(|a| *a == name) {
@@ -196,7 +226,7 @@ impl Cfg {
         !self.only_for_any || self.checked_options_present(&args, path)
     }
 
-    fn checked_options_present(&self, args: &[Node<'_>], path: &[u8]) -> bool {
+    fn checked_options_present(&self, args: &[Node<'_>], path: StrCtx<'_>) -> bool {
         let version_specified = args.get(1).is_some_and(is_parser_str);
         (self.only(b"version_specifiers") && version_specified)
             || (self.only(b"restrictive_version_specifiers")
@@ -222,7 +252,7 @@ fn restrictive(value: &[u8]) -> bool {
 }
 
 /// `gem_options`: the `sym`/`str` keys of a trailing hash argument.
-fn gem_options<'pr>(args: &[Node<'pr>], path: &[u8]) -> Vec<Vec<u8>> {
+fn gem_options<'pr>(args: &[Node<'pr>], path: StrCtx<'_>) -> Vec<Vec<u8>> {
     let Some(last) = args.last() else {
         return vec![];
     };
@@ -265,7 +295,10 @@ impl super::ConfiguredCop for Cfg {
             nodes: vec![],
             stack: vec![],
             cfg: self,
-            path: file.path.as_os_str().as_encoded_bytes(),
+            path: StrCtx {
+                path: file.path.as_os_str().as_encoded_bytes(),
+                source: file.source,
+            },
             gems: vec![],
         };
         w.visit(&file.parse.node());
@@ -414,8 +447,8 @@ struct Walk<'c> {
     /// Per visited Prism node: its Parser node, if it is one.
     stack: Vec<Option<usize>>,
     cfg: &'c Cfg,
-    /// `processed_source.file_path`, the value of `__FILE__`.
-    path: &'c [u8],
+    /// The file, for string values (`__FILE__`, encoding).
+    path: StrCtx<'c>,
     /// Gem declarations to report unless commented: (node, begin, end).
     gems: Vec<(usize, usize, usize)>,
 }

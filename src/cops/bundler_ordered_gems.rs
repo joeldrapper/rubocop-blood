@@ -199,7 +199,7 @@ pub mod ordered_gem_node {
         matches: impl Fn(&CallNode<'_>) -> bool,
     ) -> Declarations {
         let mut w = Walker {
-            src: &file.source.raw,
+            source: file.source,
             path: file.path.as_os_str().as_encoded_bytes(),
             matches,
             ends: vec![],
@@ -217,7 +217,12 @@ pub mod ordered_gem_node {
     /// Parser does not split into a `dstr` (a literal spanning lines, or a
     /// heredoc whose body is not exactly one line), or `__FILE__` (the
     /// buffer name, `path`).
-    pub fn parser_str(src: &[u8], node: &Node<'_>, path: &[u8]) -> Option<Vec<u8>> {
+    pub fn parser_str(
+        source: &crate::source::SourceFile,
+        node: &Node<'_>,
+        path: &[u8],
+    ) -> Option<Vec<u8>> {
+        let src: &[u8] = &source.raw;
         if node.as_source_file_node().is_some() {
             return Some(path.to_vec());
         }
@@ -241,11 +246,11 @@ pub mod ordered_gem_node {
                 return None;
             }
         }
-        Some(s.unescaped().to_vec())
+        Some(crate::cops::bundler_gem_comment::gem_declaration::utf8_value(source, &s))
     }
 
     struct Walker<'a, F> {
-        src: &'a [u8],
+        source: &'a crate::source::SourceFile,
         path: &'a [u8],
         matches: F,
         ends: Vec<usize>,
@@ -333,7 +338,7 @@ pub mod ordered_gem_node {
                     .map(|a| a.arguments().iter().collect())
                     .unwrap_or_default();
                 if let Some(first) = args.first()
-                    && let Some(name) = parser_str(self.src, first, self.path)
+                    && let Some(name) = parser_str(self.source, first, self.path)
                 {
                     let mut args_end = args
                         .iter()
@@ -509,9 +514,9 @@ pub mod ordered_gem_node {
             return Ok(stripped.to_ascii_lowercase());
         }
         if !file.source.encoding().name.eq_ignore_ascii_case("UTF-8") {
-            // Parser's buffer re-encodes the source to UTF-8 first, so the
-            // name upstream downcases is UTF-8.
-            let s = file.source.decode_bytes(&stripped);
+            // Names are UTF-8 already (`utf8_value`): Parser's buffer
+            // re-encodes the source to UTF-8 first.
+            let s = String::from_utf8_lossy(&stripped);
             return Ok(s
                 .chars()
                 .flat_map(char::to_lowercase)
@@ -587,7 +592,7 @@ pub mod ordered_gem_node {
             if !same_group(previous, current) {
                 continue;
             }
-            let text = |n: &[u8]| file.source.decode_bytes(n).into_owned();
+            let text = |n: &[u8]| String::from_utf8_lossy(n).into_owned();
             let msg = message(&text(&current.name), &text(&previous.name));
             let corrector = correct(file, current, previous, &source_begin);
             offenses.push(Offense {

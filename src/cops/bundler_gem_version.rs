@@ -22,7 +22,7 @@
 //! A `&blk` argument is a Parser argument but matches neither.
 
 use super::bundler_gem_comment::gem_declaration::{
-    is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+    StrCtx, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
 };
 use super::util::{offense, send_range};
 use crate::config::value::Value;
@@ -100,7 +100,7 @@ fn version_specification(value: &[u8]) -> bool {
         })
 }
 
-fn includes_version_specification(args: &[Node<'_>], path: &[u8]) -> bool {
+fn includes_version_specification(args: &[Node<'_>], path: StrCtx<'_>) -> bool {
     args.iter().any(|a| {
         is_parser_str(a) && parser_str_value(a, path).is_some_and(|v| version_specification(&v))
     })
@@ -127,7 +127,7 @@ fn includes_commit_reference(args: &[Node<'_>]) -> bool {
 }
 
 impl Cfg {
-    fn offense(&self, call: &CallNode<'_>, path: &[u8]) -> bool {
+    fn offense(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> bool {
         let args = parser_arguments(call);
         let name = parser_str_value(&args[0], path).expect("str");
         if self.allowed.iter().any(|a| *a == name) {
@@ -141,8 +141,8 @@ impl Cfg {
 
 struct Walk<'c> {
     cfg: &'c Cfg,
-    /// `processed_source.file_path`, the value of `__FILE__`.
-    path: &'c [u8],
+    /// The file, for string values (`__FILE__`, encoding).
+    path: StrCtx<'c>,
     offenses: Vec<Offense>,
 }
 
@@ -172,7 +172,10 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walk {
             cfg: self,
-            path: file.path.as_os_str().as_encoded_bytes(),
+            path: StrCtx {
+                path: file.path.as_os_str().as_encoded_bytes(),
+                source: file.source,
+            },
             offenses: vec![],
         };
         w.visit(&file.parse.node());
