@@ -21,6 +21,9 @@
 #   --cache DIR         upstream output cache (default: <corpus>/upstream-cache)
 #   --out DIR           per-diff details (default: tmp/difftest)
 #   --args "..."        extra rubocop arguments for both sides
+#   --autocorrect a|A   autocorrect (`-a` or `-A`): each side runs in its own
+#                       fresh copy of the repo (at the same path), and the
+#                       files it changed are compared byte for byte
 #   --show N            diffs to print per run (default 10)
 #
 # For every repo variant, upstream runs as
@@ -37,6 +40,8 @@
 # correctable, corrected), per file and in order; the progress output byte
 # for byte. stderr is compared as a set of lines (parallel upstream prints
 # warnings in any order) and reported, but does not count as a diff.
+# With --autocorrect, also every file either side changed, byte for byte
+# (upstream's corrected files are cached with its outputs).
 #
 # Exit status: 0 when nothing differs, 1 otherwise.
 
@@ -71,9 +76,11 @@ OptionParser.new do |o|
   o.on('--cache DIR') { |v| opts[:cache] = v }
   o.on('--out DIR') { |v| opts[:out] = File.expand_path(v) }
   o.on('--args ARGS') { |v| opts[:args] = Shellwords.split(v) }
+  o.on('--autocorrect MODE', %w[a A]) { |v| opts[:autocorrect] = v }
   o.on('--show N', Integer) { |v| opts[:show] = v }
 end.parse!
 opts[:cache] ||= File.join(opts[:corpus], 'upstream-cache')
+opts[:args] = ["-#{opts[:autocorrect]}", *opts[:args]] if opts[:autocorrect]
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
   next if l.start_with?('#') || l.strip.empty?
@@ -133,6 +140,48 @@ def run_cmd(env, cmd, dir)
   [out, err, st.exitstatus, Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0]
 end
 
+# --autocorrect: both sides correct a fresh copy of the repo at this path.
+def work_dir(repo, variant)
+  File.join(Dir.tmpdir, 'rubocop-native-difftest', "#{repo[:name]}-#{variant}")
+end
+
+def fresh_copy(dir, work)
+  FileUtils.rm_rf(work)
+  FileUtils.mkdir_p(File.dirname(work))
+  system('cp', '-a', dir, work, exception: true)
+end
+
+def tree_files(root)
+  Dir.chdir(root) do
+    Dir.glob('**/*', File::FNM_DOTMATCH).reject do |f|
+      f.split('/').include?('.git') || !File.file?(f) || File.symlink?(f)
+    end
+  end
+end
+
+# Files the run changed, created or deleted: { relative path => sha256 or nil }.
+def tree_changes(orig, work)
+  changes = {}
+  (tree_files(orig) | tree_files(work)).each do |f|
+    a = File.join(orig, f)
+    b = File.join(work, f)
+    next if File.exist?(a) && File.exist?(b) && File.size(a) == File.size(b) && File.binread(a) == File.binread(b)
+
+    changes[f] = File.exist?(b) ? Digest::SHA256.file(b).hexdigest : nil
+  end
+  changes
+end
+
+def save_changes(changes, work, into)
+  changes.each_key do |f|
+    next unless File.exist?(File.join(work, f))
+
+    FileUtils.mkdir_p(File.dirname(File.join(into, f)))
+    FileUtils.cp(File.join(work, f), File.join(into, f))
+  end
+  File.write(File.join(File.dirname(into), 'changes.json'), JSON.pretty_generate(changes))
+end
+
 def upstream(opts, repo, variant, dir, env)
   key = Digest::SHA256.hexdigest(
     [repo[:name], variant, repo[:sha], UPSTREAM_VERSION, opts[:args], gem_fingerprint, env].to_json
@@ -147,9 +196,18 @@ def upstream(opts, repo, variant, dir, env)
            '--format', 'json', '--out', File.join(cdir, 'out.json'),
            '-P', '--cache-root', cache_root, *opts[:args]]
     warn "  upstream: #{repo[:name]} (#{variant}) ..."
-    out, err, status, secs = run_cmd(BASE_ENV.merge(env), cmd, dir)
+    run_dir = dir
+    if opts[:autocorrect]
+      run_dir = work_dir(repo, variant)
+      fresh_copy(dir, run_dir)
+    end
+    out, err, status, secs = run_cmd(BASE_ENV.merge(env), cmd, run_dir)
     File.write(File.join(cdir, 'progress.txt'), out)
     File.write(File.join(cdir, 'stderr.txt'), err)
+    if opts[:autocorrect]
+      save_changes(tree_changes(dir, run_dir), run_dir, File.join(cdir, 'corrected'))
+      FileUtils.rm_rf(run_dir)
+    end
     data = { 'status' => status, 'secs' => secs, 'cmd' => cmd }
     File.write(meta, JSON.pretty_generate(data))
     data.merge('dir' => cdir)
@@ -164,10 +222,37 @@ def native(opts, repo, variant, mode, dir, env)
          '--format', 'json', '--out', File.join(ndir, 'out.json'), '-P', *opts[:args]]
   menv = BASE_ENV.merge(env).merge('RUBOCOP_NATIVE_STATS' => '1',
                                    'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil)
-  out, err, status, secs = run_cmd(menv, cmd, dir)
+  run_dir = dir
+  if opts[:autocorrect]
+    run_dir = work_dir(repo, variant)
+    fresh_copy(dir, run_dir)
+  end
+  out, err, status, secs = run_cmd(menv, cmd, run_dir)
   File.write(File.join(ndir, 'progress.txt'), out)
   File.write(File.join(ndir, 'stderr.txt'), err)
+  if opts[:autocorrect]
+    save_changes(tree_changes(dir, run_dir), run_dir, File.join(ndir, 'corrected'))
+    FileUtils.rm_rf(run_dir)
+  end
   { 'status' => status, 'secs' => secs, 'dir' => ndir }
+end
+
+# --autocorrect: the files each side changed, byte for byte.
+def compare_corrections(up, nat)
+  uc = read_json(File.join(up['dir'], 'changes.json'))
+  nc = read_json(File.join(nat['dir'], 'changes.json'))
+  return ["changes.json missing (upstream: #{!uc.nil?}, native: #{!nc.nil?})"] if uc.nil? || nc.nil?
+
+  (uc.keys | nc.keys).sort.filter_map do |f|
+    next if uc[f] == nc[f]
+    next "#{f}: corrected only by upstream" unless nc.key?(f)
+    next "#{f}: corrected only by native" unless uc.key?(f)
+
+    ul = File.binread(File.join(up['dir'], 'corrected', f)).lines rescue []
+    nl = File.binread(File.join(nat['dir'], 'corrected', f)).lines rescue []
+    i = (0...[ul.size, nl.size].max).find { |k| ul[k] != nl[k] }.to_i
+    "#{f}: corrected differently, line #{i + 1}: #{ul[i].inspect} vs #{nl[i].inspect}"
+  end
 end
 
 def read_json(path)
@@ -279,6 +364,12 @@ repos.each do |repo|
       warn "  native (#{mode}): #{repo[:name]} (#{variant}) ..."
       nat = native(opts, repo, variant, mode, dir, env)
       diffs, counts = compare(up, nat)
+      if opts[:autocorrect]
+        cdiffs = compare_corrections(up, nat)
+        counts[:corrected_files] = (read_json(File.join(up['dir'], 'changes.json')) || {}).size
+        counts[:correction_diffs] = cdiffs.size
+        diffs.concat(cdiffs)
+      end
       us = stderr_lines(up['dir'])
       ns = stderr_lines(nat['dir'])
       stderr_note = us == ns ? 'same' : "#{(us - ns).size} only upstream, #{(ns - us).size} only native"
@@ -289,6 +380,7 @@ repos.each do |repo|
       rows << { repo: repo[:name], variant: variant, mode: mode, files: counts[:files], offenses: counts[:offenses],
                 native_offenses: counts[:native_offenses], offense_diffs: counts[:offense_diffs],
                 diffs: diffs.size, status: "#{up['status']}/#{nat['status']}", stderr: stderr_note,
+                corrected_files: counts[:corrected_files], correction_diffs: counts[:correction_diffs],
                 up_secs: up['secs'], nat_secs: nat['secs'] }
       unless diffs.empty?
         puts "#{repo[:name]} (#{variant}, #{mode}): #{diffs.size} diffs, details in #{nat['dir']}/diffs.txt"
@@ -299,11 +391,14 @@ repos.each do |repo|
 end
 
 puts
-puts '| repo | config | mode | files | offenses (upstream) | offenses (native) | offense diffs | all diffs | exit (up/native) | stderr lines | upstream s | native s |'
-puts '|---|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|'
+ac = opts[:autocorrect]
+puts "| repo | config | mode | files | offenses (upstream) | offenses (native) | offense diffs |" \
+     "#{' files corrected | correction diffs |' if ac} all diffs | exit (up/native) | stderr lines | upstream s | native s |"
+puts "|---|---|---|---:|---:|---:|---:|#{'---:|---:|' if ac}---:|---|---|---:|---:|"
 rows.each do |r|
   puts "| #{r[:repo]} | #{r[:variant]} | #{r[:mode]} | #{r[:files]} | #{r[:offenses]} | #{r[:native_offenses]} | " \
-       "#{r[:offense_diffs]} | #{r[:diffs]} | #{r[:status]} | #{r[:stderr]} | " \
+       "#{r[:offense_diffs]} | #{"#{r[:corrected_files]} | #{r[:correction_diffs]} | " if ac}#{r[:diffs]} | " \
+       "#{r[:status]} | #{r[:stderr]} | " \
        "#{format('%.1f', r[:up_secs].to_f)} | #{format('%.1f', r[:nat_secs])} |"
 end
 puts

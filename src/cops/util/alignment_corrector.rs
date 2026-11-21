@@ -177,11 +177,59 @@ pub fn correct(
     tab_indentation: bool,
     ind: Indentation,
 ) -> Vec<Edit> {
+    let taboo: Vec<(usize, usize)> = strings.within(begin, end).collect();
+    correct_with(
+        src,
+        strings,
+        begin,
+        end,
+        column_delta,
+        tab_indentation,
+        ind,
+        taboo,
+    )
+}
+
+/// `AlignmentCorrector.correct` given a source range rather than a node
+/// (`inside_string_ranges` then takes every string of the file,
+/// `source_string_ranges`, not just the node's own).
+pub fn correct_range(
+    src: &[u8],
+    strings: &StringRanges,
+    begin: usize,
+    end: usize,
+    column_delta: i64,
+    tab_indentation: bool,
+    ind: Indentation,
+) -> Vec<Edit> {
+    let taboo: Vec<(usize, usize)> = strings.ranges.iter().map(|r| (r.1, r.2)).collect();
+    correct_with(
+        src,
+        strings,
+        begin,
+        end,
+        column_delta,
+        tab_indentation,
+        ind,
+        taboo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn correct_with(
+    src: &[u8],
+    strings: &StringRanges,
+    begin: usize,
+    end: usize,
+    column_delta: i64,
+    tab_indentation: bool,
+    ind: Indentation,
+    taboo: Vec<(usize, usize)>,
+) -> Vec<Edit> {
     let mut edits = vec![];
     if strings.block_comment_within(begin, end) {
         return edits;
     }
-    let taboo: Vec<(usize, usize)> = strings.within(begin, end).collect();
     let in_taboo = |b: usize, e: usize| taboo.iter().any(|&(tb, te)| b >= tb && e <= te);
     if ind.using_tabs {
         if !tab_indentation {

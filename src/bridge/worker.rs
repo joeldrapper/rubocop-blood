@@ -246,12 +246,18 @@ impl Worker {
         r
     }
 
-    pub fn register_cops(&mut self, config: u64, set: u64, names: &[String]) -> io::Result<Value> {
-        self.request_ok(
-            "cops",
-            json!({"config": config, "set": set, "names": names}),
-            None,
-        )
+    pub fn register_cops(
+        &mut self,
+        config: u64,
+        set: u64,
+        names: &[String],
+        autocorrect: Option<&Value>,
+    ) -> io::Result<Value> {
+        let mut header = json!({"config": config, "set": set, "names": names});
+        if let Some(a) = autocorrect {
+            header["autocorrect"] = a.clone();
+        }
+        self.request_ok("cops", header, None)
     }
 
     pub fn shutdown(mut self) {

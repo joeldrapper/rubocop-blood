@@ -8,6 +8,7 @@ mod bridge;
 mod cli;
 mod config;
 mod cops;
+mod corrector;
 #[allow(dead_code, unused_imports)] // the directive API is wider than the runner uses
 mod directives;
 mod discovery;
@@ -18,6 +19,8 @@ mod source;
 mod spike;
 #[allow(dead_code)] // the token API is wider than the cops ported so far use
 mod tokens;
+#[allow(dead_code)] // used by cops as they are ported
+mod unicode;
 
 fn main() {
     if std::env::var_os("RUBOCOP_NATIVE_SPIKE").is_some_and(|v| v == "1") {

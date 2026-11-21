@@ -47,6 +47,13 @@
 //!   parser rejects for the target Ruby (upstream runs no cop but
 //!   `Lint/Syntax` on those); such files go to the bridge whole.
 //! - Disable comments, `Lint/RedundantCopDisableDirective`, sorting.
+//! - Autocorrect: whether the cop corrects in this run (`-a`/`-A`,
+//!   `AutoCorrect`, `Safe`/`SafeAutoCorrect`, from the cop's
+//!   `support_autocorrect?` recorded in `vendor/rubocop/autocorrect.json`),
+//!   offense status (`[Corrected]`), merging each offense's correction into
+//!   the cop's corrector and the cops' correctors in team order
+//!   (`autocorrect_incompatible_with` included), and the correction loop.
+//!   A cop's `investigate` is the same with and without autocorrect.
 //! - Configuration overrides of the generic keys: `Severity` (as
 //!   `Cop::Base#find_severity`), `AutoCorrect` (`false`/`disabled` makes the
 //!   offense uncorrectable and drops its edits, as `Cop::Base#use_corrector`
@@ -68,12 +75,37 @@
 //! - `begin`/`end`: the offense range as byte offsets into
 //!   `SourceFile::raw` (upstream's character offsets are converted at the
 //!   reporting boundary; CRLF and non-UTF-8 encodings are handled there);
-//! - `correctable: true` and `edits` when upstream's cop yields a corrector
-//!   for the offense (byte ranges into the raw source, non-overlapping);
+//! - `correctable: true` and its correction when upstream's cop yields a
+//!   corrector for the offense: either `edits` (byte ranges into the raw
+//!   source, non-overlapping), when upstream only calls `replace`/`remove`
+//!   on it, or `corrector` (a [`crate::corrector::Corrector`], built with
+//!   the same calls upstream's makes: `insert_before`, `insert_after`,
+//!   `wrap`, `swap`, ...) when it inserts. The difference matters when
+//!   corrections are merged: two insertions at one position combine, while
+//!   two different replacements of one range clobber. Replacement text is
+//!   UTF-8, as upstream's buffer text is. A cop that needs the corrected
+//!   text itself (upstream cops that build a correction and reparse it)
+//!   uses the same type in memory: `Corrector::new(source.raw.len())`, the
+//!   calls (each returns `Err` where upstream raises `ClobberingError` or
+//!   `IndexError`), `merge`, then `rewrite(&source.raw)`. Don't write a
+//!   separate rewriter;
 //! - `global: true` for `add_global_offense` (begin = end = 0).
 //!
 //! A cop drops a second offense at a range it already reported, as
 //! `Cop::Base#add_offense` does (`current_offense_locations`).
+//!
+//! # Errors
+//!
+//! A native cop that reproduces an upstream exception rescued by
+//! `Commissioner` (`with_cop_error_handling`) records it here with
+//! [`FileContext::cop_error`]: the cop name, the line and column upstream
+//! prints (`node.loc.line` / `node.loc.column` of the node whose callback
+//! raised), and the exception's class and message. The runner reports it as
+//! it reports a bridge cop's error (the stderr line, the end-of-run summary).
+//! Whatever upstream's callback had added before raising stays added; the
+//! cop stops where upstream's callback stopped. When the exception comes
+//! from a corrector block, ask [`FileContext::offense_enabled`] first:
+//! upstream does not run the block for an offense a directive disables.
 //!
 //! # Tokens
 //!
@@ -113,6 +145,9 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
+    /// drained by the runner after each cop.
+    pub errors: std::cell::RefCell<Vec<CopError>>,
     /// The file's directives (`processed_source.comment_config`), for cops
     /// that ask whether another cop is enabled at a line.
     pub comment_config: Option<&'a CommentConfig>,
@@ -122,6 +157,21 @@ pub struct FileContext<'a> {
     /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
     /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
     pub autocorrect: bool,
+}
+
+/// An exception upstream's cop raises and `Commissioner` rescues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopError {
+    /// The qualified cop name.
+    pub cop: &'static str,
+    /// 1-based line of the node whose callback raised (`node.loc.line`).
+    pub line: Option<u64>,
+    /// 0-based character column of that node (`node.loc.column`).
+    pub column: Option<u64>,
+    /// The exception's class, e.g. `NoMethodError`.
+    pub class: String,
+    /// The exception's message.
+    pub message: String,
 }
 
 impl<'a> FileContext<'a> {
@@ -137,10 +187,29 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
             autocorrect: false,
         }
+    }
+
+    /// `Cop::Base#enabled_lines?` for an offense at bytes `begin..end`:
+    /// whether upstream's `add_offense` runs the cop's corrector block (the
+    /// runner marks disabled offenses itself). Only a cop whose corrector
+    /// has side effects upstream (an exception) needs to ask.
+    #[allow(dead_code)]
+    pub fn offense_enabled(&self, cop: &str, begin: usize, end: usize) -> bool {
+        self.ignore_disable_comments
+            || self
+                .comment_config
+                .is_none_or(|cc| !cc.offense_disabled(cop, begin, end))
+    }
+
+    /// Records an upstream cop error (see the module docs, "Errors").
+    #[allow(dead_code)] // used by cops that reproduce upstream exceptions
+    pub fn cop_error(&self, error: CopError) {
+        self.errors.borrow_mut().push(error);
     }
 
     /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
@@ -178,6 +247,34 @@ pub trait NativeCop: Send + Sync {
         cop_config: &CopConfig,
         config: &Config,
     ) -> Result<Box<dyn ConfiguredCop>, String>;
+    /// Whether the cop's corrections run natively in `-a`/`-A` runs. Until
+    /// a port says so, a cop that supports autocorrect runs in the bridge
+    /// whenever the run autocorrects (it stays native otherwise): its
+    /// corrections must build the same corrector tree as upstream's
+    /// (`Offense::corrector`, or `edits` where upstream only replaces), and
+    /// flattened edits that rewrite to the same text are not enough, because
+    /// the team's merge decides clobbering on the tree. Return `true` once
+    /// `bench/difftest.rb --autocorrect a` and `--autocorrect A` show 0 diffs
+    /// with the cop native (`RUBOCOP_NATIVE_AUTOCORRECT=Dept/Name,...` or
+    /// `=all` forces native corrections for a trial run).
+    fn native_autocorrect(&self) -> bool {
+        false
+    }
+}
+
+/// Whether `cop` corrects natively in an autocorrecting run
+/// ([`NativeCop::native_autocorrect`], or `RUBOCOP_NATIVE_AUTOCORRECT`).
+pub fn native_autocorrect(cop: &dyn NativeCop) -> bool {
+    static FORCED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let forced = FORCED.get_or_init(|| {
+        std::env::var("RUBOCOP_NATIVE_AUTOCORRECT")
+            .ok()
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+    });
+    cop.native_autocorrect()
+        || forced
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|n| n == "all" || n == cop.name()))
 }
 
 /// A native cop with its configuration read, shared by the runner's threads.
