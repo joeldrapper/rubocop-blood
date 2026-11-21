@@ -9,6 +9,15 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Accepted divergences
 
+- **No Ruby backtrace for a native cop's reproduced error under `-d`.**
+  When a native cop reproduces an upstream exception (`FileContext::cop_error`,
+  e.g. `Layout/EmptyLineBetweenDefs` with no newline after the first def),
+  the error line, summary and exit status match upstream, but `-d` prints
+  the exception without upstream's Ruby backtrace: those frames are
+  upstream's own source paths and line numbers, which the native cop does
+  not run.
+  Signed off by Joel, 2026-11-19 ("Accept the -d gap").
+
 - **No project index.** With `AllCops: UseProjectIndex` and the `rubydex`
   gem installed, upstream builds a project-wide index that changes what
   several Lint cops report. rubocop-native always behaves as upstream does
@@ -16,11 +25,20 @@ Upstream bugs are reproduced, not fixed; they are listed under
   `rubydex`. Accepted for now, until the index-aware Lint cops go native
   (then port the index). Signed off by Joel, 2026-11-19 ("Accept for now").
 
+- **Regexp Unicode tables are 16.0, Ruby 3.3.6's are 15.0.** Regexps from
+  config (`AllowedPatterns`, `Include` regexps, ...) and from upstream cops'
+  source run on Oniguruma 6.9.10 (`src/config/regex.rs`), whose property
+  tables are Unicode 16.0. About 5k code points assigned in Unicode 15.1 and
+  16.0 (e.g. U+0897 ARABIC PEPET, CJK Extension I) match `[[:alpha:]]`,
+  `[[:word:]]`, `\b`, `\p{...}` or case folding there and not in Ruby. No
+  corpus file contains one. Hand-written checks use `src/unicode`, which is
+  generated from Ruby 3.3.6 and matches exactly. The alternative is a
+  vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
+  2026-11-19 ("log it").
+
 ## Proposed (awaiting sign-off)
 
-None. The milestone 1 harness diffs (ranges past the end of the buffer,
-corrections next to directive-disabled offenses, a non-string replacement)
-were fixed or reproduced instead.
+None.
 
 ## Upstream bugs reproduced
 
@@ -54,6 +72,13 @@ were fixed or reproduced instead.
   so `AlignmentCorrector`'s document-comment guard never sees the whole
   comment, and an indenting correction moves `=begin` off column 0 (the
   comment stops being one). The native cop makes the same edits.
+- **Layout/EndAlignment and a UTF-8 BOM on the first line.** The
+  keyword and variable corrections build their indentation from the raw
+  column, which counts the BOM, so they misalign `end` by one and
+  `rubocop -a` stops with an infinite-loop error. Under `start_of_line`,
+  a construct on the first line is compared from byte 0, so a correctly
+  placed `end` is flagged and the message quotes the BOM. The native cop
+  does the same.
 - **Layout/DotPosition leaves a blank line for a lone `&.`.**
   `removed_dot_range` removes the operator's whole line only when the
   stripped line is `'.'`, so moving a `&.` that sits alone on its line

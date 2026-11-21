@@ -12,6 +12,7 @@
 
 use super::protocol::SourceFraming;
 use super::worker::{SpawnOptions, Worker};
+use crate::corrector::{Corrector, Node};
 use crate::offense::{Edit, Offense, Severity};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -34,6 +35,9 @@ pub struct ConfigDoc {
 pub struct CopSet {
     pub id: u64,
     pub names: Arc<Vec<String>>,
+    /// The cops' autocorrect options (`cops` request `autocorrect`), for an
+    /// autocorrecting run.
+    pub autocorrect: Option<Value>,
 }
 
 /// One offense from a worker, with what the corrector needs beyond `Offense`.
@@ -41,8 +45,10 @@ pub struct CopSet {
 pub struct BridgeOffense {
     pub offense: Offense,
     /// Whether the cop considers its correction safe (`None`: no correction).
-    #[allow(dead_code)] // for the corrector (milestone 2)
+    #[allow(dead_code)]
     pub safe: Option<bool>,
+    /// `Offense#status` (autocorrecting cop sets only).
+    pub status: Option<String>,
 }
 
 /// A cop error or warning the worker caught (upstream prints these).
@@ -73,6 +79,20 @@ pub struct FileResult {
     /// prose commented out), when it is not the file itself. Directives
     /// apply to it, as upstream reads them from its comments.
     pub processed: Option<ProcessedRuby>,
+    /// Autocorrecting cop sets: each cop's corrector (non-empty ones), in
+    /// the order the worker ran the cops, with the cop class's
+    /// `autocorrect_incompatible_with`.
+    pub correctors: Vec<CopCorrector>,
+    /// Autocorrecting cop sets: whether the non-correcting cops ran.
+    pub others_ran: bool,
+}
+
+/// One cop's corrector from a worker.
+#[derive(Debug)]
+pub struct CopCorrector {
+    pub cop: String,
+    pub corrector: Corrector,
+    pub incompatible: Vec<String>,
 }
 
 /// `ProcessedSource#buffer.source` and `#comments` of a preprocessed file,
@@ -259,6 +279,8 @@ impl Pool {
     /// Runs `cops` (under `config`) on one file's source. `disabled` is the
     /// file's disabled line ranges as the protocol's `disabled` field
     /// (docs/bridge-protocol.md); `None` leaves every line enabled.
+    /// `skip_others` (autocorrecting cop sets): the client's native cops
+    /// corrected something, so the non-correcting cops need not run.
     pub fn inspect(
         &self,
         path: &Path,
@@ -266,9 +288,10 @@ impl Pool {
         config: &ConfigDoc,
         cops: &CopSet,
         disabled: Option<Value>,
+        skip_others: bool,
     ) -> FileResult {
         let t0 = Instant::now();
-        let r = self.inspect_inner(path, src, config, cops, disabled);
+        let r = self.inspect_inner(path, src, config, cops, disabled, skip_others);
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         self.stats
             .busy_us
@@ -283,6 +306,7 @@ impl Pool {
         config: &ConfigDoc,
         cops: &CopSet,
         disabled: Option<Value>,
+        skip_others: bool,
     ) -> FileResult {
         let mut slot = match self.checkout() {
             Ok(s) => s,
@@ -295,7 +319,12 @@ impl Pool {
                 slot.configs.insert(config.id);
             }
             if !slot.sets.contains(&(config.id, cops.id)) {
-                let r = slot.worker.register_cops(config.id, cops.id, &cops.names)?;
+                let r = slot.worker.register_cops(
+                    config.id,
+                    cops.id,
+                    &cops.names,
+                    cops.autocorrect.as_ref(),
+                )?;
                 if let Some(u) = r["unknown"].as_array() {
                     result.unknown_cops = u
                         .iter()
@@ -309,6 +338,9 @@ impl Pool {
                 json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id});
             if let Some(d) = disabled {
                 header["disabled"] = d;
+            }
+            if skip_others {
+                header["others"] = json!("skip");
             }
             slot.worker.request("inspect", header, Some(src))
         })();
@@ -339,6 +371,24 @@ impl Pool {
             result.diagnostics = list.iter().map(diagnostic).collect();
         }
         result.valid = resp["valid"].as_bool();
+        result.others_ran = resp["others"] == true;
+        if let Some(list) = resp["correctors"].as_array() {
+            result.correctors = list
+                .iter()
+                .map(|c| CopCorrector {
+                    cop: c["cop"].as_str().unwrap_or("").to_string(),
+                    corrector: Corrector::from_nodes(src.len(), &nodes(&c["nodes"])),
+                    incompatible: c["incompatible"]
+                        .as_array()
+                        .map(|l| {
+                            l.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect();
+        }
         let p = &resp["processed"];
         if let Some(source) = p["source"].as_str() {
             let u = |v: &Value| v.as_u64().unwrap_or(0) as usize;
@@ -386,6 +436,7 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
         .unwrap_or_default();
     BridgeOffense {
         safe: o["safe"].as_bool(),
+        status: o["st"].as_str().map(String::from),
         offense: Offense {
             cop_name: o["cop"].as_str().unwrap_or("").to_string(),
             severity: o["sev"]
@@ -402,6 +453,31 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
             ..Offense::default()
         },
     }
+}
+
+/// Action trees (`[begin, end, insert_before, replacement, insert_after,
+/// children?]`, text as a string or `{"b64": ...}`).
+fn nodes(v: &Value) -> Vec<Node> {
+    let text = |t: &Value| -> Vec<u8> {
+        if let Some(b) = t["b64"].as_str().and_then(base64_decode) {
+            return b;
+        }
+        t.as_str().unwrap_or("").as_bytes().to_vec()
+    };
+    v.as_array()
+        .map(|list| {
+            list.iter()
+                .map(|n| Node {
+                    begin: n[0].as_u64().unwrap_or(0) as usize,
+                    end: n[1].as_u64().unwrap_or(0) as usize,
+                    insert_before: text(&n[2]),
+                    replacement: (!n[3].is_null()).then(|| text(&n[3])),
+                    insert_after: text(&n[4]),
+                    children: nodes(&n[5]),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// An edit's replacement bytes: the worker sends text as element 2, and for

@@ -169,7 +169,9 @@ impl super::ConfiguredCop for Configured {
             &file.parse.node(),
             &comments,
             self,
-            file.comment_config,
+            // `enabled_line?` is true everywhere with --ignore-disable-comments.
+            file.comment_config
+                .filter(|_| !file.ignore_disable_comments),
             file.config.target_ruby_version() >= 3.4,
         )
     }

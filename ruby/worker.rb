@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# rubocop-native bridge worker. Protocol v0: a spike, NOT FROZEN; see
+# rubocop-native bridge worker. Protocol v1, NOT FROZEN; see
 # docs/bridge-protocol.md for the wire format.
 #
 #   ruby ruby/worker.rb
@@ -40,12 +40,13 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 0
+  PROTOCOL_VERSION = 1
 
   # Options every cop instance gets. Disable comments come from the client
-  # (`disabled` in the inspect request), cop names are added by the client's
-  # formatters, and autocorrect is off: corrections come back as data
-  # (`Offense#corrections`) regardless.
+  # (`disabled` in the inspect request) and cop names are added by the
+  # client's formatters. Autocorrect is off unless the cop set asks for it
+  # (`cops` with `autocorrect`); either way corrections only come back as
+  # data (`Offense#corrections`, and each cop's corrector), never applied.
   COP_OPTIONS = {
     ignore_disable_comments: false,
     display_cop_names: false,
@@ -153,14 +154,14 @@ module RuboCopNativeWorker
 
     def cop_set(id) = @cop_sets.fetch(id) { raise ProtocolError, "unknown cop set #{id}" }
 
-    def register_cop_set(id, names)
+    def register_cop_set(id, names, autocorrect = nil)
       unknown = []
       classes = names.filter_map do |name|
         klass = RuboCop::Cop::Registry.global.find_by_cop_name(name)
         unknown << name unless klass
         klass
       end
-      @cop_sets[id] = CopSet.new(classes, @config)
+      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect))
       unknown
     end
 
@@ -203,15 +204,31 @@ module RuboCopNativeWorker
   # files: a cop that does not `support_multiple_source?` (all core cops)
   # comes back as a fresh instance, so per-file state never leaks.
   class CopSet
-    def initialize(classes, config)
+    # The cops' options for an autocorrecting run (`cops` with
+    # `autocorrect`), as `Options` derives them from `-a`/`-A`/`-x` and
+    # `--disable-uncorrectable`.
+    def self.options_for(autocorrect)
+      options = COP_OPTIONS.dup
+      return options unless autocorrect
+
+      options[:autocorrect] = true
+      options[:safe_autocorrect] = true if autocorrect['safe']
+      options[:autocorrect_all] = true unless autocorrect['safe']
+      options[:disable_uncorrectable] = true if autocorrect['disable_uncorrectable']
+      options
+    end
+
+    def initialize(classes, config, options = COP_OPTIONS.dup)
       @config = config
-      @options = COP_OPTIONS.dup
+      @options = options
       @cops = classes.map { |klass| klass.new(config, @options) }
       @cops.each { |cop| cop.validate_config if cop.respond_to?(:validate_config) }
       @used = false
     end
 
     attr_reader :options
+
+    def autocorrect? = @options[:autocorrect]
 
     def size = @cops.size
 
@@ -375,7 +392,8 @@ module RuboCopNativeWorker
 
     def register_cops(header)
       t0 = RuboCopNativeWorker.now_us
-      unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'))
+      unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'),
+                                                      header['autocorrect'])
       { 'ok' => true, 'unknown' => unknown, 't' => { 'cops_us' => RuboCopNativeWorker.now_us - t0 } }
     end
 
@@ -410,16 +428,15 @@ module RuboCopNativeWorker
       install_disabled_ranges(ps, header['disabled'])
       t1 = RuboCopNativeWorker.now_us
       cops = cop_set.cops_for(path)
-      forces = RuboCop::Cop::Team.forces_for(cops)
-      report = RuboCop::Cop::Commissioner.new(cops, forces, cop_set.options).investigate(ps)
+      report, others_ran = investigate(cops, cop_set, ps, header['others'] == 'skip')
       t2 = RuboCopNativeWorker.now_us
       # rubocop-md reports offenses in the Markdown file's own buffer
       # (`range_for_original`), not in the Ruby it parsed.
       document = ps.markdown_document if ps.respond_to?(:markdown_document)
       map = OffsetMap.for(src, document ? document.buffer : ps.buffer)
-      offenses = report.offenses.map { |o| offense_data(o, map) }
+      status = cop_set.autocorrect?
+      offenses = report.offenses.map { |o| offense_data(o, map, status) }
       errors = report.errors.map { |e| cop_error_data(e) }
-      t3 = RuboCopNativeWorker.now_us
       response = {
         'ok' => true,
         'offenses' => offenses,
@@ -427,11 +444,85 @@ module RuboCopNativeWorker
         # Upstream runs no other cop on a file with invalid syntax (for the
         # target Ruby, with the target's parser), so the client drops its
         # native cops' offenses for it.
-        'valid' => ps.valid_syntax?,
-        't' => { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
+        'valid' => ps.valid_syntax?
       }
+      if cop_set.autocorrect?
+        response['correctors'] = correctors_data(report, map)
+        response['others'] = others_ran
+      end
+      t3 = RuboCopNativeWorker.now_us
+      response['t'] = { 'parse_us' => t1 - t0, 'cops_us' => t2 - t1, 'convert_us' => t3 - t2, 'ran' => cops.size }
       response['processed'] = processed_ruby(ps) if document
       response
+    end
+
+    # `Team#investigate_with_corrector`: with autocorrect, the correcting
+    # cops run first, and the others only when none of them corrected
+    # anything (another iteration follows otherwise) and the client did not
+    # correct anything with its native cops (`others: "skip"`; ignored for a
+    # file with invalid syntax, whose native corrections the client drops).
+    # Without autocorrect no cop is correcting, so this is one pass of all.
+    def investigate(cops, cop_set, ps, skip_others)
+      correcting, others = cops.partition do |cop|
+        cop.autocorrect? || cop.skipped_unsafe_correction_with_disable_uncorrectable?
+      end
+      report = if correcting.empty?
+                 RuboCop::Cop::Commissioner::InvestigationReport.new(ps, [], [])
+               else
+                 commissioner(correcting, cop_set).investigate(ps)
+               end
+      corrected = cop_set.autocorrect? && !ps.parser_error &&
+                  report.cop_reports.any? { |r| r.corrector && !r.corrector.empty? }
+      return [report, false] if corrected || (skip_others && ps.valid_syntax?)
+
+      rest = commissioner(others, cop_set).investigate(ps)
+      [report.merge(rest), true]
+    end
+
+    def commissioner(cops, cop_set)
+      RuboCop::Cop::Commissioner.new(cops, RuboCop::Cop::Team.forces_for(cops), cop_set.options)
+    end
+
+    # Each cop's corrector (`Base#current_corrector`, the merge of its
+    # offenses' corrections), in the Commissioner's order, as action trees:
+    # the client merges them with its native cops' in team order
+    # (`Team#collate_corrections`), so it needs the trees, not their
+    # flattened replacements.
+    def correctors_data(report, map)
+      return [] if ps_parser_error?(report)
+
+      report.cop_reports.filter_map do |r|
+        next if r.corrector.nil? || r.corrector.empty?
+
+        root = r.corrector.instance_variable_get(:@action_root)
+        data = { 'cop' => r.cop.cop_name, 'nodes' => children_of(root).map { |a| action_data(a, map) } }
+        incompatible = r.cop.class.autocorrect_incompatible_with.map(&:cop_name)
+        data['incompatible'] = incompatible unless incompatible.empty?
+        data
+      end
+    end
+
+    def ps_parser_error?(report) = report.processed_source&.parser_error
+
+    def children_of(action) = action.instance_variable_get(:@children)
+
+    # `[begin, end, insert_before, replacement, insert_after, children]`, in
+    # byte offsets; `replacement` is null for none, `children` is left out
+    # when there are none. Text that is not valid UTF-8 is `{"b64": ...}`;
+    # a replacement that is not a String (a cop bug) is sent as Parser
+    # would write it (`[replacement].join`).
+    def action_data(action, map)
+      range = action.range
+      data = [map.byte(range.begin_pos), map.byte(range.end_pos), text_data(action.insert_before),
+              action.replacement.nil? ? nil : text_data(action.replacement), text_data(action.insert_after)]
+      children = children_of(action)
+      data << children.map { |c| action_data(c, map) } unless children.empty?
+      data
+    end
+
+    def text_data(text)
+      text = [text].join unless text.is_a?(String)
+      utf8?(text) ? text : { 'b64' => Base64.strict_encode64(text.b) }
     end
 
     # Answers `CommentConfig#cop_enabled_at_lines?` (and so
@@ -479,7 +570,7 @@ module RuboCopNativeWorker
       { 'source' => source, 'comments' => comments }
     end
 
-    def offense_data(offense, map)
+    def offense_data(offense, map, status)
       loc = offense.location
       data = {
         'cop' => offense.cop_name,
@@ -489,6 +580,9 @@ module RuboCopNativeWorker
         'e' => map.byte(loc.end_pos),
         'correctable' => offense.correctable?
       }
+      # `Offense#status` (`corrected`, `corrected_with_todo`, `uncorrected`,
+      # `unsupported`, `disabled`), for autocorrecting cop sets.
+      data['st'] = offense.status.to_s if status
       # `add_global_offense`: no location (formatters print no source line).
       data['global'] = true if loc.equal?(RuboCop::Cop::Offense::NO_LOCATION)
       unless offense.corrections.empty?

@@ -37,7 +37,7 @@ mod tests;
 
 pub use comment_config::{CommentConfig, DirRef, DirectiveRange, NEG_INF, POS_INF};
 pub use comments::{Comment, comments};
-pub use directive::{DirectiveComment, Mode, before_comment};
+pub use directive::{DirectiveComment, MODES, Mode, before_comment, directive_regex};
 pub use names::{
     AmbiguousCopName, Badge, find_similar_name, find_similar_names, qualified_cop_name,
     similar_cop_name,
