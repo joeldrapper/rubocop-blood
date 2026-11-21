@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 283 | 0 | 84 | 27 | 394 |
+| true | 282 | 0 | 84 | 28 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -139,7 +139,7 @@ Default-enabled first, then by cost.
 | Metrics/ModuleLength | true |  | 651 | 0.12% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
 | Lint/UnreachableLoop | true |  | 635 | 0.12% | bridge |  |
 | Style/SafeNavigation | true | unsafe | 634 | 0.12% | bridge |  |
-| Layout/RescueEnsureAlignment | true | safe | 632 | 0.12% | bridge |  |
+| Layout/RescueEnsureAlignment | true | safe | 632 | 0.12% | verified | 0 diffs incl. edits: spec corpus (g01-g16, 56 offenses), all 10 corpus variants (56), BeginEndAlignment begin/disabled and IndentationStyle tabs variants on 3 repos, CRLF/BOM/tabs/heredoc/setter/access-modifier edge cases; difftest -a/-A 0 diffs |
 | Layout/HeredocIndentation | true | safe | 627 | 0.12% | bridge |  |
 | Layout/ClosingHeredocIndentation | true | safe | 626 | 0.12% | bridge |  |
 | Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | ported | 0 diffs: spec corpus, corpus (own/default config) |
