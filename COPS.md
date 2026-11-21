@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 240 | 0 | 98 | 56 | 394 |
-| pending | 159 | 0 | 1 | 3 | 163 |
+| pending | 157 | 0 | 1 | 5 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
 ## All cops
@@ -486,8 +486,14 @@ Default-enabled first, then by cost.
             TargetRubyVersion 2.7, 3.3 (prism and whitequark), 3.4; `it` stress files at 
             2.7, 3.2, 3.3 (both engines), 3.4, 4.0. Reparses with Prism's 3.3 syntax when 
             the tree has an `it` local. |
-| Lint/LambdaWithoutLiteralBlock | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/LiteralAssignmentInCondition | pending |  | 0 | 0.00% | bridge |  |
+| Lint/LambdaWithoutLiteralBlock | pending | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 real repos (own and default config), 
+            -a/-A autocorrect on rails/mastodon/discourse and the spec corpus. 
+            No options. |
+| Lint/LiteralAssignmentInCondition | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src/default repos (also with an Enabled: true 
+            config), and stress cases (multi-line strings/heredocs as dstr, 
+            `- 1` under parser_whitequark, kwsplat hashes, in-guards, while_post, 
+            block/def/lambda bodies, send/super == body quirk). No options; 
+            no autocorrect. |
 | Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/NameTypo | pending |  | 0 | 0.00% | bridge |  |
