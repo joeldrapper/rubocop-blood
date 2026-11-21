@@ -116,6 +116,10 @@ impl super::NativeCop for PercentLiteralDelimiters {
             own.get("PreferredDelimiters"),
         )?))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {
