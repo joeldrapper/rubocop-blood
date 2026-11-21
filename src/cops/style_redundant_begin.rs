@@ -121,7 +121,7 @@ impl super::NativeCop for RedundantBegin {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let enabled = |b, e| file.offense_enabled(COP_NAME, b, e);
+        let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
         let (offenses, errors) = check(file.source, &file.parse.node(), self, &enabled);
         let idx = file.source.line_index();
         for at in errors {
