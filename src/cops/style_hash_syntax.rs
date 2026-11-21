@@ -21,6 +21,7 @@
 
 use crate::config::regex;
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{AssocNode, Node, NodeList, Visit};
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -185,14 +186,15 @@ impl super::NativeCop for HashSyntax {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self)
+        check(file.source, &file.parse.node(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
-        src,
+        source,
+        src: &source.raw,
         cfg,
         stack: vec![],
         offenses: vec![],
@@ -318,6 +320,7 @@ fn else_present(n: Option<Node<'_>>) -> bool {
 }
 
 struct Checker<'pr, 'a> {
+    source: &'a SourceFile,
     src: &'a [u8],
     cfg: &'a Config,
     /// Prism ancestors of the node being visited (and the node itself).
@@ -353,6 +356,18 @@ impl<'pr> Checker<'pr, '_> {
 
     fn text(&self, b: usize, e: usize) -> &[u8] {
         &self.src[b..e]
+    }
+
+    /// `src[b..e]` as Parser's buffer holds it (UTF-8, CRLF as LF): what
+    /// upstream copies into a correction.
+    fn buffer(&self, b: usize, e: usize) -> Vec<u8> {
+        let mut out = vec![];
+        self.source.buffer_bytes(b, e, &mut out);
+        out
+    }
+
+    fn key_buffer(&self, p: &Pair<'_>) -> Vec<u8> {
+        self.buffer(p.key_begin, p.key_end)
     }
 
     // ---- pairs ----
@@ -463,7 +478,7 @@ impl<'pr> Checker<'pr, '_> {
         if p.key == KeyKind::Other {
             return false;
         }
-        let src = String::from_utf8_lossy(self.key_src(p));
+        let src = self.source.text(p.key_begin, p.key_end);
         let name = src.strip_prefix(':').unwrap_or(&src);
         if self.cfg.prefer_hash_rockets_for_non_alnum_ending_symbols
             && re(&ALNUM_END, r#"[\p{Alnum}"']\z"#, 0).find(name).is_none()
@@ -582,8 +597,7 @@ impl<'pr> Checker<'pr, '_> {
         } else {
             ""
         };
-        let source = normalize_newlines(self.text(begin, end));
-        let source = String::from_utf8_lossy(&source).into_owned();
+        let source = String::from_utf8_lossy(&self.buffer(begin, end)).into_owned();
         let replaced = match re(&RUBY19_SUB, r"^:(.*\S)\s*=>\s*$", 0).captures(&source) {
             Some(caps) => {
                 let (s, e) = caps.pos(0).unwrap();
@@ -614,13 +628,13 @@ impl<'pr> Checker<'pr, '_> {
     }
 
     fn autocorrect_hash_rockets(&self, p: &Pair<'pr>) -> Vec<Edit> {
-        let key = self.key_src(p);
+        let key = self.key_buffer(p);
         let mut text = Vec::with_capacity(key.len() * 2 + 5);
         text.push(b':');
-        text.extend_from_slice(key);
+        text.extend_from_slice(&key);
         text.extend_from_slice(if p.rocket { b": " } else { b" => " });
         if p.omission {
-            text.extend_from_slice(key);
+            text.extend_from_slice(&key);
         }
         let op_begin = self.skip_space_left(p.op_begin, !p.omission);
         let op_end = self.skip_space_right(p.op_end, !p.omission);
@@ -740,16 +754,17 @@ impl<'pr> Checker<'pr, '_> {
         {
             return;
         }
-        let key = self.key_src(p).to_vec();
         let (message, replacement) = if sh == Shorthand::Always {
-            if p.omission || self.require_hash_value(&key, p, hash) {
+            if p.omission || self.require_hash_value(self.key_src(p), p, hash) {
                 return;
             }
+            let key = self.key_buffer(p);
             (OMIT_HASH_VALUE_MSG, [&key[..], b":"].concat())
         } else {
             if !p.omission || self.keyword_value(p) {
                 return;
             }
+            let key = self.key_buffer(p);
             (
                 EXPLICIT_HASH_VALUE_MSG,
                 [&key[..], b": ", &key[..]].concat(),
@@ -791,7 +806,7 @@ impl<'pr> Checker<'pr, '_> {
                     if groups[i] != Breakdown::Omitted || self.keyword_value(p) {
                         continue;
                     }
-                    let key = self.key_src(p).to_vec();
+                    let key = self.key_buffer(p);
                     let repl = [&key[..], b": ", &key[..]].concat();
                     self.register_offense(p, pairs, hash, DO_NOT_MIX_EXPLICIT_VALUE_MSG, repl);
                 }
@@ -800,7 +815,7 @@ impl<'pr> Checker<'pr, '_> {
                     if groups[i] != Breakdown::Omittable {
                         continue;
                     }
-                    let repl = [self.key_src(p), b":"].concat();
+                    let repl = [&self.key_buffer(p)[..], b":"].concat();
                     self.register_offense(p, pairs, hash, DO_NOT_MIX_OMIT_VALUE_MSG, repl);
                 }
             }
@@ -816,7 +831,7 @@ impl<'pr> Checker<'pr, '_> {
                 if groups[i] != Breakdown::Omittable {
                     continue;
                 }
-                let repl = [self.key_src(p), b":"].concat();
+                let repl = [&self.key_buffer(p)[..], b":"].concat();
                 self.register_offense(p, pairs, hash, OMIT_HASH_VALUE_MSG, repl);
             }
         }
@@ -1436,21 +1451,6 @@ fn insertion_range(begin: usize, end: usize, text: &str) -> Edit {
     }
 }
 
-/// Parser's buffer source has `\r\n` turned into `\n`.
-fn normalize_newlines(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] == b'\r' && s.get(i + 1) == Some(&b'\n') {
-            i += 1;
-            continue;
-        }
-        out.push(s[i]);
-        i += 1;
-    }
-    out
-}
-
 impl<'pr> Visit<'pr> for Checker<'pr, '_> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.stack.push(node);
@@ -1566,7 +1566,9 @@ mod tests {
     fn run(src: &str, cfg: &Config) -> Vec<(usize, usize, String, Vec<(usize, usize, String)>)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(src.as_bytes(), &result.node(), cfg);
+        let file =
+            SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), src.as_bytes().to_vec());
+        let mut offs = check(&file, &result.node(), cfg);
         crate::offense::sort(&mut offs);
         offs.into_iter()
             .map(|o| {

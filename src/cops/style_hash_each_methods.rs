@@ -23,6 +23,7 @@
 //! unused when none of its `arg`/`restarg` names are read.
 
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
 use std::collections::HashSet;
 
@@ -97,14 +98,15 @@ impl Default for Config {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self)
+        check(file.source, &file.parse.node(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
-        src,
+        source,
+        src: &source.raw,
         cfg,
         offenses: vec![],
         seen: HashSet::new(),
@@ -114,6 +116,7 @@ pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
 }
 
 struct Checker<'a> {
+    source: &'a SourceFile,
     src: &'a [u8],
     cfg: &'a Config,
     offenses: Vec<Offense>,
@@ -324,10 +327,13 @@ impl<'a> Checker<'a> {
         let (Some(keys_sel), Some(each_sel)) = (keys.message_loc(), each.message_loc()) else {
             return false;
         };
-        let current = self.slice((keys_sel.start() as usize, send_end(each)));
-        let message = format_message(method, current);
-        // correct_key_value_each
-        let mut replacement = self.slice(range(&parent_receiver)).to_vec();
+        let current = self.source.text(keys_sel.start() as usize, send_end(each));
+        let message = format_message(method, current.as_bytes());
+        // correct_key_value_each: the receiver's source as Parser's buffer
+        // holds it (UTF-8, CRLF as LF).
+        let mut replacement = vec![];
+        let (b, e) = range(&parent_receiver);
+        self.source.buffer_bytes(b, e, &mut replacement);
         if let Some(dot) = each.call_operator_loc() {
             replacement.extend_from_slice(self.slice(loc(&dot)));
         }
@@ -372,7 +378,7 @@ impl<'a> Checker<'a> {
         };
         let message = format!(
             "Use `{prefer}` instead of `each` and remove the unused `{}` block argument.",
-            String::from_utf8_lossy(self.slice(unused_code))
+            self.source.text(unused_code.0, unused_code.1)
         );
         let Some(sel) = call.message_loc() else {
             return;
@@ -462,7 +468,7 @@ impl<'a> Checker<'a> {
             return;
         };
         let (b, e) = (keys_sel.start() as usize, each_sel.end() as usize);
-        let message = format_message(method, self.slice((b, e)));
+        let message = format_message(method, self.source.text(b, e).as_bytes());
         let edit = Edit {
             begin: b,
             end: e,
@@ -659,9 +665,13 @@ fn same(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
 mod tests {
     use super::*;
 
+    fn file(src: &[u8]) -> SourceFile {
+        SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), src.to_vec())
+    }
+
     fn run(src: &str) -> Vec<(String, String, Vec<(usize, usize, String)>)> {
         let result = ruby_prism::parse(src.as_bytes());
-        let mut offs = check(src.as_bytes(), &result.node(), &Config::default());
+        let mut offs = check(&file(src.as_bytes()), &result.node(), &Config::default());
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {
@@ -679,7 +689,7 @@ mod tests {
 
     fn corrected(src: &str) -> String {
         let result = ruby_prism::parse(src.as_bytes());
-        let offs = check(src.as_bytes(), &result.node(), &Config::default());
+        let offs = check(&file(src.as_bytes()), &result.node(), &Config::default());
         let mut edits: Vec<Edit> = offs.into_iter().flat_map(|o| o.edits).collect();
         edits.sort_by_key(|e| std::cmp::Reverse(e.begin));
         let mut s = src.as_bytes().to_vec();
@@ -739,5 +749,18 @@ mod tests {
         // Falls through to the arguments check.
         assert_eq!(run("Thread.current.keys.each { |k, v| p k }").len(), 1);
         assert_eq!(run("keys.each { |k, v| p k }").len(), 1);
+    }
+
+    #[test]
+    fn legacy_encoding_receiver_is_transcoded() {
+        let src = b"# encoding: iso-8859-1\ncaf\xe9.keys.each { |k| p k }\n";
+        let result = ruby_prism::parse(src);
+        let offs = check(&file(src), &result.node(), &Config::default());
+        assert_eq!(offs.len(), 1);
+        assert_eq!(offs[0].message, "Use `each_key` instead of `keys.each`.");
+        assert_eq!(
+            offs[0].edits[0].replacement,
+            "caf\u{e9}.each_key".as_bytes()
+        );
     }
 }
