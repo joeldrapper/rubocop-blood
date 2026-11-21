@@ -28,8 +28,7 @@ use super::util::{begins_its_line, column, is_space, line0, line_end_of, line_st
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, HashNode, Location, Node, ParseResult, Visit};
-use std::cell::OnceCell;
+use ruby_prism::{CallNode, HashNode, Node, ParseResult, Visit};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/FirstHashElementIndentation";
@@ -37,9 +36,9 @@ pub const COP_NAME: &str = "Layout/FirstHashElementIndentation";
 pub struct FirstHashElementIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Porting,
+    status: super::Status::Ported,
     native: Some(&FirstHashElementIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g24, 46 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses)",
 };
 
 // ===========================================================================
@@ -450,7 +449,6 @@ impl super::ConfiguredCop for Settings {
             file,
             parents: parent_pairs(file.source, file.parse, Literal::Hash),
             strings: StringRanges::new(&file.source.raw, file.parse),
-            all_strings: OnceCell::new(),
             ignored: HashSet::new(),
             offenses: vec![],
             seen: HashSet::new(),
@@ -465,8 +463,6 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     parents: HashMap<usize, ParentPair>,
     strings: StringRanges,
-    /// `source_string_ranges`, for corrections of ranges.
-    all_strings: OnceCell<Vec<(usize, usize)>>,
     /// `ignored_nodes` (hash starts).
     ignored: HashSet<usize>,
     offenses: Vec<Offense>,
@@ -504,10 +500,6 @@ fn pair_of(node: &Node<'_>) -> Option<Pair> {
         value_begin: a.value().location().start() as usize,
         hash_rocket,
     })
-}
-
-fn range(l: &Location<'_>) -> (usize, usize) {
-    (l.start() as usize, l.end() as usize)
 }
 
 impl<'pr> Checker<'_, '_> {
@@ -712,10 +704,11 @@ impl<'pr> Checker<'_, '_> {
         self.push(begin, end, message_for_right_brace(ty).to_string(), edits);
     }
 
-    /// `AlignmentCorrector.correct` for a single-line `Parser::Source::Range`:
-    /// its taboo ranges are those of every string in the file.
+    /// `AlignmentCorrector.correct` for a `Parser::Source::Range` (the
+    /// right brace, or a pair's first line): its taboo ranges are those of
+    /// every string in the file.
     fn correct_range(&self, begin: usize, end: usize, delta: i64) -> Vec<Edit> {
-        let mut edits = alignment_corrector::correct(
+        alignment_corrector::correct_range(
             &self.src().raw,
             &self.strings,
             begin,
@@ -723,15 +716,7 @@ impl<'pr> Checker<'_, '_> {
             delta,
             false,
             self.cfg.indentation,
-        );
-        if edits.is_empty() {
-            return edits;
-        }
-        let all = self
-            .all_strings
-            .get_or_init(|| string_interiors(&self.src().raw, self.file.parse));
-        edits.retain(|e| !all.iter().any(|&(b, x)| e.begin >= b && e.end <= x));
-        edits
+        )
     }
 
     fn push(&mut self, begin: usize, end: usize, message: String, edits: Vec<Edit>) {
@@ -784,93 +769,5 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         // `on_hash`: a Prism hash always has its braces.
         self.check(node, None);
         ruby_prism::visit_hash_node(self, node);
-    }
-}
-
-/// `AlignmentCorrector.source_string_ranges`: `inside_string_range` of
-/// every `str`/`dstr`/`xstr` of the file, as `StringRanges` computes them
-/// for one node (a heredoc's body through its terminator, or a delimited
-/// literal's content).
-fn string_interiors(src: &[u8], parse: &ParseResult<'_>) -> Vec<(usize, usize)> {
-    let mut v = Strings { src, ranges: vec![] };
-    v.visit(&parse.node());
-    v.ranges
-}
-
-struct Strings<'s> {
-    src: &'s [u8],
-    ranges: Vec<(usize, usize)>,
-}
-
-impl Strings<'_> {
-    fn add(
-        &mut self,
-        opening: Option<Location<'_>>,
-        content_start: Option<usize>,
-        closing: Option<Location<'_>>,
-    ) {
-        let (Some(open), Some(close)) = (opening, closing) else {
-            return;
-        };
-        if open.as_slice().starts_with(b"<<") {
-            let (_, mut end) = range(&close);
-            if end > 0 && self.src[end - 1] == b'\n' {
-                end -= 1;
-                if end > 0 && self.src[end - 1] == b'\r' {
-                    end -= 1;
-                }
-            }
-            let first = content_start.unwrap_or(close.start() as usize);
-            let begin = self.src[..first]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |p| p + 1);
-            self.ranges.push((begin, end));
-        } else {
-            self.ranges.push((open.end() as usize, close.start() as usize));
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Strings<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.add(
-            node.opening_loc(),
-            Some(node.content_loc().start() as usize),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let content = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(node.opening_loc(), content, node.closing_loc());
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.add(
-            Some(node.opening_loc()),
-            Some(node.content_loc().start() as usize),
-            Some(node.closing_loc()),
-        );
-        ruby_prism::visit_x_string_node(self, node);
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let content = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(Some(node.opening_loc()), content, Some(node.closing_loc()));
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 }
