@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# rubocop-native bridge worker. Protocol v1, NOT FROZEN; see
+# rubocop-native bridge worker. Protocol v4, NOT FROZEN; see
 # docs/bridge-protocol.md for the wire format.
 #
 #   ruby ruby/worker.rb
@@ -40,7 +40,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 3
+  PROTOCOL_VERSION = 4
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
