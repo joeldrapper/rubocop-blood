@@ -123,7 +123,7 @@ impl super::NativeCop for NumericPredicate {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let enabled = |b: usize, e: usize| file.offense_enabled(COP_NAME, b, e);
+        let enabled = |b: usize, e: usize| file.enabled_lines(COP_NAME, b, e);
         let mut v = Checker {
             enabled: Some(&enabled),
             source: file.source,

@@ -251,7 +251,7 @@ impl Checker<'_, '_> {
         let replacement = match format_number(&source) {
             Ok(r) => r,
             Err(message) => {
-                if self.file.offense_enabled(COP_NAME, begin, end) {
+                if self.file.enabled_lines(COP_NAME, begin, end) {
                     let src = self.file.source;
                     self.file.cop_error(super::CopError {
                         cop: COP_NAME,
