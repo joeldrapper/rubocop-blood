@@ -19,11 +19,11 @@
 //! upstream's `adjust` does.
 //!
 //! `column_deltas` is a Ruby `Hash` keyed by the pair nodes, which compare
-//! structurally (`AST::Node#eql?`): two equal pairs share one entry. The
-//! port keys it by the pair's text (a label key as the `:sym` it is), which
-//! agrees for the duplicates that occur in practice.
+//! structurally (`AST::Node#eql?`/`#hash`): two equal pairs share one
+//! entry. The port keys it by the pairs' Parser serialization
+//! ([`super::util::ParserEq`]).
 
-use super::util::{begins_its_line, byte_at_char, column, line0};
+use super::util::{ParserEq, begins_its_line, byte_at_char, column, line0};
 use crate::config::Value;
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
@@ -143,9 +143,19 @@ impl super::NativeCop for HashAlignment {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use std::os::unix::ffi::OsStrExt;
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let enc = file.source.encoding();
         let mut v = Checker {
             cfg: self,
             file,
+            eq: ParserEq {
+                src: &file.source.raw,
+                file_path: Some(file.path.as_os_str().as_bytes()),
+                fold_signed_numeric: whitequark,
+                stale_heredoc_hash: whitequark,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            },
             ignored: HashSet::new(),
             parents: HashMap::new(),
             offenses: vec![],
@@ -221,6 +231,8 @@ impl Delta {
 struct Checker<'a, 'f> {
     cfg: &'a Settings,
     file: &'a super::FileContext<'f>,
+    /// Parser node equality, for `column_deltas`.
+    eq: ParserEq<'a>,
     /// `ignored_nodes`, by range.
     ignored: HashSet<Range>,
     /// Hashes whose Parser parent is a `send`/`csend`.
@@ -319,13 +331,18 @@ impl<'pr> Checker<'_, '_> {
                     } else {
                         node_range(&v)
                     };
-                    let mut fingerprint = b"p".to_vec();
-                    if !rocket {
-                        fingerprint.push(b':');
-                    }
-                    fingerprint.extend_from_slice(&raw[key.0..key.1]);
-                    fingerprint.push(0);
-                    fingerprint.extend_from_slice(&raw[value.0..value.1]);
+                    // An omitted value is the `send`/`lvar` it stands for.
+                    let fingerprint = match v.as_implicit_node() {
+                        Some(i) => {
+                            let mut f = b"(pair ".to_vec();
+                            f.extend(self.eq.sexp(&a.key()));
+                            f.push(b' ');
+                            f.extend(self.eq.sexp(&i.value()));
+                            f.push(b')');
+                            f
+                        }
+                        None => self.eq.sexp(&n),
+                    };
                     Elem {
                         range,
                         pair: true,
@@ -342,8 +359,7 @@ impl<'pr> Checker<'_, '_> {
                         .as_assoc_splat_node()
                         .and_then(|s| s.value())
                         .map(|v| node_range(&v));
-                    let mut fingerprint = b"k".to_vec();
-                    fingerprint.extend_from_slice(&raw[range.0..range.1]);
+                    let fingerprint = self.eq.sexp(&n);
                     Elem {
                         range,
                         pair: false,
@@ -718,7 +734,7 @@ impl<'pr> Checker<'_, '_> {
                 end: e.range.1,
                 ..Default::default()
             };
-            if self.file.offense_enabled(COP_NAME, e.range.0, e.range.1) {
+            if self.file.enabled_lines(COP_NAME, e.range.0, e.range.1) {
                 let first_style = self.alignment_for(e)[0];
                 if let Some(d) = st.column_deltas.get(&(first_style, e.fingerprint.clone())) {
                     match self.correct_node(e, d) {
