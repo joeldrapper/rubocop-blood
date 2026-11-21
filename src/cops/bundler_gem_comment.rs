@@ -85,14 +85,18 @@ pub mod gem_declaration {
         args
     }
 
-    /// Whether a Prism node is a Parser `str`: a `StringNode` that Parser
-    /// does not make a `dstr` of. Parser splits a literal whose content
+    /// Whether a Prism node is a Parser `str`: `__FILE__` (a
+    /// `SourceFileNode`, which Parser emits as a `str` of the buffer name), or
+    /// a `StringNode` that Parser does not make a `dstr` of. Parser splits a literal whose content
     /// spans several physical lines into a `dstr` (a `\`-newline in an
     /// interpolating literal does not split), makes a heredoc with more
     /// than one body line a `dstr`, and an empty heredoc or `%`-literal a
     /// childless `dstr`. Adjacent literals and interpolation are
     /// `InterpolatedStringNode`s (`dstr`).
     pub fn is_parser_str(node: &Node<'_>) -> bool {
+        if node.as_source_file_node().is_some() {
+            return true;
+        }
         let Some(s) = node.as_string_node() else {
             return false;
         };
@@ -119,9 +123,19 @@ pub mod gem_declaration {
         }
         line_chunks(content, 0, content.len(), interpolating).len() == 1
     }
+
+    /// The value of a Parser `str` ([`is_parser_str`]): a `StringNode`'s
+    /// unescaped content, or for `__FILE__` the buffer name upstream gives
+    /// Parser, `path` (`processed_source.file_path`).
+    pub fn parser_str_value(node: &Node<'_>, path: &[u8]) -> Option<Vec<u8>> {
+        if node.as_source_file_node().is_some() {
+            return Some(path.to_vec());
+        }
+        Some(node.as_string_node()?.unescaped().to_vec())
+    }
 }
 
-use gem_declaration::{is_gem_declaration, is_parser_str, parser_arguments};
+use gem_declaration::{is_gem_declaration, is_parser_str, parser_arguments, parser_str_value};
 
 pub struct GemComment;
 
@@ -173,26 +187,24 @@ impl Cfg {
     }
 
     /// Everything upstream's `on_send` checks but the comments.
-    fn wants(&self, call: &CallNode<'_>) -> bool {
+    fn wants(&self, call: &CallNode<'_>, path: &[u8]) -> bool {
         let args = parser_arguments(call);
-        let name = args[0].as_string_node().expect("str");
-        if self.allowed.iter().any(|a| a == name.unescaped()) {
+        let name = parser_str_value(&args[0], path).expect("str");
+        if self.allowed.iter().any(|a| *a == name) {
             return false;
         }
-        !self.only_for_any || self.checked_options_present(&args)
+        !self.only_for_any || self.checked_options_present(&args, path)
     }
 
-    fn checked_options_present(&self, args: &[Node<'_>]) -> bool {
+    fn checked_options_present(&self, args: &[Node<'_>], path: &[u8]) -> bool {
         let version_specified = args.get(1).is_some_and(is_parser_str);
         (self.only(b"version_specifiers") && version_specified)
             || (self.only(b"restrictive_version_specifiers")
                 && version_specified
                 && args[1..].iter().any(|a| {
-                    is_parser_str(a)
-                        && a.as_string_node()
-                            .is_some_and(|s| restrictive(s.unescaped()))
+                    is_parser_str(a) && parser_str_value(a, path).is_some_and(|v| restrictive(&v))
                 }))
-            || gem_options(args).iter().any(|o| self.only(o))
+            || gem_options(args, path).iter().any(|o| self.only(o))
     }
 }
 
@@ -210,7 +222,7 @@ fn restrictive(value: &[u8]) -> bool {
 }
 
 /// `gem_options`: the `sym`/`str` keys of a trailing hash argument.
-fn gem_options<'pr>(args: &[Node<'pr>]) -> Vec<Vec<u8>> {
+fn gem_options<'pr>(args: &[Node<'pr>], path: &[u8]) -> Vec<Vec<u8>> {
     let Some(last) = args.last() else {
         return vec![];
     };
@@ -228,7 +240,7 @@ fn gem_options<'pr>(args: &[Node<'pr>]) -> Vec<Vec<u8>> {
             if let Some(s) = key.as_symbol_node() {
                 Some(s.unescaped().to_vec())
             } else if is_parser_str(&key) {
-                Some(key.as_string_node()?.unescaped().to_vec())
+                parser_str_value(&key, path)
             } else {
                 None
             }
@@ -253,6 +265,7 @@ impl super::ConfiguredCop for Cfg {
             nodes: vec![],
             stack: vec![],
             cfg: self,
+            path: file.path.as_os_str().as_encoded_bytes(),
             gems: vec![],
         };
         w.visit(&file.parse.node());
@@ -401,6 +414,8 @@ struct Walk<'c> {
     /// Per visited Prism node: its Parser node, if it is one.
     stack: Vec<Option<usize>>,
     cfg: &'c Cfg,
+    /// `processed_source.file_path`, the value of `__FILE__`.
+    path: &'c [u8],
     /// Gem declarations to report unless commented: (node, begin, end).
     gems: Vec<(usize, usize, usize)>,
 }
@@ -705,7 +720,7 @@ impl<'pr> Visit<'pr> for Walk<'_> {
         };
         if let Some(send) = send
             && is_gem_declaration(node)
-            && self.cfg.wants(node)
+            && self.cfg.wants(node, self.path)
         {
             let (begin, end) = send_range(node);
             self.gems.push((send, begin, end));
