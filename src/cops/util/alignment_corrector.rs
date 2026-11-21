@@ -515,6 +515,10 @@ mod tests {
         let (edits, one) = shift(src, 5, 6, 2);
         assert_eq!(edits.len(), 1);
         assert_eq!(one.rewrite(src), b"if a\n  b\nend\n");
+        // `calculate_range` gives a positive shift the empty range at the
+        // line start, and `insert_before` combines on that range.
+        let n = &one.nodes()[0];
+        assert_eq!((n.begin, n.end, &n.insert_before[..]), (5, 5, &b"  "[..]));
         let (_, two) = shift(src, 5, 6, 2);
         let mut team = one.clone();
         team.merge(&two).unwrap();
