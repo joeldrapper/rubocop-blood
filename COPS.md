@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 292 | 0 | 83 | 19 | 394 |
+| true | 291 | 0 | 84 | 19 | 394 |
 | pending | 162 | 0 | 1 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -115,7 +115,7 @@ Default-enabled first, then by cost.
 | Layout/TrailingWhitespace | true | safe | 933 | 0.17% | bridge |  |
 | Style/TrivialAccessors | true | safe | 927 | 0.17% | ported | zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped |
 | Style/RedundantBegin | true | safe | 921 | 0.17% | bridge |  |
-| Style/SignalException | true | safe | 909 | 0.17% | bridge |  |
+| Style/SignalException | true | safe | 909 | 0.17% | ported | 0 diffs: spec corpus (all 3 EnforcedStyles), 10 real-world runs, scratch configs (only_raise/only_fail/semantic incl. nested rescue/else/ensure, rescue modifiers, Kernel op-assigns, csend, def fail, CRLF); autocorrect a/A 0 diffs on repos, A on specs (a on specs: rn OOM-killed in shared cgroup, 0 correction diffs before the kill) |
 | Layout/SpaceInsideReferenceBrackets | true | safe | 899 | 0.17% | bridge |  |
 | Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | bridge |  |
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | bridge |  |
