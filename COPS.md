@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 351 | 0 | 40 | 3 | 394 |
+| true | 347 | 0 | 44 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -74,7 +74,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | bridge |  |
-| Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | bridge |  |
+| Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | bridge |  |
 | Metrics/ClassLength | true |  | 2021 | 0.38% | bridge |  |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
@@ -86,12 +86,12 @@ Default-enabled first, then by cost.
 | Style/SoleNestedConditional | true | safe | 1808 | 0.34% | bridge |  |
 | Style/IfUnlessModifier | true | safe | 1733 | 0.32% | bridge |  |
 | Style/LineEndConcatenation | true | unsafe | 1710 | 0.32% | bridge |  |
-| Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | bridge |  |
+| Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: no offense here, error not reproduced |
 | Style/CharacterLiteral | true | safe | 1699 | 0.32% | bridge |  |
-| Style/Documentation | true |  | 1653 | 0.31% | bridge |  |
+| Style/Documentation | true |  | 1653 | 0.31% | ported | Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge |
 | Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
 | Style/ColonMethodCall | true | safe | 1560 | 0.29% | bridge |  |
-| Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | bridge |  |
+| Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: no offense here, error not reproduced |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | bridge |  |
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
 | Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
