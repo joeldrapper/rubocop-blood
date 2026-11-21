@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const REDUNDANT_DIRECTIVE_COP: &str = "Lint/RedundantCopDisableDirective";
+pub const SYNTAX_COP: &str = "Lint/Syntax";
 
 /// The run options that select cops (qualified `--only`/`--except`).
 #[derive(Clone, Debug, Default)]
@@ -76,6 +77,33 @@ pub struct ConfigPlan {
     pub index: Arc<CopIndex>,
     pub autocorrect: Option<AutocorrectMode>,
     stdin: bool,
+    /// The Prism syntax version upstream parses with, when its parser is
+    /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
+    /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
+    pub prism_version: Option<ruby_prism::Version>,
+    /// No plugins or required features: nothing can turn a file into Ruby
+    /// before it is parsed (as rubocop-md does).
+    pub plain_ruby: bool,
+}
+
+/// The Prism version `ProcessedSource#parser_class` picks for
+/// `parser_prism` (and `PrismParser` for `prism`).
+fn prism_version(config: &Config) -> Option<ruby_prism::Version> {
+    if !matches!(config.parser_engine().as_str(), "parser_prism" | "prism") {
+        return None;
+    }
+    let v = config.target_ruby_version();
+    Some(if v == 3.3 {
+        ruby_prism::Version::CRuby3_3
+    } else if v == 3.4 {
+        ruby_prism::Version::CRuby3_4
+    } else if v == 3.5 || v == 4.0 {
+        ruby_prism::Version::CRuby4_0
+    } else if v == 4.1 {
+        ruby_prism::Version::CRuby4_1
+    } else {
+        return None;
+    })
 }
 
 impl ConfigPlan {
@@ -139,6 +167,8 @@ impl ConfigPlan {
             }
         }
         ConfigPlan {
+            prism_version: prism_version(&config),
+            plain_ruby: config.requires().is_empty() && config.plugins().is_empty(),
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,

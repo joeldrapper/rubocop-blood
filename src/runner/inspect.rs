@@ -17,7 +17,9 @@
 //!    to one bridge request. A file Prism rejects (or can't decode) goes to
 //!    the bridge with every cop, so upstream's own parser decides; a file
 //!    the worker's parser rejects keeps only the worker's offenses
-//!    (`Lint/Syntax`), as upstream runs no other cop on it.
+//!    (`Lint/Syntax`), as upstream runs no other cop on it. When upstream's
+//!    parser is Prism and every cop but `Lint/Syntax` is native, a file
+//!    Prism parses cleanly at the target version skips the bridge.
 //! 4. `Severity`/`AutoCorrect` overrides for Rust's offenses; annotation of
 //!    every message; directives mark disabled offenses. For a file a plugin
 //!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
@@ -30,7 +32,7 @@
 use super::annotate::{Annotator, apply_overrides};
 use super::correct::{self, CopCorrection};
 use super::processed::LineMap;
-use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP};
+use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
 use crate::corrector::Corrector;
@@ -401,6 +403,34 @@ fn clobbered(ctx: &RunCtx, rep: &mut FileReport, cop: &str, pstr: &str) {
 /// is merged into its cop's corrector (`Base#attempt_correction`) and the
 /// non-empty ones are added to `corrections`.
 #[allow(clippy::too_many_arguments)]
+/// Whether upstream's parser (Prism, at the config's target version) finds
+/// no syntax errors in `raw`. Only for a plain Ruby file: with a plugin or
+/// required feature loaded, only `.rb` files count, since a plugin may turn
+/// other files into Ruby first (rubocop-md does).
+fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
+    let Some(version) = plan.prism_version else {
+        return false;
+    };
+    if !plan.plain_ruby && path.extension().is_none_or(|e| e != "rb") {
+        return false;
+    }
+    // Parser's buffer re-encodes a file by its encoding magic comment, and
+    // then Prism parses with that encoding; leave those to the bridge.
+    let head = raw.split(|&b| b == b'\n').take(2).any(|l| l.windows(6).any(|w| w == b"coding"));
+    if head {
+        return false;
+    }
+    // `Prism::Translation::Parser#prism_options` (and rubocop-ast's
+    // `PrismParser`): UTF-8 source, `partial_script: true`.
+    let opts = ruby_prism::Options::default()
+        .version(version)
+        .encoding("UTF-8")
+        .encoding_locked(true)
+        .partial_script(true)
+        .build();
+    ruby_prism::parse_with_options(raw, &opts).errors().next().is_none()
+}
+
 fn run_native(
     ctx: &RunCtx,
     plan: &ConfigPlan,
@@ -557,6 +587,13 @@ fn pass(
         } else {
             bridged.push(name.to_string());
         }
+    }
+    // `Lint/Syntax` alone would send every file to the bridge, for an
+    // offense only a file with syntax errors gets. When upstream parses
+    // with Prism, a file Prism parses cleanly at the target version has
+    // none, and upstream runs every cop on it.
+    if prism_ok && bridged.len() == 1 && bridged[0] == SYNTAX_COP && syntax_clean(plan, path, &src.raw) {
+        bridged.clear();
     }
     let mut fctx = FileContext::new(path, src, &parse, config);
     // Upstream's cops read `processed_source.comment_config` even under
