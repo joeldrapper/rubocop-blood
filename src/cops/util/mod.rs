@@ -105,7 +105,7 @@ pub fn allowed_patterns(
     let values = |key: &str| -> Vec<Value> {
         match cop_config.get(key) {
             None | Some(Value::Nil) => vec![],
-            Some(Value::Array(a)) => a.clone(),
+            Some(Value::Array(a)) => (**a).clone(),
             Some(v) => vec![v.clone()],
         }
     };

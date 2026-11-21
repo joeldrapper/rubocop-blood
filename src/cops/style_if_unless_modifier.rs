@@ -119,7 +119,7 @@ impl super::NativeCop for IfUnlessModifier {
         match patterns {
             None | Some(Value::Nil) | Some(Value::Bool(false)) => {}
             Some(Value::Array(items)) => {
-                for item in items {
+                for item in items.iter() {
                     let re = match item {
                         Value::Str(s) => crate::config::regex::compile(s, 0),
                         Value::Regexp(r) => crate::config::regex::compile(&r.source, r.options),

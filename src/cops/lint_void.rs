@@ -126,6 +126,10 @@ impl super::NativeCop for Void {
             ruby34: config.target_ruby_version() >= 3.4,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {
