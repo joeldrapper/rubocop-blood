@@ -38,6 +38,8 @@ pub struct CopSet {
     /// The cops' autocorrect options (`cops` request `autocorrect`), for an
     /// autocorrecting run.
     pub autocorrect: Option<Value>,
+    /// `--stdin` (`options[:stdin]`, which `Lint/ScriptPermission` checks).
+    pub stdin: bool,
 }
 
 /// One offense from a worker, with what the corrector needs beyond `Offense`.
@@ -324,6 +326,7 @@ impl Pool {
                     cops.id,
                     &cops.names,
                     cops.autocorrect.as_ref(),
+                    cops.stdin,
                 )?;
                 if let Some(u) = r["unknown"].as_array() {
                     result.unknown_cops = u

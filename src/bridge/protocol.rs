@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 
 /// Bumped on every change to the wire format while it is unfrozen; client
 /// and worker must agree exactly.
-pub const PROTOCOL_VERSION: u64 = 1;
+pub const PROTOCOL_VERSION: u64 = 3;
 
 /// How the client ships source text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

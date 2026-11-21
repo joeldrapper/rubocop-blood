@@ -325,7 +325,9 @@ impl Walker<'_, '_> {
             }
             if !c.is_safe_navigation() {
                 let sel = c.message_loc().map(|l| range(&l));
-                let args = c.arguments().map(|a| a.arguments().iter().collect::<Vec<_>>());
+                let args = c
+                    .arguments()
+                    .map(|a| a.arguments().iter().collect::<Vec<_>>());
                 for d in c.receiver().into_iter().chain(args.into_iter().flatten()) {
                     if d.as_def_node().is_some() {
                         self.def_selector.insert(key(&d), sel);

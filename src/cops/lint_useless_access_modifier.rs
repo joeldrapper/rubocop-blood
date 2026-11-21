@@ -29,8 +29,9 @@
 //! is only scanned in place.
 
 use super::util::{
-    BlockKind, block_kind, has_parser_args, is_class_constructor_send, is_const, literal_block,
-    offense, send_range, whole_lines_removal,
+    BlockKind, block_kind, has_parser_args, is_bare_access_modifier_declaration,
+    is_class_constructor_send, is_const, literal_block, offense, parser_begin_children, send_range,
+    whole_lines_removal,
 };
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
@@ -43,7 +44,6 @@ use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/UselessAccessModifier";
 
-const BARE: &[&[u8]] = &[b"public", b"protected", b"private", b"module_function"];
 const ATTRS: &[&[u8]] = &[b"attr", b"attr_reader", b"attr_writer", b"attr_accessor"];
 
 pub const COP: super::Cop = super::Cop {
@@ -175,11 +175,7 @@ impl<'a> Walker<'a> {
 
     /// `bare_access_modifier?` for a call with no literal block.
     fn is_bare(call: &CallNode<'_>, in_macro: bool) -> bool {
-        in_macro
-            && !call.is_safe_navigation()
-            && call.receiver().is_none()
-            && !has_parser_args(call)
-            && BARE.contains(&call.name().as_slice())
+        in_macro && is_bare_access_modifier_declaration(call)
     }
 
     /// `on_begin` for the root `begin`.
@@ -187,17 +183,8 @@ impl<'a> Walker<'a> {
         let Some(program) = root.as_program_node() else {
             return;
         };
-        let stmts: Vec<Node<'_>> = program.statements().body().iter().collect();
-        let children: Vec<Node<'_>> = match stmts.as_slice() {
-            [one] => match one.as_parentheses_node().and_then(|p| p.body()) {
-                Some(body) => match body.as_statements_node() {
-                    Some(s) => s.body().iter().collect(),
-                    None => vec![body],
-                },
-                None => return,
-            },
-            [] => return,
-            _ => stmts,
+        let Some(children) = parser_begin_children(&program.statements().as_node()) else {
+            return;
         };
         for child in children {
             let Some(call) = child.as_call_node() else {
@@ -253,14 +240,8 @@ impl<'a> Walker<'a> {
         let saved = self.frame.take();
         if let Some(body) = body {
             match body.as_statements_node() {
-                // A multi-statement body, or a lone parenthesized one (`(a; b)`
-                // and `(a)` are Parser `begin`s too).
-                Some(s)
-                    if s.body().len() >= 2
-                        || s.body().iter().next().is_some_and(|n| {
-                            n.as_parentheses_node().is_some_and(|p| p.body().is_some())
-                        }) =>
-                {
+                // A multi-statement body, or a lone parenthesized one.
+                Some(_) if parser_begin_children(&body).is_some() => {
                     self.frame = Some(Frame::new());
                     self.visit_in(&body, body_macro);
                     let inner = self.frame.take();
