@@ -26,8 +26,8 @@ use super::util::send_range;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    IndexTargetNode, Node, SuperNode, Visit,
+    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node, SuperNode,
+    Visit,
 };
 use std::collections::HashSet;
 
