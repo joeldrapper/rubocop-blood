@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 224 | 0 | 102 | 68 | 394 |
+| true | 221 | 0 | 102 | 71 | 394 |
 | pending | 156 | 0 | 1 | 6 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
@@ -298,7 +298,9 @@ Default-enabled first, then by cost.
 | Style/Alias | true | safe | 95 | 0.02% | bridge |  |
 | Style/RedundantRegexpCharacterClass | true | safe | 94 | 0.02% | bridge |  |
 | Style/ClassEqualityComparison | true | unsafe | 94 | 0.02% | bridge |  |
-| Style/OneLineConditional | true | safe | 93 | 0.02% | bridge |  |
+| Style/OneLineConditional | true | safe | 93 | 0.02% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            AlwaysCorrectToMultiline and Layout/IndentationWidth Width variants, 
+            autocorrect -a/-A (corpus, specs, edge-case stress files) |
 | Lint/StructNewOverride | true |  | 93 | 0.02% | verified | 0 diffs: spec corpus, corpus (default config), edge cases |
 | Naming/ClassAndModuleCamelCase | true |  | 92 | 0.02% | verified | 0 diffs: spec suite; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with AllowedNames [], a list with regexp syntax, an empty-matching alternative, nil and an integer, and a list with `\d+` patterns; an edge-case file (`::Top`, `module_parent::`, parenthesized and multi-line constant paths, non-ASCII names, nesting) under each variant. Non-array AllowedNames, nested arrays/hashes and regexps that do not compile go to the bridge |
 | Style/IfInsideElse | true | safe | 88 | 0.02% | bridge |  |
@@ -313,7 +315,8 @@ Default-enabled first, then by cost.
 | Style/ModuleFunction | true | unsafe | 82 | 0.02% | bridge |  |
 | Style/MixinUsage | true |  | 77 | 0.01% | bridge |  |
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | bridge |  |
-| Style/BlockComments | true | safe | 71 | 0.01% | bridge |  |
+| Style/BlockComments | true | safe | 71 | 0.01% | verified | zero diffs: spec corpus, 5 repos (default + src), -a/-A difftest; 
+            EOF/CR/CRLF/multibyte edge cases and their upstream errors under both parser engines |
 | Lint/FloatComparison | true |  | 71 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, whitequark/prism 
             sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options. |
 | Style/MultipleComparison | true | safe | 70 | 0.01% | bridge |  |
@@ -355,7 +358,8 @@ Default-enabled first, then by cost.
             (receiverless object_id with and without disable directives, &., blocks, 
             nested, heredocs); difftest -a/-A on rails/mastodon/discourse and -A on specs |
 | Style/RedundantException | true | safe | 30 | 0.01% | bridge |  |
-| Style/PerlBackrefs | true | safe | 30 | 0.01% | bridge |  |
+| Style/PerlBackrefs | true | safe | 30 | 0.01% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            autocorrect -a/-A (repos and specs); no options |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
 | Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | bridge |  |
 | Style/EvenOdd | true | safe | 28 | 0.01% | bridge |  |
