@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 232 | 0 | 99 | 63 | 394 |
+| true | 229 | 0 | 102 | 63 | 394 |
 | pending | 157 | 0 | 1 | 5 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
@@ -262,7 +262,7 @@ Default-enabled first, then by cost.
 | Lint/ToJSON | true | safe | 153 | 0.03% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases |
 | Style/RescueModifier | true | safe | 152 | 0.03% | bridge |  |
 | Lint/MixedRegexpCaptureTypes | true |  | 151 | 0.03% | bridge |  |
-| Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | bridge |  |
+| Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | ported | zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus |
 | Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | bridge |  |
 | Style/RescueStandardError | true | safe | 145 | 0.03% | bridge |  |
 | Style/RedundantConditional | true | safe | 144 | 0.03% | bridge |  |
@@ -278,7 +278,7 @@ Default-enabled first, then by cost.
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | bridge |  |
 | Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
 | Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | bridge |  |
-| Style/MultilineIfThen | true | safe | 125 | 0.02% | bridge |  |
+| Style/MultilineIfThen | true | safe | 125 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | bridge |  |
 | Style/RedundantCapitalW | true | safe | 124 | 0.02% | bridge |  |
 | Style/RedundantRegexpEscape | true | safe | 122 | 0.02% | bridge |  |
@@ -288,7 +288,7 @@ Default-enabled first, then by cost.
 | Lint/PercentSymbolArray | true | safe | 113 | 0.02% | bridge |  |
 | Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | bridge |  |
 | Style/StringConcatenation | true | unsafe | 107 | 0.02% | bridge |  |
-| Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | bridge |  |
+| Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/ErbNewArguments | true | safe | 105 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/RedundantRequireStatement | true | safe | 104 | 0.02% | bridge |  |
 | Style/IfWithSemicolon | true | safe | 103 | 0.02% | bridge |  |
