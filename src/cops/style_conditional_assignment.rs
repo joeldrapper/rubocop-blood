@@ -63,11 +63,11 @@ impl super::NativeCop for ConditionalAssignment {
         COP_NAME
     }
 
-    /// 0 diffs with `bench/difftest.rb --autocorrect a` and `A` on all 10
-    /// corpus variants.
-    fn native_autocorrect(&self) -> bool {
-        true
-    }
+    // Native autocorrect stays off: replacement text is copied from the raw
+    // source, so a file with a non-UTF-8 magic encoding (or CRLF inside a
+    // copied range) would be written with mixed bytes. Copy ranges through
+    // `SourceFile::buffer_bytes` before turning it on. The corpus `-a`/`-A`
+    // runs with it forced on showed 0 diffs.
 
     fn configure(
         &self,
