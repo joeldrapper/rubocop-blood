@@ -21,11 +21,13 @@
 //! * `ignore_node(node)` after an offense runs inside the corrector block,
 //!   which upstream only yields when the offense's lines are not disabled by
 //!   a directive; hence `FileContext::enabled_lines`.
-//! * Corrections are built with Parser's `TreeRewriter` action
-//!   tree, so the edit list is `as_replacements` exactly.
+//! * Corrections are built on a [`Corrector`] with upstream's calls
+//!   (`insert_before`/`insert_after`/`replace`/`remove`) in upstream's
+//!   order, and handed to the runner as `Offense::corrector`.
 
+use crate::corrector::Corrector;
 use crate::directives::Comment;
-use crate::offense::{Edit, Offense, Severity};
+use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{
     ArgumentsNode, BlockArgumentNode, BlockNode, CallNode, ConstantPathNode, ElseNode, EnsureNode,
@@ -77,6 +79,10 @@ pub struct Configured {
 impl super::NativeCop for BlockDelimiters {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -566,15 +572,15 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         }
         let message = self.message(i, blk);
         let disabled = !(self.enabled)(blk.open.0, blk.open.1);
-        let edits = self.autocorrect(i, blk);
+        let corrector = self.autocorrect(i, blk);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
             begin: blk.open.0,
             end: blk.open.1,
-            correctable: !edits.is_empty(),
-            edits,
+            correctable: corrector.is_some(),
+            corrector,
             ..Default::default()
         });
         if !disabled {
@@ -1040,13 +1046,14 @@ impl<'a, 'pr> Walker<'a, 'pr> {
 
     // ---- autocorrect ------------------------------------------------------
 
-    fn autocorrect(&self, i: usize, blk: &Blk<'pr>) -> Vec<Edit> {
+    /// `autocorrect`: `None` when upstream's corrector stays empty.
+    fn autocorrect(&self, i: usize, blk: &Blk<'pr>) -> Option<Corrector> {
         if blk.braces {
             if self.loop_condition(i) {
-                return vec![];
+                return None;
             }
         } else if blk.args && !blk.parenthesized {
-            return vec![];
+            return None;
         }
         let mut rw = Rewriter::new(self.src.len());
         if blk.braces {
@@ -1054,7 +1061,7 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         } else {
             self.replace_do_end_with_braces(blk, &mut rw);
         }
-        rw.edits()
+        rw.finish()
     }
 
     fn ws_before(&self, pos: usize) -> bool {
@@ -1124,11 +1131,11 @@ impl<'a, 'pr> Walker<'a, 'pr> {
                 break;
             }
         }
-        rw.replace((c, end), b"");
+        rw.remove((c, end));
         // remove_trailing_whitespace
         let (tb, te) = (pe.min(c), pe.max(c));
         if te > tb && self.src[tb..te].iter().all(|&b| is_ws(b)) {
-            rw.replace((tb, te), b"");
+            rw.remove((tb, te));
         }
         rw.insert_after((pb, pe), b"\n");
         let mut ins = text.to_vec();
@@ -1358,17 +1365,17 @@ impl<'pr> Visit<'pr> for HeredocEnds<'_> {
 
 // ---- Corrections -------------------------------------------------------------
 
-/// Parser's `TreeRewriter` (shared with `Style/ConditionalAssignment` until
-/// `crate::corrector` lands). A clobbering error leaves no edits.
+/// A [`Corrector`] taking `(begin, end)` ranges. A clobbering error leaves
+/// no correction.
 struct Rewriter {
-    inner: super::style_conditional_assignment::tree_rewriter::TreeRewriter,
+    inner: Corrector,
     clobbered: bool,
 }
 
 impl Rewriter {
     fn new(len: usize) -> Rewriter {
         Rewriter {
-            inner: super::style_conditional_assignment::tree_rewriter::TreeRewriter::new(len),
+            inner: Corrector::new(len),
             clobbered: false,
         }
     }
@@ -1385,11 +1392,15 @@ impl Rewriter {
         self.clobbered |= self.inner.replace(r.0, r.1, s).is_err();
     }
 
-    fn edits(self) -> Vec<Edit> {
-        if self.clobbered {
-            return vec![];
+    fn remove(&mut self, r: (usize, usize)) {
+        self.clobbered |= self.inner.remove(r.0, r.1).is_err();
+    }
+
+    fn finish(self) -> Option<Corrector> {
+        if self.clobbered || self.inner.is_empty() {
+            return None;
         }
-        self.inner.edits()
+        Some(self.inner)
     }
 }
 
@@ -1434,9 +1445,10 @@ mod tests {
             (
                 o.begin,
                 o.message,
-                o.edits
+                o.corrector
                     .iter()
-                    .map(|e| (e.begin, e.end, e.replacement_str().into_owned()))
+                    .flat_map(Corrector::as_replacements)
+                    .map(|(b, e, t)| (b, e, String::from_utf8(t).unwrap()))
                     .collect(),
             )
         })
