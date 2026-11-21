@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 339 | 0 | 45 | 10 | 394 |
+| true | 323 | 0 | 60 | 11 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -52,7 +52,7 @@ Default-enabled first, then by cost.
 | Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | ported | nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
 | Layout/CommentIndentation | true | safe | 3386 | 0.63% | ported | 0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense) |
 | Layout/ElseAlignment | true | safe | 3313 | 0.62% | ported | 0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses) |
-| Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | bridge |  |
+| Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 46 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses) |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
 | Naming/VariableName | true |  | 3047 | 0.57% | bridge |  |
 | Layout/DefEndAlignment | true | safe | 2967 | 0.55% | ported | 0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses) |
@@ -67,39 +67,39 @@ Default-enabled first, then by cost.
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
-| Style/HashSyntax | true | safe | 2348 | 0.44% | bridge |  |
+| Style/HashSyntax | true | safe | 2348 | 0.44% | ported | all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | bridge |  |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | bridge |  |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
-| Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | bridge |  |
+| Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | ported | Token-based (`sorted_tokens`). |
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | bridge |  |
 | Metrics/ClassLength | true |  | 2021 | 0.38% | bridge |  |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | bridge |  |
-| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | bridge |  |
+| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | ported | `AllowedReceivers` native; a non-array `AllowedReceivers` goes to the bridge |
 | Lint/UnreachableCode | true |  | 1878 | 0.35% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Naming/PredicatePrefix | true |  | 1824 | 0.34% | bridge |  |
 | Layout/SpaceBeforeComma | true | safe | 1816 | 0.34% | bridge |  |
 | Style/SoleNestedConditional | true | safe | 1808 | 0.34% | bridge |  |
-| Style/IfUnlessModifier | true | safe | 1733 | 0.32% | bridge |  |
-| Style/LineEndConcatenation | true | unsafe | 1710 | 0.32% | bridge |  |
+| Style/IfUnlessModifier | true | safe | 1733 | 0.32% | ported | zero diffs: spec corpus (all 19 config groups) and real-world corpus |
+| Style/LineEndConcatenation | true | unsafe | 1710 | 0.32% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: no offense here, error not reproduced |
-| Style/CharacterLiteral | true | safe | 1699 | 0.32% | bridge |  |
+| Style/CharacterLiteral | true | safe | 1699 | 0.32% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/Documentation | true |  | 1653 | 0.31% | ported | Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge |
 | Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
-| Style/ColonMethodCall | true | safe | 1560 | 0.29% | bridge |  |
+| Style/ColonMethodCall | true | safe | 1560 | 0.29% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: no offense here, error not reproduced |
-| Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | bridge |  |
+| Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
 | Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
 | Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | bridge |  |
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | bridge |  |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | bridge |  |
-| Style/BarePercentLiterals | true | safe | 1195 | 0.22% | bridge |  |
+| Style/BarePercentLiterals | true | safe | 1195 | 0.22% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Lint/RedundantCopDisableDirective | true | safe | 1176 | 0.22% | bridge |  |
 | Style/GuardClause | true | safe | 1165 | 0.22% | bridge |  |
 | Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | ported | 0 diffs: spec corpus, corpus (own/default config); the re-parse 
@@ -107,7 +107,7 @@ Default-enabled first, then by cost.
 | Metrics/ParameterLists | true |  | 1121 | 0.21% | bridge |  |
 | Naming/FileName | true |  | 1112 | 0.21% | bridge |  |
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
-| Style/RedundantPercentQ | true | safe | 993 | 0.18% | bridge |  |
+| Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | bridge |  |
 | Layout/EndOfLine | true |  | 988 | 0.18% | bridge |  |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | bridge |  |
@@ -120,7 +120,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | bridge |  |
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | bridge |  |
 | Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | bridge |  |
-| Style/GlobalStdStream | true | unsafe | 827 | 0.15% | bridge |  |
+| Style/GlobalStdStream | true | unsafe | 827 | 0.15% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/DuplicateHashKey | true |  | 827 | 0.15% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq |
 | Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | bridge |  |
 | Layout/SpaceAroundBlockParameters | true | safe | 799 | 0.15% | bridge |  |
@@ -128,7 +128,8 @@ Default-enabled first, then by cost.
 | Layout/SpaceAfterColon | true | safe | 779 | 0.14% | bridge |  |
 | Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | bridge |  |
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | bridge |  |
-| Style/MultilineBlockChain | true |  | 748 | 0.14% | bridge |  |
+| Style/MultilineBlockChain | true |  | 748 | 0.14% | verified | no options; zero diffs: spec corpus and full real-world corpus (default and 
+            own configs); reproduces the walk into the send's arguments |
 | Style/FormatStringToken | true | safe | 746 | 0.14% | bridge |  |
 | Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | ported | nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge |
 | Style/NumericLiterals | true | safe | 705 | 0.13% | bridge |  |
@@ -140,7 +141,7 @@ Default-enabled first, then by cost.
 | Layout/RescueEnsureAlignment | true | safe | 632 | 0.12% | bridge |  |
 | Layout/HeredocIndentation | true | safe | 627 | 0.12% | bridge |  |
 | Layout/ClosingHeredocIndentation | true | safe | 626 | 0.12% | bridge |  |
-| Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | bridge |  |
+| Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | bridge |  |
 | Style/EmptyBlockParameter | true | safe | 620 | 0.12% | bridge |  |
 | Lint/UnifiedInteger | true | safe | 611 | 0.11% | bridge |  |
@@ -186,7 +187,7 @@ Default-enabled first, then by cost.
 | Style/Lambda | true | safe | 373 | 0.07% | bridge |  |
 | Style/Proc | true | safe | 373 | 0.07% | bridge |  |
 | Style/OptionalArguments | true |  | 372 | 0.07% | bridge |  |
-| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | bridge |  |
+| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | bridge |  |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | bridge |  |
@@ -207,7 +208,7 @@ Default-enabled first, then by cost.
 | Style/NegatedIf | true | safe | 321 | 0.06% | bridge |  |
 | Lint/MissingSuper | true |  | 311 | 0.06% | bridge |  |
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | bridge |  |
-| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | bridge |  |
+| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | bridge |  |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |

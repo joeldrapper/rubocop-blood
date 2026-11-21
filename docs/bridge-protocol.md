@@ -1,10 +1,13 @@
 # Ruby bridge protocol
 
-Status: **v1, not frozen.** Any change to anything on this page bumps the
+Status: **v3, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
 response's `st`, `correctors` and `others` (see [Autocorrect](#autocorrect)).
+v2 added the config document's `registry` (the run's cop selection and
+options, see [Config document](#config-document)).
+v3 added the `cops` request's `stdin`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -48,7 +51,7 @@ both are ~47 µs), so binary is the format.
 Sent once, as soon as RuboCop is loaded. Receiving it is "ready".
 
 ```json
-{"op":"hello","protocol":1,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
+{"op":"hello","protocol":3,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
  "ruby_engine":"ruby","yjit":false,"pid":1234,"boot_us":431000}
 ```
 
@@ -89,6 +92,8 @@ resolution will produce the same shape.
   },
   "requires": [],
   "enabled_cops": ["Bundler/DuplicatedGem", "..."],
+  "registry": {"names": ["Bundler/DuplicatedGem", "..."], "only": null, "safe": false,
+               "disable_pending_cops": false, "enable_pending_cops": false, "preview": null},
   "config": { "AllCops": {"TargetRubyVersion": 3.3, "ParserEngine": "parser_prism", "...": "..."},
               "Style/StringLiterals": {"Enabled": true, "EnforcedStyle": "single_quotes", "...": "..."} }
 }
@@ -114,6 +119,18 @@ resolution will produce the same shape.
 - `enabled_cops`: what a plain `rubocop` run would mobilise
   (`Registry#enabled`). The client uses it for `--cop @enabled`; the worker
   ignores it.
+- `registry` (optional): the run's cop selection, from which the worker
+  builds `ProcessedSource#registry` as `Runner#mobilized_cop_classes(config)`
+  does: `names`, the mobilized cops (after `--only`, `--except`,
+  `StyleGuideCopsOnly`), and the options `Registry#enabled_cop_name?` and
+  `Config#preview?` read: `only` (qualified, or `null`), `safe`,
+  `disable_pending_cops`, `enable_pending_cops`, `preview` (`true`/`false`
+  for `--preview`/`--no-preview`, `null` for neither; the cops get it too).
+  `CommentConfig` takes the config-disabled cops from this registry (it
+  matters where the worker reads directives itself, i.e. Markdown files),
+  and `Lint/MissingCopEnableDirective` and `Style/HashLookupMethod` ask it
+  whether another cop is enabled. Without it the worker uses every
+  registered cop and no options.
 - Values JSON can't express are tagged: `{"!sym": "name"}`,
   `{"!regexp": "source", "options": 0}`, `{"!float": "Infinity"}`, and
   `{"!hash": [[key, value], ...]}` for a hash with non-string keys. (The
@@ -141,6 +158,11 @@ which the cops are instantiated with (`options[:autocorrect]`,
 {"op":"cops","seq":2,"config":1,"set":1,"names":["..."],
  "autocorrect":{"safe":true,"disable_uncorrectable":false}}
 ```
+
+With `--stdin` the set carries `"stdin":true`: the cops get
+`options[:stdin]`, set to each `inspect` request's source (upstream holds
+the stdin source there and updates it after every correction pass;
+`Lint/ScriptPermission` checks that the key is present).
 
 ### `inspect`: run cops on one file
 
