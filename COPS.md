@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 271 | 0 | 87 | 36 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
-| false | 56 | 0 | 0 | 0 | 56 |
+| false | 55 | 0 | 0 | 1 | 56 |
 
 ## All cops
 
@@ -615,7 +615,9 @@ Default-enabled first, then by cost.
 | Layout/RedundantLineBreak | false | safe | 0 | 0.00% | bridge |  |
 | Layout/SingleLineBlockChain | false | safe | 0 | 0.00% | bridge |  |
 | Lint/ConstantResolution | false |  | 0 | 0.00% | bridge |  |
-| Lint/HeredocMethodCallPosition | false | safe | 0 | 0.00% | bridge |  |
+| Lint/HeredocMethodCallPosition | false | safe | 0 | 0.00% | verified | 0 diffs (offenses and -a/-A corrections) on the rubocop spec corpus, 
+            the src/default repos and an edge-case set (block-wrapped chains, xstr, 
+            trailing comma, op-assign/masgn targets, CRLF); no options. |
 | Lint/NumberConversion | false | unsafe | 0 | 0.00% | bridge |  |
 | Lint/ShadowingOuterLocalVariable | false |  | 0 | 0.00% | bridge |  |
 | Lint/UnusedPrivateMethod | false |  | 0 | 0.00% | bridge |  |
