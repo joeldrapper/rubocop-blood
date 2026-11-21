@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 353 | 0 | 38 | 3 | 394 |
+| true | 351 | 0 | 40 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -121,7 +121,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | bridge |  |
 | Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | bridge |  |
 | Style/GlobalStdStream | true | unsafe | 827 | 0.15% | bridge |  |
-| Lint/DuplicateHashKey | true |  | 827 | 0.15% | bridge |  |
+| Lint/DuplicateHashKey | true |  | 827 | 0.15% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq |
 | Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | bridge |  |
 | Layout/SpaceAroundBlockParameters | true | safe | 799 | 0.15% | bridge |  |
 | Naming/AsciiIdentifiers | true |  | 797 | 0.15% | bridge |  |
@@ -130,7 +130,7 @@ Default-enabled first, then by cost.
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | bridge |  |
 | Style/MultilineBlockChain | true |  | 748 | 0.14% | bridge |  |
 | Style/FormatStringToken | true | safe | 746 | 0.14% | bridge |  |
-| Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | bridge |  |
+| Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | ported | nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge |
 | Style/NumericLiterals | true | safe | 705 | 0.13% | bridge |  |
 | Style/MethodDefParentheses | true | safe | 692 | 0.13% | bridge |  |
 | Style/SymbolLiteral | true | safe | 660 | 0.12% | bridge |  |
