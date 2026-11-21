@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 229 | 0 | 102 | 63 | 394 |
+| true | 226 | 0 | 102 | 66 | 394 |
 | pending | 157 | 0 | 1 | 5 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
@@ -374,7 +374,8 @@ Default-enabled first, then by cost.
 | Style/KeywordParametersOrder | true | safe | 18 | 0.00% | bridge |  |
 | Style/ClassCheck | true | safe | 17 | 0.00% | bridge |  |
 | Style/DoubleNegation | true | unsafe | 17 | 0.00% | bridge |  |
-| Style/PreferredHashMethods | true | unsafe | 16 | 0.00% | bridge |  |
+| Style/PreferredHashMethods | true | unsafe | 16 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            EnforcedStyle: verbose, autocorrect -a/-A (repos and specs) |
 | Lint/DuplicateCaseCondition | true |  | 16 | 0.00% | bridge |  |
 | Style/MultilineWhenThen | true | safe | 16 | 0.00% | bridge |  |
 | Bundler/OrderedGems | true | safe | 15 | 0.00% | bridge |  |
@@ -409,7 +410,7 @@ Default-enabled first, then by cost.
             10 real-repo dirs own/default config (0 offenses); no config options, no autocorrect |
 | Style/ClassVars | true |  | 4 | 0.00% | bridge |  |
 | Security/JSONLoad | true | unsafe | 4 | 0.00% | bridge |  |
-| Style/NegatedWhile | true | safe | 3 | 0.00% | bridge |  |
+| Style/NegatedWhile | true | safe | 3 | 0.00% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. `begin...end while !x` and the `while (())` NoMethodError |
 | Style/Dir | true | safe | 3 | 0.00% | bridge |  |
 | Security/Eval | true |  | 3 | 0.00% | bridge |  |
 | Style/CommandLiteral | true | safe | 3 | 0.00% | bridge |  |
@@ -429,7 +430,7 @@ Default-enabled first, then by cost.
 | Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | bridge |  |
 | Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
 | Style/Attr | true | safe | 1 | 0.00% | bridge |  |
-| Style/Strip | true | safe | 0 | 0.00% | bridge |  |
+| Style/Strip | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (own and default config), edge cases (op-assign sends, blocks, block-pass, CRLF); -a/-A autocorrect. No options. |
 | Bundler/GemFilename | true |  | 0 | 0.00% | bridge |  |
 | Security/YAMLLoad | true | unsafe | 0 | 0.00% | bridge |  |
 | Bundler/InsecureProtocolSource | true | safe | 0 | 0.00% | bridge |  |
