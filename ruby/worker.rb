@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# rubocop-native bridge worker. Protocol v4, NOT FROZEN; see
+# rubocop-native bridge worker. Protocol v5, NOT FROZEN; see
 # docs/bridge-protocol.md for the wire format.
 #
 #   ruby ruby/worker.rb
@@ -9,7 +9,8 @@
 # The process is long-lived: it loads RuboCop once, then inspects any number
 # of files with configs the client registers once and refers to by id.
 #
-# The worker never writes files and never reads `rubocop:disable` comments:
+# The worker writes no files but its compile cache (below), and never reads
+# `rubocop:disable` comments:
 # the client sends each file's disabled line ranges, which cops consult
 # (`Base#enabled_line?`), and marks disabled offenses itself.
 
@@ -21,6 +22,50 @@ PROTO_IN = $stdin.dup.binmode
 PROTO_OUT = $stdout.dup.binmode
 $stdout.reopen($stderr)
 $stdin.reopen(File::NULL)
+
+# A compile cache for the Ruby the worker loads (RuboCop, its cops,
+# plugins), as bootsnap's is: compiled instruction sequences go to the
+# directory the client names, keyed by the file's path, size and mtime
+# and the Ruby that compiled them. Loading RuboCop is most of a worker's
+# start-up, and most of that is compiling.
+# CRuby only (JRuby and TruffleRuby have no `RubyVM::InstructionSequence`).
+if ENV.fetch('RUBOCOP_NATIVE_ISEQ_CACHE', '') != '' &&
+   defined?(RubyVM::InstructionSequence) &&
+   RubyVM::InstructionSequence.respond_to?(:load_from_binary) &&
+   !RubyVM::InstructionSequence.respond_to?(:load_iseq)
+  require 'digest/sha2'
+
+  module RuboCopNativeIseqCache
+    DIR = ENV.fetch('RUBOCOP_NATIVE_ISEQ_CACHE').dup.freeze
+    SALT = [RUBY_VERSION, RUBY_REVISION, RUBY_PLATFORM,
+            RubyVM::InstructionSequence.compile_option.sort.inspect].join(':').freeze
+
+    def load_iseq(path)
+      st = File.stat(path)
+      key = Digest::SHA256.hexdigest("#{SALT}:#{path}:#{st.size}:#{st.mtime.to_r}")
+      file = File.join(DIR, key[0, 2], key)
+      begin
+        return RubyVM::InstructionSequence.load_from_binary(File.binread(file))
+      rescue SystemCallError, RuntimeError, TypeError, ArgumentError
+        # Not cached yet (or unreadable): compile and store it.
+      end
+      iseq = RubyVM::InstructionSequence.compile_file(path)
+      begin
+        FileUtils.mkdir_p(File.dirname(file))
+        tmp = "#{file}.#{Process.pid}.tmp"
+        File.binwrite(tmp, iseq.to_binary)
+        File.rename(tmp, file)
+      rescue SystemCallError, RuntimeError, TypeError
+        # A read-only or full cache only costs the compile.
+      end
+      iseq
+    rescue SyntaxError, SystemCallError, RuntimeError
+      nil # Ruby compiles (and reports) it the usual way.
+    end
+  end
+  require 'fileutils'
+  RubyVM::InstructionSequence.singleton_class.prepend(RuboCopNativeIseqCache)
+end
 
 require 'json'
 require 'base64'
@@ -40,7 +85,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 4
+  PROTOCOL_VERSION = 5
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -413,6 +458,7 @@ module RuboCopNativeWorker
 
     def register_config(header, payload)
       t0 = RuboCopNativeWorker.now_us
+      (header['evict'] || []).each { |id| @configs.delete(id) }
       doc = JSON.parse(payload)
       @configs[header.fetch('config')] = ConfigEntry.new(doc)
       { 'ok' => true, 't' => { 'config_us' => RuboCopNativeWorker.now_us - t0 } }

@@ -123,6 +123,10 @@ impl super::NativeCop for MethodCallWithoutArgsParentheses {
             parser: reparsed_equivalence::Parser::for_config(config),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

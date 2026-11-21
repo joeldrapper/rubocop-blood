@@ -57,6 +57,10 @@ impl super::NativeCop for StringLiteralsInInterpolation {
         };
         Ok(Box::new(Configured { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

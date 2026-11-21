@@ -116,6 +116,10 @@ impl super::NativeCop for PercentLiteralDelimiters {
             own.get("PreferredDelimiters"),
         )?))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {
@@ -601,7 +605,7 @@ mod tests {
         for (k, v) in pairs {
             h.insert(Value::str(*k), v.clone());
         }
-        Some(Value::Hash(h))
+        Some(Value::hash(h))
     }
 
     fn cfg(pairs: &[(&str, &str)]) -> Config {
