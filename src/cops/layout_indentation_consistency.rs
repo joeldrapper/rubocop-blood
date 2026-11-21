@@ -265,9 +265,8 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
     }
 
     fn indentation_width_enabled_at(&self, item: &Item) -> bool {
-        self.file.comment_config.is_none_or(|cc| {
-            cc.cop_enabled_at_line(INDENTATION_WIDTH, line0(self.file.source, item.begin))
-        })
+        self.file
+            .cop_enabled_at_line(INDENTATION_WIDTH, line0(self.file.source, item.begin))
     }
 
     fn check_alignment(&mut self, items: &[Item], base: Option<usize>) {

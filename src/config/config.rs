@@ -77,8 +77,8 @@ pub struct Config {
     gem_versions: OnceLock<Option<Vec<(String, String)>>>,
     path_sourced: OnceLock<Option<Vec<String>>>,
     cop_cache: Mutex<HashMap<String, Arc<CopConfig>>>,
-    cops: OnceLock<HashMap<String, CopConfig>>,
-    badges: OnceLock<HashMap<String, CopConfig>>,
+    cops: OnceLock<HashMap<String, Arc<CopConfig>>>,
+    badges: OnceLock<HashMap<String, Arc<CopConfig>>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -261,18 +261,20 @@ impl Config {
                 self.cop_keys()
                     .into_iter()
                     .map(|n| {
-                        let c = self.compute_for_cop(&n);
+                        let c = intern(self.compute_for_cop(&n));
                         (n, c)
                     })
                     .collect()
             })
             .get(cop)
+            .map(|c| &**c)
     }
 
     /// `Config#for_cop` for any name.
     pub fn for_cop_owned(&self, cop: &str) -> Arc<CopConfig> {
-        if let Some(c) = self.for_cop(cop) {
-            return Arc::new(c.clone());
+        self.for_cop(cop);
+        if let Some(c) = self.cops.get().and_then(|m| m.get(cop)) {
+            return c.clone();
         }
         let mut cache = self.cop_cache.lock().unwrap();
         cache
@@ -313,12 +315,23 @@ impl Config {
                 self.cop_keys()
                     .into_iter()
                     .map(|n| {
-                        let c = self.compute_for_badge(&n);
+                        let c = intern(self.compute_for_badge(&n));
                         (n, c)
                     })
                     .collect()
             })
             .get(cop)
+            .map(|c| &**c)
+    }
+
+    /// [`Config::for_badge`] as a shared value (interned: identical
+    /// sections of different configs are one allocation).
+    pub fn for_badge_arc(&self, cop: &str) -> Arc<CopConfig> {
+        self.for_badge(cop);
+        match self.badges.get().and_then(|m| m.get(cop)) {
+            Some(c) => c.clone(),
+            None => Arc::new(self.compute_for_badge(cop)),
+        }
     }
 
     pub fn for_badge_owned(&self, cop: &str) -> CopConfig {
@@ -866,6 +879,83 @@ pub(crate) fn bundler_lock_file_path(
     ["Gemfile.lock", "gems.locked"]
         .iter()
         .find_map(|name| ctx.find_file_upwards(name, base_dir, None))
+}
+
+/// Every distinct cop section seen in the run, so that configs which
+/// share a section (most of them share most) share its allocation. The
+/// spec corpus resolves thousands of configs, each with two maps of every
+/// cop's section; without this they were most of a 9 GB peak.
+fn intern(c: CopConfig) -> Arc<CopConfig> {
+    use std::hash::{Hash as _, Hasher};
+    static TABLE: OnceLock<Mutex<HashMap<u64, Vec<Arc<CopConfig>>>>> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.name.hash(&mut h);
+    fingerprint_hash(&c.params, &mut h);
+    let key = h.finish();
+    let mut table = TABLE.get_or_init(Default::default).lock().unwrap();
+    let bucket = table.entry(key).or_default();
+    if let Some(found) = bucket
+        .iter()
+        .find(|e| e.name == c.name && identical_hash(&e.params, &c.params))
+    {
+        return found.clone();
+    }
+    let c = Arc::new(c);
+    bucket.push(c.clone());
+    c
+}
+
+/// An order-sensitive structural hash (`Value`'s own `Hash` ignores hash
+/// contents, its `==` hash order).
+fn fingerprint(v: &Value, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    std::mem::discriminant(v).hash(h);
+    match v {
+        Value::Nil => {}
+        Value::Bool(b) => b.hash(h),
+        Value::Int(i) => i.hash(h),
+        Value::Float(f) => f.to_bits().hash(h),
+        Value::Str(s) | Value::Sym(s) => s.hash(h),
+        Value::Regexp(r) => {
+            r.source.hash(h);
+            r.options.hash(h);
+        }
+        Value::Array(a) => {
+            a.len().hash(h);
+            a.iter().for_each(|e| fingerprint(e, h));
+        }
+        Value::Hash(m) => fingerprint_hash(m, h),
+    }
+}
+
+fn fingerprint_hash(m: &Hash, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    m.len().hash(h);
+    for (k, v) in m {
+        fingerprint(k, h);
+        fingerprint(v, h);
+    }
+}
+
+/// Exactly the same value: same variants, floats by bits, hashes in the
+/// same order.
+fn identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| identical(p, q))
+        }
+        (Value::Hash(x), Value::Hash(y)) => identical_hash(x, y),
+        (Value::Regexp(x), Value::Regexp(y)) => x.source == y.source && x.options == y.options,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b) && a == b,
+    }
+}
+
+fn identical_hash(a: &Hash, b: &Hash) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((ka, va), (kb, vb))| identical(ka, kb) && identical(va, vb))
 }
 
 #[cfg(test)]
