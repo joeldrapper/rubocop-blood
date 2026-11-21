@@ -70,7 +70,7 @@ fn dump_configs() {
         let line = match store {
             Err(e) => error_line(dir, &e.message),
             Ok(store) => match store.for_dir(std::path::Path::new(dir)) {
-                Ok(c) => String::from_utf8(c.bridge_document())
+                Ok(c) => String::from_utf8(c.bridge_document(None))
                     .unwrap()
                     .trim_end()
                     .to_string(),

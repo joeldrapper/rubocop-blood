@@ -27,8 +27,7 @@
 //!   shapes (calls, variables, constants, literals, parentheses) and falls
 //!   back to the source text for anything else.
 
-use super::util::{literal_block, offense, send_range};
-use crate::config::value::Value;
+use super::util::{literal_block, nil_methods, offense, operator_method, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Location, Node, Visit};
@@ -44,64 +43,10 @@ pub const COP: super::Cop = super::Cop {
 
 const MSG: &str = "Do not chain ordinary method call after safe navigation operator.";
 
-/// `nil.methods` in an upstream run (Ruby 3.3.6, json and psych loaded),
-/// and `other_stdlib_methods` (`to_d`).
-const NIL_METHODS: &str = "\
-    ! != !~ & <=> == === =~ ^ __id__ __send__ class clone define_singleton_method display \
-    dup enum_for eql? equal? extend freeze frozen? hash inspect instance_eval instance_exec \
-    instance_of? instance_variable_defined? instance_variable_get instance_variable_set \
-    instance_variables is_a? itself kind_of? method methods nil? object_id private_methods \
-    protected_methods public_method public_methods public_send rationalize \
-    remove_instance_variable respond_to? send singleton_class singleton_method \
-    singleton_methods tap then to_a to_c to_enum to_f to_h to_i to_json to_r to_s to_yaml \
-    yield_self | to_d";
-
-/// Added to `NilClass` by `active_support/core_ext/object/blank` (which
-/// `rubocop-discourse` requires).
-const ACTIVE_SUPPORT_BLANK: &[&str] = &["blank?", "duplicable?", "presence", "present?"];
-
-/// Plugin gems that leave `nil.methods` as it is.
-const PLAIN_PLUGINS: &[&str] = &[
-    "rubocop-capybara",
-    "rubocop-factory_bot",
-    "rubocop-i18n",
-    "rubocop-internal_affairs",
-    "rubocop-md",
-    "rubocop-minitest",
-    "rubocop-packaging",
-    "rubocop-performance",
-    "rubocop-rails",
-    "rubocop-rake",
-    "rubocop-rspec",
-    "rubocop-rspec_rails",
-];
-
-const OPERATOR_METHODS: &str = "\
-    | ^ & <=> == === =~ > >= < <= << >> + - * / % ** ~ +@ -@ !@ ~@ [] []= ! != !~ `";
-
 pub struct SafeNavigationChain;
 
 pub struct Cfg {
     nil_methods: HashSet<Vec<u8>>,
-}
-
-/// `allowed_methods` (`AllowedMethods`, plus `IgnoredMethods` and
-/// `ExcludedMethods` unless one of those holds a regexp), as symbols.
-fn allowed_methods(cop_config: &CopConfig) -> Result<Vec<String>, String> {
-    let list = |key: &str| cop_config.get(key).map(Value::to_array).unwrap_or_default();
-    let mut values = list("AllowedMethods");
-    let deprecated: Vec<Value> = [list("IgnoredMethods"), list("ExcludedMethods")].concat();
-    if !deprecated.iter().any(|v| matches!(v, Value::Regexp(_))) {
-        values.extend(deprecated);
-    }
-    values
-        .iter()
-        .map(|v| match v {
-            Value::Str(s) | Value::Sym(s) => Ok(s.clone()),
-            // `to_sym` raises upstream.
-            other => Err(format!("AllowedMethods: {}", other.inspect())),
-        })
-        .collect()
 }
 
 impl super::NativeCop for SafeNavigationChain {
@@ -114,24 +59,7 @@ impl super::NativeCop for SafeNavigationChain {
         cop_config: &CopConfig,
         config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        let mut nil_methods: HashSet<Vec<u8>> = NIL_METHODS
-            .split_whitespace()
-            .map(|m| m.as_bytes().to_vec())
-            .collect();
-        let mut loaded = config.plugins();
-        loaded.extend(config.requires());
-        for gem in &loaded {
-            if gem == "rubocop-discourse" {
-                nil_methods.extend(ACTIVE_SUPPORT_BLANK.iter().map(|m| m.as_bytes().to_vec()));
-            } else if !PLAIN_PLUGINS.contains(&gem.as_str()) {
-                return Err(format!("{gem} may change nil.methods"));
-            }
-        }
-        nil_methods.extend(
-            allowed_methods(cop_config)?
-                .into_iter()
-                .map(String::into_bytes),
-        );
+        let nil_methods = nil_methods(cop_config, config)?;
         Ok(Box::new(Cfg { nil_methods }))
     }
 }
@@ -560,10 +488,7 @@ impl<'a, 'pr> Walker<'a, 'pr> {
                 };
             }
             let name = c.name().as_slice();
-            if OPERATOR_METHODS
-                .split_whitespace()
-                .any(|m| m.as_bytes() == name)
-            {
+            if operator_method(name) {
                 return Parent::Other;
             }
             return Parent::ArgTaking {

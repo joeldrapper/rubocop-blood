@@ -563,6 +563,7 @@ fn pass(
     // `--ignore-disable-comments`.
     fctx.comment_config = cc.as_ref();
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
+    fctx.stdin = ctx.stdin.is_some();
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
@@ -601,6 +602,15 @@ fn pass(
             .pool
             .inspect(path, &src.raw, plan.doc(), &set, disabled, skip_others);
         rep.bridge_us += t0.elapsed().as_micros() as u64;
+        if let Some(crash) = result.crash {
+            // An exception upstream's Commissioner does not rescue: it ends
+            // upstream's run (`CLI#run` prints it and exits 2).
+            rep.fatal = Some(Fatal {
+                message: crash,
+                red: false,
+            });
+            return None;
+        }
         if let Some(f) = result.failure {
             let msg = format!("An error occurred while inspecting {pstr} in the Ruby bridge: {f}.");
             rep.stderr.push_str(&ctx.red(&msg));

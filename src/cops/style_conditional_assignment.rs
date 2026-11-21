@@ -25,7 +25,7 @@
 // Private to this cop until the run's corrector (draft PR #9, a port of
 // the same TreeRewriter) lands; then switch to that one.
 #[path = "style_conditional_assignment_rewriter.rs"]
-mod tree_rewriter;
+pub(crate) mod tree_rewriter;
 
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
