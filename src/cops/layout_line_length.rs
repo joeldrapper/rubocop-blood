@@ -34,6 +34,7 @@ mod uri_regexps;
 use super::util::{self, display_column};
 use crate::config::Value;
 use crate::config::value::Regexp;
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use crate::tokens::Kind as TokenKind;
@@ -94,6 +95,10 @@ fn opt_int(v: Option<&Value>, what: &str) -> Result<Option<i64>, String> {
 impl super::NativeCop for LineLength {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -405,13 +410,15 @@ impl super::ConfiguredCop for Config {
             let Some(action) = self.check_line(&prep, &comment_at, src, *l, line, *length) else {
                 continue;
             };
-            let (cols, length, edits) = match action {
-                Action::Endless { cols, edit } => (cols, *length, edit.into_iter().collect()),
+            // The endless method rewrites only `replace`, flat edits; the
+            // line breaks are `insert_before`s, a corrector.
+            let (cols, length, edits, corrector) = match action {
+                Action::Endless { cols, edit } => (cols, *length, edit.into_iter().collect(), None),
                 Action::Register { cols, length } => {
                     let b = breaks.get_or_insert_with(|| {
                         Breaker::run(self, file, &prep, &line_len, &comments)
                     });
-                    (cols, length, b.edits(self, src, *l))
+                    (cols, length, vec![], b.corrector(self, src, *l))
                 }
             };
             let line_char = idx.char_offset(idx.line_start(*l)) as i64;
@@ -428,8 +435,9 @@ impl super::ConfiguredCop for Config {
                 message: format!("Line is too long. [{length}/{max}]"),
                 begin,
                 end,
-                correctable: !edits.is_empty(),
+                correctable: !edits.is_empty() || corrector.is_some(),
                 edits,
+                corrector,
                 ..Default::default()
             });
         }
@@ -950,11 +958,11 @@ struct Breaks {
 }
 
 impl Breaks {
-    /// The corrector edits of `register_offense` for line `l`.
-    fn edits(&self, cfg: &Config, src: &SourceFile, l: usize) -> Vec<Edit> {
-        let Some(&pos) = self.range.get(&l) else {
-            return vec![];
-        };
+    /// The correction of `register_offense` for line `l`: an
+    /// `insert_before` at each one-character break range, in
+    /// `break_ranges` order.
+    fn corrector(&self, cfg: &Config, src: &SourceFile, l: usize) -> Option<Corrector> {
+        let &pos = self.range.get(&l)?;
         let delim = self.delims.get(&l).copied();
         let insertion = match delim {
             Some(d) => vec![d, b' ', b'\\', b'\n', d],
@@ -986,15 +994,14 @@ impl Breaks {
                 positions.push(util::byte_at_char(src, p));
             }
         }
-        positions
-            .into_iter()
-            .map(|p| Edit {
-                begin: p,
-                end: p,
-                replacement: insertion.clone(),
-                replacement_json: None,
-            })
-            .collect()
+        let idx = src.line_index();
+        let mut c = Corrector::new(src.raw.len());
+        for p in positions {
+            // `range_between(pos, pos + 1)`, in characters.
+            let end = util::byte_at_char(src, idx.char_offset(p) + 1).min(src.raw.len());
+            c.insert_before(p, end, insertion.clone()).ok()?;
+        }
+        Some(c)
     }
 }
 
