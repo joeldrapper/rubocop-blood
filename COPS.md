@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 301 | 0 | 82 | 11 | 394 |
+| true | 296 | 0 | 83 | 15 | 394 |
 | pending | 162 | 0 | 1 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -70,7 +70,7 @@ Default-enabled first, then by cost.
 | Style/HashSyntax | true | safe | 2348 | 0.44% | ported | all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error. |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
-| Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | bridge |  |
+| Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | ported | Token-based (`sorted_tokens`). |
@@ -124,7 +124,8 @@ Default-enabled first, then by cost.
 | Lint/DuplicateHashKey | true |  | 827 | 0.15% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq |
 | Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | bridge |  |
 | Layout/SpaceAroundBlockParameters | true | safe | 799 | 0.15% | bridge |  |
-| Naming/AsciiIdentifiers | true |  | 797 | 0.15% | bridge |  |
+| Naming/AsciiIdentifiers | true |  | 797 | 0.15% | verified | Token-based. 0 diffs: spec corpus, 5 repos (own and default config), 
+            AsciiConstants: false. |
 | Layout/SpaceAfterColon | true | safe | 779 | 0.14% | bridge |  |
 | Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | bridge |  |
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | bridge |  |
@@ -152,7 +153,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideStringInterpolation | true | safe | 557 | 0.10% | bridge |  |
 | Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | bridge |  |
 | Layout/EmptyComment | true | safe | 551 | 0.10% | bridge |  |
-| Naming/MethodParameterName | true |  | 544 | 0.10% | bridge |  |
+| Naming/MethodParameterName | true |  | 544 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, and AllowNamesEndingInNumbers false, MinNameLength 1/6/10, ForbiddenNames, AllowedNames as array and as string (substring include?). |
 | Style/WordArray | true | safe | 534 | 0.10% | bridge |  |
 | Naming/BlockParameterName | true |  | 518 | 0.10% | bridge |  |
 | Style/CommentedKeyword | true | unsafe | 500 | 0.09% | bridge |  |
@@ -198,7 +199,7 @@ Default-enabled first, then by cost.
 | Style/MixinGrouping | true | safe | 352 | 0.07% | bridge |  |
 | Style/RegexpLiteral | true | safe | 347 | 0.06% | bridge |  |
 | Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | bridge |  |
-| Naming/AccessorMethodName | true |  | 338 | 0.06% | bridge |  |
+| Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | bridge |  |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | bridge |  |
 | Style/TernaryParentheses | true | safe | 329 | 0.06% | bridge |  |
@@ -321,7 +322,7 @@ Default-enabled first, then by cost.
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
 | Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | bridge |  |
 | Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
-| Naming/ConstantName | true |  | 36 | 0.01% | bridge |  |
+| Naming/ConstantName | true |  | 36 | 0.01% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect. |
 | Lint/CircularArgumentReference | true |  | 36 | 0.01% | bridge |  |
 | Style/CaseEquality | true | safe | 35 | 0.01% | bridge |  |
 | Style/RedundantFreeze | true | safe | 35 | 0.01% | bridge |  |
