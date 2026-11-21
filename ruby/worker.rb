@@ -185,8 +185,9 @@ module RuboCopNativeWorker
         klass
       end
       options = CopSet.options_for(autocorrect, @cop_options)
-      # `--stdin`: upstream's options hold the source there; cops only ask
-      # whether the key is present (`Lint/ScriptPermission`).
+      # `--stdin`: upstream's options hold the source there (`inspect` sets
+      # each request's source, as `Team#autocorrect` updates it after every
+      # correction pass).
       options[:stdin] = '' if stdin
       @cop_sets[id] = CopSet.new(classes, @config, options)
       unknown
@@ -449,6 +450,8 @@ module RuboCopNativeWorker
       entry = config_entry(header)
       cop_set = entry.cop_set(header.fetch('cops'))
       path = header.fetch('path')
+      # `Options#parse` reads stdin in binary mode.
+      cop_set.options[:stdin] = src if cop_set.options.key?(:stdin)
 
       t0 = RuboCopNativeWorker.now_us
       ps = processed_source(entry, path, src)

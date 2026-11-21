@@ -160,8 +160,9 @@ which the cops are instantiated with (`options[:autocorrect]`,
 ```
 
 With `--stdin` the set carries `"stdin":true`: the cops get
-`options[:stdin]` (upstream holds the source there; `Lint/ScriptPermission`
-only checks that the key is present).
+`options[:stdin]`, set to each `inspect` request's source (upstream holds
+the stdin source there and updates it after every correction pass;
+`Lint/ScriptPermission` checks that the key is present).
 
 ### `inspect`: run cops on one file
 
