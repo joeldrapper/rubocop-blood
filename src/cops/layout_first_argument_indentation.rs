@@ -41,18 +41,18 @@ const BAD_MSG: &str = "Bad indentation of the first argument.";
 const SEPARATOR_ALIGNMENT_STYLES: [&str; 2] = ["EnforcedColonStyle", "EnforcedHashRocketStyle"];
 
 /// `OPERATOR_METHODS` of rubocop-ast.
-const OPERATOR_METHODS: [&[u8]; 29] = [
+const OPERATOR_METHODS: [&[u8]; 30] = [
     b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+",
     b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=",
-    b"!~",
+    b"!~", b"`",
 ];
 
 pub struct FirstArgumentIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Porting,
+    status: super::Status::Ported,
     native: Some(&FirstArgumentIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 20 style/config edge variants and all 10 corpus variants (334 offenses); structural `==` in `find_top_level_send` approximated by identical source",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,6 @@ impl super::NativeCop for FirstArgumentIndentation {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        if std::env::var_os("FAI_DEBUG").is_some() { eprintln!("FAI native {}", file.path.display()); }
         // `on_send` returns early for every node.
         if self.fixed && !self.line_break {
             return vec![];
@@ -222,7 +221,9 @@ enum Parent {
         start: usize,
     },
     /// A `splat` or `kwsplat`, starting at `start`.
-    Splat { start: usize },
+    Splat {
+        start: usize,
+    },
 }
 
 /// `find_top_level_send`'s result.
@@ -543,7 +544,11 @@ impl<'pr> Checker<'_, '_> {
     }
 
     /// Records `parent` as the Parser parent of the calls among `arguments`.
-    fn record_arguments(&mut self, parent: Parent, arguments: Option<ruby_prism::ArgumentsNode<'pr>>) {
+    fn record_arguments(
+        &mut self,
+        parent: Parent,
+        arguments: Option<ruby_prism::ArgumentsNode<'pr>>,
+    ) {
         if let Some(args) = arguments {
             for a in args.arguments().iter().filter(is_dispatch) {
                 self.parents.insert(
@@ -557,7 +562,11 @@ impl<'pr> Checker<'_, '_> {
         }
     }
 
-    fn index_write_args(&mut self, start: usize, arguments: Option<ruby_prism::ArgumentsNode<'pr>>) {
+    fn index_write_args(
+        &mut self,
+        start: usize,
+        arguments: Option<ruby_prism::ArgumentsNode<'pr>>,
+    ) {
         let parent = Parent::Send {
             send_type: true,
             aset: false,
@@ -592,7 +601,11 @@ fn argument_alignment_applies(d: &Dispatch<'_>) -> bool {
     } else {
         return false;
     };
-    elements.iter().filter(|e| e.as_assoc_node().is_some()).count() >= 2
+    elements
+        .iter()
+        .filter(|e| e.as_assoc_node().is_some())
+        .count()
+        >= 2
 }
 
 fn args_of<'pr>(
@@ -625,7 +638,10 @@ fn super_range(node: &SuperNode<'_>) -> (usize, usize) {
     if let Some(a) = node.arguments() {
         end = end.max(a.location().end() as usize);
     }
-    if let Some(b) = node.block().filter(|b| b.as_block_argument_node().is_some()) {
+    if let Some(b) = node
+        .block()
+        .filter(|b| b.as_block_argument_node().is_some())
+    {
         end = end.max(b.location().end() as usize);
     }
     if let Some(r) = node.rparen_loc() {
@@ -643,7 +659,10 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         let closing = closing_paren(node.closing_loc());
         let top = entry
             .climb
-            .map(|t| Top { is_self: false, ..t })
+            .map(|t| Top {
+                is_self: false,
+                ..t
+            })
             .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
         let call_operator = node.call_operator_loc();
         let name = node.name().as_slice();
@@ -675,6 +694,19 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             self.parents.insert(range(&r), Entry { parent, climb });
         }
         self.record_arguments(parent, node.arguments());
+        // `find_top_level_send` tests `parent.receiver == top_level_send`,
+        // Parser's structural `==`: an argument equal to the receiver climbs
+        // too. Identical source stands in for structural equality.
+        if let (Some(_), Some(r), Some(args)) = (climb, node.receiver(), node.arguments()) {
+            let (rb, re) = range(&r);
+            let rtext = &self.file.source.raw[rb..re];
+            for a in args.arguments().iter().filter(is_dispatch) {
+                let (ab, ae) = range(&a);
+                if &self.file.source.raw[ab..ae] == rtext {
+                    self.parents.insert((ab, ae), Entry { parent, climb });
+                }
+            }
+        }
         ruby_prism::visit_call_node(self, node);
     }
 
@@ -686,7 +718,10 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         let closing = closing_paren(node.rparen_loc());
         let top = entry
             .climb
-            .map(|t| Top { is_self: false, ..t })
+            .map(|t| Top {
+                is_self: false,
+                ..t
+            })
             .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
         let d = Dispatch {
             start,
