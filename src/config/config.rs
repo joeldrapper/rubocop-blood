@@ -802,6 +802,14 @@ impl Config {
     pub fn plugins(&self) -> Vec<String> {
         self.ctx.globals().loaded_plugins.clone()
     }
+
+    /// Whether any plugin or required feature is loaded so far. Both are
+    /// process-wide and grow as configurations load, so this is read when
+    /// it is needed rather than cached.
+    pub fn extensions_loaded(&self) -> bool {
+        let g = self.ctx.globals();
+        !g.feature_targets.is_empty() || !g.loaded_plugins.is_empty()
+    }
 }
 
 /// `Array#|`.

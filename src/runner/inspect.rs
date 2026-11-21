@@ -411,7 +411,9 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
     let Some(version) = plan.prism_version else {
         return false;
     };
-    if !plan.plain_ruby && path.extension().is_none_or(|e| e != "rb") {
+    // Extensions are process-wide and load with each configuration, so a
+    // plan made before discovery can't know them; read them now.
+    if plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb") {
         return false;
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and

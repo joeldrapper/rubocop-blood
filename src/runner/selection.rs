@@ -81,9 +81,6 @@ pub struct ConfigPlan {
     /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
     /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
     pub prism_version: Option<ruby_prism::Version>,
-    /// No plugins or required features: nothing can turn a file into Ruby
-    /// before it is parsed (as rubocop-md does).
-    pub plain_ruby: bool,
 }
 
 /// The Prism version `ProcessedSource#parser_class` picks for
@@ -168,7 +165,6 @@ impl ConfigPlan {
         }
         ConfigPlan {
             prism_version: prism_version(&config),
-            plain_ruby: config.requires().is_empty() && config.plugins().is_empty(),
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,
