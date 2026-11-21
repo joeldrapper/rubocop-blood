@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# rubocop-native bridge worker. Protocol v4, NOT FROZEN; see
+# rubocop-native bridge worker. Protocol v5, NOT FROZEN; see
 # docs/bridge-protocol.md for the wire format.
 #
 #   ruby ruby/worker.rb
@@ -82,7 +82,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 4
+  PROTOCOL_VERSION = 5
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -455,6 +455,7 @@ module RuboCopNativeWorker
 
     def register_config(header, payload)
       t0 = RuboCopNativeWorker.now_us
+      (header['evict'] || []).each { |id| @configs.delete(id) }
       doc = JSON.parse(payload)
       @configs[header.fetch('config')] = ConfigEntry.new(doc)
       { 'ok' => true, 't' => { 'config_us' => RuboCopNativeWorker.now_us - t0 } }

@@ -249,10 +249,16 @@ impl Worker {
         Ok(resp)
     }
 
-    pub fn register_config(&mut self, id: u64, config_json: &[u8]) -> io::Result<Value> {
+    /// Registers a config, first dropping the `evict`ed ones (and their cop
+    /// sets).
+    pub fn register_config(&mut self, id: u64, config_json: &[u8], evict: &[u64]) -> io::Result<Value> {
+        let mut header = json!({"config": id});
+        if !evict.is_empty() {
+            header["evict"] = json!(evict);
+        }
         // The config travels as a binary payload whatever the source framing.
         let framing = std::mem::replace(&mut self.framing, SourceFraming::Binary);
-        let r = self.request_ok("config", json!({"config": id}), Some(config_json));
+        let r = self.request_ok("config", header, Some(config_json));
         self.framing = framing;
         r
     }
