@@ -63,7 +63,8 @@ impl super::NativeCop for ScriptPermission {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        if cfg!(windows) {
+        // Upstream: `return if @options.key?(:stdin)`.
+        if cfg!(windows) || file.stdin {
             return vec![];
         }
         let raw = &file.source.raw;
