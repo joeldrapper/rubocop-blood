@@ -182,7 +182,7 @@ impl super::ConfiguredCop for Cfg {
                         end,
                         ..Offense::default()
                     };
-                    if file.offense_enabled(COP_NAME, begin, end) {
+                    if file.enabled_lines(COP_NAME, begin, end) {
                         // Only ASCII bytes are in the range (see the module docs).
                         let cop_name = String::from_utf8_lossy(&raw[begin..end]);
                         match self.qualify(&cop_name) {
