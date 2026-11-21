@@ -505,8 +505,18 @@ pub mod ordered_gem_node {
                 .filter(|&b| b != b'-' && b != b'_')
                 .collect()
         };
-        if stripped.is_ascii() || !file.source.encoding().name.eq_ignore_ascii_case("UTF-8") {
+        if stripped.is_ascii() || file.source.encoding().is_binary() {
             return Ok(stripped.to_ascii_lowercase());
+        }
+        if !file.source.encoding().name.eq_ignore_ascii_case("UTF-8") {
+            // Parser's buffer re-encodes the source to UTF-8 first, so the
+            // name upstream downcases is UTF-8.
+            let s = file.source.decode_bytes(&stripped);
+            return Ok(s
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+                .into_bytes());
         }
         let s = std::str::from_utf8(&stripped).map_err(|_| {
             if consider_punctuation {
@@ -577,7 +587,7 @@ pub mod ordered_gem_node {
             if !same_group(previous, current) {
                 continue;
             }
-            let text = |n: &[u8]| String::from_utf8_lossy(n).into_owned();
+            let text = |n: &[u8]| file.source.decode_bytes(n).into_owned();
             let msg = message(&text(&current.name), &text(&previous.name));
             let corrector = correct(file, current, previous, &source_begin);
             offenses.push(Offense {
