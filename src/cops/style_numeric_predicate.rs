@@ -623,7 +623,7 @@ mod tests {
     fn cfg(style: Style, allowed: &[&str], patterns: &[&str]) -> Config {
         use crate::config::Value;
         let mut params = crate::config::value::Hash::default();
-        let arr = |v: &[&str]| Value::Array(v.iter().map(|s| Value::str(*s)).collect());
+        let arr = |v: &[&str]| Value::array(v.iter().map(|s| Value::str(*s)).collect());
         params.insert(Value::str("AllowedMethods"), arr(allowed));
         params.insert(Value::str("AllowedPatterns"), arr(patterns));
         let cc = crate::config::CopConfig {

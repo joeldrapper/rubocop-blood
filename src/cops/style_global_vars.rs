@@ -136,7 +136,7 @@ impl super::NativeCop for GlobalVars {
             return Err("AllowedVariables is not an array".to_string());
         };
         let mut user_vars = Vec::with_capacity(items.len());
-        for item in items {
+        for item in items.iter() {
             match item {
                 Value::Str(s) | Value::Sym(s) => user_vars.push(s.as_bytes().to_vec()),
                 _ => return Err("AllowedVariables holds a non-string".to_string()),
