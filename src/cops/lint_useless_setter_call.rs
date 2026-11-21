@@ -168,7 +168,7 @@ impl Walker<'_, '_> {
             return;
         }
         let src = self.file.source;
-        let source_name = String::from_utf8_lossy(&src.raw[begin..end]).into_owned();
+        let source_name = src.text(begin, end).into_owned();
         let lloc = call.location();
         let (lbegin, lend) = (lloc.start() as usize, lloc.end() as usize);
         let mut text = String::from("\n");
