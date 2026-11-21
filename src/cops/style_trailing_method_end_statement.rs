@@ -75,6 +75,11 @@ impl super::ConfiguredCop for Settings {
             idx: file.source.line_index(),
             whitequark: self.whitequark,
             offenses: Vec::new(),
+            heredocs: if self.whitequark {
+                heredoc_bodies(&file.parse.node())
+            } else {
+                Vec::new()
+            },
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -86,6 +91,77 @@ struct Walker<'a> {
     idx: &'a LineIndex,
     whitequark: bool,
     offenses: Vec<Offense>,
+    /// Heredoc bodies as (body start, end of the terminator line), for
+    /// skipping them while looking for Parser's `then` token.
+    heredocs: Vec<(usize, usize)>,
+}
+
+/// Collects heredoc bodies (see [`Walker::heredocs`]).
+#[derive(Default)]
+struct Heredocs(Vec<(usize, usize)>);
+
+impl Heredocs {
+    fn add(
+        &mut self,
+        opening: Option<ruby_prism::Location<'_>>,
+        first: Option<usize>,
+        closing: Option<ruby_prism::Location<'_>>,
+    ) {
+        let (Some(o), Some(c)) = (opening, closing) else {
+            return;
+        };
+        if !o.as_slice().starts_with(b"<<") {
+            return;
+        }
+        let close = c.start() as usize;
+        self.0
+            .push((first.map_or(close, |f| f.min(close)), c.end() as usize));
+    }
+}
+
+impl<'pr> Visit<'pr> for Heredocs {
+    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+        self.add(
+            node.opening_loc(),
+            Some(node.content_loc().start() as usize),
+            node.closing_loc(),
+        );
+    }
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        self.add(
+            Some(node.opening_loc()),
+            Some(node.content_loc().start() as usize),
+            Some(node.closing_loc()),
+        );
+    }
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        let first = node
+            .parts()
+            .iter()
+            .next()
+            .map(|p| p.location().start() as usize);
+        self.add(node.opening_loc(), first, node.closing_loc());
+        ruby_prism::visit_interpolated_string_node(self, node);
+    }
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        let first = node
+            .parts()
+            .iter()
+            .next()
+            .map(|p| p.location().start() as usize);
+        self.add(Some(node.opening_loc()), first, Some(node.closing_loc()));
+        ruby_prism::visit_interpolated_x_string_node(self, node);
+    }
+}
+
+/// The heredoc bodies of `root`.
+fn heredoc_bodies(root: &ruby_prism::Node<'_>) -> Vec<(usize, usize)> {
+    let mut h = Heredocs::default();
+    h.visit(root);
+    h.0
 }
 
 /// End offset of a statement list (its last statement).
@@ -232,6 +308,10 @@ impl Walker<'_> {
                     if semi.is_none() {
                         newline = true;
                     }
+                    // Pending heredoc bodies start on the next line.
+                    while let Some(&(_, end)) = self.heredocs.iter().find(|h| h.0 == i) {
+                        i = end;
+                    }
                     // `=begin` ... `=end` comments start at a line start.
                     if src[i..].starts_with(b"=begin")
                         && src.get(i + 6).is_none_or(|&b| is_space(b))
@@ -292,6 +372,7 @@ mod tests {
             idx: file.line_index(),
             whitequark,
             offenses: Vec::new(),
+            heredocs: super::heredoc_bodies(&parse.node()),
         };
         ruby_prism::Visit::visit(&mut w, &parse.node());
         w.offenses
