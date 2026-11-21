@@ -709,7 +709,7 @@ fn execute_runner(
     let wall = t_start.elapsed();
     pool.shutdown();
     if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1") {
-        print_stats(&pool, wall, bridge_us, n_workers, files.len());
+        print_stats(&pool, wall, bridge_us, n_workers.max(1).min(files.len()), files.len());
     }
     if let Some(f) = fatal {
         let _ = out.flush();
@@ -843,6 +843,14 @@ fn print_stats(
         busy,
         share,
         bridge_us as f64 / 1e6,
+    ));
+    let sec = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+    let (wait, rpc, parse, cops, convert) =
+        (sec(&st.wait_us), sec(&st.rpc_us), sec(&st.parse_us), sec(&st.cops_us), sec(&st.convert_us));
+    eprint_str(&format!(
+        "rubocop-native stats: bridge split: waiting for a worker {wait:.3}s, registering configs and cops {:.3}s, inspect round trips {rpc:.3}s (worker: parse {parse:.3}s, cops {cops:.3}s, convert {convert:.3}s; pipe and codec {:.3}s)\n",
+        (busy - wait - rpc).max(0.0),
+        rpc - parse - cops - convert,
     ));
 }
 

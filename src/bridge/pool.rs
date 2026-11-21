@@ -163,6 +163,17 @@ pub struct Stats {
     pub busy_us: AtomicU64,
     /// Time from first spawn to first worker ready (µs).
     pub first_boot_us: AtomicU64,
+    /// Waiting for a free worker (µs, summed over threads).
+    pub wait_us: AtomicU64,
+    /// The `inspect` round trips themselves (µs): the worker's time plus
+    /// encoding, the pipe and decoding.
+    pub rpc_us: AtomicU64,
+    /// The worker's own split of its `inspect` time (µs): `parse_us`
+    /// (ProcessedSource), `cops_us` (the Commissioner), `convert_us` (the
+    /// response).
+    pub parse_us: AtomicU64,
+    pub cops_us: AtomicU64,
+    pub convert_us: AtomicU64,
 }
 
 impl Pool {
@@ -315,10 +326,14 @@ impl Pool {
         disabled: Option<Value>,
         skip_others: bool,
     ) -> FileResult {
+        let t_wait = Instant::now();
         let mut slot = match self.checkout() {
             Ok(s) => s,
             Err(e) => return failure(e),
         };
+        self.stats
+            .wait_us
+            .fetch_add(t_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut result = FileResult::default();
         let resp = (|| -> std::io::Result<Value> {
             if !slot.configs.contains(&config.id) {
@@ -350,7 +365,12 @@ impl Pool {
             if skip_others {
                 header["others"] = json!("skip");
             }
-            slot.worker.request("inspect", header, Some(src))
+            let t_rpc = Instant::now();
+            let r = slot.worker.request("inspect", header, Some(src));
+            self.stats
+                .rpc_us
+                .fetch_add(t_rpc.elapsed().as_micros() as u64, Ordering::Relaxed);
+            r
         })();
         let resp = match resp {
             Ok(r) => {
@@ -381,6 +401,14 @@ impl Pool {
                 e["message"].as_str().unwrap_or("")
             ));
             return result;
+        }
+        let t = &resp["t"];
+        for (key, stat) in [
+            ("parse_us", &self.stats.parse_us),
+            ("cops_us", &self.stats.cops_us),
+            ("convert_us", &self.stats.convert_us),
+        ] {
+            stat.fetch_add(t[key].as_u64().unwrap_or(0), Ordering::Relaxed);
         }
         if let Some(list) = resp["offenses"].as_array() {
             result.offenses = list.iter().map(bridge_offense).collect();
