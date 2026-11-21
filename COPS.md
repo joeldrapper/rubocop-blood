@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 221 | 0 | 102 | 71 | 394 |
+| true | 216 | 0 | 105 | 73 | 394 |
 | pending | 156 | 0 | 1 | 6 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
@@ -120,7 +120,10 @@ Default-enabled first, then by cost.
             `(Proc.new)` raises NoMethodError as upstream does |
 | Layout/TrailingWhitespace | true | safe | 933 | 0.17% | ported | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). One diff: `__END__\r\r\n` is a data marker for the native tokens but not for Parser before ruby33, so lines after it are checked upstream at the default target |
 | Style/TrivialAccessors | true | safe | 927 | 0.17% | ported | zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped |
-| Style/RedundantBegin | true | safe | 921 | 0.17% | bridge |  |
+| Style/RedundantBegin | true | safe | 921 | 0.17% | ported | zero diffs: spec corpus, 5 repos (default + src), LineLength/SpaceInsideParens/
+            MultilineMemoization/TargetRuby 2.4 variants, autocorrect -a/-A (repos + rubocop specs); 
+            reproduces setter csend parents counting as `assignment?` and the ClobberingError 
+            of a modifier-if `end` sharing its statement's line |
 | Style/SignalException | true | safe | 909 | 0.17% | ported | 0 diffs: spec corpus (all 3 EnforcedStyles), 10 real-world runs, scratch configs (only_raise/only_fail/semantic incl. nested rescue/else/ensure, rescue modifiers, Kernel op-assigns, csend, def fail, CRLF); autocorrect a/A 0 diffs on repos, A on specs (a on specs: rn OOM-killed in shared cgroup, 0 correction diffs before the kill) |
 | Layout/SpaceInsideReferenceBrackets | true | safe | 899 | 0.17% | bridge |  |
 | Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | bridge |  |
@@ -200,7 +203,7 @@ Default-enabled first, then by cost.
 | Style/OptionalArguments | true |  | 372 | 0.07% | bridge |  |
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
-| Style/SelfAssignment | true | safe | 362 | 0.07% | bridge |  |
+| Style/SelfAssignment | true | safe | 362 | 0.07% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | bridge |  |
 | Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
 | Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
@@ -212,7 +215,7 @@ Default-enabled first, then by cost.
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | bridge |  |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (3 offenses), corpus default + Ruby 2.7/3.3/3.4/AutoCorrect-off variants, edge cases (operators, setters, defs, endless, multiline args, CRLF, BOM, multibyte; 52 offenses) |
-| Style/TernaryParentheses | true | safe | 329 | 0.06% | bridge |  |
+| Style/TernaryParentheses | true | safe | 329 | 0.06% | ported | 0 diffs incl. -a/-A: spec corpus (86 offenses, 6 groups), default+src corpus, all 3 styles and AllowSafeAssignment false on rails/discourse/mastodon; ReparsedEquivalence gate via Prism reparse (CRLF fragment truncation reproduced) |
 | Layout/ParameterAlignment | true | safe | 329 | 0.06% | bridge |  |
 | Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | ported | 0 diffs: spec corpus, src+default corpus, both styles, adversarial inputs; autocorrect -a/-A 0 diffs |
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | bridge |  |
@@ -253,7 +256,9 @@ Default-enabled first, then by cost.
 | Style/MultilineIfModifier | true | safe | 179 | 0.03% | bridge |  |
 | Lint/PercentStringArray | true | unsafe | 172 | 0.03% | bridge |  |
 | Lint/ElseLayout | true | safe | 167 | 0.03% | verified | a non-integer or negative `IndentationWidth`/`Width` goes to the bridge |
-| Style/NestedModifier | true | safe | 166 | 0.03% | bridge |  |
+| Style/NestedModifier | true | safe | 166 | 0.03% | verified | no options; zero diffs: spec corpus, real-world corpus (default and own configs), 
+            autocorrect -a/-A (repos and rubocop spec suite); setter operands 
+            (`a.b = 1` -> `(a.b=(1))`) and the `defined? a && b` correction reproduced |
 | Style/NegatedUnless | true | safe | 164 | 0.03% | bridge |  |
 | Lint/DeprecatedOpenSSLConstant | true | safe | 162 | 0.03% | bridge |  |
 | Style/CaseLikeIf | true | unsafe | 162 | 0.03% | bridge |  |
@@ -265,7 +270,8 @@ Default-enabled first, then by cost.
 | Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | ported | zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus |
 | Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | bridge |  |
 | Style/RescueStandardError | true | safe | 145 | 0.03% | bridge |  |
-| Style/RedundantConditional | true | safe | 144 | 0.03% | bridge |  |
+| Style/RedundantConditional | true | safe | 144 | 0.03% | ported | zero diffs: spec corpus, real-world corpus (default and own config), 
+            IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses) |
 | Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | bridge |  |
 | Style/YodaCondition | true | unsafe | 143 | 0.03% | bridge |  |
 | Style/Sample | true | safe | 141 | 0.03% | bridge |  |
