@@ -132,6 +132,11 @@ pub struct Globals {
     pub obsoletion: Arc<Obsoletion>,
     /// `ConfigLoader.default_configuration`, once loaded.
     pub default_config: Option<Arc<Hash>>,
+    /// The defaults each configuration merges onto, per default
+    /// configuration (a plugin extends it), `Preview` and
+    /// `DisabledByDefault`/`EnabledByDefault`: computed once, so that every
+    /// configuration shares their unchanged cop hashes.
+    pub default_variants: Vec<DefaultVariant>,
     /// `ConfigLoader.loaded_plugins` (their `about.name`).
     pub loaded_plugins: Vec<String>,
     /// `ConfigLoader.loaded_features`.
@@ -140,6 +145,20 @@ pub struct Globals {
     /// (`./x`, `../x`) joined to its config file's directory. The bridge
     /// worker requires these.
     pub feature_targets: Vec<String>,
+}
+
+/// One entry of [`Globals::default_variants`].
+#[derive(Clone)]
+pub struct DefaultVariant {
+    pub defaults: Arc<Hash>,
+    pub preview: bool,
+    /// `Some(enabled)` when `DisabledByDefault` or `EnabledByDefault` set
+    /// every cop's `Enabled`.
+    pub all_enabled: Option<bool>,
+    /// The defaults with `Preview` applied (`base_defaults`).
+    pub base: Arc<Hash>,
+    /// `base` with every cop's `Enabled` set as `all_enabled` says.
+    pub variant: Arc<Hash>,
 }
 
 pub struct Ctx {
@@ -167,6 +186,7 @@ impl Ctx {
                 registry: Arc::new(Registry::core()),
                 obsoletion: Arc::new(Obsoletion::core()),
                 default_config: None,
+                default_variants: Vec::new(),
                 loaded_plugins: vec![],
                 loaded_features: vec![],
                 feature_targets: vec![],

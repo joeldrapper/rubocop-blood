@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 262 | 0 | 87 | 45 | 394 |
-| pending | 161 | 0 | 1 | 1 | 163 |
+| true | 249 | 0 | 94 | 51 | 394 |
+| pending | 159 | 0 | 1 | 3 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
 ## All cops
@@ -93,9 +93,13 @@ Default-enabled first, then by cost.
 | Style/ColonMethodCall | true | safe | 1560 | 0.29% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: same cop error |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
-| Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
+| Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | verified | Blocks of calls, `super` and lambdas; `single_line?` is the braces' (`BlockNode`). 
+            Measured on the CRLF-normalised buffer source. Upstream's `SurroundingSpace` 
+            include is unused, so the shared mixin is not needed. |
 | Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
-| Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | bridge |  |
+| Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | verified | Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). 
+            Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
+            (rails src), where no native correction is applied yet (runner gap, any cop). |
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | bridge |  |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | bridge |  |
@@ -179,7 +183,7 @@ Default-enabled first, then by cost.
 | Style/Next | true | safe | 419 | 0.08% | bridge |  |
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
 | Style/For | true | unsafe | 407 | 0.08% | bridge |  |
-| Layout/ArrayAlignment | true | safe | 407 | 0.08% | bridge |  |
+| Layout/ArrayAlignment | true | safe | 407 | 0.08% | ported | 0 diffs incl. edits: spec corpus (g01-g05) and all 10 corpus variants (960 offenses); native autocorrect 0 diffs with -a and -A |
 | Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | bridge |  |
 | Lint/RedundantWithObject | true | unsafe | 396 | 0.07% | verified | spec corpus, 5 repos own + default config (no options); 
             numblock/itblock by target Ruby; -a/-A difftest; 
@@ -227,18 +231,18 @@ Default-enabled first, then by cost.
 | Style/FrozenStringLiteralComment | true | unsafe | 253 | 0.05% | bridge |  |
 | Lint/DuplicateRequire | true | unsafe | 250 | 0.05% | bridge |  |
 | Style/Encoding | true | safe | 250 | 0.05% | bridge |  |
-| Lint/AssignmentInCondition | true | unsafe | 244 | 0.05% | bridge |  |
+| Lint/AssignmentInCondition | true | unsafe | 244 | 0.05% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Layout/SpaceInsidePercentLiteralDelimiters | true | safe | 237 | 0.04% | bridge |  |
 | Lint/OutOfRangeRegexpRef | true |  | 237 | 0.04% | bridge |  |
 | Layout/MultilineArrayBraceLayout | true | safe | 232 | 0.04% | bridge |  |
-| Lint/DisjunctiveAssignmentInConstructor | true | unsafe | 230 | 0.04% | bridge |  |
+| Lint/DisjunctiveAssignmentInConstructor | true | unsafe | 230 | 0.04% | ported |  |
 | Style/DefWithParentheses | true | safe | 228 | 0.04% | bridge |  |
 | Lint/ImplicitStringConcatenation | true | safe | 226 | 0.04% | verified | No options. 0 diffs: spec corpus (11 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (0 offenses), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus (54 offenses, 37 files corrected). |
 | Style/MissingRespondToMissing | true |  | 220 | 0.04% | verified | file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge |
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | bridge |  |
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | bridge |  |
 | Style/EmptyElse | true | safe | 199 | 0.04% | bridge |  |
-| Lint/InheritException | true | unsafe | 195 | 0.04% | bridge |  |
+| Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | bridge |  |
 | Style/EmptyMethod | true | safe | 187 | 0.03% | ported | zero diffs: spec corpus (both styles, LineLength and SingleLineMethods options) and real-world corpus |
@@ -289,7 +293,7 @@ Default-enabled first, then by cost.
 | Style/IfWithSemicolon | true | safe | 103 | 0.02% | bridge |  |
 | Lint/SafeNavigationWithEmpty | true | safe | 101 | 0.02% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and specs. No options. |
 | Lint/BinaryOperatorWithIdenticalOperands | true |  | 100 | 0.02% | bridge |  |
-| Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | bridge |  |
+| Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | ported | a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/Alias | true | safe | 95 | 0.02% | bridge |  |
 | Style/RedundantRegexpCharacterClass | true | safe | 94 | 0.02% | bridge |  |
 | Style/ClassEqualityComparison | true | unsafe | 94 | 0.02% | bridge |  |
@@ -309,7 +313,8 @@ Default-enabled first, then by cost.
 | Style/MixinUsage | true |  | 77 | 0.01% | bridge |  |
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | bridge |  |
 | Style/BlockComments | true | safe | 71 | 0.01% | bridge |  |
-| Lint/FloatComparison | true |  | 71 | 0.01% | bridge |  |
+| Lint/FloatComparison | true |  | 71 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, whitequark/prism 
+            sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options. |
 | Style/MultipleComparison | true | safe | 70 | 0.01% | bridge |  |
 | Style/UnlessElse | true | safe | 70 | 0.01% | bridge |  |
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | bridge |  |
@@ -332,7 +337,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | bridge |  |
 | Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
 | Naming/ConstantName | true |  | 36 | 0.01% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect. |
-| Lint/CircularArgumentReference | true |  | 36 | 0.01% | bridge |  |
+| Lint/CircularArgumentReference | true |  | 36 | 0.01% | ported |  |
 | Style/CaseEquality | true | safe | 35 | 0.01% | bridge |  |
 | Style/RedundantFreeze | true | safe | 35 | 0.01% | bridge |  |
 | Layout/LeadingEmptyLines | true | safe | 35 | 0.01% | bridge |  |
@@ -342,14 +347,16 @@ Default-enabled first, then by cost.
 | Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | bridge |  |
 | Style/StabbyLambdaParentheses | true | safe | 32 | 0.01% | bridge |  |
 | Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | bridge |  |
-| Lint/IdentityComparison | true | safe | 30 | 0.01% | bridge |  |
+| Lint/IdentityComparison | true | safe | 30 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config, edge-case stress file 
+            (receiverless object_id with and without disable directives, &., blocks, 
+            nested, heredocs); difftest -a/-A on rails/mastodon/discourse and -A on specs |
 | Style/RedundantException | true | safe | 30 | 0.01% | bridge |  |
 | Style/PerlBackrefs | true | safe | 30 | 0.01% | bridge |  |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
 | Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | bridge |  |
 | Style/EvenOdd | true | safe | 28 | 0.01% | bridge |  |
-| Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | bridge |  |
-| Lint/EnsureReturn | true |  | 26 | 0.00% | bridge |  |
+| Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | bridge |  |
 | Style/MultilineMemoization | true | safe | 23 | 0.00% | bridge |  |
 | Lint/RescueException | true |  | 23 | 0.00% | bridge |  |
@@ -414,7 +421,10 @@ Default-enabled first, then by cost.
 | Bundler/DuplicatedGroup | true |  | 1 | 0.00% | bridge |  |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | bridge |  |
 | Lint/EachWithObjectArgument | true |  | 1 | 0.00% | bridge |  |
-| Lint/Loop | true | unsafe | 1 | 0.00% | bridge |  |
+| Lint/Loop | true | unsafe | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
+            `IndentationWidth`/`Layout/IndentationWidth: Width` variants; 
+            difftest -a/-A (repos) and -A (specs). A non-integer or negative 
+            width goes to the bridge. |
 | Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | bridge |  |
 | Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
 | Style/Attr | true | safe | 1 | 0.00% | bridge |  |
@@ -465,8 +475,12 @@ Default-enabled first, then by cost.
 | Lint/EmptyBlock | pending |  | 0 | 0.00% | bridge |  |
 | Lint/EmptyClass | pending |  | 0 | 0.00% | bridge |  |
 | Lint/EmptyInPattern | pending |  | 0 | 0.00% | bridge |  |
-| Lint/HashNewWithKeywordArgumentsAsDefault | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/IncompatibleIoSelectWithFiberScheduler | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/HashNewWithKeywordArgumentsAsDefault | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), stress file (capacity keys, 
+            kwsplat, `&blk`, `&.`, `::Hash`, `Hash::new`, blocks, multiline); 
+            autocorrect -a/-A (repos, specs). No options. |
+| Lint/IncompatibleIoSelectWithFiberScheduler | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, src+default repos (no options), edge cases 
+            (empty-children excepts, setter/assignment parents, CRLF), 
+            difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus. |
 | Lint/ItWithoutArgumentsInBlock | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus; 5 repos, own and default config; default repos at 
             TargetRubyVersion 2.7, 3.3 (prism and whitequark), 3.4; `it` stress files at 
             2.7, 3.2, 3.3 (both engines), 3.4, 4.0. Reparses with Prism's 3.3 syntax when 

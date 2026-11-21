@@ -228,7 +228,7 @@ impl ToRuby {
                 for c in children {
                     list.push(self.accept(c)?);
                 }
-                let v = Value::Array(list);
+                let v = Value::array(list);
                 self.register(*anchor, &v);
                 Ok(v)
             }
@@ -249,7 +249,7 @@ impl ToRuby {
                         match v {
                             Node::Alias(_) | Node::Map { .. } => match val {
                                 Value::Hash(h) => {
-                                    for (hk, hv) in h {
+                                    for (hk, hv) in Arc::unwrap_or_clone(h) {
                                         hash.insert(hk, hv);
                                     }
                                 }
@@ -281,7 +281,7 @@ impl ToRuby {
                         hash.insert(key, val);
                     }
                 }
-                let v = Value::Hash(hash);
+                let v = Value::hash(hash);
                 self.register(*anchor, &v);
                 Ok(v)
             }
