@@ -5,8 +5,8 @@
 //! `ReparsedEquivalence#correction_parses?`; any exception while building
 //! the correction, including `Parser::ClobberingError`, also suppresses the
 //! offense). So the port builds the exact correction with
-//! [`TreeRewriter`] (which reports the same edits and clobbering as
-//! upstream's corrector) and reparses the result with Prism.
+//! [`Corrector`] (the run's corrector, which reports the same edits and
+//! clobbering as upstream's) and reparses the result with Prism.
 //!
 //! Parser node shapes this relies on:
 //!
@@ -22,15 +22,10 @@
 //!   `send`s `[]= << =~ !~ <=> < >` or `...=`. A safe-navigation call is a
 //!   `csend`, a call with a literal block is a `block`.
 
-// Private to this cop until the run's corrector (draft PR #9, a port of
-// the same TreeRewriter) lands; then switch to that one.
-#[path = "style_conditional_assignment_rewriter.rs"]
-mod tree_rewriter;
-
-use crate::offense::{Offense, Severity};
+use crate::corrector::{Corrector, CorrectorError};
+use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
 use std::collections::HashSet;
-use tree_rewriter::{Clobbering, TreeRewriter};
 
 pub const COP_NAME: &str = "Style/ConditionalAssignment";
 
@@ -60,6 +55,12 @@ pub struct ConditionalAssignment;
 impl super::NativeCop for ConditionalAssignment {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    /// 0 diffs with `bench/difftest.rb --autocorrect a` and `A` on all 10
+    /// corpus variants.
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -803,10 +804,10 @@ struct Checker<'a, 'c> {
     seen: HashSet<(usize, usize)>,
 }
 
-type R<T> = Result<T, Clobbering>;
+type R<T> = Result<T, CorrectorError>;
 
 fn some<T>(v: Option<T>) -> R<T> {
-    v.ok_or(Clobbering)
+    v.ok_or(CorrectorError::Clobbering)
 }
 
 impl<'pr> Visit<'pr> for Checker<'_, '_> {
@@ -822,7 +823,7 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
 }
 
 impl<'a> Checker<'a, '_> {
-    fn add(&mut self, r: (usize, usize), message: &str, rw: TreeRewriter) {
+    fn add(&mut self, r: (usize, usize), message: &str, rw: Corrector) {
         if !self.seen.insert(r) {
             return;
         }
@@ -833,17 +834,27 @@ impl<'a> Checker<'a, '_> {
             begin: r.0,
             end: r.1,
             correctable: !rw.is_empty(),
-            edits: rw.edits(),
+            edits: rw
+                .as_replacements()
+                .into_iter()
+                .map(|(begin, end, replacement)| Edit {
+                    begin,
+                    end,
+                    replacement,
+                    replacement_json: None,
+                })
+                .collect(),
+            corrector: Some(rw),
             ..Default::default()
         });
     }
 
     /// `safe_to_correct?`: the correction applies and the result parses.
-    fn parses(&self, rw: &TreeRewriter) -> bool {
+    fn parses(&self, rw: &Corrector) -> bool {
         if rw.is_empty() {
             return true;
         }
-        let corrected = rw.process(self.s.raw);
+        let corrected = rw.rewrite(self.s.raw);
         ruby_prism::parse(&corrected).is_success()
     }
 
@@ -907,7 +918,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         node: &Node<'pr>,
         branches: &[Option<Node<'pr>>],
-        correct: impl FnOnce(&Self, &mut TreeRewriter, &[Node<'pr>]) -> R<()>,
+        correct: impl FnOnce(&Self, &mut Corrector, &[Node<'pr>]) -> R<()>,
     ) {
         // allowed_statements?
         if branches.iter().any(Option::is_none) {
@@ -946,7 +957,7 @@ impl<'a> Checker<'a, '_> {
             // `tail` of an empty `()`: nil, which the corrector raises on.
             return;
         }
-        let mut rw = TreeRewriter::new(self.s.raw.len());
+        let mut rw = Corrector::new(self.s.raw.len());
         if correct(self, &mut rw, &tails).is_err() || !self.parses(&rw) {
             return;
         }
@@ -984,7 +995,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// `replace_branch_assignment`.
-    fn replace_branch_assignment(&self, rw: &mut TreeRewriter, branch: &Node<'_>) -> R<()> {
+    fn replace_branch_assignment(&self, rw: &mut Corrector, branch: &Node<'_>) -> R<()> {
         let a = some(last_child(branch))?;
         let src = self.src_of(&a);
         let replacement = match a.as_array_node() {
@@ -992,11 +1003,11 @@ impl<'a> Checker<'a, '_> {
             _ => src.to_vec(),
         };
         let r = range(branch);
-        rw.replace(r.0, r.1, &replacement)
+        rw.replace(r.0, r.1, replacement)
     }
 
     /// `correct_branches`.
-    fn correct_branches(&self, rw: &mut TreeRewriter, branches: &[Node<'_>]) -> R<()> {
+    fn correct_branches(&self, rw: &mut Corrector, branches: &[Node<'_>]) -> R<()> {
         for b in branches {
             let a = some(last_child(b))?;
             let r = range(b);
@@ -1005,7 +1016,7 @@ impl<'a> Checker<'a, '_> {
         Ok(())
     }
 
-    fn correct_if(&self, c: Cond<'_>, rw: &mut TreeRewriter, tails: &[Node<'_>]) -> R<()> {
+    fn correct_if(&self, c: Cond<'_>, rw: &mut Corrector, tails: &[Node<'_>]) -> R<()> {
         let n = c.node();
         let r = range(&n);
         if c.ternary() {
@@ -1026,29 +1037,29 @@ impl<'a> Checker<'a, '_> {
             }
             let mut out = self.lhs(&if_branch);
             out.extend_from_slice(&expr);
-            return rw.replace(r.0, r.1, &out);
+            return rw.replace(r.0, r.1, out);
         }
         // IfCorrector.correct: node.branches, tails.
         let (first, rest) = tails.split_first().unwrap();
         let (last, elsifs) = rest.split_last().unwrap();
         let lhs = self.lhs(first);
-        rw.insert_before(r.0, r.1, &lhs)?;
+        rw.insert_before(r.0, r.1, lhs.as_slice())?;
         self.replace_branch_assignment(rw, first)?;
         self.correct_branches(rw, elsifs)?;
         self.replace_branch_assignment(rw, last)?;
         let e = some(c.end_loc())?;
-        rw.insert_before(e.0, e.1, &self.indent(&lhs))
+        rw.insert_before(e.0, e.1, self.indent(&lhs))
     }
 
-    fn correct_case(&self, c: Case<'_>, rw: &mut TreeRewriter, tails: &[Node<'_>]) -> R<()> {
+    fn correct_case(&self, c: Case<'_>, rw: &mut Corrector, tails: &[Node<'_>]) -> R<()> {
         let r = range(&c.node);
         let (else_tail, whens) = tails.split_last().unwrap();
         let lhs = self.lhs(else_tail);
-        rw.insert_before(r.0, r.1, &lhs)?;
+        rw.insert_before(r.0, r.1, lhs.as_slice())?;
         self.correct_branches(rw, whens)?;
         self.replace_branch_assignment(rw, else_tail)?;
         let e = c.end_loc();
-        rw.insert_before(e.0, e.1, &self.indent(&lhs))
+        rw.insert_before(e.0, e.1, self.indent(&lhs))
     }
 
     // -- assign_inside_condition --------------------------------------------
@@ -1122,7 +1133,7 @@ impl<'a> Checker<'a, '_> {
         {
             return;
         }
-        let mut rw = TreeRewriter::new(self.s.raw.len());
+        let mut rw = Corrector::new(self.s.raw.len());
         if self
             .move_assignment_inside_condition(&mut rw, node)
             .is_err()
@@ -1133,7 +1144,7 @@ impl<'a> Checker<'a, '_> {
         self.add(range(node), ASSIGN_TO_CONDITION_MSG, rw);
     }
 
-    fn move_assignment_inside_condition(&self, rw: &mut TreeRewriter, node: &Node<'_>) -> R<()> {
+    fn move_assignment_inside_condition(&self, rw: &mut Corrector, node: &Node<'_>) -> R<()> {
         let condition = some(self.rhs(node))?;
         let first_child = if let Some(c) = Cond::of(&condition) {
             Some(c.predicate())
@@ -1161,7 +1172,7 @@ impl<'a> Checker<'a, '_> {
         (range(node).0, range(condition).0)
     }
 
-    fn ternary_move_inside(&self, rw: &mut TreeRewriter, node: &Node<'_>, rhs: &Node<'_>) -> R<()> {
+    fn ternary_move_inside(&self, rw: &mut Corrector, node: &Node<'_>, rhs: &Node<'_>) -> R<()> {
         let mut inner = dup(rhs);
         if ptype(rhs) == PType::Begin {
             let ch = begin_children(rhs);
@@ -1182,7 +1193,7 @@ impl<'a> Checker<'a, '_> {
             }
             (kids.first().copied(), kids.get(1).copied())
         } else {
-            return Err(Clobbering);
+            return Err(CorrectorError::Clobbering);
         };
         let assignment = self.assignment_range(node, rhs);
         if let Some(p) = rhs.as_parentheses_node() {
@@ -1198,7 +1209,7 @@ impl<'a> Checker<'a, '_> {
         rw.insert_before(eb.0, eb.1, text)
     }
 
-    fn if_move_inside(&self, rw: &mut TreeRewriter, node: &Node<'_>, c: Cond<'_>) -> R<()> {
+    fn if_move_inside(&self, rw: &mut Corrector, node: &Node<'_>, c: Cond<'_>) -> R<()> {
         let column = self.s.column(range(node).0);
         let cn = c.node();
         let assignment = self.assignment_range(node, &cn);
@@ -1208,7 +1219,7 @@ impl<'a> Checker<'a, '_> {
         c.branches(&mut branches);
         let last_else_line = match branches.last() {
             Some((Some(_), _)) => self.last_parent_else_line(&c),
-            _ => return Err(Clobbering),
+            _ => return Err(CorrectorError::Clobbering),
         };
         let cond_line = self.s.line(range(&cn).0);
         let ws = WsCtx {
@@ -1223,7 +1234,7 @@ impl<'a> Checker<'a, '_> {
             let branch = some(branch)?;
             let t = some(tail(&branch))?;
             let tr = range(&t);
-            rw.insert_before(tr.0, tr.1, &text)?;
+            rw.insert_before(tr.0, tr.1, text.as_slice())?;
             self.remove_whitespace_in_branches(rw, &branch, &ws)?;
             let Some(e) = parent_else else { continue };
             if self.s.line(e.0) == cond_line {
@@ -1242,12 +1253,12 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn case_move_inside(&self, rw: &mut TreeRewriter, node: &Node<'_>, c: Case<'_>) -> R<()> {
+    fn case_move_inside(&self, rw: &mut Corrector, node: &Node<'_>, c: Case<'_>) -> R<()> {
         let column = self.s.column(range(node).0);
         let assignment = self.assignment_range(node, &c.node);
         rw.remove(assignment.0, assignment.1)?;
         let text = self.s.text(assignment).to_vec();
-        let else_branch = c.else_branch().map_err(|_| Clobbering)?;
+        let else_branch = c.else_branch().map_err(|_| CorrectorError::Clobbering)?;
         let else_line = else_branch.as_ref().map(|e| self.s.line(range(e).0));
         let mut branches = c.bodies();
         branches.push((else_branch, c.keyword()));
@@ -1265,7 +1276,7 @@ impl<'a> Checker<'a, '_> {
             let branch = some(branch)?;
             let t = some(tail(&branch))?;
             let tr = range(&t);
-            rw.insert_before(tr.0, tr.1, &text)?;
+            rw.insert_before(tr.0, tr.1, text.as_slice())?;
             self.remove_whitespace_in_branches(rw, &branch, &ws)?;
             if self.s.line(keyword.0) == cond_line {
                 continue;
@@ -1279,9 +1290,9 @@ impl<'a> Checker<'a, '_> {
         Ok(())
     }
 
-    fn remove_preceding(&self, rw: &mut TreeRewriter, pos: usize, size: i64) -> R<()> {
+    fn remove_preceding(&self, rw: &mut Corrector, pos: usize, size: i64) -> R<()> {
         if size < 0 {
-            return Err(Clobbering);
+            return Err(CorrectorError::Clobbering);
         }
         let b = some(self.s.back_chars(pos, size as usize))?;
         rw.remove(b, pos)
@@ -1289,7 +1300,7 @@ impl<'a> Checker<'a, '_> {
 
     fn remove_whitespace_in_branches(
         &self,
-        rw: &mut TreeRewriter,
+        rw: &mut Corrector,
         branch: &Node<'_>,
         ws: &WsCtx,
     ) -> R<()> {
@@ -1428,7 +1439,10 @@ fn regex_find(pat: &[Item], s: &[char]) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
 
-    fn run(src: &str, inside: bool) -> Vec<(String, Vec<(usize, usize, String)>)> {
+    /// Each offense's source and its edits as `(begin, end, replacement)`.
+    type Found = Vec<(String, Vec<(usize, usize, String)>)>;
+
+    fn run(src: &str, inside: bool) -> Found {
         let cfg = Config {
             inside,
             single_line_conditions_only: true,
