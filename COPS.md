@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 356 | 0 | 35 | 3 | 394 |
+| true | 353 | 0 | 38 | 3 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -23,7 +23,7 @@ Default-enabled first, then by cost.
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | ported | Upstream raises `NoMethodError` (reported as a cop error on stderr) when a heredoc on the last token's line holds a `__END__` line before blank lines inside an interpolation; native keeps the offenses found before that point but prints no error. |
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
-| Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | bridge |  |
+| Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | bridge |  |
 | Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
 | Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
@@ -36,7 +36,7 @@ Default-enabled first, then by cost.
             (--only/--except/--safe/pending/preview flags) for config-disabled cops |
 | Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | ported | 0 diffs incl. edits: spec corpus (g01-g11) and all 10 corpus variants (236 offenses) |
 | Layout/DotPosition | true | safe | 4489 | 0.83% | ported | 0 diffs incl. edits: spec corpus (g01-g02, both styles, 37 offenses) and all 10 corpus variants (85 offenses) |
-| Layout/SpaceBeforeFirstArg | true | safe | 4455 | 0.83% | bridge |  |
+| Layout/SpaceBeforeFirstArg | true | safe | 4455 | 0.83% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
 | Lint/CopDirectiveSyntax | true | safe | 4345 | 0.81% | ported | 0 diffs: spec corpus, corpus (own/default config). An ambiguous cop name 
             (upstream raises) ends the investigation silently |
 | Style/BlockDelimiters | true | safe | 4158 | 0.77% | bridge |  |
@@ -89,7 +89,7 @@ Default-enabled first, then by cost.
 | Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | bridge |  |
 | Style/CharacterLiteral | true | safe | 1699 | 0.32% | bridge |  |
 | Style/Documentation | true |  | 1653 | 0.31% | bridge |  |
-| Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | bridge |  |
+| Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
 | Style/ColonMethodCall | true | safe | 1560 | 0.29% | bridge |  |
 | Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | bridge |  |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | bridge |  |

@@ -1,6 +1,6 @@
 //! `PrecedingFollowingAlignment` (rubocop 1.92.3), shared by the `Layout`
-//! cops that allow extra spacing for alignment (`Layout/ExtraSpacing`, and
-//! `Layout/SpaceAroundOperators` next).
+//! cops that allow extra spacing for alignment (`Layout/ExtraSpacing` and
+//! `Layout/SpaceAroundOperators`).
 //!
 //! Build one [`Alignment`] per file with [`Alignment::new`]; everything it
 //! derives (lines, token positions, comment lines, assignment tokens,
@@ -15,7 +15,10 @@
 //!   `aligned_with_something?(range)` / `aligned_with_operator?(range)`.
 //! - [`Alignment::aligned_with_preceding_equals_operator`],
 //!   [`Alignment::aligned_with_subsequent_equals_operator`]: take a token
-//!   index, return [`EqualsAlignment`] (`:yes`/`:no`/`:none`).
+//!   index, return [`EqualsAlignment`] (`:yes`/`:no`/`:none`);
+//!   [`Alignment::aligned_with_preceding_equals_range`] and
+//!   [`Alignment::aligned_with_subsequent_equals_range`] take a range, for
+//!   upstream's `Token.new(range, nil, range.source)`.
 //! - [`Alignment::assignment_tokens`] (in token order) and
 //!   [`Alignment::is_assignment_token`]; [`Alignment::relevant_assignment_lines`],
 //!   [`Alignment::alignment_lines`] (with upstream's per-line cache: a line
@@ -29,7 +32,7 @@
 //!
 //! Columns and lengths are counted in characters, as upstream does.
 
-#![allow(dead_code)] // the parts `Layout/SpaceAroundOperators` uses come with its port
+#![allow(dead_code)] // not every cop uses every part
 
 use crate::cops::FileContext;
 use crate::source::SourceFile;
@@ -392,14 +395,38 @@ impl<'f> Alignment<'f> {
 
     /// `aligned_with_preceding_equals_operator(token)`.
     pub fn aligned_with_preceding_equals_operator(&self, token: usize) -> EqualsAlignment {
-        let line = self.pos[token].line;
-        self.aligned_with_equals_sign(token, LineRange::downto(line, 1))
+        let (r, p) = self.token_range_pos(token);
+        self.aligned_with_equals_sign(r, &p, LineRange::downto(p.line, 1))
     }
 
     /// `aligned_with_subsequent_equals_operator(token)`.
     pub fn aligned_with_subsequent_equals_operator(&self, token: usize) -> EqualsAlignment {
-        let line = self.pos[token].line;
-        self.aligned_with_equals_sign(token, LineRange::upto(line, self.lines_len()))
+        let (r, p) = self.token_range_pos(token);
+        self.aligned_with_equals_sign(r, &p, LineRange::upto(p.line, self.lines_len()))
+    }
+
+    /// `aligned_with_preceding_equals_operator(Token.new(range, nil, range.source))`:
+    /// the same question for a range that need not be a token of the file.
+    pub fn aligned_with_preceding_equals_range(&self, range: Rng) -> EqualsAlignment {
+        let p = self.range_pos(range);
+        self.aligned_with_equals_sign(range, &p, LineRange::downto(p.line, 1))
+    }
+
+    /// `aligned_with_subsequent_equals_operator(Token.new(range, nil, range.source))`.
+    pub fn aligned_with_subsequent_equals_range(&self, range: Rng) -> EqualsAlignment {
+        let p = self.range_pos(range);
+        self.aligned_with_equals_sign(range, &p, LineRange::upto(p.line, self.lines_len()))
+    }
+
+    fn token_range_pos(&self, token: usize) -> (Rng, TokPos) {
+        let t = &self.toks.as_slice()[token];
+        (
+            Rng {
+                begin: t.begin,
+                end: t.end,
+            },
+            self.pos[token],
+        )
     }
 
     fn aligned_with_adjacent_line(&self, range: Rng, predicate: Predicate) -> bool {
@@ -544,9 +571,13 @@ impl<'f> Alignment<'f> {
             && p.last_col == op_last_col
     }
 
-    fn aligned_with_equals_sign(&self, token: usize, line_range: LineRange) -> EqualsAlignment {
-        let line = self.pos[token].line;
-        let token_line_indent = self.line_indentation(line);
+    fn aligned_with_equals_sign(
+        &self,
+        r: Rng,
+        p: &TokPos,
+        line_range: LineRange,
+    ) -> EqualsAlignment {
+        let token_line_indent = self.line_indentation(p.line);
         let lines = self.relevant_assignment_lines(line_range);
         let Some(&relevant) = lines.get(1) else {
             return EqualsAlignment::None;
@@ -557,12 +588,7 @@ impl<'f> Alignment<'f> {
         if self.line(relevant).is_none() {
             return EqualsAlignment::None;
         }
-        let t = &self.toks.as_slice()[token];
-        let r = Rng {
-            begin: t.begin,
-            end: t.end,
-        };
-        if self.aligned_equals_operator(r, &self.pos[token], relevant) {
+        if self.aligned_equals_operator(r, p, relevant) {
             EqualsAlignment::Yes
         } else {
             EqualsAlignment::No
