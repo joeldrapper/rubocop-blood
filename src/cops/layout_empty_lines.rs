@@ -47,6 +47,10 @@ impl super::NativeCop for EmptyLines {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(EmptyLines))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for EmptyLines {
