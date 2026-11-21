@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 264 | 0 | 87 | 43 | 394 |
+| true | 262 | 0 | 87 | 45 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -171,7 +171,7 @@ Default-enabled first, then by cost.
 | Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | verified | spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs |
 | Layout/EmptyLineAfterGuardClause | true | safe | 443 | 0.08% | bridge |  |
 | Style/CommentAnnotation | true | safe | 437 | 0.08% | bridge |  |
-| Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | bridge |  |
+| Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options. |
 | Style/NumericLiteralPrefix | true | safe | 431 | 0.08% | verified | 0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, 
             whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs |
 | Style/AccessorGrouping | true | safe | 427 | 0.08% | bridge |  |
@@ -324,7 +324,7 @@ Default-enabled first, then by cost.
 | Style/TrailingBodyOnModule | true | safe | 53 | 0.01% | bridge |  |
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | bridge |  |
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | bridge |  |
-| Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | bridge |  |
+| Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (blocks, lambdas, super, `return ()`); autocorrect a/A on rails/mastodon/discourse and the rubocop spec corpus. |
 | Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | bridge |  |
 | Lint/RaiseException | true | unsafe | 42 | 0.01% | verified | Verified: spec corpus, 5 repos own + default config, 
             AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
