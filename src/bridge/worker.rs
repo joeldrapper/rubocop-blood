@@ -26,11 +26,7 @@ pub fn worker_script() -> PathBuf {
     for b in WORKER_RB.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rubocop-native");
+    let base = cache_dir();
     let path = base.join(format!("worker-{h:016x}.rb"));
     if !path.is_file() {
         let _ = std::fs::create_dir_all(&base);
@@ -40,6 +36,16 @@ pub fn worker_script() -> PathBuf {
         }
     }
     path
+}
+
+/// rubocop-native's own cache directory (the extracted worker script, the
+/// worker's compile cache).
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rubocop-native")
 }
 
 /// How to start a worker.
@@ -97,6 +103,11 @@ impl Worker {
             .stderr(Stdio::inherit());
         if let Some(dir) = &opts.cwd {
             cmd.current_dir(dir);
+        }
+        // The worker's compile cache (ruby/worker.rb); set it empty to
+        // turn it off.
+        if std::env::var_os("RUBOCOP_NATIVE_ISEQ_CACHE").is_none() {
+            cmd.env("RUBOCOP_NATIVE_ISEQ_CACHE", cache_dir().join("iseq"));
         }
         let mut child = cmd.spawn()?;
         let mut stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
@@ -238,10 +249,21 @@ impl Worker {
         Ok(resp)
     }
 
-    pub fn register_config(&mut self, id: u64, config_json: &[u8]) -> io::Result<Value> {
+    /// Registers a config, first dropping the `evict`ed ones (and their cop
+    /// sets).
+    pub fn register_config(
+        &mut self,
+        id: u64,
+        config_json: &[u8],
+        evict: &[u64],
+    ) -> io::Result<Value> {
+        let mut header = json!({"config": id});
+        if !evict.is_empty() {
+            header["evict"] = json!(evict);
+        }
         // The config travels as a binary payload whatever the source framing.
         let framing = std::mem::replace(&mut self.framing, SourceFraming::Binary);
-        let r = self.request_ok("config", json!({"config": id}), Some(config_json));
+        let r = self.request_ok("config", header, Some(config_json));
         self.framing = framing;
         r
     }
@@ -252,10 +274,14 @@ impl Worker {
         set: u64,
         names: &[String],
         autocorrect: Option<&Value>,
+        stdin: bool,
     ) -> io::Result<Value> {
         let mut header = json!({"config": config, "set": set, "names": names});
         if let Some(a) = autocorrect {
             header["autocorrect"] = a.clone();
+        }
+        if stdin {
+            header["stdin"] = json!(true);
         }
         self.request_ok("cops", header, None)
     }
