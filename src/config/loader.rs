@@ -179,6 +179,14 @@ impl ConfigStore {
         ))
     }
 
+    /// `Config.new` with no arguments: the default configuration with no
+    /// loaded path, so the base directory is the working directory and no
+    /// `Gemfile.lock` is consulted for the target Ruby.
+    pub fn bare_default_config(&self) -> Result<Config, ConfigError> {
+        let h = default_configuration(&self.ctx)?;
+        Ok(Config::new((*h).clone(), None, self.ctx.clone()))
+    }
+
     /// Whether the Ruby helper was started (for tests and diagnostics).
     pub fn started_ruby(&self) -> bool {
         self.ctx.helper.lock().unwrap().is_some()
