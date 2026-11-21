@@ -72,8 +72,11 @@ impl super::NativeCop for HeredocDelimiterCase {
         Ok(Box::new(Cfg { uppercase }))
     }
 
+    // Corrections stay in the bridge for now: a binary-encoded source with a
+    // non-ASCII byte in the delimiter would be rewritten from the lossy
+    // decoded text (Codex review on PR #86).
     fn native_autocorrect(&self) -> bool {
-        true
+        false
     }
 }
 

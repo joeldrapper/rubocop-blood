@@ -59,7 +59,7 @@ impl super::NativeCop for ClassAndModuleCamelCase {
             _ => return Err("AllowedNames is not an array".into()),
         };
         let mut parts = Vec::with_capacity(names.len());
-        for n in names {
+        for n in names.iter() {
             if matches!(n, Value::Array(_) | Value::Hash(_)) {
                 return Err("AllowedNames holds an array or hash".into());
             }
