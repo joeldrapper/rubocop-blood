@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 346 | 0 | 45 | 3 | 394 |
+| true | 339 | 0 | 45 | 10 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -234,18 +234,18 @@ Default-enabled first, then by cost.
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | bridge |  |
 | Style/EmptyMethod | true | safe | 187 | 0.03% | bridge |  |
-| Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | bridge |  |
+| Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | verified | zero diffs: spec corpus, real-world corpus and edge cases |
 | Lint/LiteralAsCondition | true | safe | 181 | 0.03% | bridge |  |
 | Style/MultilineIfModifier | true | safe | 179 | 0.03% | bridge |  |
 | Lint/PercentStringArray | true | unsafe | 172 | 0.03% | bridge |  |
-| Lint/ElseLayout | true | safe | 167 | 0.03% | bridge |  |
+| Lint/ElseLayout | true | safe | 167 | 0.03% | verified | a non-integer or negative `IndentationWidth`/`Width` goes to the bridge |
 | Style/NestedModifier | true | safe | 166 | 0.03% | bridge |  |
 | Style/NegatedUnless | true | safe | 164 | 0.03% | bridge |  |
 | Lint/DeprecatedOpenSSLConstant | true | safe | 162 | 0.03% | bridge |  |
 | Style/CaseLikeIf | true | unsafe | 162 | 0.03% | bridge |  |
 | Style/ParallelAssignment | true | safe | 155 | 0.03% | bridge |  |
 | Style/VariableInterpolation | true | safe | 154 | 0.03% | bridge |  |
-| Lint/ToJSON | true | safe | 153 | 0.03% | bridge |  |
+| Lint/ToJSON | true | safe | 153 | 0.03% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases |
 | Style/RescueModifier | true | safe | 152 | 0.03% | bridge |  |
 | Lint/MixedRegexpCaptureTypes | true |  | 151 | 0.03% | bridge |  |
 | Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | bridge |  |
@@ -255,14 +255,14 @@ Default-enabled first, then by cost.
 | Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | bridge |  |
 | Style/YodaCondition | true | unsafe | 143 | 0.03% | bridge |  |
 | Style/Sample | true | safe | 141 | 0.03% | bridge |  |
-| Lint/HashCompareByIdentity | true |  | 141 | 0.03% | bridge |  |
+| Lint/HashCompareByIdentity | true |  | 141 | 0.03% | verified |  |
 | Style/UnpackFirst | true | safe | 138 | 0.03% | bridge |  |
 | Style/MinMax | true | safe | 135 | 0.03% | bridge |  |
-| Lint/DuplicateElsifCondition | true |  | 134 | 0.02% | bridge |  |
+| Lint/DuplicateElsifCondition | true |  | 134 | 0.02% | verified | structural `==` via a fingerprint of the Prism condition in Parser's shape |
 | Layout/SpaceAroundEqualsInParameterDefault | true | safe | 130 | 0.02% | bridge |  |
 | Lint/ConstantDefinitionInBlock | true |  | 128 | 0.02% | bridge |  |
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | bridge |  |
-| Lint/BigDecimalNew | true | safe | 127 | 0.02% | bridge |  |
+| Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
 | Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | bridge |  |
 | Style/MultilineIfThen | true | safe | 125 | 0.02% | bridge |  |
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | bridge |  |
@@ -285,7 +285,7 @@ Default-enabled first, then by cost.
 | Style/RedundantRegexpCharacterClass | true | safe | 94 | 0.02% | bridge |  |
 | Style/ClassEqualityComparison | true | unsafe | 94 | 0.02% | bridge |  |
 | Style/OneLineConditional | true | safe | 93 | 0.02% | bridge |  |
-| Lint/StructNewOverride | true |  | 93 | 0.02% | bridge |  |
+| Lint/StructNewOverride | true |  | 93 | 0.02% | verified | 0 diffs: spec corpus, corpus (default config), edge cases |
 | Naming/ClassAndModuleCamelCase | true |  | 92 | 0.02% | bridge |  |
 | Style/IfInsideElse | true | safe | 88 | 0.02% | bridge |  |
 | Layout/InitialIndentation | true | safe | 87 | 0.02% | bridge |  |
