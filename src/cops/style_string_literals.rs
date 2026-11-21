@@ -764,7 +764,10 @@ mod tests {
         // unassigned code points, noncharacters and separators are escaped,
         // format and private-use characters are not.
         assert_eq!(
-            inspect("\x7f\u{fffe}\u{378}\u{2028}\u{10ffff}\u{e0001}\u{e000}", true),
+            inspect(
+                "\x7f\u{fffe}\u{378}\u{2028}\u{10ffff}\u{e0001}\u{e000}",
+                true
+            ),
             "\"\\u007F\\uFFFE\\u0378\\u2028\\u{10FFFF}\u{e0001}\u{e000}\""
         );
         assert_eq!(
