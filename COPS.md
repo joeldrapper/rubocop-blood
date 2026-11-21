@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 226 | 0 | 102 | 66 | 394 |
-| pending | 157 | 0 | 1 | 5 | 163 |
+| true | 224 | 0 | 102 | 68 | 394 |
+| pending | 156 | 0 | 1 | 6 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
 ## All cops
@@ -325,7 +325,10 @@ Default-enabled first, then by cost.
 | Lint/EmptyFile | true |  | 64 | 0.01% | bridge |  |
 | Style/FormatString | true | safe | 61 | 0.01% | bridge |  |
 | Style/RaiseArgs | true | unsafe | 60 | 0.01% | bridge |  |
-| Lint/ShadowedException | true |  | 57 | 0.01% | bridge |  |
+| Lint/ShadowedException | true |  | 57 | 0.01% | verified | 0 diffs: spec corpus (12 offenses), 5 repos own and default config (22; mastodon's own 
+            config bridges for its `require`d feature); ~9k generated rescue lists over the constant 
+            table, base and rails/rspec/performance plugins: 0 offense and cop-error diffs except 
+            autoload side effects carried across files (not modelled). No options. |
 | Style/NilComparison | true | safe | 56 | 0.01% | bridge |  |
 | Style/TrailingBodyOnModule | true | safe | 53 | 0.01% | bridge |  |
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | bridge |  |
@@ -402,7 +405,7 @@ Default-enabled first, then by cost.
 | Style/WhileUntilModifier | true | safe | 6 | 0.00% | bridge |  |
 | Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | bridge |  |
 | Lint/EmptyWhen | true |  | 6 | 0.00% | bridge |  |
-| Lint/UselessTimes | true | unsafe | 6 | 0.00% | bridge |  |
+| Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
 | Style/StderrPuts | true | safe | 6 | 0.00% | bridge |  |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | bridge |  |
 | Security/MarshalLoad | true |  | 5 | 0.00% | bridge |  |
@@ -525,7 +528,7 @@ Default-enabled first, then by cost.
 | Lint/UselessNumericOperation | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/UselessOr | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/UselessRescue | pending |  | 0 | 0.00% | bridge |  |
-| Lint/UselessRuby2Keywords | pending |  | 0 | 0.00% | bridge |  |
+| Lint/UselessRuby2Keywords | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and with the cop enabled), and stress files for the ancestor search (rescue/ensure/else, unless, blocks, super, define_method, numbered/it params). No options; no autocorrect. |
 | Metrics/CollectionLiteralLength | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 corpus variants, Max 0/1/1.5/2 stress (Ruby 2.7, 3.4); 
             rescue lists, implicit arrays, keyword hashes, Set[] in op-assign |
 | Naming/BlockForwarding | pending | safe | 0 | 0.00% | bridge |  |
