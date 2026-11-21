@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 339 | 0 | 45 | 10 | 394 |
+| true | 335 | 0 | 49 | 10 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -67,7 +67,7 @@ Default-enabled first, then by cost.
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
-| Style/HashSyntax | true | safe | 2348 | 0.44% | bridge |  |
+| Style/HashSyntax | true | safe | 2348 | 0.44% | ported | all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | bridge |  |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | bridge |  |
@@ -79,7 +79,7 @@ Default-enabled first, then by cost.
 | Metrics/ClassLength | true |  | 2021 | 0.38% | bridge |  |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | bridge |  |
-| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | bridge |  |
+| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | ported | `AllowedReceivers` native; a non-array `AllowedReceivers` goes to the bridge |
 | Lint/UnreachableCode | true |  | 1878 | 0.35% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Naming/PredicatePrefix | true |  | 1824 | 0.34% | bridge |  |
 | Layout/SpaceBeforeComma | true | safe | 1816 | 0.34% | bridge |  |
@@ -87,10 +87,10 @@ Default-enabled first, then by cost.
 | Style/IfUnlessModifier | true | safe | 1733 | 0.32% | bridge |  |
 | Style/LineEndConcatenation | true | unsafe | 1710 | 0.32% | bridge |  |
 | Style/RedundantSelfAssignment | true | unsafe | 1699 | 0.32% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: no offense here, error not reproduced |
-| Style/CharacterLiteral | true | safe | 1699 | 0.32% | bridge |  |
+| Style/CharacterLiteral | true | safe | 1699 | 0.32% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/Documentation | true |  | 1653 | 0.31% | ported | Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge |
 | Layout/AccessModifierIndentation | true | safe | 1632 | 0.30% | ported | 0 diffs: spec corpus and all 10 real-world variants (edits included). |
-| Style/ColonMethodCall | true | safe | 1560 | 0.29% | bridge |  |
+| Style/ColonMethodCall | true | safe | 1560 | 0.29% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/MethodCallWithoutArgsParentheses | true | safe | 1549 | 0.29% | ported | 0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: no offense here, error not reproduced |
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | bridge |  |
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
