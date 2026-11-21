@@ -26,6 +26,8 @@ pub struct Selection {
     pub bridge_only: bool,
     /// `-a`/`-A`/`-x` (and `--disable-uncorrectable`): the run corrects.
     pub autocorrect: Option<AutocorrectMode>,
+    /// `--stdin`: the cops get `options[:stdin]`.
+    pub stdin: bool,
 }
 
 /// How an autocorrecting run corrects (`options[:safe_autocorrect]`,
@@ -73,6 +75,7 @@ pub struct ConfigPlan {
     sets: Mutex<HashMap<Vec<String>, CopSet>>,
     pub index: Arc<CopIndex>,
     pub autocorrect: Option<AutocorrectMode>,
+    stdin: bool,
 }
 
 impl ConfigPlan {
@@ -148,6 +151,7 @@ impl ConfigPlan {
             sets: Mutex::new(HashMap::new()),
             index,
             autocorrect: sel.autocorrect,
+            stdin: sel.stdin,
         }
     }
 
@@ -194,6 +198,7 @@ impl ConfigPlan {
                 autocorrect: self.autocorrect.map(|a| {
                     serde_json::json!({"safe": a.safe, "disable_uncorrectable": a.disable_uncorrectable})
                 }),
+                stdin: self.stdin,
             })
             .clone()
     }

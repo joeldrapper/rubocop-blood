@@ -40,7 +40,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 2
+  PROTOCOL_VERSION = 3
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -177,14 +177,19 @@ module RuboCopNativeWorker
 
     def cop_set(id) = @cop_sets.fetch(id) { raise ProtocolError, "unknown cop set #{id}" }
 
-    def register_cop_set(id, names, autocorrect = nil)
+    def register_cop_set(id, names, autocorrect = nil, stdin: false)
       unknown = []
       classes = names.filter_map do |name|
         klass = RuboCop::Cop::Registry.global.find_by_cop_name(name)
         unknown << name unless klass
         klass
       end
-      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect, @cop_options))
+      options = CopSet.options_for(autocorrect, @cop_options)
+      # `--stdin`: upstream's options hold the source there (`inspect` sets
+      # each request's source, as `Team#autocorrect` updates it after every
+      # correction pass).
+      options[:stdin] = '' if stdin
+      @cop_sets[id] = CopSet.new(classes, @config, options)
       unknown
     end
 
@@ -416,7 +421,7 @@ module RuboCopNativeWorker
     def register_cops(header)
       t0 = RuboCopNativeWorker.now_us
       unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'),
-                                                      header['autocorrect'])
+                                                      header['autocorrect'], stdin: header['stdin'] == true)
       { 'ok' => true, 'unknown' => unknown, 't' => { 'cops_us' => RuboCopNativeWorker.now_us - t0 } }
     end
 
@@ -445,6 +450,8 @@ module RuboCopNativeWorker
       entry = config_entry(header)
       cop_set = entry.cop_set(header.fetch('cops'))
       path = header.fetch('path')
+      # `Options#parse` reads stdin in binary mode.
+      cop_set.options[:stdin] = src if cop_set.options.key?(:stdin)
 
       t0 = RuboCopNativeWorker.now_us
       ps = processed_source(entry, path, src)

@@ -252,10 +252,14 @@ impl Worker {
         set: u64,
         names: &[String],
         autocorrect: Option<&Value>,
+        stdin: bool,
     ) -> io::Result<Value> {
         let mut header = json!({"config": config, "set": set, "names": names});
         if let Some(a) = autocorrect {
             header["autocorrect"] = a.clone();
+        }
+        if stdin {
+            header["stdin"] = json!(true);
         }
         self.request_ok("cops", header, None)
     }

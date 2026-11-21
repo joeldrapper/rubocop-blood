@@ -462,6 +462,7 @@ fn execute_runner(
             safe: opts.safe_autocorrect,
             disable_uncorrectable: opts.disable_uncorrectable,
         }),
+        stdin: opts.stdin.is_some(),
     };
     let n_workers = workers();
     let pool = Pool::new(PoolOptions {
