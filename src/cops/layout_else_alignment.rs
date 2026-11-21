@@ -69,6 +69,10 @@ impl super::NativeCop for ElseAlignment {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         _cop_config: &crate::config::CopConfig,
@@ -573,6 +577,18 @@ impl Walker<'_, '_> {
             false,
             self.cfg.indentation,
         );
+        let corrector = alignment_corrector::corrector(self.src, |c| {
+            alignment_corrector::correct_into(
+                c,
+                self.src,
+                strings,
+                else_range.0,
+                else_range.1,
+                delta,
+                false,
+                self.cfg.indentation,
+            )
+        });
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -582,6 +598,7 @@ impl Walker<'_, '_> {
             // An empty corrector makes the offense `:unsupported`.
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Offense::default()
         });
     }

@@ -56,6 +56,10 @@ impl super::NativeCop for AccessModifierIndentation {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -225,6 +229,18 @@ impl<'a, 'f> Checker<'a, 'f> {
                 false,
                 self.cfg.indentation,
             );
+            let corrector = alignment_corrector::corrector(&src.raw, |c| {
+                alignment_corrector::correct_into(
+                    c,
+                    &src.raw,
+                    strings,
+                    b,
+                    e,
+                    delta,
+                    false,
+                    self.cfg.indentation,
+                )
+            });
             self.offenses.push(Offense {
                 cop_name: COP_NAME.to_string(),
                 severity: Severity::Convention,
@@ -237,6 +253,7 @@ impl<'a, 'f> Checker<'a, 'f> {
                 end: e,
                 correctable: !edits.is_empty(),
                 edits,
+                corrector,
                 ..Default::default()
             });
         }

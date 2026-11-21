@@ -49,6 +49,10 @@ impl super::NativeCop for ClosingParenthesisIndentation {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -192,18 +196,25 @@ impl Checker<'_, '_> {
         let strings = self
             .strings
             .get_or_insert_with(|| StringRanges::new(&self.source.raw, self.parse));
-        let edits = alignment_corrector::correct_range(
-            &self.source.raw,
-            strings,
-            right,
-            right + 1,
-            delta,
-            false,
-            Indentation {
-                using_tabs: self.cfg.using_tabs,
-                width: 2,
-            },
-        );
+        let ind = Indentation {
+            using_tabs: self.cfg.using_tabs,
+            width: 2,
+        };
+        let src = &self.source.raw;
+        let edits =
+            alignment_corrector::correct_range(src, strings, right, right + 1, delta, false, ind);
+        let corrector = alignment_corrector::corrector(src, |c| {
+            alignment_corrector::correct_range_into(
+                c,
+                src,
+                strings,
+                right,
+                right + 1,
+                delta,
+                false,
+                ind,
+            )
+        });
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -212,6 +223,7 @@ impl Checker<'_, '_> {
             end: right + 1,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
