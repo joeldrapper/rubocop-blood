@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 262 | 0 | 87 | 45 | 394 |
+| true | 259 | 0 | 87 | 48 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -238,7 +238,7 @@ Default-enabled first, then by cost.
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | bridge |  |
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | bridge |  |
 | Style/EmptyElse | true | safe | 199 | 0.04% | bridge |  |
-| Lint/InheritException | true | unsafe | 195 | 0.04% | bridge |  |
+| Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | bridge |  |
 | Style/EmptyMethod | true | safe | 187 | 0.03% | ported | zero diffs: spec corpus (both styles, LineLength and SingleLineMethods options) and real-world corpus |
@@ -342,7 +342,9 @@ Default-enabled first, then by cost.
 | Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | bridge |  |
 | Style/StabbyLambdaParentheses | true | safe | 32 | 0.01% | bridge |  |
 | Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | bridge |  |
-| Lint/IdentityComparison | true | safe | 30 | 0.01% | bridge |  |
+| Lint/IdentityComparison | true | safe | 30 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config, edge-case stress file 
+            (receiverless object_id with and without disable directives, &., blocks, 
+            nested, heredocs); difftest -a/-A on rails/mastodon/discourse and -A on specs |
 | Style/RedundantException | true | safe | 30 | 0.01% | bridge |  |
 | Style/PerlBackrefs | true | safe | 30 | 0.01% | bridge |  |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
@@ -414,7 +416,10 @@ Default-enabled first, then by cost.
 | Bundler/DuplicatedGroup | true |  | 1 | 0.00% | bridge |  |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | bridge |  |
 | Lint/EachWithObjectArgument | true |  | 1 | 0.00% | bridge |  |
-| Lint/Loop | true | unsafe | 1 | 0.00% | bridge |  |
+| Lint/Loop | true | unsafe | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
+            `IndentationWidth`/`Layout/IndentationWidth: Width` variants; 
+            difftest -a/-A (repos) and -A (specs). A non-integer or negative 
+            width goes to the bridge. |
 | Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | bridge |  |
 | Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
 | Style/Attr | true | safe | 1 | 0.00% | bridge |  |
