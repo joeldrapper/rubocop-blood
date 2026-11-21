@@ -1,6 +1,475 @@
-//! `Bundler/DuplicatedGem`: not native yet, so it runs in the Ruby bridge.
+//! `Bundler/DuplicatedGem`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3), in `on_new_investigation`:
+//!
+//! * `def_node_search :gem_declarations, '(send nil? :gem str ...)'` over the
+//!   whole AST (pre-order), grouped with `group_by(&:first_argument)`
+//!   (Parser node `hash`/`eql?`), keeping groups of two or more that are not
+//!   a "conditional declaration".
+//! * A group is conditional when the first declaration's nearest non-`begin`
+//!   ancestor is an `if` (root: that `if`) or a `when` (root: its `case`),
+//!   and every declaration of the group is "within" the root: some branch of
+//!   `root.branches` (`IfNode#branches` flattens an `elsif` chain, a ternary
+//!   has both branches, a modifier or `else`-less `if` only its `if_branch`;
+//!   `CaseNode#branches` is the `when` bodies plus the `else` body) is `==`
+//!   to the declaration or has it among its `child_nodes`. `==` is Parser's
+//!   structural equality, so an identical declaration anywhere else in the
+//!   file counts as within the conditional too.
+//! * Every declaration after the first of a group is reported, with the
+//!   gem's name and the first declaration's line, on a range that starts at
+//!   the `send` and is `last_column - column` characters long on its first
+//!   line (`RangeHelp#source_range`): a multi-line declaration's range ends
+//!   at its last line's end column counted from the first line (possibly
+//!   running past that line, or empty). No configuration, no autocorrect.
+//!
+//! Parser shapes over Prism:
+//!
+//! * The `send` is a receiver-less `CallNode` named `gem`; with a literal
+//!   block it is the `send` child of a Parser `block` (whose `send` range
+//!   excludes the block, `util::send_range`). Its first Parser argument must
+//!   be a `str`: [`util::ParserEq`] renders a node as Parser does (a string
+//!   spanning lines or a multi-line heredoc is a `dstr`, `__FILE__` and `?a`
+//!   are `str`), and its rendering is the grouping key (with
+//!   parser_whitequark's stale `<<~` hash quirk) and the structural `==`.
+//! * Ancestors: Prism's `StatementsNode`, `ParenthesesNode`, `ElseNode`,
+//!   `ArgumentsNode` and `EmbeddedStatementsNode` are skipped (Parser has no
+//!   node there, or a `begin`); `IfNode`/`UnlessNode` are Parser `if`
+//!   (ternaries, modifiers and `elsif` included), `WhenNode` a `when`.
+//! * A Parser body is nil, one statement, or a `begin` of several; a
+//!   `begin`'s `child_nodes` are its statements. Other nodes' children come
+//!   from Prism's direct children, with Prism-only wrappers (arguments,
+//!   statements, `else`) looked through, and the shapes that differ handled
+//!   explicitly (a call with a literal block, `begin`/`rescue`, `rescue`
+//!   modifiers, attribute op-assigns, `super` with a block).
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::{ParserEq, literal_block, offense, parser_args, send_range};
+use crate::config::{Config, CopConfig};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{CallNode, Node, StatementsNode, Visit};
+use std::collections::HashMap;
+
+pub const COP_NAME: &str = "Bundler/DuplicatedGem";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&DuplicatedGem),
+    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures (conditionals, multi-line ranges, CRLF); Parser equality via util::ParserEq",
+};
+
+pub struct DuplicatedGem;
+
+struct Cfg;
+
+impl super::NativeCop for DuplicatedGem {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg))
+    }
+}
+
+/// One `gem` declaration found by the search.
+struct Decl<'pr> {
+    call: CallNode<'pr>,
+    /// The conditional root (`if`, or the `case` of a `when`) when the
+    /// declaration's nearest non-`begin` Parser ancestor is an `if`/`when`.
+    root: Option<Node<'pr>>,
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use std::os::unix::ffi::OsStrExt;
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let enc = file.source.encoding();
+        let path = file.path.as_os_str().as_bytes();
+        let transcoded = !enc.is_binary() && enc.name != "UTF-8";
+        let src = &file.source.raw[..];
+        // `group_by` (`hash`/`eql?`) and `==`: they differ only in the
+        // stale `<<~` hash.
+        let hash_eq = ParserEq {
+            src,
+            file_path: Some(path),
+            fold_signed_numeric: whitequark,
+            stale_heredoc_hash: whitequark,
+            transcoded,
+        };
+        let eq = ParserEq {
+            stale_heredoc_hash: false,
+            ..hash_eq
+        };
+        let mut w = Walker {
+            eq: &hash_eq,
+            stack: vec![],
+            decls: vec![],
+            keys: HashMap::new(),
+            groups: vec![],
+        };
+        w.visit(&file.parse.node());
+
+        let mut offenses: Vec<Offense> = vec![];
+        for (name, group) in &w.groups {
+            if group.len() < 2 || conditional_declaration(&eq, &w.decls, group) {
+                continue;
+            }
+            let first = &w.decls[group[0]];
+            let first_line =
+                super::util::line0(file.source, first.call.location().start() as usize) + 1;
+            for &i in &group[1..] {
+                let (begin, end) = offense_range(file, &w.decls[i].call);
+                if offenses.iter().any(|o| o.begin == begin && o.end == end) {
+                    continue;
+                }
+                let msg = format!(
+                    "Gem `{}` requirements already given on line {} of the Gemfile.",
+                    String::from_utf8_lossy(name),
+                    first_line
+                );
+                offenses.push(offense(
+                    COP_NAME,
+                    Severity::Convention,
+                    msg,
+                    begin,
+                    end,
+                    None,
+                ));
+            }
+        }
+        offenses
+    }
+}
+
+/// `source_range(buffer, first_line, column...last_column)` for the `send`.
+fn offense_range(file: &super::FileContext<'_>, call: &CallNode<'_>) -> (usize, usize) {
+    let idx = file.source.line_index();
+    let (begin, end) = send_range(call);
+    let column = idx.line_col(begin).1;
+    let last_column = idx.line_col(end).1;
+    let len = last_column.saturating_sub(column);
+    let end = super::util::byte_at_char(file.source, idx.char_offset(begin) + len);
+    (begin, end)
+}
+
+struct Walker<'a, 'pr> {
+    eq: &'a ParserEq<'a>,
+    stack: Vec<Node<'pr>>,
+    decls: Vec<Decl<'pr>>,
+    /// Grouping key -> index into `groups`.
+    keys: HashMap<Vec<u8>, usize>,
+    /// (gem name, declaration indices), in first-seen order.
+    groups: Vec<(Vec<u8>, Vec<usize>)>,
+}
+
+impl<'pr> Walker<'_, 'pr> {
+    /// The conditional root for a declaration, from the ancestor stack (the
+    /// call itself on top).
+    fn root(&self, call: &CallNode<'pr>) -> Option<Node<'pr>> {
+        if literal_block(call).is_some() {
+            // The Parser parent of the `send` is its `block`.
+            return None;
+        }
+        let ancestors = &self.stack[..self.stack.len().saturating_sub(1)];
+        let mut it = ancestors.iter().rev();
+        let parent = it.find(|a| {
+            a.as_statements_node().is_none()
+                && a.as_parentheses_node().is_none()
+                && a.as_else_node().is_none()
+                && a.as_arguments_node().is_none()
+                && a.as_embedded_statements_node().is_none()
+        })?;
+        if parent.as_if_node().is_some() || parent.as_unless_node().is_some() {
+            dup_root(parent)
+        } else if parent.as_when_node().is_some() {
+            it.next().and_then(dup_root)
+        } else {
+            None
+        }
+    }
+}
+
+/// A new handle on an `if`/`unless`/`case` node (Prism nodes are not
+/// `Copy`).
+fn dup_root<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    if let Some(n) = node.as_if_node() {
+        Some(n.as_node())
+    } else if let Some(n) = node.as_unless_node() {
+        Some(n.as_node())
+    } else {
+        node.as_case_node().map(|n| n.as_node())
+    }
+}
+
+impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        self.stack.push(node);
+    }
+
+    fn visit_branch_node_leave(&mut self) {
+        self.stack.pop();
+    }
+
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if node.receiver().is_none()
+            && node.name().as_slice() == b"gem"
+            && let Some(first) = parser_args(node.arguments(), node.block())
+                .into_iter()
+                .next()
+        {
+            let key = self.eq.sexp(&first);
+            if key.starts_with(b"(str ") || key.starts_with(b"(str?") {
+                let name: Vec<u8> = if let Some(s) = first.as_string_node() {
+                    s.unescaped().to_vec()
+                } else {
+                    // `__FILE__`
+                    self.eq.file_path.unwrap_or_default().to_vec()
+                };
+                let i = self.decls.len();
+                self.decls.push(Decl {
+                    call: node.as_node().as_call_node().expect("call"),
+                    root: self.root(node),
+                });
+                match self.keys.get(&key) {
+                    Some(&g) => self.groups[g].1.push(i),
+                    None => {
+                        self.keys.insert(key, self.groups.len());
+                        self.groups.push((name, vec![i]));
+                    }
+                }
+            }
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+/// A Parser branch body: one node, or the statements of a `begin`.
+enum Branch<'pr> {
+    Single(Node<'pr>),
+    Begin(Vec<Node<'pr>>),
+}
+
+/// The Parser body for a Prism statements list (`nil` when empty).
+fn body<'pr>(stmts: Option<StatementsNode<'pr>>) -> Option<Branch<'pr>> {
+    let mut s: Vec<Node<'pr>> = stmts?.body().iter().collect();
+    match s.len() {
+        0 => None,
+        1 => s.pop().map(Branch::Single),
+        _ => Some(Branch::Begin(s)),
+    }
+}
+
+/// `root.branches.compact`.
+fn branches<'pr>(root: &Node<'pr>, out: &mut Vec<Branch<'pr>>) {
+    if let Some(n) = root.as_if_node() {
+        out.extend(body(n.statements()));
+        let ternary = n.if_keyword_loc().is_none();
+        match n.subsequent() {
+            Some(sub) if !ternary && sub.as_if_node().is_some() => {
+                // `elsif`: its own branches.
+                branches(&sub, out);
+            }
+            Some(sub) => {
+                if let Some(e) = sub.as_else_node() {
+                    out.extend(body(e.statements()));
+                }
+            }
+            None => {}
+        }
+    } else if let Some(n) = root.as_unless_node() {
+        out.extend(body(n.statements()));
+        if let Some(e) = n.else_clause() {
+            out.extend(body(e.statements()));
+        }
+    } else if let Some(n) = root.as_case_node() {
+        for w in &n.conditions() {
+            if let Some(w) = w.as_when_node() {
+                out.extend(body(w.statements()));
+            }
+        }
+        if let Some(e) = n.else_clause() {
+            out.extend(body(e.statements()));
+        }
+    }
+}
+
+/// `conditional_declaration?(nodes)`.
+fn conditional_declaration(eq: &ParserEq<'_>, decls: &[Decl<'_>], group: &[usize]) -> bool {
+    let Some(root) = &decls[group[0]].root else {
+        return false;
+    };
+    let mut bs = vec![];
+    branches(root, &mut bs);
+    group.iter().all(|&i| {
+        let target = send_sexp(eq, &decls[i].call);
+        bs.iter().any(|b| match b {
+            Branch::Single(s) => {
+                as_send(eq, s).is_some_and(|x| x == target)
+                    || child_sends(s).iter().any(|c| send_sexp(eq, c) == target)
+            }
+            Branch::Begin(stmts) => stmts
+                .iter()
+                .any(|s| as_send(eq, s).is_some_and(|x| x == target)),
+        })
+    })
+}
+
+/// The Parser `send`/`csend` rendering of a call, without its literal block.
+fn send_sexp(eq: &ParserEq<'_>, call: &CallNode<'_>) -> Vec<u8> {
+    let mut out: Vec<u8> = if call.is_safe_navigation() {
+        b"(csend".to_vec()
+    } else {
+        b"(send".to_vec()
+    };
+    match call.receiver() {
+        Some(r) => {
+            out.push(b' ');
+            out.extend(eq.sexp(&r));
+        }
+        None => out.extend_from_slice(b" nil"),
+    }
+    let name = call.name().as_slice();
+    out.push(b' ');
+    out.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    out.extend_from_slice(name);
+    for a in parser_args(call.arguments(), call.block()) {
+        out.push(b' ');
+        out.extend(eq.sexp(&a));
+    }
+    out.push(b')');
+    out
+}
+
+/// The node as a Parser `send`: a call without a literal block.
+fn as_send(eq: &ParserEq<'_>, node: &Node<'_>) -> Option<Vec<u8>> {
+    node.as_call_node()
+        .filter(|c| literal_block(c).is_none())
+        .map(|c| send_sexp(eq, &c))
+}
+
+/// The Parser `send` children (`child_nodes`) of a single-node body.
+fn child_sends<'pr>(node: &Node<'pr>) -> Vec<CallNode<'pr>> {
+    let sends = |v: Vec<Node<'pr>>| -> Vec<CallNode<'pr>> {
+        v.into_iter()
+            .filter_map(|n| n.as_call_node())
+            .filter(|c| literal_block(c).is_none())
+            .collect()
+    };
+    let single = |s: Option<Node<'pr>>| -> Vec<Node<'pr>> {
+        match s.and_then(|b| b.as_statements_node()) {
+            Some(st) if st.body().len() == 1 => st.body().iter().collect(),
+            _ => vec![],
+        }
+    };
+    if let Some(c) = node.as_call_node() {
+        if let Some(b) = literal_block(&c) {
+            // `(block (send ...) (args) body)`.
+            let mut v = vec![c];
+            v.extend(sends(single(b.body())));
+            return v;
+        }
+        let mut v: Vec<Node<'pr>> = c.receiver().into_iter().collect();
+        v.extend(parser_args(c.arguments(), c.block()));
+        return sends(v);
+    }
+    if let Some(p) = node.as_parentheses_node() {
+        return match p.body() {
+            Some(b) => match b.as_statements_node() {
+                Some(st) => sends(st.body().iter().collect()),
+                None => sends(vec![b]),
+            },
+            None => vec![],
+        };
+    }
+    if let Some(b) = node.as_begin_node() {
+        if b.rescue_clause().is_some() || b.ensure_clause().is_some() {
+            return vec![];
+        }
+        return sends(
+            b.statements()
+                .map(|s| s.body().iter().collect())
+                .unwrap_or_default(),
+        );
+    }
+    if let Some(r) = node.as_rescue_modifier_node() {
+        return sends(vec![r.expression()]);
+    }
+    if let Some(n) = node.as_call_operator_write_node() {
+        return sends(vec![n.value()]);
+    }
+    if let Some(n) = node.as_call_and_write_node() {
+        return sends(vec![n.value()]);
+    }
+    if let Some(n) = node.as_call_or_write_node() {
+        return sends(vec![n.value()]);
+    }
+    if let Some(n) = node.as_index_operator_write_node() {
+        return sends(vec![n.value()]);
+    }
+    if let Some(n) = node.as_index_and_write_node() {
+        return sends(vec![n.value()]);
+    }
+    if let Some(n) = node.as_index_or_write_node() {
+        return sends(vec![n.value()]);
+    }
+    let super_block = node.as_super_node().and_then(|s| s.block()).or_else(|| {
+        node.as_forwarding_super_node()
+            .and_then(|s| s.block().map(|b| b.as_node()))
+    });
+    if let Some(b) = super_block.and_then(|b| b.as_block_node()) {
+        // `(block (super ...) (args) body)`.
+        return sends(single(b.body()));
+    }
+    let mut k = Kids {
+        depth: 0,
+        counted: vec![],
+        out: vec![],
+    };
+    k.visit(node);
+    k.out
+}
+
+/// Collects a node's direct Prism children that are calls without a literal
+/// block, looking through statements (a single statement; several are a
+/// Parser `begin`), arguments and `else` wrappers.
+struct Kids<'pr> {
+    depth: usize,
+    /// Per entered branch node: whether it counted as a level.
+    counted: Vec<bool>,
+    out: Vec<CallNode<'pr>>,
+}
+
+impl<'pr> Visit<'pr> for Kids<'pr> {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        if self.depth == 1 && (node.as_statements_node().is_some() || node.as_else_node().is_some())
+        {
+            self.counted.push(false);
+            return;
+        }
+        if self.depth == 1
+            && let Some(c) = node.as_call_node()
+            && literal_block(&c).is_none()
+        {
+            self.out.push(c);
+        }
+        self.counted.push(true);
+        self.depth += 1;
+    }
+
+    fn visit_branch_node_leave(&mut self) {
+        if self.counted.pop() == Some(true) {
+            self.depth -= 1;
+        }
+    }
+
+    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+        if self.depth == 1 && node.body().len() > 1 {
+            // A Parser `begin`: its statements are not direct children.
+            return;
+        }
+        ruby_prism::visit_statements_node(self, node);
+    }
+}
