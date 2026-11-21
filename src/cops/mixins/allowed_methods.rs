@@ -71,6 +71,17 @@ impl AllowedMethods {
         Ok(AllowedMethods { methods, patterns })
     }
 
+    /// The string entries of `allowed_methods` (what `allowed_method?`
+    /// compares names with).
+    pub fn methods(&self) -> &[String] {
+        &self.methods
+    }
+
+    /// Whether `matches_allowed_pattern?` has any pattern to try.
+    pub fn has_patterns(&self) -> bool {
+        !self.patterns.is_empty()
+    }
+
     /// `allowed_method?(name)`.
     pub fn allowed_method(&self, name: &str) -> bool {
         self.methods.iter().any(|m| m == name)

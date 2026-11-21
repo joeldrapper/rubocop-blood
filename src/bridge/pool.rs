@@ -38,6 +38,8 @@ pub struct CopSet {
     /// The cops' autocorrect options (`cops` request `autocorrect`), for an
     /// autocorrecting run.
     pub autocorrect: Option<Value>,
+    /// `--stdin` (`options[:stdin]`, which `Lint/ScriptPermission` checks).
+    pub stdin: bool,
 }
 
 /// One offense from a worker, with what the corrector needs beyond `Offense`.
@@ -70,6 +72,11 @@ pub struct FileResult {
     pub diagnostics: Vec<Diagnostic>,
     /// The whole request failed (worker error, crash or timeout).
     pub failure: Option<String>,
+    /// Upstream would have crashed on this file: an exception escaped
+    /// `ProcessedSource` or the Commissioner. `CLI#run`'s output for it:
+    /// the message, then the backtrace (upstream's frames up to the
+    /// Commissioner), one per line.
+    pub crash: Option<String>,
     /// Cop names the worker does not know (first registration only).
     pub unknown_cops: Vec<String>,
     /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
@@ -324,6 +331,7 @@ impl Pool {
                     cops.id,
                     &cops.names,
                     cops.autocorrect.as_ref(),
+                    cops.stdin,
                 )?;
                 if let Some(u) = r["unknown"].as_array() {
                     result.unknown_cops = u
@@ -355,6 +363,16 @@ impl Pool {
                 return result;
             }
         };
+        if resp["ok"] != true && resp["crash"] == true {
+            let e = &resp["error"];
+            let mut text = e["message"].as_str().unwrap_or("").to_string();
+            for frame in e["backtrace"].as_array().into_iter().flatten() {
+                text.push('\n');
+                text.push_str(frame.as_str().unwrap_or(""));
+            }
+            result.crash = Some(text);
+            return result;
+        }
         if resp["ok"] != true {
             let e = &resp["error"];
             result.failure = Some(format!(
