@@ -4,6 +4,7 @@
 //! machinery needs (`CopRegistry`, `DirectiveConfig`).
 
 use crate::bridge::pool::{ConfigDoc, CopSet};
+use crate::config::bridge::BridgeRegistry;
 use crate::config::value::hget;
 use crate::config::{Config, CopConfig, RegistryOptions, Value};
 use crate::cops::ConfiguredCop;
@@ -67,6 +68,8 @@ pub struct ConfigPlan {
     /// The `for_badge` configuration of every cop Rust reports for.
     badge_configs: Mutex<HashMap<String, Arc<CopConfig>>>,
     doc: OnceLock<ConfigDoc>,
+    /// The run's registry options, for the worker's registry.
+    registry_options: RegistryOptions,
     sets: Mutex<HashMap<Vec<String>, CopSet>>,
     pub index: Arc<CopIndex>,
     pub autocorrect: Option<AutocorrectMode>,
@@ -125,7 +128,7 @@ impl ConfigPlan {
                     {
                         continue;
                     }
-                    let cop_config = config.for_badge_owned(n);
+                    let cop_config = config.for_badge_arc(n);
                     if let Ok(c) = cop.configure(&cop_config, &config) {
                         native.insert(n.clone(), Arc::from(c));
                     }
@@ -141,6 +144,7 @@ impl ConfigPlan {
             config,
             badge_configs: Mutex::new(HashMap::new()),
             doc: OnceLock::new(),
+            registry_options: sel.registry.clone(),
             sets: Mutex::new(HashMap::new()),
             index,
             autocorrect: sel.autocorrect,
@@ -167,14 +171,17 @@ impl ConfigPlan {
     pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
         let mut m = self.badge_configs.lock().unwrap();
         m.entry(cop.to_string())
-            .or_insert_with(|| Arc::new(self.config.for_badge_owned(cop)))
+            .or_insert_with(|| self.config.for_badge_arc(cop))
             .clone()
     }
 
     pub fn doc(&self) -> &ConfigDoc {
         self.doc.get_or_init(|| ConfigDoc {
             id: next_id(),
-            bytes: Arc::new(self.config.bridge_document()),
+            bytes: Arc::new(self.config.bridge_document(Some(&BridgeRegistry {
+                names: &self.mobilized,
+                options: &self.registry_options,
+            }))),
         })
     }
 
