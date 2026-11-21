@@ -19,6 +19,7 @@ use super::mixins::preceding_following_alignment::{
     Alignment, EqualsAlignment, LineRange, Rng, assignment_or_comparison,
 };
 use crate::config::{Config, CopConfig, Value};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::Kind;
 use ruby_prism::{AssocNode, HashNode, HashPatternNode, KeywordHashNode, Node, NodeList, Visit};
@@ -94,6 +95,10 @@ impl super::NativeCop for ExtraSpacing {
             };
         }
         Ok(Box::new(cfg))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -188,19 +193,30 @@ impl<'a, 'f, 'c> Checker<'a, 'f, 'c> {
         }
     }
 
-    fn add(&mut self, begin: usize, end: usize, message: &str, mut edits: Vec<Edit>) {
+    /// Adds an offense whose correction is `edits` (each a
+    /// `Corrector#replace`) or, when given, `corrector`.
+    fn add(
+        &mut self,
+        begin: usize,
+        end: usize,
+        message: &str,
+        edits: Vec<Edit>,
+        corrector: Option<Corrector>,
+    ) {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        edits.sort_by_key(|e| (e.begin, e.end));
+        // An empty corrector is no correction (`Base#correct`).
+        let corrector = corrector.filter(|c| !c.is_empty());
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message: message.to_string(),
             begin,
             end,
-            correctable: !edits.is_empty(),
+            correctable: !edits.is_empty() || corrector.is_some(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
@@ -232,34 +248,33 @@ impl<'a, 'f, 'c> Checker<'a, 'f, 'c> {
         }
         // `add_offense` skips the corrector block on a disabled line.
         if !self.file.enabled_line(COP_NAME, line - 1) {
-            self.add(r.begin, r.end, MSG_UNALIGNED_ASGN, vec![]);
+            self.add(r.begin, r.end, MSG_UNALIGNED_ASGN, vec![], None);
             return;
         }
-        let mut edits = Vec::new();
+        // `align_equal_sign` for each token, in order. Upstream's
+        // `assignment_tokens` holds one token per line, so the calls never
+        // clobber each other.
+        let mut corrector = Corrector::new(self.src.raw.len());
         for &t in &tokens {
             if !self.corrected.insert(t) {
                 continue;
             }
             let diff = align_to - self.a.pos(t).last_col as i64;
-            let tb = self.a.toks.as_slice()[t].begin;
-            if diff > 0 {
-                edits.push(Edit {
-                    begin: tb,
-                    end: tb,
-                    replacement: vec![b' '; diff as usize],
-                    replacement_json: None,
-                });
+            let tok = &self.a.toks.as_slice()[t];
+            let (tb, te) = (tok.begin, tok.end);
+            let res = if diff > 0 {
+                // `corrector.insert_before(token.pos, ' ' * diff)`.
+                corrector.insert_before(tb, te, vec![b' '; diff as usize])
             } else if diff < 0 {
-                // The preceding characters are spaces (see `align_column`).
-                edits.push(Edit {
-                    begin: tb - (-diff) as usize,
-                    end: tb,
-                    replacement: vec![],
-                    replacement_json: None,
-                });
-            }
+                // `corrector.remove_preceding(token.pos, -diff)`; the
+                // preceding characters are spaces (see `align_column`).
+                corrector.remove(tb - (-diff) as usize, tb)
+            } else {
+                Ok(())
+            };
+            debug_assert!(res.is_ok(), "{COP_NAME}: {res:?}");
         }
-        self.add(r.begin, r.end, MSG_UNALIGNED_ASGN, edits);
+        self.add(r.begin, r.end, MSG_UNALIGNED_ASGN, vec![], Some(corrector));
     }
 
     fn equal_sign_alignment(&self, line: usize) -> (Vec<usize>, i64) {
@@ -353,7 +368,8 @@ impl<'a, 'f, 'c> Checker<'a, 'f, 'c> {
             replacement: vec![],
             replacement_json: None,
         }];
-        self.add(begin, end, MSG_UNNECESSARY, edits);
+        // `corrector.remove(range)`.
+        self.add(begin, end, MSG_UNNECESSARY, edits, None);
     }
 
     fn aligned_tok(&mut self, prev: usize, token: usize) -> bool {
