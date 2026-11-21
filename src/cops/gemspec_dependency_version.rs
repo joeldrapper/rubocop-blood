@@ -160,7 +160,10 @@ impl<'pr> Walker<'_, '_, 'pr> {
             return Some(self.path.to_vec());
         }
         if is_parser_str(node) {
-            return Some(node.as_string_node()?.unescaped().to_vec());
+            return Some(super::bundler_gem_comment::gem_declaration::utf8_value(
+                self.file.source,
+                &node.as_string_node()?,
+            ));
         }
         None
     }

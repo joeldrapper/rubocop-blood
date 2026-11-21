@@ -44,7 +44,7 @@
 //!   branches or the else body. A branch is Parser's body: the single
 //!   statement of a Prism StatementsNode (several make a `begin`, none nil).
 
-use super::util::{block_kind, offense, BlockKind};
+use super::util::{BlockKind, block_kind, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, StatementsNode, Visit};

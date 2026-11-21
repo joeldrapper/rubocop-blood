@@ -105,6 +105,7 @@ impl super::ConfiguredCop for Cfg {
         };
         let mut w = Walker {
             eq: &hash_eq,
+            source: file.source,
             stack: vec![],
             decls: vec![],
             keys: HashMap::new(),
@@ -157,6 +158,8 @@ fn offense_range(file: &super::FileContext<'_>, call: &CallNode<'_>) -> (usize, 
 
 struct Walker<'a, 'pr> {
     eq: &'a ParserEq<'a>,
+    /// For string values as Parser's UTF-8 buffer has them.
+    source: &'a crate::source::SourceFile,
     stack: Vec<Node<'pr>>,
     decls: Vec<Decl<'pr>>,
     /// Grouping key -> index into `groups`.
@@ -223,7 +226,7 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             let key = self.eq.sexp(&first);
             if key.starts_with(b"(str ") || key.starts_with(b"(str?") {
                 let name: Vec<u8> = if let Some(s) = first.as_string_node() {
-                    s.unescaped().to_vec()
+                    super::bundler_gem_comment::gem_declaration::utf8_value(self.source, &s)
                 } else {
                     // `__FILE__`
                     self.eq.file_path.unwrap_or_default().to_vec()

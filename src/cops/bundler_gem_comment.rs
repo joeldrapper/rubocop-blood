@@ -220,7 +220,7 @@ impl Cfg {
     fn wants(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> bool {
         let args = parser_arguments(call);
         let name = parser_str_value(&args[0], path).expect("str");
-        if self.allowed.iter().any(|a| *a == name) {
+        if self.allowed.contains(&name) {
             return false;
         }
         !self.only_for_any || self.checked_options_present(&args, path)

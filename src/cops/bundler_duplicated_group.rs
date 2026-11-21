@@ -184,7 +184,13 @@ impl Walker<'_, '_> {
         }
         let name = args
             .iter()
-            .map(|a| String::from_utf8_lossy(self.src(a)).into_owned())
+            .map(|a| {
+                let l = a.location();
+                self.file
+                    .source
+                    .text(l.start() as usize, l.end() as usize)
+                    .into_owned()
+            })
             .collect::<Vec<_>>()
             .join(", ");
 

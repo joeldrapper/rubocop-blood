@@ -48,7 +48,6 @@
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use crate::source::SourceFile;
 use ruby_prism::{CallNode, InterpolatedStringNode, Node, StringNode, Visit};
 
 pub const COP_NAME: &str = "Security/Open";
@@ -258,11 +257,6 @@ impl Walker<'_, '_> {
     }
 }
 
-fn source_of<'s>(src: &'s SourceFile, node: &Node<'_>) -> &'s [u8] {
-    let loc = node.location();
-    &src.raw[loc.start() as usize..loc.end() as usize]
-}
-
 impl<'pr> Visit<'pr> for Walker<'_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if node.name().as_slice() == b"open"
@@ -291,7 +285,10 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                         Some(r) => {
                             format!(
                                 "{}.",
-                                String::from_utf8_lossy(source_of(self.file.source, &r))
+                                self.file.source.text(
+                                    r.location().start() as usize,
+                                    r.location().end() as usize
+                                )
                             )
                         }
                         None => "Kernel#".to_string(),
