@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 249 | 0 | 94 | 51 | 394 |
+| true | 246 | 0 | 97 | 51 | 394 |
 | pending | 159 | 0 | 1 | 3 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -171,7 +171,7 @@ Default-enabled first, then by cost.
 | Style/EmptyLiteral | true | safe | 470 | 0.09% | bridge |  |
 | Lint/NestedMethodDefinition | true |  | 454 | 0.08% | bridge |  |
 | Style/ClassAndModuleChildren | true | unsafe | 447 | 0.08% | bridge |  |
-| Style/TrailingCommaInArrayLiteral | true | safe | 445 | 0.08% | bridge |  |
+| Style/TrailingCommaInArrayLiteral | true | safe | 445 | 0.08% | ported | zero diffs (offenses + -a/-A corrections): spec corpus, corpus src/default, 4 styles and adversarial inputs; the put-comma correction is `insert_after(last_item, ',')` |
 | Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | verified | spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs |
 | Layout/EmptyLineAfterGuardClause | true | safe | 443 | 0.08% | bridge |  |
 | Style/CommentAnnotation | true | safe | 437 | 0.08% | bridge |  |
@@ -201,7 +201,7 @@ Default-enabled first, then by cost.
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | bridge |  |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | bridge |  |
-| Style/RedundantSortBy | true | safe | 358 | 0.07% | bridge |  |
+| Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
 | Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | bridge |  |
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
@@ -213,7 +213,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | bridge |  |
 | Style/TernaryParentheses | true | safe | 329 | 0.06% | bridge |  |
 | Layout/ParameterAlignment | true | safe | 329 | 0.06% | bridge |  |
-| Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | bridge |  |
+| Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | ported | 0 diffs: spec corpus, src+default corpus, both styles, adversarial inputs; autocorrect -a/-A 0 diffs |
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | bridge |  |
 | Style/NegatedIf | true | safe | 321 | 0.06% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, EnforcedStyle prefix/postfix on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. the `if (())` NoMethodError |
 | Lint/MissingSuper | true |  | 311 | 0.06% | verified | Verified: spec corpus, 5 repos (own and default config), 
