@@ -815,7 +815,7 @@ impl<'f, 'a> Walker<'f, 'a> {
             "Use a guard clause (`{example}`) instead of wrapping the code inside a conditional expression."
         );
         let mut corrector = None;
-        if self.file.offense_enabled(COP_NAME, kw.0, kw.1)
+        if self.file.enabled_lines(COP_NAME, kw.0, kw.1)
             && !(node.has_else() && guard.is_none())
             && !self.code_after_end_needs_conditional(node, guard)
         {

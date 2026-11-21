@@ -11,7 +11,7 @@
 //! The corrector block has a side effect: it `ignore_node`s the inner `if`,
 //! so an offense whose outer `if` was ignored gets no correction. Upstream
 //! does not run the block for an offense a directive disables, so such an
-//! offense ignores nothing ([`super::FileContext::offense_enabled`]).
+//! offense ignores nothing ([`super::FileContext::enabled_lines`]).
 //!
 //! Parser node shapes this relies on:
 //!
@@ -87,7 +87,7 @@ impl super::NativeCop for SoleNestedConditional {
 impl super::ConfiguredCop for Options {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         check(&file.source.raw, file.parse, *self, &|b, e| {
-            file.offense_enabled(COP_NAME, b, e)
+            file.enabled_lines(COP_NAME, b, e)
         })
     }
 }
