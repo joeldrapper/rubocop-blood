@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 322 | 0 | 61 | 11 | 394 |
+| true | 321 | 0 | 62 | 11 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -159,7 +159,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineBlockLayout | true | safe | 485 | 0.09% | bridge |  |
 | Style/TrailingBodyOnMethodDefinition | true | safe | 480 | 0.09% | bridge |  |
 | Naming/HeredocDelimiterCase | true | safe | 478 | 0.09% | bridge |  |
-| Style/EachForSimpleLoop | true | safe | 477 | 0.09% | bridge |  |
+| Style/EachForSimpleLoop | true | safe | 477 | 0.09% | ported | zero diffs: spec corpus and real-world corpus |
 | Layout/BlockEndNewline | true | safe | 473 | 0.09% | bridge |  |
 | Style/EmptyLiteral | true | safe | 470 | 0.09% | bridge |  |
 | Lint/NestedMethodDefinition | true |  | 454 | 0.08% | bridge |  |
