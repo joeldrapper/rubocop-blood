@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 282 | 0 | 84 | 28 | 394 |
+| true | 274 | 0 | 84 | 36 | 394 |
 | pending | 161 | 0 | 1 | 1 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -137,7 +137,7 @@ Default-enabled first, then by cost.
 | Style/MethodDefParentheses | true | safe | 692 | 0.13% | verified | zero diffs: spec corpus, 5 repos (src + default), all three EnforcedStyle values; autocorrect -a/-A on rails/mastodon/discourse (every style) and the spec corpus |
 | Style/SymbolLiteral | true | safe | 660 | 0.12% | bridge |  |
 | Metrics/ModuleLength | true |  | 651 | 0.12% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
-| Lint/UnreachableLoop | true |  | 635 | 0.12% | bridge |  |
+| Lint/UnreachableLoop | true |  | 635 | 0.12% | verified | 0 diffs: spec corpus, 5 repos (own/default config), AllowedPatterns [] / string patterns / IgnoredPatterns on default repos, 66-offense edge corpus (siblings, or/next, unless, in guards, kwbegin, parens, each_*, &., Kernel) |
 | Style/SafeNavigation | true | unsafe | 634 | 0.12% | bridge |  |
 | Layout/RescueEnsureAlignment | true | safe | 632 | 0.12% | verified | 0 diffs incl. edits: spec corpus (g01-g16, 56 offenses), all 10 corpus variants (56), BeginEndAlignment begin/disabled and IndentationStyle tabs variants on 3 repos, CRLF/BOM/tabs/heredoc/setter/access-modifier edge cases; difftest -a/-A 0 diffs |
 | Layout/HeredocIndentation | true | safe | 627 | 0.12% | bridge |  |
@@ -145,13 +145,13 @@ Default-enabled first, then by cost.
 | Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | ported | zero diffs: spec corpus (all four styles) and real-world corpus |
 | Style/EmptyBlockParameter | true | safe | 620 | 0.12% | bridge |  |
-| Lint/UnifiedInteger | true | safe | 611 | 0.11% | bridge |  |
+| Lint/UnifiedInteger | true | safe | 611 | 0.11% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A on rails/mastodon/discourse and the rubocop spec corpus, TargetRubyVersion 2.3 (uncorrectable) vs 3.4, `{Fixnum:}` shorthand and `::Fixnum = 1`-style casgn targets. No options. |
 | Style/HashTransformValues | true | unsafe | 602 | 0.11% | ported | shares `hash_transform_method` with Style/HashTransformKeys; 0 diffs (offenses + edits): spec corpus, corpus default/ and src/ runs, scratch configs (Ruby 2.4/2.6/2.7/3.4, Safe/SafeAutoCorrect, AutoCorrect: false) |
 | Style/SymbolArray | true | safe | 583 | 0.11% | bridge |  |
 | Style/SymbolProc | true | unsafe | 563 | 0.10% | bridge |  |
-| Lint/RedundantWithIndex | true | safe | 559 | 0.10% | bridge |  |
+| Lint/RedundantWithIndex | true | safe | 559 | 0.10% | verified | 0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.6/3.3/3.4 and parser_prism, autocorrect -a/-A on rails, mastodon, discourse and specs. |
 | Layout/SpaceInsideStringInterpolation | true | safe | 557 | 0.10% | bridge |  |
-| Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | bridge |  |
+| Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | verified | Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect. |
 | Layout/EmptyComment | true | safe | 551 | 0.10% | bridge |  |
 | Naming/MethodParameterName | true |  | 544 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, and AllowNamesEndingInNumbers false, MinNameLength 1/6/10, ForbiddenNames, AllowedNames as array and as string (substring include?). |
 | Style/WordArray | true | safe | 534 | 0.10% | bridge |  |
@@ -179,7 +179,9 @@ Default-enabled first, then by cost.
 | Style/For | true | unsafe | 407 | 0.08% | bridge |  |
 | Layout/ArrayAlignment | true | safe | 407 | 0.08% | bridge |  |
 | Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | bridge |  |
-| Lint/RedundantWithObject | true | unsafe | 396 | 0.07% | bridge |  |
+| Lint/RedundantWithObject | true | unsafe | 396 | 0.07% | verified | spec corpus, 5 repos own + default config (no options); 
+            numblock/itblock by target Ruby; -a/-A difftest; 
+            receiverless `with_object` TypeError reproduced |
 | Style/SingleLineMethods | true | safe | 395 | 0.07% | bridge |  |
 | Naming/BinaryOperatorParameterName | true | safe | 392 | 0.07% | bridge |  |
 | Style/OrAssignment | true | safe | 385 | 0.07% | bridge |  |
@@ -208,7 +210,8 @@ Default-enabled first, then by cost.
 | Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | bridge |  |
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | bridge |  |
 | Style/NegatedIf | true | safe | 321 | 0.06% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, EnforcedStyle prefix/postfix on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. the `if (())` NoMethodError |
-| Lint/MissingSuper | true |  | 311 | 0.06% | bridge |  |
+| Lint/MissingSuper | true |  | 311 | 0.06% | verified | Verified: spec corpus, 5 repos (own and default config), 
+            AllowedParentClasses. No project index (no rubydex). |
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | bridge |  |
 | Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | bridge |  |
@@ -282,7 +285,7 @@ Default-enabled first, then by cost.
 | Lint/ErbNewArguments | true | safe | 105 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/RedundantRequireStatement | true | safe | 104 | 0.02% | bridge |  |
 | Style/IfWithSemicolon | true | safe | 103 | 0.02% | bridge |  |
-| Lint/SafeNavigationWithEmpty | true | safe | 101 | 0.02% | bridge |  |
+| Lint/SafeNavigationWithEmpty | true | safe | 101 | 0.02% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and specs. No options. |
 | Lint/BinaryOperatorWithIdenticalOperands | true |  | 100 | 0.02% | bridge |  |
 | Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | bridge |  |
 | Style/Alias | true | safe | 95 | 0.02% | bridge |  |
@@ -319,7 +322,8 @@ Default-enabled first, then by cost.
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | bridge |  |
 | Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | bridge |  |
 | Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | bridge |  |
-| Lint/RaiseException | true | unsafe | 42 | 0.01% | bridge |  |
+| Lint/RaiseException | true | unsafe | 42 | 0.01% | verified | Verified: spec corpus, 5 repos own + default config, 
+            AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
 | Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | bridge |  |
 | Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
