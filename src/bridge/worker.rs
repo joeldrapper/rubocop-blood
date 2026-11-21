@@ -251,7 +251,12 @@ impl Worker {
 
     /// Registers a config, first dropping the `evict`ed ones (and their cop
     /// sets).
-    pub fn register_config(&mut self, id: u64, config_json: &[u8], evict: &[u64]) -> io::Result<Value> {
+    pub fn register_config(
+        &mut self,
+        id: u64,
+        config_json: &[u8],
+        evict: &[u64],
+    ) -> io::Result<Value> {
         let mut header = json!({"config": id});
         if !evict.is_empty() {
             header["evict"] = json!(evict);

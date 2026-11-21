@@ -386,7 +386,8 @@ impl Pool {
         let resp = (|| -> std::io::Result<Value> {
             if !slot.touch(config.id) {
                 let evict = slot.make_room();
-                slot.worker.register_config(config.id, &config.bytes, &evict)?;
+                slot.worker
+                    .register_config(config.id, &config.bytes, &evict)?;
                 slot.configs.push(config.id);
             }
             if !slot.sets.contains(&(config.id, cops.id)) {

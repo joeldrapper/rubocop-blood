@@ -416,7 +416,10 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and
     // then Prism parses with that encoding; leave those to the bridge.
-    let head = raw.split(|&b| b == b'\n').take(2).any(|l| l.windows(6).any(|w| w == b"coding"));
+    let head = raw
+        .split(|&b| b == b'\n')
+        .take(2)
+        .any(|l| l.windows(6).any(|w| w == b"coding"));
     if head {
         return false;
     }
@@ -428,7 +431,10 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
         .encoding_locked(true)
         .partial_script(true)
         .build();
-    ruby_prism::parse_with_options(raw, &opts).errors().next().is_none()
+    ruby_prism::parse_with_options(raw, &opts)
+        .errors()
+        .next()
+        .is_none()
 }
 
 fn run_native(
@@ -592,7 +598,11 @@ fn pass(
     // offense only a file with syntax errors gets. When upstream parses
     // with Prism, a file Prism parses cleanly at the target version has
     // none, and upstream runs every cop on it.
-    if prism_ok && bridged.len() == 1 && bridged[0] == SYNTAX_COP && syntax_clean(plan, path, &src.raw) {
+    if prism_ok
+        && bridged.len() == 1
+        && bridged[0] == SYNTAX_COP
+        && syntax_clean(plan, path, &src.raw)
+    {
         bridged.clear();
     }
     let mut fctx = FileContext::new(path, src, &parse, config);
