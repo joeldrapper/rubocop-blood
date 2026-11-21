@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 305 | 0 | 78 | 11 | 394 |
+| true | 301 | 0 | 82 | 11 | 394 |
 | pending | 162 | 0 | 1 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -142,7 +142,7 @@ Default-enabled first, then by cost.
 | Layout/HeredocIndentation | true | safe | 627 | 0.12% | bridge |  |
 | Layout/ClosingHeredocIndentation | true | safe | 626 | 0.12% | bridge |  |
 | Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | ported | 0 diffs: spec corpus, corpus (own/default config) |
-| Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | bridge |  |
+| Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | ported | zero diffs: spec corpus (all four styles) and real-world corpus |
 | Style/EmptyBlockParameter | true | safe | 620 | 0.12% | bridge |  |
 | Lint/UnifiedInteger | true | safe | 611 | 0.11% | bridge |  |
 | Style/HashTransformValues | true | unsafe | 602 | 0.11% | ported | shares `hash_transform_method` with Style/HashTransformKeys; 0 diffs (offenses + edits): spec corpus, corpus default/ and src/ runs, scratch configs (Ruby 2.4/2.6/2.7/3.4, Safe/SafeAutoCorrect, AutoCorrect: false) |
@@ -173,7 +173,7 @@ Default-enabled first, then by cost.
 | Style/AccessorGrouping | true | safe | 427 | 0.08% | bridge |  |
 | Layout/MultilineHashBraceLayout | true | safe | 422 | 0.08% | bridge |  |
 | Style/Next | true | safe | 419 | 0.08% | bridge |  |
-| Style/InverseMethods | true | unsafe | 417 | 0.08% | bridge |  |
+| Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
 | Style/For | true | unsafe | 407 | 0.08% | bridge |  |
 | Layout/ArrayAlignment | true | safe | 407 | 0.08% | bridge |  |
 | Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | bridge |  |
@@ -185,7 +185,7 @@ Default-enabled first, then by cost.
 | Style/BisectedAttrAccessor | true | safe | 381 | 0.07% | bridge |  |
 | Style/EachWithObject | true | safe | 378 | 0.07% | bridge |  |
 | Style/Lambda | true | safe | 373 | 0.07% | bridge |  |
-| Style/Proc | true | safe | 373 | 0.07% | bridge |  |
+| Style/Proc | true | safe | 373 | 0.07% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/OptionalArguments | true |  | 372 | 0.07% | bridge |  |
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
@@ -234,7 +234,7 @@ Default-enabled first, then by cost.
 | Lint/InheritException | true | unsafe | 195 | 0.04% | bridge |  |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | bridge |  |
-| Style/EmptyMethod | true | safe | 187 | 0.03% | bridge |  |
+| Style/EmptyMethod | true | safe | 187 | 0.03% | ported | zero diffs: spec corpus (both styles, LineLength and SingleLineMethods options) and real-world corpus |
 | Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | verified | zero diffs: spec corpus, real-world corpus and edge cases |
 | Lint/LiteralAsCondition | true | safe | 181 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser parents/ranges and 
             comment association rebuilt for the corrections |
