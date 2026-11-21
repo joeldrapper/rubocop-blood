@@ -733,9 +733,10 @@ fn execute_runner(
         }
         // `ExecuteRunner#display_error_summary` calls `Version.verbose`
         // without an env, so the target Ruby is `TargetRuby.new(Config.new)`:
-        // the default configuration in the working directory (a
-        // `.ruby-version` counts, `AllCops: TargetRubyVersion` doesn't).
-        let default_config = ctx.store.default_config().ok();
+        // the default configuration with no loaded path (a `.ruby-version`
+        // in the working directory counts; `AllCops: TargetRubyVersion` and
+        // a `Gemfile.lock` don't).
+        let default_config = ctx.store.bare_default_config().ok();
         let verbose =
             commands::verbose_version(&ctx.store, default_config.as_ref().unwrap_or(pwd_config));
         eprint_str(&format!(
