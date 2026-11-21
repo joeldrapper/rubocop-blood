@@ -105,6 +105,43 @@ pub fn inspect_file(ctx: &RunCtx, path: &Path) -> FileReport {
     rep
 }
 
+/// Reports a cop error the way upstream's `Runner` does
+/// (`ErrorWithAnalyzedFileLocation`): a red stderr line and the end-of-run
+/// summary entry, or under `-d` the exception and its backtrace on stdout.
+#[allow(clippy::too_many_arguments)]
+fn report_cop_error(
+    ctx: &RunCtx,
+    rep: &mut FileReport,
+    cop: &str,
+    pstr: &str,
+    line: Option<u64>,
+    column: Option<u64>,
+    class: &str,
+    message: &str,
+    backtrace: &[String],
+) {
+    let mut location = pstr.to_string();
+    if let Some(l) = line {
+        location.push_str(&format!(":{l}"));
+    }
+    if let Some(c) = column {
+        location.push_str(&format!(":{c}"));
+    }
+    let msg = format!("An error occurred while {cop} cop was inspecting {location}.");
+    rep.stderr.push_str(&ctx.red(&msg));
+    rep.stderr.push('\n');
+    if ctx.debug {
+        rep.stdout.push_str(&format!(
+            "{class}: {message} ({class})\n{}\n",
+            backtrace.join("\n")
+        ));
+    } else {
+        rep.stderr
+            .push_str("To see the complete backtrace run rubocop -d.\n");
+    }
+    rep.errors.push(msg);
+}
+
 fn inspect_source(
     ctx: &RunCtx,
     plan: &ConfigPlan,
@@ -192,25 +229,17 @@ fn inspect_source(
                 rep.stderr.push('\n');
                 rep.warnings.push(msg);
             } else {
-                let msg = format!(
-                    "An error occurred while {} cop was inspecting {location}.",
-                    d.cop
+                report_cop_error(
+                    ctx,
+                    rep,
+                    &d.cop,
+                    &pstr,
+                    d.line,
+                    d.column,
+                    &d.class,
+                    &d.message,
+                    &d.backtrace,
                 );
-                rep.stderr.push_str(&ctx.red(&msg));
-                rep.stderr.push('\n');
-                if ctx.debug {
-                    rep.stdout.push_str(&format!(
-                        "{}: {} ({})\n{}\n",
-                        d.class,
-                        d.message,
-                        d.class,
-                        d.backtrace.join("\n")
-                    ));
-                } else {
-                    rep.stderr
-                        .push_str("To see the complete backtrace run rubocop -d.\n");
-                }
-                rep.errors.push(msg);
             }
         }
         valid = result.valid.unwrap_or(prism_ok);
@@ -267,6 +296,19 @@ fn inspect_source(
                 }
                 .annotate(&o.message);
                 offenses.push(o);
+            }
+            for e in fctx.errors.take() {
+                report_cop_error(
+                    ctx,
+                    rep,
+                    e.cop,
+                    &pstr,
+                    e.line,
+                    e.column,
+                    &e.class,
+                    &e.message,
+                    &[],
+                );
             }
         }
     }
