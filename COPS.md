@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 187 | 0 | 120 | 87 | 394 |
+| true | 184 | 0 | 123 | 87 | 394 |
 | pending | 156 | 0 | 1 | 6 | 163 |
 | false | 53 | 0 | 0 | 3 | 56 |
 
@@ -331,7 +331,7 @@ Default-enabled first, then by cost.
 | Style/MultipleComparison | true | safe | 70 | 0.01% | bridge |  |
 | Style/UnlessElse | true | safe | 70 | 0.01% | bridge |  |
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | bridge |  |
-| Style/StructInheritance | true | unsafe | 67 | 0.01% | bridge |  |
+| Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
 | Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | bridge |  |
 | Lint/EmptyFile | true |  | 64 | 0.01% | bridge |  |
@@ -354,7 +354,7 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
 | Naming/ConstantName | true |  | 36 | 0.01% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect. |
 | Lint/CircularArgumentReference | true |  | 36 | 0.01% | ported |  |
-| Style/CaseEquality | true | safe | 35 | 0.01% | bridge |  |
+| Style/CaseEquality | true | safe | 35 | 0.01% | ported | zero diffs: spec corpus (all options) and real-world corpus |
 | Style/RedundantFreeze | true | safe | 35 | 0.01% | ported | 0 diffs on the spec corpus and the real-world corpus; magic comments 
             (simple/Emacs/Vim), StringLiteralsFrozenByDefault, target Ruby 2.7/3.0/3.4 
             and both parser engines exercised. |
@@ -377,7 +377,7 @@ Default-enabled first, then by cost.
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | bridge |  |
-| Style/MultilineMemoization | true | safe | 23 | 0.00% | bridge |  |
+| Style/MultilineMemoization | true | safe | 23 | 0.00% | ported | zero diffs incl. edits: spec corpus (both styles, IndentationWidth) and real-world corpus |
 | Lint/RescueException | true |  | 23 | 0.00% | bridge |  |
 | Lint/SuppressedException | true |  | 22 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge |
 | Layout/SpaceAfterNot | true | safe | 21 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (5 offenses), 5 default repos (22), config variants (AutoCorrect/Severity), edge cases (42: not, foo.!, &., ~, newline/comment gap, CRLF, BOM, multibyte, heredoc) |
