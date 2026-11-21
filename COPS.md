@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 321 | 0 | 62 | 11 | 394 |
+| true | 317 | 0 | 66 | 11 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -213,7 +213,7 @@ Default-enabled first, then by cost.
 | Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |
 | Style/RedundantReturn | true | safe | 283 | 0.05% | bridge |  |
-| Lint/EmptyExpression | true |  | 277 | 0.05% | bridge |  |
+| Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
 | Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | bridge |  |
 | Style/NonNilCheck | true | safe | 266 | 0.05% | bridge |  |
 | Layout/MultilineMethodDefinitionBraceLayout | true | safe | 263 | 0.05% | bridge |  |
@@ -236,7 +236,8 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | bridge |  |
 | Style/EmptyMethod | true | safe | 187 | 0.03% | bridge |  |
 | Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | verified | zero diffs: spec corpus, real-world corpus and edge cases |
-| Lint/LiteralAsCondition | true | safe | 181 | 0.03% | bridge |  |
+| Lint/LiteralAsCondition | true | safe | 181 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser parents/ranges and 
+            comment association rebuilt for the corrections |
 | Style/MultilineIfModifier | true | safe | 179 | 0.03% | bridge |  |
 | Lint/PercentStringArray | true | unsafe | 172 | 0.03% | bridge |  |
 | Lint/ElseLayout | true | safe | 167 | 0.03% | verified | a non-integer or negative `IndentationWidth`/`Width` goes to the bridge |
@@ -261,7 +262,7 @@ Default-enabled first, then by cost.
 | Style/MinMax | true | safe | 135 | 0.03% | bridge |  |
 | Lint/DuplicateElsifCondition | true |  | 134 | 0.02% | verified | structural `==` via a fingerprint of the Prism condition in Parser's shape |
 | Layout/SpaceAroundEqualsInParameterDefault | true | safe | 130 | 0.02% | bridge |  |
-| Lint/ConstantDefinitionInBlock | true |  | 128 | 0.02% | bridge |  |
+| Lint/ConstantDefinitionInBlock | true |  | 128 | 0.02% | ported |  |
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | bridge |  |
 | Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
 | Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | bridge |  |
@@ -276,7 +277,7 @@ Default-enabled first, then by cost.
 | Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | bridge |  |
 | Style/StringConcatenation | true | unsafe | 107 | 0.02% | bridge |  |
 | Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | bridge |  |
-| Lint/ErbNewArguments | true | safe | 105 | 0.02% | bridge |  |
+| Lint/ErbNewArguments | true | safe | 105 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/RedundantRequireStatement | true | safe | 104 | 0.02% | bridge |  |
 | Style/IfWithSemicolon | true | safe | 103 | 0.02% | bridge |  |
 | Lint/SafeNavigationWithEmpty | true | safe | 101 | 0.02% | bridge |  |
