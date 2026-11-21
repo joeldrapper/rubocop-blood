@@ -64,6 +64,10 @@ impl super::NativeCop for SpaceBeforeFirstArg {
                 .is_some_and(Value::truthy),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

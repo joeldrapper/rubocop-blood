@@ -97,6 +97,10 @@ impl super::NativeCop for UselessAccessModifier {
             method_creating: method_list(cop_config, "MethodCreatingMethods")?,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

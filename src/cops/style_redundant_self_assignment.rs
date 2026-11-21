@@ -59,6 +59,10 @@ impl super::NativeCop for RedundantSelfAssignment {
             engine: parser_eq::Engine::from_config(config),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {

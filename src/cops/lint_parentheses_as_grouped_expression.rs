@@ -66,6 +66,10 @@ impl super::NativeCop for ParenthesesAsGroupedExpression {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 pub struct Cfg;
