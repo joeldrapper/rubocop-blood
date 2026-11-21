@@ -26,11 +26,7 @@ pub fn worker_script() -> PathBuf {
     for b in WORKER_RB.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rubocop-native");
+    let base = cache_dir();
     let path = base.join(format!("worker-{h:016x}.rb"));
     if !path.is_file() {
         let _ = std::fs::create_dir_all(&base);
@@ -40,6 +36,16 @@ pub fn worker_script() -> PathBuf {
         }
     }
     path
+}
+
+/// rubocop-native's own cache directory (the extracted worker script, the
+/// worker's compile cache).
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rubocop-native")
 }
 
 /// How to start a worker.
@@ -97,6 +103,11 @@ impl Worker {
             .stderr(Stdio::inherit());
         if let Some(dir) = &opts.cwd {
             cmd.current_dir(dir);
+        }
+        // The worker's compile cache (ruby/worker.rb); set it empty to
+        // turn it off.
+        if std::env::var_os("RUBOCOP_NATIVE_ISEQ_CACHE").is_none() {
+            cmd.env("RUBOCOP_NATIVE_ISEQ_CACHE", cache_dir().join("iseq"));
         }
         let mut child = cmd.spawn()?;
         let mut stdin = BufWriter::with_capacity(1 << 16, child.stdin.take().unwrap());
