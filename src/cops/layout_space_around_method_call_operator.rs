@@ -54,6 +54,10 @@ impl super::NativeCop for SpaceAroundMethodCallOperator {
         // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(Settings))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {
@@ -82,7 +86,10 @@ impl Checker<'_> {
         if end <= begin {
             return;
         }
-        if !self.src[begin..end].iter().all(|&b| b == b' ' || b == b'\t') {
+        if !self.src[begin..end]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t')
+        {
             return;
         }
         if !self.seen.insert((begin, end)) {

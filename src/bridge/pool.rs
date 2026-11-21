@@ -7,6 +7,9 @@
 //!
 //! Each worker remembers which configs and cop sets it has registered, so a
 //! config document (~150 KB) and a cop list cross the pipe once per worker.
+//! It keeps the [`worker_configs`] it used last: registering one more evicts
+//! the least recently used (with its cop sets), which bounds a worker's
+//! memory on a project with thousands of configurations.
 //! A worker that dies, desynchronises or exceeds the per-request timeout is
 //! killed and replaced; the file it was working on reports a failure.
 
@@ -38,6 +41,8 @@ pub struct CopSet {
     /// The cops' autocorrect options (`cops` request `autocorrect`), for an
     /// autocorrecting run.
     pub autocorrect: Option<Value>,
+    /// `--stdin` (`options[:stdin]`, which `Lint/ScriptPermission` checks).
+    pub stdin: bool,
 }
 
 /// One offense from a worker, with what the corrector needs beyond `Offense`.
@@ -70,6 +75,11 @@ pub struct FileResult {
     pub diagnostics: Vec<Diagnostic>,
     /// The whole request failed (worker error, crash or timeout).
     pub failure: Option<String>,
+    /// Upstream would have crashed on this file: an exception escaped
+    /// `ProcessedSource` or the Commissioner. `CLI#run`'s output for it:
+    /// the message, then the backtrace (upstream's frames up to the
+    /// Commissioner), one per line.
+    pub crash: Option<String>,
     /// Cop names the worker does not know (first registration only).
     pub unknown_cops: Vec<String>,
     /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
@@ -128,8 +138,53 @@ impl Default for PoolOptions {
 
 struct Slot {
     worker: Worker,
-    configs: HashSet<u64>,
+    /// Registered config ids, least recently used first.
+    configs: Vec<u64>,
     sets: HashSet<(u64, u64)>,
+}
+
+/// How many configs a worker keeps registered (`RUBOCOP_NATIVE_WORKER_CONFIGS`,
+/// default 32). A spec suite's 2,000 configs held by every worker cost about
+/// 1.4 MB each per worker.
+pub fn worker_configs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RUBOCOP_NATIVE_WORKER_CONFIGS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(32)
+    })
+}
+
+impl Slot {
+    /// Marks `id` used; false if the worker doesn't have it.
+    fn touch(&mut self, id: u64) -> bool {
+        touch(&mut self.configs, id)
+    }
+
+    /// The configs to evict so that one more fits.
+    fn make_room(&mut self) -> Vec<u64> {
+        make_room(&mut self.configs, &mut self.sets, worker_configs())
+    }
+}
+
+fn touch(configs: &mut Vec<u64>, id: u64) -> bool {
+    match configs.iter().position(|&c| c == id) {
+        Some(i) => {
+            let c = configs.remove(i);
+            configs.push(c);
+            true
+        }
+        None => false,
+    }
+}
+
+fn make_room(configs: &mut Vec<u64>, sets: &mut HashSet<(u64, u64)>, cap: usize) -> Vec<u64> {
+    let over = (configs.len() + 1).saturating_sub(cap.max(1));
+    let evicted: Vec<u64> = configs.drain(..over).collect();
+    sets.retain(|(c, _)| !evicted.contains(c));
+    evicted
 }
 
 struct State {
@@ -156,6 +211,17 @@ pub struct Stats {
     pub busy_us: AtomicU64,
     /// Time from first spawn to first worker ready (µs).
     pub first_boot_us: AtomicU64,
+    /// Waiting for a free worker (µs, summed over threads).
+    pub wait_us: AtomicU64,
+    /// The `inspect` round trips themselves (µs): the worker's time plus
+    /// encoding, the pipe and decoding.
+    pub rpc_us: AtomicU64,
+    /// The worker's own split of its `inspect` time (µs): `parse_us`
+    /// (ProcessedSource), `cops_us` (the Commissioner), `convert_us` (the
+    /// response).
+    pub parse_us: AtomicU64,
+    pub cops_us: AtomicU64,
+    pub convert_us: AtomicU64,
 }
 
 impl Pool {
@@ -213,7 +279,7 @@ impl Pool {
         }
         Ok(Slot {
             worker: w,
-            configs: HashSet::new(),
+            configs: Vec::new(),
             sets: HashSet::new(),
         })
     }
@@ -308,15 +374,20 @@ impl Pool {
         disabled: Option<Value>,
         skip_others: bool,
     ) -> FileResult {
+        let t_wait = Instant::now();
         let mut slot = match self.checkout() {
             Ok(s) => s,
             Err(e) => return failure(e),
         };
+        self.stats
+            .wait_us
+            .fetch_add(t_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut result = FileResult::default();
         let resp = (|| -> std::io::Result<Value> {
-            if !slot.configs.contains(&config.id) {
-                slot.worker.register_config(config.id, &config.bytes)?;
-                slot.configs.insert(config.id);
+            if !slot.touch(config.id) {
+                let evict = slot.make_room();
+                slot.worker.register_config(config.id, &config.bytes, &evict)?;
+                slot.configs.push(config.id);
             }
             if !slot.sets.contains(&(config.id, cops.id)) {
                 let r = slot.worker.register_cops(
@@ -324,6 +395,7 @@ impl Pool {
                     cops.id,
                     &cops.names,
                     cops.autocorrect.as_ref(),
+                    cops.stdin,
                 )?;
                 if let Some(u) = r["unknown"].as_array() {
                     result.unknown_cops = u
@@ -342,7 +414,12 @@ impl Pool {
             if skip_others {
                 header["others"] = json!("skip");
             }
-            slot.worker.request("inspect", header, Some(src))
+            let t_rpc = Instant::now();
+            let r = slot.worker.request("inspect", header, Some(src));
+            self.stats
+                .rpc_us
+                .fetch_add(t_rpc.elapsed().as_micros() as u64, Ordering::Relaxed);
+            r
         })();
         let resp = match resp {
             Ok(r) => {
@@ -355,6 +432,16 @@ impl Pool {
                 return result;
             }
         };
+        if resp["ok"] != true && resp["crash"] == true {
+            let e = &resp["error"];
+            let mut text = e["message"].as_str().unwrap_or("").to_string();
+            for frame in e["backtrace"].as_array().into_iter().flatten() {
+                text.push('\n');
+                text.push_str(frame.as_str().unwrap_or(""));
+            }
+            result.crash = Some(text);
+            return result;
+        }
         if resp["ok"] != true {
             let e = &resp["error"];
             result.failure = Some(format!(
@@ -363,6 +450,14 @@ impl Pool {
                 e["message"].as_str().unwrap_or("")
             ));
             return result;
+        }
+        let t = &resp["t"];
+        for (key, stat) in [
+            ("parse_us", &self.stats.parse_us),
+            ("cops_us", &self.stats.cops_us),
+            ("convert_us", &self.stats.convert_us),
+        ] {
+            stat.fetch_add(t[key].as_u64().unwrap_or(0), Ordering::Relaxed);
         }
         if let Some(list) = resp["offenses"].as_array() {
             result.offenses = list.iter().map(bridge_offense).collect();
@@ -548,6 +643,21 @@ fn diagnostic(e: &Value) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_keep_their_most_recently_used_configs() {
+        let (mut configs, mut sets) = (vec![], HashSet::new());
+        for id in 1..=3 {
+            assert!(make_room(&mut configs, &mut sets, 3).is_empty());
+            configs.push(id);
+            sets.insert((id, 10 + id));
+        }
+        assert!(touch(&mut configs, 1));
+        assert!(!touch(&mut configs, 4));
+        assert_eq!(make_room(&mut configs, &mut sets, 3), vec![2]);
+        assert_eq!(configs, vec![3, 1]);
+        assert_eq!(sets, HashSet::from([(1, 11), (3, 13)]));
+    }
 
     #[test]
     fn edit_bytes_prefers_exact_base64_bytes() {

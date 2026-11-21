@@ -22,6 +22,12 @@
 //!   `send`s `[]= << =~ !~ <=> < >` or `...=`. A safe-navigation call is a
 //!   `csend`, a call with a literal block is a `block`.
 
+// Parser's TreeRewriter, private copy. This cop uses `crate::corrector`
+// now; the copy stays only because Style/BlockDelimiters still uses it.
+// Delete it once that cop moves to `crate::corrector`.
+#[path = "style_conditional_assignment_rewriter.rs"]
+pub(crate) mod tree_rewriter;
+
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
