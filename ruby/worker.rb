@@ -40,7 +40,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 1
+  PROTOCOL_VERSION = 2
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -134,11 +134,34 @@ module RuboCopNativeWorker
       @ruby_version = @config.target_ruby_version
       @parser_engine = @config.parser_engine
       # What Runner#mobilized_cop_classes gives ProcessedSource#registry
-      # (some cops ask it whether another cop is enabled), without --only.
-      @registry = RuboCop::Cop::Registry.global.filter_by_badge(COP_OPTIONS.dup) do |badge|
-        badge.department != :Test && !@config.missing_default_config_for?(badge)
+      # (CommentConfig asks it which cops the config disables, some cops
+      # whether another cop is enabled): the client's mobilized cops, with
+      # the run's options (--only, --safe, pending flags, --preview).
+      # Without `registry`, every cop and no options.
+      @cop_options = COP_OPTIONS.dup
+      if (reg = doc['registry'])
+        options = registry_options(reg)
+        @cop_options[:preview] = options[:preview] if options.key?(:preview)
+        names = reg.fetch('names').to_set
+        @registry = RuboCop::Cop::Registry.global.filter_by_badge(options) { |badge| names.include?(badge.to_s) }
+      else
+        @registry = RuboCop::Cop::Registry.global.filter_by_badge(COP_OPTIONS.dup) do |badge|
+          badge.department != :Test && !@config.missing_default_config_for?(badge)
+        end
       end
       @cop_sets = {}
+    end
+
+    # The registry's share of the run's options, as `Registry#enabled_cop_name?`
+    # and `Config#preview?` read them.
+    def registry_options(reg)
+      options = {}
+      options[:only] = reg['only'] if reg['only']
+      options[:safe] = true if reg['safe']
+      options[:disable_pending_cops] = true if reg['disable_pending_cops']
+      options[:enable_pending_cops] = true if reg['enable_pending_cops']
+      options[:preview] = reg['preview'] unless reg['preview'].nil?
+      options
     end
 
     # `FeatureLoader#load` for a feature the client already resolved
@@ -161,7 +184,7 @@ module RuboCopNativeWorker
         unknown << name unless klass
         klass
       end
-      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect))
+      @cop_sets[id] = CopSet.new(classes, @config, CopSet.options_for(autocorrect, @cop_options))
       unknown
     end
 
@@ -206,9 +229,9 @@ module RuboCopNativeWorker
   class CopSet
     # The cops' options for an autocorrecting run (`cops` with
     # `autocorrect`), as `Options` derives them from `-a`/`-A`/`-x` and
-    # `--disable-uncorrectable`.
-    def self.options_for(autocorrect)
-      options = COP_OPTIONS.dup
+    # `--disable-uncorrectable`, on top of the config's `base` options.
+    def self.options_for(autocorrect, base = COP_OPTIONS)
+      options = base.dup
       return options unless autocorrect
 
       options[:autocorrect] = true
@@ -447,7 +470,7 @@ module RuboCopNativeWorker
         'valid' => ps.valid_syntax?
       }
       if cop_set.autocorrect?
-        response['correctors'] = correctors_data(report, map)
+        response['correctors'] = correctors_data(report, map, document)
         response['others'] = others_ran
       end
       t3 = RuboCopNativeWorker.now_us
@@ -488,14 +511,22 @@ module RuboCopNativeWorker
     # the client merges them with its native cops' in team order
     # (`Team#collate_corrections`), so it needs the trees, not their
     # flattened replacements.
-    def correctors_data(report, map)
+    #
+    # A Markdown document's correctors are in the Ruby rubocop-md made of
+    # it; `Document#corrected_source` maps each replacement back onto the
+    # Markdown file (the range by `original_range`, the text without the
+    # comment markers and with the code block's line prefix after each
+    # newline), and `MarkdownAction` does the same for each node of the tree.
+    def correctors_data(report, map, document = nil)
       return [] if ps_parser_error?(report)
 
       report.cop_reports.filter_map do |r|
         next if r.corrector.nil? || r.corrector.empty?
 
         root = r.corrector.instance_variable_get(:@action_root)
-        data = { 'cop' => r.cop.cop_name, 'nodes' => children_of(root).map { |a| action_data(a, map) } }
+        actions = children_of(root)
+        actions = actions.map { |a| MarkdownAction.new(a, document) } if document
+        data = { 'cop' => r.cop.cop_name, 'nodes' => actions.map { |a| action_data(a, map) } }
         incompatible = r.cop.class.autocorrect_incompatible_with.map(&:cop_name)
         data['incompatible'] = incompatible unless incompatible.empty?
         data
@@ -504,7 +535,9 @@ module RuboCopNativeWorker
 
     def ps_parser_error?(report) = report.processed_source&.parser_error
 
-    def children_of(action) = action.instance_variable_get(:@children)
+    def children_of(action)
+      action.is_a?(MarkdownAction) ? action.children : action.instance_variable_get(:@children)
+    end
 
     # `[begin, end, insert_before, replacement, insert_after, children]`, in
     # byte offsets; `replacement` is null for none, `children` is left out
@@ -518,6 +551,37 @@ module RuboCopNativeWorker
       children = children_of(action)
       data << children.map { |c| action_data(c, map) } unless children.empty?
       data
+    end
+
+    # A corrector action as `Document#corrected_source` applies it to the
+    # Markdown file: `insert_before` is a replacement at the range's begin
+    # (the prefix of its line), `insert_after` one at its end (the prefix of
+    # the last line).
+    class MarkdownAction
+      def initialize(action, document)
+        @action = action
+        @document = document
+      end
+
+      def range = @document.original_range(@action.range)
+      def insert_before = text(@action.insert_before, @action.range.first_line)
+      def insert_after = text(@action.insert_after, @action.range.last_line)
+
+      def replacement
+        r = @action.replacement
+        r.nil? ? nil : text(r, @action.range.first_line)
+      end
+
+      def children = @action.instance_variable_get(:@children).map { |c| MarkdownAction.new(c, @document) }
+
+      private
+
+      def text(text, line)
+        text = [text].join.dup
+        RuboCop::Markdown::Preprocess.restore!(text)
+        prefix = @document.code_prefixes[line]
+        prefix ? text.gsub("\n", "\n#{prefix}") : text
+      end
     end
 
     def text_data(text)

@@ -113,7 +113,7 @@ impl super::NativeCop for EmptyLineBetweenDefs {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let idx = file.source.line_index();
-        let enabled = |b, e| file.offense_enabled(COP_NAME, b, e);
+        let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
         let (offenses, errors) = check(&file.source.raw, idx, &file.parse.node(), self, &enabled);
         for begin in errors {
             let (line, column) = idx.line_col(begin);
