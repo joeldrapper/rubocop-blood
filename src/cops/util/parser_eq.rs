@@ -10,7 +10,8 @@
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
 //! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
 //! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
-//! them). Node kinds without a dedicated case fall back to their source text.
+//! them), simple variable and constant assignments are `*asgn` nodes. Node
+//! kinds without a dedicated case fall back to their source text.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -192,6 +193,26 @@ impl ParserEq<'_> {
             open(out, b"regexp");
             self.parts(&n.parts(), Lit::Regexp, out);
             regopt(out, n.closing_loc().as_slice());
+        } else if let Some(n) = node.as_local_variable_write_node() {
+            open(out, b"lvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_instance_variable_write_node() {
+            open(out, b"ivasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_class_variable_write_node() {
+            open(out, b"cvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_global_variable_write_node() {
+            open(out, b"gvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_constant_write_node() {
+            open(out, b"casgn nil");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
         } else if let Some(n) = node.as_constant_read_node() {
             open(out, b"const nil");
             bytes(out, n.name().as_slice());
