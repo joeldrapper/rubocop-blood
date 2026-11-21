@@ -1,6 +1,72 @@
-//! `Layout/SpaceAfterComma`: not native yet, so it runs in the Ruby bridge.
+//! `Layout/SpaceAfterComma` (rubocop 1.92.3).
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream's cop is `SpaceAfterPunctuation` (`src/cops/mixins`) over
+//! `processed_source.tokens` with two hooks: `kind` (a `tCOMMA` not followed
+//! by a `tSEMI`) and `space_style_before_rcurly` (the `EnforcedStyle` of
+//! `Layout/SpaceInsideHashLiteralBraces`, from the whole configuration).
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::FileContext;
+use super::mixins::space_after_punctuation::{SpaceAfterPunctuation, style_before_rcurly};
+use crate::config::{Config, CopConfig};
+use crate::offense::Offense;
+use crate::tokens::{Token, Tokens};
+
+#[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
+pub const COP: super::Cop = super::Cop {
+    native: Some(&SpaceAfterComma),
+    status: super::Status::Ported,
+    notes: "Shares `SpaceAfterPunctuation` (`src/cops/mixins`).",
+    ..super::Cop::BRIDGE
+};
+
+pub const COP_NAME: &str = "Layout/SpaceAfterComma";
+
+/// The native-cop hook.
+pub struct SpaceAfterComma;
+
+#[derive(Debug, Clone, Default)]
+pub struct Cfg {
+    /// `space_style_before_rcurly`.
+    pub rcurly_style: String,
+}
+
+impl super::NativeCop for SpaceAfterComma {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg {
+            rcurly_style: style_before_rcurly(config, "Layout/SpaceInsideHashLiteralBraces"),
+        }))
+    }
+}
+
+impl SpaceAfterPunctuation for Cfg {
+    fn cop_name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn kind(
+        &self,
+        _tokens: &Tokens<'_>,
+        token: &Token,
+        next_token: &Token,
+    ) -> Option<&'static str> {
+        (token.comma() && !next_token.semicolon()).then_some("comma")
+    }
+
+    fn space_style_before_rcurly(&self) -> &str {
+        &self.rcurly_style
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &FileContext<'_>) -> Vec<Offense> {
+        self.on_new_investigation(file)
+    }
+}
