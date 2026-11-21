@@ -30,7 +30,7 @@ impl ForbiddenPatterns {
             }
         };
         let mut patterns = Vec::with_capacity(values.len());
-        for v in values {
+        for v in values.iter() {
             let re = match v {
                 Value::Str(s) => Arc::new(Regexp::new(s.clone(), 0)),
                 Value::Regexp(r) => r.clone(),
