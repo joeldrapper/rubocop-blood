@@ -30,6 +30,13 @@ pub struct ParserEq<'a> {
     /// keeps the `-@` send).
     pub fold_signed_numeric: bool,
     pub stale_heredoc_hash: bool,
+    /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
+    /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
+    /// escape (`"\xE9"`) does not. Prism's values hold both as source bytes,
+    /// so a non-ASCII value whose source has an escape is compared by its
+    /// source text instead. (This misses `"\u00e9" == "é"`-style equalities
+    /// in such files.)
+    pub transcoded: bool,
 }
 
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
@@ -39,6 +46,7 @@ pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
         file_path: None,
         fold_signed_numeric: false,
         stale_heredoc_hash: false,
+        transcoded: false,
     }
     .sexp(node)
 }
@@ -336,6 +344,12 @@ impl ParserEq<'_> {
     fn str_parts(&self, content: &[u8], unescaped: &[u8], kind: Lit, out: &mut Vec<u8>) -> usize {
         if kind == Lit::Regexp && content.is_empty() {
             return 0;
+        }
+        if self.transcoded && !unescaped.is_ascii() && content.contains(&b'\\') {
+            out.extend_from_slice(b" (str?raw");
+            bytes(out, content);
+            out.push(b')');
+            return 1;
         }
         if kind == Lit::Squiggly {
             let lines = |s: &[u8]| s.split_inclusive(|&b| b == b'\n').count();

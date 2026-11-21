@@ -60,12 +60,14 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         use std::os::unix::ffi::OsStrExt;
         let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let enc = file.source.encoding();
         let mut c = Checker {
             eq: ParserEq {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: whitequark,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             offenses: vec![],
         };
