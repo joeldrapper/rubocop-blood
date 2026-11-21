@@ -277,7 +277,7 @@ fn apply_default_overrides(ctx: &Arc<Ctx>, defaults: &Hash) -> Config {
         let enabled = !ctx.opts.disable_all_cops;
         for (_, params) in hash.iter_mut() {
             if let Value::Hash(p) = params {
-                p.insert(hkey("Enabled"), Value::Bool(enabled));
+                Arc::make_mut(p).insert(hkey("Enabled"), Value::Bool(enabled));
             }
         }
     }
@@ -288,15 +288,16 @@ fn apply_default_overrides(ctx: &Arc<Ctx>, defaults: &Hash) -> Config {
 fn apply_preview_defaults(defaults: &Hash, preview: bool) -> Hash {
     let mut out = defaults.clone();
     for (_, params) in out.iter_mut() {
-        let Value::Hash(p) = params else { continue };
-        if !matches!(hget(p, "Preview"), Some(Value::Hash(_))) {
+        let Value::Hash(ph) = params else { continue };
+        if !matches!(hget(ph, "Preview"), Some(Value::Hash(_))) {
             continue;
         }
+        let p = Arc::make_mut(ph);
         let Some(Value::Hash(preview_params)) = p.shift_remove(&hkey("Preview")) else {
             continue;
         };
         if preview {
-            for (k, v) in preview_params {
+            for (k, v) in Arc::unwrap_or_clone(preview_params) {
                 p.insert(k, v);
             }
         }
@@ -326,13 +327,13 @@ fn with_preview_exclude_merge(mode: Value, preview: bool) -> Value {
         return mode;
     }
     let mut m = match &mode {
-        Value::Hash(h) => h.clone(),
+        Value::Hash(h) => (**h).clone(),
         _ => Hash::new(),
     };
     let mut merge = mode.get("merge").map(Value::to_array).unwrap_or_default();
     merge.push(Value::str("Exclude"));
-    m.insert(hkey("merge"), Value::Array(merge));
-    Value::Hash(m)
+    m.insert(hkey("merge"), Value::array(merge));
+    Value::hash(m)
 }
 
 #[derive(Default, Clone)]
@@ -393,11 +394,11 @@ fn merge(ctx: &Ctx, base: &Hash, derived: &Hash, opts: &MergeOpts) -> Hash {
         if opts.unset_nil && dv.is_nil() {
             result.shift_remove(key);
         } else if let (Value::Hash(bh), Value::Hash(dh)) = (bv, dv) {
-            result.insert(key.clone(), Value::Hash(merge(ctx, bh, dh, opts)));
+            result.insert(key.clone(), Value::hash(merge(ctx, bh, dh, opts)));
         } else if should_union(derived, base, &opts.inherit_mode, key) {
             result.insert(
                 key.clone(),
-                Value::Array(union(&bv.to_array(), &dv.to_array())),
+                Value::array(union(&bv.to_array(), &dv.to_array())),
             );
         } else if let Some(d) = &opts.debug {
             warn_on_duplicate_setting(ctx, base, derived, key, d, &opts.inherit_mode);
@@ -458,7 +459,7 @@ fn override_department_setting_for_cops(base: &Hash, derived: &mut Hash) {
         if let Some(Value::Hash(h)) = derived.get_mut(&key)
             && hget(h, "Enabled").is_some_and(Value::truthy)
         {
-            h.insert(hkey("Enabled"), Value::str("override_department"));
+            Arc::make_mut(h).insert(hkey("Enabled"), Value::str("override_department"));
         }
     }
 }
@@ -489,7 +490,7 @@ fn override_enabled_for_disabled_departments(ctx: &Ctx, base: &Hash, derived: &m
         let mut first = Hash::new();
         let mut disabled = Hash::new();
         disabled.insert(hkey("Enabled"), Value::Bool(false));
-        first.insert(cop.clone(), Value::Hash(disabled));
+        first.insert(cop.clone(), Value::hash(disabled));
         *derived = merge(ctx, &first, derived, &MergeOpts::default());
     }
 }
@@ -503,8 +504,6 @@ fn merge_with_default(
 ) -> Result<Config, ConfigError> {
     let defaults = default_configuration(ctx)?;
     let preview = preview_of(ctx, &config);
-    let base_defaults = apply_preview_defaults(&defaults, preview);
-    let mut default_configuration = base_defaults.clone();
     let (disabled_by_default, enabled_by_default) =
         if ctx.opts.disable_all_cops || ctx.opts.enable_all_cops {
             (ctx.opts.disable_all_cops, ctx.opts.enable_all_cops)
@@ -517,13 +516,9 @@ fn merge_with_default(
                     .is_some_and(Value::truthy),
             )
         };
-    if disabled_by_default || enabled_by_default {
-        for (_, params) in default_configuration.iter_mut() {
-            if let Value::Hash(p) = params {
-                p.insert(hkey("Enabled"), Value::Bool(!disabled_by_default));
-            }
-        }
-    }
+    let all_enabled = (disabled_by_default || enabled_by_default).then_some(!disabled_by_default);
+    let (base_defaults, variant) = default_variant(ctx, &defaults, preview, all_enabled);
+    let mut default_configuration = (*variant).clone();
     let mut config = config;
     if disabled_by_default {
         config = handle_disabled_by_default(&config, &mut default_configuration, &base_defaults)?;
@@ -533,7 +528,7 @@ fn merge_with_default(
         hget(&config, "inherit_mode")
             .filter(|v| v.truthy())
             .cloned()
-            .unwrap_or_else(|| Value::Hash(Hash::new())),
+            .unwrap_or_else(|| Value::hash(Hash::new())),
         preview,
     );
     let opts = MergeOpts {
@@ -547,6 +542,55 @@ fn merge_with_default(
         Some(config_file.to_string()),
         ctx.clone(),
     ))
+}
+
+/// The defaults a configuration merges onto (`base_defaults` and, with
+/// every cop's `Enabled` set by `DisabledByDefault`/`EnabledByDefault`,
+/// `default_configuration`), shared by every configuration that asks for
+/// the same.
+fn default_variant(
+    ctx: &Arc<Ctx>,
+    defaults: &Arc<Hash>,
+    preview: bool,
+    all_enabled: Option<bool>,
+) -> (Arc<Hash>, Arc<Hash>) {
+    let find = |vs: &[super::context::DefaultVariant]| {
+        vs.iter()
+            .find(|v| {
+                Arc::ptr_eq(&v.defaults, defaults)
+                    && v.preview == preview
+                    && v.all_enabled == all_enabled
+            })
+            .map(|v| (v.base.clone(), v.variant.clone()))
+    };
+    if let Some(found) = find(&ctx.globals.read().unwrap().default_variants) {
+        return found;
+    }
+    let base = Arc::new(apply_preview_defaults(defaults, preview));
+    let variant = match all_enabled {
+        None => base.clone(),
+        Some(enabled) => {
+            let mut h = (*base).clone();
+            for (_, params) in h.iter_mut() {
+                if let Value::Hash(p) = params {
+                    Arc::make_mut(p).insert(hkey("Enabled"), Value::Bool(enabled));
+                }
+            }
+            Arc::new(h)
+        }
+    };
+    let mut g = ctx.globals.write().unwrap();
+    if let Some(found) = find(&g.default_variants) {
+        return found;
+    }
+    g.default_variants.push(super::context::DefaultVariant {
+        defaults: defaults.clone(),
+        preview,
+        all_enabled,
+        base: base.clone(),
+        variant: variant.clone(),
+    });
+    (base, variant)
 }
 
 /// `ConfigLoaderResolver#handle_disabled_by_default`.
@@ -574,7 +618,7 @@ fn handle_disabled_by_default(
                 .cloned()
                 .unwrap_or(Value::Nil);
             if let Value::Hash(p) = p {
-                p.insert(hkey("Enabled"), original);
+                Arc::make_mut(p).insert(hkey("Enabled"), original);
             }
         }
     }
@@ -588,10 +632,10 @@ fn handle_disabled_by_default(
         };
         let mut h = Hash::new();
         h.insert(hkey("Enabled"), Value::Bool(true));
-        for (pk, pv) in params {
+        for (pk, pv) in params.iter() {
             h.insert(pk.clone(), pv.clone());
         }
-        out.insert(k.clone(), Value::Hash(h));
+        out.insert(k.clone(), Value::hash(h));
     }
     Ok(out)
 }
@@ -632,7 +676,7 @@ fn to_plain_json(v: &Value) -> serde_json::Value {
         Value::Array(a) => serde_json::Value::Array(a.iter().map(to_plain_json).collect()),
         Value::Hash(h) => {
             let mut m = serde_json::Map::new();
-            for (k, v) in h {
+            for (k, v) in h.iter() {
                 m.insert(k.to_s(), to_plain_json(v));
             }
             serde_json::Value::Object(m)
@@ -715,9 +759,11 @@ impl Loader<'_> {
         let Some(Value::Hash(all_cops)) = hash.get_mut(&hkey("AllCops")) else {
             return Ok(());
         };
-        let excludes = all_cops.entry(hkey("Exclude")).or_insert(Value::Nil);
+        let excludes = Arc::make_mut(all_cops)
+            .entry(hkey("Exclude"))
+            .or_insert(Value::Nil);
         if !excludes.truthy() {
-            *excludes = Value::Array(vec![]);
+            *excludes = Value::array(vec![]);
         }
         let Value::Array(excludes) = excludes else {
             return Ok(());
@@ -730,7 +776,7 @@ impl Loader<'_> {
                 other => other.clone(),
             };
             if !excludes.iter().any(|e| e.ruby_eq(&path)) {
-                excludes.push(path);
+                Arc::make_mut(excludes).push(path);
             }
         }
         Ok(())
@@ -790,6 +836,7 @@ impl Loader<'_> {
     fn check(&mut self, hash: &mut Hash, path: &str) -> Result<(), ConfigError> {
         let ctx = self.ctx;
         if let Some(Value::Hash(all_cops)) = hash.get_mut(&hkey("AllCops")) {
+            let all_cops = Arc::make_mut(all_cops);
             for key in ["Exclude", "Include"] {
                 let plural = format!("{key}s");
                 if let Some(v) = all_cops.get(&hkey(&plural)).cloned()
@@ -865,7 +912,7 @@ impl Loader<'_> {
         }
         match value {
             None | Some(Value::Nil) | Some(Value::Bool(false)) => Ok(Hash::new()),
-            Some(Value::Hash(h)) => Ok(h),
+            Some(Value::Hash(h)) => Ok(Arc::unwrap_or_clone(h)),
             Some(_) => Err(ConfigError::validation(format!(
                 "Malformed configuration in {path}"
             ))),
@@ -944,7 +991,7 @@ impl Loader<'_> {
                 ));
             }
         };
-        for (gem, config_path) in gems {
+        for (gem, config_path) in gems.iter() {
             let gem = gem.to_s();
             if gem == "rubocop" {
                 return Err(ConfigError::other(
@@ -962,7 +1009,7 @@ impl Loader<'_> {
                 let gem_dir = self.gem_path(&gem)?;
                 inherit.insert(0, Value::Str(pathutil::join(&gem_dir, &p.to_s())));
             }
-            hash.insert(hkey("inherit_from"), Value::Array(inherit));
+            hash.insert(hkey("inherit_from"), Value::array(inherit));
         }
         Ok(())
     }
@@ -1058,7 +1105,7 @@ impl Loader<'_> {
                             inherited_file: inherited_files.get(index).map(Value::to_s),
                         }),
                     };
-                    v = Value::Hash(merge(ctx, vh, dh, &opts));
+                    v = Value::hash(merge(ctx, vh, dh, &opts));
                 } else if let Some(other) = hash.get(k) {
                     // `Hash#merge` with a non-hash argument.
                     return Err(ConfigError::other(
@@ -1082,7 +1129,7 @@ impl Loader<'_> {
         };
         let mode = local
             .or_else(|| hget(hash, "inherit_mode").filter(|v| v.truthy()).cloned())
-            .unwrap_or_else(|| Value::Hash(Hash::new()));
+            .unwrap_or_else(|| Value::hash(Hash::new()));
         with_preview_exclude_merge(mode, preview)
     }
 
@@ -1158,7 +1205,7 @@ fn fix_include_paths(
         ));
     }
     if let Some(Value::Hash(h)) = hash.get_mut(key) {
-        h.insert(hkey("Include"), Value::Array(fixed));
+        Arc::make_mut(h).insert(hkey("Include"), Value::array(fixed));
     }
     Ok(())
 }
@@ -1169,7 +1216,7 @@ fn make_excludes_absolute(ctx: &Ctx, hash: &mut Hash, path: &str) -> Result<(), 
     for (_, v) in hash.iter_mut() {
         let section = match v {
             Value::Nil => continue,
-            Value::Hash(h) => h,
+            Value::Hash(h) => Arc::make_mut(h),
             Value::Array(_) => {
                 return Err(ConfigError::other(
                     "TypeError",
@@ -1186,7 +1233,7 @@ fn make_excludes_absolute(ctx: &Ctx, hash: &mut Hash, path: &str) -> Result<(), 
         match section.get_mut(&hkey("Exclude")) {
             None | Some(Value::Nil) => {}
             Some(Value::Array(items)) => {
-                for item in items.iter_mut() {
+                for item in Arc::make_mut(items).iter_mut() {
                     if let Value::Str(s) = item
                         && !is_absolute(s)
                     {
