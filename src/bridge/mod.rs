@@ -221,7 +221,7 @@ fn start_worker(
         rep.setup_worker_us += r["t"]["total_us"].as_u64().unwrap_or(0);
     }
     if let Mode::Inspect(cops) = mode {
-        let r = w.register_cops(CONFIG_ID, COP_SET_ID, cops)?;
+        let r = w.register_cops(CONFIG_ID, COP_SET_ID, cops, None)?;
         rep.setup_worker_us += r["t"]["total_us"].as_u64().unwrap_or(0);
         if let Some(unknown) = r["unknown"].as_array().filter(|u| !u.is_empty())
             && rep.respawns == 0
@@ -580,7 +580,7 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
             let ts = Instant::now();
             w.register_config(CONFIG_ID, &config.bytes)
                 .unwrap_or_else(|e| die(e));
-            w.register_cops(CONFIG_ID, COP_SET_ID, cops)
+            w.register_cops(CONFIG_ID, COP_SET_ID, cops, None)
                 .unwrap_or_else(|e| die(e));
             setup.push(ts.elapsed());
             let tf = Instant::now();

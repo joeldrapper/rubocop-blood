@@ -1,4 +1,4 @@
-//! Bridge wire protocol v0 (spike, NOT FROZEN). See docs/bridge-protocol.md.
+//! Bridge wire protocol v1 (NOT FROZEN). See docs/bridge-protocol.md.
 //!
 //! A message is one line of JSON (the header), followed, when the header has
 //! `"len": N`, by exactly N raw bytes (the payload: file source or config
@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 
 /// Bumped on every change to the wire format while it is unfrozen; client
 /// and worker must agree exactly.
-pub const PROTOCOL_VERSION: u64 = 0;
+pub const PROTOCOL_VERSION: u64 = 1;
 
 /// How the client ships source text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

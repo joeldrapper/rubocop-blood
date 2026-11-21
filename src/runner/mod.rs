@@ -26,6 +26,7 @@
 
 pub mod annotate;
 pub mod commands;
+pub mod correct;
 pub mod inspect;
 mod processed;
 pub mod selection;
@@ -225,8 +226,8 @@ fn run(opts: &mut Options, env: &ParseEnv) -> i32 {
     if opts.parallel_by_default(use_cache.as_ref().and_then(Value::as_bool)) && opts.debug {
         println!("Use parallel by default.");
     }
-    if opts.autocorrect || opts.diff {
-        return not_supported("autocorrection (-a, -A, -x, --diff)");
+    if opts.diff {
+        return not_supported("--diff");
     }
     if opts.auto_gen_config {
         return not_supported("--auto-gen-config");
@@ -457,6 +458,10 @@ fn execute_runner(
         except: q.except.clone(),
         only_guide_cops: opts.only_guide_cops,
         bridge_only: crate::cops::bridge_only(),
+        autocorrect: opts.autocorrect.then_some(selection::AutocorrectMode {
+            safe: opts.safe_autocorrect,
+            disable_uncorrectable: opts.disable_uncorrectable,
+        }),
     };
     let n_workers = workers();
     let pool = Pool::new(PoolOptions {
@@ -578,6 +583,7 @@ fn execute_runner(
         }
     }
 
+    let mut corrected_stdin: Option<Vec<u8>> = None;
     let mut limit = opts
         .max_offenses_per_cop
         .map(|m| (m, HashMap::<String, i64>::new()));
@@ -611,7 +617,7 @@ fn execute_runner(
             let mut next_out = 0usize;
             'recv: for (i, rep) in rx.iter() {
                 pending.insert(i, rep);
-                while let Some(rep) = pending.remove(&next_out) {
+                while let Some(mut rep) = pending.remove(&next_out) {
                     next_out += 1;
                     if !rep.stdout.is_empty() {
                         let _ = out.write_all(rep.stdout.as_bytes());
@@ -626,6 +632,9 @@ fn execute_runner(
                         eprint_str(&rep.stderr);
                     }
                     bridge_us += rep.bridge_us;
+                    if rep.corrected_stdin.is_some() {
+                        corrected_stdin = rep.corrected_stdin.take();
+                    }
                     let facts: Vec<OffenseFacts> = rep
                         .offenses
                         .iter()
@@ -742,6 +751,22 @@ fn execute_runner(
                 )
             )
         ));
+    }
+
+    // `maybe_print_corrected_source`.
+    const INTEGRATION_FORMATTERS: &[&str] =
+        &["h", "html", "j", "json", "ju", "junit", "sa", "sarif"];
+    if let Some(src) = corrected_stdin
+        && !opts
+            .format
+            .as_deref()
+            .is_some_and(|f| INTEGRATION_FORMATTERS.contains(&f))
+    {
+        let _ = writeln!(out, "{}", "=".repeat(20));
+        let _ = out.flush();
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(&src);
+        let _ = o.flush();
     }
 
     let outcome = RunOutcome {

@@ -8,6 +8,7 @@ mod bridge;
 mod cli;
 mod config;
 mod cops;
+mod corrector;
 #[allow(dead_code, unused_imports)] // the directive API is wider than the runner uses
 mod directives;
 mod discovery;

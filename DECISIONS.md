@@ -89,3 +89,20 @@ pinned to an exact version (`=0.4.4` as of this decision) and upgraded only
 deliberately, like the RuboCop pin. Accepted costs: about 62 transitive
 crates (including a C build of RBS) and a Rust toolchain of at least 1.99.1.
 Not added before Phase B.
+
+## 2026-11-19: Bridge protocol v1 for autocorrect (APPROVED by Joel, 2026-11-19)
+
+Milestone 2 bumps the protocol to v1 (`docs/bridge-protocol.md`,
+Autocorrect): a cop set can be registered with the run's autocorrect
+options; `inspect` runs the correcting cops first and the others only when
+nothing was corrected (`others: "skip"` when native cops corrected); the
+response adds each offense's `st` (status), `others`, and `correctors`:
+each cop's corrector as Parser's action tree in byte offsets. Inspection
+without autocorrect is unchanged apart from the version number.
+
+Why trees, not flat edits: upstream decides conflicts while merging
+correctors (`Team#collate_corrections`), and the tree decides it (two
+insertions at one position combine; two different replacements of one
+range clobber, and the whole cop's correction is dropped). Flat edits
+lose that, so Rust could not reproduce upstream's output. With trees,
+`-a` and `-A` give 0 diffs on the whole corpus and spec suites.
