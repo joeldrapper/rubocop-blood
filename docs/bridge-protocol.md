@@ -1,6 +1,6 @@
 # Ruby bridge protocol
 
-Status: **v3, not frozen.** Any change to anything on this page bumps the
+Status: **v4, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
@@ -8,6 +8,7 @@ response's `st`, `correctors` and `others` (see [Autocorrect](#autocorrect)).
 v2 added the config document's `registry` (the run's cop selection and
 options, see [Config document](#config-document)).
 v3 added the `cops` request's `stdin`.
+v4 added the `inspect` response's `crash` (see [Errors](#errors)).
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -319,6 +320,13 @@ next pass on the result, until a pass corrects nothing. It writes the file
   `SystemStackError`, a `LoadError` from a cop's lazy load): the response is
   `{"ok":false,"seq":N,"error":{"class":...,"message":...,"backtrace":[...]}}`
   and the worker carries on with the next request.
+- **An investigation raises past the Commissioner** (`StandardError`,
+  `SyntaxError` or `LoadError` while parsing or investigating a file, e.g.
+  rubocop-ast's traversal on a node it doesn't expect): upstream's run aborts
+  there (`CLI#run` prints the error and exits 2), so the `inspect` response is
+  `{"ok":false,"seq":N,"crash":true,"error":{"class":...,"message":...,"backtrace":[...]}}`,
+  with the backtrace cut before the worker's own frames. The client ends the
+  run the same way. The worker carries on with the next request.
 - **The stream is unusable** (a header that isn't JSON, a short payload): the
   worker can't know where the next message starts, so it writes a line to
   stderr and exits with status 3. The client sees EOF, reports the file it was
