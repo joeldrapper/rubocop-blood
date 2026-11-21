@@ -130,13 +130,15 @@ impl Walker<'_, '_> {
             format!("Use `{bang}equal?` instead of `{comparison}` when comparing `object_id`.");
         let edits = match (lhs, rhs) {
             (Some(l), Some(r)) => {
-                let src = &self.file.source.raw;
+                // Receiver text as Parser's buffer holds it (UTF-8, LF),
+                // like the unchanged parts of the corrected file.
+                let src = &self.file.source;
                 let l = l.location();
                 let r = r.location();
                 let mut replacement = bang.as_bytes().to_vec();
-                replacement.extend_from_slice(&src[l.start() as usize..l.end() as usize]);
+                src.buffer_bytes(l.start() as usize, l.end() as usize, &mut replacement);
                 replacement.extend_from_slice(b".equal?(");
-                replacement.extend_from_slice(&src[r.start() as usize..r.end() as usize]);
+                src.buffer_bytes(r.start() as usize, r.end() as usize, &mut replacement);
                 replacement.push(b')');
                 Some(vec![Edit {
                     begin,
