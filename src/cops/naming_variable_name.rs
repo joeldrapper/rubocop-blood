@@ -1,6 +1,514 @@
-//! `Naming/VariableName`: not native yet, so it runs in the Ruby bridge.
+//! `Naming/VariableName`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) checks the name of every `lvasgn`, `ivasgn`,
+//! `cvasgn`, `lvar` and argument node (`arg`, `optarg`, `restarg`, `kwarg`,
+//! `kwoptarg`, `kwrestarg`, `blockarg`; anonymous ones have no name and are
+//! skipped) at `node.loc.name`: an `AllowedIdentifiers` name (sigils
+//! dropped) passes; a `ForbiddenIdentifiers`/`ForbiddenPatterns` name gets
+//! "`name` is forbidden"; otherwise a name that neither matches the
+//! `EnforcedStyle` format nor an `AllowedPatterns` entry gets "Use <style>
+//! for variable names.". A `gvasgn` is only checked for forbidden names
+//! (`AllowedIdentifiers` does not apply to it). Reads of instance, class and
+//! global variables, and `shadowarg`s (`|a; b|`), are not checked.
+//!
+//! Parser-vs-Prism mapping:
+//!
+//! * `lvasgn` = LocalVariable{Write,OperatorWrite,OrWrite,AndWrite}Node and
+//!   LocalVariableTargetNode (multiple assignment, `for`, `rescue => e`);
+//!   likewise for instance and class variables, and globals for `gvasgn`.
+//! * Parser has no `lvasgn` for the variables a pattern binds (`match_var`,
+//!   `match_rest`, also `=> e` captures and `{k:}`) or a regexp's named
+//!   captures (`match_with_lvasgn`), so the LocalVariableTargetNodes of a
+//!   pattern and of a MatchWriteNode are skipped. A pattern's guard, pinned
+//!   variables (`^a` is `pin(lvar)`) and pinned expressions are ordinary code.
+//! * `lvar` = LocalVariableReadNode, including numbered parameters (`_1`)
+//!   and the shorthand `{a:}`/`f(a:)`, whose Prism location covers the colon
+//!   that Parser's `lvar` does not. `it` (ItLocalVariableReadNode) is an
+//!   `lvar` only for target Ruby >= 3.4; before that it is a `send`.
+//! * Arguments = Required/Optional/Rest/RequiredKeyword/OptionalKeyword/
+//!   KeywordRest/Block ParameterNode (also inside a MultiTargetNode); a
+//!   keyword's Prism `name_loc` includes the colon, Parser's `loc.name`
+//!   does not.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::mixins::allowed_identifiers::Identifiers;
+use super::mixins::configurable_naming::NamingStyle;
+use super::mixins::forbidden_pattern::ForbiddenPatterns;
+use super::util::offense;
+use crate::config::value::Regexp;
+use crate::config::{Config, CopConfig};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{Location, Node, Visit};
+use std::sync::Arc;
+
+pub const COP_NAME: &str = "Naming/VariableName";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&VariableName),
+    notes: "0 diffs on specs, corpus and option stress (both styles, allowed/forbidden identifiers and patterns, Ruby 2.7/3.4).",
+};
+
+pub struct VariableName;
+
+pub struct Cfg {
+    style: NamingStyle,
+    allowed_identifiers: Identifiers,
+    allowed_patterns: Vec<Arc<Regexp>>,
+    forbidden_identifiers: Identifiers,
+    forbidden_patterns: ForbiddenPatterns,
+    ruby34: bool,
+}
+
+impl super::NativeCop for VariableName {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        cop_config: &CopConfig,
+        config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg {
+            style: NamingStyle::from_config(cop_config)?,
+            allowed_identifiers: Identifiers::from_config(cop_config, "AllowedIdentifiers")?,
+            allowed_patterns: super::util::allowed_patterns(cop_config)?,
+            forbidden_identifiers: Identifiers::from_config(cop_config, "ForbiddenIdentifiers")?,
+            forbidden_patterns: ForbiddenPatterns::from_config(cop_config)?,
+            ruby34: config.target_ruby_version() >= 3.4,
+        }))
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut w = Walker {
+            cfg: self,
+            offenses: vec![],
+        };
+        w.visit(&file.parse.node());
+        w.offenses
+    }
+}
+
+struct Walker<'c> {
+    cfg: &'c Cfg,
+    offenses: Vec<Offense>,
+}
+
+impl Walker<'_> {
+    fn forbidden(&self, name: &str) -> bool {
+        self.cfg.forbidden_identifiers.include(name) || self.cfg.forbidden_patterns.matches(name)
+    }
+
+    fn add(&mut self, message: String, begin: usize, end: usize) {
+        if self
+            .offenses
+            .iter()
+            .any(|o| o.begin == begin && o.end == end)
+        {
+            return;
+        }
+        self.offenses.push(offense(
+            COP_NAME,
+            Severity::Convention,
+            message,
+            begin,
+            end,
+            None,
+        ));
+    }
+
+    fn forbidden_offense(&mut self, name: &str, begin: usize, end: usize) {
+        self.add(
+            format!("`{name}` is forbidden, use another name instead."),
+            begin,
+            end,
+        );
+    }
+
+    /// `on_lvasgn` and its aliases, for the name at `begin..end`.
+    fn check(&mut self, name: &[u8], begin: usize, end: usize) {
+        let name = String::from_utf8_lossy(name);
+        if self.cfg.allowed_identifiers.include(&name) {
+            return;
+        }
+        if self.forbidden(&name) {
+            self.forbidden_offense(&name, begin, end);
+        } else if !self.cfg.style.matches(&name)
+            && !self
+                .cfg
+                .allowed_patterns
+                .iter()
+                .any(|re| re.is_match(&name))
+        {
+            let msg = format!("Use {} for variable names.", self.cfg.style.name());
+            self.add(msg, begin, end);
+        }
+    }
+
+    fn check_loc(&mut self, name: &[u8], loc: &Location<'_>) {
+        self.check(name, loc.start() as usize, loc.end() as usize);
+    }
+
+    /// A keyword parameter's (or shorthand hash value's) name without the
+    /// colon Prism includes.
+    fn check_label(&mut self, name: &[u8], loc: &Location<'_>) {
+        let mut end = loc.end() as usize;
+        if loc.as_slice().ends_with(b":") {
+            end -= 1;
+        }
+        self.check(name, loc.start() as usize, end);
+    }
+
+    /// `on_gvasgn`.
+    fn check_global(&mut self, name: &[u8], loc: &Location<'_>) {
+        let name = String::from_utf8_lossy(name);
+        if self.forbidden(&name) {
+            self.forbidden_offense(&name, loc.start() as usize, loc.end() as usize);
+        }
+    }
+
+    /// Walks a pattern: the variables it binds are Parser `match_var`s, not
+    /// checked; anything that is not pattern structure is ordinary code.
+    fn visit_pattern(&mut self, node: &Node<'_>) {
+        match node {
+            Node::LocalVariableTargetNode { .. } => {}
+            Node::IfNode { .. } | Node::UnlessNode { .. } => {
+                // `in pattern if guard`: the guard is code, the pattern sits
+                // in the statements.
+                let (predicate, statements) = match node {
+                    Node::IfNode { .. } => {
+                        let n = node.as_if_node().unwrap();
+                        (n.predicate(), n.statements())
+                    }
+                    _ => {
+                        let n = node.as_unless_node().unwrap();
+                        (n.predicate(), n.statements())
+                    }
+                };
+                self.visit(&predicate);
+                if let Some(s) = statements {
+                    for n in s.body().iter() {
+                        self.visit_pattern(&n);
+                    }
+                }
+            }
+            Node::StatementsNode { .. } => {
+                for n in node.as_statements_node().unwrap().body().iter() {
+                    self.visit_pattern(&n);
+                }
+            }
+            Node::ParenthesesNode { .. } => {
+                if let Some(b) = node.as_parentheses_node().unwrap().body() {
+                    self.visit_pattern(&b);
+                }
+            }
+            Node::ArrayPatternNode { .. } => {
+                let n = node.as_array_pattern_node().unwrap();
+                if let Some(c) = n.constant() {
+                    self.visit(&c);
+                }
+                for e in n.requireds().iter() {
+                    self.visit_pattern(&e);
+                }
+                if let Some(r) = n.rest() {
+                    self.visit_pattern(&r);
+                }
+                for e in n.posts().iter() {
+                    self.visit_pattern(&e);
+                }
+            }
+            Node::FindPatternNode { .. } => {
+                let n = node.as_find_pattern_node().unwrap();
+                if let Some(c) = n.constant() {
+                    self.visit(&c);
+                }
+                self.visit_pattern(&n.left().as_node());
+                for e in n.requireds().iter() {
+                    self.visit_pattern(&e);
+                }
+                self.visit_pattern(&n.right().as_node());
+            }
+            Node::HashPatternNode { .. } => {
+                let n = node.as_hash_pattern_node().unwrap();
+                if let Some(c) = n.constant() {
+                    self.visit(&c);
+                }
+                for e in n.elements().iter() {
+                    self.visit_pattern(&e);
+                }
+                if let Some(r) = n.rest() {
+                    self.visit_pattern(&r);
+                }
+            }
+            Node::AssocNode { .. } => {
+                let n = node.as_assoc_node().unwrap();
+                self.visit(&n.key());
+                self.visit_pattern(&n.value());
+            }
+            Node::ImplicitNode { .. } => {
+                self.visit_pattern(&node.as_implicit_node().unwrap().value());
+            }
+            Node::AssocSplatNode { .. } => {
+                if let Some(v) = node.as_assoc_splat_node().unwrap().value() {
+                    self.visit_pattern(&v);
+                }
+            }
+            Node::SplatNode { .. } => {
+                if let Some(v) = node.as_splat_node().unwrap().expression() {
+                    self.visit_pattern(&v);
+                }
+            }
+            Node::CapturePatternNode { .. } => {
+                let n = node.as_capture_pattern_node().unwrap();
+                self.visit_pattern(&n.value());
+                // The target is the `match_var` of `=> name`.
+            }
+            Node::AlternationPatternNode { .. } => {
+                let n = node.as_alternation_pattern_node().unwrap();
+                self.visit_pattern(&n.left());
+                self.visit_pattern(&n.right());
+            }
+            _ => self.visit(node),
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Walker<'_> {
+    // lvasgn
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_local_variable_write_node(self, node);
+    }
+
+    fn visit_local_variable_operator_write_node(
+        &mut self,
+        node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_local_variable_operator_write_node(self, node);
+    }
+
+    fn visit_local_variable_or_write_node(
+        &mut self,
+        node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_local_variable_or_write_node(self, node);
+    }
+
+    fn visit_local_variable_and_write_node(
+        &mut self,
+        node: &ruby_prism::LocalVariableAndWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_local_variable_and_write_node(self, node);
+    }
+
+    fn visit_local_variable_target_node(
+        &mut self,
+        node: &ruby_prism::LocalVariableTargetNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.location());
+    }
+
+    // ivasgn
+    fn visit_instance_variable_write_node(
+        &mut self,
+        node: &ruby_prism::InstanceVariableWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_instance_variable_write_node(self, node);
+    }
+
+    fn visit_instance_variable_operator_write_node(
+        &mut self,
+        node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_instance_variable_operator_write_node(self, node);
+    }
+
+    fn visit_instance_variable_or_write_node(
+        &mut self,
+        node: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_instance_variable_or_write_node(self, node);
+    }
+
+    fn visit_instance_variable_and_write_node(
+        &mut self,
+        node: &ruby_prism::InstanceVariableAndWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_instance_variable_and_write_node(self, node);
+    }
+
+    fn visit_instance_variable_target_node(
+        &mut self,
+        node: &ruby_prism::InstanceVariableTargetNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.location());
+    }
+
+    // cvasgn
+    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_class_variable_write_node(self, node);
+    }
+
+    fn visit_class_variable_operator_write_node(
+        &mut self,
+        node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_class_variable_operator_write_node(self, node);
+    }
+
+    fn visit_class_variable_or_write_node(
+        &mut self,
+        node: &ruby_prism::ClassVariableOrWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_class_variable_or_write_node(self, node);
+    }
+
+    fn visit_class_variable_and_write_node(
+        &mut self,
+        node: &ruby_prism::ClassVariableAndWriteNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_class_variable_and_write_node(self, node);
+    }
+
+    fn visit_class_variable_target_node(
+        &mut self,
+        node: &ruby_prism::ClassVariableTargetNode<'pr>,
+    ) {
+        self.check_loc(node.name().as_slice(), &node.location());
+    }
+
+    // gvasgn
+    fn visit_global_variable_write_node(
+        &mut self,
+        node: &ruby_prism::GlobalVariableWriteNode<'pr>,
+    ) {
+        self.check_global(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_global_variable_write_node(self, node);
+    }
+
+    fn visit_global_variable_operator_write_node(
+        &mut self,
+        node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>,
+    ) {
+        self.check_global(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_global_variable_operator_write_node(self, node);
+    }
+
+    fn visit_global_variable_or_write_node(
+        &mut self,
+        node: &ruby_prism::GlobalVariableOrWriteNode<'pr>,
+    ) {
+        self.check_global(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_global_variable_or_write_node(self, node);
+    }
+
+    fn visit_global_variable_and_write_node(
+        &mut self,
+        node: &ruby_prism::GlobalVariableAndWriteNode<'pr>,
+    ) {
+        self.check_global(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_global_variable_and_write_node(self, node);
+    }
+
+    fn visit_global_variable_target_node(
+        &mut self,
+        node: &ruby_prism::GlobalVariableTargetNode<'pr>,
+    ) {
+        self.check_global(node.name().as_slice(), &node.location());
+    }
+
+    // lvar
+    fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+        self.check_label(node.name().as_slice(), &node.location());
+    }
+
+    fn visit_it_local_variable_read_node(
+        &mut self,
+        node: &ruby_prism::ItLocalVariableReadNode<'pr>,
+    ) {
+        if self.cfg.ruby34 {
+            self.check_loc(b"it", &node.location());
+        }
+    }
+
+    // Arguments
+    fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
+        self.check_loc(node.name().as_slice(), &node.location());
+    }
+
+    fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
+        self.check_loc(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_optional_parameter_node(self, node);
+    }
+
+    fn visit_rest_parameter_node(&mut self, node: &ruby_prism::RestParameterNode<'pr>) {
+        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
+            self.check_loc(name.as_slice(), &loc);
+        }
+    }
+
+    fn visit_required_keyword_parameter_node(
+        &mut self,
+        node: &ruby_prism::RequiredKeywordParameterNode<'pr>,
+    ) {
+        self.check_label(node.name().as_slice(), &node.name_loc());
+    }
+
+    fn visit_optional_keyword_parameter_node(
+        &mut self,
+        node: &ruby_prism::OptionalKeywordParameterNode<'pr>,
+    ) {
+        self.check_label(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_optional_keyword_parameter_node(self, node);
+    }
+
+    fn visit_keyword_rest_parameter_node(
+        &mut self,
+        node: &ruby_prism::KeywordRestParameterNode<'pr>,
+    ) {
+        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
+            self.check_loc(name.as_slice(), &loc);
+        }
+    }
+
+    fn visit_block_parameter_node(&mut self, node: &ruby_prism::BlockParameterNode<'pr>) {
+        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
+            self.check_loc(name.as_slice(), &loc);
+        }
+    }
+
+    // Patterns and named captures bind no Parser `lvasgn`.
+    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
+        self.visit_pattern(&node.pattern());
+        if let Some(s) = node.statements() {
+            self.visit_statements_node(&s);
+        }
+    }
+
+    fn visit_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
+        self.visit(&node.value());
+        self.visit_pattern(&node.pattern());
+    }
+
+    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
+        self.visit(&node.value());
+        self.visit_pattern(&node.pattern());
+    }
+
+    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
+        self.visit_call_node(&node.call());
+    }
+}

@@ -121,7 +121,7 @@ impl Walker<'_, '_> {
                 end,
                 None,
             ));
-            if self.file.offense_enabled(COP_NAME, begin, end) {
+            if self.file.enabled_lines(COP_NAME, begin, end) {
                 self.ignored.push((begin, end));
             }
         }
