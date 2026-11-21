@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 333 | 0 | 51 | 10 | 394 |
+| true | 332 | 0 | 52 | 10 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -99,7 +99,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | bridge |  |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | bridge |  |
-| Style/BarePercentLiterals | true | safe | 1195 | 0.22% | bridge |  |
+| Style/BarePercentLiterals | true | safe | 1195 | 0.22% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Lint/RedundantCopDisableDirective | true | safe | 1176 | 0.22% | bridge |  |
 | Style/GuardClause | true | safe | 1165 | 0.22% | bridge |  |
 | Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | ported | 0 diffs: spec corpus, corpus (own/default config); the re-parse 
