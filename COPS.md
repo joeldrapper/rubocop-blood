@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 332 | 0 | 52 | 10 | 394 |
+| true | 327 | 0 | 56 | 11 | 394 |
 | pending | 163 | 0 | 0 | 0 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
@@ -107,7 +107,7 @@ Default-enabled first, then by cost.
 | Metrics/ParameterLists | true |  | 1121 | 0.21% | bridge |  |
 | Naming/FileName | true |  | 1112 | 0.21% | bridge |  |
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
-| Style/RedundantPercentQ | true | safe | 993 | 0.18% | bridge |  |
+| Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | bridge |  |
 | Layout/EndOfLine | true |  | 988 | 0.18% | bridge |  |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | bridge |  |
@@ -128,7 +128,8 @@ Default-enabled first, then by cost.
 | Layout/SpaceAfterColon | true | safe | 779 | 0.14% | bridge |  |
 | Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | bridge |  |
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | bridge |  |
-| Style/MultilineBlockChain | true |  | 748 | 0.14% | bridge |  |
+| Style/MultilineBlockChain | true |  | 748 | 0.14% | verified | no options; zero diffs: spec corpus and full real-world corpus (default and 
+            own configs); reproduces the walk into the send's arguments |
 | Style/FormatStringToken | true | safe | 746 | 0.14% | bridge |  |
 | Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | ported | nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge |
 | Style/NumericLiterals | true | safe | 705 | 0.13% | bridge |  |
@@ -140,7 +141,7 @@ Default-enabled first, then by cost.
 | Layout/RescueEnsureAlignment | true | safe | 632 | 0.12% | bridge |  |
 | Layout/HeredocIndentation | true | safe | 627 | 0.12% | bridge |  |
 | Layout/ClosingHeredocIndentation | true | safe | 626 | 0.12% | bridge |  |
-| Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | bridge |  |
+| Lint/BooleanSymbol | true | unsafe | 621 | 0.12% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Style/TrailingCommaInHashLiteral | true | safe | 621 | 0.12% | bridge |  |
 | Style/EmptyBlockParameter | true | safe | 620 | 0.12% | bridge |  |
 | Lint/UnifiedInteger | true | safe | 611 | 0.11% | bridge |  |
@@ -186,7 +187,7 @@ Default-enabled first, then by cost.
 | Style/Lambda | true | safe | 373 | 0.07% | bridge |  |
 | Style/Proc | true | safe | 373 | 0.07% | bridge |  |
 | Style/OptionalArguments | true |  | 372 | 0.07% | bridge |  |
-| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | bridge |  |
+| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | bridge |  |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | bridge |  |
@@ -207,7 +208,7 @@ Default-enabled first, then by cost.
 | Style/NegatedIf | true | safe | 321 | 0.06% | bridge |  |
 | Lint/MissingSuper | true |  | 311 | 0.06% | bridge |  |
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | bridge |  |
-| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | bridge |  |
+| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | bridge |  |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |
