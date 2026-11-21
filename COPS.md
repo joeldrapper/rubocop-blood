@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 283 | 0 | 84 | 27 | 394 |
-| pending | 162 | 0 | 1 | 0 | 163 |
+| pending | 161 | 0 | 1 | 1 | 163 |
 | false | 56 | 0 | 0 | 0 | 56 |
 
 ## All cops
@@ -455,7 +455,10 @@ Default-enabled first, then by cost.
 | Lint/EmptyInPattern | pending |  | 0 | 0.00% | bridge |  |
 | Lint/HashNewWithKeywordArgumentsAsDefault | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/IncompatibleIoSelectWithFiberScheduler | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/ItWithoutArgumentsInBlock | pending |  | 0 | 0.00% | bridge |  |
+| Lint/ItWithoutArgumentsInBlock | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus; 5 repos, own and default config; default repos at 
+            TargetRubyVersion 2.7, 3.3 (prism and whitequark), 3.4; `it` stress files at 
+            2.7, 3.2, 3.3 (both engines), 3.4, 4.0. Reparses with Prism's 3.3 syntax when 
+            the tree has an `it` local. |
 | Lint/LambdaWithoutLiteralBlock | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/LiteralAssignmentInCondition | pending |  | 0 | 0.00% | bridge |  |
 | Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | bridge |  |
