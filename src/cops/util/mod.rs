@@ -1,9 +1,11 @@
 //! Helpers shared by native cops: positions as upstream's `Util`,
 //! `RangeHelp` and `Alignment` see them, upstream's `AlignmentCorrector`,
-//! Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`) and
+//! Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`),
+//! `RuboCop::MagicComment` (`magic_comment`) and
 //! the nil-methods list (`nil_methods`).
 
 pub mod alignment_corrector;
+pub mod magic_comment;
 mod nil_methods;
 mod parser_eq;
 pub mod ruby_inspect;
