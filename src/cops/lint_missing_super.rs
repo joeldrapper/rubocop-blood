@@ -91,7 +91,7 @@ impl super::NativeCop for MissingSuper {
         match cop_config.get("AllowedParentClasses") {
             None => {}
             Some(Value::Array(items)) => {
-                for item in items {
+                for item in items.iter() {
                     match item {
                         Value::Str(s) => allowed.push(s.clone()),
                         _ => return Err("AllowedParentClasses: non-string entry".into()),

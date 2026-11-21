@@ -605,7 +605,7 @@ mod tests {
         for (k, v) in pairs {
             h.insert(Value::str(*k), v.clone());
         }
-        Some(Value::Hash(h))
+        Some(Value::hash(h))
     }
 
     fn cfg(pairs: &[(&str, &str)]) -> Config {
