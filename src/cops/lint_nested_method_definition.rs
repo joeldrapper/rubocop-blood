@@ -78,6 +78,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             allowed: &self.allowed,
+            source: file.source,
             defs: 0,
             scoping: 0,
             offenses: vec![],
@@ -89,6 +90,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'a> {
     allowed: &'a AllowedMethods,
+    source: &'a crate::source::SourceFile,
     /// `def`/`defs` ancestors of the current node.
     defs: usize,
     /// Scoping `any_block`/`sclass` ancestors of the current node.
@@ -142,7 +144,14 @@ impl Walker<'_> {
         let name = name.as_slice();
         (!call.is_safe_navigation() && EVAL_EXEC.contains(&name))
             || is_class_constructor_send(call)
-            || self.allowed_name(name)
+            || match (std::str::from_utf8(name), call.message_loc()) {
+                // A name in a non-UTF-8 source encoding: Parser's buffer is
+                // transcoded to UTF-8, so match the decoded selector.
+                (Err(_), Some(sel)) => self
+                    .allowed
+                    .allowed(&self.source.text(sel.start() as usize, sel.end() as usize)),
+                _ => self.allowed_name(name),
+            }
     }
 
     /// `allowed_method_name?`.
