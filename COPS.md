@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 252 | 0 | 93 | 49 | 394 |
+| true | 251 | 0 | 93 | 50 | 394 |
 | pending | 159 | 0 | 1 | 3 | 163 |
 | false | 55 | 0 | 0 | 1 | 56 |
 
@@ -95,7 +95,9 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundBlockBody | true | safe | 1498 | 0.28% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | bridge |  |
 | Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
-| Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | bridge |  |
+| Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | verified | Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). 
+            Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
+            (rails src), where no native correction is applied yet (runner gap, any cop). |
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | bridge |  |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | bridge |  |
