@@ -82,7 +82,10 @@ impl Checker<'_> {
         if end <= begin {
             return;
         }
-        if !self.src[begin..end].iter().all(|&b| b == b' ' || b == b'\t') {
+        if !self.src[begin..end]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t')
+        {
             return;
         }
         if !self.seen.insert((begin, end)) {
