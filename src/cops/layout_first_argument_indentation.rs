@@ -25,12 +25,14 @@
 //! reported as `Bad indentation of the first argument.` without a
 //! correction, so calls are inspected in Parser's pre-order.
 
+use super::util::ParserEq;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, display_column, line0, send_range};
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, SuperNode, Visit};
 use std::collections::{HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 
 pub const COP_NAME: &str = "Layout/FirstArgumentIndentation";
 
@@ -52,7 +54,7 @@ pub struct FirstArgumentIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&FirstArgumentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 20 style/config edge variants and all 10 corpus variants (334 offenses); structural `==` in `find_top_level_send` approximated by identical source",
+    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 20 style/config edge variants and all 10 corpus variants (334 offenses); structural `==` in `find_top_level_send` via util::ParserEq",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,7 @@ impl super::ConfiguredCop for Settings {
             return vec![];
         }
         let src = file.source;
+        let enc = src.encoding();
         // `comment_lines`: comments that begin their line, by line.
         let comment_lines = file
             .parse
@@ -201,6 +204,14 @@ impl super::ConfiguredCop for Settings {
             parents: HashMap::new(),
             offenses: vec![],
             seen: HashSet::new(),
+            eq: ParserEq {
+                src: &src.raw,
+                file_path: Some(file.path.as_os_str().as_bytes()),
+                fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
+                // Only `eql?`/`hash` see the stale heredoc hash; this is `==`.
+                stale_heredoc_hash: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            },
         };
         v.visit(&file.parse.node());
         v.offenses
@@ -279,6 +290,8 @@ struct Checker<'a, 'f> {
     offenses: Vec<Offense>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
+    /// Parser's structural node `==`.
+    eq: ParserEq<'a>,
 }
 
 fn range(node: &Node<'_>) -> (usize, usize) {
@@ -696,14 +709,13 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         self.record_arguments(parent, node.arguments());
         // `find_top_level_send` tests `parent.receiver == top_level_send`,
         // Parser's structural `==`: an argument equal to the receiver climbs
-        // too. Identical source stands in for structural equality.
+        // too.
         if let (Some(_), Some(r), Some(args)) = (climb, node.receiver(), node.arguments()) {
-            let (rb, re) = range(&r);
-            let rtext = &self.file.source.raw[rb..re];
+            let mut receiver_sexp = None;
             for a in args.arguments().iter().filter(is_dispatch) {
-                let (ab, ae) = range(&a);
-                if &self.file.source.raw[ab..ae] == rtext {
-                    self.parents.insert((ab, ae), Entry { parent, climb });
+                let rs = receiver_sexp.get_or_insert_with(|| self.eq.sexp(&r));
+                if self.eq.sexp(&a) == *rs {
+                    self.parents.insert(range(&a), Entry { parent, climb });
                 }
             }
         }
