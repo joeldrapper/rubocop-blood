@@ -17,9 +17,9 @@
 //!
 //! The expanded value is built as upstream builds it, including Ruby's
 //! `Integer#to_s`, `Float#to_s`, `String#inspect` and `Symbol#inspect` for
-//! hash and `%w`/`%i` contents. `String#inspect` treats every non-ASCII
-//! character as printable (except C1 controls and U+2028/U+2029) when the
-//! external encoding is UTF-8, as `Style/StringLiterals` does.
+//! hash and `%w`/`%i` contents. `String#inspect` prints a character as is
+//! when it is `[[:print:]]` ([`crate::unicode::is_print`]), and only ASCII
+//! ones when the external encoding is not UTF-8.
 
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::offense::{Edit, Offense, Severity};
@@ -37,8 +37,7 @@ const MSG: &str = "Literal interpolation detected.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&LiteralInInterpolation),
-    notes: "zero diffs: spec corpus, real-world corpus and edge cases; non-ASCII \
-            printability in `String#inspect` approximated as in Style/StringLiterals",
+    notes: "zero diffs: spec corpus, real-world corpus and edge cases",
 };
 
 pub struct LiteralInInterpolation;
@@ -754,15 +753,10 @@ fn utf8_external() -> bool {
     })
 }
 
-/// Whether `String#inspect` prints the character as is (see the module
-/// comment for the approximation).
+/// Whether `String#inspect` prints the character as is: `[[:print:]]`,
+/// and only ASCII when the external encoding is not UTF-8.
 fn printable(c: char, utf8_external: bool) -> bool {
-    let u = c as u32;
-    !(u < 0x20
-        || (0x7f..=0x9f).contains(&u)
-        || (!utf8_external && !c.is_ascii())
-        || c == '\u{2028}'
-        || c == '\u{2029}')
+    (utf8_external || c.is_ascii()) && crate::unicode::is_print(c)
 }
 
 /// Ruby's `String#inspect` for a UTF-8 string, invalid bytes as `\xNN`.
