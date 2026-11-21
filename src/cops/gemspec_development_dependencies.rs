@@ -114,6 +114,7 @@ impl super::ConfiguredCop for Cfg {
         let enc = file.source.encoding();
         let mut w = Walker {
             cfg: self,
+            source: file.source,
             eq: ParserEq {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
@@ -130,6 +131,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'a> {
     cfg: &'a Cfg,
+    source: &'a crate::source::SourceFile,
     eq: ParserEq<'a>,
     offenses: Vec<Offense>,
 }
@@ -152,7 +154,10 @@ impl Walker<'_> {
         if !self.eq.sexp(node).starts_with(b"(str") {
             return None;
         }
-        Some(s.unescaped().to_vec())
+        Some(super::bundler_gem_comment::gem_declaration::utf8_value(
+            self.source,
+            &s,
+        ))
     }
 
     fn check(&mut self, call: &CallNode<'_>) {

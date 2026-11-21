@@ -150,12 +150,14 @@ pub mod gem_declaration {
         source: &crate::source::SourceFile,
         s: &ruby_prism::StringNode<'_>,
     ) -> Vec<u8> {
-        let v = s.unescaped();
+        utf8_bytes(source, s.unescaped(), s.is_forced_utf8_encoding())
+    }
+
+    /// [`utf8_value`] for any literal's unescaped bytes; `forced_utf8` is
+    /// Prism's forced-UTF-8 flag on the node.
+    pub fn utf8_bytes(source: &crate::source::SourceFile, v: &[u8], forced_utf8: bool) -> Vec<u8> {
         let enc = source.encoding();
-        if v.is_ascii()
-            || s.is_forced_utf8_encoding()
-            || enc.is_binary()
-            || enc.name.eq_ignore_ascii_case("UTF-8")
+        if v.is_ascii() || forced_utf8 || enc.is_binary() || enc.name.eq_ignore_ascii_case("UTF-8")
         {
             return v.to_vec();
         }

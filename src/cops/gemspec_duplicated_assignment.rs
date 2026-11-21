@@ -44,6 +44,7 @@
 //!   line's end, and it is empty when the end column is not past the start
 //!   column (`Range#size` of a backwards range is 0; no error).
 
+use super::bundler_gem_comment::gem_declaration::utf8_bytes;
 use super::gemspec_attribute_assignment::gemspec_help::{self, GemspecHelp};
 use super::util::{byte_at_char, literal_block, offense};
 use crate::config::{Config, CopConfig};
@@ -103,6 +104,7 @@ impl super::ConfiguredCop for Cfg {
         }
         let fpr = Fingerprint {
             src: &file.source.raw,
+            source: file.source,
             path: file.path.to_string_lossy().into_owned().into_bytes(),
             options: self.help,
             stale_heredoc_hash: self.stale_heredoc_hash,
@@ -234,6 +236,7 @@ impl<'pr> Visit<'pr> for Enclosing<'_, '_> {
 /// fingerprints for nodes whose Parser ASTs are equal (ignoring locations).
 struct Fingerprint<'a> {
     src: &'a [u8],
+    source: &'a crate::source::SourceFile,
     /// The buffer name, which Parser's `__FILE__` (a `str`) holds.
     path: Vec<u8>,
     options: gemspec_help::Options,
@@ -539,20 +542,24 @@ impl Fingerprint<'_> {
                 let s = node.as_string_node().unwrap();
                 let c = s.content_loc();
                 let body = (c.start() as usize, c.end() as usize);
-                self.string(body, s.unescaped(), out);
-                self.heredoc_raw(s.opening_loc(), body, Some(s.unescaped()), out);
+                let v = utf8_bytes(self.source, s.unescaped(), s.is_forced_utf8_encoding());
+                self.string(body, &v, out);
+                self.heredoc_raw(s.opening_loc(), body, Some(&v), out);
             }
             Node::XStringNode { .. } => {
                 let s = node.as_x_string_node().unwrap();
                 let c = s.content_loc();
                 let body = (c.start() as usize, c.end() as usize);
                 out.extend_from_slice(b"xstr(");
-                self.string(body, s.unescaped(), out);
+                let v = utf8_bytes(self.source, s.unescaped(), s.is_forced_utf8_encoding());
+                self.string(body, &v, out);
                 out.push(b')');
-                self.heredoc_raw(Some(s.opening_loc()), body, Some(s.unescaped()), out);
+                self.heredoc_raw(Some(s.opening_loc()), body, Some(&v), out);
             }
             Node::SymbolNode { .. } => {
-                name(b"sym", node.as_symbol_node().unwrap().unescaped(), out)
+                let sym = node.as_symbol_node().unwrap();
+                let v = utf8_bytes(self.source, sym.unescaped(), sym.is_forced_utf8_encoding());
+                name(b"sym", &v, out)
             }
             Node::SourceFileNode { .. } => self.tagged(b"str", &self.path, out),
             Node::InterpolatedStringNode { .. } => {

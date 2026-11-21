@@ -41,6 +41,7 @@
 //! an `xstr` argument whose first child is an interpolation, or that spans
 //! lines, is keyed by its source.
 
+use super::bundler_gem_comment::gem_declaration::utf8_bytes;
 use super::util::{
     BlockKind, block_kind, column, literal_block, offense, parser_args, send_range, signed_numeric,
 };
@@ -232,11 +233,20 @@ impl Walker<'_, '_> {
 
     /// `node.value.to_s` for nodes that respond to `value`.
     fn value(&self, node: &Node<'_>) -> Option<Vec<u8>> {
+        // Values as Parser's UTF-8 buffer holds them.
         if let Some(n) = node.as_string_node() {
-            return Some(n.unescaped().to_vec());
+            return Some(utf8_bytes(
+                self.file.source,
+                n.unescaped(),
+                n.is_forced_utf8_encoding(),
+            ));
         }
         if let Some(n) = node.as_symbol_node() {
-            return Some(n.unescaped().to_vec());
+            return Some(utf8_bytes(
+                self.file.source,
+                n.unescaped(),
+                n.is_forced_utf8_encoding(),
+            ));
         }
         if let Some(n) = node.as_interpolated_string_node() {
             let mut out = vec![];
@@ -252,7 +262,7 @@ impl Walker<'_, '_> {
             return Some(out);
         }
         if let Some(n) = node.as_x_string_node() {
-            let v = n.unescaped();
+            let v = &utf8_bytes(self.file.source, n.unescaped(), n.is_forced_utf8_encoding())[..];
             let single_line = !n.location().as_slice().contains(&b'\n');
             if v.is_empty() {
                 return Some(vec![]);
