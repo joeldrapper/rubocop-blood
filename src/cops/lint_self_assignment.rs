@@ -24,7 +24,8 @@
 //!
 //! Parser node equality (`==`: type and children, not locations) is
 //! reproduced by serializing both sides to a Parser-shaped s-expression
-//! (`sx`); node kinds without a dedicated case fall back to their source text.
+//! (`util::parser_sexp`); node kinds without a dedicated case fall back to
+//! their source text.
 //!
 //! `AllowRBSInlineAnnotation` asks whether a `#:` comment is associated with a
 //! node in `ast_with_comments` (Parser's `Comment::Associator`). That walk is
@@ -39,7 +40,7 @@
 //! multi-line strings into `dstr` parts and the `array` around `rescue`
 //! exception lists in the association walk.
 
-use super::util::{literal_block, offense, send_range};
+use super::util::{literal_block, offense, parser_args, parser_sexp, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -886,248 +887,8 @@ impl<'pr> Assoc<'_> {
 // ---------------------------------------------------------------------------
 // Parser node equality.
 
-/// A Parser-shaped serialization of `node`: equal for nodes Parser's `==`
-/// deems equal.
-fn sx(src: &[u8], node: &Node<'_>, out: &mut Vec<u8>) {
-    let open = |out: &mut Vec<u8>, tag: &[u8]| {
-        out.push(b'(');
-        out.extend_from_slice(tag);
-    };
-    let bytes = |out: &mut Vec<u8>, b: &[u8]| {
-        out.push(b' ');
-        out.extend_from_slice(format!("{}:", b.len()).as_bytes());
-        out.extend_from_slice(b);
-    };
-    let opt = |out: &mut Vec<u8>, n: Option<Node<'_>>| match n {
-        Some(n) => {
-            out.push(b' ');
-            sx(src, &n, out);
-        }
-        None => out.extend_from_slice(b" nil"),
-    };
-    if let Some(n) = node.as_local_variable_read_node() {
-        open(out, b"lvar");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_instance_variable_read_node() {
-        open(out, b"ivar");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_class_variable_read_node() {
-        open(out, b"cvar");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_global_variable_read_node() {
-        open(out, b"gvar");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_back_reference_read_node() {
-        open(out, b"back_ref");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_numbered_reference_read_node() {
-        open(out, b"nth_ref");
-        bytes(out, n.number().to_string().as_bytes());
-    } else if node.as_self_node().is_some() {
-        open(out, b"self");
-    } else if node.as_nil_node().is_some() {
-        open(out, b"nil");
-    } else if node.as_true_node().is_some() {
-        open(out, b"true");
-    } else if node.as_false_node().is_some() {
-        open(out, b"false");
-    } else if let Some(n) = node.as_integer_node() {
-        let v = n.value();
-        let (neg, digits) = v.to_u32_digits();
-        open(out, if neg { b"int-" } else { b"int" });
-        // Drop leading zero digits so equal values serialize alike.
-        let len = digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
-        for d in &digits[..len] {
-            bytes(out, d.to_string().as_bytes());
-        }
-    } else if let Some(n) = node.as_float_node() {
-        open(out, b"float");
-        bytes(out, n.value().to_bits().to_string().as_bytes());
-    } else if let Some(n) = node.as_string_node() {
-        str_parts(n.content_loc().as_slice(), n.unescaped(), out, true);
-        return;
-    } else if let Some(n) = node.as_interpolated_string_node() {
-        open(out, b"dstr");
-        for p in &n.parts() {
-            dstr_part(src, &p, out);
-        }
-    } else if let Some(n) = node.as_symbol_node() {
-        open(out, b"sym");
-        bytes(out, n.unescaped());
-    } else if let Some(n) = node.as_interpolated_symbol_node() {
-        open(out, b"dsym");
-        for p in &n.parts() {
-            dstr_part(src, &p, out);
-        }
-    } else if let Some(n) = node.as_x_string_node() {
-        open(out, b"xstr");
-        str_parts(n.content_loc().as_slice(), n.unescaped(), out, false);
-    } else if let Some(n) = node.as_interpolated_x_string_node() {
-        open(out, b"xstr");
-        for p in &n.parts() {
-            dstr_part(src, &p, out);
-        }
-    } else if let Some(n) = node.as_regular_expression_node() {
-        open(out, b"regexp");
-        bytes(out, n.content_loc().as_slice());
-        let mut opts: Vec<u8> = n.closing_loc().as_slice().get(1..).unwrap_or(&[]).to_vec();
-        opts.sort_unstable();
-        opts.dedup();
-        bytes(out, &opts);
-    } else if let Some(n) = node.as_constant_read_node() {
-        open(out, b"const nil");
-        bytes(out, n.name().as_slice());
-    } else if let Some(n) = node.as_constant_path_node() {
-        open(out, b"const");
-        match n.parent() {
-            Some(p) => opt(out, Some(p)),
-            None => out.extend_from_slice(b" (cbase)"),
-        }
-        bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
-    } else if let Some(n) = node.as_call_node() {
-        if literal_block(&n).is_some() {
-            open(out, b"block?");
-            bytes(out, node.location().as_slice());
-        } else {
-            open(
-                out,
-                if n.is_safe_navigation() {
-                    b"csend"
-                } else {
-                    b"send"
-                },
-            );
-            opt(out, n.receiver());
-            bytes(out, n.name().as_slice());
-            for a in parser_args(n.arguments(), n.block()) {
-                opt(out, Some(a));
-            }
-        }
-    } else if let Some(n) = node.as_block_argument_node() {
-        open(out, b"block_pass");
-        opt(out, n.expression());
-    } else if let Some(n) = node.as_array_node() {
-        open(out, b"array");
-        for e in &n.elements() {
-            opt(out, Some(e));
-        }
-    } else if let Some(n) = node.as_hash_node() {
-        open(out, b"hash");
-        for e in &n.elements() {
-            opt(out, Some(e));
-        }
-    } else if let Some(n) = node.as_keyword_hash_node() {
-        open(out, b"hash");
-        for e in &n.elements() {
-            opt(out, Some(e));
-        }
-    } else if let Some(n) = node.as_assoc_node() {
-        open(out, b"pair");
-        opt(out, Some(n.key()));
-        opt(out, Some(n.value()));
-    } else if let Some(n) = node.as_assoc_splat_node() {
-        open(out, b"kwsplat");
-        opt(out, n.value());
-    } else if let Some(n) = node.as_splat_node() {
-        open(out, b"splat");
-        opt(out, n.expression());
-    } else if let Some(n) = node.as_range_node() {
-        open(
-            out,
-            if n.is_exclude_end() {
-                b"erange"
-            } else {
-                b"irange"
-            },
-        );
-        opt(out, n.left());
-        opt(out, n.right());
-    } else if let Some(n) = node.as_parentheses_node() {
-        open(out, b"begin");
-        if let Some(b) = n.body() {
-            match b.as_statements_node() {
-                Some(s) => {
-                    for c in &s.body() {
-                        opt(out, Some(c));
-                    }
-                }
-                None => opt(out, Some(b)),
-            }
-        }
-    } else if let Some(n) = node.as_and_node() {
-        open(out, b"and");
-        opt(out, Some(n.left()));
-        opt(out, Some(n.right()));
-    } else if let Some(n) = node.as_or_node() {
-        open(out, b"or");
-        opt(out, Some(n.left()));
-        opt(out, Some(n.right()));
-    } else if let Some(n) = node.as_defined_node() {
-        open(out, b"defined?");
-        opt(out, Some(n.value()));
-    } else {
-        open(out, b"?");
-        bytes(out, node.location().as_slice());
-    }
-    out.push(b')');
-}
-
-/// A Parser `str`, or the `dstr` Parser makes of a literal spanning lines
-/// (one `str` per source line). In a `dstr`, the parts are spliced in.
-fn str_parts(content: &[u8], unescaped: &[u8], out: &mut Vec<u8>, wrap: bool) {
-    let inner_newline = content
-        .iter()
-        .take(content.len().saturating_sub(1))
-        .any(|&b| b == b'\n');
-    let piece = |out: &mut Vec<u8>, s: &[u8]| {
-        out.extend_from_slice(format!("(str {}:", s.len()).as_bytes());
-        out.extend_from_slice(s);
-        out.push(b')');
-    };
-    if !inner_newline {
-        if !wrap {
-            out.push(b' ');
-        }
-        piece(out, unescaped);
-        return;
-    }
-    if wrap {
-        out.extend_from_slice(b"(dstr");
-    }
-    for line in unescaped.split_inclusive(|&b| b == b'\n') {
-        out.push(b' ');
-        piece(out, line);
-    }
-    if wrap {
-        out.push(b')');
-    }
-}
-
-fn dstr_part(src: &[u8], part: &Node<'_>, out: &mut Vec<u8>) {
-    if let Some(s) = part.as_string_node() {
-        str_parts(s.content_loc().as_slice(), s.unescaped(), out, false);
-    } else if let Some(e) = part.as_embedded_statements_node() {
-        out.extend_from_slice(b" (begin");
-        if let Some(st) = e.statements() {
-            for c in &st.body() {
-                out.push(b' ');
-                sx(src, &c, out);
-            }
-        }
-        out.push(b')');
-    } else if let Some(v) = part.as_embedded_variable_node() {
-        out.push(b' ');
-        sx(src, &v.variable(), out);
-    } else {
-        out.push(b' ');
-        sx(src, part, out);
-    }
-}
-
 fn sx_of(src: &[u8], node: &Node<'_>) -> Vec<u8> {
-    let mut out = vec![];
-    sx(src, node, &mut out);
-    out
+    parser_sexp(src, node)
 }
 
 fn opt_eq(src: &[u8], a: Option<&Node<'_>>, b: Option<&Node<'_>>) -> bool {
@@ -1140,15 +901,6 @@ fn opt_eq(src: &[u8], a: Option<&Node<'_>>, b: Option<&Node<'_>>) -> bool {
 
 fn list_eq(src: &[u8], a: &[Node<'_>], b: &[Node<'_>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sx_of(src, x) == sx_of(src, y))
-}
-
-/// A call's Parser arguments: its arguments, then a `&blk` block pass.
-fn parser_args<'pr>(args: Option<ArgumentsNode<'pr>>, block: Option<Node<'pr>>) -> Vec<Node<'pr>> {
-    let mut v: Vec<Node<'pr>> = args
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    v.extend(block.filter(|b| b.as_block_argument_node().is_some()));
-    v
 }
 
 /// `call_type?`: a `send`/`csend` (a call with a literal block is a `block`).

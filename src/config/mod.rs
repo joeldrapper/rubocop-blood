@@ -10,7 +10,7 @@
 // The runner (integration) is the consumer of most of this API.
 #![allow(dead_code, unused_imports)]
 
-mod bridge;
+pub mod bridge;
 #[allow(clippy::module_inception)]
 mod config;
 mod context;

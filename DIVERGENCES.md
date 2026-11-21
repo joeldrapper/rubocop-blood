@@ -36,6 +36,17 @@ Upstream bugs are reproduced, not fixed; they are listed under
   vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
   2026-11-19 ("log it").
 
+- **A crash's backtrace stops at the Commissioner.** When a bridged cop's
+  investigation raises out of `Commissioner#investigate` (e.g. rubocop-ast's
+  traversal on `begin; else; end` under `TargetRubyVersion: 2.5`), upstream
+  aborts the run: `CLI#run` prints the message and the whole backtrace and
+  exits 2. rubocop-native does the same, with the same stdout and exit
+  status, but the backtrace it prints ends at the Commissioner frame.
+  Upstream's remaining frames (`Team`, `Runner`, `CLI`, `exe/rubocop` and the
+  binstub) belong to code the native runner replaces, and their paths depend
+  on how RuboCop was installed.
+  Signed off by Joel, 2026-11-21 ("Accept the shorter backtrace").
+
 ## Proposed (awaiting sign-off)
 
 None.

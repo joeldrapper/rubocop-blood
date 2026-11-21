@@ -1,6 +1,144 @@
-//! `Lint/BooleanSymbol`: not native yet, so it runs in the Ruby bridge.
+//! `Lint/BooleanSymbol`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) flags every Parser `sym` whose value is `:true`
+//! or `:false`, unless its parent is a `%i`/`%I` array. The (unsafe)
+//! correction replaces the symbol with its source minus every `:`; for the
+//! key of a colon-style pair (`true: 1`, `"true": 1`) it instead removes the
+//! pair's `:` operator and replaces the key with `"<source> =>"`.
+//! Parser-vs-Prism mapping:
+//!
+//! * `sym` = a Prism SymbolNode (`:true`, `:"true"`, `%s(true)`, labels,
+//!   bare `alias`/`undef` names). Its value is `unescaped`. Prism's
+//!   InterpolatedSymbolNode (Parser `dsym`) never matches. A quoted symbol
+//!   whose content holds a raw newline is a `dsym` in Parser, but its value
+//!   can never be `true`/`false`, so it needs no special case.
+//! * A label's SymbolNode includes the trailing `:` (its `closing_loc` ends
+//!   in `:`); Parser's `sym` stops before it and the `:` is the pair's
+//!   operator, so the range drops that byte.
+//! * `pair` = Prism AssocNode (in hashes, keyword arguments and hash
+//!   patterns); `colon?` = the key is a label (no `=>` operator).
+//! * The `%i`/`%I` parent = an ArrayNode whose `opening_loc` starts so.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::offense;
+use crate::config::{Config, CopConfig};
+use crate::offense::{Edit, Offense, Severity};
+use ruby_prism::{ArrayNode, AssocNode, Node, SymbolNode, Visit};
+
+pub const COP_NAME: &str = "Lint/BooleanSymbol";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&BooleanSymbol),
+    notes: "0 diffs: spec corpus, corpus (own/default config)",
+};
+
+pub struct BooleanSymbol;
+
+pub struct Cfg;
+
+impl super::NativeCop for BooleanSymbol {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg))
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut w = Walker {
+            src: &file.source.raw,
+            offenses: vec![],
+        };
+        w.visit(&file.parse.node());
+        w.offenses
+    }
+}
+
+struct Walker<'s> {
+    src: &'s [u8],
+    offenses: Vec<Offense>,
+}
+
+fn edit(begin: usize, end: usize, replacement: Vec<u8>) -> Edit {
+    Edit {
+        begin,
+        end,
+        replacement,
+        replacement_json: None,
+    }
+}
+
+impl Walker<'_> {
+    /// `on_sym`; `pair_key` is set when the symbol is the key of a pair.
+    fn on_sym(&mut self, sym: &SymbolNode<'_>, pair_key: bool) {
+        let value = sym.unescaped();
+        let boolean = match value {
+            b"true" => "true",
+            b"false" => "false",
+            _ => return,
+        };
+        let begin = sym.location().start() as usize;
+        let mut end = sym.location().end() as usize;
+        let label = sym
+            .closing_loc()
+            .is_some_and(|c| c.as_slice().ends_with(b":"));
+        if label {
+            end -= 1;
+        }
+        let source = &self.src[begin..end];
+        let edits = if pair_key && label {
+            let mut repl = source.to_vec();
+            repl.extend_from_slice(b" =>");
+            // Upstream removes the operator, then replaces the key; the
+            // rewriter reports its edits in source order.
+            vec![edit(begin, end, repl), edit(end, end + 1, vec![])]
+        } else {
+            let repl = source.iter().copied().filter(|&b| b != b':').collect();
+            vec![edit(begin, end, repl)]
+        };
+        self.offenses.push(offense(
+            COP_NAME,
+            Severity::Warning,
+            format!("Symbol with a boolean name - you probably meant to use `{boolean}`."),
+            begin,
+            end,
+            Some(edits),
+        ));
+    }
+}
+
+impl<'pr> Visit<'pr> for Walker<'_> {
+    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+        self.on_sym(node, false);
+    }
+
+    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+        let percent_symbols = node
+            .opening_loc()
+            .is_some_and(|o| o.as_slice().starts_with(b"%i") || o.as_slice().starts_with(b"%I"));
+        if !percent_symbols {
+            return ruby_prism::visit_array_node(self, node);
+        }
+        for element in node.elements().iter() {
+            if element.as_symbol_node().is_none() {
+                self.visit(&element);
+            }
+        }
+    }
+
+    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
+        let key: Node<'pr> = node.key();
+        match key.as_symbol_node() {
+            Some(sym) => self.on_sym(&sym, true),
+            None => self.visit(&key),
+        }
+        self.visit(&node.value());
+    }
+}
