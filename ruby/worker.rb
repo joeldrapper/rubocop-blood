@@ -28,7 +28,10 @@ $stdin.reopen(File::NULL)
 # directory the client names, keyed by the file's path, size and mtime
 # and the Ruby that compiled them. Loading RuboCop is most of a worker's
 # start-up, and most of that is compiling.
+# CRuby only (JRuby and TruffleRuby have no `RubyVM::InstructionSequence`).
 if ENV.fetch('RUBOCOP_NATIVE_ISEQ_CACHE', '') != '' &&
+   defined?(RubyVM::InstructionSequence) &&
+   RubyVM::InstructionSequence.respond_to?(:load_from_binary) &&
    !RubyVM::InstructionSequence.respond_to?(:load_iseq)
   require 'digest/sha2'
 
