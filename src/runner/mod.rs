@@ -462,6 +462,7 @@ fn execute_runner(
             safe: opts.safe_autocorrect,
             disable_uncorrectable: opts.disable_uncorrectable,
         }),
+        stdin: opts.stdin.is_some(),
     };
     let n_workers = workers();
     let pool = Pool::new(PoolOptions {
@@ -508,6 +509,7 @@ fn execute_runner(
         fail_fast: opts.fail_fast,
         debug: opts.debug,
     };
+    let t_discovery = Instant::now();
     let files = match discovery::find_target_files(&ctx.store, &opts.paths, &dopts) {
         Ok(f) => f,
         Err(e) => {
@@ -543,6 +545,8 @@ fn execute_runner(
         let _ = out.flush();
         return status::STATUS_SUCCESS;
     }
+    let discovery_s = t_discovery.elapsed().as_secs_f64();
+    let startup_s = t_start.elapsed().as_secs_f64();
     if needs_bridge {
         pool.prewarm(files.len().min(n_workers));
     }
@@ -708,7 +712,14 @@ fn execute_runner(
     let wall = t_start.elapsed();
     pool.shutdown();
     if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1") {
-        print_stats(&pool, wall, bridge_us, n_workers, files.len());
+        print_stats(
+            &pool,
+            wall,
+            bridge_us,
+            n_workers.max(1).min(files.len()),
+            files.len(),
+            (startup_s, discovery_s),
+        );
     }
     if let Some(f) = fatal {
         let _ = out.flush();
@@ -825,6 +836,7 @@ fn print_stats(
     bridge_us: u64,
     threads: usize,
     files: usize,
+    (startup_s, discovery_s): (f64, f64),
 ) {
     let st = &pool.stats;
     let busy = st.busy_us.load(Ordering::Relaxed) as f64 / 1e6;
@@ -842,6 +854,23 @@ fn print_stats(
         busy,
         share,
         bridge_us as f64 / 1e6,
+    ));
+    eprint_str(&format!(
+        "rubocop-native stats: start-up {startup_s:.3}s before the first file (file discovery {discovery_s:.3}s); {threads} threads, {} cores\n",
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+    ));
+    let sec = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+    let (wait, rpc, parse, cops, convert) = (
+        sec(&st.wait_us),
+        sec(&st.rpc_us),
+        sec(&st.parse_us),
+        sec(&st.cops_us),
+        sec(&st.convert_us),
+    );
+    eprint_str(&format!(
+        "rubocop-native stats: bridge split: waiting for a worker {wait:.3}s, registering configs and cops {:.3}s, inspect round trips {rpc:.3}s (worker: parse {parse:.3}s, cops {cops:.3}s, convert {convert:.3}s; pipe and codec {:.3}s)\n",
+        (busy - wait - rpc).max(0.0),
+        rpc - parse - cops - convert,
     ));
 }
 
