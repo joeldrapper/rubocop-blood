@@ -385,7 +385,7 @@ impl Cx<'_, '_> {
         e: usize,
     ) -> bool {
         let error = |message: &str| {
-            if !self.file.offense_enabled(COP_NAME, b, e) {
+            if !self.file.enabled_lines(COP_NAME, b, e) {
                 return true;
             }
             self.file.cop_error(super::CopError {

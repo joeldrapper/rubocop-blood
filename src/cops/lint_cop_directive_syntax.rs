@@ -97,6 +97,10 @@ impl NativeCop for CopDirectiveSyntax {
             index: CopIndex::new(config.registry_names()),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 /// `CommentConfig` is only asked for line facts here.
