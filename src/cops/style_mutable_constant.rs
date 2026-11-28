@@ -31,6 +31,7 @@ use crate::source::SourceFile;
 use ruby_prism::{CallNode, Node, Visit};
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 pub const COP_NAME: &str = "Style/MutableConstant";
 
@@ -506,8 +507,20 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// `processed_source.lines[line0]` as the magic comment regexps see it:
+    /// UTF-8 (upstream's buffer is re-encoded), except that in a binary
+    /// source a non-ASCII byte matches nothing (`/i` folds only ASCII there,
+    /// and `[[:alnum:]]` is ASCII), so it becomes U+FFFD.
     fn line(&self, line0: usize) -> String {
-        let mut s = self.source.line_text(line0).into_owned();
+        let mut s = if self.source.encoding().is_binary() {
+            let bytes = self.source.line_bytes(line0);
+            bytes
+                .iter()
+                .map(|&b| if b.is_ascii() { b as char } else { '\u{fffd}' })
+                .collect()
+        } else {
+            self.source.line_text(line0).into_owned()
+        };
         if s.ends_with('\r') {
             s.pop();
         }
@@ -668,91 +681,89 @@ fn trim_start_ws(s: &str) -> &str {
     s.trim_start_matches(is_ws)
 }
 
-fn is_token_char(c: char) -> bool {
-    crate::unicode::is_alnum(c) || c == '-' || c == '_'
+/// `MagicComment::TOKEN`, as group 1.
+const TOKEN: &str = r"([[:alnum:]\-_]+)";
+
+/// One of upstream's magic comment patterns, compiled with Onigmo's
+/// semantics (`/i` folds `ſ`, `ﬅ`/`ﬆ` and the Kelvin sign as Ruby does).
+fn regex(cell: &'static OnceLock<onig::Regex>, source: &str, options: i64) -> &'static onig::Regex {
+    cell.get_or_init(|| crate::config::regex::compile(source, options).expect("built-in regexp"))
 }
 
-/// `#{keyword}` where the keyword is `words` joined by `[_-]`; the rest.
-fn strip_keyword<'s>(s: &'s str, words: &[&str], ci: bool) -> Option<&'s str> {
-    let mut s = s;
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            s = s.strip_prefix(['_', '-'])?;
+/// A magic comment keyword (`frozen_string_literal`, `shareable_constant_value`).
+#[derive(Clone, Copy)]
+enum Keyword {
+    Frozen,
+    Shareable,
+}
+
+impl Keyword {
+    /// `MagicComment::KEYWORDS`.
+    fn pattern(self) -> &'static str {
+        match self {
+            Keyword::Frozen => "frozen[_-]string[_-]literal",
+            Keyword::Shareable => "shareable[_-]constant[_-]value",
         }
-        let head = s.get(..w.len())?;
-        let ok = if ci {
-            head.eq_ignore_ascii_case(w)
-        } else {
-            head == *w
+    }
+
+    /// `SimpleComment`: `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/io`.
+    fn simple(self) -> &'static onig::Regex {
+        static FROZEN: OnceLock<onig::Regex> = OnceLock::new();
+        static SHAREABLE: OnceLock<onig::Regex> = OnceLock::new();
+        let cell = match self {
+            Keyword::Frozen => &FROZEN,
+            Keyword::Shareable => &SHAREABLE,
         };
-        if !ok {
-            return None;
-        }
-        s = &s[w.len()..];
+        let source = format!(r"\A\s*#\s*{}:\s*{TOKEN}\s*\z", self.pattern());
+        regex(cell, &source, 1)
     }
-    Some(s)
-}
 
-/// `\A#{TOKEN}\s*\z` on `s` (`ws_after`) or `\A#{TOKEN}\z`: the token.
-fn whole_token(s: &str, ws_after: bool) -> Option<&str> {
-    let end = s.find(|c: char| !is_token_char(c)).unwrap_or(s.len());
-    if end == 0 {
-        return None;
+    /// `EditorComment#match`: `/\A#{keyword}\s*:\s*#{TOKEN}\z/` (no `/i`).
+    fn emacs(self) -> &'static onig::Regex {
+        static FROZEN: OnceLock<onig::Regex> = OnceLock::new();
+        static SHAREABLE: OnceLock<onig::Regex> = OnceLock::new();
+        let cell = match self {
+            Keyword::Frozen => &FROZEN,
+            Keyword::Shareable => &SHAREABLE,
+        };
+        let source = format!(r"\A{}\s*:\s*{TOKEN}\z", self.pattern());
+        regex(cell, &source, 0)
     }
-    let rest = &s[end..];
-    let ok = if ws_after {
-        rest.chars().all(is_ws)
-    } else {
-        rest.is_empty()
-    };
-    ok.then(|| &s[..end])
 }
 
-/// `SimpleComment`: `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/i`.
-fn simple_extract<'s>(line: &'s str, words: &[&str]) -> Option<&'s str> {
-    let s = trim_start_ws(line).strip_prefix('#')?;
-    let s = strip_keyword(trim_start_ws(s), words, true)?;
-    let s = trim_start_ws(s.strip_prefix(':')?);
-    whole_token(s, true)
+/// `SimpleComment#extract`: the token of the line's `keyword` comment.
+fn simple_extract(line: &str, keyword: Keyword) -> Option<&str> {
+    keyword.simple().captures(line)?.at(1)
 }
 
-/// `EditorComment#match`: the first `;`-separated token that is
-/// `\A#{keyword}\s*:\s*#{TOKEN}\z`, its value downcased.
-fn emacs_match(token: &str, words: &[&str]) -> Option<String> {
+/// `EditorComment#match`: the first `;`-separated token that matches,
+/// its value downcased.
+fn emacs_match(token: &str, keyword: Keyword) -> Option<String> {
     for t in token.split(';') {
         let t = t.trim_matches(|c: char| is_ws(c) || c == '\0');
-        let Some(s) = strip_keyword(t, words, false) else {
-            continue;
-        };
-        let Some(s) = trim_start_ws(s).strip_prefix(':') else {
-            continue;
-        };
-        if let Some(v) = whole_token(trim_start_ws(s), false) {
+        if let Some(v) = keyword.emacs().captures(t).and_then(|c| c.at(1)) {
             return Some(v.to_lowercase());
         }
     }
     None
 }
 
-const FROZEN: &[&str] = &["frozen", "string", "literal"];
-const SHAREABLE: &[&str] = &["shareable", "constant", "value"];
-
 /// `MagicComment.parse(line)`'s raw `frozen_string_literal` setting, when
 /// specified.
 fn frozen_string_literal_setting(line: &str) -> Option<String> {
     match magic(line) {
-        Magic::Emacs(t) => emacs_match(t, FROZEN),
+        Magic::Emacs(t) => emacs_match(t, Keyword::Frozen),
         Magic::Vim => None,
-        Magic::Simple => simple_extract(line, FROZEN).map(str::to_string),
+        Magic::Simple => simple_extract(line, Keyword::Frozen).map(str::to_string),
     }
 }
 
 /// `MagicComment.parse(line).shareable_constant_value`.
 fn shareable_constant_value_setting(line: &str) -> Option<String> {
     match magic(line) {
-        Magic::Emacs(t) => emacs_match(t, SHAREABLE),
+        Magic::Emacs(t) => emacs_match(t, Keyword::Shareable),
         Magic::Vim => None,
-        Magic::Simple => simple_extract(line, SHAREABLE).map(str::to_string),
+        Magic::Simple => simple_extract(line, Keyword::Shareable).map(str::to_string),
     }
 }
 
@@ -912,5 +923,48 @@ mod tests {
         );
         assert_eq!(emacs_token("-*--*-"), None);
         assert_eq!(emacs_token("-*-a-*-b-*-"), Some("a-*-b"));
+    }
+
+    #[test]
+    fn magic_comment_case_folding() {
+        // The simple form is `/i` with Onigmo's folds: `ſ` and the `ﬅ`/`ﬆ`
+        // ligatures match `s`/`st`; `İ` (which folds to `i̇`) does not.
+        for kw in [
+            "frozen_\u{17f}tring_literal",
+            "FROZEN_\u{17f}TRING_LITERAL",
+            "frozen_\u{fb05}ring_literal",
+            "frozen_\u{fb06}ring_literal",
+        ] {
+            assert_eq!(
+                frozen_string_literal_setting(&format!("# {kw}: true")),
+                Some("true".into()),
+                "{kw}"
+            );
+        }
+        assert_eq!(
+            frozen_string_literal_setting("# frozen_str\u{130}ng_literal: true"),
+            None
+        );
+        // The Emacs form matches the keyword case-sensitively.
+        assert_eq!(
+            frozen_string_literal_setting("# -*- frozen_\u{17f}tring_literal: true -*-"),
+            None
+        );
+        assert_eq!(
+            shareable_constant_value_setting("# shareable_con\u{17f}tant_value: literal"),
+            Some("literal".into())
+        );
+        let c = cfg(false, 3.4);
+        assert!(run("# frozen_\u{17f}tring_literal: true\nX = \"a\"", c).is_empty());
+        assert!(run("# shareable_con\u{17f}tant_value: literal\nX = [1]", c).is_empty());
+        // In a binary source only ASCII folds.
+        assert_eq!(
+            run(
+                "# encoding: binary\n# frozen_\u{17f}tring_literal: true\nX = \"a\"",
+                c
+            )
+            .len(),
+            1
+        );
     }
 }
