@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 193 | 135 | 394 |
-| pending | 125 | 0 | 24 | 14 | 163 |
+| pending | 124 | 0 | 24 | 15 | 163 |
 | false | 36 | 0 | 13 | 7 | 56 |
 
 ## All cops
@@ -606,7 +606,7 @@ Default-enabled first, then by cost.
             native index); 0 diffs: spec corpus, 5 repos (own and default config), 
             UseProjectIndex: true |
 | Lint/SuppressedExceptionInNumberConversion | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/SymbolConversion | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/SymbolConversion | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), EnforcedStyle consistent, edge cases (encodings, CRLF, heredocs, percent literals), autocorrect -a/-A |
 | Lint/ToEnumArguments | pending |  | 0 | 0.00% | verified | Spec corpus and rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config) with 0 diffs; no options. |
 | Lint/TripleQuotes | pending | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus. |
 | Lint/UnescapedBracketInRegexp | pending | safe | 0 | 0.00% | bridge |  |
