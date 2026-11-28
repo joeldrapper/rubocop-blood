@@ -12,9 +12,15 @@
 //! - a pair whose second token is a comment is skipped, and the "no space"
 //!   offense covers one character of the token after `(`, the whole `)`
 //!   before which a space is missing.
+//!
+//! Corrections are built as a [`Corrector`] the way upstream's are:
+//! `corrector.remove(range)` and `corrector.insert_before(range, ' ')` on
+//! the offense range (so a missing space is an insertion wrapping that
+//! range, not a replacement of an empty one).
 
 use super::FileContext;
 use crate::config::{Config, CopConfig};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::{Token, Tokens};
 use std::collections::HashSet;
@@ -176,17 +182,10 @@ impl Checker<'_, '_> {
         } else {
             (t2.begin, t2.end)
         };
-        self.add(
-            begin,
-            end,
-            MSG_SPACE,
-            Edit {
-                begin,
-                end: begin,
-                replacement: b" ".to_vec(),
-                replacement_json: None,
-            },
-        );
+        // `corrector.insert_before(range, ' ')`.
+        let mut c = Corrector::new(self.file.source.raw.len());
+        let _ = c.insert_before(begin, end, " ");
+        self.add(begin, end, MSG_SPACE, c);
     }
 
     fn can_be_ignored(&self, t1: &Token, t2: &Token) -> bool {
@@ -222,23 +221,26 @@ impl Checker<'_, '_> {
     }
 
     fn remove(&mut self, begin: usize, end: usize) {
-        self.add(
-            begin,
-            end,
-            MSG,
-            Edit {
-                begin,
-                end,
-                replacement: vec![],
-                replacement_json: None,
-            },
-        );
+        // `corrector.remove(range)`.
+        let mut c = Corrector::new(self.file.source.raw.len());
+        let _ = c.remove(begin, end);
+        self.add(begin, end, MSG, c);
     }
 
-    fn add(&mut self, begin: usize, end: usize, message: &str, edit: Edit) {
+    fn add(&mut self, begin: usize, end: usize, message: &str, corrector: Corrector) {
         if !self.seen.insert((begin, end)) {
             return;
         }
+        let edits = corrector
+            .as_replacements()
+            .into_iter()
+            .map(|(begin, end, replacement)| Edit {
+                begin,
+                end,
+                replacement,
+                replacement_json: None,
+            })
+            .collect();
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -246,7 +248,8 @@ impl Checker<'_, '_> {
             begin,
             end,
             correctable: true,
-            edits: vec![edit],
+            edits,
+            corrector: Some(corrector),
             ..Default::default()
         });
     }
