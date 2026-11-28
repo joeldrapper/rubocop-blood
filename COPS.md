@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 69 | 0 | 194 | 131 | 394 |
+| true | 69 | 0 | 193 | 132 | 394 |
 | pending | 132 | 0 | 18 | 13 | 163 |
 | false | 40 | 0 | 9 | 7 | 56 |
 
@@ -49,7 +49,7 @@ Default-enabled first, then by cost.
 | Metrics/BlockLength | true |  | 3499 | 0.65% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
 | Layout/ClosingParenthesisIndentation | true | safe | 3438 | 0.64% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 17 offenses) and all 10 corpus variants (3 offenses); edge cases (interpolation, pins, patterns, not(), tabs, Width, CRLF, BOM, Ruby 3.4) match |
 | Metrics/CyclomaticComplexity | true |  | 3399 | 0.63% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
-| Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | ported | nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
+| Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | verified | Verified 0 diffs: spec corpus (74), src+default repos, AllowedMethods/IgnoredMethods variants (empty: 201), -a/-A difftest (repos, empty AllowedMethods, spec suite); nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
 | Layout/CommentIndentation | true | safe | 3386 | 0.63% | ported | 0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense) |
 | Layout/ElseAlignment | true | safe | 3313 | 0.62% | ported | 0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses) |
 | Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 46 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses) |
