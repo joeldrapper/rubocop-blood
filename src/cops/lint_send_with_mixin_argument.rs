@@ -176,16 +176,23 @@ impl Walker<'_> {
         };
         let begin = selector.start() as usize;
         let (_, end) = send_range(call);
-        let mut names = String::new();
+        // Node sources as Parser's buffer gives them: CRLF as LF, re-encoded
+        // to UTF-8, except that an ASCII-8BIT buffer keeps its bytes.
+        let binary = self.source.encoding().is_binary();
+        let mut names: Vec<u8> = Vec::new();
         for (i, a) in args[1..].iter().enumerate() {
             if i > 0 {
-                names.push_str(", ");
+                names.extend_from_slice(b", ");
             }
             let (b, e) = range(a);
-            names.push_str(&self.source.text(b, e));
+            if binary {
+                names.extend_from_slice(&crlf_to_lf(&self.src[b..e]));
+            } else {
+                names.extend_from_slice(self.source.text(b, e).as_bytes());
+            }
         }
         let method_s = String::from_utf8_lossy(&method);
-        let names_s = names;
+        let names_s = String::from_utf8_lossy(&names);
         let message = format!(
             "Use `{method_s} {names_s}` instead of `{}`.",
             self.source.text(begin, end)
@@ -195,11 +202,15 @@ impl Walker<'_> {
                 call.location().start() as usize,
                 call.location().end() as usize,
             ));
-        let replacement = if statement {
-            format!("{method_s} {names_s}")
+        let mut replacement = method.clone();
+        if statement {
+            replacement.push(b' ');
+            replacement.extend_from_slice(&names);
         } else {
-            format!("{method_s}({names_s})")
-        };
+            replacement.push(b'(');
+            replacement.extend_from_slice(&names);
+            replacement.push(b')');
+        }
         if self
             .offenses
             .iter()
@@ -216,7 +227,7 @@ impl Walker<'_> {
             Some(vec![Edit {
                 begin,
                 end,
-                replacement: replacement.into_bytes(),
+                replacement,
                 replacement_json: None,
             }]),
         ));
@@ -328,4 +339,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         }
         ruby_prism::visit_unless_node(self, node);
     }
+}
+
+fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
 }
