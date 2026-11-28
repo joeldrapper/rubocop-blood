@@ -56,10 +56,6 @@ impl super::NativeCop for SafeNavigationChain {
         COP_NAME
     }
 
-    fn native_autocorrect(&self) -> bool {
-        true
-    }
-
     fn configure(
         &self,
         cop_config: &CopConfig,
