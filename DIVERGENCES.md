@@ -36,6 +36,34 @@ Upstream bugs are reproduced, not fixed; they are listed under
   vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
   2026-11-19 ("log it").
 
+- **A crash's backtrace stops at the Commissioner.** When a bridged cop's
+  investigation raises out of `Commissioner#investigate` (e.g. rubocop-ast's
+  traversal on `begin; else; end` under `TargetRubyVersion: 2.5`), upstream
+  aborts the run: `CLI#run` prints the message and the whole backtrace and
+  exits 2. rubocop-native does the same, with the same stdout and exit
+  status, but the backtrace it prints ends at the Commissioner frame.
+  Upstream's remaining frames (`Team`, `Runner`, `CLI`, `exe/rubocop` and the
+  binstub) belong to code the native runner replaces, and their paths depend
+  on how RuboCop was installed.
+  Signed off by Joel, 2026-11-21 ("Accept the shorter backtrace").
+
+- **Lint/ShadowedException: constants loaded by an autoload in an earlier
+  file.** Upstream resolves rescued class names with `Kernel.const_get` in its
+  own long-lived process, so an autoload triggered by an earlier rescue (e.g.
+  `Bundler` loading thor) makes constants such as `Bundler::Thor::Error`
+  visible to later files in the same run. The native cop's constant table
+  models every autoload from RuboCop's boot state, so it misses constants that
+  exist only through such a side effect. Repro: in one file, a rescue that
+  triggers the Bundler autoload, then `rescue Bundler::Thor::Error, Object`:
+  upstream flags it, native doesn't.
+  Signed off by Joel, 2026-11-21 ("Ship it, I don't care how").
+- **Lint/ShadowedException: whole-run aborts become a cop error.** Upstream
+  does not rescue `LoadError` (`rescue Digest::Foo`, via `Digest.const_missing`)
+  or `SystemExit` (`rescue Prism::Translation::RubyParser`) raised while
+  resolving a rescued constant, so its whole run dies. The native cop reports a
+  cop error for that file and carries on.
+  Signed off by Joel, 2026-11-21 ("Ship it, I don't care how").
+
 ## Proposed (awaiting sign-off)
 
 None.

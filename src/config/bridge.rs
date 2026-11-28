@@ -184,13 +184,13 @@ impl Config {
         out.push_str(",\"config\":");
         let mut hash = self.to_h().clone();
         let mut all_cops = match hash.get(&Value::str("AllCops")) {
-            Some(Value::Hash(h)) => h.clone(),
+            Some(Value::Hash(h)) => (**h).clone(),
             _ => Default::default(),
         };
         all_cops.insert(Value::str("TargetRubyVersion"), Value::Float(ruby_version));
         all_cops.insert(Value::str("ParserEngine"), Value::Str(parser_engine));
-        hash.insert(Value::str("AllCops"), Value::Hash(all_cops));
-        write_value(&mut out, &Value::Hash(hash));
+        hash.insert(Value::str("AllCops"), Value::hash(all_cops));
+        write_value(&mut out, &Value::hash(hash));
         out.push_str("}\n");
         out.into_bytes()
     }

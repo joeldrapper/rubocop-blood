@@ -1975,7 +1975,7 @@ mod tests {
 
     #[test]
     fn uri_regexp_scans_like_ruby() {
-        let m = UriMatcher::new(Some(&Value::Array(vec![
+        let m = UriMatcher::new(Some(&Value::array(vec![
             Value::Str("http".into()),
             Value::Str("https".into()),
         ])))

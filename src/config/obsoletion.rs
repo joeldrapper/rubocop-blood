@@ -4,6 +4,7 @@
 
 use super::registry::Badge;
 use super::value::{Hash, Value, hget};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub enum Rule {
@@ -88,14 +89,16 @@ impl Obsoletion {
             let Ok((Some(Value::Hash(h)), _)) = super::yaml::load(text) else {
                 continue;
             };
-            for (k, v) in h {
+            for (k, v) in Arc::unwrap_or_clone(h) {
                 match (merged.get_mut(&k), v) {
                     (Some(Value::Hash(first)), Value::Hash(second)) => {
-                        for (k2, v2) in second {
-                            first.insert(k2, v2);
+                        for (k2, v2) in Arc::unwrap_or_clone(second) {
+                            Arc::make_mut(first).insert(k2, v2);
                         }
                     }
-                    (Some(Value::Array(first)), Value::Array(second)) => first.extend(second),
+                    (Some(Value::Array(first)), Value::Array(second)) => {
+                        Arc::make_mut(first).extend(Arc::unwrap_or_clone(second))
+                    }
                     (Some(slot), v) if matches!(slot, Value::Hash(_) | Value::Array(_)) => {
                         // Ruby's merge! block returns nil for mixed types.
                         let _ = v;
@@ -112,7 +115,7 @@ impl Obsoletion {
             let Some(Value::Hash(data)) = hget(&merged, kind) else {
                 continue;
             };
-            for (name, conf) in data {
+            for (name, conf) in data.iter() {
                 if !conf.truthy() {
                     continue;
                 }
@@ -155,7 +158,7 @@ impl Obsoletion {
             let Some(Value::Array(data)) = hget(&merged, kind) else {
                 continue;
             };
-            for conf in data {
+            for conf in data.iter() {
                 let Value::Hash(meta) = conf else { continue };
                 let cops = strings(hget(meta, "cops"));
                 let params = strings(hget(meta, "parameters"));
@@ -165,13 +168,13 @@ impl Obsoletion {
                             Rule::ChangedParameter {
                                 cop: cop.clone(),
                                 parameter: parameter.clone(),
-                                meta: meta.clone(),
+                                meta: (**meta).clone(),
                             }
                         } else {
                             Rule::ChangedEnforcedStyles {
                                 cop: cop.clone(),
                                 parameter: parameter.clone(),
-                                meta: meta.clone(),
+                                meta: (**meta).clone(),
                             }
                         });
                     }
