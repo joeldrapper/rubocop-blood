@@ -387,7 +387,10 @@ impl Checker<'_, '_> {
                 }
                 let forced = receiver
                     .as_string_node()
-                    .is_some_and(|s| s.is_forced_utf8_encoding());
+                    .is_some_and(|s| s.is_forced_utf8_encoding())
+                    || receiver
+                        .as_symbol_node()
+                        .is_some_and(|s| s.is_forced_utf8_encoding());
                 self.sym_inspect(&value, forced)
             }
             Some(Receiver::Dstr(true)) => {
