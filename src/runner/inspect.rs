@@ -420,7 +420,8 @@ fn parser_reads_differently(plan: &ConfigPlan, raw: &[u8]) -> bool {
     plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw)
 }
 
-/// `_1`..`_9` (not part of a longer name), then spaces, tabs or
+/// `_1`..`_9` (not part of a longer name), then Parser's horizontal
+/// whitespace (space, tab, CR, form feed, vertical tab) or
 /// backslash-newlines, then `[`.
 fn spaced_numbered_param_index(raw: &[u8]) -> bool {
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
@@ -441,7 +442,7 @@ fn spaced_numbered_param_index(raw: &[u8]) -> bool {
         let start = j;
         loop {
             match raw.get(j) {
-                Some(b' ' | b'\t') => j += 1,
+                Some(b' ' | b'\t' | b'\r' | b'\x0c' | b'\x0b') => j += 1,
                 Some(b'\\') if raw.get(j + 1) == Some(&b'\n') => j += 2,
                 Some(b'\\') if raw.get(j + 1) == Some(&b'\r') && raw.get(j + 2) == Some(&b'\n') => {
                     j += 3
@@ -1031,6 +1032,7 @@ mod parser_shape_tests {
     fn finds_a_numbered_parameter_indexed_after_a_space() {
         assert!(f(b"[1].each { _1 [0] }"));
         assert!(f(b"x { _9\t[a] }"));
+        assert!(f(b"x { _1\x0c[a] }"));
         assert!(f(b"x { _1 \\\n [a] }"));
         assert!(!f(b"x { _1[0] }"));
         assert!(!f(b"x { a_1 [0] }"));
