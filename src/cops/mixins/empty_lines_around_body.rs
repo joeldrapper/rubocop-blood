@@ -46,6 +46,7 @@
 
 use crate::config::CopConfig;
 use crate::cops::FileContext;
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use crate::tokens::Kind;
@@ -544,8 +545,7 @@ impl<'a, 'f> Checker<'a, 'f> {
             return;
         }
         let (begin, end) = line_char(src, line + offset);
-        let edit = empty_line_correction(src, style, begin, end);
-        self.add_offense(begin, end, msg.to_string(), edit.into_iter().collect());
+        self.add_empty_line_offense(style, begin, end, msg.to_string());
     }
 
     /// `leading_dot_line?(line)`: the first token on the 1-based `line` is
@@ -578,12 +578,29 @@ impl<'a, 'f> Checker<'a, 'f> {
             return;
         }
         let (begin, end) = line_char(src, line + 2);
-        let edit = empty_line_correction(src, Style::EmptyLines, begin, end);
         let msg = format!(
             "Empty line missing before first {} definition",
             node.empty_line_required.unwrap_or_default()
         );
-        self.add_offense(begin, end, msg, edit.into_iter().collect());
+        self.add_empty_line_offense(Style::EmptyLines, begin, end, msg);
+    }
+
+    /// `add_offense(range, message:) { |corrector|
+    /// EmptyLineCorrector.correct(corrector, [style, range]) }`: the edits,
+    /// and the same calls on a corrector as `Offense::corrector`.
+    fn add_empty_line_offense(&mut self, style: Style, begin: usize, end: usize, msg: String) {
+        let src = self.src();
+        let edit = empty_line_correction(src, style, begin, end);
+        let corrector = edit.as_ref().and_then(|e| {
+            let mut c = Corrector::new(src.raw.len());
+            c.replace(e.begin, e.end, e.replacement.clone()).ok()?;
+            Some(c)
+        });
+        if self.add_offense(begin, end, msg, edit.into_iter().collect())
+            && let Some(o) = self.offenses.last_mut()
+        {
+            o.corrector = corrector;
+        }
     }
 
     /// `message(type, desc)`: `MSG_EXTRA` or `MSG_MISSING` with the cop's
@@ -670,7 +687,9 @@ fn char_end(src: &SourceFile, b: usize) -> usize {
     }
 }
 
-/// `EmptyLineCorrector.correct(corrector, [style, range])`.
+/// `EmptyLineCorrector.correct(corrector, [style, range])`: `remove(range)`
+/// (a replacement by nothing) or `replace(range.begin.adjust(begin_pos:
+/// -1), "\n\n")`.
 fn empty_line_correction(src: &SourceFile, style: Style, begin: usize, end: usize) -> Option<Edit> {
     match style {
         Style::NoEmptyLines => Some(Edit {
