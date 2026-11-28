@@ -164,6 +164,10 @@ impl super::NativeCop for IfUnlessModifier {
             space_inside_parens,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

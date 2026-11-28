@@ -36,6 +36,10 @@ impl super::NativeCop for HashTransformKeys {
             config,
         )))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 /// Upstream's `HashTransformMethod` mixin (and its `Autocorrection`), for

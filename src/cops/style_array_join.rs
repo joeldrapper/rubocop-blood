@@ -47,6 +47,10 @@ impl super::NativeCop for ArrayJoin {
     // "-"`) clobbers the outer correction under `-a`, and upstream reports
     // that `ClobberingError` at the inner `send` (`node.loc`), where the
     // runner's merge reports it at the offense (the selector).
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

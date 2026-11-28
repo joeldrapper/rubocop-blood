@@ -100,6 +100,10 @@ impl super::NativeCop for RedundantParentheses {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 /// `Buffer#source` (UTF-8, LF) and the raw offset of each of its bytes.

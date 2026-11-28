@@ -63,6 +63,10 @@ impl super::NativeCop for Semicolon {
                 .is_some_and(|v| v.truthy()),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
