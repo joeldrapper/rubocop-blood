@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 169 | 0 | 138 | 87 | 394 |
+| true | 167 | 0 | 138 | 89 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -350,7 +350,7 @@ Default-enabled first, then by cost.
 | Lint/RaiseException | true | unsafe | 42 | 0.01% | verified | Verified: spec corpus, 5 repos own + default config, 
             AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
-| Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | bridge |  |
+| Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | verified | 0 diffs incl. -a/-A: spec corpus (11 offenses), 5 default repos (125), both EnforcedStyles (require_space: 848 on discourse/mastodon), edge cases (no-paren args, do-end, tabs, numbered/it, nested, CRLF, BOM, multibyte, heredocs) |
 | Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
 | Naming/ConstantName | true |  | 36 | 0.01% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect. |
 | Lint/CircularArgumentReference | true |  | 36 | 0.01% | ported |  |
@@ -386,7 +386,7 @@ Default-enabled first, then by cost.
             offenses from fuzzed format strings (Ruby 3.3 and 3.4/Prism engine); 
             no options. Reproduces upstream's NoMethodError (`"..".%` without 
             arguments) and Array#max ArgumentError (numbered sequences with `%%`). |
-| Layout/SpaceInsideRangeLiteral | true | safe | 20 | 0.00% | bridge |  |
+| Layout/SpaceInsideRangeLiteral | true | safe | 20 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (8 offenses), 5 repos (4), -c variant, edge cases (flip-flops, patterns, case/when, CRLF, BOM, multibyte, heredocs; 50) |
 | Style/WhenThen | true | safe | 19 | 0.00% | bridge |  |
 | Lint/RedundantSplatExpansion | true | safe | 18 | 0.00% | bridge |  |
 | Style/KeywordParametersOrder | true | safe | 18 | 0.00% | bridge |  |
