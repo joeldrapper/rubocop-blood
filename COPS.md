@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 69 | 0 | 193 | 132 | 394 |
-| pending | 132 | 0 | 18 | 13 | 163 |
-| false | 40 | 0 | 9 | 7 | 56 |
+| pending | 130 | 0 | 20 | 13 | 163 |
+| false | 38 | 0 | 11 | 7 | 56 |
 
 ## All cops
 
@@ -679,7 +679,7 @@ Default-enabled first, then by cost.
 | Style/ObjectThen | pending | safe | 0 | 0.00% | bridge |  |
 | Style/OneClassPerFile | pending |  | 0 | 0.00% | bridge |  |
 | Style/OpenStructUse | pending |  | 0 | 0.00% | bridge |  |
-| Style/OperatorMethodCall | pending | safe | 0 | 0.00% | bridge |  |
+| Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
 | Style/PartitionInsteadOfDoubleSelect | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/QuotedSymbols | pending | safe | 0 | 0.00% | bridge |  |
@@ -717,7 +717,7 @@ Default-enabled first, then by cost.
 | Style/SuperWithArgsParentheses | pending | safe | 0 | 0.00% | bridge |  |
 | Style/SwapValues | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/TallyMethod | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
-| Style/TimeNow | pending | safe | 0 | 0.00% | bridge |  |
+| Style/TimeNow | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS) |
 | Style/YAMLFileRead | pending | safe | 0 | 0.00% | bridge |  |
 | Bundler/GemComment | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
             (OnlyFor, AllowedGems, comment association); Parser comment 
@@ -778,9 +778,9 @@ Default-enabled first, then by cost.
 | Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/RequireOrder | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/ReturnNil | false | safe | 0 | 0.00% | bridge |  |
-| Style/Send | false |  | 0 | 0.00% | bridge |  |
+| Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | bridge |  |
-| Style/StaticClass | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Style/StringHashKeys | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/StringMethods | false | safe | 0 | 0.00% | bridge |  |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | bridge |  |
