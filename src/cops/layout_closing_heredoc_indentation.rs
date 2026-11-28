@@ -138,8 +138,21 @@ fn write_send(loc: Location<'_>, receiver: Option<Node<'_>>, csend: bool, args: 
     })
 }
 
+/// `regexp =~ arg` with a static regexp literal on the left: Parser's
+/// `match_op` builds a `match_with_lvasgn`, not a `send` (with or without
+/// named captures; Prism only makes a MatchWriteNode with them).
+fn match_with_lvasgn(c: &ruby_prism::CallNode<'_>) -> bool {
+    c.name().as_slice() == b"=~"
+        && c.call_operator_loc().is_none()
+        && c.receiver()
+            .is_some_and(|r| r.as_regular_expression_node().is_some())
+}
+
 fn frame_of(node: &Node<'_>) -> Frame {
     if let Some(c) = node.as_call_node() {
+        if match_with_lvasgn(&c) {
+            return Frame::Other;
+        }
         return Frame::Call(Send {
             range: range(&c.location()),
             start: c.location().start() as usize,
@@ -198,6 +211,9 @@ fn heredoc(node: &Node<'_>, src: &[u8]) -> Option<(Range, Range)> {
     if !open.as_slice().starts_with(b"<<") {
         return None;
     }
+    if heredoc_type(open.as_slice()) == Some(b"<<") {
+        return None;
+    }
     let (begin, mut end) = range(&close);
     if end > begin && src[end - 1] == b'\n' {
         end -= 1;
@@ -206,6 +222,28 @@ fn heredoc(node: &Node<'_>, src: &[u8]) -> Option<(Range, Range)> {
         }
     }
     Some((range(&open), (begin, end)))
+}
+
+/// `heredoc_type`: the first capture of `/(<<[~-]?)['"`]?([^'"`]+)['"`]?/`
+/// matched against the opening (so `<<~''` reads as `<<`, and `<<""` as no
+/// match, which upstream does not treat as a simple heredoc).
+fn heredoc_type(s: &[u8]) -> Option<&[u8]> {
+    let quote = |b: u8| matches!(b, b'\'' | b'"' | b'`');
+    // `['"`]?([^'"`]+)` matching at `i`.
+    let rest = |i: usize| match s.get(i) {
+        Some(&b) if !quote(b) => true,
+        Some(_) => s.get(i + 1).is_some_and(|&b| !quote(b)),
+        None => false,
+    };
+    (0..s.len().saturating_sub(1)).find_map(|p| {
+        if &s[p..p + 2] != b"<<" {
+            return None;
+        }
+        if matches!(s.get(p + 2), Some(b'~' | b'-')) && rest(p + 3) {
+            return Some(&s[p..p + 3]);
+        }
+        rest(p + 2).then(|| &s[p..p + 2])
+    })
 }
 
 /// `indent_level`: the line's leading spaces.
@@ -258,7 +296,7 @@ impl Walker<'_> {
 
     /// `find_node_used_heredoc_argument`: from a `send`, up through `send`
     /// parents; returns the start of the last one.
-    fn outermost_send_start(&self, mut send: &Send, mut frame: Option<usize>) -> usize {
+    fn outermost_send_start<'s>(&'s self, mut send: &'s Send, mut frame: Option<usize>) -> usize {
         loop {
             // A reconstructed `send`'s parent is an assignment, a call with
             // a literal block's is the `block`.
@@ -284,10 +322,6 @@ impl Walker<'_> {
         let Some((open, end)) = heredoc(node, raw) else {
             return;
         };
-        let kind = raw.get(open.0 + 2).copied();
-        if !matches!(kind, Some(b'-' | b'~')) {
-            return;
-        }
         let opening = self.line_text(open.0);
         let closing = self.line_text(end.0);
         let opening_indent = indent_level(&opening);
@@ -327,8 +361,11 @@ impl Walker<'_> {
         } else {
             format!("`{closing_s}` is not aligned with `{opening_s}`.")
         };
-        let mut replacement = " ".repeat(opening_indent);
-        replacement.push_str(&closing[closing_indent..]);
+        // `closing_text.gsub(/^\s{closing_indent}/, ...)` on the terminator
+        // line, which `heredoc_end` spans from its first byte.
+        let mut replacement = vec![b' '; opening_indent];
+        self.src
+            .buffer_bytes(end.0 + closing_indent, end.1, &mut replacement);
         let mut o = super::util::offense(
             COP_NAME,
             Severity::Convention,
@@ -338,7 +375,7 @@ impl Walker<'_> {
             Some(vec![Edit {
                 begin: end.0,
                 end: end.1,
-                replacement: replacement.into_bytes(),
+                replacement,
                 replacement_json: None,
             }]),
         );
