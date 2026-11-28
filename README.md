@@ -33,11 +33,14 @@ Environment:
 
 - `RUBOCOP_NATIVE_BRIDGE_ONLY=1`: run every cop in the Ruby bridge (no
   native cops), for differential testing.
-- `RUBOCOP_NATIVE_STATS=1`: print the bridge's share of the wall time and
-  the first worker's boot time on stderr.
+- `RUBOCOP_NATIVE_STATS=1`: print the bridge's share of the wall time, the
+  first worker's boot time and where the bridge's time went on stderr.
 - `RUBOCOP_NATIVE_WORKERS=N`: bridge workers (default: number of cores).
 - `RUBOCOP_NATIVE_WORKER=path`: use this `worker.rb` instead of the
   embedded one (development).
+- `RUBOCOP_NATIVE_ISEQ_CACHE=dir`: where workers cache compiled Ruby
+  (default `~/.cache/rubocop-native/iseq`, or under `$XDG_CACHE_HOME`);
+  empty turns the cache off.
 
 ## Differential harness
 

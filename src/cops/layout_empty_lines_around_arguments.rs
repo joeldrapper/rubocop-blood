@@ -55,6 +55,10 @@ impl super::NativeCop for EmptyLinesAroundArguments {
         // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(Settings))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {
