@@ -165,8 +165,9 @@ fn placeholder_literals(value: &[u8]) -> Vec<u8> {
 }
 
 /// Parser's value of a double-quoted literal in a transcoded file, as far as
-/// `strip` and `start_with?('|')` can tell: literal non-ASCII characters are
-/// valid UTF-8 (a placeholder), escaped bytes are kept as they are.
+/// `strip` and `start_with?('|')` can tell, from the literal's transcoded
+/// (UTF-8) source text: literal non-ASCII characters are valid UTF-8 (a
+/// placeholder), escaped bytes are kept as they are.
 fn transcoded_value(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0;
@@ -358,7 +359,15 @@ impl Walker<'_, '_> {
             let value = if self.transcoded && !content.is_ascii() {
                 let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
                 if interpolating(opening) {
-                    transcoded = transcoded_value(content);
+                    // Scan the transcoded (UTF-8) text, so that a multibyte
+                    // character's ASCII-valued trail byte (Shift_JIS `ソ` is
+                    // 0x83 0x5C) is never read as a backslash.
+                    let loc = s.content_loc();
+                    let text = self
+                        .file
+                        .source
+                        .text(loc.start() as usize, loc.end() as usize);
+                    transcoded = transcoded_value(text.as_bytes());
                     &transcoded[..]
                 } else {
                     // Only `\\` and `\'` escapes: every byte is literal.
