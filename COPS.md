@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 114 | 0 | 177 | 103 | 394 |
+| true | 113 | 0 | 178 | 103 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 47 | 0 | 3 | 6 | 56 |
 
@@ -277,7 +277,7 @@ Default-enabled first, then by cost.
             and UTF-8 locales; Symbol#inspect swept over every scalar value |
 | Style/VariableInterpolation | true | safe | 154 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A |
 | Lint/ToJSON | true | safe | 153 | 0.03% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases |
-| Style/RescueModifier | true | safe | 152 | 0.03% | bridge |  |
+| Style/RescueModifier | true | safe | 152 | 0.03% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 10 repo runs (379 offenses), scratch cases (parens, ternary, heredocs, orphaned comma, CRLF, Width 4); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there) |
 | Lint/MixedRegexpCaptureTypes | true |  | 151 | 0.03% | bridge |  |
 | Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | ported | zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus |
 | Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | bridge |  |
