@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 150 | 0 | 148 | 96 | 394 |
+| true | 149 | 0 | 149 | 96 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -468,7 +468,7 @@ Default-enabled first, then by cost.
 | Lint/UselessElseWithoutRescue | true |  | 0 | 0.00% | verified | native no-op: every source with the offense is rejected by Prism, so the runner 
             bridges that file whole; 0 diffs: spec corpus (target 2.5), corpus (own and default 
             config) |
-| Style/BeginBlock | true |  | 0 | 0.00% | bridge |  |
+| Style/BeginBlock | true |  | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/EndBlock | true | safe | 0 | 0.00% | bridge |  |
 | Naming/PredicateMethod | pending |  | 4 | 0.00% | bridge |  |
 | Gemspec/AddRuntimeDependency | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A (specs and corpus) |
