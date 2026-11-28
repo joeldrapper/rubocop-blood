@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 113 | 0 | 178 | 103 | 394 |
+| true | 112 | 0 | 178 | 104 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 47 | 0 | 3 | 6 | 56 |
 
@@ -71,7 +71,7 @@ Default-enabled first, then by cost.
 | Metrics/MethodLength | true |  | 2336 | 0.43% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error. |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match |
-| Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | bridge |  |
+| Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | verified | 0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default (210), new_line/same_line/HeredocMethodCallPosition on 3 repos (up to 47,196), edge cases (CRLF, BOM, tabs, heredocs incl. upstream's heredoc-chain errors, comments, &., blocks, numbered/it, block-pass, forwarding) |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | ported | Token-based (`sorted_tokens`). |
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
