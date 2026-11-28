@@ -250,10 +250,12 @@ impl Walker<'_, '_> {
             o.correctable = true;
             if let Some(heredoc_end) = self.heredoc_argument_after_block_end(blk) {
                 let code_end = self.code_end_pos(from, blk.close.1);
-                let moved = strip(&self.src()[from..code_end]);
+                let raw = &self.src()[from..code_end];
+                let begin = from + (raw.len() - lstrip(raw).len());
+                let end = begin + strip(raw).len();
                 let mut c = crate::corrector::Corrector::new(self.src().len());
                 let mut insert = b"\n".to_vec();
-                insert.extend(buffer_text(moved));
+                self.file.source.buffer_bytes(begin, end, &mut insert);
                 let ok = c.remove(from, code_end).is_ok()
                     && c.insert_after(heredoc_end, heredoc_end, insert).is_ok();
                 if ok {
@@ -263,7 +265,9 @@ impl Walker<'_, '_> {
                 }
             } else {
                 let mut rep = b"\n".to_vec();
-                rep.extend(buffer_text(text));
+                self.file
+                    .source
+                    .buffer_bytes(blk.close.1 - text.len(), blk.close.1, &mut rep);
                 o.edits = vec![Edit {
                     begin: from,
                     end: blk.close.1,
@@ -545,17 +549,6 @@ fn lstrip(s: &[u8]) -> &[u8] {
 fn rstrip(s: &[u8]) -> &[u8] {
     let n = s.iter().rev().take_while(|&&b| b == 0 || is_space(b)).count();
     &s[..s.len() - n]
-}
-
-/// Source text as Parser's buffer has it: CRLF line ends as LF.
-fn buffer_text(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    for (i, &b) in s.iter().enumerate() {
-        if !(b == b'\r' && s.get(i + 1) == Some(&b'\n')) {
-            out.push(b);
-        }
-    }
-    out
 }
 
 fn strip(s: &[u8]) -> &[u8] {
