@@ -85,6 +85,7 @@ impl super::ConfiguredCop for Cfg {
         let root = file.parse.node();
         let mut w = Walker {
             src: &file.source.raw,
+            source: &file.source,
             statements: HashSet::new(),
             offenses: vec![],
         };
@@ -99,6 +100,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'s> {
     src: &'s [u8],
+    source: &'s crate::source::SourceFile,
     /// Ranges of nodes whose Parser parent makes them a `statement?`.
     statements: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -174,19 +176,19 @@ impl Walker<'_> {
         };
         let begin = selector.start() as usize;
         let (_, end) = send_range(call);
-        let mut names = Vec::new();
+        let mut names = String::new();
         for (i, a) in args[1..].iter().enumerate() {
             if i > 0 {
-                names.extend_from_slice(b", ");
+                names.push_str(", ");
             }
             let (b, e) = range(a);
-            names.extend_from_slice(&lf_source(&self.src[b..e]));
+            names.push_str(&self.source.text(b, e));
         }
         let method_s = String::from_utf8_lossy(&method);
-        let names_s = String::from_utf8_lossy(&names);
+        let names_s = names;
         let message = format!(
             "Use `{method_s} {names_s}` instead of `{}`.",
-            String::from_utf8_lossy(&lf_source(&self.src[begin..end]))
+            self.source.text(begin, end)
         );
         let statement = call.block().is_none()
             && self.statements.contains(&(
@@ -326,17 +328,4 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         }
         ruby_prism::visit_unless_node(self, node);
     }
-}
-
-/// Parser's buffer replaces every `\r\n` with `\n`, so node sources (used in
-/// the message and the replacement) never carry the `\r`.
-fn lf_source(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(b);
-    }
-    out
 }
