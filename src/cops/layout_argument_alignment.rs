@@ -17,8 +17,11 @@
 //! is reported without a correction, so sends are inspected in Parser's
 //! pre-order (a send before its receiver and arguments).
 
+use super::mixins::alignment::{
+    configured_indentation_width, each_bad_alignment, line_indentation, using_tabs,
+};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{begins_its_line, display_column, is_space, line0};
+use super::util::display_column;
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Location, Node, Visit};
@@ -55,28 +58,6 @@ pub struct Settings {
     indentation: Indentation,
 }
 
-/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-fn configured_indentation_width(
-    cop_config: &crate::config::CopConfig,
-    config: &crate::config::Config,
-) -> Result<i64, String> {
-    let iw = config.for_cop("Layout/IndentationWidth");
-    for v in [
-        cop_config.get("IndentationWidth"),
-        iw.and_then(|c| c.get("Width")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match v {
-            Value::Nil | Value::Bool(false) => {}
-            Value::Int(i) => return Ok(*i),
-            other => return Err(format!("unsupported indentation width {}", other.to_s())),
-        }
-    }
-    Ok(2)
-}
-
 /// `enforce_hash_argument_with_separator?`: either style of an enabled
 /// `Layout/HashAlignment` `include?('separator')` (a substring for a
 /// string, an element for an array).
@@ -111,6 +92,10 @@ impl super::NativeCop for ArgumentAlignment {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -123,10 +108,7 @@ impl super::NativeCop for ArgumentAlignment {
         };
         let separator = enforce_hash_argument_with_separator(config)?;
         let width = configured_indentation_width(cop_config, config)?;
-        let using_tabs = config
-            .for_cop("Layout/IndentationStyle")
-            .and_then(|c| c.str("EnforcedStyle"))
-            == Some("tabs");
+        let using_tabs = using_tabs(config);
         Ok(Box::new(Settings {
             fixed,
             incompatible: first && separator,
@@ -274,10 +256,7 @@ impl<'pr> Checker<'_, '_> {
         if self.cfg.fixed {
             // `target_method_lineno`, then the indentation of that line.
             let anchor = send.selector.or(send.opening).unwrap_or(send.start);
-            let raw = &src.raw;
-            let start = super::util::line_start_of(src, anchor);
-            let indentation = raw[start..].iter().take_while(|&&b| is_space(b)).count();
-            indentation as i64 + self.cfg.width
+            line_indentation(src, anchor) as i64 + self.cfg.width
         } else {
             display_column(src, first) as i64
         }
@@ -286,17 +265,9 @@ impl<'pr> Checker<'_, '_> {
     /// `check_alignment` with `each_bad_alignment`.
     fn check_alignment(&mut self, items: &[(usize, usize)], base: i64) {
         let src = self.file.source;
-        let mut prev_line: i64 = -1;
-        for &(begin, end) in items {
-            let line = line0(src, begin) as i64;
-            if line > prev_line && begins_its_line(src, begin) {
-                let delta = base - display_column(src, begin) as i64;
-                if delta != 0 {
-                    self.register(begin, end, delta);
-                }
-            }
-            prev_line = line;
-        }
+        each_bad_alignment(src, items, base, |begin, end, delta| {
+            self.register(begin, end, delta)
+        });
     }
 
     fn register(&mut self, begin: usize, end: usize, delta: i64) {
@@ -307,18 +278,32 @@ impl<'pr> Checker<'_, '_> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let edits = if within_earlier {
-            vec![]
+        let (edits, corrector) = if within_earlier {
+            (vec![], None)
         } else {
-            alignment_corrector::correct(
-                &self.file.source.raw,
+            let src = &self.file.source.raw;
+            let edits = alignment_corrector::correct(
+                src,
                 &self.strings,
                 begin,
                 end,
                 delta,
                 false,
                 self.cfg.indentation,
-            )
+            );
+            let corrector = alignment_corrector::corrector(src, |c| {
+                alignment_corrector::correct_into(
+                    c,
+                    src,
+                    &self.strings,
+                    begin,
+                    end,
+                    delta,
+                    false,
+                    self.cfg.indentation,
+                )
+            });
+            (edits, corrector)
         };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -333,6 +318,7 @@ impl<'pr> Checker<'_, '_> {
             end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }

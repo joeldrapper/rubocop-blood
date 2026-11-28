@@ -437,17 +437,18 @@ impl Walker<'_, '_> {
                     None => self.src.len(),
                 }
             };
+        // Upstream removes the empty branch before rewriting the `else`.
         vec![
-            Edit {
-                begin: else_start,
-                end: else_kw.end() as usize,
-                replacement: format!("{inverse} {cond}").into_bytes(),
-                replacement_json: None,
-            },
             Edit {
                 begin,
                 end: remove_end,
                 replacement: vec![],
+                replacement_json: None,
+            },
+            Edit {
+                begin: else_start,
+                end: else_kw.end() as usize,
+                replacement: format!("{inverse} {cond}").into_bytes(),
                 replacement_json: None,
             },
         ]

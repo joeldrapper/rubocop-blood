@@ -510,7 +510,10 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
         && call.call_operator_loc().is_none()
         && call.arguments().is_none()
         && call.block().is_none()
-        && call.location().start() < r.location().start())
+        && call.location().start() < r.location().start()
+        // Parser only folds a sign into an unsigned literal: `- -1` stays
+        // `(send (int -1) :-@)`.
+        && r.location().as_slice().first().is_some_and(u8::is_ascii_digit))
     .then_some(r)
 }
 
@@ -542,4 +545,34 @@ fn regopt(out: &mut Vec<u8>, closing: &[u8]) {
     out.extend_from_slice(b" (regopt");
     bytes(out, &opts);
     out.push(b')');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signed_numeric;
+
+    /// Whether the first statement of `src`, a call, folds as a signed literal.
+    fn folds(src: &str) -> bool {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        signed_numeric(&stmt.as_call_node().unwrap()).is_some()
+    }
+
+    #[test]
+    fn folds_a_sign_into_an_unsigned_literal() {
+        assert!(folds("- 1"));
+        assert!(folds("+ 1.5"));
+        assert!(folds("- 2r"));
+    }
+
+    #[test]
+    fn keeps_a_sign_before_a_signed_literal() {
+        // Parser: (send (int -1) :-@), (send (float -1.0) :-@).
+        assert!(!folds("- -1"));
+        assert!(!folds("- -1.0"));
+        assert!(!folds("+ -1"));
+        assert!(!folds("-(1)"));
+    }
 }

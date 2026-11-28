@@ -8,6 +8,11 @@
 //! condition, past whitespace (`srange_semicolon`). `multiline?` is the
 //! `when` node's range, from the keyword to the end of its body (a heredoc
 //! body counts with its opening only).
+//!
+//! The message quotes each condition's `source`, transcoded to UTF-8 as
+//! Parser's buffer is. In a binary (ASCII-8BIT) source upstream's message
+//! keeps non-UTF-8 bytes as they are, which an `Offense` message (a
+//! `String`) cannot: those bytes become U+FFFD (the correction is exact).
 
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
@@ -19,7 +24,7 @@ pub const COP_NAME: &str = "Style/WhenThen";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&WhenThen),
-    notes: "zero offense and autocorrect diffs: spec corpus, real-world corpus (default and own config), generated `when x;` stress corpus (targets 2.7/3.4); no options",
+    notes: "0 diffs incl. -a/-A: spec corpus (2), 5 repos x default/own config (77), generated `when x;` corpus (263 at 3.3/3.4, 255 corrected at 2.7; CRLF, BOM, Latin-1, Shift_JIS); no options. Known diff: a non-ASCII condition in a `# encoding: binary` file (upstream's message keeps raw bytes, ours has U+FFFD)",
 };
 
 pub struct WhenThen;
@@ -47,6 +52,7 @@ impl super::NativeCop for WhenThen {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker {
+            source: file.source,
             src: &file.source.raw,
             offenses: vec![],
         };
@@ -56,6 +62,7 @@ impl super::ConfiguredCop for Configured {
 }
 
 struct Checker<'a> {
+    source: &'a crate::source::SourceFile,
     src: &'a [u8],
     offenses: Vec<Offense>,
 }
@@ -97,8 +104,10 @@ impl Checker<'_> {
         let expression = conditions
             .iter()
             .map(|c| {
+                // `source`: transcoded to UTF-8 as Parser's buffer is.
                 let l = c.location();
-                String::from_utf8_lossy(&self.src[l.start() as usize..l.end() as usize])
+                self.source
+                    .text(l.start() as usize, l.end() as usize)
                     .into_owned()
             })
             .collect::<Vec<_>>()
@@ -135,7 +144,9 @@ mod tests {
 
     fn offenses(src: &str) -> Vec<(usize, usize, String, Vec<u8>)> {
         let parse = ruby_prism::parse(src.as_bytes());
+        let source = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let mut v = Checker {
+            source: &source,
             src: src.as_bytes(),
             offenses: vec![],
         };

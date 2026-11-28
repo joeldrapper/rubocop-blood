@@ -28,6 +28,11 @@
 //!   brace matter, and they need no `nested` of their own. A cop that adds
 //!   to `ignored_literal?` upstream (`MultilineMethodCallBraceLayout`'s
 //!   `single_line_ignoring_receiver?`) skips those nodes itself.
+//! - [`BraceLayout::reaches_heredoc_argument_method_chain`]`(literal,
+//!   nested)`: whether the corrector of that offense reaches
+//!   `correct_heredoc_argument_method_chain`, which raises upstream for a
+//!   parent with no `loc.dot` or one the node is an argument of
+//!   (`MultilineMethodCallBraceLayout` reproduces the error).
 //!
 //! What a cop fills in for a [`Literal`] (all ranges are byte ranges into
 //! `SourceFile::raw`, as Parser's `source_range`s):
@@ -348,6 +353,22 @@ impl<'a, 'f> BraceLayout<'a, 'f> {
             corrector.insert_after(end_pos, end_pos, self.file.source.text(cb, ce).into_owned())?;
         }
         Ok(())
+    }
+
+    /// Whether `MultilineLiteralBraceCorrector#call`, for an offense
+    /// [`Self::check_brace_layout`] reported on `node`, gets as far as
+    /// `correct_heredoc_argument_method_chain` (it moves the closing brace
+    /// to the last element's line). A cop whose upstream corrector raises
+    /// there for some parents reproduces that error with this.
+    pub fn reaches_heredoc_argument_method_chain(
+        &self,
+        node: &Literal<'_>,
+        nested: &[Literal<'_>],
+    ) -> bool {
+        !node.children.is_empty()
+            && !self.closing_brace_on_same_line(node)
+            && !self.new_line_needed_before_closing_brace(node)
+            && !self.nested_closing_bracket_moved_before_comment(node, nested)
     }
 
     /// `new_line_needed_before_closing_brace?(node)`: the last element's

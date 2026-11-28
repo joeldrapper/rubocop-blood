@@ -1,14 +1,12 @@
 //! Helpers shared by native cops: positions as upstream's `Util`,
 //! `RangeHelp` and `Alignment` see them, upstream's `AlignmentCorrector`,
-//! Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`),
-//! `RuboCop::MagicComment` (`magic_comment`) and
+//! Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`) and
 //! the nil-methods list (`nil_methods`).
 
 pub mod alignment_corrector;
 pub mod magic_comment;
 mod nil_methods;
 mod parser_eq;
-pub mod ruby_inspect;
 mod shapes;
 
 pub use nil_methods::{nil_methods, operator_method};
@@ -73,8 +71,9 @@ pub fn line_end_of(src: &[u8], byte: usize) -> usize {
     e
 }
 
-/// The byte offset of the character offset `chars` (the inverse of
-/// `LineIndex::char_offset`, including its past-the-end convention).
+/// The byte where the character at offset `chars` begins (the inverse of
+/// `LineIndex::char_offset`, including its past-the-end convention). Never
+/// a trail byte of a multi-byte character; for a CRLF it is the CR.
 pub fn byte_at_char(src: &SourceFile, chars: usize) -> usize {
     let idx = src.line_index();
     let len = src.raw.len();
@@ -91,6 +90,13 @@ pub fn byte_at_char(src: &SourceFile, chars: usize) -> usize {
         } else {
             hi = mid;
         }
+    }
+    // A trail byte already counts the character it belongs to, so the
+    // smallest byte at `chars` can be the previous character's trail byte:
+    // step over trail bytes (but not over the CR of a CRLF, which is the
+    // line break's first byte).
+    while lo < len && src.raw[lo] != b'\r' && idx.char_offset(lo + 1) == idx.char_offset(lo) {
+        lo += 1;
     }
     lo
 }
@@ -147,5 +153,20 @@ mod tests {
         assert_eq!(display_width("a\u{301}"), 1);
         assert_eq!(display_width("\u{200b}"), 0);
         assert_eq!(display_width("\r"), 0);
+    }
+
+    #[test]
+    fn byte_at_char_is_a_character_boundary() {
+        let src = SourceFile::from_bytes(
+            std::path::PathBuf::from("t.rb"),
+            "aé日b\r\nc".as_bytes().to_vec(),
+        );
+        // a=0, é=1..3, 日=3..6, b=6, CR=7, LF=8, c=9
+        let bytes: Vec<usize> = (0..8).map(|c| byte_at_char(&src, c)).collect();
+        assert_eq!(bytes, vec![0, 1, 3, 6, 7, 9, 10, 11]);
+        for c in 0..7 {
+            let b = byte_at_char(&src, c);
+            assert_eq!(src.line_index().char_offset(b), c);
+        }
     }
 }

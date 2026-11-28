@@ -191,7 +191,8 @@ impl<'pr> Walker<'_, '_, 'pr> {
         let mut path: Vec<&Node<'pr>> = self.stack.iter().collect();
         path.push(node);
         let i = path.len() - 1;
-        let boolean_result = !call.is_safe_navigation() && matches!(name, b"===" | b"!~" | b"match?");
+        let boolean_result =
+            !call.is_safe_navigation() && matches!(name, b"===" | b"!~" | b"match?");
         let correctable = boolean_result || truthiness_only(&path, i);
         let edits = correctable.then(|| {
             let replacement = if parenthesize(&path, i) {
@@ -371,7 +372,12 @@ fn quantifier_len(v: &[u8], p: usize) -> Option<usize> {
 
 /// The length of a valid interval (`{n}`, `{n,}`, `{,m}`, `{n,m}`) at `p`.
 fn interval_len(v: &[u8], p: usize) -> Option<usize> {
-    let digits = |q: usize| v[q.min(v.len())..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let digits = |q: usize| {
+        v[q.min(v.len())..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
     let mut q = p + 1;
     let a = digits(q);
     q += a;
@@ -440,7 +446,10 @@ fn top_level_alternation(rest: &[u8]) -> bool {
                 continue;
             }
             b'(' if rest[i + 1..].starts_with(b"?#") => {
-                i += rest[i..].iter().position(|&b| b == b')').unwrap_or(rest.len() - i);
+                i += rest[i..]
+                    .iter()
+                    .position(|&b| b == b')')
+                    .unwrap_or(rest.len() - i);
             }
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
@@ -488,25 +497,47 @@ fn skip_set(v: &[u8], mut i: usize) -> usize {
 #[derive(Clone, Copy)]
 enum Parent {
     /// `begin` (`last`: the node is its last child).
-    Begin { last: bool },
+    Begin {
+        last: bool,
+    },
     /// `kwbegin`.
-    KwBegin { last: bool },
+    KwBegin {
+        last: bool,
+    },
     /// Types whose `value_used?` is the parent's: `array`, `hash`, `pair`,
     /// `dstr`, `dsym`, `regexp`, `xstr`, `defined?`, ranges, flip-flops,
     /// `when`.
     Through,
-    For { body: bool },
-    If { cond: bool },
-    Case { cond: bool },
-    While { cond: bool, post: bool },
+    For {
+        body: bool,
+    },
+    If {
+        cond: bool,
+    },
+    Case {
+        cond: bool,
+    },
+    While {
+        cond: bool,
+        post: bool,
+    },
     AndOr,
-    Call { bang: bool, csend: bool, receiver: bool, operator: bool },
+    Call {
+        bang: bool,
+        csend: bool,
+        receiver: bool,
+        operator: bool,
+    },
     Other,
 }
 
 fn key<'pr>(n: &Node<'pr>) -> (usize, usize, std::mem::Discriminant<Node<'pr>>) {
     let l = n.location();
-    (l.start() as usize, l.end() as usize, std::mem::discriminant(n))
+    (
+        l.start() as usize,
+        l.end() as usize,
+        std::mem::discriminant(n),
+    )
 }
 
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -515,7 +546,9 @@ fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
 
 fn pure_kwbegin(n: &Node<'_>) -> bool {
     n.as_begin_node().is_some_and(|b| {
-        b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none()
+        b.begin_keyword_loc().is_some()
+            && b.rescue_clause().is_none()
+            && b.ensure_clause().is_none()
     })
 }
 
@@ -528,7 +561,10 @@ fn is_last<'pr>(stmts: impl Iterator<Item = Node<'pr>>, child: &Node<'_>) -> boo
 /// the root.
 fn parser_parent(path: &[&Node<'_>], i: usize) -> Option<(Option<usize>, Parent)> {
     let child = path[i];
-    if child.as_call_node().is_some_and(|c| literal_block(&c).is_some()) {
+    if child
+        .as_call_node()
+        .is_some_and(|c| literal_block(&c).is_some())
+    {
         return Some((None, Parent::Other));
     }
     let mut j = i;
@@ -717,7 +753,12 @@ fn truthiness_only(path: &[&Node<'_>], i: usize) -> bool {
 /// The cop's `parenthesize?` for `path[i]`.
 fn parenthesize(path: &[&Node<'_>], i: usize) -> bool {
     match parser_parent(path, i) {
-        Some((_, Parent::Call { receiver, operator, .. })) => receiver || operator,
+        Some((
+            _,
+            Parent::Call {
+                receiver, operator, ..
+            },
+        )) => receiver || operator,
         _ => false,
     }
 }
@@ -758,7 +799,9 @@ mod tests {
 
     #[test]
     fn parser_values() {
-        let v = |s: &str, a: u8, b: u8| String::from_utf8(parser_regexp_value(s.as_bytes(), a, b)).unwrap();
+        let v = |s: &str, a: u8, b: u8| {
+            String::from_utf8(parser_regexp_value(s.as_bytes(), a, b)).unwrap()
+        };
         assert_eq!(v(r"\Aa\/b\z", b'/', b'/'), r"\Aa/b\z");
         assert_eq!(v(r"\Aa\}b\z", b'{', b'}'), r"\Aa\}b\z");
         assert_eq!(v("\\Aa\\\nb\\z", b'/', b'/'), r"\Aab\z");
