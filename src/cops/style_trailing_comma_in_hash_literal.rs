@@ -94,6 +94,10 @@ impl super::NativeCop for TrailingCommaInHashLiteral {
         }
         Ok(Box::new(Configured { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

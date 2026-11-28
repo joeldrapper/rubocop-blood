@@ -79,6 +79,10 @@ impl super::NativeCop for RedundantFreeze {
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 pub struct Cfg {
