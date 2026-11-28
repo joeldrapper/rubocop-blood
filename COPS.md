@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 106 | 0 | 179 | 109 | 394 |
+| true | 103 | 0 | 179 | 112 | 394 |
 | pending | 150 | 0 | 7 | 6 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
@@ -348,7 +348,7 @@ Default-enabled first, then by cost.
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | bridge |  |
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
-| Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | bridge |  |
+| Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite; `__FILE__` (a Parser `str` of the file path) and escaped extensions (`"a.r\u0062"`) are reported on the last three characters before the node's end, as upstream does |
 | Lint/EmptyFile | true |  | 64 | 0.01% | ported |  |
 | Style/FormatString | true | safe | 61 | 0.01% | bridge |  |
 | Style/RaiseArgs | true | unsafe | 60 | 0.01% | bridge |  |
@@ -439,7 +439,7 @@ Default-enabled first, then by cost.
 | Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A, extra fixtures (ConsiderPunctuation, it/_1/csend receivers); uses the OrderedGemNode mixin from bundler_ordered_gems |
 | Lint/EmptyWhen | true |  | 6 | 0.00% | ported |  |
 | Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
-| Style/StderrPuts | true | safe | 6 | 0.00% | bridge |  |
+| Style/StderrPuts | true | safe | 6 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default and own config), autocorrect -a/-A |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | ported | zero diffs: spec corpus and real-world corpus; path taken from the literal's source 
             minus its first and last character, as upstream |
 | Security/MarshalLoad | true |  | 5 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
@@ -469,7 +469,9 @@ Default-enabled first, then by cost.
             width goes to the bridge. |
 | Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (cbase/scoped constants, casgn targets, files without a gemspec block); `gem_specification` without a block is always truthy upstream |
 | Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
-| Style/Attr | true | safe | 1 | 0.00% | bridge |  |
+| Style/Attr | true | safe | 1 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            edge cases at Ruby 2.7 and 3.4 (numblock/itblock), autocorrect -a/-A 
+            on rails/mastodon/discourse and the spec corpus; no options |
 | Style/Strip | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (own and default config), edge cases (op-assign sends, blocks, block-pass, CRLF); -a/-A autocorrect. No options. |
 | Bundler/GemFilename | true |  | 0 | 0.00% | ported | 0 diffs: corpus (own/default config), extra fixtures (both styles, nested and relative paths); the spec corpus has no fixtures (specs set file paths) |
 | Security/YAMLLoad | true | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A (specs, corpus) |
