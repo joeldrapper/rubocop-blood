@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 158 | 0 | 146 | 90 | 394 |
+| true | 158 | 0 | 145 | 91 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -118,7 +118,7 @@ Default-enabled first, then by cost.
 | Style/RedundantParentheses | true | safe | 960 | 0.18% | ported | 0 diffs incl. edits: spec corpus (11 configs, 208 offenses), 10 real-world runs; 
             ReparsedEquivalence emulated by reparsing with Prism and comparing normalized trees; 
             `(Proc.new)` raises NoMethodError as upstream does |
-| Layout/TrailingWhitespace | true | safe | 933 | 0.17% | ported | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). One diff: `__END__\r\r\n` is a data marker for the native tokens but not for Parser before ruby33, so lines after it are checked upstream at the default target |
+| Layout/TrailingWhitespace | true | safe | 933 | 0.17% | verified | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). `__END__\r\r\n` matches upstream at TargetRubyVersion 2.7 (Parser: not a data marker) and 3.4 (Prism: a data marker) since PR #111 |
 | Style/TrivialAccessors | true | safe | 927 | 0.17% | ported | zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped |
 | Style/RedundantBegin | true | safe | 921 | 0.17% | ported | zero diffs: spec corpus, 5 repos (default + src), LineLength/SpaceInsideParens/
             MultilineMemoization/TargetRuby 2.4 variants, autocorrect -a/-A (repos + rubocop specs); 
