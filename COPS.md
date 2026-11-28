@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 66 | 0 | 193 | 135 | 394 |
 | pending | 124 | 0 | 24 | 15 | 163 |
-| false | 35 | 0 | 13 | 8 | 56 |
+| false | 32 | 0 | 13 | 11 | 56 |
 
 ## All cops
 
@@ -740,9 +740,9 @@ Default-enabled first, then by cost.
 | Layout/ClassStructure | false | unsafe | 0 | 0.00% | bridge |  |
 | Layout/EmptyLineAfterMultilineCondition | false | safe | 0 | 0.00% | bridge |  |
 | Layout/FirstArrayElementLineBreak | false | safe | 0 | 0.00% | bridge |  |
-| Layout/FirstHashElementLineBreak | false | safe | 0 | 0.00% | bridge |  |
-| Layout/FirstMethodArgumentLineBreak | false | safe | 0 | 0.00% | bridge |  |
-| Layout/FirstMethodParameterLineBreak | false | safe | 0 | 0.00% | bridge |  |
+| Layout/FirstHashElementLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos (105; 77 with AllowMultilineFinalElement true), edge cases (braceless kwargs, double splats incl. anonymous **, heredocs, comments, nested hashes, hash patterns, CRLF, BOM, multibyte, tabs) |
+| Layout/FirstMethodArgumentLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (7), 5 repos with AllowMultilineFinalElement false/true and AllowedMethods/IgnoredMethods (970/469/925), edge cases (&., super/super(...), kwargs, kwsplat, &blk, anonymous/forwarded args, heredocs, no parens, comments, index op-assign/targets, match_with_lvasgn, CRLF, BOM, multibyte, tabs) |
+| Layout/FirstMethodParameterLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (6/6), edge cases (def/defs, no parens, endless def, `...`, `**nil`, mlhs, anonymous params, heredoc defaults, comments, CRLF, BOM, tabs, multibyte) false/true (22/20) |
 | Layout/HeredocArgumentClosingParenthesis | false | safe | 0 | 0.00% | bridge |  |
 | Layout/MultilineArrayLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (1036/1018), edge cases (rescue lists, heredocs, %w/%i, bracketless arrays, CRLF, BOM, multibyte, directives) |
 | Layout/MultilineAssignmentLayout | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (8 groups), 5 default repos, both EnforcedStyles and SupportedTypes subsets (incl. array/hash/sclass/case_match, Ruby 3.4 itblock), edge cases (all write nodes, setters, CRLF, BOM, multibyte, heredocs); other SupportedTypes go to the bridge |
