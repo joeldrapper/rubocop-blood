@@ -52,7 +52,7 @@ pub struct CaseIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&CaseIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g13) and all 10 corpus variants (98 offenses); -a/-A difftests 0 diffs.",
+    notes: "0 diffs incl. edits: spec corpus (g01-g13) and all 10 corpus variants (98 offenses); -a difftest 0 correction diffs; -A not yet run.",
 };
 
 impl super::NativeCop for CaseIndentation {
@@ -233,15 +233,16 @@ impl Checker<'_, '_> {
             .iter()
             .all(|&b| b == 0 || is_space(b));
         let mut edits = vec![];
-        if blank && let Some(indentation) = self.replacement(base, base_column) {
-            if !(line_start == kw_start && indentation.is_empty()) {
-                edits.push(Edit {
-                    begin: line_start,
-                    end: kw_start,
-                    replacement: indentation,
-                    replacement_json: None,
-                });
-            }
+        if blank
+            && let Some(indentation) = self.replacement(base, base_column)
+            && !(line_start == kw_start && indentation.is_empty())
+        {
+            edits.push(Edit {
+                begin: line_start,
+                end: kw_start,
+                replacement: indentation,
+                replacement_json: None,
+            });
         }
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -266,8 +267,10 @@ impl Checker<'_, '_> {
         if !lead.iter().all(|&b| is_space(b)) {
             return None;
         }
-        // `source_line[/\A\s*/]`: the base line's leading whitespace.
-        let mut out = lead.to_vec();
+        // `source_line[/\A\s*/]`: the base line's leading whitespace, as
+        // Parser's buffer holds it.
+        let mut out = vec![];
+        src.buffer_bytes(start, base, &mut out);
         out.extend(std::iter::repeat_n(b'\t', self.cfg.width as usize));
         Some(out)
     }
