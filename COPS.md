@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 79 | 0 | 191 | 124 | 394 |
+| true | 77 | 0 | 193 | 124 | 394 |
 | pending | 135 | 0 | 17 | 11 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -229,7 +229,7 @@ Default-enabled first, then by cost.
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
 | Style/MixinGrouping | true | safe | 352 | 0.07% | bridge |  |
-| Style/RegexpLiteral | true | safe | 347 | 0.06% | bridge |  |
+| Style/RegexpLiteral | true | safe | 347 | 0.06% | ported |  |
 | Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | ported | zero diffs: spec corpus (SafeForConstants both ways) and real-world corpus |
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | ported | 0 diffs incl. edits: spec corpus (g01-g02), all corpus variants, rescue/ensure/then edge cases under both parser engines, CRLF/BOM/multibyte |
@@ -244,7 +244,7 @@ Default-enabled first, then by cost.
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | ported | 0 diffs: spec corpus, real-world corpus, autocorrect -a/-A |
 | Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
-| Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
+| Style/RedundantCondition | true | safe | 299 | 0.06% | ported |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |
 | Style/RedundantReturn | true | safe | 283 | 0.05% | ported | zero diffs: spec corpus (both AllowMultipleReturnValues) and real-world corpus |
 | Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
