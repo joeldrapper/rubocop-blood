@@ -54,7 +54,7 @@ pub struct FirstArgumentIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&FirstArgumentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 20 style/config edge variants and all 10 corpus variants (334 offenses); structural `==` in `find_top_level_send` via util::ParserEq",
+    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 23 style/config/`==` edge variants and all 10 corpus variants (334 offenses); -a/-A corpus difftest not run yet; `find_top_level_send` `==` via util::ParserEq",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,8 +390,8 @@ impl<'pr> Checker<'_, '_> {
             return;
         }
         let within_earlier = self.offenses.iter().any(|o| fb >= o.begin && fe <= o.end);
-        let (message, edits) = if within_earlier {
-            (BAD_MSG.to_string(), vec![])
+        let (message, (edits, corrector)) = if within_earlier {
+            (BAD_MSG.to_string(), (vec![], None))
         } else {
             (self.message(d), self.autocorrect(d, delta))
         };
@@ -403,11 +403,20 @@ impl<'pr> Checker<'_, '_> {
             end: fe,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
 
-    fn autocorrect(&self, d: &Dispatch<'pr>, delta: i64) -> Vec<crate::offense::Edit> {
+    /// `autocorrect`: the edits and, for native correction, the corrector.
+    fn autocorrect(
+        &self,
+        d: &Dispatch<'pr>,
+        delta: i64,
+    ) -> (
+        Vec<crate::offense::Edit>,
+        Option<crate::corrector::Corrector>,
+    ) {
         let (b, e) = if self.should_correct_entire_chain(d, delta) {
             (d.top.begin, d.top.end)
         } else if self.hash_elements_aligned_by_argument_alignment(d) {
@@ -416,15 +425,13 @@ impl<'pr> Checker<'_, '_> {
         } else {
             range(&d.args[0])
         };
-        alignment_corrector::correct(
-            &self.file.source.raw,
-            &self.strings,
-            b,
-            e,
-            delta,
-            false,
-            self.cfg.indentation,
-        )
+        let src = &self.file.source.raw;
+        let ind = self.cfg.indentation;
+        let edits = alignment_corrector::correct(src, &self.strings, b, e, delta, false, ind);
+        let corrector = alignment_corrector::corrector(src, |c| {
+            alignment_corrector::correct_into(c, src, &self.strings, b, e, delta, false, ind)
+        });
+        (edits, corrector)
     }
 
     fn should_correct_entire_chain(&self, d: &Dispatch<'pr>, delta: i64) -> bool {
