@@ -255,7 +255,16 @@ fn env_index(node: &Node<'_>) -> bool {
     })
 }
 
+/// `Node#assignment?`: the `ASSIGNMENTS` types, plus send and csend nodes
+/// whose `setter_method?` holds (rubocop-ast aliases `assignment?` to it in
+/// `MethodDispatchNode`). That is `loc?(:operator)`, which Parser sets only for
+/// attribute and index writes such as `a.b = x`, `a&.b = x` and `a[0] = x`;
+/// Prism records the same `=` as the call's `equal_loc`. Explicit forms like
+/// `a.[]=(0, x)` or `a.send(:b=, x)` have no operator and are not assignments.
 fn is_assignment(node: &Node<'_>) -> bool {
+    if let Some(call) = node.as_call_node() {
+        return call.equal_loc().is_some();
+    }
     matches!(
         node,
         Node::LocalVariableWriteNode { .. }
@@ -885,6 +894,31 @@ mod tests {
         assert!(run("X = a.size { }", c).is_empty());
         assert_eq!(run("X = a || b", c)[0].1, "X = (a || b).freeze");
         assert_eq!(run("X = a ? b : c", c)[0].1, "X = (a ? b : c).freeze");
+    }
+
+    #[test]
+    fn setter_sends_are_assignments() {
+        let c = cfg(true, 3.3);
+        for src in [
+            "X = object.value = []",
+            "Y = object[0] = []",
+            "Z = object&.value = []",
+            "V = a.b += []",
+            "X = a::b = []",
+            "X = a[] = []",
+            "X = a&.b ||= []",
+        ] {
+            assert!(run(src, c).is_empty(), "{src}");
+        }
+        assert_eq!(
+            run("W = (object.value = [])", c)[0].1,
+            "W = (object.value = []).freeze"
+        );
+        assert_eq!(run("X = a.[]=(0, [])", c)[0].1, "X = a.[]=(0, []).freeze");
+        assert_eq!(
+            run("X = a.send(:b=, [])", c)[0].1,
+            "X = a.send(:b=, []).freeze"
+        );
     }
 
     #[test]
