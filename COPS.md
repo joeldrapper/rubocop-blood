@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 99 | 0 | 182 | 113 | 394 |
-| pending | 150 | 0 | 7 | 6 | 163 |
+| true | 98 | 0 | 182 | 114 | 394 |
+| pending | 150 | 0 | 6 | 7 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
 ## All cops
@@ -192,7 +192,7 @@ Default-enabled first, then by cost.
 | Style/NumericLiteralPrefix | true | safe | 431 | 0.08% | verified | 0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, 
             whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs |
 | Style/AccessorGrouping | true | safe | 427 | 0.08% | bridge |  |
-| Layout/MultilineHashBraceLayout | true | safe | 422 | 0.08% | bridge |  |
+| Layout/MultilineHashBraceLayout | true | safe | 422 | 0.08% | verified | 0 diffs incl. -a/-A corrections: spec corpus (22 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 3 repos (up to 24,972 offenses), edge cases (CRLF, BOM, tabs, heredocs, double splats, comments, nested, &., clobbering) |
 | Style/Next | true | safe | 419 | 0.08% | bridge |  |
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
 | Style/For | true | unsafe | 407 | 0.08% | ported | 0 diffs: spec corpus (5 configs), 9 real-world runs, for-style copies of rails/mastodon/sinatra (Ruby 2.6/3.4, 3.5k offenses), each-style on upstream-generated `for` loops, scratch configs (each/for, Ruby 2.6/2.7/3.3/3.4, parser engines, CRLF, Latin-1, multibyte, heredocs, numbered/it blocks, leaked-variable scopes) |
@@ -501,7 +501,7 @@ Default-enabled first, then by cost.
 | Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | bridge |  |
-| Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) on Ruby 3.3/3.4; 1 diff on Ruby <= 3.1: Parser reads a first `_1 [0]` as a call |
+| Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) and numbered-param shapes on Ruby 2.7/3.0/3.1/3.3/3.4 |
 | Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | bridge |  |
 | Lint/AmbiguousOperatorPrecedence | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/AmbiguousRange | pending | unsafe | 0 | 0.00% | bridge |  |
