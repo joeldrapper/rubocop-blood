@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 66 | 0 | 193 | 135 | 394 |
 | pending | 124 | 0 | 24 | 15 | 163 |
-| false | 36 | 0 | 13 | 7 | 56 |
+| false | 35 | 0 | 13 | 8 | 56 |
 
 ## All cops
 
@@ -749,7 +749,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineHashKeyLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (6), 5 repos (143) and AllowMultilineFinalElement true, edge cases (bare kwargs, double-splats incl. anonymous **, heredocs, nested hashes, CRLF, BOM, multibyte, tabs, directives) |
 | Layout/MultilineMethodArgumentLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (23), 5 repos with AllowMultilineFinalElement false/true (2962/2456), edge cases (keyword hash, block-pass, &., index op-assign, []=, heredocs, anonymous/forwarded args, CRLF, BOM, multibyte, tabs, directives) |
 | Layout/MultilineMethodParameterLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (14), 5 repos with AllowMultilineFinalElement false/true (64/59), edge cases (def/defs, `...`, `**nil`, mlhs, anonymous params, endless def, heredocs, CRLF, BOM, tabs, multibyte, directives) |
-| Layout/RedundantLineBreak | false | safe | 0 | 0.00% | bridge |  |
+| Layout/RedundantLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (67 offenses), 5 default repos (28,187 offenses), InspectBlocks/LineLength Max/disabled/SingleLineBlockChain/tab width variants, edge cases (CRLF, BOM, encodings, heredocs, __LINE__); reparsed equivalence on Prism trees |
 | Layout/SingleLineBlockChain | false | safe | 0 | 0.00% | verified | 0 diffs (cop enabled via --only / -c): spec corpus (6 offenses), 5 default repos (8503), 2 config variants incl. AutoCorrect: false, edge cases (&., numbered/it blocks, lambdas, super, .(), op-assign/masgn targets, heredocs, CRLF, BOM, tabs, multibyte); -a/-A acdiff 0 diffs |
 | Lint/ConstantResolution | false |  | 0 | 0.00% | bridge |  |
 | Lint/HeredocMethodCallPosition | false | safe | 0 | 0.00% | verified | 0 diffs (offenses and -a/-A corrections) on the rubocop spec corpus, 
