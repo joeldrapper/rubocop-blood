@@ -128,23 +128,6 @@ fn strip_pipe(value: &[u8], utf8: bool) -> Strip {
     }
 }
 
-/// Whether a string opening (`"`, `%Q(`, `<<~X`...) unescapes like a
-/// double-quoted string.
-fn interpolating(opening: &[u8]) -> bool {
-    match opening {
-        [b'\'', ..] => false,
-        [b'%', b'q' | b'w' | b'i', ..] => false,
-        [b'<', b'<', rest @ ..] => {
-            let rest = match rest {
-                [b'~' | b'-', r @ ..] => r,
-                r => r,
-            };
-            !rest.starts_with(b"'")
-        }
-        _ => true,
-    }
-}
-
 /// A valid UTF-8 stand-in for one transcoded literal non-ASCII character
 /// (in a literal without escapes).
 const PLACEHOLDER: &[u8] = "\u{e9}".as_bytes();
@@ -165,11 +148,13 @@ fn placeholder_literals(value: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parser's value of an interpolating literal in a transcoded file: its
-/// transcoded (UTF-8) source, delimiters and all, unescaped by Prism, so
-/// literal characters are valid UTF-8 and escaped bytes stay as they are.
+/// Parser's view of a string literal in a transcoded file: whether it is a
+/// `dstr` and its value, from its transcoded (UTF-8) source, delimiters and
+/// all, re-parsed by Prism. Literal characters are then valid UTF-8, escaped
+/// bytes stay as they are, and a multibyte character's ASCII-valued trail
+/// byte (Shift_JIS `ソ` is 0x83 0x5C) is never read as a backslash.
 /// `None` if the rebuilt literal does not parse back to one string.
-fn transcoded_value(opening: &[u8], text: &[u8], closing: &[u8]) -> Option<Vec<u8>> {
+fn transcoded_literal(opening: &[u8], text: &[u8], closing: &[u8]) -> Option<(bool, Vec<u8>)> {
     let mut src = Vec::with_capacity(opening.len() + text.len() + closing.len() + 1);
     src.extend_from_slice(opening);
     if opening.starts_with(b"<<") {
@@ -184,7 +169,8 @@ fn transcoded_value(opening: &[u8], text: &[u8], closing: &[u8]) -> Option<Vec<u
     if body.next().is_some() {
         return None;
     }
-    Some(first.as_string_node()?.unescaped().to_vec())
+    let value = first.as_string_node()?.unescaped().to_vec();
+    Some((parser_sexp(&src, &first).starts_with(b"(dstr"), value))
 }
 
 impl Walker<'_, '_> {
@@ -206,49 +192,48 @@ impl Walker<'_, '_> {
         }
         if let Some(arg) = &first_arg
             && let Some(s) = arg.as_string_node()
-            && !parser_sexp(&self.file.source.raw, arg).starts_with(b"(dstr")
         {
-            // Parser's value is Prism's (in UTF-8) unless literal non-ASCII
-            // characters were transcoded: those become valid UTF-8, while
-            // bytes from escapes stay as they are.
             let content = s.content_loc().as_slice();
-            let transcoded;
-            let value = if self.transcoded && !content.is_ascii() {
-                let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
-                if interpolating(opening) {
-                    // Scan the transcoded (UTF-8) text, so that a multibyte
-                    // character's ASCII-valued trail byte (Shift_JIS `ソ` is
-                    // 0x83 0x5C) is never read as a backslash.
+            let transcoded = self.transcoded && !content.is_ascii();
+            let reparsed = transcoded
+                .then(|| {
                     let loc = s.content_loc();
                     let text = self
                         .file
                         .source
                         .text(loc.start() as usize, loc.end() as usize);
+                    let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
                     let closing = s.closing_loc().map(|l| l.as_slice()).unwrap_or(b"");
-                    transcoded = transcoded_value(opening, text.as_bytes(), closing)
-                        .unwrap_or_else(|| placeholder_literals(s.unescaped()));
-                    &transcoded[..]
-                } else {
-                    // Only `\\` and `\'` escapes: every byte is literal.
-                    transcoded = placeholder_literals(s.unescaped());
-                    &transcoded[..]
-                }
-            } else {
-                s.unescaped()
+                    transcoded_literal(opening, text.as_bytes(), closing)
+                })
+                .flatten();
+            let (dstr, value) = match reparsed {
+                Some((dstr, value)) => (dstr, std::borrow::Cow::Owned(value)),
+                None => (
+                    parser_sexp(&self.file.source.raw, arg).starts_with(b"(dstr"),
+                    if transcoded {
+                        std::borrow::Cow::Owned(placeholder_literals(s.unescaped()))
+                    } else {
+                        std::borrow::Cow::Borrowed(s.unescaped())
+                    },
+                ),
             };
-            match strip_pipe(value, !self.binary) {
-                Strip::Pipe => return,
-                Strip::Other => {}
-                Strip::Raises(class) => {
-                    let (line, column) = self.file.source.line_index().line_col(range.0);
-                    self.file.cop_error(super::CopError {
-                        cop: COP_NAME,
-                        line: Some(line as u64),
-                        column: Some(column as u64),
-                        class: class.into(),
-                        message: "invalid byte sequence in UTF-8".into(),
-                    });
-                    return;
+            // A multi-line literal is a Parser `dstr`, which is never skipped.
+            if !dstr {
+                match strip_pipe(&value, !self.binary) {
+                    Strip::Pipe => return,
+                    Strip::Other => {}
+                    Strip::Raises(class) => {
+                        let (line, column) = self.file.source.line_index().line_col(range.0);
+                        self.file.cop_error(super::CopError {
+                            cop: COP_NAME,
+                            line: Some(line as u64),
+                            column: Some(column as u64),
+                            class: class.into(),
+                            message: "invalid byte sequence in UTF-8".into(),
+                        });
+                        return;
+                    }
                 }
             }
         }
