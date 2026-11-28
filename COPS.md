@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 96 | 0 | 184 | 114 | 394 |
+| true | 95 | 0 | 184 | 115 | 394 |
 | pending | 137 | 0 | 15 | 11 | 163 |
 | false | 43 | 0 | 6 | 7 | 56 |
 
@@ -427,7 +427,8 @@ Default-enabled first, then by cost.
             parser_whitequark and parser_prism (Ruby's Float() digit truncation reproduced, 
             fuzzed against Ruby 3.3). No options, no autocorrect. |
 | Lint/RescueType | true | safe | 11 | 0.00% | bridge |  |
-| Lint/SendWithMixinArgument | true | safe | 11 | 0.00% | bridge |  |
+| Lint/SendWithMixinArgument | true | safe | 11 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A 
+            (repos, specs), statement? edge cases; no options |
 | Style/ColonMethodDefinition | true | safe | 11 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), adversarial -a/-A |
 | Gemspec/DuplicatedAssignment | true |  | 11 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), harness spec suite, extra fixtures (separate/identical/nested spec blocks, masgn targets, `[]=`, heredoc/multi-line values, key literals, `_1`/`it` per target Ruby) |
 | Style/GlobalVars | true |  | 10 | 0.00% | verified | 0 diffs: spec corpus, corpus (own and default config), AllowedVariables as strings, symbols and nil (bridged), edge cases (op/or/and-assign, mlhs, rescue/for targets, interpolation, pin, alias) |
