@@ -223,6 +223,12 @@ impl Checker<'_, '_> {
             if &self.src[cb..ce] == unescaped {
                 return source.text(cb, ce).into_owned().into_bytes();
             }
+            // A `\u` escape makes the literal UTF-8 (Ruby rejects mixing it
+            // with non-ASCII source characters), and Prism already gives its
+            // value in UTF-8; otherwise the bytes are in the source encoding.
+            if has_unicode_escape(&self.src[cb..ce]) {
+                return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+            }
             return source.decode_bytes(unescaped).into_owned().into_bytes();
         }
         unescaped.to_vec()
@@ -892,4 +898,20 @@ fn special_global_name(rest: &[u8]) -> bool {
         return rest.len() == 1;
     }
     first.is_ascii_digit() && rest.iter().all(u8::is_ascii_digit)
+}
+
+/// Whether literal source contains an unescaped `\u` escape.
+fn has_unicode_escape(src: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < src.len() {
+        if src[i] == b'\\' {
+            if src[i + 1] == b'u' {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
