@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 69 | 0 | 193 | 132 | 394 |
-| pending | 130 | 0 | 20 | 13 | 163 |
+| pending | 129 | 0 | 21 | 13 | 163 |
 | false | 38 | 0 | 11 | 7 | 56 |
 
 ## All cops
@@ -638,7 +638,9 @@ Default-enabled first, then by cost.
 | Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/EndlessMethod | pending | safe | 0 | 0.00% | bridge |  |
 | Style/EnvHome | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | bridge |  |
+| Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, 
+            flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's 
+            tokenization of `\A literal \z` reproduced |
 | Style/FetchEnvVar | pending | safe | 0 | 0.00% | bridge |  |
 | Style/FileEmpty | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/FileNull | pending | unsafe | 0 | 0.00% | bridge |  |
