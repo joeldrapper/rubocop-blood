@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 112 | 0 | 178 | 104 | 394 |
+| true | 110 | 0 | 178 | 106 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 47 | 0 | 3 | 6 | 56 |
 
@@ -207,7 +207,9 @@ Default-enabled first, then by cost.
 | Style/Proc | true | safe | 373 | 0.07% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/OptionalArguments | true |  | 372 | 0.07% | ported | 0 diffs: spec corpus, corpus (default and own configs), edge cases (rest, mlhs, kwargs, singleton defs, CRLF, multibyte) |
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
-| Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
+| Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | verified | 0 diffs: spec corpus, src/default corpus repos, edge-case files 
+            (Emacs/Vim/simple formats, =begin, __END__, CRLF, BOM, target 2.7 and 3.4); 
+            autocorrect -a/-A native, 0 diffs |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | ported | A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`. |
 | Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
@@ -374,7 +376,10 @@ Default-enabled first, then by cost.
 | Style/RandomWithOffset | true | safe | 34 | 0.01% | ported | 0 diffs: spec corpus, corpus; autocorrect native |
 | Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config (cop has no options), edge cases (numblock/itblock by target Ruby 3.3/3.4, lambda/define_method, shadow args, **nil, blocks in receivers) |
 | Style/StabbyLambdaParentheses | true | safe | 32 | 0.01% | ported | 0 diffs: spec corpus, real-world corpus (both styles), adversarial inputs (comments/blank padding, braced vs brace-less hashes, blocks in defaults, mlhs, block locals, multiline, CRLF, multibyte); native -a/-A |
-| Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | bridge |  |
+| Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, default repos at 
+            TargetRubyVersion 2.7 and 2.6 (max_ruby 2.7), block/numblock/itblock and 
+            &method(:require) fixtures at 2.0/2.6/2.7/3.0/3.4; -a/-A difftest on repos 
+            and specs; upstream NoMethodError for Dir.glob(&method(:require)) reproduced. |
 | Lint/IdentityComparison | true | safe | 30 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config, edge-case stress file 
             (receiverless object_id with and without disable directives, &., blocks, 
             nested, heredocs); difftest -a/-A on rails/mastodon/discourse and -A on specs |
