@@ -40,11 +40,13 @@
 //! lexer only knows `_1` is a local once the parser has declared it, which
 //! happens when an earlier `_1` of the same block (or an enclosing block)
 //! was reduced as a variable (never before Ruby 2.7). An undeclared `_1`
-//! followed by an ambiguous operator is a command call there,
+//! followed by whitespace and an ambiguous operator is a command call there,
 //! `(send nil :_1 (int -1))`, where Prism has the binary `_1 - 1`. Those
-//! `_N` are renamed to a same-length method name (`à`) and the file is
-//! reparsed, so the candidates (and the call's end, for the correction)
-//! come from Parser's shape.
+//! `_N` are renamed to a same-length ASCII method name that the file does
+//! not contain, and the file is reparsed, so the candidates (and the call's
+//! end, for the correction) come from Parser's shape. An undeclared `_1`
+//! followed by whitespace and another command argument start (`[`, `::`, a
+//! `%`/`/` literal, a heredoc) is a command call too: it declares nothing.
 
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
@@ -254,9 +256,79 @@ fn numparam(name: &[u8]) -> Option<usize> {
     }
 }
 
+/// Parser's `w_space+` from `at`: spaces, tabs, `\v`, `\f`, `\r` and
+/// backslash-newlines. Returns the end of the run.
+fn skip_w_space(src: &[u8], mut at: usize) -> usize {
+    loop {
+        match src.get(at..) {
+            Some([b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r', ..]) => at += 1,
+            Some([b'\\', b'\n', ..]) => at += 2,
+            Some([b'\\', b'\r', b'\n', ..]) => at += 3,
+            _ => return at,
+        }
+    }
+}
+
+/// How Parser's lexer (in `expr_arg`, after an identifier that is not a
+/// local) reads what follows `_N` ending at `end`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Whitespace and an operator it warns about: a command call.
+    Prefix,
+    /// Whitespace and another start of a command argument: `[` (`tLBRACK`),
+    /// `::` (`tCOLON3`), `%`/`/` not followed by a space or `=` (a literal),
+    /// `<<` starting a heredoc.
+    Command,
+    /// Anything else: the parser reduces `_N` as a variable.
+    Variable,
+}
+
+fn after_numparam(src: &[u8], end: usize) -> After {
+    let begin = skip_w_space(src, end);
+    if begin == end {
+        return After::Variable;
+    }
+    let rest = &src[begin..];
+    let op = match rest {
+        [b'*', b'*', ..] => Some("**"),
+        [b'*', ..] => Some("*"),
+        [b'&', ..] => Some("&"),
+        [b'-', ..] => Some("-"),
+        [b'+', ..] => Some("+"),
+        _ => None,
+    };
+    if let Some(op) = op {
+        return if parser_warns(src, end, begin, op) {
+            After::Prefix
+        } else {
+            After::Variable
+        };
+    }
+    let command = match rest {
+        [b'[', ..] | [b':', b':', ..] => true,
+        [b'%' | b'/', c, ..] => {
+            !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c' | b'=')
+        }
+        [b'<', b'<', tail @ ..] => {
+            let tail = match tail {
+                [b'~' | b'-', t @ ..] => t,
+                t => t,
+            };
+            matches!(tail, [c, ..] if c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80
+                || matches!(c, b'"' | b'\'' | b'`'))
+        }
+        _ => false,
+    };
+    if command {
+        After::Command
+    } else {
+        After::Variable
+    }
+}
+
 /// Finds the `_N` that Parser's lexer (before Ruby 3.2) reads as a method
-/// name taking command arguments: an undeclared `_N` that Prism has as the
-/// receiver of a binary operator Parser's lexer reads as a prefix.
+/// name taking command arguments, by what follows each ([`after_numparam`])
+/// and whether the parser has declared it by then.
 ///
 /// Prism's visiting order is not the source order (`a if _1` visits the
 /// condition first), so the occurrences are collected with their scopes
@@ -275,8 +347,7 @@ struct Occurrence {
     /// The block scopes it sees, innermost first (empty outside a block):
     /// up to the nearest `def`/`class`/`module`/program scope.
     chain: Vec<usize>,
-    /// Followed by an operator Parser's lexer reads as a prefix.
-    candidate: bool,
+    after: After,
 }
 
 impl NumparamScan<'_> {
@@ -287,7 +358,8 @@ impl NumparamScan<'_> {
         self.scopes.pop();
     }
 
-    fn occurrence(&mut self, begin: usize, index: usize, candidate: bool) {
+    fn occurrence(&mut self, begin: usize, end: usize, name: &[u8]) {
+        let Some(index) = numparam(name) else { return };
         let chain = self
             .scopes
             .iter()
@@ -299,13 +371,14 @@ impl NumparamScan<'_> {
             begin,
             index,
             chain,
-            candidate,
+            after: after_numparam(self.src, end),
         });
     }
 
-    /// The starts of the `_N` that are command calls. A `_N` read (not a
-    /// command) inside a block declares it there (`try_declare_numparam`,
-    /// from Ruby 2.7), for the rest of that block and the blocks in it.
+    /// The starts of the `_N` that are command calls with an ambiguous
+    /// first argument. Any other `_N` that is not a command call, inside a
+    /// block, declares it there (`try_declare_numparam`, from Ruby 2.7) for
+    /// the rest of that block and the blocks in it.
     fn commands(mut self, numparams: bool) -> Vec<usize> {
         self.occurrences.sort_by_key(|o| o.begin);
         let mut declared: Vec<(usize, usize)> = vec![];
@@ -314,10 +387,14 @@ impl NumparamScan<'_> {
             let seen = declared
                 .iter()
                 .any(|(i, scope)| *i == o.index && o.chain.contains(scope));
-            if o.candidate && !seen {
-                out.push(o.begin);
-            } else if numparams && let Some(scope) = o.chain.first() {
-                declared.push((o.index, *scope));
+            match o.after {
+                After::Prefix if !seen => out.push(o.begin),
+                After::Command if !seen => {}
+                _ => {
+                    if numparams && let Some(scope) = o.chain.first() {
+                        declared.push((o.index, *scope));
+                    }
+                }
             }
         }
         out
@@ -326,44 +403,25 @@ impl NumparamScan<'_> {
 
 impl<'pr> Visit<'pr> for NumparamScan<'_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let receiver = node
-            .receiver()
-            .filter(|_| node.opening_loc().is_none() && node.call_operator_loc().is_none());
-        let found = receiver.as_ref().and_then(|r| {
-            let name = if let Some(l) = r.as_local_variable_read_node() {
-                l.name().as_slice()
-            } else {
-                let c = r.as_call_node().filter(|c| c.is_variable_call())?;
-                c.name().as_slice()
-            };
-            let index = numparam(name)?;
-            let m = node.message_loc()?;
-            let op = std::str::from_utf8(m.as_slice()).ok()?;
-            let candidate = matches!(op, "-" | "+" | "*" | "&" | "**")
-                && parser_warns(
-                    self.src,
-                    r.location().end() as usize,
-                    m.start() as usize,
-                    op,
-                );
-            candidate.then_some((r.location().start() as usize, index))
-        });
-        let Some((begin, index)) = found else {
-            return ruby_prism::visit_call_node(self, node);
-        };
-        self.occurrence(begin, index, true);
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
+        // Outside a block, `_1` is a method call for Prism as well.
+        if node.is_variable_call() {
+            let loc = node.location();
+            self.occurrence(
+                loc.start() as usize,
+                loc.end() as usize,
+                node.name().as_slice(),
+            );
         }
-        if let Some(b) = node.block() {
-            self.visit(&b);
-        }
+        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
-        if let Some(i) = numparam(node.name().as_slice()) {
-            self.occurrence(node.location().start() as usize, i, false);
-        }
+        let loc = node.location();
+        self.occurrence(
+            loc.start() as usize,
+            loc.end() as usize,
+            node.name().as_slice(),
+        );
     }
 
     fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
@@ -471,12 +529,21 @@ impl super::ConfiguredCop for Cfg {
         if commands.is_empty() {
             c.visit(&file.parse.node());
         } else {
-            let mut renamed = src.to_vec();
-            for &p in &commands {
-                renamed[p..p + 2].copy_from_slice("à".as_bytes());
-            }
-            let reparse = ruby_prism::parse(&renamed);
-            if reparse.errors().next().is_none() {
+            // A two-letter name the file does not contain (so no local of
+            // that name), in ASCII (so valid in any source encoding).
+            let name = (b'a'..=b'z')
+                .flat_map(|a| (b'a'..=b'z').map(move |b| [a, b]))
+                .filter(|n| !matches!(n, b"do" | b"if" | b"in" | b"or"))
+                .find(|n| !src.windows(2).any(|w| w == n));
+            let reparse = name.map(|name| {
+                let mut renamed = src.to_vec();
+                for &p in &commands {
+                    renamed[p..p + 2].copy_from_slice(&name);
+                }
+                renamed
+            });
+            let reparse = reparse.as_deref().map(ruby_prism::parse);
+            if let Some(reparse) = reparse.as_ref().filter(|r| r.errors().next().is_none()) {
                 c.visit(&reparse.node());
             } else {
                 c.visit(&file.parse.node());
