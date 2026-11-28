@@ -1,5 +1,6 @@
 //! Mixins shared by native cops (upstream `RuboCop::Cop::<Mixin>`).
 
+pub mod alignment;
 pub mod allowed_identifiers;
 pub mod allowed_methods;
 pub mod code_length;

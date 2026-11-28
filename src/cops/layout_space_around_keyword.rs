@@ -35,7 +35,8 @@
 //! only the first offense per range (`Cop::Base#add_offense`), so a keyword
 //! missing both spaces reports only the space before.
 
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::Corrector;
+use crate::offense::{Offense, Severity};
 use ruby_prism::{Location, Node, Visit};
 use std::collections::HashSet;
 use std::mem::Discriminant;
@@ -82,6 +83,10 @@ impl super::NativeCop for SpaceAroundKeyword {
             ruby30: config.target_ruby_version() >= 3.0,
             brace_no_space,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -341,27 +346,29 @@ impl<'pr> Checker<'_, 'pr> {
             return;
         }
         let source = self.file.text(begin, end);
-        let (message, at) = if before {
-            (
-                format!("Space before keyword `{source}` is missing."),
-                begin,
-            )
+        let message = if before {
+            format!("Space before keyword `{source}` is missing.")
         } else {
-            (format!("Space after keyword `{source}` is missing."), end)
+            format!("Space after keyword `{source}` is missing.")
         };
-        self.offenses.push(super::util::offense(
+        // `corrector.insert_before(range, ' ')` / `insert_after(range, ' ')`.
+        let mut corrector = Corrector::new(self.file.raw.len());
+        let inserted = if before {
+            corrector.insert_before(begin, end, b" ".to_vec())
+        } else {
+            corrector.insert_after(begin, end, b" ".to_vec())
+        };
+        debug_assert!(inserted.is_ok());
+        let mut offense = super::util::offense(
             COP_NAME,
             Severity::Convention,
             message,
             begin,
             end,
-            Some(vec![Edit {
-                begin: at,
-                end: at,
-                replacement: b" ".to_vec(),
-                replacement_json: None,
-            }]),
-        ));
+            Some(vec![]),
+        );
+        offense.corrector = Some(corrector);
+        self.offenses.push(offense);
     }
 
     /// `check_keyword`. `brace_after` is the start of the `{` of the block
