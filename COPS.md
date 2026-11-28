@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 131 | 0 | 162 | 101 | 394 |
+| true | 123 | 0 | 169 | 102 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 49 | 0 | 3 | 4 | 56 |
 
@@ -229,7 +229,7 @@ Default-enabled first, then by cost.
             AllowedParentClasses. No project index (no rubydex). |
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | ported | 0 diffs: spec corpus, real-world corpus, autocorrect -a/-A |
 | Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
-| Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | bridge |  |
+| Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |
 | Style/RedundantReturn | true | safe | 283 | 0.05% | ported | zero diffs: spec corpus (both AllowMultipleReturnValues) and real-world corpus |
@@ -267,9 +267,14 @@ Default-enabled first, then by cost.
             (`a.b = 1` -> `(a.b=(1))`) and the `defined? a && b` correction reproduced |
 | Style/NegatedUnless | true | safe | 164 | 0.03% | ported | zero diffs: spec corpus, real-world corpus, autocorrect -a/-A; 
             reproduces upstream's NoMethodError on a `()` nested in the condition's parentheses |
-| Lint/DeprecatedOpenSSLConstant | true | safe | 162 | 0.03% | bridge |  |
+| Lint/DeprecatedOpenSSLConstant | true | safe | 162 | 0.03% | ported | upstream NoMethodErrors reproduced as cop errors; Rust Unicode case mapping |
 | Style/CaseLikeIf | true | unsafe | 162 | 0.03% | bridge |  |
-| Style/ParallelAssignment | true | safe | 155 | 0.03% | bridge |  |
+| Style/ParallelAssignment | true | safe | 155 | 0.03% | verified | zero diffs: spec corpus, 5 repos (default + src), IndentationWidth variants 
+            (Layout/IndentationWidth Width, cop IndentationWidth), TargetRubyVersion 2.6, 
+            adversarial set at Ruby 2.6/2.7/3.4; autocorrect -a/-A on rails, mastodon, 
+            discourse and the spec corpus; ISO-8859-1/Shift_JIS fixtures (LF, CRLF) and 
+            %i/%I control/C1/U+200B/U+FEFF elements, -a/-A byte-identical under US-ASCII 
+            and UTF-8 locales; Symbol#inspect swept over every scalar value |
 | Style/VariableInterpolation | true | safe | 154 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A |
 | Lint/ToJSON | true | safe | 153 | 0.03% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases |
 | Style/RescueModifier | true | safe | 152 | 0.03% | bridge |  |
@@ -339,7 +344,7 @@ Default-enabled first, then by cost.
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
 | Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | bridge |  |
-| Lint/EmptyFile | true |  | 64 | 0.01% | bridge |  |
+| Lint/EmptyFile | true |  | 64 | 0.01% | ported |  |
 | Style/FormatString | true | safe | 61 | 0.01% | bridge |  |
 | Style/RaiseArgs | true | unsafe | 60 | 0.01% | bridge |  |
 | Lint/ShadowedException | true |  | 57 | 0.01% | verified | 0 diffs: spec corpus (12 offenses), 5 repos own and default config (22; mastodon's own 
@@ -381,7 +386,7 @@ Default-enabled first, then by cost.
 | Style/EvenOdd | true | safe | 28 | 0.01% | bridge |  |
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
-| Lint/DuplicateRescueException | true |  | 24 | 0.00% | bridge |  |
+| Lint/DuplicateRescueException | true |  | 24 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser exception equality via util::ParserEq |
 | Style/MultilineMemoization | true | safe | 23 | 0.00% | ported | zero diffs incl. edits: spec corpus (both styles, IndentationWidth) and real-world corpus |
 | Lint/RescueException | true |  | 23 | 0.00% | bridge |  |
 | Lint/SuppressedException | true |  | 22 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge |
@@ -416,7 +421,7 @@ Default-enabled first, then by cost.
 | Style/GlobalVars | true |  | 10 | 0.00% | verified | 0 diffs: spec corpus, corpus (own and default config), AllowedVariables as strings, symbols and nil (bridged), edge cases (op/or/and-assign, mlhs, rescue/for targets, interpolation, pin, alias) |
 | Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | verified | 0 diffs: upstream spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), 
             CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
-| Lint/EmptyEnsure | true | safe | 10 | 0.00% | bridge |  |
+| Lint/EmptyEnsure | true | safe | 10 | 0.00% | ported |  |
 | Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options |
 | Lint/MultipleComparison | true | safe | 9 | 0.00% | bridge |  |
 | Style/EvalWithLocation | true | safe | 7 | 0.00% | bridge |  |
@@ -424,7 +429,7 @@ Default-enabled first, then by cost.
 | Style/ArrayJoin | true | safe | 6 | 0.00% | ported | zero diffs: spec corpus and real-world corpus; corrections run in the bridge |
 | Style/WhileUntilModifier | true | safe | 6 | 0.00% | bridge |  |
 | Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A, extra fixtures (ConsiderPunctuation, it/_1/csend receivers); uses the OrderedGemNode mixin from bundler_ordered_gems |
-| Lint/EmptyWhen | true |  | 6 | 0.00% | bridge |  |
+| Lint/EmptyWhen | true |  | 6 | 0.00% | ported |  |
 | Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
 | Style/StderrPuts | true | safe | 6 | 0.00% | bridge |  |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | ported | zero diffs: spec corpus and real-world corpus; path taken from the literal's source 
@@ -449,7 +454,7 @@ Default-enabled first, then by cost.
 | Gemspec/RequiredRubyVersion | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Bundler/DuplicatedGroup | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, binding/zsuper references, pattern variables, post-condition and modifier loops, CRLF, multibyte, IndentationWidth), -a/-A |
-| Lint/EachWithObjectArgument | true |  | 1 | 0.00% | bridge |  |
+| Lint/EachWithObjectArgument | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/Loop | true | unsafe | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
             `IndentationWidth`/`Layout/IndentationWidth: Width` variants; 
             difftest -a/-A (repos) and -A (specs). A non-integer or negative 
