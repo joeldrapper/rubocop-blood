@@ -184,7 +184,8 @@ impl super::ConfiguredCop for Settings {
             tree: &tree,
             comment_lines,
             verifier: Verifier {
-                raw_chars: chars(&src.raw),
+                raw_chars: raw_length(src, buf),
+                binary: src.encoding().is_binary(),
                 buf,
                 map,
                 file_parse: file.parse,
@@ -524,31 +525,69 @@ fn join_method_chains(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Ruby's `String#length` of UTF-8 text.
-fn chars(b: &[u8]) -> usize {
-    b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
+/// Byte offsets where the characters of `b` start, as Ruby counts them:
+/// every byte in a binary string, and in a UTF-8 one each valid character
+/// plus each byte of an invalid or incomplete sequence (`"\x82\xA0"` is
+/// two).
+fn char_starts(b: &[u8], binary: bool) -> impl Iterator<Item = usize> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= b.len() {
+            return None;
+        }
+        let start = i;
+        let step = if binary || b[i] < 0x80 {
+            1
+        } else {
+            let n = match b[i] {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 1,
+            };
+            match b.get(i..i + n).map(std::str::from_utf8) {
+                Some(Ok(_)) => n,
+                _ => 1,
+            }
+        };
+        i += step;
+        Some(start)
+    })
 }
 
-/// Byte offset of the character offset `n` in UTF-8 text, clamped.
-fn byte_of_char(b: &[u8], n: usize) -> usize {
-    let mut seen = 0;
-    for (i, &c) in b.iter().enumerate() {
-        if (c & 0xC0) != 0x80 {
-            if seen == n {
-                return i;
-            }
-            seen += 1;
-        }
+/// `processed_source.raw_source.length`. Parser's `reencode_string`
+/// retags the raw string with the encoding its magic comment names, so
+/// the length is in characters of that encoding: those of the transcoded
+/// buffer plus the CRs it drops from CRLFs, or bytes in a binary file.
+fn raw_length(src: &SourceFile, buf: &[u8]) -> usize {
+    let raw = &src.raw;
+    if src.encoding().is_binary() {
+        raw.len()
+    } else if src.encoding().name == "UTF-8" {
+        chars(raw, false)
+    } else {
+        chars(buf, false) + raw.windows(2).filter(|w| w == b"\r\n").count()
     }
-    b.len()
+}
+
+/// Ruby's `String#length`.
+fn chars(b: &[u8], binary: bool) -> usize {
+    char_starts(b, binary).count()
+}
+
+/// Byte offset of the character offset `n` (see [`chars`]), clamped.
+fn byte_of_char(b: &[u8], n: usize, binary: bool) -> usize {
+    char_starts(b, binary).nth(n).unwrap_or(b.len())
 }
 
 // ---------------------------------------------------------------------------
 // ReparsedEquivalence
 
 struct Verifier<'a, 'b> {
-    /// `processed_source.raw_source.length`.
+    /// `processed_source.raw_source.length` (see [`raw_length`]).
     raw_chars: usize,
+    /// Parser's buffer is binary, so its lengths and positions are bytes.
+    binary: bool,
     /// Parser's buffer source.
     buf: &'b [u8],
     /// Raw offset of each byte of `buf`, when it differs from the raw source.
@@ -617,14 +656,15 @@ impl Verifier<'_, '_> {
                 let (sb, se) = (loc.start() as usize, loc.end() as usize);
                 // `corrected_scope_fragment`: the edits' length delta is
                 // taken against `raw_source`, CRs of CRLFs included.
-                let delta = chars(&corrected) as isize - self.raw_chars as isize;
-                let from = chars(&buf[..sb]);
-                let to = chars(&buf[..se]) as isize + delta;
-                let fb = byte_of_char(&corrected, from);
+                let bin = self.binary;
+                let delta = chars(&corrected, bin) as isize - self.raw_chars as isize;
+                let from = chars(&buf[..sb], bin);
+                let to = chars(&buf[..se], bin) as isize + delta;
+                let fb = byte_of_char(&corrected, from, bin);
                 let fe = if to <= from as isize {
                     fb
                 } else {
-                    byte_of_char(&corrected, to as usize)
+                    byte_of_char(&corrected, to as usize, bin)
                 };
                 let original =
                     self.normalized_original(originals, &buf[sb..se], Some((sb, se)), Some(&scope));
