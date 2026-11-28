@@ -128,6 +128,207 @@ fn strip_pipe(value: &[u8], utf8: bool) -> Strip {
     }
 }
 
+/// Whether a string opening (`"`, `%Q(`, `<<~X`...) unescapes like a
+/// double-quoted string.
+fn interpolating(opening: &[u8]) -> bool {
+    match opening {
+        [b'\'', ..] => false,
+        [b'%', b'q' | b'w' | b'i', ..] => false,
+        [b'<', b'<', rest @ ..] => {
+            let rest = match rest {
+                [b'~' | b'-', r @ ..] => r,
+                r => r,
+            };
+            !rest.starts_with(b"'")
+        }
+        _ => true,
+    }
+}
+
+/// A valid UTF-8 stand-in for one transcoded literal non-ASCII character.
+const PLACEHOLDER: &[u8] = "\u{e9}".as_bytes();
+
+/// Replaces each run of non-ASCII bytes with a valid UTF-8 placeholder.
+fn placeholder_literals(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut in_run = false;
+    for &b in value {
+        if b.is_ascii() {
+            out.push(b);
+            in_run = false;
+        } else if !in_run {
+            out.extend_from_slice(PLACEHOLDER);
+            in_run = true;
+        }
+    }
+    out
+}
+
+/// Parser's value of a double-quoted literal in a transcoded file, as far as
+/// `strip` and `start_with?('|')` can tell: literal non-ASCII characters are
+/// valid UTF-8 (a placeholder), escaped bytes are kept as they are.
+fn transcoded_value(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'\\' && i + 1 < src.len() {
+            i = unescape(src, i + 1, &mut out);
+        } else if !b.is_ascii() {
+            while i < src.len() && !src[i].is_ascii() {
+                i += 1;
+            }
+            out.extend_from_slice(PLACEHOLDER);
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Unescapes the escape whose character after `\` is at `i`; returns the
+/// index after it.
+fn unescape(src: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
+    let c = src[i];
+    let simple = |c: u8| match c {
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b's' => Some(b' '),
+        b'r' => Some(b'\r'),
+        b'0'..=b'7' => None,
+        b'a' => Some(7),
+        b'b' => Some(8),
+        b'e' => Some(0x1b),
+        b'f' => Some(0x0c),
+        b'v' => Some(0x0b),
+        _ => None,
+    };
+    if let Some(v) = simple(c) {
+        out.push(v);
+        return i + 1;
+    }
+    match c {
+        b'\n' => i + 1,
+        b'0'..=b'7' => {
+            let mut j = i;
+            let mut v: u32 = 0;
+            while j < src.len() && j < i + 3 && (b'0'..=b'7').contains(&src[j]) {
+                v = v * 8 + u32::from(src[j] - b'0');
+                j += 1;
+            }
+            out.push((v & 0xff) as u8);
+            j
+        }
+        b'x' => {
+            let mut j = i + 1;
+            let mut v: u32 = 0;
+            while j < src.len() && j < i + 3 && src[j].is_ascii_hexdigit() {
+                v = v * 16 + (src[j] as char).to_digit(16).unwrap_or(0);
+                j += 1;
+            }
+            out.push(v as u8);
+            j
+        }
+        b'u' => {
+            let mut push = |v: u32| {
+                if let Some(ch) = char::from_u32(v) {
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            };
+            if src.get(i + 1) == Some(&b'{') {
+                let mut j = i + 2;
+                loop {
+                    while j < src.len() && src[j] == b' ' {
+                        j += 1;
+                    }
+                    let start = j;
+                    while j < src.len() && src[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    if j == start {
+                        break;
+                    }
+                    let hex = std::str::from_utf8(&src[start..j]).unwrap_or("0");
+                    push(u32::from_str_radix(hex, 16).unwrap_or(0));
+                }
+                if src.get(j) == Some(&b'}') {
+                    j += 1;
+                }
+                j
+            } else {
+                let end = (i + 5).min(src.len());
+                let hex = std::str::from_utf8(&src[i + 1..end]).unwrap_or("0");
+                push(u32::from_str_radix(hex, 16).unwrap_or(0));
+                end
+            }
+        }
+        b'M' | b'C' | b'c' => {
+            // \M-x, \C-x, \cx (possibly nested): compute the byte.
+            let mut j = i;
+            let mut meta = false;
+            let mut ctrl = false;
+            loop {
+                match (src.get(j), src.get(j + 1)) {
+                    (Some(b'M'), Some(b'-')) => {
+                        meta = true;
+                        j += 2;
+                    }
+                    (Some(b'C'), Some(b'-')) => {
+                        ctrl = true;
+                        j += 2;
+                    }
+                    (Some(b'c'), _) => {
+                        ctrl = true;
+                        j += 1;
+                    }
+                    _ => break,
+                }
+                if src.get(j) == Some(&b'\\') && matches!(src.get(j + 1), Some(b'M' | b'C' | b'c'))
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut v = if src.get(j) == Some(&b'\\') {
+                j += 1;
+                let mut tmp = Vec::new();
+                j = unescape(src, j, &mut tmp);
+                tmp.first().copied().unwrap_or(0)
+            } else {
+                let v = src.get(j).copied().unwrap_or(0);
+                j += 1;
+                v
+            };
+            if ctrl {
+                v = if v == b'?' { 0x7f } else { v & 0x9f };
+            }
+            if meta {
+                v |= 0x80;
+            }
+            out.push(v);
+            j
+        }
+        _ => {
+            // `\` before any other character: the character itself (a
+            // non-ASCII one is a transcoded literal).
+            if c.is_ascii() {
+                out.push(c);
+                i + 1
+            } else {
+                let mut j = i;
+                while j < src.len() && !src[j].is_ascii() {
+                    j += 1;
+                }
+                out.extend_from_slice(PLACEHOLDER);
+                j
+            }
+        }
+    }
+}
+
 impl Walker<'_, '_> {
     /// `on_send` for a send `name` on `receiver` spanning `range`.
     fn check(
@@ -150,9 +351,24 @@ impl Walker<'_, '_> {
             && !parser_sexp(&self.file.source.raw, arg).starts_with(b"(dstr")
         {
             // Parser's value is Prism's (in UTF-8) unless literal non-ASCII
-            // characters were transcoded, which makes them valid UTF-8.
-            let utf8 = !self.binary && !(self.transcoded && !s.content_loc().as_slice().is_ascii());
-            match strip_pipe(s.unescaped(), utf8) {
+            // characters were transcoded: those become valid UTF-8, while
+            // bytes from escapes stay as they are.
+            let content = s.content_loc().as_slice();
+            let transcoded;
+            let value = if self.transcoded && !content.is_ascii() {
+                let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
+                if interpolating(opening) {
+                    transcoded = transcoded_value(content);
+                    &transcoded[..]
+                } else {
+                    // Only `\\` and `\'` escapes: every byte is literal.
+                    transcoded = placeholder_literals(s.unescaped());
+                    &transcoded[..]
+                }
+            } else {
+                s.unescaped()
+            };
+            match strip_pipe(value, !self.binary) {
                 Strip::Pipe => return,
                 Strip::Other => {}
                 Strip::Raises(class) => {
