@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 159 | 0 | 145 | 90 | 394 |
+| true | 158 | 0 | 146 | 90 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -206,7 +206,7 @@ Default-enabled first, then by cost.
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | bridge |  |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite |
-| Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | bridge |  |
+| Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | ported | A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`. |
 | Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
 | Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
