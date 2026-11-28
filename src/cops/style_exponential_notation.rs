@@ -200,6 +200,12 @@ impl Walker<'_> {
         let Some(float) = leftmost_float(receiver) else {
             return;
         };
+        // An already signed float (`- -1e5`) keeps its own sign: Parser
+        // folds only the inner one.
+        let float_start = float.location().start() as usize;
+        if matches!(self.src[float_start], b'+' | b'-') {
+            return;
+        }
         if self.pow_follows(float.location().end() as usize) {
             return;
         }
