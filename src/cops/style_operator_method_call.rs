@@ -256,11 +256,13 @@ impl Walker<'_, '_> {
             | Node::ConstantWriteNode { .. } => false,
             Node::ItLocalVariableReadNode { .. } => self.it_lvar,
             Node::StringNode { .. } => {
-                // An empty heredoc is `(dstr)`.
+                // An empty heredoc or percent string (`%q()`, `%Q()`,
+                // `%()`) is a childless `(dstr)`; `''` is `(str "")`.
                 let s = node.as_string_node().unwrap();
-                !(s.opening_loc()
-                    .is_some_and(|o| o.as_slice().starts_with(b"<<"))
-                    && s.unescaped().is_empty())
+                !(s.opening_loc().is_some_and(|o| {
+                    let o = o.as_slice();
+                    o.starts_with(b"<<") || o.starts_with(b"%")
+                }) && s.unescaped().is_empty())
             }
             Node::XStringNode { .. } => !node.as_x_string_node().unwrap().unescaped().is_empty(),
             Node::ArrayNode { .. } => !node.as_array_node().unwrap().elements().is_empty(),
