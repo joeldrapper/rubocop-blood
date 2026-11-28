@@ -554,7 +554,7 @@ fn run_native(
                         let at = fctx
                             .source
                             .line_index()
-                            .line_col(o.begin);
+                            .line_col(o.visited_at.unwrap_or(o.begin));
                         clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
                         continue;
                     }
