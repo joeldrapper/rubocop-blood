@@ -53,6 +53,10 @@ impl super::NativeCop for IndentationConsistency {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -299,18 +303,32 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
         if !self.seen.insert((item.begin, item.end)) {
             return;
         }
-        let edits = if within_earlier {
-            vec![]
+        let (edits, corrector) = if within_earlier {
+            (vec![], None)
         } else {
-            alignment_corrector::correct(
-                &self.file.source.raw,
+            let src = &self.file.source.raw;
+            let edits = alignment_corrector::correct(
+                src,
                 &self.strings,
                 item.begin,
                 item.end,
                 delta,
                 false,
                 self.cfg.indentation,
-            )
+            );
+            let corrector = alignment_corrector::corrector(src, |c| {
+                alignment_corrector::correct_into(
+                    c,
+                    src,
+                    &self.strings,
+                    item.begin,
+                    item.end,
+                    delta,
+                    false,
+                    self.cfg.indentation,
+                )
+            });
+            (edits, corrector)
         };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -320,6 +338,7 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
             end: item.end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
