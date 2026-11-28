@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 72 | 0 | 191 | 131 | 394 |
+| true | 71 | 0 | 192 | 131 | 394 |
 | pending | 133 | 0 | 17 | 13 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -438,7 +438,7 @@ Default-enabled first, then by cost.
 | Lint/RescueException | true |  | 23 | 0.00% | bridge |  |
 | Lint/SuppressedException | true |  | 22 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge |
 | Layout/SpaceAfterNot | true | safe | 21 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (5 offenses), 5 default repos (22), config variants (AutoCorrect/Severity), edge cases (42: not, foo.!, &., ~, newline/comment gap, CRLF, BOM, multibyte, heredoc) |
-| Layout/EmptyLinesAroundBeginBody | true | safe | 21 | 0.00% | bridge |  |
+| Layout/EmptyLinesAroundBeginBody | true | safe | 21 | 0.00% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Lint/FormatParameterMismatch | true |  | 20 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), and ~7.6k 
             offenses from fuzzed format strings (Ruby 3.3 and 3.4/Prism engine); 
             no options. Reproduces upstream's NoMethodError (`"..".%` without 
