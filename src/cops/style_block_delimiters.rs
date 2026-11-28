@@ -176,6 +176,7 @@ impl super::ConfiguredCop for Configured {
             &comments,
             self,
             &|b, e| file.enabled_lines(COP_NAME, b, e),
+            &|b, e, out| file.source.buffer_bytes(b, e, out),
             file.config.target_ruby_version() >= 3.4,
         )
     }
@@ -189,6 +190,7 @@ pub fn check(
     comments: &[Comment],
     cfg: &Configured,
     enabled: &dyn Fn(usize, usize) -> bool,
+    buffer: &dyn Fn(usize, usize, &mut Vec<u8>),
     itblocks: bool,
 ) -> Vec<Offense> {
     let mut by_line = HashMap::new();
@@ -200,6 +202,7 @@ pub fn check(
         src,
         lines,
         enabled,
+        buffer,
         comments: by_line,
         itblocks,
         stack: vec![],
@@ -303,6 +306,9 @@ struct Walker<'a, 'pr> {
     lines: &'a LineIndex,
     /// `enabled_lines?` for an offense range.
     enabled: &'a dyn Fn(usize, usize) -> bool,
+    /// `SourceFile::buffer_bytes`: source text as Parser's buffer holds it
+    /// (UTF-8, CRLF as LF), which is what upstream copies into a correction.
+    buffer: &'a dyn Fn(usize, usize, &mut Vec<u8>),
     comments: HashMap<usize, Comment>,
     itblocks: bool,
     stack: Vec<Node<'pr>>,
@@ -1138,7 +1144,8 @@ impl<'a, 'pr> Walker<'a, 'pr> {
             rw.remove((tb, te));
         }
         rw.insert_after((pb, pe), b"\n");
-        let mut ins = text.to_vec();
+        let mut ins = vec![];
+        (self.buffer)(comment.begin, comment.end, &mut ins);
         ins.push(b'\n');
         rw.insert_before((blk.start, blk.end), &ins);
     }
@@ -1438,6 +1445,7 @@ mod tests {
             &comments,
             &cfg(style),
             &|_, _| true,
+            &|b, e, out| out.extend_from_slice(&src.as_bytes()[b..e]),
             false,
         )
         .into_iter()

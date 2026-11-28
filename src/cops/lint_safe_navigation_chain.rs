@@ -31,6 +31,7 @@ use super::util::{literal_block, nil_methods, offense, operator_method, send_ran
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, Location, Node, Visit};
 use std::collections::HashSet;
 
@@ -73,6 +74,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            source: &file.source,
             cfg: self,
             stack: vec![],
             offenses: vec![],
@@ -172,6 +174,7 @@ enum Parent<'pr> {
 
 struct Walker<'a, 'pr> {
     src: &'a [u8],
+    source: &'a SourceFile,
     cfg: &'a Cfg,
     stack: Vec<Node<'pr>>,
     offenses: Vec<Offense>,
@@ -181,6 +184,12 @@ struct Walker<'a, 'pr> {
 impl<'a, 'pr> Walker<'a, 'pr> {
     fn text(&self, (b, e): (usize, usize)) -> &'a [u8] {
         &self.src[b..e]
+    }
+
+    /// `src[b..e]` as Parser's buffer holds it (UTF-8, CRLF as LF): what
+    /// upstream copies into a correction.
+    fn buffer(&self, (b, e): (usize, usize), out: &mut Vec<u8>) {
+        self.source.buffer_bytes(b, e, out);
     }
 
     fn multiline(&self, range: (usize, usize)) -> bool {
@@ -701,12 +710,14 @@ impl<'a, 'pr> Walker<'a, 'pr> {
                 if i > 0 {
                     r.extend_from_slice(b", ");
                 }
-                r.extend_from_slice(self.text(*a));
+                self.buffer(*a, &mut r);
             }
             r.push(b')');
             r
         } else {
-            self.text(range).to_vec()
+            let mut r = vec![];
+            self.buffer(range, &mut r);
+            r
         };
         if !repl.starts_with(b".") {
             repl.insert(0, b'.');
