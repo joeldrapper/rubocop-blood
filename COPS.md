@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 161 | 0 | 144 | 89 | 394 |
+| true | 160 | 0 | 144 | 90 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -412,7 +412,7 @@ Default-enabled first, then by cost.
 | Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | verified | 0 diffs: upstream spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), 
             CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
 | Lint/EmptyEnsure | true | safe | 10 | 0.00% | bridge |  |
-| Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | bridge |  |
+| Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options |
 | Lint/MultipleComparison | true | safe | 9 | 0.00% | bridge |  |
 | Style/EvalWithLocation | true | safe | 7 | 0.00% | bridge |  |
 | Style/EmptyCaseCondition | true | safe | 7 | 0.00% | bridge |  |
