@@ -8,6 +8,7 @@ pub mod configurable_formatting;
 pub mod configurable_naming;
 pub mod configurable_numbering;
 pub mod empty_lines_around_body;
+pub mod first_element_line_break;
 pub mod forbidden_pattern;
 pub mod method_complexity;
 pub mod multiline_element_line_breaks;
