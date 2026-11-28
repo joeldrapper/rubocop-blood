@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 75 | 0 | 191 | 128 | 394 |
-| pending | 134 | 0 | 17 | 12 | 163 |
+| pending | 133 | 0 | 17 | 13 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
 ## All cops
@@ -532,7 +532,7 @@ Default-enabled first, then by cost.
 | Gemspec/AttributeAssignment | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (masgn/op-assign targets, `_1`/`it` per target Ruby, literal keys); exports the `GemspecHelp` mixin as `gemspec_help` |
 | Gemspec/DeprecatedAttributeAssignment | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives |
 | Gemspec/DevelopmentDependencies | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures for all styles and AllowedGems shapes |
-| Gemspec/RequireMFA | pending | safe | 0 | 0.00% | bridge |  |
+| Gemspec/RequireMFA | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives |
 | Layout/EmptyLinesAfterModuleInclusion | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
