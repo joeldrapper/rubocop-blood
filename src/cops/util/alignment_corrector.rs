@@ -5,7 +5,16 @@
 //! Positions: upstream works on Parser's buffer (CRLF as LF, characters);
 //! the edits here only ever insert or remove spaces and tabs at line
 //! starts, so byte arithmetic on the raw source gives the same edits.
+//!
+//! Two outputs: `correct`/`correct_range` give the flattened `edits` (what
+//! `Offense#corrections` shows), and `correct_into`/`correct_range_into`/
+//! `align_end_into` make upstream's corrector calls one by one
+//! (`insert_before`, `remove`, `replace`, `insert_after`) on a
+//! [`Corrector`], so the team's merge combines or clobbers them the way
+//! upstream's does (two cops inserting two spaces at one line start make
+//! four). [`corrector`] wraps one of those into an `Offense::corrector`.
 
+use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::Edit;
 use ruby_prism::{CommentType, Node, ParseResult, Visit};
 
@@ -226,6 +235,160 @@ fn correct_with(
     ind: Indentation,
     taboo: Vec<(usize, usize)>,
 ) -> Vec<Edit> {
+    ops(
+        src,
+        strings,
+        begin,
+        end,
+        column_delta,
+        tab_indentation,
+        ind,
+        taboo,
+    )
+    .into_iter()
+    .map(Op::edit)
+    .collect()
+}
+
+/// One corrector call upstream's `AlignmentCorrector` makes.
+enum Op {
+    /// `corrector.insert_before(range, ' ' * column_delta)` on the empty
+    /// range at a line start.
+    InsertBefore(usize, Vec<u8>),
+    /// `corrector.remove(range)`.
+    Remove(usize, usize),
+    /// `corrector.replace(leading_range, target)` (tab indentation).
+    Replace(usize, usize, Vec<u8>),
+}
+
+impl Op {
+    fn edit(self) -> Edit {
+        let (begin, end, replacement) = match self {
+            Op::InsertBefore(p, t) => (p, p, t),
+            Op::Remove(b, e) => (b, e, vec![]),
+            Op::Replace(b, e, t) => (b, e, t),
+        };
+        Edit {
+            begin,
+            end,
+            replacement,
+            replacement_json: None,
+        }
+    }
+
+    fn apply(self, corrector: &mut Corrector) -> Result<(), CorrectorError> {
+        match self {
+            Op::InsertBefore(p, t) => corrector.insert_before(p, p, t),
+            Op::Remove(b, e) => corrector.remove(b, e),
+            Op::Replace(b, e, t) => corrector.replace(b, e, t),
+        }
+    }
+}
+
+/// `AlignmentCorrector.correct(corrector, ...)` for the node spanning
+/// `begin..end`, made on `corrector` action by action (see [`correct`]).
+#[allow(clippy::too_many_arguments)]
+pub fn correct_into(
+    corrector: &mut Corrector,
+    src: &[u8],
+    strings: &StringRanges,
+    begin: usize,
+    end: usize,
+    column_delta: i64,
+    tab_indentation: bool,
+    ind: Indentation,
+) -> Result<(), CorrectorError> {
+    let taboo: Vec<(usize, usize)> = strings.within(begin, end).collect();
+    ops(
+        src,
+        strings,
+        begin,
+        end,
+        column_delta,
+        tab_indentation,
+        ind,
+        taboo,
+    )
+    .into_iter()
+    .try_for_each(|op| op.apply(corrector))
+}
+
+/// [`correct_range`] made on `corrector` action by action.
+#[allow(clippy::too_many_arguments)]
+pub fn correct_range_into(
+    corrector: &mut Corrector,
+    src: &[u8],
+    strings: &StringRanges,
+    begin: usize,
+    end: usize,
+    column_delta: i64,
+    tab_indentation: bool,
+    ind: Indentation,
+) -> Result<(), CorrectorError> {
+    let taboo: Vec<(usize, usize)> = strings.ranges.iter().map(|r| (r.1, r.2)).collect();
+    ops(
+        src,
+        strings,
+        begin,
+        end,
+        column_delta,
+        tab_indentation,
+        ind,
+        taboo,
+    )
+    .into_iter()
+    .try_for_each(|op| op.apply(corrector))
+}
+
+/// `AlignmentCorrector.align_end(corrector, processed_source, node,
+/// align_to)`: `whitespace` is `begin..end_begin`, from the start of the
+/// `end` keyword's line to the keyword, and `indentation` the
+/// `indentation_string` of the alignment column. A blank `whitespace` is
+/// replaced by it, otherwise `"\n" + indentation` is inserted after it.
+pub fn align_end_into(
+    corrector: &mut Corrector,
+    src: &[u8],
+    begin: usize,
+    end_begin: usize,
+    indentation: &[u8],
+) -> Result<(), CorrectorError> {
+    // `whitespace.source.strip.empty?` (`strip` also drops NULs).
+    let blank = src[begin..end_begin]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0));
+    if blank {
+        corrector.replace(begin, end_begin, indentation)
+    } else {
+        let mut text = vec![b'\n'];
+        text.extend_from_slice(indentation);
+        corrector.insert_after(begin, end_begin, text)
+    }
+}
+
+/// A new corrector over `src` with `f`'s corrections, for
+/// `Offense::corrector`; `None` when a call fails (upstream would raise),
+/// which leaves the offense to its `edits`.
+pub fn corrector(
+    src: &[u8],
+    f: impl FnOnce(&mut Corrector) -> Result<(), CorrectorError>,
+) -> Option<Corrector> {
+    let mut c = Corrector::new(src.len());
+    f(&mut c).ok()?;
+    Some(c)
+}
+
+/// The corrector calls `AlignmentCorrector.correct` makes, in order.
+#[allow(clippy::too_many_arguments)]
+fn ops(
+    src: &[u8],
+    strings: &StringRanges,
+    begin: usize,
+    end: usize,
+    column_delta: i64,
+    tab_indentation: bool,
+    ind: Indentation,
+    taboo: Vec<(usize, usize)>,
+) -> Vec<Op> {
     let mut edits = vec![];
     if strings.block_comment_within(begin, end) {
         return edits;
@@ -261,20 +424,10 @@ fn correct_with(
                 _ => false,
             };
             if !at_newline {
-                edits.push(Edit {
-                    begin: pos,
-                    end: pos,
-                    replacement: vec![b' '; column_delta as usize],
-                    replacement_json: None,
-                });
+                edits.push(Op::InsertBefore(pos, vec![b' '; column_delta as usize]));
             }
         } else if e <= src.len() && e > b && src[b..e].iter().all(|&c| c == b' ' || c == b'\t') {
-            edits.push(Edit {
-                begin: b,
-                end: e,
-                replacement: vec![],
-                replacement_json: None,
-            });
+            edits.push(Op::Remove(b, e));
         }
     }
     edits
@@ -298,7 +451,7 @@ fn correct_tab_line(
     column_delta: i64,
     width: i64,
     in_taboo: &dyn Fn(usize, usize) -> bool,
-    edits: &mut Vec<Edit>,
+    edits: &mut Vec<Op>,
 ) {
     let start = src[..pos]
         .iter()
@@ -326,12 +479,7 @@ fn correct_tab_line(
         lead.to_vec()
     };
     if target != lead {
-        edits.push(Edit {
-            begin: start,
-            end: start + leading,
-            replacement: target,
-            replacement_json: None,
-        });
+        edits.push(Op::Replace(start, start + leading, target));
     }
 }
 
@@ -339,4 +487,67 @@ fn correct_tab_line(
 pub fn node_range(node: &Node<'_>) -> (usize, usize) {
     let l = node.location();
     (l.start() as usize, l.end() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPACES: Indentation = Indentation {
+        using_tabs: false,
+        width: 2,
+    };
+
+    fn shift(src: &[u8], begin: usize, end: usize, delta: i64) -> (Vec<Edit>, Corrector) {
+        let parse = ruby_prism::parse(src);
+        let strings = StringRanges::new(src, &parse);
+        let edits = correct(src, &strings, begin, end, delta, false, SPACES);
+        let c = corrector(src, |c| {
+            correct_into(c, src, &strings, begin, end, delta, false, SPACES)
+        })
+        .unwrap();
+        (edits, c)
+    }
+
+    #[test]
+    fn insertions_from_two_cops_combine() {
+        let src = b"if a\nb\nend\n";
+        let (edits, one) = shift(src, 5, 6, 2);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(one.rewrite(src), b"if a\n  b\nend\n");
+        // `calculate_range` gives a positive shift the empty range at the
+        // line start, and `insert_before` combines on that range.
+        let n = &one.nodes()[0];
+        assert_eq!((n.begin, n.end, &n.insert_before[..]), (5, 5, &b"  "[..]));
+        let (_, two) = shift(src, 5, 6, 2);
+        let mut team = one.clone();
+        team.merge(&two).unwrap();
+        // Upstream's `insert_before`s combine (flattened empty-range
+        // replacements would dedupe to two spaces).
+        assert_eq!(team.rewrite(src), b"if a\n    b\nend\n");
+    }
+
+    #[test]
+    fn removals_and_heredocs() {
+        let src = b"x(\n    a,\n    <<~T\n    body\n    T\n)\n";
+        let b = src.iter().position(|&c| c == b'a').unwrap();
+        let e = src.len() - 3;
+        let (edits, c) = shift(src, b, e, -2);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(c.rewrite(src), b"x(\n  a,\n  <<~T\n    body\n    T\n)\n");
+    }
+
+    #[test]
+    fn align_end_inserts_after_the_whitespace() {
+        let src = b"if a\n  b end\n";
+        let ls = 5;
+        let kw = 9;
+        let c = corrector(src, |c| align_end_into(c, src, ls, kw, b"")).unwrap();
+        assert_eq!(c.rewrite(src), b"if a\n  b \nend\n");
+        assert_eq!(c.nodes()[0].begin, ls);
+        assert_eq!(c.nodes()[0].insert_after, b"\n");
+        let src = b"if a\n  end\n";
+        let c = corrector(src, |c| align_end_into(c, src, 5, 7, b"")).unwrap();
+        assert_eq!(c.rewrite(src), b"if a\nend\n");
+    }
 }

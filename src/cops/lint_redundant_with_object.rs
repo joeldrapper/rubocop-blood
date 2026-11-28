@@ -40,7 +40,7 @@
 //! no offense is added and the error is reported for the block node (unless
 //! a directive disables the offense, when the block does not run).
 
-use super::util::{block_kind, literal_block, offense, send_range, BlockKind};
+use super::util::{BlockKind, block_kind, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{BlockNode, CallNode, Visit};
