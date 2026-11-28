@@ -262,13 +262,19 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `Symbol#inspect` of a symbol named `name`.
-    fn sym_inspect(&self, name: &[u8]) -> Vec<u8> {
+    /// `Symbol#inspect` of a symbol named `name`. `forced_utf8`: the literal
+    /// has a `\u` escape, which makes its value UTF-8 even in a binary source.
+    fn sym_inspect(&self, name: &[u8], forced_utf8: bool) -> Vec<u8> {
+        let enc = if forced_utf8 && matches!(self.enc, ValueEncoding::Binary) {
+            ValueEncoding::Utf8
+        } else {
+            self.enc
+        };
         let mut s = vec![b':'];
-        if symname(name, self.enc) {
+        if symname(name, enc) {
             s.extend_from_slice(name);
         } else {
-            match self.enc {
+            match enc {
                 // An ASCII-only symbol is US-ASCII, whose inspect escapes
                 // control bytes as `\xNN`, as ASCII-8BIT's does.
                 _ if name.is_ascii() => s.extend(binary_inspect(name).into_bytes()),
@@ -379,7 +385,10 @@ impl Checker<'_, '_> {
                 if !self.to_sym_ok(&value, begin) {
                     return;
                 }
-                self.sym_inspect(&value)
+                let forced = receiver
+                    .as_string_node()
+                    .is_some_and(|s| s.is_forced_utf8_encoding());
+                self.sym_inspect(&value, forced)
             }
             Some(Receiver::Dstr(true)) => {
                 let (b, e) = range(&receiver.location());
@@ -429,7 +438,7 @@ impl Checker<'_, '_> {
 
     /// `requires_quotes?`: the inspected name matches `/^:".*?"|=$/`.
     fn requires_quotes(&self, s: &SymbolNode<'_>) -> bool {
-        let inspected = self.sym_inspect(&self.sym_value(s));
+        let inspected = self.sym_inspect(&self.sym_value(s), s.is_forced_utf8_encoding());
         (inspected.starts_with(b":\"") && inspected[2..].contains(&b'"'))
             || inspected.ends_with(b"=")
     }
@@ -443,7 +452,7 @@ impl Checker<'_, '_> {
             return;
         }
         let value = self.sym_value(s);
-        let inspected = self.sym_inspect(&value);
+        let inspected = self.sym_inspect(&value, s.is_forced_utf8_encoding());
         let source = self.text(b, e);
         if self.properly_quoted(&source, &inspected) {
             return;
@@ -462,7 +471,7 @@ impl Checker<'_, '_> {
         if !starts_alnum(&value) {
             return;
         }
-        let mut correction = self.sym_inspect(&value);
+        let mut correction = self.sym_inspect(&value, s.is_forced_utf8_encoding());
         if colon {
             correction.remove(0);
         }
