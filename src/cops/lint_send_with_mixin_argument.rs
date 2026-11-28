@@ -180,13 +180,13 @@ impl Walker<'_> {
                 names.extend_from_slice(b", ");
             }
             let (b, e) = range(a);
-            names.extend_from_slice(&self.src[b..e]);
+            names.extend_from_slice(&lf_source(&self.src[b..e]));
         }
         let method_s = String::from_utf8_lossy(&method);
         let names_s = String::from_utf8_lossy(&names);
         let message = format!(
             "Use `{method_s} {names_s}` instead of `{}`.",
-            String::from_utf8_lossy(&self.src[begin..end])
+            String::from_utf8_lossy(&lf_source(&self.src[begin..end]))
         );
         let statement = call.block().is_none()
             && self.statements.contains(&(
@@ -326,4 +326,17 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         }
         ruby_prism::visit_unless_node(self, node);
     }
+}
+
+/// Parser's buffer replaces every `\r\n` with `\n`, so node sources (used in
+/// the message and the replacement) never carry the `\r`.
+fn lf_source(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
 }
