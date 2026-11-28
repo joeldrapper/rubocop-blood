@@ -109,6 +109,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            source: file.source,
             style: self.style,
             parser_gem: self.parser_gem,
             sign_starts: HashMap::new(),
@@ -121,6 +122,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'s> {
     src: &'s [u8],
+    source: &'s crate::source::SourceFile,
     style: Style,
     parser_gem: bool,
     /// FloatNode start -> start of the spaced unary sign Parser folds in.
@@ -160,8 +162,9 @@ impl Walker<'_> {
             }
             None => float_start,
         };
-        let raw = &self.src[begin..end];
-        let text = String::from_utf8_lossy(raw).replace("\r\n", "\n");
+        // Upstream's `Range#source`: transcoded to UTF-8 (a comment folded
+        // into the range may hold multibyte text), CRLF as LF.
+        let text = self.source.text(begin, end);
         if offense_in(&text, self.style) {
             self.offenses.push(offense(
                 COP_NAME,
