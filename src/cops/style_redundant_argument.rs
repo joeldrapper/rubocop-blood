@@ -23,7 +23,7 @@
 //! `Methods` values other than strings, symbols, numbers, booleans and nil
 //! (and a `Methods` that is not a hash) are left to the bridge.
 
-use super::style_string_literals::{line_chunks, ValueEncoding};
+use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Location, Node, Visit};
@@ -185,16 +185,17 @@ impl<'pr> Checker<'_, '_> {
                 Some(float_to_s(node.as_float_node().unwrap().value()).into_bytes())
             }
             Node::RationalNode { .. } | Node::ImaginaryNode { .. } => None,
-            Node::SourceFileNode { .. } => Some(
-                self.inspect(
-                    self.file
-                        .path
-                        .to_string_lossy()
-                        .into_owned()
-                        .into_bytes()
-                        .as_slice(),
-                ),
-            ),
+            // `__FILE__`'s value is the buffer name, whose encoding comes
+            // from the locale (UTF-8, or ASCII-8BIT otherwise), never from
+            // the source's magic comment.
+            Node::SourceFileNode { .. } => {
+                let path = self.file.path.as_os_str().as_encoded_bytes();
+                Some(if utf8_external() {
+                    utf8_inspect(path, true).into_bytes()
+                } else {
+                    binary_inspect(path).into_bytes()
+                })
+            }
             Node::StringNode { .. } => {
                 let v = self.str_value(&node.as_string_node().unwrap());
                 Some(self.inspect(&v))

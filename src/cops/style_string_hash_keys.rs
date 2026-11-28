@@ -296,9 +296,84 @@ fn hash_children<'pr>(x: &Node<'pr>) -> Vec<Node<'pr>> {
             v
         }
         Node::MultiWriteNode { .. } => vec![x.as_multi_write_node().unwrap().value()],
-        _ => vec![],
+        // (case subject when... else) and (case_match subject in_pattern... else).
+        Node::CaseNode { .. } => {
+            let n = x.as_case_node().unwrap();
+            let mut v: Vec<Node<'pr>> = n.predicate().into_iter().collect();
+            if let Some(e) = n.else_clause() {
+                v.extend(sole_statement(e.statements().map(|s| s.as_node())));
+            }
+            v
+        }
+        Node::CaseMatchNode { .. } => {
+            let n = x.as_case_match_node().unwrap();
+            let mut v: Vec<Node<'pr>> = n.predicate().into_iter().collect();
+            if let Some(e) = n.else_clause() {
+                v.extend(sole_statement(e.statements().map(|s| s.as_node())));
+            }
+            v
+        }
+        // (for var collection body).
+        Node::ForNode { .. } => {
+            let n = x.as_for_node().unwrap();
+            let mut v = vec![n.collection()];
+            v.extend(sole_statement(n.statements().map(|s| s.as_node())));
+            v
+        }
+        Node::DefNode { .. } => sole_statement(x.as_def_node().unwrap().body()),
+        Node::ClassNode { .. } => {
+            let n = x.as_class_node().unwrap();
+            let mut v: Vec<Node<'pr>> = n.superclass().into_iter().collect();
+            v.extend(sole_statement(n.body()));
+            v
+        }
+        Node::ModuleNode { .. } => sole_statement(x.as_module_node().unwrap().body()),
+        Node::SingletonClassNode { .. } => {
+            let n = x.as_singleton_class_node().unwrap();
+            let mut v = vec![n.expression()];
+            v.extend(sole_statement(n.body()));
+            v
+        }
+        _ => write_value(x).into_iter().collect(),
     };
     children.into_iter().filter(is_hash).collect()
+}
+
+/// The value of an assignment Prism splits into its own node kinds:
+/// Parser's `(op_asgn target op value)`, `(or_asgn target value)`,
+/// `(and_asgn target value)` and `(casgn scope name value)`.
+fn write_value<'pr>(x: &Node<'pr>) -> Option<Node<'pr>> {
+    macro_rules! value {
+        ($($kind:ident => $as:ident),* $(,)?) => {
+            match x {
+                $(Node::$kind { .. } => Some(x.$as().unwrap().value()),)*
+                _ => None,
+            }
+        };
+    }
+    value!(
+        InstanceVariableAndWriteNode => as_instance_variable_and_write_node,
+        InstanceVariableOperatorWriteNode => as_instance_variable_operator_write_node,
+        ClassVariableOrWriteNode => as_class_variable_or_write_node,
+        ClassVariableAndWriteNode => as_class_variable_and_write_node,
+        ClassVariableOperatorWriteNode => as_class_variable_operator_write_node,
+        GlobalVariableOrWriteNode => as_global_variable_or_write_node,
+        GlobalVariableAndWriteNode => as_global_variable_and_write_node,
+        GlobalVariableOperatorWriteNode => as_global_variable_operator_write_node,
+        ConstantOrWriteNode => as_constant_or_write_node,
+        ConstantAndWriteNode => as_constant_and_write_node,
+        ConstantOperatorWriteNode => as_constant_operator_write_node,
+        ConstantPathWriteNode => as_constant_path_write_node,
+        ConstantPathOrWriteNode => as_constant_path_or_write_node,
+        ConstantPathAndWriteNode => as_constant_path_and_write_node,
+        ConstantPathOperatorWriteNode => as_constant_path_operator_write_node,
+        IndexOrWriteNode => as_index_or_write_node,
+        IndexAndWriteNode => as_index_and_write_node,
+        IndexOperatorWriteNode => as_index_operator_write_node,
+        CallOrWriteNode => as_call_or_write_node,
+        CallAndWriteNode => as_call_and_write_node,
+        CallOperatorWriteNode => as_call_operator_write_node,
+    )
 }
 
 impl Checker<'_, '_> {
@@ -329,6 +404,8 @@ impl Checker<'_, '_> {
     }
 
     fn on_pair(&mut self, key: &Node<'_>) {
+        // `__FILE__`'s string is UTF-8 whatever the source's encoding.
+        let mut enc = self.enc;
         let value = match key {
             Node::StringNode { .. } => {
                 let s = key.as_string_node().unwrap();
@@ -344,15 +421,18 @@ impl Checker<'_, '_> {
                 self.str_value(&s)
             }
             Node::SourceFileNode { .. } => {
-                self.file.path.to_string_lossy().into_owned().into_bytes()
+                if matches!(enc, ValueEncoding::Binary) {
+                    enc = ValueEncoding::Utf8;
+                }
+                self.file.path.as_os_str().as_encoded_bytes().to_vec()
             }
             _ => return,
         };
-        if !matches!(self.enc, ValueEncoding::Binary) && std::str::from_utf8(&value).is_err() {
+        if !matches!(enc, ValueEncoding::Binary) && std::str::from_utf8(&value).is_err() {
             return;
         }
         let (begin, end) = range(key);
-        let replacement = sym_inspect(&value, self.enc);
+        let replacement = sym_inspect(&value, enc);
         let o = super::util::offense(
             COP_NAME,
             Severity::Convention,
