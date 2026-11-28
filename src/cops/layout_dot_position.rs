@@ -77,6 +77,10 @@ impl super::NativeCop for DotPosition {
         // `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(Settings { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

@@ -90,7 +90,7 @@ impl std::fmt::Debug for Config {
 impl Config {
     pub(crate) fn new(hash: Hash, loaded_path: Option<String>, ctx: Arc<Ctx>) -> Config {
         let all_cops = match hget(&hash, "AllCops") {
-            Some(Value::Hash(h)) => h.clone(),
+            Some(Value::Hash(h)) => (**h).clone(),
             _ => Hash::new(),
         };
         Config {
@@ -174,7 +174,7 @@ impl Config {
         let g = self.ctx.globals();
         let params = if g.obsoletion.deprecated_cop_name(cop) {
             match self.get(cop) {
-                Some(Value::Hash(h)) => h.clone(),
+                Some(Value::Hash(h)) => (**h).clone(),
                 _ => Hash::new(),
             }
         } else {
@@ -183,7 +183,7 @@ impl Config {
                 .qualified_cop_name(cop, self.loaded_path.as_deref().unwrap_or(""), None, true)
                 .unwrap_or_else(|_| cop.to_string());
             let mut opts = match self.get(&qualified) {
-                Some(Value::Hash(h)) => h.clone(),
+                Some(Value::Hash(h)) => (**h).clone(),
                 _ => Hash::new(),
             };
             let enabled = self.enable_cop(&qualified, &opts);
@@ -192,7 +192,7 @@ impl Config {
                 if let Some(Value::Hash(h)) = self.get(&dep)
                     && !h.is_empty()
                 {
-                    for (k, v) in h {
+                    for (k, v) in h.iter() {
                         opts.insert(k.clone(), v.clone());
                     }
                 }
@@ -289,14 +289,14 @@ impl Config {
         let department = badge.department.as_deref().and_then(|d| self.get(d));
         match department {
             Some(Value::Hash(dept)) => {
-                let mut merged = dept.clone();
+                let mut merged = (**dept).clone();
                 for (k, v) in &cop_config.params {
                     merged.insert(k.clone(), v.clone());
                 }
                 if let (Some(Value::Array(de)), Some(Value::Array(ce))) =
                     (hget(dept, "Exclude"), cop_config.get("Exclude"))
                 {
-                    merged.insert(hkey("Exclude"), Value::Array(union(de, ce)));
+                    merged.insert(hkey("Exclude"), Value::array(union(de, ce)));
                 }
                 CopConfig {
                     name: cop.to_string(),
@@ -344,7 +344,7 @@ impl Config {
     /// `Config#for_department`.
     pub fn for_department(&self, dept: &str) -> Hash {
         match self.get(dept) {
-            Some(Value::Hash(h)) => h.clone(),
+            Some(Value::Hash(h)) => (**h).clone(),
             _ => Hash::new(),
         }
     }
@@ -802,6 +802,14 @@ impl Config {
     pub fn plugins(&self) -> Vec<String> {
         self.ctx.globals().loaded_plugins.clone()
     }
+
+    /// Whether any plugin or required feature is loaded so far. Both are
+    /// process-wide and grow as configurations load, so this is read when
+    /// it is needed rather than cached.
+    pub fn extensions_loaded(&self) -> bool {
+        let g = self.ctx.globals();
+        !g.feature_targets.is_empty() || !g.loaded_plugins.is_empty()
+    }
 }
 
 /// `Array#|`.
@@ -943,7 +951,7 @@ fn identical(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| identical(p, q))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| identical(p, q))
         }
         (Value::Hash(x), Value::Hash(y)) => identical_hash(x, y),
         (Value::Regexp(x), Value::Regexp(y)) => x.source == y.source && x.options == y.options,

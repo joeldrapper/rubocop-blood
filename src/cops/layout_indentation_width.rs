@@ -69,6 +69,10 @@ impl super::NativeCop for IndentationWidth {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -551,8 +555,8 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
         if !self.seen.insert((ob, oe)) {
             return;
         }
-        let edits = if correct {
-            alignment_corrector::correct(
+        let (edits, corrector) = if correct {
+            let edits = alignment_corrector::correct(
                 self.src(),
                 &self.strings,
                 begin,
@@ -560,9 +564,22 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
                 delta,
                 true,
                 self.cfg.indentation,
-            )
+            );
+            let corrector = alignment_corrector::corrector(self.src(), |c| {
+                alignment_corrector::correct_into(
+                    c,
+                    self.src(),
+                    &self.strings,
+                    begin,
+                    end,
+                    delta,
+                    true,
+                    self.cfg.indentation,
+                )
+            });
+            (edits, corrector)
         } else {
-            vec![]
+            (vec![], None)
         };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -572,6 +589,7 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
             end: oe,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }

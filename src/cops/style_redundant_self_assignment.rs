@@ -21,10 +21,10 @@
 //!   is Parser's structural `==`, reproduced by [`parser_eq`].
 //!   The offense is `loc.operator`, Prism's `equal_loc`. A setter written as
 //!   a method call (`foo.[]=(foo.[].concat(x))`) has none: upstream's
-//!   `add_offense(nil)` raises, the commissioner reports the error and the
-//!   file gets no offense for that node. We add no offense there (the error
-//!   message itself is not reproduced). The correction removes everything
-//!   from the setter's start to its argument.
+//!   `add_offense(nil)` raises (`RuntimeError`, directives or not) and the
+//!   commissioner reports the error at the setter: we add no offense there
+//!   and report the same error. The correction removes everything from the
+//!   setter's start to its argument.
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Location, Node, Visit};
@@ -33,7 +33,7 @@ pub const COP_NAME: &str = "Style/RedundantSelfAssignment";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantSelfAssignment),
     status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: no offense here, error not reproduced",
+    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -59,6 +59,10 @@ impl super::NativeCop for RedundantSelfAssignment {
             engine: parser_eq::Engine::from_config(config),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {
@@ -70,7 +74,25 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         use std::os::unix::ffi::OsStrExt;
         let path = file.path.as_os_str().as_bytes();
-        let mut offenses = check(file.source, &file.parse.node(), self.engine, path);
+        let mut errors = vec![];
+        let mut offenses = check(
+            file.source,
+            &file.parse.node(),
+            self.engine,
+            path,
+            &mut errors,
+        );
+        let idx = file.source.line_index();
+        for at in errors {
+            let (line, column) = idx.line_col(at);
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line as u64),
+                column: Some(column as u64),
+                class: "RuntimeError".into(),
+                message: "Expected a Source::Range, got nil (call `add_global_offense`)".into(),
+            });
+        }
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -115,18 +137,21 @@ fn method_returning_self(name: &[u8]) -> bool {
 }
 
 /// Runs the cop over one parsed file. `engine` and `path` are how upstream
-/// builds the file's AST ([`parser_eq::Options`]).
+/// builds the file's AST ([`parser_eq::Options`]). Pushes onto `errors` the
+/// start of each setter whose callback raises upstream (`add_offense(nil)`).
 pub fn check(
     source: &crate::source::SourceFile,
     root: &Node<'_>,
     engine: parser_eq::Engine,
     path: &[u8],
+    errors: &mut Vec<usize>,
 ) -> Vec<Offense> {
     let mut v = Checker {
         source,
         src: &source.raw,
         buffer: std::cell::OnceCell::new(),
         offenses: vec![],
+        errors,
         eq: parser_eq::Options {
             source: &source.raw,
             path,
@@ -144,6 +169,8 @@ struct Checker<'a> {
     /// [`crate::source::SourceFile::buffer_source`], computed on first use.
     buffer: std::cell::OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
     offenses: Vec<Offense>,
+    /// Byte starts of the setters upstream's `on_send` raises at.
+    errors: &'a mut Vec<usize>,
     /// How receivers are compared; `forwarding` follows the enclosing
     /// method.
     eq: parser_eq::Options<'a>,
@@ -266,8 +293,10 @@ impl Checker<'_> {
             return;
         }
         // `node.loc.operator`: nil for a setter called as a method, where
-        // upstream's `add_offense` raises.
+        // upstream's `add_offense` raises (the error is at the setter,
+        // `node.loc.line`/`column`).
         let Some(op) = node.equal_loc() else {
+            self.errors.push(node.location().start() as usize);
             return;
         };
         let edit = Edit {
@@ -2784,14 +2813,19 @@ pub mod parser_eq {
 mod tests {
     use super::*;
 
-    fn run(src: &str) -> Vec<Offense> {
+    fn run_with_errors(src: &str) -> (Vec<Offense>, Vec<usize>) {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let engine = parser_eq::Engine::Translation { it_blocks: false };
-        let mut offs = check(&file, &result.node(), engine, b"/x/t.rb");
+        let mut errors = vec![];
+        let mut offs = check(&file, &result.node(), engine, b"/x/t.rb", &mut errors);
         crate::offense::sort(&mut offs);
-        offs
+        (offs, errors)
+    }
+
+    fn run(src: &str) -> Vec<Offense> {
+        run_with_errors(src).0
     }
 
     /// (offense source, start, message method) of each offense.
@@ -2927,6 +2961,58 @@ mod tests {
             "f(-1).c = f(- 1).c.push(1)\n",
         ] {
             assert_eq!(offenses(src), vec![], "{src}");
+        }
+    }
+
+    /// A setter called as a method has no `loc.operator`: upstream's
+    /// `add_offense(nil)` raises at the setter.
+    #[test]
+    fn setter_called_as_method_raises() {
+        for (src, at) in [
+            (
+                "foo.[]=(foo.[].concat(x))
+",
+                vec![0],
+            ),
+            (
+                "foo&.[]=(foo.[].concat(x))
+",
+                vec![0],
+            ),
+            (
+                "  foo.[]=(foo&.[].push(x))
+",
+                vec![2],
+            ),
+            (
+                "a.b.[]=(a.b.[].concat(x)) { }
+",
+                vec![0],
+            ),
+            (
+                "x = foo.[]=(foo.[].concat(x))
+",
+                vec![4],
+            ),
+            (
+                "foo.[]=(foo.[].concat(x) { })
+",
+                vec![],
+            ),
+            (
+                "foo.[]=(bar.[].concat(x))
+",
+                vec![],
+            ),
+            (
+                "foo.[]=(foo.[].concat(x), 1)
+",
+                vec![],
+            ),
+        ] {
+            let (offs, errors) = run_with_errors(src);
+            assert_eq!(offs.len(), 0, "{src}");
+            assert_eq!(errors, at, "{src}");
         }
     }
 

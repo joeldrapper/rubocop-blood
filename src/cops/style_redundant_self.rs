@@ -213,6 +213,10 @@ impl super::NativeCop for RedundantSelf {
             itblock: target >= 3.4,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {
