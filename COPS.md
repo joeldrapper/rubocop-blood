@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 82 | 0 | 190 | 122 | 394 |
-| pending | 137 | 0 | 15 | 11 | 163 |
+| pending | 135 | 0 | 17 | 11 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
 ## All cops
@@ -543,7 +543,7 @@ Default-enabled first, then by cost.
 | Lint/DuplicateSetElement | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/EmptyBlock | pending |  | 0 | 0.00% | bridge |  |
 | Lint/EmptyClass | pending |  | 0 | 0.00% | bridge |  |
-| Lint/EmptyInPattern | pending |  | 0 | 0.00% | bridge |  |
+| Lint/EmptyInPattern | pending |  | 0 | 0.00% | ported | a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Lint/HashNewWithKeywordArgumentsAsDefault | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), stress file (capacity keys, 
             kwsplat, `&blk`, `&.`, `::Hash`, `Hash::new`, blocks, multiline); 
             autocorrect -a/-A (repos, specs). No options. |
@@ -654,7 +654,7 @@ Default-enabled first, then by cost.
 | Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | bridge |  |
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/NestedFileDirname | pending | safe | 0 | 0.00% | bridge |  |
-| Style/NilLambda | pending | safe | 0 | 0.00% | bridge |  |
+| Style/NilLambda | pending | safe | 0 | 0.00% | ported |  |
 | Style/NumberedParameters | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus; src and default corpus with `--only`, both styles; 
             adversarial files (lambdas, `super`, `&.`, CRLF, multibyte, heredocs, `it` 
             blocks) at TargetRubyVersion 2.6, 2.7, 3.3, 3.4. No autocorrect. |
