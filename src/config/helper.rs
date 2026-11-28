@@ -140,7 +140,7 @@ pub fn apply_state(ctx: &Ctx, resp: &Json) -> Result<(), ConfigError> {
     if let Some(dc) = resp.get("default_config")
         && let Value::Hash(h) = decode(dc)
     {
-        g.default_config = Some(Arc::new(h));
+        g.default_config = Some(h);
     }
     if let Some(reg) = resp.get("registry")
         && let Some(r) = Registry::from_json(reg)
@@ -182,7 +182,7 @@ pub fn decode(v: &Json) -> Value {
             }
         }
         Json::String(s) => Value::Str(s.clone()),
-        Json::Array(a) => Value::Array(a.iter().map(decode).collect()),
+        Json::Array(a) => Value::array(a.iter().map(decode).collect()),
         Json::Object(o) => {
             if o.len() == 1
                 && let Some(Json::Array(pairs)) = o.get("!h")
@@ -195,7 +195,7 @@ pub fn decode(v: &Json) -> Value {
                         h.insert(decode(&kv[0]), decode(&kv[1]));
                     }
                 }
-                return Value::Hash(h);
+                return Value::hash(h);
             }
             if o.len() <= 2 {
                 if let Some(Json::String(s)) = o.get("!sym") {
@@ -222,14 +222,14 @@ pub fn decode(v: &Json) -> Value {
                             h.insert(decode(&kv[0]), decode(&kv[1]));
                         }
                     }
-                    return Value::Hash(h);
+                    return Value::hash(h);
                 }
             }
             let mut h = Hash::new();
             for (k, v) in o {
                 h.insert(Value::Str(k.clone()), decode(v));
             }
-            Value::Hash(h)
+            Value::hash(h)
         }
     }
 }

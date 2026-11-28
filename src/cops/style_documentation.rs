@@ -37,9 +37,11 @@
 //! string, so `#:nodoc: all` needs spaces (not tabs); `nodoc_comment?` stops
 //! at the first ancestor whose first child is `nil`; `outer_module` searches
 //! the whole class, superclass and body included; the identifier joins with
-//! `::` and replaces only the first `::::`; an identifier whose namespace is
-//! not a constant, `self`, a call or a variable makes upstream raise, so the
-//! class gets no offense.
+//! `::` and replaces only the first `::::`; `__ENCODING__` is
+//! `Encoding::UTF_8` (`emit_encoding` is off); an identifier whose namespace
+//! is not a constant, `cbase`, `self`, a call or a variable makes upstream
+//! raise (`NoMethodError`, `namespace` on that node's `RuboCop::AST` class),
+//! so the class gets no offense and we report the same cop error at it.
 //!
 //! `AllCops: UseProjectIndex` sends the cop to the bridge (see
 //! `docs/project-index.md`); without an index upstream is file-local, which
@@ -58,7 +60,7 @@ pub const COP_NAME: &str = "Style/Documentation";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&Documentation),
-    notes: "Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge",
+    notes: "Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -148,13 +150,23 @@ impl Configured {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let comments = crate::directives::comments(file.parse);
-        check(
-            &file.source.raw,
-            &file.parse.node(),
-            &comments,
-            file.source.line_index(),
-            self,
-        )
+        let lines = file.source.line_index();
+        let (offenses, raised) =
+            check(&file.source.raw, &file.parse.node(), &comments, lines, self);
+        for r in raised {
+            let (line, column) = lines.line_col(r.at);
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line as u64),
+                column: Some(column as u64),
+                class: "NoMethodError".into(),
+                message: format!(
+                    "undefined method `namespace' for an instance of RuboCop::AST::{}",
+                    r.class
+                ),
+            });
+        }
+        offenses
     }
 }
 
@@ -457,34 +469,20 @@ impl<'pr> Builder<'pr> {
 
     /// Parser's `str`/`dstr` for a Prism `StringNode`.
     fn string(&mut self, n: &ruby_prism::StringNode<'pr>) -> Slot {
-        let content = n.content_loc().as_slice();
+        let kind = string_kind(n);
         match n.opening_loc() {
             Some(open) if open.as_slice().starts_with(b"<<") => {
-                let lines = content.iter().filter(|&&b| b == b'\n').count();
-                let (kind, slots) = match lines {
-                    0 => (K::Dstr, vec![]),
-                    1 => (K::Str, vec![Slot::Atom]),
-                    _ => (K::Dstr, vec![Slot::Atom]),
+                // An empty heredoc is a childless `dstr`.
+                let slots = if n.content_loc().as_slice().contains(&b'\n') {
+                    vec![Slot::Atom]
+                } else {
+                    vec![]
                 };
                 let i = self.add(kind, open.start() as usize, open.end() as usize, slots);
                 self.nodes[i].heredoc = true;
                 Slot::N(i)
             }
-            open => {
-                let interpolating = open.as_ref().is_some_and(|o| {
-                    let o = o.as_slice();
-                    o == b"\"" || (o.starts_with(b"%") && !o.starts_with(b"%q"))
-                });
-                let split = content.iter().enumerate().any(|(i, &b)| {
-                    b == b'\n' && !(interpolating && i > 0 && content[i - 1] == b'\\')
-                });
-                let kind = if split && open.is_some() {
-                    K::Dstr
-                } else {
-                    K::Str
-                };
-                self.push(kind, range(&n.location()), vec![Slot::Atom])
-            }
+            _ => self.push(kind, range(&n.location()), vec![Slot::Atom]),
         }
     }
 
@@ -1620,18 +1618,27 @@ impl<'pr> Visit<'pr> for Scan {
 const DEEP: usize = 1000;
 const DEEP_STACK: usize = 512 << 20;
 
-/// Runs the cop over one parsed file.
+/// Where upstream's `on_class`/`on_module` raises: the class or module's
+/// start and the `RuboCop::AST` class whose `namespace` is undefined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raised {
+    pub at: usize,
+    pub class: &'static str,
+}
+
+/// Runs the cop over one parsed file: its offenses and the nodes it raises
+/// at.
 pub fn check(
     src: &[u8],
     root: &Node<'_>,
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
-) -> Vec<Offense> {
+) -> (Vec<Offense>, Vec<Raised>) {
     let mut scan = Scan::default();
     scan.visit(root);
     if !scan.namespace {
-        return vec![];
+        return (vec![], vec![]);
     }
     if scan.max_depth > DEEP {
         // Prism's nodes cannot cross threads: parse the bytes again there.
@@ -1660,7 +1667,7 @@ fn run(
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
-) -> Vec<Offense> {
+) -> (Vec<Offense>, Vec<Raised>) {
     let tree = Builder::build(root, cop.settings.whitequark);
     let infos: Vec<CommentInfo<'_>> = comments
         .iter()
@@ -1680,6 +1687,7 @@ fn run(
         cop,
     };
     let mut out = vec![];
+    let mut raised = vec![];
     for (i, n) in tree.nodes.iter().enumerate() {
         let body = match n.kind {
             // `on_class`: `return unless node.body`.
@@ -1690,11 +1698,36 @@ fn run(
             K::Module => n.slots[1],
             _ => continue,
         };
-        if let Some(o) = ctx.check(i, body) {
-            out.push(o);
+        match ctx.check(i, body) {
+            Ok(Some(o)) => out.push(o),
+            Ok(None) => {}
+            Err(class) => raised.push((i, Raised { at: n.start, class })),
         }
     }
-    out
+    // The commissioner calls `on_class`/`on_module` walking the tree in
+    // pre-order; errors are reported in that order.
+    if raised.len() > 1 {
+        let rank = preorder_ranks(&tree);
+        raised.sort_by_key(|(i, _)| rank[*i]);
+    }
+    (out, raised.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Each node's position in a pre-order walk of the tree from its root.
+fn preorder_ranks(tree: &Tree<'_>) -> Vec<usize> {
+    let mut rank = vec![usize::MAX; tree.nodes.len()];
+    let mut stack: Vec<usize> = tree.root.into_iter().collect();
+    let mut next = 0;
+    while let Some(i) = stack.pop() {
+        rank[i] = next;
+        next += 1;
+        for s in tree.nodes[i].slots.iter().rev() {
+            if let Slot::N(c) = *s {
+                stack.push(c);
+            }
+        }
+    }
+    rank
 }
 
 impl Ctx<'_, '_, '_> {
@@ -1706,17 +1739,29 @@ impl Ctx<'_, '_, '_> {
         self.lines.line_of(self.node(i).start)
     }
 
-    fn check(&self, n: usize, body: Slot) -> Option<Offense> {
+    /// `check`: the offense, if any, or `Err` with the class of the node
+    /// whose `namespace` raises.
+    fn check(&self, n: usize, body: Slot) -> Result<Option<Offense>, &'static str> {
+        match self.check_unless_raised(n, body) {
+            Ok(o) => Ok(o),
+            Err(Some(class)) => Err(class),
+            Err(None) => Ok(None),
+        }
+    }
+
+    fn check_unless_raised(&self, n: usize, body: Slot) -> Unqualified<Option<Offense>> {
         if self.namespace(body)
             || self.documentation_comment(n)
             || self.constant_allowed(n)
             || self.nodoc_self_or_outer_module(n)
             || self.include_statement_only(body)
         {
-            return None;
+            return Ok(None);
         }
         let node = self.node(n);
-        let ident = node.ident.as_ref()?;
+        let Some(ident) = node.ident.as_ref() else {
+            return Ok(None);
+        };
         let identifier = self.identifier(n)?;
         let kind = if node.kind == K::Class {
             "class"
@@ -1724,14 +1769,14 @@ impl Ctx<'_, '_, '_> {
             "module"
         };
         let message = format!("Missing top-level documentation comment for `{kind} {identifier}`.");
-        Some(super::util::offense(
+        Ok(Some(super::util::offense(
             COP_NAME,
             Severity::Convention,
             message,
             node.start,
             ident.location().end() as usize,
             None,
-        ))
+        )))
     }
 
     // `namespace?`
@@ -1910,7 +1955,7 @@ impl Ctx<'_, '_, '_> {
 
     /// `identifier`: the class/module names from the outermost, or `None`
     /// where upstream raises (a namespace it cannot qualify).
-    fn identifier(&self, n: usize) -> Option<String> {
+    fn identifier(&self, n: usize) -> Unqualified<String> {
         let mut chain = vec![n];
         let mut p = self.node(n).parent;
         while let Some(a) = p {
@@ -1921,18 +1966,22 @@ impl Ctx<'_, '_, '_> {
         }
         let mut parts = vec![];
         for &c in chain.iter().rev() {
-            parts.extend(self.qualify_const(self.node(c).ident.as_ref()?)?);
+            parts.extend(self.qualify_const(self.node(c).ident.as_ref().ok_or(None)?)?);
         }
-        Some(parts.join("::").replacen("::::", "::", 1))
+        Ok(parts.join("::").replacen("::::", "::", 1))
     }
 
     /// `qualify_const`.
-    fn qualify_const(&self, node: &Node<'_>) -> Option<Vec<String>> {
+    fn qualify_const(&self, node: &Node<'_>) -> Unqualified<Vec<String>> {
         let name = |id: &[u8]| String::from_utf8_lossy(id).into_owned();
         if let Some(c) = node.as_constant_read_node() {
-            return Some(vec![name(c.name().as_slice())]);
+            return Ok(vec![name(c.name().as_slice())]);
         }
-        let p = node.as_constant_path_node()?;
+        // `(const (const nil :Encoding) :UTF_8)`, whatever the encoding.
+        if node.as_source_encoding_node().is_some() {
+            return Ok(vec!["Encoding".into(), "UTF_8".into()]);
+        }
+        let p = node.as_constant_path_node().ok_or(None)?;
         let mut parts = match p.parent() {
             None => vec!["::".to_string()],
             Some(scope) => {
@@ -1946,18 +1995,112 @@ impl Ctx<'_, '_, '_> {
                 let call = |first: Option<u8>| {
                     self.cop.settings.whitequark && first.is_some_and(|b| b >= 0x80)
                 };
-                if lexer_const.is_some_and(|f| !call(f)) {
+                if lexer_const.is_some_and(|f| !call(f))
+                    || scope.as_source_encoding_node().is_some()
+                {
                     self.qualify_const(&scope)?
                 } else if lexer_const.is_some() || qualifies_by_source(&scope) {
                     let (s, e) = range(&scope.location());
                     vec![String::from_utf8_lossy(&self.src[s..e]).into_owned()]
                 } else {
-                    return None;
+                    return Err(Some(ast_class(&scope)));
                 }
             }
         };
-        parts.push(name(p.name()?.as_slice()));
-        Some(parts)
+        parts.push(name(p.name().ok_or(None)?.as_slice()));
+        Ok(parts)
+    }
+}
+
+/// A result `qualify_const` may not reach: `Err(Some(class))` where upstream
+/// raises on a node of that `RuboCop::AST` class, `Err(None)` for a shape a
+/// valid parse does not produce (no offense).
+type Unqualified<T> = Result<T, Option<&'static str>>;
+
+/// Parser's `str` or `dstr` for a Prism `StringNode`: a heredoc of two or
+/// more lines (or none) and a multi-line literal with an opening are `dstr`.
+fn string_kind(n: &ruby_prism::StringNode<'_>) -> K {
+    let content = n.content_loc().as_slice();
+    match n.opening_loc() {
+        Some(open) if open.as_slice().starts_with(b"<<") => {
+            match content.iter().filter(|&&b| b == b'\n').count() {
+                1 => K::Str,
+                _ => K::Dstr,
+            }
+        }
+        Some(open) if splits(open.as_slice(), content) => K::Dstr,
+        _ => K::Str,
+    }
+}
+
+/// Whether a quoted literal opened by `open` is split into parts at its
+/// newlines (`str` to `dstr`, `sym` to `dsym`): any newline but an escaped
+/// one in an interpolating literal.
+fn splits(open: &[u8], content: &[u8]) -> bool {
+    let interpolating = open == b"\""
+        || open == b":\""
+        || (open.starts_with(b"%") && !open.starts_with(b"%q") && !open.starts_with(b"%s"));
+    content
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && !(interpolating && i > 0 && content[i - 1] == b'\\'))
+}
+
+/// The `RuboCop::AST` class (`Builder::NODE_MAP`) of the Parser node for a
+/// namespace `qualify_const` cannot name, whose `namespace` raises.
+fn ast_class(node: &Node<'_>) -> &'static str {
+    match node {
+        Node::IntegerNode { .. } | Node::SourceLineNode { .. } => "IntNode",
+        Node::FloatNode { .. } => "FloatNode",
+        Node::RationalNode { .. } => "RationalNode",
+        Node::ImaginaryNode { .. } => "ComplexNode",
+        Node::StringNode { .. } => match string_kind(&node.as_string_node().unwrap()) {
+            K::Dstr => "DstrNode",
+            _ => "StrNode",
+        },
+        Node::SourceFileNode { .. }
+        | Node::XStringNode { .. }
+        | Node::InterpolatedXStringNode { .. } => "StrNode",
+        Node::InterpolatedStringNode { .. } => "DstrNode",
+        Node::SymbolNode { .. } => {
+            let sym = node.as_symbol_node().unwrap();
+            match sym.opening_loc() {
+                Some(o) if splits(o.as_slice(), sym.content_loc().as_slice()) => "Node",
+                _ => "SymbolNode",
+            }
+        }
+        Node::RegularExpressionNode { .. } | Node::InterpolatedRegularExpressionNode { .. } => {
+            "RegexpNode"
+        }
+        Node::ArrayNode { .. } => "ArrayNode",
+        Node::HashNode { .. } => "HashNode",
+        // A call with a literal block, `->`: `block`/`numblock`/`itblock`.
+        Node::CallNode { .. } | Node::LambdaNode { .. } => "BlockNode",
+        Node::SuperNode { .. } => match node.as_super_node().unwrap().block() {
+            Some(b) if b.as_block_node().is_some() => "BlockNode",
+            _ => "SuperNode",
+        },
+        Node::ForwardingSuperNode { .. } => {
+            match node.as_forwarding_super_node().unwrap().block() {
+                Some(_) => "BlockNode",
+                None => "SuperNode",
+            }
+        }
+        Node::DefinedNode { .. } => "DefinedNode",
+        Node::BeginNode { .. } => "KeywordBeginNode",
+        Node::IfNode { .. } | Node::UnlessNode { .. } => "IfNode",
+        Node::CaseNode { .. } => "CaseNode",
+        Node::CaseMatchNode { .. } => "CaseMatchNode",
+        Node::WhileNode { .. } => "WhileNode",
+        Node::UntilNode { .. } => "UntilNode",
+        Node::ForNode { .. } => "ForNode",
+        Node::DefNode { .. } => "DefNode",
+        Node::ClassNode { .. } => "ClassNode",
+        Node::ModuleNode { .. } => "ModuleNode",
+        Node::SingletonClassNode { .. } => "SelfClassNode",
+        // `begin` (parentheses), `nil`, `true`, `false`, `dsym`, `nth_ref`,
+        // `back_ref`, ...
+        _ => "Node",
     }
 }
 
@@ -2002,6 +2145,7 @@ mod tests {
         let lines = crate::source::LineIndex::new(src);
         let cop = Configured::new(settings);
         let mut v: Vec<_> = check(src, &parse.node(), &comments, &lines, &cop)
+            .0
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect();
@@ -2109,8 +2253,65 @@ mod tests {
             messages("class obj&.m::C\n  def x; end\nend\n"),
             ["Missing top-level documentation comment for `class obj&.m::C`."]
         );
+        assert_eq!(
+            messages("class __ENCODING__::C\n  def x; end\nend\n"),
+            ["Missing top-level documentation comment for `class Encoding::UTF_8::C`."]
+        );
         // Upstream raises on a namespace it cannot qualify.
         assert!(messages("class (A)::B\n  def x; end\nend\n").is_empty());
+    }
+
+    /// The nodes upstream raises at, with the class `namespace` is called on.
+    fn raised(src: &str) -> Vec<(usize, &'static str)> {
+        let src = src.as_bytes();
+        let parse = ruby_prism::parse(src);
+        let comments = crate::directives::comments(&parse);
+        let lines = crate::source::LineIndex::new(src);
+        let cop = Configured::new(settings());
+        let (_, raised) = check(src, &parse.node(), &comments, &lines, &cop);
+        raised.into_iter().map(|r| (r.at, r.class)).collect()
+    }
+
+    #[test]
+    fn unqualifiable_namespaces_raise() {
+        for (ns, class) in [
+            ("(A)", "Node"),
+            ("1", "IntNode"),
+            ("__LINE__", "IntNode"),
+            ("1i", "ComplexNode"),
+            ("\"s\"", "StrNode"),
+            ("\"a\" \"b\"", "DstrNode"),
+            ("`x`", "StrNode"),
+            (":\"s#{x}\"", "Node"),
+            (":\"a\nb\"", "Node"),
+            ("%s(a\nb)", "Node"),
+            (":\"a\\\nb\"", "SymbolNode"),
+            ("[1]", "ArrayNode"),
+            ("nil", "Node"),
+            ("foo {}", "BlockNode"),
+            ("-> {}", "BlockNode"),
+            ("super", "SuperNode"),
+            ("begin; A; end", "KeywordBeginNode"),
+            ("class << self; end", "SelfClassNode"),
+        ] {
+            let src = format!("class {ns}::C\n  def x; end\nend\n");
+            assert_eq!(raised(&src), [(0, class)], "{src}");
+            assert!(messages(&src).is_empty(), "{src}");
+        }
+        // The identifier includes every enclosing class's name.
+        assert_eq!(
+            raised("class (A)::B\n  module C\n    def x; end\n  end\nend\n"),
+            [(15, "Node")]
+        );
+        // Pre-order: the class before the module in its name.
+        assert_eq!(
+            raised("class (module X; end)::C\n  def x; end\nend\n"),
+            [(0, "Node"), (7, "Node")]
+        );
+        // Only a class the cop would report raises.
+        assert!(raised("# Doc.\nclass (A)::B\n  def x; end\nend\n").is_empty());
+        assert!(raised("class (A)::B\nend\n").is_empty());
+        assert!(raised("class (A)::B\n  include C\nend\n").is_empty());
     }
 
     #[test]
@@ -2143,7 +2344,7 @@ mod tests {
                         let comments = crate::directives::comments(&parse);
                         let lines = crate::source::LineIndex::new(&src);
                         let cop = Configured::new(Settings::default());
-                        check(&src, &parse.node(), &comments, &lines, &cop).len()
+                        check(&src, &parse.node(), &comments, &lines, &cop).0.len()
                     })
                     .unwrap()
                     .join()

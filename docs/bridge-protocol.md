@@ -1,12 +1,15 @@
 # Ruby bridge protocol
 
-Status: **v2, not frozen.** Any change to anything on this page bumps the
+Status: **v5, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
 response's `st`, `correctors` and `others` (see [Autocorrect](#autocorrect)).
 v2 added the config document's `registry` (the run's cop selection and
 options, see [Config document](#config-document)).
+v3 added the `cops` request's `stdin`.
+v4 added the `inspect` response's `crash` (see [Errors](#errors)).
+v5 added the `config` request's `evict`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -50,7 +53,7 @@ both are ~47 µs), so binary is the format.
 Sent once, as soon as RuboCop is loaded. Receiving it is "ready".
 
 ```json
-{"op":"hello","protocol":2,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
+{"op":"hello","protocol":3,"rubocop_version":"1.92.3","ruby_version":"3.3.6",
  "ruby_engine":"ruby","yjit":false,"pid":1234,"boot_us":431000}
 ```
 
@@ -69,6 +72,12 @@ refuse a worker whose `protocol` differs from its own.
 replaces it. The payload is the config document (below). Response:
 `{"ok":true,"seq":1,"t":{...}}`. Configs are ~150 KB, so they are sent once
 per worker, never per file.
+
+`evict` (optional) lists config ids the worker drops, with their cop sets,
+before registering this one: `{"op":"config","seq":9,"config":40,"evict":[7],"len":...}`.
+The client keeps each worker to its most recently used configs
+(`RUBOCOP_NATIVE_WORKER_CONFIGS`, default 32), and registers an evicted
+config again if it needs it later.
 
 #### Config document
 
@@ -157,6 +166,11 @@ which the cops are instantiated with (`options[:autocorrect]`,
 {"op":"cops","seq":2,"config":1,"set":1,"names":["..."],
  "autocorrect":{"safe":true,"disable_uncorrectable":false}}
 ```
+
+With `--stdin` the set carries `"stdin":true`: the cops get
+`options[:stdin]`, set to each `inspect` request's source (upstream holds
+the stdin source there and updates it after every correction pass;
+`Lint/ScriptPermission` checks that the key is present).
 
 ### `inspect`: run cops on one file
 
@@ -313,6 +327,13 @@ next pass on the result, until a pass corrects nothing. It writes the file
   `SystemStackError`, a `LoadError` from a cop's lazy load): the response is
   `{"ok":false,"seq":N,"error":{"class":...,"message":...,"backtrace":[...]}}`
   and the worker carries on with the next request.
+- **An investigation raises past the Commissioner** (`StandardError`,
+  `SyntaxError` or `LoadError` while parsing or investigating a file, e.g.
+  rubocop-ast's traversal on a node it doesn't expect): upstream's run aborts
+  there (`CLI#run` prints the error and exits 2), so the `inspect` response is
+  `{"ok":false,"seq":N,"crash":true,"error":{"class":...,"message":...,"backtrace":[...]}}`,
+  with the backtrace cut before the worker's own frames. The client ends the
+  run the same way. The worker carries on with the next request.
 - **The stream is unusable** (a header that isn't JSON, a short payload): the
   worker can't know where the next message starts, so it writes a line to
   stderr and exits with status 3. The client sees EOF, reports the file it was
@@ -388,8 +409,8 @@ together: `worker.rb` lives in this repository). Once frozen, additive changes
 - A worker is spawned when a pool thread gets its first file and is kept for
   the run; `--workers N` starts at most N (never more than there are files).
   Files are handed out one at a time from a shared queue.
-- Per worker, `config` and `cops` are sent once; per file only the path, the
-  ids and the bytes.
+- Per worker, `config` and `cops` are sent once (again only after an
+  eviction); per file only the path, the ids and the bytes.
 - What the worker caches per (config, cop set): the `Config` (and its
   per-cop config memo), the cop classes, one set of instances with validated
   config. What it can't cache: instances across files. Like `Team#be_ready`, it

@@ -134,6 +134,10 @@ impl super::NativeCop for StringLiterals {
         // `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(cfg))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {

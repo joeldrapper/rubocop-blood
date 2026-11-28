@@ -106,6 +106,10 @@ impl super::NativeCop for InterpolationCheck {
         }
         Ok(Box::new(cfg))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl Cfg {

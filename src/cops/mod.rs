@@ -181,6 +181,9 @@ pub struct FileContext<'a> {
     /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
     /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
     pub autocorrect: bool,
+    /// `--stdin` (upstream's `@options.key?(:stdin)`, which
+    /// `Lint/ScriptPermission` checks).
+    pub stdin: bool,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -215,6 +218,7 @@ impl<'a> FileContext<'a> {
             comment_config: None,
             ignore_disable_comments: false,
             autocorrect: false,
+            stdin: false,
         }
     }
 
