@@ -4,6 +4,7 @@
 //! the nil-methods list (`nil_methods`).
 
 pub mod alignment_corrector;
+pub mod magic_comment;
 mod nil_methods;
 mod parser_eq;
 mod shapes;
