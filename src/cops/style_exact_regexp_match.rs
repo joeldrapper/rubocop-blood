@@ -253,6 +253,9 @@ fn splits_lines(content: &[u8], plain: bool) -> bool {
     let mut i = 0;
     while i < content.len() {
         match content[i] {
+            // A backslash-CRLF continuation is one escaped line break
+            // (Parser reads the source with CRLF normalized to LF).
+            b'\\' if !plain && content[i + 1..].starts_with(b"\r\n") => i += 3,
             b'\\' if !plain => i += 2,
             b'\n' if i + 1 < content.len() => return true,
             _ => i += 1,
