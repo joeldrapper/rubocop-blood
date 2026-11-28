@@ -7,13 +7,13 @@
 //! none and is not a Parser `kwbegin`). The cop never calls `ignore_node`,
 //! so `ignored_node?` is always false.
 //!
-//! The `start_of_line` range and the `align_end` correction follow
-//! `layout_end_alignment.rs` / `layout_def_end_alignment.rs` (copied, as
-//! they are private there); the correction is built as a
+//! The `start_of_line` range follows `layout_end_alignment.rs` (private
+//! there); the correction is `alignment_corrector::align_end_into`, as in
+//! `Layout/EndAlignment` and `Layout/DefEndAlignment`, built as a
 //! [`crate::corrector::Corrector`] because the non-blank case is an
 //! `insert_after` on the whole whitespace range.
 
-use crate::corrector::Corrector;
+use super::util::alignment_corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{BeginNode, Node, Visit};
@@ -39,7 +39,7 @@ pub struct Settings {
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&BeginEndAlignment),
-    notes: "porting",
+    notes: "0 diffs incl. edits: spec corpus (g01-g04, 3 offenses) and 9 of 10 corpus variants; discourse/default has 1 unrelated Lint/ShadowedException diff from main; native -a/-A not yet verified",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -183,19 +183,13 @@ impl<'a> Walker<'a> {
             vec![b' '; column]
         };
         let ls = self.idx.line_start(self.line(end.0));
-        // `whitespace.source.strip.empty?` (`strip` also drops NULs).
-        let blank = self.src[ls..end.0].iter().all(|&b| ws(b) || b == 0);
-        let mut c = Corrector::new(self.src.len());
-        let r = if blank {
-            c.replace(ls, end.0, indent)
-        } else {
-            let mut s = vec![b'\n'];
-            s.extend(indent);
-            c.insert_after(ls, end.0, s)
-        };
-        debug_assert!(r.is_ok());
-        // An empty corrector makes the offense `:unsupported`.
-        let correctable = r.is_ok() && !c.is_empty();
+        let corrector = alignment_corrector::corrector(self.src, |c| {
+            alignment_corrector::align_end_into(c, self.src, ls, end.0, &indent)
+        });
+        // An empty corrector (replacing an empty prefix with nothing) makes
+        // the offense `:unsupported`.
+        let corrector = corrector.filter(|c| !c.is_empty());
+        let correctable = corrector.is_some();
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -203,7 +197,7 @@ impl<'a> Walker<'a> {
             begin: end.0,
             end: end.1,
             correctable,
-            corrector: correctable.then_some(c),
+            corrector,
             ..Offense::default()
         });
     }
