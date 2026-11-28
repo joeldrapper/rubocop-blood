@@ -24,7 +24,7 @@
 //! `src/cops/util/`.
 
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{begins_its_line, column, is_space, line0, line_end_of, line_start_of};
+use super::util::{begins_its_line, column, is_space, line_end_of, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -92,7 +92,11 @@ pub struct ParentPair {
 
 /// Every literal of `kind` that is a pair's key or value, by its start,
 /// with that pair (Prism `AssocNode`s live only in hash elements).
-pub fn parent_pairs(src: &SourceFile, parse: &ParseResult<'_>, kind: Literal) -> HashMap<usize, ParentPair> {
+pub fn parent_pairs(
+    src: &SourceFile,
+    parse: &ParseResult<'_>,
+    kind: Literal,
+) -> HashMap<usize, ParentPair> {
     let mut v = ParentPairs {
         src,
         kind,
@@ -173,7 +177,10 @@ pub fn each_argument_node<'pr>(
             walker.visit(&a);
         }
     }
-    if let Some(b) = call.block().filter(|b| b.as_block_argument_node().is_some()) {
+    if let Some(b) = call
+        .block()
+        .filter(|b| b.as_block_argument_node().is_some())
+    {
         walker.visit(&b);
     }
     let paren_line = line0(src, paren);
@@ -300,7 +307,10 @@ impl<'pr> Visit<'pr> for ArgumentWalker<'pr> {
 /// `left_brace.source_line =~ /\S/`.
 fn start_of_line_column(src: &SourceFile, byte: usize) -> i64 {
     let start = line_start_of(src, byte);
-    src.raw[start..].iter().take_while(|&&b| is_space(b)).count() as i64
+    src.raw[start..]
+        .iter()
+        .take_while(|&&b| is_space(b))
+        .count() as i64
 }
 
 /// `indent_base(left_brace, first, left_parenthesis)`; `has_first` is
@@ -314,7 +324,10 @@ pub fn indent_base(
     left_paren: Option<usize>,
 ) -> (i64, IndentBase) {
     if style == Style::AlignBrackets {
-        return (column(src, left_brace) as i64, IndentBase::LeftBraceOrBracket);
+        return (
+            column(src, left_brace) as i64,
+            IndentBase::LeftBraceOrBracket,
+        );
     }
     if let Some(pair) = parent.filter(|_| has_first)
         && pair.key_and_value_same_line
@@ -330,7 +343,10 @@ pub fn indent_base(
             IndentBase::FirstColumnAfterLeftParenthesis,
         );
     }
-    (start_of_line_column(src, left_brace), IndentBase::StartOfLine)
+    (
+        start_of_line_column(src, left_brace),
+        IndentBase::StartOfLine,
+    )
 }
 
 /// `check_first`: the column delta for the first element starting at
@@ -541,7 +557,13 @@ impl<'pr> Checker<'_, '_> {
             self.check_first_pair(start, &elements, fp, left_brace, left_paren);
         }
         let right_brace = hash.closing_loc().start() as usize;
-        self.check_right_brace(start, right_brace, first_pair.is_some(), left_brace, left_paren);
+        self.check_right_brace(
+            start,
+            right_brace,
+            first_pair.is_some(),
+            left_brace,
+            left_paren,
+        );
     }
 
     fn check_first_pair(
@@ -681,7 +703,10 @@ impl<'pr> Checker<'_, '_> {
     ) {
         // A right brace on the line of the last value is accepted.
         let start = line_start_of(self.src(), right_brace);
-        if self.src().raw[start..right_brace].iter().any(|&b| !is_space(b)) {
+        if self.src().raw[start..right_brace]
+            .iter()
+            .any(|&b| !is_space(b))
+        {
             return;
         }
         let (expected, ty) = indent_base(

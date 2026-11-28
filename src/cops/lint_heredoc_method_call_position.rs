@@ -34,7 +34,7 @@
 //! chain (visited first, as in Parser's pre-order walk) reports; the others
 //! are dropped as `add_offense` drops a repeated range, corrector unrun.
 
-use super::util::{line0, line_end_of, line_start_of, offense, send_range};
+use super::util::{line_end_of, line_start_of, line0, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
