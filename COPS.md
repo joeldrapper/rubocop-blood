@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 167 | 0 | 138 | 89 | 394 |
+| true | 164 | 0 | 141 | 89 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -146,7 +146,7 @@ Default-enabled first, then by cost.
             MinDigits/Strict/AllowedNumbers/AllowedPatterns variants, parser_whitequark 
             and parser_prism sign shapes; autocorrect -a/-A on repos and specs |
 | Style/MethodDefParentheses | true | safe | 692 | 0.13% | verified | zero diffs: spec corpus, 5 repos (src + default), all three EnforcedStyle values; autocorrect -a/-A on rails/mastodon/discourse (every style) and the spec corpus |
-| Style/SymbolLiteral | true | safe | 660 | 0.12% | bridge |  |
+| Style/SymbolLiteral | true | safe | 660 | 0.12% | ported | 0 diffs: spec corpus and 10 real-world runs (offenses, -a, -A); scratch files (alias/undef, %i, %s, labels, `"k":` keys, pattern matching, interpolation, CRLF, Latin-1). No options |
 | Metrics/ModuleLength | true |  | 651 | 0.12% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
 | Lint/UnreachableLoop | true |  | 635 | 0.12% | verified | 0 diffs: spec corpus, 5 repos (own/default config), AllowedPatterns [] / string patterns / IgnoredPatterns on default repos, 66-offense edge corpus (siblings, or/next, unless, in guards, kwbegin, parens, each_*, &., Kernel) |
 | Style/SafeNavigation | true | unsafe | 634 | 0.12% | bridge |  |
@@ -199,7 +199,7 @@ Default-enabled first, then by cost.
 | Style/OrAssignment | true | safe | 385 | 0.07% | bridge |  |
 | Style/AndOr | true | unsafe | 384 | 0.07% | verified | both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle always on default repos, edge cases under Parser and Prism engines; autocorrect native (-a/-A on rails/mastodon/discourse, -A on spec corpus) |
 | Style/BisectedAttrAccessor | true | safe | 381 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (default + src), adversarial body shapes; no options; corrects in the bridge (upstream corrects in `after_class`, tied to no offense) |
-| Style/EachWithObject | true | safe | 378 | 0.07% | bridge |  |
+| Style/EachWithObject | true | safe | 378 | 0.07% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses and -a/-A corrections) |
 | Style/Lambda | true | safe | 373 | 0.07% | bridge |  |
 | Style/Proc | true | safe | 373 | 0.07% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/OptionalArguments | true |  | 372 | 0.07% | ported | 0 diffs: spec corpus, corpus (default and own configs), edge cases (rest, mlhs, kwargs, singleton defs, CRLF, multibyte) |
@@ -224,7 +224,7 @@ Default-enabled first, then by cost.
 | Style/NegatedIf | true | safe | 321 | 0.06% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, EnforcedStyle prefix/postfix on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. the `if (())` NoMethodError |
 | Lint/MissingSuper | true |  | 311 | 0.06% | verified | Verified: spec corpus, 5 repos (own and default config), 
             AllowedParentClasses. No project index (no rubydex). |
-| Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | bridge |  |
+| Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | ported | 0 diffs: spec corpus, real-world corpus, autocorrect -a/-A |
 | Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | bridge |  |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | bridge |  |
