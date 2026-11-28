@@ -232,7 +232,8 @@ fn var_is_required(body: &Node<'_>, names: &[Vec<u8>]) -> bool {
 
 impl Walker<'_, '_> {
     fn text(&self, (b, e): (usize, usize)) -> String {
-        String::from_utf8_lossy(&self.file.source.raw[b..e]).into_owned()
+        // Parser's buffer: transcoded to UTF-8, CRLF normalized to LF.
+        self.file.source.text(b, e).into_owned()
     }
 
     fn on_block(&mut self, call: &CallNode<'_>, block: &ruby_prism::BlockNode<'_>) {
