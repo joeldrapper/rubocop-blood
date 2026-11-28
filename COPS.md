@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 107 | 0 | 179 | 108 | 394 |
-| pending | 151 | 0 | 6 | 6 | 163 |
+| pending | 150 | 0 | 7 | 6 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
 ## All cops
@@ -576,7 +576,7 @@ Default-enabled first, then by cost.
 | Style/ArrayIntersect | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ArrayIntersectWithSingleElement | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/BitwisePredicate | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/CollectionCompact | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
 | Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/CombinableDefined | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ComparableBetween | pending | unsafe | 0 | 0.00% | bridge |  |
