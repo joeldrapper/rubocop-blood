@@ -20,11 +20,11 @@
 //!   approximated by identity or equal source text.
 //! * `ignore_node(node)` after an offense runs inside the corrector block,
 //!   which upstream only yields when the offense's lines are not disabled by
-//!   a directive; hence `FileContext::comment_config`.
+//!   a directive; hence `FileContext::enabled_lines`.
 //! * Corrections are built with Parser's `TreeRewriter` action
 //!   tree, so the edit list is `as_replacements` exactly.
 
-use crate::directives::{Comment, CommentConfig};
+use crate::directives::Comment;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{
@@ -169,9 +169,7 @@ impl super::ConfiguredCop for Configured {
             &file.parse.node(),
             &comments,
             self,
-            // `enabled_line?` is true everywhere with --ignore-disable-comments.
-            file.comment_config
-                .filter(|_| !file.ignore_disable_comments),
+            &|b, e| file.enabled_lines(COP_NAME, b, e),
             file.config.target_ruby_version() >= 3.4,
         )
     }
@@ -184,7 +182,7 @@ pub fn check(
     root: &Node<'_>,
     comments: &[Comment],
     cfg: &Configured,
-    cc: Option<&CommentConfig>,
+    enabled: &dyn Fn(usize, usize) -> bool,
     itblocks: bool,
 ) -> Vec<Offense> {
     let mut by_line = HashMap::new();
@@ -195,7 +193,7 @@ pub fn check(
         cfg,
         src,
         lines,
-        cc,
+        enabled,
         comments: by_line,
         itblocks,
         stack: vec![],
@@ -297,7 +295,8 @@ struct Walker<'a, 'pr> {
     cfg: &'a Configured,
     src: &'a [u8],
     lines: &'a LineIndex,
-    cc: Option<&'a CommentConfig>,
+    /// `enabled_lines?` for an offense range.
+    enabled: &'a dyn Fn(usize, usize) -> bool,
     comments: HashMap<usize, Comment>,
     itblocks: bool,
     stack: Vec<Node<'pr>>,
@@ -566,9 +565,7 @@ impl<'a, 'pr> Walker<'a, 'pr> {
             return;
         }
         let message = self.message(i, blk);
-        let disabled = self
-            .cc
-            .is_some_and(|c| c.offense_disabled(COP_NAME, blk.open.0, blk.open.1));
+        let disabled = !(self.enabled)(blk.open.0, blk.open.1);
         let edits = self.autocorrect(i, blk);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -1429,7 +1426,7 @@ mod tests {
             &parse.node(),
             &comments,
             &cfg(style),
-            None,
+            &|_, _| true,
             false,
         )
         .into_iter()

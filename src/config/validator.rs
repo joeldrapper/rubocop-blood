@@ -293,7 +293,7 @@ impl Validation<'_> {
             let Some(Value::Hash(cfg)) = self.hash.get(*name) else {
                 continue;
             };
-            for (style_name, style) in cfg {
+            for (style_name, style) in cfg.iter() {
                 let sn = style_name.to_s();
                 if !sn.starts_with("Enforced") {
                     continue;
@@ -340,13 +340,13 @@ impl Validation<'_> {
         let Some(Value::Hash(dflt)) = hget(default, "Lint/Syntax") else {
             return Ok(());
         };
-        let mut merged = dflt.clone();
+        let mut merged = (**dflt).clone();
         if let Value::Hash(s) = syntax {
-            for (k, v) in s {
+            for (k, v) in s.iter() {
                 merged.insert(k.clone(), v.clone());
             }
         }
-        if Value::Hash(merged).ruby_eq(&Value::Hash(dflt.clone())) {
+        if Value::hash(merged).ruby_eq(&Value::Hash(dflt.clone())) {
             return Ok(());
         }
         Err(ConfigError::validation(format!(

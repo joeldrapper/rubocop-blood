@@ -136,3 +136,36 @@ pub fn is_class_constructor_send(call: &CallNode<'_>) -> bool {
         _ => false,
     }
 }
+
+/// The names `bare_access_modifier_declaration?` accepts.
+pub const BARE_ACCESS_MODIFIERS: &[&[u8]] =
+    &[b"public", b"protected", b"private", b"module_function"];
+
+/// `bare_access_modifier_declaration?` on the call's Parser `send` (any
+/// literal block is ignored): `(send nil? {:public :protected :private
+/// :module_function})`. `bare_access_modifier?` adds `in_macro_scope?`.
+pub fn is_bare_access_modifier_declaration(call: &CallNode<'_>) -> bool {
+    !call.is_safe_navigation()
+        && call.receiver().is_none()
+        && !has_parser_args(call)
+        && BARE_ACCESS_MODIFIERS.contains(&call.name().as_slice())
+}
+
+/// The children of the Parser `begin` a body (a class, module or program
+/// `StatementsNode`) becomes: its statements when there are two or more,
+/// the inner statements of a lone parenthesized statement (`(a; b)`, `(a)`
+/// and `()` are `begin`s too), and `None` when the body is not a `begin`.
+pub fn parser_begin_children<'pr>(body: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
+    let stmts = body.as_statements_node()?.body();
+    if stmts.len() >= 2 {
+        return Some(stmts.iter().collect());
+    }
+    let paren = stmts.iter().next()?.as_parentheses_node()?;
+    Some(match paren.body() {
+        None => vec![],
+        Some(b) => match b.as_statements_node() {
+            Some(s) => s.body().iter().collect(),
+            None => vec![b],
+        },
+    })
+}
