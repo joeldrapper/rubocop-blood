@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 71 | 0 | 192 | 131 | 394 |
+| true | 69 | 0 | 194 | 131 | 394 |
 | pending | 132 | 0 | 18 | 13 | 163 |
 | false | 40 | 0 | 9 | 7 | 56 |
 
@@ -458,7 +458,7 @@ Default-enabled first, then by cost.
 | Bundler/OrderedGems | true | safe | 15 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A; comment association (TreatCommentsAsGroupSeparators: false) replayed over Prism |
 | Style/HashLikeCase | true |  | 13 | 0.00% | bridge |  |
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | ported | zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine |
-| Style/ExponentialNotation | true |  | 12 | 0.00% | bridge |  |
+| Style/ExponentialNotation | true |  | 12 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), all styles, spaced/commented unary signs |
 | Style/Not | true | safe | 11 | 0.00% | ported |  |
 | Lint/FloatOutOfRange | true |  | 11 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), stress files under 
             parser_whitequark and parser_prism (Ruby's Float() digit truncation reproduced, 
@@ -492,7 +492,7 @@ Default-enabled first, then by cost.
             splat, heredoc, keyword hash); no options, no autocorrect |
 | Security/JSONLoad | true | unsafe | 4 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A |
 | Style/NegatedWhile | true | safe | 3 | 0.00% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. `begin...end while !x` and the `while (())` NoMethodError |
-| Style/Dir | true | safe | 3 | 0.00% | bridge |  |
+| Style/Dir | true | safe | 3 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (block, `&blk`, `::`, `&.` shapes checked) |
 | Security/Eval | true |  | 3 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (recursive_literal? shapes) |
 | Style/CommandLiteral | true | safe | 3 | 0.00% | bridge |  |
 | Style/FloatDivision | true | unsafe | 3 | 0.00% | ported | zero diffs: spec corpus (all four styles) and real-world corpus; 
