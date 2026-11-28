@@ -184,6 +184,10 @@ pub struct FileContext<'a> {
     /// `--stdin` (upstream's `@options.key?(:stdin)`, which
     /// `Lint/ScriptPermission` checks).
     pub stdin: bool,
+    /// Whether upstream inspects this run's files in parallel
+    /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
+    /// process (`Lint/ShadowedException` resolves constants in it).
+    pub parallel: bool,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -219,6 +223,7 @@ impl<'a> FileContext<'a> {
             ignore_disable_comments: false,
             autocorrect: false,
             stdin: false,
+            parallel: false,
         }
     }
 
