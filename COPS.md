@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 146 | 0 | 149 | 99 | 394 |
-| pending | 152 | 0 | 5 | 6 | 163 |
-| false | 50 | 0 | 3 | 3 | 56 |
+| true | 144 | 0 | 149 | 101 | 394 |
+| pending | 151 | 0 | 6 | 6 | 163 |
+| false | 49 | 0 | 3 | 4 | 56 |
 
 ## All cops
 
@@ -233,7 +233,7 @@ Default-enabled first, then by cost.
 | Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
 | Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | bridge |  |
 | Style/NonNilCheck | true | safe | 266 | 0.05% | bridge |  |
-| Layout/MultilineMethodDefinitionBraceLayout | true | safe | 263 | 0.05% | bridge |  |
+| Layout/MultilineMethodDefinitionBraceLayout | true | safe | 263 | 0.05% | verified | 0 diffs incl. -a/-A corrections: spec corpus (11 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 2 repos (up to 429 offenses), edge cases (all param kinds, defs, endless, nested lambdas/defs, heredocs, comments, CRLF, BOM, tabs, multibyte) |
 | Style/FrozenStringLiteralComment | true | unsafe | 253 | 0.05% | bridge |  |
 | Lint/DuplicateRequire | true | unsafe | 250 | 0.05% | bridge |  |
 | Style/Encoding | true | safe | 250 | 0.05% | bridge |  |
@@ -342,7 +342,7 @@ Default-enabled first, then by cost.
             config bridges for its `require`d feature); ~9k generated rescue lists over the constant 
             table, base and rails/rspec/performance plugins: 0 offense and cop-error diffs except 
             autoload side effects carried across files (not modelled). No options. |
-| Style/NilComparison | true | safe | 56 | 0.01% | bridge |  |
+| Style/NilComparison | true | safe | 56 | 0.01% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and EnforcedStyle: comparison (3434 offenses); -a/-A autocorrect 0 diffs on rails/mastodon/discourse (both styles) and the spec corpus; adversarial parent shapes and CRLF checked against upstream; ISO-8859-1 and Shift_JIS fixtures (LF, CRLF) 0 diffs and -A byte-identical in both styles |
 | Style/TrailingBodyOnModule | true | safe | 53 | 0.01% | bridge |  |
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | bridge |  |
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | bridge |  |
@@ -480,7 +480,7 @@ Default-enabled first, then by cost.
 | Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | bridge |  |
-| Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | bridge |  |
+| Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) on Ruby 3.3/3.4; 1 diff on Ruby <= 3.1: Parser reads a first `_1 [0]` as a call |
 | Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | bridge |  |
 | Lint/AmbiguousOperatorPrecedence | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/AmbiguousRange | pending | unsafe | 0 | 0.00% | bridge |  |
@@ -664,7 +664,7 @@ Default-enabled first, then by cost.
 | Layout/HeredocArgumentClosingParenthesis | false | safe | 0 | 0.00% | bridge |  |
 | Layout/MultilineArrayLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (1036/1018), edge cases (rescue lists, heredocs, %w/%i, bracketless arrays, CRLF, BOM, multibyte, directives) |
 | Layout/MultilineAssignmentLayout | false | safe | 0 | 0.00% | bridge |  |
-| Layout/MultilineHashKeyLineBreaks | false | safe | 0 | 0.00% | bridge |  |
+| Layout/MultilineHashKeyLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (6), 5 repos (143) and AllowMultilineFinalElement true, edge cases (bare kwargs, double-splats incl. anonymous **, heredocs, nested hashes, CRLF, BOM, multibyte, tabs, directives) |
 | Layout/MultilineMethodArgumentLineBreaks | false | safe | 0 | 0.00% | bridge |  |
 | Layout/MultilineMethodParameterLineBreaks | false | safe | 0 | 0.00% | bridge |  |
 | Layout/RedundantLineBreak | false | safe | 0 | 0.00% | bridge |  |
