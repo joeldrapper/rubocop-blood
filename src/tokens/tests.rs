@@ -159,3 +159,29 @@ fn whitequark_end_marker_before_cr_is_an_identifier() {
     // Prism reads the data marker, as upstream's Prism lexer does.
     assert_eq!(kinds(src).len(), 4);
 }
+
+#[test]
+fn whitequark_indented_end_marker_ends_the_file() {
+    let wq = |src: &str| -> Vec<&'static str> {
+        let f = file(src);
+        let parse = ruby_prism::parse(src.as_bytes());
+        Tokens::whitequark(&f, &parse.node())
+            .as_slice()
+            .iter()
+            .map(|t| t.kind.name())
+            .collect()
+    };
+    assert_eq!(wq("x\n  __END__\nfoo\n"), ["tIDENTIFIER", "tNL"]);
+    assert_eq!(wq("# c\n\t__END__"), ["tCOMMENT"]);
+    assert_eq!(wq("  __END__\r\nfoo\n"), Vec::<&str>::new());
+    assert_eq!(wq("\u{feff}__END__\nx\n"), Vec::<&str>::new());
+    assert_eq!(
+        wq("x\n \x0c\x0b\r\t__END__\ndata\n"),
+        ["tIDENTIFIER", "tNL"]
+    );
+    // Not at a line start for Parser, or not alone on its line.
+    assert_eq!(wq("[\n  __END__\n]\n").len(), 5);
+    assert_eq!(wq("x\n  __END__ \nfoo\n").len(), 6);
+    // Prism-based tokens read an identifier.
+    assert_eq!(kinds("x\n  __END__\nfoo\n").len(), 6);
+}
