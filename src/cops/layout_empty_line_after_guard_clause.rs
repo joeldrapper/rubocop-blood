@@ -52,7 +52,7 @@ const MSG: &str = "Add empty line after guard clause.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&EmptyLineAfterGuardClause),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g02, 21 offenses) and all 10 corpus variants (3274 offenses); -a/-A native autocorrect 0 diffs",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -72,6 +72,10 @@ impl super::NativeCop for EmptyLineAfterGuardClause {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // No options of its own; `Severity` and `AutoCorrect` are the runner's.
         Ok(Box::new(Configured))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
