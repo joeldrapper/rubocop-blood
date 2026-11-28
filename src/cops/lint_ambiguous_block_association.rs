@@ -33,16 +33,20 @@
 use super::util::{BlockKind, has_parser_args, literal_block, offense, send_range};
 use crate::config::value::{Regexp, Value};
 use crate::config::{Config, CopConfig};
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::Corrector;
+use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/AmbiguousBlockAssociation";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AmbiguousBlockAssociation),
-    notes: "",
+    notes: "0 diffs: spec corpus, corpus (own/default config), AllowedMethods, \
+            AllowedPatterns (strings, regexps), deprecated IgnoredMethods/ExcludedMethods/\
+            IgnoredPatterns, edge cases (Ruby 2.6/2.7/3.4); autocorrect -a/-A on \
+            rails/mastodon/discourse (own/default config) and the spec corpus",
 };
 
 const BLOCK_METHODS: &[&[u8]] = &[
@@ -142,6 +146,10 @@ impl super::NativeCop for AmbiguousBlockAssociation {
             allowed_methods,
             patterns,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -292,16 +300,13 @@ impl Walker<'_, '_> {
         self.file.source.text(range.0, range.1)
     }
 
-    fn add(&mut self, range: (usize, usize), message: String, edits: Option<Vec<Edit>>) {
+    fn add(&mut self, range: (usize, usize), message: String, corrector: Option<Corrector>) {
         if self.seen.insert(range) {
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                message,
-                range.0,
-                range.1,
-                edits,
-            ));
+            let correctable = corrector.is_some();
+            let mut o = offense(COP_NAME, Severity::Warning, message, range.0, range.1, None);
+            o.correctable = correctable;
+            o.corrector = corrector;
+            self.offenses.push(o);
         }
     }
 
@@ -334,24 +339,22 @@ impl Walker<'_, '_> {
             self.text((last_loc.start() as usize, last_loc.end() as usize)),
             self.text(arg.send),
         );
-        let edits = call.message_loc().and_then(|sel| {
+        // `wrap_in_parentheses`: `remove(range)`, `insert_before(range, '(')`,
+        // `insert_after(node.last_argument, ')')`. The `)` goes after the
+        // last argument's range (not at its end position), so it nests inside
+        // another cop's insertion after an enclosing range.
+        let corrector = call.message_loc().and_then(|sel| {
             let first = call.arguments()?.arguments().iter().next()?;
-            let end = last_loc.end() as usize;
             let sel_end = sel.end() as usize;
-            let edit = |begin, end, text: &[u8]| Edit {
-                begin,
-                end,
-                replacement: text.to_vec(),
-                replacement_json: None,
-            };
-            // `remove(range)`, `insert_before(range, '(')`, `insert_after(last, ')')`.
-            Some(vec![
-                edit(sel_end, sel_end, b"("),
-                edit(sel_end, first.location().start() as usize, b""),
-                edit(end, end, b")"),
-            ])
+            let first_begin = first.location().start() as usize;
+            let mut c = Corrector::new(src.len());
+            c.remove(sel_end, first_begin).ok()?;
+            c.insert_before(sel_end, first_begin, "(").ok()?;
+            c.insert_after(last_loc.start() as usize, last_loc.end() as usize, ")")
+                .ok()?;
+            Some(c)
         });
-        self.add(send_range(call), message, edits);
+        self.add(send_range(call), message, corrector);
     }
 
     fn on_block(&mut self, call: &CallNode<'_>) {
