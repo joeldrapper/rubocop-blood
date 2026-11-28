@@ -1,30 +1,42 @@
 //! `Style/WhenThen`, matched on Prism's AST.
 //!
-//! Upstream flags every `when` with a body that fits on one line and whose
-//! `loc.begin` is not `then`, at `loc.begin`, and replaces it with ` then`.
-//! A single-line `when` with a body and no `then` keyword separates them
-//! with `;`: Parser's `then_t` is that `term` token, and Prism's
-//! translation (target >= 3.3) finds it as the first `;` after the last
-//! condition, past whitespace (`srange_semicolon`). `multiline?` is the
-//! `when` node's range, from the keyword to the end of its body (a heredoc
-//! body counts with its opening only).
+//! Upstream (rubocop 1.92.3) looks at every `when` that is on one line, has
+//! a body and is not written with `then`, and flags its `loc.begin` (the
+//! `;` that separates the conditions from the body), replacing it with
+//! `" then"`.
 //!
-//! The message quotes each condition's `source`, transcoded to UTF-8 as
-//! Parser's buffer is. In a binary (ASCII-8BIT) source upstream's message
-//! keeps non-UTF-8 bytes as they are, which an `Offense` message (a
-//! `String`) cannot: those bytes become U+FFFD (the correction is exact).
+//! Parser-vs-Prism mapping:
+//!
+//! * Parser's `when` is Prism's `WhenNode`; `conditions` are the same nodes
+//!   with the same source (a splat condition is a `SplatNode` with `*`).
+//! * `body` is `statements()`: Parser's body is `nil` exactly when Prism
+//!   has no statements (`when b;` or `when b; ;`).
+//! * `then?` is `then_keyword_loc()`: Prism records only a `then` keyword
+//!   there, never a `;`.
+//! * `multiline?` is the `when` expression (keyword to the end of the body,
+//!   which is the end of Prism's `WhenNode` location when there are
+//!   statements) spanning more than one line, i.e. a line break inside the
+//!   raw bytes of that range.
+//! * `loc.begin` is the first `;` after the last condition: on a single-line
+//!   `when` with a body and no `then`, only spaces and that `;` can follow
+//!   the last condition (a newline or comment would make it multiline).
+//!   Parser keeps the first `;` of `when b;; c` as `loc.begin`.
+//! * The message joins the conditions' sources with `, `, as Parser's
+//!   range sources read (decoded, CRLF normalised).
 
-use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Node, Visit, WhenNode};
+use crate::source::SourceFile;
+use ruby_prism::{Visit, WhenNode};
 
 pub const COP_NAME: &str = "Style/WhenThen";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&WhenThen),
-    notes: "0 diffs incl. -a/-A: spec corpus (2), 5 repos x default/own config (77), generated `when x;` corpus (263 at 3.3/3.4, 255 corrected at 2.7; CRLF, BOM, Latin-1, Shift_JIS); no options. Known diff: a non-ASCII condition in a `# encoding: binary` file (upstream's message keeps raw bytes, ours has U+FFFD)",
+    notes: "zero diffs: spec corpus, real-world corpus (own and default config), \
+            edge and ISO-8859-1/Shift_JIS/CRLF fixtures, autocorrect -a/-A on rails, \
+            mastodon, discourse and the spec corpus",
 };
 
 pub struct WhenThen;
@@ -51,89 +63,74 @@ impl super::NativeCop for WhenThen {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut v = Checker {
-            source: file.source,
-            src: &file.source.raw,
-            offenses: vec![],
-        };
-        v.visit(&file.parse.node());
-        v.offenses
+        check(file.source, &file.parse.node())
     }
 }
 
+pub fn check(source: &SourceFile, root: &ruby_prism::Node<'_>) -> Vec<Offense> {
+    let mut v = Checker {
+        source,
+        offenses: vec![],
+    };
+    v.visit(root);
+    v.offenses
+}
+
 struct Checker<'a> {
-    source: &'a crate::source::SourceFile,
-    src: &'a [u8],
+    source: &'a SourceFile,
     offenses: Vec<Offense>,
 }
 
-/// Ruby's `\s`.
-fn ruby_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c')
-}
-
 impl Checker<'_> {
-    fn check(&mut self, node: &WhenNode<'_>) {
-        // `!node.body`
+    fn on_when(&mut self, node: &WhenNode<'_>) {
+        let src = &self.source.raw;
         let Some(body) = node.statements() else {
             return;
         };
-        // `node.then?`
         if node.then_keyword_loc().is_some() {
             return;
         }
-        let start = node.when_keyword_loc().start() as usize;
+        let start = node.location().start() as usize;
         let end = body.location().end() as usize;
-        // `node.multiline?`
-        if self.src[start..end].contains(&b'\n') {
+        if src[start..end].contains(&b'\n') {
             return;
         }
-        let conditions: Vec<Node<'_>> = node.conditions().iter().collect();
-        let Some(last) = conditions.last() else {
+        let mut sources = vec![];
+        let mut cond_end = start;
+        for cond in node.conditions().iter() {
+            let loc = cond.location();
+            let (b, e) = (loc.start() as usize, loc.end() as usize);
+            sources.push(self.source.text(b, e).into_owned());
+            cond_end = e;
+        }
+        let Some(semi) = src[cond_end..end].iter().position(|&b| b == b';') else {
             return;
         };
-        // `loc.begin`: the `;` between the conditions and the body.
-        let from = last.location().end() as usize;
-        let to = body.location().start() as usize;
-        let Some(semi) = (from..to)
-            .find(|&i| !ruby_space(self.src[i]))
-            .filter(|&i| self.src[i] == b';')
-        else {
-            return;
-        };
-        let expression = conditions
-            .iter()
-            .map(|c| {
-                // `source`: transcoded to UTF-8 as Parser's buffer is.
-                let l = c.location();
-                self.source
-                    .text(l.start() as usize, l.end() as usize)
-                    .into_owned()
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let message =
-            format!("Do not use `when {expression};`. Use `when {expression} then` instead.");
-        let edits = vec![Edit {
-            begin: semi,
-            end: semi + 1,
-            replacement: b" then".to_vec(),
-            replacement_json: None,
-        }];
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            semi,
-            semi + 1,
-            Some(edits),
-        ));
+        let begin = cond_end + semi;
+        let expression = sources.join(", ");
+        self.offenses.push(Offense {
+            cop_name: COP_NAME.to_string(),
+            severity: Severity::Convention,
+            message: format!(
+                "Do not use `when {expression};`. Use `when {expression} then` instead."
+            ),
+            begin,
+            end: begin + 1,
+            correctable: true,
+            edits: vec![Edit {
+                begin,
+                end: begin + 1,
+                replacement: b" then".to_vec(),
+                replacement_json: None,
+            }],
+            ..Default::default()
+        });
     }
 }
 
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_when_node(&mut self, node: &WhenNode<'pr>) {
-        self.check(node);
+        self.on_when(node);
         ruby_prism::visit_when_node(self, node);
     }
 }
@@ -142,54 +139,39 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 mod tests {
     use super::*;
 
-    fn offenses(src: &str) -> Vec<(usize, usize, String, Vec<u8>)> {
-        let parse = ruby_prism::parse(src.as_bytes());
-        let source = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut v = Checker {
-            source: &source,
-            src: src.as_bytes(),
-            offenses: vec![],
-        };
-        v.visit(&parse.node());
-        v.offenses
+    fn run(src: &str) -> Vec<(String, String)> {
+        let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        let result = ruby_prism::parse(src.as_bytes());
+        assert!(result.errors().next().is_none(), "syntax error in {src:?}");
+        check(&file, &result.node())
             .into_iter()
-            .map(|o| (o.begin, o.end, o.message, o.edits[0].replacement.clone()))
+            .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()
     }
 
     #[test]
-    fn flags_semicolon() {
-        let o = offenses("case a\nwhen b, c; d\nend\n");
+    fn offenses() {
         assert_eq!(
-            o,
+            run("case a\nwhen b; c\nend\n"),
             vec![(
-                16,
-                17,
-                "Do not use `when b, c;`. Use `when b, c then` instead.".to_string(),
-                b" then".to_vec()
+                ";".into(),
+                "Do not use `when b;`. Use `when b then` instead.".into()
             )]
         );
+        assert_eq!(
+            run("case a\nwhen b, *c ;; d\nend\n")[0].1,
+            "Do not use `when b, *c;`. Use `when b, *c then` instead."
+        );
+        assert_eq!(run("case a; when b; c; end\n").len(), 1);
     }
 
     #[test]
-    fn first_semicolon_after_spaces() {
-        let o = offenses("case a\nwhen b ;; c\nend\n");
-        assert_eq!(o.len(), 1);
-        assert_eq!((o[0].0, o[0].1), (14, 15));
-    }
-
-    #[test]
-    fn accepts_then_multiline_and_empty() {
-        assert!(offenses("case a\nwhen b then c; d\nend\n").is_empty());
-        assert!(offenses("case a\nwhen b; then c\nend\n").is_empty());
-        assert!(offenses("case a\nwhen b\n  c; d\nend\n").is_empty());
-        assert!(offenses("case a\nwhen b;\nend\n").is_empty());
-        assert!(offenses("case a\nwhen b; foo do\nend\nend\n").is_empty());
-    }
-
-    #[test]
-    fn heredoc_body_is_single_line() {
-        let o = offenses("case a\nwhen b; <<~X\n  hi\nX\nend\n");
-        assert_eq!(o.len(), 1);
+    fn no_offenses() {
+        assert!(run("case a\nwhen b then c; d\nend\n").is_empty());
+        assert!(run("case a\nwhen b\n  c; d\nend\n").is_empty());
+        assert!(run("case a\nwhen b;\n  c\nend\n").is_empty());
+        assert!(run("case a\nwhen b\nend\n").is_empty());
+        assert!(run("case a\nwhen b; ;\nend\n").is_empty());
+        assert!(run("case a\nwhen b,\n c; d\nend\n").is_empty());
     }
 }

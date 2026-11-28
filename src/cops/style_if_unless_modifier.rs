@@ -27,16 +27,11 @@
 //!   depend on directives too.
 //! * Replacements are the source as Parser's buffer holds it: re-encoded to
 //!   UTF-8 (raw bytes for a binary source), CRLF as LF.
-//!
-//! The `StatementModifier` part (the walker with its Parser parents,
-//! `modifier_fits_on_single_line?`, `to_modifier_form`, ...) is shared with
-//! `Style/WhileUntilModifier` (`style_while_until_modifier.rs`), which runs
-//! the same [`Walker`] with [`Target::WhileUntil`].
 
 use crate::directives::{Comment, CommentConfig, before_comment};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, UntilNode, Visit, WhileNode};
+use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -83,17 +78,6 @@ impl super::NativeCop for IfUnlessModifier {
         cop_config: &crate::config::CopConfig,
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(settings(cop_config, config)?))
-    }
-}
-
-/// Reads the `StatementModifier` configuration (`Layout/LineLength` and the
-/// tab width `LineLengthHelp` uses) for a cop with `cop_config`.
-pub(super) fn settings(
-    cop_config: &crate::config::CopConfig,
-    config: &crate::config::Config,
-) -> Result<Settings, String> {
-    {
         use crate::config::Value;
         let ll = config.for_cop_owned(LINE_LENGTH);
         // `config.cop_enabled?`: any truthy `Enabled`. A `pending` (or
@@ -171,14 +155,14 @@ pub(super) fn settings(
         let sip = config.for_cop_owned("Layout/SpaceInsideParens");
         let space_inside_parens =
             sip.enabled().truthy() && matches!(sip.str("EnforcedStyle"), Some("space" | "compact"));
-        Ok(Settings {
+        Ok(Box::new(Settings {
             max,
             tab_width,
             allowed_patterns,
             allow_cop_directives,
             uri,
             space_inside_parens,
-        })
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -207,32 +191,6 @@ pub fn check(
     cc: Option<&CommentConfig>,
     ignore_disable_comments: bool,
 ) -> Vec<Offense> {
-    walk(
-        source,
-        parse,
-        cfg,
-        cc,
-        ignore_disable_comments,
-        Target::IfUnless,
-    )
-}
-
-/// Which `StatementModifier` cop a [`Walker`] runs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Target {
-    IfUnless,
-    WhileUntil,
-}
-
-/// Runs the cop `target` over one parsed file (see [`check`]).
-pub(super) fn walk(
-    source: &SourceFile,
-    parse: &ruby_prism::ParseResult<'_>,
-    cfg: &Settings,
-    cc: Option<&CommentConfig>,
-    ignore_disable_comments: bool,
-    target: Target,
-) -> Vec<Offense> {
     let comments = crate::directives::comments(parse);
     let mut by_line: Vec<(usize, Comment)> = Vec::with_capacity(comments.len());
     let index = source.line_index();
@@ -254,7 +212,6 @@ pub(super) fn walk(
         by_line,
         cc,
         ignore_disable_comments,
-        target,
         stack: vec![],
         ignored: vec![],
         seen: HashSet::new(),
@@ -267,7 +224,7 @@ pub(super) fn walk(
 // ---------------------------------------------------------------------------
 // Prism helpers
 
-pub(super) fn range(n: &Node<'_>) -> (usize, usize) {
+fn range(n: &Node<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start() as usize, l.end() as usize)
 }
@@ -276,13 +233,10 @@ fn loc(l: &Location<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-/// An `if`/`unless`/ternary/`elsif` node, or (for
-/// `Style/WhileUntilModifier`, never from [`IfLike::of`]) a `while`/`until`.
-pub(super) enum IfLike<'pr> {
+/// An `if`/`unless`/ternary/`elsif` node.
+enum IfLike<'pr> {
     If(IfNode<'pr>),
     Unless(UnlessNode<'pr>),
-    While(WhileNode<'pr>),
-    Until(UntilNode<'pr>),
 }
 
 impl<'pr> IfLike<'pr> {
@@ -294,21 +248,17 @@ impl<'pr> IfLike<'pr> {
         }
     }
 
-    pub(super) fn range(&self) -> (usize, usize) {
+    fn range(&self) -> (usize, usize) {
         match self {
             IfLike::If(i) => loc(&i.location()),
             IfLike::Unless(u) => loc(&u.location()),
-            IfLike::While(w) => loc(&w.location()),
-            IfLike::Until(u) => loc(&u.location()),
         }
     }
 
-    pub(super) fn keyword_loc(&self) -> Option<(usize, usize)> {
+    fn keyword_loc(&self) -> Option<(usize, usize)> {
         match self {
             IfLike::If(i) => i.if_keyword_loc().map(|l| loc(&l)),
             IfLike::Unless(u) => Some(loc(&u.unless_keyword_loc())),
-            IfLike::While(w) => Some(loc(&w.while_keyword_loc())),
-            IfLike::Until(u) => Some(loc(&u.until_keyword_loc())),
         }
     }
 
@@ -322,12 +272,10 @@ impl<'pr> IfLike<'pr> {
         matches!(self, IfLike::If(i) if i.if_keyword_loc().is_none())
     }
 
-    pub(super) fn end_loc(&self) -> Option<(usize, usize)> {
+    fn end_loc(&self) -> Option<(usize, usize)> {
         match self {
             IfLike::If(i) => i.end_keyword_loc().map(|l| loc(&l)),
             IfLike::Unless(u) => u.end_keyword_loc().map(|l| loc(&l)),
-            IfLike::While(w) => w.end_keyword_loc().map(|l| loc(&l)),
-            IfLike::Until(u) => u.end_keyword_loc().map(|l| loc(&l)),
         }
     }
 
@@ -336,23 +284,18 @@ impl<'pr> IfLike<'pr> {
         self.if_or_unless(src) && self.end_loc().is_none()
     }
 
-    pub(super) fn predicate(&self) -> Node<'pr> {
+    fn predicate(&self) -> Node<'pr> {
         match self {
             IfLike::If(i) => i.predicate(),
             IfLike::Unless(u) => u.predicate(),
-            IfLike::While(w) => w.predicate(),
-            IfLike::Until(u) => u.predicate(),
         }
     }
 
-    /// The statements of the `if_branch` (normalized for `unless`), or the
-    /// loop's body.
-    pub(super) fn statements(&self) -> Option<StatementsNode<'pr>> {
+    /// The statements of the `if_branch` (normalized for `unless`).
+    fn statements(&self) -> Option<StatementsNode<'pr>> {
         match self {
             IfLike::If(i) => i.statements(),
             IfLike::Unless(u) => u.statements(),
-            IfLike::While(w) => w.statements(),
-            IfLike::Until(u) => u.statements(),
         }
     }
 
@@ -361,20 +304,19 @@ impl<'pr> IfLike<'pr> {
         match self {
             IfLike::If(i) => i.subsequent().is_some(),
             IfLike::Unless(u) => u.else_clause().is_some(),
-            IfLike::While(_) | IfLike::Until(_) => false,
         }
     }
 }
 
 /// A branch's statements as one Parser node.
-pub(super) enum Body<'pr> {
+enum Body<'pr> {
     None,
     One(Node<'pr>),
     /// Several statements: a Parser `begin`.
     Many(StatementsNode<'pr>),
 }
 
-pub(super) fn parser_body(s: Option<StatementsNode<'_>>) -> Body<'_> {
+fn parser_body(s: Option<StatementsNode<'_>>) -> Body<'_> {
     let Some(s) = s else {
         return Body::None;
     };
@@ -569,10 +511,6 @@ static DISABLES_COP: crate::config::regex::Lazy = crate::config::regex::Lazy::ne
     r"#\s*rubocop\s*:\s*(disable|todo)\s*([^,],)*\s*(all|Style/IfUnlessModifier)",
 );
 
-static DISABLES_WHILE_UNTIL: crate::config::regex::Lazy = crate::config::regex::Lazy::new(
-    r"#\s*rubocop\s*:\s*(disable|todo)\s*([^,],)*\s*(all|Style/WhileUntilModifier)",
-);
-
 // ---------------------------------------------------------------------------
 // Parser parents
 
@@ -613,33 +551,27 @@ enum Kind {
     Other,
 }
 
-pub(super) struct Walker<'a, 'pr> {
-    pub(super) src: &'a SourceFile,
-    pub(super) raw: &'a [u8],
+struct Walker<'a, 'pr> {
+    src: &'a SourceFile,
+    raw: &'a [u8],
     cfg: &'a Settings,
     /// (0-based line, comment): `comment_index`.
     by_line: Vec<(usize, Comment)>,
     /// `processed_source.comment_config`.
     cc: Option<&'a CommentConfig>,
     ignore_disable_comments: bool,
-    target: Target,
-    pub(super) stack: Vec<Node<'pr>>,
+    stack: Vec<Node<'pr>>,
     ignored: Vec<(usize, usize)>,
-    pub(super) seen: HashSet<(usize, usize)>,
-    pub(super) offenses: Vec<Offense>,
+    seen: HashSet<(usize, usize)>,
+    offenses: Vec<Offense>,
 }
 
 impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        let (is_if, is_loop) = (
-            matches!(node, Node::IfNode { .. } | Node::UnlessNode { .. }),
-            matches!(node, Node::WhileNode { .. } | Node::UntilNode { .. }),
-        );
+        let is_if = matches!(node, Node::IfNode { .. } | Node::UnlessNode { .. });
         self.stack.push(node);
-        match self.target {
-            Target::IfUnless if is_if => self.on_if(),
-            Target::WhileUntil if is_loop => self.on_while(),
-            _ => {}
+        if is_if {
+            self.on_if();
         }
     }
 
@@ -653,7 +585,7 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
 impl<'pr> Walker<'_, 'pr> {
     // -- source helpers ----------------------------------------------------
 
-    pub(super) fn line(&self, pos: usize) -> usize {
+    fn line(&self, pos: usize) -> usize {
         self.src.line_index().line_of(pos)
     }
 
@@ -665,7 +597,7 @@ impl<'pr> Walker<'_, 'pr> {
         self.src.text(r.0, r.1)
     }
 
-    pub(super) fn comment_at(&self, line0: usize) -> Option<Comment> {
+    fn comment_at(&self, line0: usize) -> Option<Comment> {
         self.by_line
             .binary_search_by_key(&line0, |(l, _)| *l)
             .ok()
@@ -673,7 +605,7 @@ impl<'pr> Walker<'_, 'pr> {
     }
 
     /// `contains_comment?` for lines `first..=last`.
-    pub(super) fn comment_in_lines(&self, first: usize, last: usize) -> bool {
+    fn comment_in_lines(&self, first: usize, last: usize) -> bool {
         let i = self.by_line.partition_point(|(l, _)| *l < first);
         self.by_line.get(i).is_some_and(|(l, _)| *l <= last)
     }
@@ -1136,7 +1068,7 @@ impl<'pr> Walker<'_, 'pr> {
     }
 
     /// `node.nonempty_line_count > 3`.
-    pub(super) fn nonempty_lines_over_3(&self, r: (usize, usize)) -> bool {
+    fn nonempty_lines_over_3(&self, r: (usize, usize)) -> bool {
         let mut count = 0;
         let mut nonempty = false;
         for &b in &self.raw[r.0..r.1] {
@@ -1157,15 +1089,11 @@ impl<'pr> Walker<'_, 'pr> {
 
     /// `first_line_comment`: the comment on the node's first line unless it
     /// disables this cop.
-    pub(super) fn first_line_comment(&self, k: usize) -> Option<Comment> {
+    fn first_line_comment(&self, k: usize) -> Option<Comment> {
         let r = range(&self.stack[k]);
         let c = self.comment_at(self.line(r.0))?;
         let text = self.text((c.begin, c.end));
-        let disables = match self.target {
-            Target::IfUnless => &DISABLES_COP,
-            Target::WhileUntil => &DISABLES_WHILE_UNTIL,
-        };
-        if disables.is_match(&text) {
+        if DISABLES_COP.is_match(&text) {
             None
         } else {
             Some(c)
@@ -1173,7 +1101,7 @@ impl<'pr> Walker<'_, 'pr> {
     }
 
     /// `code_after`: the text after the `end` keyword on its line.
-    pub(super) fn code_after(&self, node: &IfLike<'pr>) -> Option<String> {
+    fn code_after(&self, node: &IfLike<'pr>) -> Option<String> {
         let (_, e) = node.end_loc()?;
         let (line0, col) = (self.line(e), self.col(e));
         let rest: String = self.src.line_text(line0).chars().skip(col).collect();
@@ -1297,7 +1225,7 @@ impl<'pr> Walker<'_, 'pr> {
     }
 
     /// `parenthesize?`.
-    pub(super) fn parenthesize(&self, k: usize) -> bool {
+    fn parenthesize(&self, k: usize) -> bool {
         let Some(p) = self.parent(PRef {
             i: k,
             sub: Sub::Plain,
@@ -1319,7 +1247,7 @@ impl<'pr> Walker<'_, 'pr> {
         }
     }
 
-    pub(super) fn modifier_fits_on_single_line(
+    fn modifier_fits_on_single_line(
         &self,
         k: usize,
         node: &IfLike<'pr>,
@@ -1348,7 +1276,7 @@ impl<'pr> Walker<'_, 'pr> {
     }
 
     /// `to_modifier_form`, with sources taken through `get`.
-    pub(super) fn to_modifier_form(
+    fn to_modifier_form(
         &self,
         k: usize,
         node: &IfLike<'pr>,
@@ -1670,7 +1598,7 @@ fn pattern_matching(cond: &Node<'_>) -> bool {
 }
 
 /// `non_eligible_condition?`: an `lvasgn` in the condition.
-pub(super) fn non_eligible_condition(cond: &Node<'_>) -> bool {
+fn non_eligible_condition(cond: &Node<'_>) -> bool {
     let mut found = false;
     each_node(cond, &mut |n, stack| {
         found |= is_lvasgn(n, stack);
@@ -1708,8 +1636,6 @@ fn unwrap_begin<'pr>(child: &Node<'pr>) -> Option<Node<'pr>> {
                 None => IfLike::of(child).map(|i| match i {
                     IfLike::If(n) => n.as_node(),
                     IfLike::Unless(n) => n.as_node(),
-                    IfLike::While(n) => n.as_node(),
-                    IfLike::Until(n) => n.as_node(),
                 }),
             };
         }

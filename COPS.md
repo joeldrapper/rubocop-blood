@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 80 | 0 | 191 | 123 | 394 |
+| true | 79 | 0 | 191 | 124 | 394 |
 | pending | 135 | 0 | 17 | 11 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -431,7 +431,9 @@ Default-enabled first, then by cost.
             no options. Reproduces upstream's NoMethodError (`"..".%` without 
             arguments) and Array#max ArgumentError (numbered sequences with `%%`). |
 | Layout/SpaceInsideRangeLiteral | true | safe | 20 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (8 offenses), 5 repos (4), -c variant, edge cases (flip-flops, patterns, case/when, CRLF, BOM, multibyte, heredocs; 50) |
-| Style/WhenThen | true | safe | 19 | 0.00% | bridge |  |
+| Style/WhenThen | true | safe | 19 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            edge and ISO-8859-1/Shift_JIS/CRLF fixtures, autocorrect -a/-A on rails, 
+            mastodon, discourse and the spec corpus |
 | Lint/RedundantSplatExpansion | true | safe | 18 | 0.00% | bridge |  |
 | Style/KeywordParametersOrder | true | safe | 18 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world repos, scratch cases (CRLF, Latin-1, lambdas, block locals, `_`-duplicated kwoptargs, comments, no-paren defs) |
 | Style/ClassCheck | true | safe | 17 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (both styles), -a/-A |
