@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 108 | 0 | 179 | 107 | 394 |
+| true | 107 | 0 | 179 | 108 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
@@ -126,7 +126,10 @@ Default-enabled first, then by cost.
             of a modifier-if `end` sharing its statement's line |
 | Style/SignalException | true | safe | 909 | 0.17% | ported | 0 diffs: spec corpus (all 3 EnforcedStyles), 10 real-world runs, scratch configs (only_raise/only_fail/semantic incl. nested rescue/else/ensure, rescue modifiers, Kernel op-assigns, csend, def fail, CRLF); autocorrect a/A 0 diffs on repos, A on specs (a on specs: rn OOM-killed in shared cgroup, 0 correction diffs before the kill) |
 | Layout/SpaceInsideReferenceBrackets | true | safe | 899 | 0.17% | bridge |  |
-| Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | bridge |  |
+| Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | verified | Shares `SpaceBeforePunctuation` (`src/cops/mixins`). 0 diffs: spec corpus, 
+            rails/discourse/mastodon/sinatra/rubocop-rspec (src+default), 
+            SpaceInsideBlockBraces/SpaceInsideParens style variants, edge cases; 
+            native autocorrect a/A 0 diffs. |
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); `;}` follows `Layout/SpaceInsideBlockBraces`' `EnforcedStyle`. |
 | Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | bridge |  |
 | Style/GlobalStdStream | true | unsafe | 827 | 0.15% | ported | zero diffs: spec corpus and real-world corpus |
