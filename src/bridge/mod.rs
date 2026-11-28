@@ -217,11 +217,11 @@ fn start_worker(
     }
     let t = Instant::now();
     if !matches!(mode, Mode::Echo) {
-        let r = w.register_config(CONFIG_ID, &config.bytes)?;
+        let r = w.register_config(CONFIG_ID, &config.bytes, &[])?;
         rep.setup_worker_us += r["t"]["total_us"].as_u64().unwrap_or(0);
     }
     if let Mode::Inspect(cops) = mode {
-        let r = w.register_cops(CONFIG_ID, COP_SET_ID, cops, None)?;
+        let r = w.register_cops(CONFIG_ID, COP_SET_ID, cops, None, false)?;
         rep.setup_worker_us += r["t"]["total_us"].as_u64().unwrap_or(0);
         if let Some(unknown) = r["unknown"].as_array().filter(|u| !u.is_empty())
             && rep.respawns == 0
@@ -578,9 +578,9 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
         if let (Some(cops), Some(file)) = (&cops, file) {
             let src = std::fs::read(file).unwrap_or_else(|e| die(e));
             let ts = Instant::now();
-            w.register_config(CONFIG_ID, &config.bytes)
+            w.register_config(CONFIG_ID, &config.bytes, &[])
                 .unwrap_or_else(|e| die(e));
-            w.register_cops(CONFIG_ID, COP_SET_ID, cops, None)
+            w.register_cops(CONFIG_ID, COP_SET_ID, cops, None, false)
                 .unwrap_or_else(|e| die(e));
             setup.push(ts.elapsed());
             let tf = Instant::now();

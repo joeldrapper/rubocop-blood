@@ -134,6 +134,10 @@ impl super::NativeCop for StringLiterals {
         // `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(cfg))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {
@@ -715,9 +719,9 @@ fn replace_escaped_quote(s: &str) -> String {
     s.replace("\\\"", "\"")
 }
 
-/// Ruby's `String#inspect` for a UTF-8 string. Printability of non-ASCII
-/// characters is approximated: C1 controls and U+2028/U+2029 are escaped,
-/// everything else is printed as is. With a non-UTF-8 result encoding
+/// Ruby's `String#inspect` for a UTF-8 string: characters that are not
+/// `[[:print:]]` ([`crate::unicode::is_print`]) are escaped as `\uXXXX`
+/// (`\u{X}` above U+FFFF). With a non-UTF-8 result encoding
 /// (`utf8_external` false) every non-ASCII character is escaped.
 fn inspect(s: &str, utf8_external: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -736,18 +740,9 @@ fn inspect(s: &str, utf8_external: bool) -> String {
             '\x08' => out.push_str("\\b"),
             '\x07' => out.push_str("\\a"),
             '\x1b' => out.push_str("\\e"),
-            c if !utf8_external && (c as u32) > 0xffff => {
-                out.push_str(&format!("\\u{{{:X}}}", c as u32));
-            }
-            c if (c as u32) < 0x20
-                || (0x7f..=0x9f).contains(&(c as u32))
-                || (!utf8_external && !c.is_ascii())
-                || c == '\u{2028}'
-                || c == '\u{2029}' =>
-            {
-                out.push_str(&format!("\\u{:04X}", c as u32));
-            }
-            c => out.push(c),
+            c if (utf8_external || c.is_ascii()) && crate::unicode::is_print(c) => out.push(c),
+            c if (c as u32) > 0xffff => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+            c => out.push_str(&format!("\\u{:04X}", c as u32)),
         }
     }
     out.push('"');
@@ -768,6 +763,16 @@ mod tests {
         assert_eq!(
             inspect("\u{e9}\u{1F600}\u{85}a", false),
             "\"\\u00E9\\u{1F600}\\u0085a\""
+        );
+        // Each checked against Ruby 3.3.6 `String#inspect` (UTF-8 locale):
+        // unassigned code points, noncharacters and separators are escaped,
+        // format and private-use characters are not.
+        assert_eq!(
+            inspect(
+                "\x7f\u{fffe}\u{378}\u{2028}\u{10ffff}\u{e0001}\u{e000}",
+                true
+            ),
+            "\"\\u007F\\uFFFE\\u0378\\u2028\\u{10FFFF}\u{e0001}\u{e000}\""
         );
         assert_eq!(
             binary_inspect(b"\x01\x7f\xe9a\"\\#{"),
