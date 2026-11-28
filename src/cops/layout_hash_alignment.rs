@@ -45,7 +45,7 @@ pub struct HashAlignment;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&HashAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g24) and all 10 corpus variants (7,577 offenses); column_deltas keys pairs by text, not Parser structural equality (e.g. `b: 'x'` vs `b: \"x\"` duplicates differ)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g24, 98 offenses), all 10 corpus variants (7,577 offenses), edge configs incl. ParserEq pair equality; native -a/-A difftest not yet run",
 };
 
 /// The alignment classes of `HashAlignmentStyles`.
