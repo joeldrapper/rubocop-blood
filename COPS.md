@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 196 | 132 | 394 |
-| pending | 129 | 0 | 21 | 13 | 163 |
-| false | 38 | 0 | 11 | 7 | 56 |
+| pending | 126 | 0 | 24 | 13 | 163 |
+| false | 36 | 0 | 13 | 7 | 56 |
 
 ## All cops
 
@@ -637,7 +637,7 @@ Default-enabled first, then by cost.
 | Style/EmptyHeredoc | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial -a/-A |
 | Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/EndlessMethod | pending | safe | 0 | 0.00% | bridge |  |
-| Style/EnvHome | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/EnvHome | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, full spec suite; Index*WriteNode sends (`ENV['HOME'] ||= x`) reported as upstream |
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, 
             flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's 
             tokenization of `\A literal \z` reproduced |
@@ -686,7 +686,7 @@ Default-enabled first, then by cost.
 | Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/QuotedSymbols | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ReduceToHash | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/RedundantArgument | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/RedundantArgument | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantArrayFlatten | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantConstantBase | pending | safe | 0 | 0.00% | bridge |  |
@@ -705,7 +705,7 @@ Default-enabled first, then by cost.
 | Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | bridge |  |
-| Style/RedundantStringEscape | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantStringEscape | pending | safe | 0 | 0.00% | ported | 0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs. |
 | Style/ReturnNilInPredicateMethodDefinition | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ReverseFind | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus with --only (target Ruby 4.0), adversarial -a/-A |
 | Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | bridge |  |
@@ -768,7 +768,7 @@ Default-enabled first, then by cost.
 | Style/DocumentationMethod | false |  | 0 | 0.00% | bridge |  |
 | Style/HashLookupMethod | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/ImplicitRuntimeError | false |  | 0 | 0.00% | bridge |  |
-| Style/InlineComment | false |  | 0 | 0.00% | bridge |  |
+| Style/InlineComment | false |  | 0 | 0.00% | ported |  |
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/IpAddresses | false |  | 0 | 0.00% | bridge |  |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
@@ -783,7 +783,7 @@ Default-enabled first, then by cost.
 | Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | bridge |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
-| Style/StringHashKeys | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
 | Style/StringMethods | false | safe | 0 | 0.00% | bridge |  |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | bridge |  |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
