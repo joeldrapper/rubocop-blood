@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 82 | 0 | 190 | 122 | 394 |
+| true | 81 | 0 | 190 | 123 | 394 |
 | pending | 135 | 0 | 17 | 11 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -114,7 +114,9 @@ Default-enabled first, then by cost.
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | ported | 0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
 | Layout/EndOfLine | true |  | 988 | 0.18% | bridge |  |
-| Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | bridge |  |
+| Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | verified | Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the 
+            `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as 
+            `BlockNode#multiline?`). Native autocorrect. |
 | Style/RedundantParentheses | true | safe | 960 | 0.18% | ported | 0 diffs incl. edits: spec corpus (11 configs, 208 offenses), 10 real-world runs; 
             ReparsedEquivalence emulated by reparsing with Prism and comparing normalized trees; 
             `(Proc.new)` raises NoMethodError as upstream does |
