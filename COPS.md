@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 149 | 0 | 149 | 96 | 394 |
+| true | 146 | 0 | 149 | 99 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -101,7 +101,7 @@ Default-enabled first, then by cost.
             Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
             (rails src), where no native correction is applied yet (runner gap, any cop). |
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
-| Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | bridge |  |
+| Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); native autocorrect. |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | bridge |  |
 | Style/BarePercentLiterals | true | safe | 1195 | 0.22% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Lint/RedundantCopDisableDirective | true | safe | 1176 | 0.22% | bridge |  |
@@ -127,11 +127,11 @@ Default-enabled first, then by cost.
 | Style/SignalException | true | safe | 909 | 0.17% | ported | 0 diffs: spec corpus (all 3 EnforcedStyles), 10 real-world runs, scratch configs (only_raise/only_fail/semantic incl. nested rescue/else/ensure, rescue modifiers, Kernel op-assigns, csend, def fail, CRLF); autocorrect a/A 0 diffs on repos, A on specs (a on specs: rn OOM-killed in shared cgroup, 0 correction diffs before the kill) |
 | Layout/SpaceInsideReferenceBrackets | true | safe | 899 | 0.17% | bridge |  |
 | Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | bridge |  |
-| Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | bridge |  |
+| Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); `;}` follows `Layout/SpaceInsideBlockBraces`' `EnforcedStyle`. |
 | Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | bridge |  |
 | Style/GlobalStdStream | true | unsafe | 827 | 0.15% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/DuplicateHashKey | true |  | 827 | 0.15% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq |
-| Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | bridge |  |
+| Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | verified | Token-based (`sorted_tokens`); no options of its own (Severity/AutoCorrect overrides and target Ruby 2.5/2.7/3.3/3.4 checked). Native autocorrect (`insert_before` corrector). |
 | Layout/SpaceAroundBlockParameters | true | safe | 799 | 0.15% | verified | 0 diffs: spec corpus (7 groups), 5 repos src+default, both styles x SpaceInsideParens on/off (rails, mastodon), CRLF/BOM/tabs/multibyte/heredoc/__END__ edge files; autocorrect -a/-A 0 diffs (rubocop specs, sinatra, rubocop-rspec) |
 | Naming/AsciiIdentifiers | true |  | 797 | 0.15% | verified | Token-based. 0 diffs: spec corpus, 5 repos (own and default config), 
             AsciiConstants: false. |
