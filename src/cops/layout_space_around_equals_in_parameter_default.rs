@@ -23,8 +23,8 @@ use std::collections::HashSet;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceAroundEqualsInParameterDefault),
-    status: super::Status::Ported,
-    notes: "Token-based (`tokens_within` the `optarg`).",
+    status: super::Status::Verified,
+    notes: "Token-based (`tokens_within` the `optarg`); native autocorrect. Verified: spec corpus, 5 repos src+default, EnforcedStyle space/no_space, edge files.",
     ..super::Cop::BRIDGE
 };
 
@@ -66,7 +66,7 @@ impl super::NativeCop for SpaceAroundEqualsInParameterDefault {
     }
 
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 
