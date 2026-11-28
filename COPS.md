@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 71 | 0 | 192 | 131 | 394 |
-| pending | 133 | 0 | 17 | 13 | 163 |
-| false | 41 | 0 | 8 | 7 | 56 |
+| pending | 132 | 0 | 18 | 13 | 163 |
+| false | 40 | 0 | 9 | 7 | 56 |
 
 ## All cops
 
@@ -669,7 +669,7 @@ Default-enabled first, then by cost.
 | Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | bridge |  |
 | Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | bridge |  |
 | Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | bridge |  |
-| Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (with --only) |
 | Style/NestedFileDirname | pending | safe | 0 | 0.00% | bridge |  |
 | Style/NilLambda | pending | safe | 0 | 0.00% | ported |  |
 | Style/NumberedParameters | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus; src and default corpus with `--only`, both styles; 
@@ -752,7 +752,7 @@ Default-enabled first, then by cost.
 | Style/ArrayCoercion | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (`--only`), adversarial -a/-A |
 | Style/ArrayFirstLast | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/AsciiComments | false |  | 0 | 0.00% | bridge |  |
-| Style/AutoResourceCleanup | false |  | 0 | 0.00% | bridge |  |
+| Style/AutoResourceCleanup | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config and --only) |
 | Style/ClassMethodsDefinitions | false | safe | 0 | 0.00% | ported | both EnforcedStyles native; 0 diffs: spec corpus (15), 5 repos own + default config (542); edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives); not run: self_class on default repos, difftest -a/-A, cargo test |
 | Style/CollectionMethods | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (own and default config); 
             option variants and autocorrect not yet verified; operator/setter/lambda/
