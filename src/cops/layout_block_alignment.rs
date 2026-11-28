@@ -34,7 +34,8 @@
 //!
 //! The corrector has no side effects, so it runs for every offense.
 
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::{Corrector, CorrectorError};
+use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{
     BeginNode, BlockArgumentNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
@@ -536,15 +537,17 @@ impl Walker<'_, '_> {
             format_slc(error_slc.as_ref().unwrap_or(&do_slc)),
             alt
         );
-        let edits = self.autocorrect(b, lin);
+        let corrector =
+            super::util::alignment_corrector::corrector(self.src, |c| self.autocorrect(c, b, lin))
+                .filter(|c| !c.is_empty());
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
             begin: end.0,
             end: end.1,
-            correctable: !edits.is_empty(),
-            edits,
+            correctable: corrector.is_some(),
+            corrector,
             ..Offense::default()
         });
     }
@@ -611,7 +614,13 @@ impl Walker<'_, '_> {
         opens > closes
     }
 
-    fn autocorrect(&self, b: &BlockInfo, lin: &[Frame]) -> Vec<Edit> {
+    /// `autocorrect(corrector, node)`.
+    fn autocorrect(
+        &self,
+        c: &mut Corrector,
+        b: &BlockInfo,
+        lin: &[Frame],
+    ) -> Result<(), CorrectorError> {
         let start_of_block = self.cfg.style == Style::StartOfBlock;
         let ancestor = if start_of_block {
             self.start_for_block(lin)
@@ -622,7 +631,7 @@ impl Walker<'_, '_> {
         if self.cfg.tabs
             && let Some(indentation) = self.anchor_indentation(b, anchor_r)
         {
-            return self.replace_end_indentation(b, indentation);
+            return self.replace_end_indentation(c, b, indentation);
         }
         // `shift_end_to_start_col`.
         let start_col = if start_of_block {
@@ -630,30 +639,22 @@ impl Walker<'_, '_> {
         } else {
             self.col(anchor_r.0)
         };
-        let end = b.end.0;
+        let (end, end_end) = b.end;
         let end_col = self.col(end);
         if start_col > end_col {
-            vec![Edit {
-                begin: end,
-                end,
-                replacement: vec![b' '; start_col - end_col],
-                replacement_json: None,
-            }]
+            // `add_space_before`: `insert_before(loc_end, ...)`.
+            c.insert_before(end, end_end, vec![b' '; start_col - end_col])
         } else if start_col < end_col {
-            // Only whitespace precedes `end`, one byte per character.
-            vec![Edit {
-                begin: end - (end_col - start_col),
-                end,
-                replacement: vec![],
-                replacement_json: None,
-            }]
+            // `remove_space_before`; only whitespace precedes `end`, one
+            // byte per character.
+            c.remove(end - (end_col - start_col), end)
         } else {
-            vec![]
+            Ok(())
         }
     }
 
     /// `anchor_indentation`: the leading whitespace of the anchor's line.
-    fn anchor_indentation(&self, b: &BlockInfo, anchor_r: R) -> Option<&[u8]> {
+    fn anchor_indentation(&self, b: &BlockInfo, anchor_r: R) -> Option<Vec<u8>> {
         let pos = if self.cfg.style == Style::StartOfBlock {
             self.do_line_anchor(b)
         } else if super::util::begins_its_line(self.file.source, anchor_r.0) {
@@ -662,21 +663,26 @@ impl Walker<'_, '_> {
             return None;
         };
         let ls = self.line_bounds(pos).0;
-        Some(&self.src[ls..ls + self.first_non_space(pos)])
+        let mut out = vec![];
+        self.file
+            .source
+            .buffer_bytes(ls, ls + self.first_non_space(pos), &mut out);
+        Some(out)
     }
 
-    fn replace_end_indentation(&self, b: &BlockInfo, indentation: &[u8]) -> Vec<Edit> {
+    /// `replace_end_indentation`.
+    fn replace_end_indentation(
+        &self,
+        c: &mut Corrector,
+        b: &BlockInfo,
+        indentation: Vec<u8>,
+    ) -> Result<(), CorrectorError> {
         let end = b.end.0;
         let ls = self.line_bounds(end).0;
-        if &self.src[ls..end] == indentation {
-            return vec![];
+        if self.src[ls..end] == indentation[..] {
+            return Ok(());
         }
-        vec![Edit {
-            begin: ls,
-            end,
-            replacement: indentation.to_vec(),
-            replacement_json: None,
-        }]
+        c.replace(ls, end, indentation)
     }
 }
 
