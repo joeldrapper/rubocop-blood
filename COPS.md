@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 69 | 0 | 193 | 132 | 394 |
+| true | 66 | 0 | 196 | 132 | 394 |
 | pending | 129 | 0 | 21 | 13 | 163 |
 | false | 38 | 0 | 11 | 7 | 56 |
 
@@ -358,7 +358,7 @@ Default-enabled first, then by cost.
             autocorrect -a/-A (corpus, specs, edge-case stress files) |
 | Lint/StructNewOverride | true |  | 93 | 0.02% | verified | 0 diffs: spec corpus, corpus (default config), edge cases |
 | Naming/ClassAndModuleCamelCase | true |  | 92 | 0.02% | verified | 0 diffs: spec suite; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with AllowedNames [], a list with regexp syntax, an empty-matching alternative, nil and an integer, and a list with `\d+` patterns; an edge-case file (`::Top`, `module_parent::`, parenthesized and multi-line constant paths, non-ASCII names, nesting) under each variant. Non-array AllowedNames, nested arrays/hashes and regexps that do not compile go to the bridge |
-| Style/IfInsideElse | true | safe | 88 | 0.02% | bridge |  |
+| Style/IfInsideElse | true | safe | 88 | 0.02% | ported | 0 diffs: spec corpus, corpus (src/default), autocorrect -a/-A; `range_with_comments` association rebuilt for the nested `if` branch only; upstream quirks kept: a trailing comment a descendant takes is dropped (`foo(1) # c`), `else# c` is not a comment between |
 | Layout/InitialIndentation | true | safe | 87 | 0.02% | ported |  |
 | Style/LambdaCall | true | safe | 85 | 0.02% | bridge |  |
 | Style/MutableConstant | true | unsafe | 84 | 0.02% | ported | zero diffs: spec corpus (both styles) and real-world corpus; `Recursive: true` runs in the bridge |
@@ -429,7 +429,7 @@ Default-enabled first, then by cost.
 | Style/PerlBackrefs | true | safe | 30 | 0.01% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             autocorrect -a/-A (repos and specs); no options |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
-| Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | bridge |  |
+| Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | ported | 0 diffs: spec corpus, corpus (both `AllowNamedUnderscoreVariables` values), autocorrect -a/-A; quirks kept: structural `reverse_index` (`a, _, *_, _ = foo` is accepted), doubled parentheses (`a, ((b, _)) = foo`) also remove the inner `)` |
 | Style/EvenOdd | true | safe | 28 | 0.01% | bridge |  |
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
@@ -474,7 +474,7 @@ Default-enabled first, then by cost.
 | Lint/EmptyEnsure | true | safe | 10 | 0.00% | ported |  |
 | Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options |
 | Lint/MultipleComparison | true | safe | 9 | 0.00% | bridge |  |
-| Style/EvalWithLocation | true | safe | 7 | 0.00% | bridge |  |
+| Style/EvalWithLocation | true | safe | 7 | 0.00% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted) |
 | Style/EmptyCaseCondition | true | safe | 7 | 0.00% | bridge |  |
 | Style/ArrayJoin | true | safe | 6 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A) |
 | Style/WhileUntilModifier | true | safe | 6 | 0.00% | bridge |  |
