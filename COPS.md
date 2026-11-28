@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 107 | 0 | 179 | 108 | 394 |
+| true | 106 | 0 | 179 | 109 | 394 |
 | pending | 150 | 0 | 7 | 6 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
@@ -226,7 +226,7 @@ Default-enabled first, then by cost.
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | ported | 0 diffs incl. edits: spec corpus (g01-g02), all corpus variants, rescue/ensure/then edge cases under both parser engines, CRLF/BOM/multibyte |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (3 offenses), corpus default + Ruby 2.7/3.3/3.4/AutoCorrect-off variants, edge cases (operators, setters, defs, endless, multiline args, CRLF, BOM, multibyte; 52 offenses) |
 | Style/TernaryParentheses | true | safe | 329 | 0.06% | ported | 0 diffs incl. -a/-A: spec corpus (86 offenses, 6 groups), default+src corpus, all 3 styles and AllowSafeAssignment false on rails/discourse/mastodon; ReparsedEquivalence gate via Prism reparse (CRLF fragment truncation reproduced) |
-| Layout/ParameterAlignment | true | safe | 329 | 0.06% | bridge |  |
+| Layout/ParameterAlignment | true | safe | 329 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses) |
 | Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | ported | 0 diffs: spec corpus, src+default corpus, both styles, adversarial inputs; autocorrect -a/-A 0 diffs |
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowedMethods/IgnoredMethods/ExcludedMethods variants; no autocorrect |
 | Style/NegatedIf | true | safe | 321 | 0.06% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, EnforcedStyle prefix/postfix on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. the `if (())` NoMethodError |
