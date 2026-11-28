@@ -309,7 +309,9 @@ fn utf8_len(b: u8) -> usize {
 /// The byte range of `parsed_regexp[1].text` when upstream's
 /// `exact_match_pattern?` holds for `regexp_parser`'s parse of `v`.
 fn exact_literal(v: &[u8]) -> Option<(usize, usize)> {
-    if !v.starts_with(b"\\A") || v.contains(&0) {
+    // A raw byte that isn't valid UTF-8 (possible in an ASCII-8BIT source)
+    // makes upstream's regexp parse fail, so it never reports such a regexp.
+    if !v.starts_with(b"\\A") || v.contains(&0) || std::str::from_utf8(v).is_err() {
         return None;
     }
     let mut p = 2;
@@ -795,6 +797,16 @@ mod tests {
         assert_eq!(lit("\\A\\é\\z"), Some("\\é"));
         assert_eq!(lit(r"\A\z"), None);
         assert_eq!(lit(r"\Aa.b\z"), None);
+    }
+
+    #[test]
+    fn binary_bytes_are_never_exact() {
+        // Raw non-UTF-8 bytes from an ASCII-8BIT source: no offense upstream,
+        // and no out-of-bounds slice here.
+        assert_eq!(exact_literal(b"\\A\xC2"), None);
+        assert_eq!(exact_literal(b"\\A\xC2\\z"), None);
+        assert_eq!(exact_literal(b"\\A\xFF\\z"), None);
+        assert_eq!(exact_literal("\\Aab\u{e9}\\z".as_bytes()), Some((2, 6)));
     }
 
     #[test]
