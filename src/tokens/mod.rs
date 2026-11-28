@@ -497,7 +497,8 @@ impl<'a> Tokens<'a> {
     }
 }
 
-/// Parser's lexer (target Ruby below 3.3) skips blanks at the start of a
+/// Parser's lexer (target Ruby below 3.3) skips blanks (space, tab, CR,
+/// VT, FF) at the start of a
 /// line before it looks for `__END__`, so `  __END__` alone on a line ends
 /// the file where Ruby and Prism read an identifier. This holds only where
 /// the lexer is at a line start: at the top of the file (after comments)
@@ -519,7 +520,9 @@ fn indented_end_marker(tokens: &[Token], raw: &[u8]) -> Option<usize> {
                 blanks = blanks.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(blanks);
             }
             let rest = &raw[t.end..];
-            if blanks.iter().all(|&b| b == b' ' || b == b'\t')
+            if blanks
+                .iter()
+                .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
                 && (rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
             {
                 return Some(i);

@@ -175,6 +175,10 @@ fn whitequark_indented_end_marker_ends_the_file() {
     assert_eq!(wq("# c\n\t__END__"), ["tCOMMENT"]);
     assert_eq!(wq("  __END__\r\nfoo\n"), Vec::<&str>::new());
     assert_eq!(wq("\u{feff}__END__\nx\n"), Vec::<&str>::new());
+    assert_eq!(
+        wq("x\n \x0c\x0b\r\t__END__\ndata\n"),
+        ["tIDENTIFIER", "tNL"]
+    );
     // Not at a line start for Parser, or not alone on its line.
     assert_eq!(wq("[\n  __END__\n]\n").len(), 5);
     assert_eq!(wq("x\n  __END__ \nfoo\n").len(), 6);
