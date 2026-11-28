@@ -915,8 +915,9 @@ fn segment_value(
         if src[i] != b'\\' {
             let start = i;
             while i < src.len() && src[i] != b'\\' {
-                i += 1;
+                i += source.char_len_at(src, i);
             }
+            i = i.min(src.len());
             let run = &src[start..i];
             if unescaped.get(u..u + run.len())? != run {
                 return None;
@@ -931,6 +932,32 @@ fn segment_value(
         u += out_len;
     }
     (u == unescaped.len()).then_some(out)
+}
+
+/// Source length of a control/meta escape (`\\cx`, `\\C-x`, `\\M-x`, and
+/// nestings such as `\\M-\\C-x`) at the start of `s`; its value is one byte.
+fn ctrl_meta_len(s: &[u8]) -> Option<usize> {
+    let prefix = match s.get(1)? {
+        b'c' => 2,
+        b'C' | b'M' if s.get(2) == Some(&b'-') => 3,
+        _ => return None,
+    };
+    let rest = &s[prefix..];
+    match *rest.first()? {
+        b'\\' if matches!(rest.get(1), Some(b'c' | b'C' | b'M')) => {
+            Some(prefix + ctrl_meta_len(rest)?)
+        }
+        b'\\'
+            if rest
+                .get(1)
+                .is_some_and(|b| b.is_ascii() && !matches!(b, b'x' | b'u' | b'0'..=b'7')) =>
+        {
+            Some(prefix + 2)
+        }
+        b'\\' => None,
+        c if c.is_ascii() => Some(prefix + 1),
+        _ => None,
+    }
 }
 
 /// Source length and output byte length of the escape at the start of `s`
@@ -970,7 +997,7 @@ fn escape_lengths(s: &[u8]) -> Option<(usize, usize)> {
         }
         b'\n' => Some((2, 0)),
         b'\r' if s.get(2) == Some(&b'\n') => Some((3, 0)),
-        b'c' | b'C' | b'M' => None,
+        b'c' | b'C' | b'M' => Some((ctrl_meta_len(s)?, 1)),
         c if c.is_ascii() => Some((2, 1)),
         _ => None,
     }
