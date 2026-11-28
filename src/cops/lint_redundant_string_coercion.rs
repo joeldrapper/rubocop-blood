@@ -112,13 +112,14 @@ impl Walker<'_> {
             MSG_SELF
         };
         let replacement = match &receiver {
-            // `receiver.source`: Parser's buffer (UTF-8, CRLF as LF).
+            // `receiver.source`: Parser's buffer (transcoded to UTF-8 except
+            // for binary sources, CRLF as LF).
             Some(r) => {
                 let l = r.location();
+                let mut out = Vec::new();
                 self.source
-                    .text(l.start() as usize, l.end() as usize)
-                    .into_owned()
-                    .into_bytes()
+                    .buffer_bytes(l.start() as usize, l.end() as usize, &mut out);
+                out
             }
             None => b"self".to_vec(),
         };
