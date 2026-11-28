@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 81 | 0 | 190 | 123 | 394 |
+| true | 80 | 0 | 191 | 123 | 394 |
 | pending | 135 | 0 | 17 | 11 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -348,7 +348,7 @@ Default-enabled first, then by cost.
 | Style/IfInsideElse | true | safe | 88 | 0.02% | bridge |  |
 | Layout/InitialIndentation | true | safe | 87 | 0.02% | ported |  |
 | Style/LambdaCall | true | safe | 85 | 0.02% | bridge |  |
-| Style/MutableConstant | true | unsafe | 84 | 0.02% | bridge |  |
+| Style/MutableConstant | true | unsafe | 84 | 0.02% | ported | zero diffs: spec corpus (both styles) and real-world corpus; `Recursive: true` runs in the bridge |
 | Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Ruby 2.7/3.4, parser_prism, CRLF, multibyte, comments, nested ternaries, every parent kind, disable directives, Safe: false) |
 | Style/NestedTernaryOperator | true | safe | 82 | 0.02% | verified | no options; 0 diffs: spec corpus (16), stress file (34), real repos src+default 
             (656), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; 
