@@ -85,7 +85,7 @@ impl super::ConfiguredCop for Cfg {
         let root = file.parse.node();
         let mut w = Walker {
             src: &file.source.raw,
-            source: &file.source,
+            source: file.source,
             statements: HashSet::new(),
             offenses: vec![],
         };
