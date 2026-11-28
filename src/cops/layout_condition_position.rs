@@ -88,20 +88,7 @@ impl Walker<'_, '_> {
         let message = format!("Place the condition on the same line as `{kw_text}`.");
 
         let mut text = b" ".to_vec();
-        if src.encoding().is_binary() {
-            let raw = &src.raw[cb..ce];
-            let mut i = 0;
-            while i < raw.len() {
-                if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                    continue;
-                }
-                text.push(raw[i]);
-                i += 1;
-            }
-        } else {
-            text.extend_from_slice(src.text(cb, ce).as_bytes());
-        }
+        src.buffer_bytes(cb, ce, &mut text);
         let mut c = Corrector::new(src.raw.len());
         let _ = c.insert_after(kw_begin, kw_end, text);
         // `removal_range`
