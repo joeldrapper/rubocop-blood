@@ -223,13 +223,13 @@ impl Checker<'_, '_> {
             if &self.src[cb..ce] == unescaped {
                 return source.text(cb, ce).into_owned().into_bytes();
             }
-            // A `\u` escape makes the literal UTF-8 (Ruby rejects mixing it
-            // with non-ASCII source characters), and Prism already gives its
-            // value in UTF-8; otherwise the bytes are in the source encoding.
-            if has_unicode_escape(&self.src[cb..ce]) {
-                return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+            // Parser unescapes the buffer's UTF-8 text: literal characters
+            // arrive transcoded, while escape bytes (`\x81`, `\202`) stay raw
+            // in the UTF-8 string, which `to_sym` may then reject.
+            if let Some(v) = segment_value(source, &self.src[cb..ce], unescaped) {
+                return v;
             }
-            return source.decode_bytes(unescaped).into_owned().into_bytes();
+            return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
         }
         unescaped.to_vec()
     }
@@ -900,18 +900,78 @@ fn special_global_name(rest: &[u8]) -> bool {
     first.is_ascii_digit() && rest.iter().all(u8::is_ascii_digit)
 }
 
-/// Whether literal source contains an unescaped `\u` escape.
-fn has_unicode_escape(src: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 1 < src.len() {
-        if src[i] == b'\\' {
-            if src[i + 1] == b'u' {
-                return true;
+/// The value Parser gives a literal with escapes in a transcoded source:
+/// literal runs of `src` decoded from the source encoding, escape output
+/// bytes (taken from Prism's `unescaped`) kept as they are. `None` when the
+/// escapes can't be lined up with `unescaped`.
+fn segment_value(
+    source: &crate::source::SourceFile,
+    src: &[u8],
+    unescaped: &[u8],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(unescaped.len());
+    let (mut i, mut u) = (0, 0);
+    while i < src.len() {
+        if src[i] != b'\\' {
+            let start = i;
+            while i < src.len() && src[i] != b'\\' {
+                i += 1;
             }
-            i += 2;
-        } else {
-            i += 1;
+            let run = &src[start..i];
+            if unescaped.get(u..u + run.len())? != run {
+                return None;
+            }
+            out.extend_from_slice(source.decode_bytes(run).as_bytes());
+            u += run.len();
+            continue;
         }
+        let (src_len, out_len) = escape_lengths(&src[i..])?;
+        out.extend_from_slice(unescaped.get(u..u + out_len)?);
+        i += src_len;
+        u += out_len;
     }
-    false
+    (u == unescaped.len()).then_some(out)
+}
+
+/// Source length and output byte length of the escape at the start of `s`
+/// (which begins with a backslash), for the escapes whose output is known.
+fn escape_lengths(s: &[u8]) -> Option<(usize, usize)> {
+    let c = *s.get(1)?;
+    let hex = |b: &u8| b.is_ascii_hexdigit();
+    match c {
+        b'x' => {
+            let n = s[2..].iter().take(2).take_while(|b| hex(b)).count();
+            (n > 0).then_some((2 + n, 1))
+        }
+        b'0'..=b'7' => {
+            let n = s[1..]
+                .iter()
+                .take(3)
+                .take_while(|b| (b'0'..=b'7').contains(b))
+                .count();
+            Some((1 + n, 1))
+        }
+        b'u' if s.get(2) == Some(&b'{') => {
+            let close = s.iter().position(|&b| b == b'}')?;
+            let body = std::str::from_utf8(&s[3..close]).ok()?;
+            let mut len = 0;
+            for cp in body.split_ascii_whitespace() {
+                len += char::from_u32(u32::from_str_radix(cp, 16).ok()?)?.len_utf8();
+            }
+            Some((close + 1, len))
+        }
+        b'u' => {
+            let digits = s.get(2..6)?;
+            if !digits.iter().all(hex) {
+                return None;
+            }
+            let cp = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+            Some((6, char::from_u32(cp)?.len_utf8()))
+        }
+        b'\n' => Some((2, 0)),
+        b'\r' if s.get(2) == Some(&b'\n') => Some((3, 0)),
+        b'c' | b'C' | b'M' => None,
+        c if c.is_ascii() => Some((2, 1)),
+        _ => None,
+    }
 }
