@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 97 | 0 | 183 | 114 | 394 |
-| pending | 149 | 0 | 6 | 8 | 163 |
+| pending | 146 | 0 | 6 | 11 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
 ## All cops
@@ -552,12 +552,14 @@ Default-enabled first, then by cost.
 | Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | bridge |  |
 | Lint/RequireRelativeSelfPath | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/SharedMutableDefault | pending |  | 0 | 0.00% | bridge |  |
-| Lint/SuperArgumentMismatch | pending |  | 0 | 0.00% | bridge |  |
+| Lint/SharedMutableDefault | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (8), 5 repos own + default config (4+4), edge-case probe (31); no config options, no autocorrect |
+| Lint/SuperArgumentMismatch | pending |  | 0 | 0.00% | verified | native no-op: upstream returns unless `project_index`, which needs rubydex (no 
+            native index); 0 diffs: spec corpus, 5 repos (own and default config), 
+            UseProjectIndex: true |
 | Lint/SuppressedExceptionInNumberConversion | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/SymbolConversion | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/ToEnumArguments | pending |  | 0 | 0.00% | bridge |  |
-| Lint/TripleQuotes | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/TripleQuotes | pending | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus. |
 | Lint/UnescapedBracketInRegexp | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/UnexpectedBlockArity | pending |  | 0 | 0.00% | bridge |  |
 | Lint/UnmodifiedReduceAccumulator | pending |  | 0 | 0.00% | bridge |  |
