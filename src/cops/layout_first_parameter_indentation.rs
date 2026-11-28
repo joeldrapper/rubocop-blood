@@ -14,7 +14,8 @@
 //! parameter's parent is the `args` node, never a hash pair, and no
 //! parenthesis is passed. The small parts needed are copied here rather
 //! than shared with `Layout/FirstHashElementIndentation`. The correction is
-//! `AlignmentCorrector.correct` on the parameter node.
+//! `AlignmentCorrector.correct` on the parameter node, made on a corrector
+//! call by call.
 
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{column, is_space, line0, line_start_of};
@@ -207,18 +208,15 @@ impl Checker<'_, '_> {
             "Use {} spaces for indentation in method args, relative to {}.",
             self.cfg.width, description
         );
+        let raw = &self.file.source.raw;
         let strings = self
             .strings
-            .get_or_insert_with(|| StringRanges::new(&self.file.source.raw, self.file.parse));
-        let edits = alignment_corrector::correct(
-            &self.file.source.raw,
-            strings,
-            begin,
-            end,
-            delta,
-            false,
-            self.cfg.indentation,
-        );
+            .get_or_insert_with(|| StringRanges::new(raw, self.file.parse));
+        let ind = self.cfg.indentation;
+        let edits = alignment_corrector::correct(raw, strings, begin, end, delta, false, ind);
+        let corrector = alignment_corrector::corrector(raw, |c| {
+            alignment_corrector::correct_into(c, raw, strings, begin, end, delta, false, ind)
+        });
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -227,6 +225,7 @@ impl Checker<'_, '_> {
             end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
