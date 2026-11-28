@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 151 | 0 | 148 | 95 | 394 |
+| true | 150 | 0 | 148 | 96 | 394 |
 | pending | 152 | 0 | 5 | 6 | 163 |
 | false | 50 | 0 | 3 | 3 | 56 |
 
@@ -190,7 +190,7 @@ Default-enabled first, then by cost.
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
 | Style/For | true | unsafe | 407 | 0.08% | ported | 0 diffs: spec corpus (5 configs), 9 real-world runs, for-style copies of rails/mastodon/sinatra (Ruby 2.6/3.4, 3.5k offenses), each-style on upstream-generated `for` loops, scratch configs (each/for, Ruby 2.6/2.7/3.3/3.4, parser engines, CRLF, Latin-1, multibyte, heredocs, numbered/it blocks, leaked-variable scopes) |
 | Layout/ArrayAlignment | true | safe | 407 | 0.08% | ported | 0 diffs incl. edits: spec corpus (g01-g05) and all 10 corpus variants (960 offenses); native autocorrect 0 diffs with -a and -A |
-| Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | bridge |  |
+| Naming/HeredocDelimiterNaming | true |  | 398 | 0.07% | verified | 0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with ForbiddenDelimiters as strings, [], nil, and mixed regexps (with options) and strings; edge cases (empty, quoted, backtick, interpolated, nested, CRLF, ISO-8859-1, non-ASCII and non-word delimiters). A non-array ForbiddenDelimiters or an invalid regexp goes to the bridge (upstream raises) |
 | Lint/RedundantWithObject | true | unsafe | 396 | 0.07% | verified | spec corpus, 5 repos own + default config (no options); 
             numblock/itblock by target Ruby; -a/-A difftest; 
             receiverless `with_object` TypeError reproduced |
