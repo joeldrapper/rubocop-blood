@@ -18,15 +18,16 @@
 //!   Under `parser_whitequark` only a `then` after the condition counts.
 //! * `single_line?` of an `elsif` ends at its else body (Parser's
 //!   `condition_map` with no `end` token), of an `if`/`unless` at `end`.
-//! * The correction inserts a newline after `else` and replaces the gap up
-//!   to the expression with `Alignment#indentation` of the node owning the
-//!   `else` (its character column plus `IndentationWidth`, or
-//!   `Layout/IndentationWidth: Width`, or 2): two edits, as upstream lists
-//!   them.
+//! * The correction inserts a newline after `else` (`insert_after` on the
+//!   keyword) and replaces the gap up to the expression with
+//!   `Alignment#indentation` of the node owning the `else` (its character
+//!   column plus `IndentationWidth`, or `Layout/IndentationWidth: Width`, or
+//!   2), built as a `Corrector` with upstream's two calls in order.
 
 use super::util::{column, line0, offense};
 use crate::config::value::Value;
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::Corrector;
+use crate::offense::{Offense, Severity};
 use ruby_prism::{IfNode, Location, Node, UnlessNode, Visit};
 use std::collections::HashSet;
 
@@ -59,6 +60,10 @@ fn width_param(v: Option<&Value>) -> Result<Option<usize>, String> {
 impl super::NativeCop for ElseLayout {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -270,29 +275,25 @@ impl Walker<'_, '_> {
             return;
         }
         let indent = " ".repeat(column(src, c.start) + self.width);
-        let mut edits = vec![Edit {
-            begin: else_end,
-            end: else_end,
-            replacement: b"\n".to_vec(),
-            replacement_json: None,
-        }];
-        // Replacing an empty range with nothing is no edit at all.
-        if else_end != b || !indent.is_empty() {
-            edits.push(Edit {
-                begin: else_end,
-                end: b,
-                replacement: indent.into_bytes(),
-                replacement_json: None,
-            });
-        }
-        self.out.push(offense(
+        // `corrector.insert_after(node.loc.else, "\n")`, then
+        // `corrector.replace(range_between(else.end_pos, first_else.begin_pos),
+        // indentation(node))`.
+        let mut corrector = Corrector::new(src.raw.len());
+        let built = corrector
+            .insert_after(else_kw.start() as usize, else_end, "\n")
+            .and_then(|()| corrector.replace(else_end, b, indent));
+        let mut o = offense(
             COP_NAME,
             Severity::Warning,
             MSG.to_string(),
             b,
             e,
-            Some(edits),
-        ));
+            built.is_ok().then(Vec::new),
+        );
+        if built.is_ok() {
+            o.corrector = Some(corrector);
+        }
+        self.out.push(o);
     }
 }
 
