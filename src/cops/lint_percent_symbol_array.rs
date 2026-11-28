@@ -172,7 +172,8 @@ impl Walker<'_> {
             message: MSG.to_string(),
             begin: loc.start() as usize,
             end: loc.end() as usize,
-            correctable: true,
+            // A corrector that makes no change is not a correction.
+            correctable: !edits.is_empty(),
             edits,
             ..Default::default()
         });
