@@ -272,24 +272,22 @@ impl Checker<'_, '_> {
             return;
         }
         let nested = self.offenses.iter().any(|o| rb >= o.begin && re <= o.end);
-        let edits = if nested {
-            vec![]
+        let (edits, corrector) = if nested {
+            (vec![], None)
         } else {
             let strings = self
                 .strings
                 .get_or_insert_with(|| StringRanges::new(&src.raw, self.parse));
-            alignment_corrector::correct(
-                &src.raw,
-                strings,
-                rb,
-                re,
-                delta,
-                false,
-                Indentation {
-                    using_tabs: self.cfg.using_tabs,
-                    width: 2,
-                },
-            )
+            let ind = Indentation {
+                using_tabs: self.cfg.using_tabs,
+                width: 2,
+            };
+            let raw = &src.raw;
+            let edits = alignment_corrector::correct(raw, strings, rb, re, delta, false, ind);
+            let corrector = alignment_corrector::corrector(raw, |c| {
+                alignment_corrector::correct_into(c, raw, strings, rb, re, delta, false, ind)
+            });
+            (edits, corrector)
         };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -299,6 +297,7 @@ impl Checker<'_, '_> {
             end: re,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
