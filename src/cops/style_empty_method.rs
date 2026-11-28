@@ -79,6 +79,10 @@ impl super::NativeCop for EmptyMethod {
             max_line_length,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

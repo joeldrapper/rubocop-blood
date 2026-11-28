@@ -677,6 +677,7 @@ fn pass(
     fctx.comment_config = cc.as_ref();
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
     fctx.stdin = ctx.stdin.is_some();
+    fctx.parallel = ctx.parallel;
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
@@ -684,6 +685,18 @@ fn pass(
     // whether the bridge runs its non-correcting cops.
     let mut native_offenses: Vec<Offense> = vec![];
     let mut native_corrections: Vec<CopCorrection> = vec![];
+    // What the correcting cops print, as (start, end) in each of `rep`'s
+    // streams: dropped below if the bridge finds the file invalid, since
+    // upstream runs no cop on it then.
+    let marks = |rep: &FileReport| {
+        (
+            rep.stderr.len(),
+            rep.stdout.len(),
+            rep.errors.len(),
+            rep.warnings.len(),
+        )
+    };
+    let before = marks(rep);
     if !native_correcting.is_empty() {
         run_native(
             ctx,
@@ -698,6 +711,7 @@ fn pass(
             rep,
         );
     }
+    let after = marks(rep);
 
     let mut offenses: Vec<Offense> = vec![];
     let mut corrections: Vec<CopCorrection> = vec![];
@@ -806,6 +820,11 @@ fn pass(
     if native_ok {
         offenses.append(&mut native_offenses);
         corrections.append(&mut native_corrections);
+    } else {
+        rep.stderr.replace_range(before.0..after.0, "");
+        rep.stdout.replace_range(before.1..after.1, "");
+        rep.errors.drain(before.2..after.2);
+        rep.warnings.drain(before.3..after.3);
     }
     let corrector = if ac.is_some() {
         correct::collate(src.raw.len(), corrections)
