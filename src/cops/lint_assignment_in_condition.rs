@@ -72,6 +72,10 @@ impl super::NativeCop for AssignmentInCondition {
                 .is_some_and(Value::truthy),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

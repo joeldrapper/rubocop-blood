@@ -180,6 +180,10 @@ pub(super) fn settings(
             space_inside_parens,
         })
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

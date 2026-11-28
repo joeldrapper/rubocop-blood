@@ -84,17 +84,22 @@ impl super::ConfiguredCop for Cfg {
         // `Range#source` is Parser's buffer text: UTF-8, CRLF as LF.
         // `replace(range1, range2.source)`, `replace(range2, range1.source)`;
         // the corrector lists its edits by position: range2, the earlier line, first.
+        let buffer = |b, e| {
+            let mut out = Vec::new();
+            src.buffer_bytes(b, e, &mut out);
+            out
+        };
         let edits = vec![
             Edit {
                 begin: b2,
                 end: e2,
-                replacement: src.text(b1, e1).into_owned().into_bytes(),
+                replacement: buffer(b1, e1),
                 replacement_json: None,
             },
             Edit {
                 begin: b1,
                 end: e1,
-                replacement: src.text(b2, e2).into_owned().into_bytes(),
+                replacement: buffer(b2, e2),
                 replacement_json: None,
             },
         ];

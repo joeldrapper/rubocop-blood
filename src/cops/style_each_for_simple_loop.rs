@@ -54,6 +54,10 @@ impl super::NativeCop for EachForSimpleLoop {
             ruby34: v >= 3.4,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
