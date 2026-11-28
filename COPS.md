@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 66 | 0 | 196 | 132 | 394 |
+| true | 66 | 0 | 193 | 135 | 394 |
 | pending | 126 | 0 | 24 | 13 | 163 |
 | false | 36 | 0 | 13 | 7 | 56 |
 
@@ -72,7 +72,10 @@ Default-enabled first, then by cost.
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | verified | 0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default (210), new_line/same_line/HeredocMethodCallPosition on 3 repos (up to 47,196), edge cases (CRLF, BOM, tabs, heredocs incl. upstream's heredoc-chain errors, comments, &., blocks, numbered/it, block-pass, forwarding) |
-| Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | ported |  |
+| Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | verified | 0 diffs: spec corpus, corpus (own/default config), AllowedMethods, 
+            AllowedPatterns (strings, regexps), deprecated IgnoredMethods/ExcludedMethods/
+            IgnoredPatterns, edge cases (Ruby 2.6/2.7/3.4); autocorrect -a/-A on 
+            rails/mastodon/discourse (own/default config) and the spec corpus |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | ported | Token-based (`sorted_tokens`). |
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | verified | 0 diffs: spec corpus (g01-g10, 51 offenses), edge cases (CRLF, BOM, multibyte, tabs, heredocs, =begin, guards, numblock/itblock), all 5 default repos (1,399) and 6 option variants; -a/-A acdiff 0 diffs incl. variants |
@@ -226,7 +229,10 @@ Default-enabled first, then by cost.
 | Style/Lambda | true | safe | 373 | 0.07% | ported | 0 diffs (offenses, -a, -A) on the repo corpus and the spec corpus |
 | Style/Proc | true | safe | 373 | 0.07% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/OptionalArguments | true |  | 372 | 0.07% | ported | 0 diffs: spec corpus, corpus (default and own configs), edge cases (rest, mlhs, kwargs, singleton defs, CRLF, multibyte) |
-| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases 
+            (kwbegin nesting/rescue/ensure, lone paren body, private_class_method 
+            names and nil/true/false error, blocks, nested classes); no options, 
+            no autocorrect |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | verified | 0 diffs: spec corpus, src/default corpus repos, edge-case files 
             (Emacs/Vim/simple formats, =begin, __END__, CRLF, BOM, target 2.7 and 3.4); 
             autocorrect -a/-A native, 0 diffs |
@@ -268,7 +274,9 @@ Default-enabled first, then by cost.
 | Style/FrozenStringLiteralComment | true | unsafe | 253 | 0.05% | bridge |  |
 | Lint/DuplicateRequire | true | unsafe | 250 | 0.05% | bridge |  |
 | Style/Encoding | true | safe | 250 | 0.05% | ported | line-based; private port of MagicComment (Emacs/Vim/simple); zero diffs on spec, src and default corpora and adversarial inputs, autocorrect a/A identical |
-| Lint/AssignmentInCondition | true | unsafe | 244 | 0.05% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/AssignmentInCondition | true | unsafe | 244 | 0.05% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowSafeAssignment: false 
+            on default repos, adversarial edge files (2.7 and 3.4, both option values); 
+            autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop specs |
 | Layout/SpaceInsidePercentLiteralDelimiters | true | safe | 237 | 0.04% | verified | 0 diffs incl. -a/-A: spec corpus (180 offenses), 5 repos default config, 2 config variants on 3 repos (625), edge cases (CRLF, BOM, Shift_JIS, binary, NUL/VT/FF, tabs, heredoc, pattern, numbered/it blocks) |
 | Lint/OutOfRangeRegexpRef | true |  | 237 | 0.04% | verified | 0 diffs: spec corpus (52 offenses), 5 real repos own + default config (2), Parser-order stress files at Ruby 3.2 and 3.3 (98). No options, no autocorrect. regexp_parser 2.13.4's capture counting reproduced natively (scanner + parser tree, its quirks included), fuzzed on ~560k regexps. |
 | Layout/MultilineArrayBraceLayout | true | safe | 232 | 0.04% | verified | 0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 3 repos (up to 5,219 offenses), edge cases (CRLF, BOM, tabs, heredocs, comments, continuations, %w/%i, nested) |
