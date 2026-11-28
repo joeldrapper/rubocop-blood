@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 75 | 0 | 193 | 126 | 394 |
+| true | 75 | 0 | 191 | 128 | 394 |
 | pending | 134 | 0 | 17 | 12 | 163 |
 | false | 41 | 0 | 8 | 7 | 56 |
 
@@ -80,7 +80,10 @@ Default-enabled first, then by cost.
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | verified | Works on the buffer source (CRLF as LF). Quirk kept: any `__END__` anywhere in the source (string, comment) skips the file. |
 | Style/HashEachMethods | true | unsafe | 1883 | 0.35% | ported | `AllowedReceivers` native; a non-array `AllowedReceivers` goes to the bridge |
-| Lint/UnreachableCode | true |  | 1878 | 0.35% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/UnreachableCode | true |  | 1878 | 0.35% | verified | 0 diffs: spec corpus, corpus (own/default config), edge cases 
+            (redefined flow methods, instance_eval incl. the numblock/itblock 
+            count leak at Ruby 2.6/2.7/3.3/3.4, if/unless/case/case-in branches); 
+            no config options, no autocorrect |
 | Naming/PredicatePrefix | true |  | 1824 | 0.34% | bridge |  |
 | Layout/SpaceBeforeComma | true | safe | 1816 | 0.34% | ported | Shares `SpaceBeforePunctuation` (`src/cops/mixins`). 0 diffs on spec corpus, 5 repos (src+default), edge cases and SpaceInsideBlockBraces/SpaceInsideParens/TargetRubyVersion 2.7/AutoCorrect variants; native -a/-A 0 diffs. `ParserEngine: parser_whitequark` on a Ruby 4.0 target: upstream aborts with a config error, native runs (runner gap, not this cop). |
 | Style/SoleNestedConditional | true | safe | 1808 | 0.34% | ported | 0 diffs incl. edits: spec corpus (69 offenses, 3 config groups), all corpus runs, scratch dirs (AllowModifier, Ruby 2.7, CRLF, =begin, disable/todo/enable directives) |
@@ -153,7 +156,9 @@ Default-enabled first, then by cost.
             styles x modes x MaxUnannotatedPlaceholdersAllowed x AllowedMethods/Patterns, 
             adversarial heredocs/multi-line/CRLF; `pub mod format_string` ports 
             `Utils::FormatString` |
-| Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | ported | nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge |
+| Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | verified | 0 diffs: spec corpus, 5 repos src+default, AllowedMethods/IgnoredMethods/ExcludedMethods 
+            (incl. regexp) variants, -a/-A difftests; nil.methods hardcoded as in 
+            Lint/SafeNavigationChain; unknown `require`s go to the bridge |
 | Style/NumericLiterals | true | safe | 705 | 0.13% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             MinDigits/Strict/AllowedNumbers/AllowedPatterns variants, parser_whitequark 
             and parser_prism sign shapes; autocorrect -a/-A on repos and specs |
