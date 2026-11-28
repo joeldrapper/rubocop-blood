@@ -111,10 +111,11 @@ impl super::NativeCop for NilComparison {
         let supported = cop_config
             .get("SupportedStyles")
             .and_then(|v| match v {
-                Value::Array(a) => Some(a.iter().filter_map(sym).collect::<Vec<_>>()),
+                // Upstream's `map(&:to_sym)` raises on any non-string entry.
+                Value::Array(a) => a.iter().map(sym).collect::<Option<Vec<_>>>(),
                 _ => None,
             })
-            .ok_or("SupportedStyles is not an array")?;
+            .ok_or("SupportedStyles is not an array of strings")?;
         if !supported.contains(&style) {
             return Err(format!("unsupported EnforcedStyle {style}"));
         }
