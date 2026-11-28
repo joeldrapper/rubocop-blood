@@ -193,7 +193,14 @@ fn sclass_convertible(node: &Node<'_>) -> bool {
     };
     let body = s.body();
     // The lone element's left sibling is the sclass expression.
-    let public = !(single_element(&body) && visibility_block(&s.expression()));
+    // Upstream's `node_visibility` is then that call's name, so only
+    // `private`/`protected` make the lone element non-public.
+    let expr = s.expression();
+    let public = !(single_element(&body)
+        && visibility_block(&expr)
+        && expr
+            .as_call_node()
+            .is_some_and(|c| c.name().as_slice() != b"public"));
     class_elements(body).iter().all(|child| {
         public
             && (child.as_def_node().is_some_and(|d| d.receiver().is_none()) || equals_asgn(child))
