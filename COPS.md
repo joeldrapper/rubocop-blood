@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 108 | 0 | 179 | 107 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
-| false | 47 | 0 | 3 | 6 | 56 |
+| false | 46 | 0 | 3 | 7 | 56 |
 
 ## All cops
 
@@ -678,7 +678,7 @@ Default-enabled first, then by cost.
 | Layout/FirstMethodParameterLineBreak | false | safe | 0 | 0.00% | bridge |  |
 | Layout/HeredocArgumentClosingParenthesis | false | safe | 0 | 0.00% | bridge |  |
 | Layout/MultilineArrayLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (1036/1018), edge cases (rescue lists, heredocs, %w/%i, bracketless arrays, CRLF, BOM, multibyte, directives) |
-| Layout/MultilineAssignmentLayout | false | safe | 0 | 0.00% | bridge |  |
+| Layout/MultilineAssignmentLayout | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (8 groups), 5 default repos, both EnforcedStyles and SupportedTypes subsets (incl. array/hash/sclass/case_match, Ruby 3.4 itblock), edge cases (all write nodes, setters, CRLF, BOM, multibyte, heredocs); other SupportedTypes go to the bridge |
 | Layout/MultilineHashKeyLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (6), 5 repos (143) and AllowMultilineFinalElement true, edge cases (bare kwargs, double-splats incl. anonymous **, heredocs, nested hashes, CRLF, BOM, multibyte, tabs, directives) |
 | Layout/MultilineMethodArgumentLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (23), 5 repos with AllowMultilineFinalElement false/true (2962/2456), edge cases (keyword hash, block-pass, &., index op-assign, []=, heredocs, anonymous/forwarded args, CRLF, BOM, multibyte, tabs, directives) |
 | Layout/MultilineMethodParameterLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (14), 5 repos with AllowMultilineFinalElement false/true (64/59), edge cases (def/defs, `...`, `**nil`, mlhs, anonymous params, endless def, heredocs, CRLF, BOM, tabs, multibyte, directives) |
