@@ -223,7 +223,7 @@ impl Checker<'_, '_> {
             if &self.src[cb..ce] == unescaped {
                 return source.text(cb, ce).into_owned().into_bytes();
             }
-            return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+            return source.decode_bytes(unescaped).into_owned().into_bytes();
         }
         unescaped.to_vec()
     }
