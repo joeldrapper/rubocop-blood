@@ -77,6 +77,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            source: file.source,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -86,15 +87,17 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'s> {
     src: &'s [u8],
+    /// Decodes names from the source encoding, as Parser's buffer does.
+    source: &'s crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
 
 /// `op_method?`.
-fn op_method(name: &[u8]) -> bool {
+fn op_method(name: &[u8], decoded: &str) -> bool {
     if EXCLUDED.contains(&name) {
         return false;
     }
-    let first_word = String::from_utf8_lossy(name)
+    let first_word = decoded
         .chars()
         .next()
         .is_some_and(crate::unicode::is_word);
@@ -128,7 +131,7 @@ impl Walker<'_> {
         }
         let name = def.name();
         let name = name.as_slice();
-        if !op_method(name) {
+        if !op_method(name, &self.source.decode_bytes(name)) {
             return;
         }
         let Some(arg) = sole_arg(def) else { return };
@@ -155,7 +158,7 @@ impl Walker<'_> {
         edits.sort_by_key(|e| (e.begin, e.end));
         let message = format!(
             "When defining the `{}` operator, name its argument `other`.",
-            String::from_utf8_lossy(name)
+            self.source.decode_bytes(name)
         );
         if !self.offenses.iter().any(|o| o.begin == b && o.end == e) {
             self.offenses.push(offense(

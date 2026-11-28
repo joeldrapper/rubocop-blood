@@ -176,6 +176,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             cfg: self,
+            source: file.source,
             offenses: vec![],
             boolean_sig_defs: HashSet::new(),
         };
@@ -186,6 +187,8 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'c> {
     cfg: &'c Cfg,
+    /// Decodes names from the source encoding, as Parser's buffer does.
+    source: &'c crate::source::SourceFile,
     offenses: Vec<Offense>,
     /// Start offsets of the defs whose Parser left sibling is a
     /// `sig { returns(T::Boolean) }` block.
@@ -292,7 +295,7 @@ impl Walker<'_> {
         if call.receiver().is_some() {
             return;
         }
-        let macro_name = String::from_utf8_lossy(call.name().as_slice());
+        let macro_name = self.source.decode_bytes(call.name().as_slice());
         if !self.cfg.macros.iter().any(|m| *m == macro_name) {
             return;
         }
@@ -303,7 +306,7 @@ impl Walker<'_> {
         else {
             return;
         };
-        let name = String::from_utf8_lossy(sym.unescaped()).into_owned();
+        let name = self.source.decode_bytes(sym.unescaped()).into_owned();
         let loc = sym.location();
         for prefix in &self.cfg.prefixes {
             if self.cfg.allowed_method_name(&name, prefix) {
@@ -317,7 +320,7 @@ impl Walker<'_> {
     fn on_def(&mut self, def: &DefNode<'_>) {
         // Parser's `method_name` is the name token (`~@`, `!@`), which
         // Prism's `name` normalizes (`~`, `!`).
-        let name = String::from_utf8_lossy(def.name_loc().as_slice()).into_owned();
+        let name = self.source.decode_bytes(def.name_loc().as_slice()).into_owned();
         let prefixes: Vec<&Prefix> = self
             .cfg
             .prefixes
