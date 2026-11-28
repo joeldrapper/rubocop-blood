@@ -508,6 +508,51 @@ fn message(op: &str) -> String {
     )
 }
 
+/// Every two-byte local variable and parameter name in the file, from each
+/// scope's `locals`.
+struct Locals(HashSet<[u8; 2]>);
+
+impl Locals {
+    fn add(&mut self, locals: ruby_prism::ConstantList<'_>) {
+        for l in locals.iter() {
+            if let Ok(n) = <[u8; 2]>::try_from(l.as_slice()) {
+                self.0.insert(n);
+            }
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Locals {
+    fn visit_program_node(&mut self, n: &ruby_prism::ProgramNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_program_node(self, n);
+    }
+    fn visit_def_node(&mut self, n: &ruby_prism::DefNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_def_node(self, n);
+    }
+    fn visit_block_node(&mut self, n: &ruby_prism::BlockNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_block_node(self, n);
+    }
+    fn visit_lambda_node(&mut self, n: &ruby_prism::LambdaNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_lambda_node(self, n);
+    }
+    fn visit_class_node(&mut self, n: &ruby_prism::ClassNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_class_node(self, n);
+    }
+    fn visit_module_node(&mut self, n: &ruby_prism::ModuleNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_module_node(self, n);
+    }
+    fn visit_singleton_class_node(&mut self, n: &ruby_prism::SingletonClassNode<'pr>) {
+        self.add(n.locals());
+        ruby_prism::visit_singleton_class_node(self, n);
+    }
+}
+
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let src = &file.source.raw[..];
@@ -529,12 +574,32 @@ impl super::ConfiguredCop for Cfg {
         if commands.is_empty() {
             c.visit(&file.parse.node());
         } else {
-            // A two-letter name the file does not contain (so no local of
-            // that name), in ASCII (so valid in any source encoding).
+            // A two-byte name that is no local or parameter anywhere in the
+            // file (so it still reads as a method call), in ASCII (so valid
+            // in any source encoding).
+            let mut locals = Locals(HashSet::new());
+            locals.visit(&file.parse.node());
             let name = (b'a'..=b'z')
-                .flat_map(|a| (b'a'..=b'z').map(move |b| [a, b]))
+                .flat_map(|a| {
+                    (b'a'..=b'z')
+                        .chain(b'0'..=b'9')
+                        .chain([b'_'])
+                        .map(move |b| [a, b])
+                })
                 .filter(|n| !matches!(n, b"do" | b"if" | b"in" | b"or"))
-                .find(|n| !src.windows(2).any(|w| w == n));
+                .find(|n| !locals.0.contains(n));
+            if name.is_none() {
+                // Hundreds of distinct two-byte locals: say so rather than
+                // silently reading Prism's (non-Parser) shape.
+                file.cop_error(super::CopError {
+                    cop: COP_NAME,
+                    line: None,
+                    column: None,
+                    class: "RuntimeError".into(),
+                    message: "no free two-byte identifier for the numbered-parameter reparse"
+                        .into(),
+                });
+            }
             let reparse = name.map(|name| {
                 let mut renamed = src.to_vec();
                 for &p in &commands {
