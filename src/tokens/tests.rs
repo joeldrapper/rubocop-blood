@@ -107,3 +107,55 @@ fn legacy_encodings_lex_utf8_text_at_raw_offsets() {
     assert_eq!((s.begin, s.end), (27, 30));
     assert_eq!(t.text_str(s), "é");
 }
+
+#[test]
+fn whitequark_non_ascii_constants_are_identifiers() {
+    let src = "Été::Ça.new\nx.Ça\n";
+    let f = file(src);
+    let parse = ruby_prism::parse(src.as_bytes());
+    let wq: Vec<&str> = Tokens::whitequark(&f, &parse.node())
+        .as_slice()
+        .iter()
+        .map(|t| t.kind.name())
+        .collect();
+    assert_eq!(
+        wq,
+        [
+            "tIDENTIFIER",
+            "tCOLON2",
+            "tIDENTIFIER",
+            "tDOT",
+            "tIDENTIFIER",
+            "tNL",
+            "tIDENTIFIER",
+            "tDOT",
+            "tIDENTIFIER",
+            "tNL",
+        ]
+    );
+    // Prism-based tokens keep them as constants, as `PrismLexer` does.
+    assert_eq!(kinds(src)[0], "tCONSTANT");
+}
+
+#[test]
+fn whitequark_end_marker_before_cr_is_an_identifier() {
+    let src = "x = 1\n__END__\r\r\ndata  \n";
+    let f = file(src);
+    let parse = ruby_prism::parse(src.as_bytes());
+    let wq: Vec<(&str, usize, usize)> = Tokens::whitequark(&f, &parse.node())
+        .as_slice()
+        .iter()
+        .map(|t| (t.kind.name(), t.begin, t.end))
+        .collect();
+    assert_eq!(
+        &wq[4..],
+        [
+            ("tIDENTIFIER", 6, 13),
+            ("tNL", 14, 16),
+            ("tIDENTIFIER", 16, 20),
+            ("tNL", 22, 23)
+        ]
+    );
+    // Prism reads the data marker, as upstream's Prism lexer does.
+    assert_eq!(kinds(src).len(), 4);
+}
