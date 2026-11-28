@@ -38,9 +38,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/SafeNavigationChain";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SafeNavigationChain),
-    notes: "nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge",
+    notes: "Verified 0 diffs: spec corpus (74), src+default repos, AllowedMethods/IgnoredMethods variants (empty: 201), -a/-A difftest (repos, empty AllowedMethods, spec suite); nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge",
 };
 
 const MSG: &str = "Do not chain ordinary method call after safe navigation operator.";
@@ -54,6 +54,10 @@ pub struct Cfg {
 impl super::NativeCop for SafeNavigationChain {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
