@@ -408,6 +408,55 @@ fn clobbered(
     rep.errors.push(msg);
 }
 
+/// Whether the Parser gem's grammar for the target version may read `raw`
+/// into a different tree than Prism's, so that native cops would not see
+/// what upstream's cops see. The file then runs every cop in the bridge.
+///
+/// Below Ruby 3.2, Parser reads a numbered parameter followed by a space
+/// and `[` (`_1 [0]`) as a call of a method `_1` with an array argument,
+/// where Prism (and Parser from 3.2) reads an index into the parameter.
+/// A textual match is enough: a false positive only costs a bridge call.
+fn parser_reads_differently(plan: &ConfigPlan, raw: &[u8]) -> bool {
+    plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw)
+}
+
+/// `_1`..`_9` (not part of a longer name), then Parser's horizontal
+/// whitespace (space, tab, CR, form feed, vertical tab) or
+/// backslash-newlines, then `[`.
+fn spaced_numbered_param_index(raw: &[u8]) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut i = 0;
+    while let Some(off) = raw[i..].iter().position(|&b| b == b'_') {
+        let at = i + off;
+        i = at + 1;
+        if at > 0 && (word(raw[at - 1]) || matches!(raw[at - 1], b'$' | b'@')) {
+            continue;
+        }
+        if !matches!(raw.get(at + 1), Some(b'1'..=b'9')) {
+            continue;
+        }
+        let mut j = at + 2;
+        if raw.get(j).is_some_and(|&b| word(b)) {
+            continue;
+        }
+        let start = j;
+        loop {
+            match raw.get(j) {
+                Some(b' ' | b'\t' | b'\r' | b'\x0c' | b'\x0b') => j += 1,
+                Some(b'\\') if raw.get(j + 1) == Some(&b'\n') => j += 2,
+                Some(b'\\') if raw.get(j + 1) == Some(&b'\r') && raw.get(j + 2) == Some(&b'\n') => {
+                    j += 3
+                }
+                _ => break,
+            }
+        }
+        if j > start && raw.get(j) == Some(&b'[') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether upstream's parser (Prism, at the config's target version) finds
 /// no syntax errors in `raw`. Only for a plain Ruby file: with a plugin or
 /// required feature loaded, only `.rb` files count, since a plugin may turn
@@ -503,7 +552,10 @@ fn run_native(
                     // `:disabled`: no correction.
                 } else if let Some(oc) = offense_corrector(&o, len).filter(|c| !c.is_empty()) {
                     if cop_corrector.merge(&oc).is_err() {
-                        let at = fctx.source.line_index().line_col(o.begin);
+                        let at = fctx
+                            .source
+                            .line_index()
+                            .line_col(o.visited_at.unwrap_or(o.begin));
                         clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
                         continue;
                     }
@@ -555,6 +607,8 @@ fn pass(
     let decodable = src.encoding_error().is_none();
     let parse = ruby_prism::parse(&src.raw);
     let prism_ok = decodable && parse.errors().next().is_none();
+    // Native cops see Prism's tree: only when Parser's reads the same.
+    let native_tree = prism_ok && !parser_reads_differently(plan, &src.raw);
     let dcfg = FileDirectiveConfig {
         plan,
         sel: &ctx.sel,
@@ -592,7 +646,7 @@ fn pass(
     let mut native_others: Vec<&str> = vec![];
     let mut bridged: Vec<String> = vec![];
     for &name in &team {
-        if prism_ok && plan.native(name).is_some() {
+        if native_tree && plan.native(name).is_some() {
             let correcting = ac.is_some_and(|m| {
                 correct::supports_autocorrect(name)
                     && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
@@ -623,6 +677,7 @@ fn pass(
     fctx.comment_config = cc.as_ref();
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
     fctx.stdin = ctx.stdin.is_some();
+    fctx.parallel = ctx.parallel;
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
@@ -630,6 +685,18 @@ fn pass(
     // whether the bridge runs its non-correcting cops.
     let mut native_offenses: Vec<Offense> = vec![];
     let mut native_corrections: Vec<CopCorrection> = vec![];
+    // What the correcting cops print, as (start, end) in each of `rep`'s
+    // streams: dropped below if the bridge finds the file invalid, since
+    // upstream runs no cop on it then.
+    let marks = |rep: &FileReport| {
+        (
+            rep.stderr.len(),
+            rep.stdout.len(),
+            rep.errors.len(),
+            rep.warnings.len(),
+        )
+    };
+    let before = marks(rep);
     if !native_correcting.is_empty() {
         run_native(
             ctx,
@@ -644,6 +711,7 @@ fn pass(
             rep,
         );
     }
+    let after = marks(rep);
 
     let mut offenses: Vec<Offense> = vec![];
     let mut corrections: Vec<CopCorrection> = vec![];
@@ -748,10 +816,15 @@ fn pass(
     // Native cops, unless upstream's parser rejects the file. The others
     // run only when nothing was corrected (the next pass finds their
     // offenses otherwise).
-    let native_ok = prism_ok && valid;
+    let native_ok = native_tree && valid;
     if native_ok {
         offenses.append(&mut native_offenses);
         corrections.append(&mut native_corrections);
+    } else {
+        rep.stderr.replace_range(before.0..after.0, "");
+        rep.stdout.replace_range(before.1..after.1, "");
+        rep.errors.drain(before.2..after.2);
+        rep.warnings.drain(before.3..after.3);
     }
     let corrector = if ac.is_some() {
         correct::collate(src.raw.len(), corrections)
@@ -968,4 +1041,23 @@ fn disabled_ranges(cc: &CommentConfig) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod parser_shape_tests {
+    use super::spaced_numbered_param_index as f;
+
+    #[test]
+    fn finds_a_numbered_parameter_indexed_after_a_space() {
+        assert!(f(b"[1].each { _1 [0] }"));
+        assert!(f(b"x { _9\t[a] }"));
+        assert!(f(b"x { _1\x0c[a] }"));
+        assert!(f(b"x { _1 \\\n [a] }"));
+        assert!(!f(b"x { _1[0] }"));
+        assert!(!f(b"x { a_1 [0] }"));
+        assert!(!f(b"x { _12 [0] }"));
+        assert!(!f(b"x { $_1 [0] }"));
+        assert!(!f(b"x { _0 [0] }"));
+        assert!(!f(b"x { _1 }\n[0]"));
+    }
 }

@@ -95,6 +95,10 @@ impl super::NativeCop for AmbiguousBlockAssociation {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &CopConfig,
@@ -146,10 +150,6 @@ impl super::NativeCop for AmbiguousBlockAssociation {
             allowed_methods,
             patterns,
         }))
-    }
-
-    fn native_autocorrect(&self) -> bool {
-        true
     }
 }
 
@@ -302,9 +302,8 @@ impl Walker<'_, '_> {
 
     fn add(&mut self, range: (usize, usize), message: String, corrector: Option<Corrector>) {
         if self.seen.insert(range) {
-            let correctable = corrector.is_some();
             let mut o = offense(COP_NAME, Severity::Warning, message, range.0, range.1, None);
-            o.correctable = correctable;
+            o.correctable = corrector.is_some();
             o.corrector = corrector;
             self.offenses.push(o);
         }
@@ -339,17 +338,15 @@ impl Walker<'_, '_> {
             self.text((last_loc.start() as usize, last_loc.end() as usize)),
             self.text(arg.send),
         );
-        // `wrap_in_parentheses`: `remove(range)`, `insert_before(range, '(')`,
-        // `insert_after(node.last_argument, ')')`. The `)` goes after the
-        // last argument's range (not at its end position), so it nests inside
-        // another cop's insertion after an enclosing range.
+        // `wrap_in_parentheses`: `range` runs from the selector's end to the
+        // first argument's begin; `remove(range)`, `insert_before(range, '(')`,
+        // `insert_after(last_argument, ')')`, in that order.
         let corrector = call.message_loc().and_then(|sel| {
             let first = call.arguments()?.arguments().iter().next()?;
-            let sel_end = sel.end() as usize;
-            let first_begin = first.location().start() as usize;
+            let (begin, end) = (sel.end() as usize, first.location().start() as usize);
             let mut c = Corrector::new(src.len());
-            c.remove(sel_end, first_begin).ok()?;
-            c.insert_before(sel_end, first_begin, "(").ok()?;
+            c.remove(begin, end).ok()?;
+            c.insert_before(begin, end, "(").ok()?;
             c.insert_after(last_loc.start() as usize, last_loc.end() as usize, ")")
                 .ok()?;
             Some(c)

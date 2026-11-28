@@ -56,6 +56,10 @@ impl super::NativeCop for RedundantReturn {
             .is_some_and(|v| v.truthy());
         Ok(Box::new(Configured { allow_multiple }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
