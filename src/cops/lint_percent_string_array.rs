@@ -189,7 +189,7 @@ impl Walker<'_, '_> {
                 end,
                 edits,
             ));
-        } else if values.iter().any(|v| self.value_offends(v)) {
+        } else if values.iter().any(|v| self.value_offends(node, v)) {
             let corrector = self.quotes_or_commas_corrector(&values);
             let mut o = offense(
                 COP_NAME,
@@ -272,7 +272,7 @@ impl Walker<'_, '_> {
 
     /// Whether the value's `children.first.to_s.scrub` has an alphanumeric
     /// character and matches one of `QUOTES_AND_COMMAS`.
-    fn value_offends(&self, value: &Node<'_>) -> bool {
+    fn value_offends(&self, array: &ArrayNode<'_>, value: &Node<'_>) -> bool {
         let Some(s) = value.as_string_node() else {
             return false;
         };
@@ -296,8 +296,13 @@ impl Walker<'_, '_> {
                 return false;
             }
         } else {
-            if encoding.name != "UTF-8" && !literal.is_ascii() && !raw_src.contains(&b'\\') {
-                literal = source.text(b, e).into_owned().into_bytes();
+            if encoding.name != "UTF-8" && !literal.is_ascii() {
+                if !raw_src.contains(&b'\\') {
+                    literal = source.text(b, e).into_owned().into_bytes();
+                } else if let Some(v) = reparse_value(source, array, b, e) {
+                    // Parser unescapes the transcoded (UTF-8) buffer.
+                    literal = v;
+                }
             }
             let text = String::from_utf8_lossy(&literal);
             if !text.chars().any(crate::unicode::is_alnum) {
@@ -335,5 +340,39 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
     fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
         self.on_array(node);
         ruby_prism::visit_array_node(self, node);
+    }
+}
+
+/// The value of the element at `b..e` of `array` as Parser reads it: the
+/// element's transcoded source, inside the array's own delimiters, parsed as
+/// UTF-8 so escapes apply to the transcoded text.
+fn reparse_value(
+    source: &crate::source::SourceFile,
+    array: &ArrayNode<'_>,
+    b: usize,
+    e: usize,
+) -> Option<Vec<u8>> {
+    let open = array.opening_loc()?;
+    let close = array.closing_loc()?;
+    let mut text = source
+        .text(open.start() as usize, open.end() as usize)
+        .into_owned();
+    text.push_str(&source.text(b, e));
+    text.push_str(&source.text(close.start() as usize, close.end() as usize));
+    let result = ruby_prism::parse(text.as_bytes());
+    if result.errors().next().is_some() {
+        return None;
+    }
+    let program = result.node();
+    let stmt = program
+        .as_program_node()?
+        .statements()
+        .body()
+        .iter()
+        .next()?;
+    let elements: Vec<Node<'_>> = stmt.as_array_node()?.elements().iter().collect();
+    match elements.as_slice() {
+        [only] => Some(only.as_string_node()?.unescaped().to_vec()),
+        _ => None,
     }
 }
