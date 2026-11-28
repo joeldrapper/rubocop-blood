@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 98 | 0 | 182 | 114 | 394 |
+| true | 97 | 0 | 183 | 114 | 394 |
 | pending | 149 | 0 | 6 | 8 | 163 |
 | false | 46 | 0 | 3 | 7 | 56 |
 
@@ -240,7 +240,7 @@ Default-enabled first, then by cost.
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | bridge |  |
 | Style/RedundantReturn | true | safe | 283 | 0.05% | ported | zero diffs: spec corpus (both AllowMultipleReturnValues) and real-world corpus |
 | Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
-| Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | bridge |  |
+| Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.4, CRLF, multibyte, heredocs); subject-less `case` NoMethodError reproduced; whitequark stale `<<~` hash reproduced |
 | Style/NonNilCheck | true | safe | 266 | 0.05% | bridge |  |
 | Layout/MultilineMethodDefinitionBraceLayout | true | safe | 263 | 0.05% | verified | 0 diffs incl. -a/-A corrections: spec corpus (11 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 2 repos (up to 429 offenses), edge cases (all param kinds, defs, endless, nested lambdas/defs, heredocs, comments, CRLF, BOM, tabs, multibyte) |
 | Style/FrozenStringLiteralComment | true | unsafe | 253 | 0.05% | bridge |  |
