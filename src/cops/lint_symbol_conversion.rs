@@ -263,6 +263,9 @@ impl Checker<'_, '_> {
             s.extend_from_slice(name);
         } else {
             match self.enc {
+                // An ASCII-only symbol is US-ASCII, whose inspect escapes
+                // control bytes as `\xNN`, as ASCII-8BIT's does.
+                _ if name.is_ascii() => s.extend(binary_inspect(name).into_bytes()),
                 ValueEncoding::Binary => s.extend(binary_inspect(name).into_bytes()),
                 _ => s.extend(utf8_inspect(name, utf8_external()).into_bytes()),
             }
