@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 95 | 0 | 184 | 115 | 394 |
+| true | 92 | 0 | 184 | 118 | 394 |
 | pending | 137 | 0 | 15 | 11 | 163 |
 | false | 43 | 0 | 6 | 7 | 56 |
 
@@ -266,7 +266,10 @@ Default-enabled first, then by cost.
 | Lint/LiteralAsCondition | true | safe | 181 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser parents/ranges and 
             comment association rebuilt for the corrections |
 | Style/MultilineIfModifier | true | safe | 179 | 0.03% | ported | 0 diffs: spec corpus, real-world corpus and IndentationWidth/Width, CRLF, heredoc, Ruby 2.7/3.4 scratch inputs (edits included); a non-integer or negative width goes to the bridge |
-| Lint/PercentStringArray | true | unsafe | 172 | 0.03% | bridge |  |
+| Lint/PercentStringArray | true | unsafe | 172 | 0.03% | verified | 0 diffs: spec corpus, corpus (own/default config), edge cases 
+            (multi-byte, CRLF, escaped newlines, interpolation); autocorrect 
+            -a/-A on rails/mastodon/discourse and -A on the spec corpus; no 
+            options. The array-literal re-parse uses Prism for every engine |
 | Lint/ElseLayout | true | safe | 167 | 0.03% | verified | a non-integer or negative `IndentationWidth`/`Width` goes to the bridge |
 | Style/NestedModifier | true | safe | 166 | 0.03% | verified | no options; zero diffs: spec corpus, real-world corpus (default and own configs), 
             autocorrect -a/-A (repos and rubocop spec suite); setter operands 
@@ -301,7 +304,7 @@ Default-enabled first, then by cost.
 | Lint/ConstantDefinitionInBlock | true |  | 128 | 0.02% | ported |  |
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | bridge |  |
 | Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
-| Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | bridge |  |
+| Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | verified | 0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec (own and default config); autocorrect -a/-A on rails, mastodon, discourse and the spec suite (no options) |
 | Style/MultilineIfThen | true | safe | 125 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | ported | zero diffs (offenses and correction edits): spec corpus, real-world corpus, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, CRLF/heredoc/comment inputs |
 | Style/RedundantCapitalW | true | safe | 124 | 0.02% | bridge |  |
@@ -309,7 +312,7 @@ Default-enabled first, then by cost.
 | Migration/DepartmentName | true | safe | 121 | 0.02% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A |
 | Style/NumericPredicate | true | unsafe | 120 | 0.02% | verified | 0 diffs on the spec corpus, 10 real-world trees (own and default config), both EnforcedStyles, AllowedMethods/AllowedPatterns, Style/BitwisePredicate on/off, TargetRubyVersion 2.2/2.4, adversarial inputs (yoda, `- 0`, gvars, blocks, csend, super/lambda ancestors, op-assign, directives, CRLF); autocorrect -a/-A 0 diffs |
 | Style/ClassMethods | true | safe | 114 | 0.02% | verified | 0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes) |
-| Lint/PercentSymbolArray | true | safe | 113 | 0.02% | bridge |  |
+| Lint/PercentSymbolArray | true | safe | 113 | 0.02% | verified | zero diffs (offenses + edits, -a/-A) on the spec corpus, 5 repos x default/own config (no offenses there), and adversarial inputs (binary, ISO-8859-1, Shift_JIS, CRLF, escapes, dsym elements, non-ASCII alnum); no config options |
 | Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | bridge |  |
 | Style/StringConcatenation | true | unsafe | 107 | 0.02% | bridge |  |
 | Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
