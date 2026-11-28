@@ -27,8 +27,9 @@ use ruby_prism::{NodeList, Visit};
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceInsideStringInterpolation),
-    status: super::Status::Ported,
-    notes: "Uses `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins`).",
+    status: super::Status::Verified,
+    notes: "Uses `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins`); both styles and \
+            autocorrect (-a/-A) diffed.",
     ..super::Cop::BRIDGE
 };
 
@@ -70,7 +71,7 @@ impl super::NativeCop for SpaceInsideStringInterpolation {
     }
 
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 
