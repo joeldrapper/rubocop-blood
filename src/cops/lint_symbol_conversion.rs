@@ -1,6 +1,892 @@
-//! `Lint/SymbolConversion`: not native yet, so it runs in the Ruby bridge.
+//! `Lint/SymbolConversion`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) has three callbacks:
+//!
+//! * `on_send` (no `on_csend`) for `to_sym`/`intern` with a receiver that is
+//!   a `str`/`sym` (correction `value.to_sym.inspect`) or a non-heredoc `dstr`
+//!   (`:"<source inside the quotes>"` when `loc.begin` is `"`, else
+//!   `:"<value>"`). The offense covers the `send`.
+//! * `on_sym` for every symbol: unless properly quoted, in an `alias`, in a
+//!   `%i`/`%I` array, it flags it; a hash key (`SymbolHelp#hash_key?`) goes
+//!   through `correct_hash_key` instead.
+//! * `on_hash` (`EnforcedStyle: consistent` only), which may `ignore_node`
+//!   every symbol key and flag unquoted ones.
+//!
+//! Parser-vs-Prism mapping:
+//!
+//! * `send` = a CallNode without `&.`; its range is `util::send_range` (no
+//!   literal block). Parser also visits the `send` an operator assignment
+//!   wraps (`"a".to_sym += 1`, `||=`, `&&=`): Prism's `Call*WriteNode`, whose
+//!   `send` runs from the receiver to the selector.
+//! * `str` = a StringNode on one physical line (a line continuation in an
+//!   interpolating literal stays one line), a `?a` character, a heredoc with
+//!   exactly one body line, and `__FILE__` (SourceFileNode, value the file
+//!   path). Any other StringNode (several lines, an empty `%()`, a heredoc
+//!   with zero or several lines) is a `dstr`, as is every
+//!   InterpolatedStringNode (adjacent literals included: no `loc.begin`).
+//!   `heredoc?` = the opening starts with `<<`. A `dstr`'s `value` joins its
+//!   children's values, an interpolation (`#{}`) by its source and `#@a`
+//!   by the variable's source (`@a`).
+//! * `sym` = a SymbolNode with a non-empty value on one physical line; an
+//!   empty or multi-line one is a `dsym` (never seen by `on_sym`, never a
+//!   `sym` key). A label's `sym` excludes the label's `:` (Prism's closing
+//!   `:`/`":`).
+//! * `pair` = an AssocNode of a HashNode/KeywordHashNode (Parser `hash`) or
+//!   of a HashPatternNode; in a hash pattern, `foo:` without a value is a
+//!   `match_var`, so its symbol does not exist in Parser. `colon?` = no
+//!   `=>` operator; `value_omission?` = the pair's source ends with `:`.
+//! * `hash_key?` compares with `==` (structural equality), so a value equal
+//!   to its key (`{ :'a' => :'a' }`) is treated as a key too, as upstream
+//!   does.
+//! * `alias` = AliasMethodNode; `%i`/`%I` = an ArrayNode opened by `%`.
+//!
+//! `Symbol#inspect` is Ruby's: bare when `rb_str_symname_p` holds, else
+//! `:` and `String#inspect` (which escapes non-ASCII characters when the
+//! external encoding is not UTF-8). `to_sym` of an invalid UTF-8 value
+//! raises `EncodingError` in upstream; that is reported as a cop error.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::style_string_literals::{ValueEncoding, line_chunks};
+use super::util::{offense, send_range};
+use crate::config::{Config, CopConfig};
+use crate::offense::{Edit, Offense, Severity};
+use ruby_prism::{
+    AliasMethodNode, ArrayNode, AssocNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
+    CallOrWriteNode, HashNode, HashPatternNode, KeywordHashNode, Location, Node, NodeList,
+    StringNode, SymbolNode, Visit,
+};
+use std::collections::HashSet;
+
+pub const COP_NAME: &str = "Lint/SymbolConversion";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Verified,
+    native: Some(&SymbolConversion),
+    notes: "zero diffs: spec corpus, real-world corpus (own and default config), EnforcedStyle consistent, edge cases (encodings, CRLF, heredocs, percent literals), autocorrect -a/-A",
+};
+
+const MSG_CONSISTENCY_PREFIX: &str = "Symbol hash key should be quoted for consistency; use `";
+
+pub struct SymbolConversion;
+
+struct Configured {
+    consistent: bool,
+}
+
+impl super::NativeCop for SymbolConversion {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let consistent = match cop_config.str("EnforcedStyle") {
+            None | Some("strict") => false,
+            Some("consistent") => true,
+            Some(other) => return Err(format!("unsupported EnforcedStyle {other}")),
+        };
+        Ok(Box::new(Configured { consistent }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+}
+
+impl super::ConfiguredCop for Configured {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut c = Checker {
+            file,
+            src: &file.source.raw,
+            enc: ValueEncoding::of(file.source),
+            consistent: self.consistent,
+            ignored: HashSet::new(),
+            seen: HashSet::new(),
+            offenses: vec![],
+        };
+        c.visit(&file.parse.node());
+        c.offenses
+    }
+}
+
+fn range(loc: &Location<'_>) -> (usize, usize) {
+    (loc.start() as usize, loc.end() as usize)
+}
+
+/// A `to_sym`/`intern` receiver, as Parser types it.
+enum Receiver {
+    /// `str` or `sym`, with its value.
+    Value(Vec<u8>),
+    /// A non-heredoc `dstr`: whether `loc.begin` is `"`, and the node.
+    Dstr(bool),
+}
+
+/// The Parser parent of a `sym`, as far as `on_sym` asks.
+#[derive(Clone, Copy)]
+enum Parent {
+    Other,
+    /// A `pair`: whether the symbol is `==` to the pair's first child,
+    /// `colon?`, and the pair's range.
+    Pair {
+        first_child: bool,
+        colon: bool,
+    },
+}
+
+struct Checker<'a, 'f> {
+    file: &'a super::FileContext<'f>,
+    src: &'a [u8],
+    enc: ValueEncoding<'a>,
+    consistent: bool,
+    /// Start offsets of symbols `ignore_node`d by `on_hash`.
+    ignored: HashSet<usize>,
+    /// Upstream drops a second offense at an already reported range.
+    seen: HashSet<(usize, usize)>,
+    offenses: Vec<Offense>,
+}
+
+impl Checker<'_, '_> {
+    // ---- Parser shapes --------------------------------------------------
+
+    /// Whether a `StringNode` is a Parser `str` (not a `dstr`).
+    fn string_is_str(&self, s: &StringNode<'_>) -> bool {
+        let Some(open) = s.opening_loc() else {
+            return true;
+        };
+        let open = open.as_slice();
+        let (cb, ce) = range(&s.content_loc());
+        if open.starts_with(b"<<") {
+            return self.src[cb..ce].iter().filter(|&&b| b == b'\n').count() == 1;
+        }
+        if open == b"?" {
+            return true;
+        }
+        let interpolating = !(open == b"'" || open.starts_with(b"%q"));
+        if line_chunks(self.src, cb, ce, interpolating).len() > 1 {
+            return false;
+        }
+        !(open.starts_with(b"%") && s.unescaped().is_empty())
+    }
+
+    /// Whether a `SymbolNode` is a Parser `sym` (not a `dsym`).
+    fn symbol_is_sym(&self, s: &SymbolNode<'_>) -> bool {
+        if s.unescaped().is_empty() {
+            return false;
+        }
+        let interpolating = s
+            .opening_loc()
+            .is_some_and(|o| o.as_slice().ends_with(b"\""));
+        let (vb, ve) = range(&s.content_loc());
+        line_chunks(self.src, vb, ve, interpolating).len() == 1
+    }
+
+    /// The Parser `sym`'s range: a label's excludes its `:`.
+    fn sym_range(s: &SymbolNode<'_>) -> (usize, usize) {
+        let (b, mut e) = range(&s.location());
+        if s.closing_loc()
+            .is_some_and(|c| c.as_slice().ends_with(b":"))
+        {
+            e -= 1;
+        }
+        (b, e)
+    }
+
+    // ---- source and values ----------------------------------------------
+
+    /// `Range#source` as upstream's Ruby string holds it: UTF-8 (raw bytes
+    /// in a binary source), CRLF as LF.
+    fn text(&self, begin: usize, end: usize) -> Vec<u8> {
+        match self.enc {
+            ValueEncoding::Binary => {
+                let raw = &self.src[begin..end];
+                let mut out = Vec::with_capacity(raw.len());
+                for (i, &b) in raw.iter().enumerate() {
+                    if b == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+                        continue;
+                    }
+                    out.push(b);
+                }
+                out
+            }
+            _ => self.file.source.text(begin, end).into_owned().into_bytes(),
+        }
+    }
+
+    /// A literal's value as upstream's Ruby string holds it.
+    fn value(&self, unescaped: &[u8], content: &Location<'_>) -> Vec<u8> {
+        if let ValueEncoding::Transcoded(source) = self.enc
+            && !unescaped.is_ascii()
+        {
+            let (cb, ce) = range(content);
+            if &self.src[cb..ce] == unescaped {
+                return source.text(cb, ce).into_owned().into_bytes();
+            }
+            return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+        }
+        unescaped.to_vec()
+    }
+
+    fn sym_value(&self, s: &SymbolNode<'_>) -> Vec<u8> {
+        self.value(s.unescaped(), &s.content_loc())
+    }
+
+    /// `DstrNode#value` (and `StrNode#value` of its `str` children).
+    fn dstr_value(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        match node {
+            Node::StringNode { .. } => {
+                let s = node.as_string_node().unwrap();
+                out.extend(self.value(s.unescaped(), &s.content_loc()));
+            }
+            Node::InterpolatedStringNode { .. } => {
+                for part in node.as_interpolated_string_node().unwrap().parts().iter() {
+                    self.dstr_value(&part, out);
+                }
+            }
+            Node::EmbeddedVariableNode { .. } => {
+                let v = node.as_embedded_variable_node().unwrap().variable();
+                let (b, e) = range(&v.location());
+                out.extend(self.text(b, e));
+            }
+            _ => {
+                let (b, e) = range(&node.location());
+                out.extend(self.text(b, e));
+            }
+        }
+    }
+
+    /// `Symbol#inspect` of a symbol named `name`.
+    fn sym_inspect(&self, name: &[u8]) -> Vec<u8> {
+        let mut s = vec![b':'];
+        if symname(name, self.enc) {
+            s.extend_from_slice(name);
+        } else {
+            match self.enc {
+                ValueEncoding::Binary => s.extend(binary_inspect(name).into_bytes()),
+                _ => s.extend(utf8_inspect(name, utf8_external()).into_bytes()),
+            }
+        }
+        s
+    }
+
+    // ---- offenses ---------------------------------------------------------
+
+    fn add(&mut self, begin: usize, end: usize, message: String, correction: Vec<u8>) {
+        if !self.seen.insert((begin, end)) {
+            return;
+        }
+        let edit = Edit {
+            begin,
+            end,
+            replacement: correction,
+            replacement_json: None,
+        };
+        self.offenses.push(offense(
+            COP_NAME,
+            Severity::Warning,
+            message,
+            begin,
+            end,
+            Some(vec![edit]),
+        ));
+    }
+
+    fn register(&mut self, begin: usize, end: usize, correction: Vec<u8>, shown: &[u8]) {
+        let message = format!(
+            "Unnecessary symbol conversion; use `{}` instead.",
+            String::from_utf8_lossy(shown)
+        );
+        self.add(begin, end, message, correction);
+    }
+
+    // ---- on_send ------------------------------------------------------------
+
+    fn receiver(&self, node: &Node<'_>) -> Option<Receiver> {
+        match node {
+            Node::StringNode { .. } => {
+                let s = node.as_string_node().unwrap();
+                if self.string_is_str(&s) {
+                    return Some(Receiver::Value(self.value(s.unescaped(), &s.content_loc())));
+                }
+                let open = s.opening_loc().map(|o| o.as_slice());
+                if open.is_some_and(|o| o.starts_with(b"<<")) {
+                    return None;
+                }
+                Some(Receiver::Dstr(open == Some(b"\"")))
+            }
+            Node::SourceFileNode { .. } => Some(Receiver::Value(
+                self.file.path.to_string_lossy().into_owned().into_bytes(),
+            )),
+            Node::SymbolNode { .. } => {
+                let s = node.as_symbol_node().unwrap();
+                self.symbol_is_sym(&s)
+                    .then(|| Receiver::Value(self.sym_value(&s)))
+            }
+            Node::InterpolatedStringNode { .. } => {
+                let open = node
+                    .as_interpolated_string_node()
+                    .unwrap()
+                    .opening_loc()
+                    .map(|o| o.as_slice());
+                if open.is_some_and(|o| o.starts_with(b"<<")) {
+                    return None;
+                }
+                Some(Receiver::Dstr(open == Some(b"\"")))
+            }
+            _ => None,
+        }
+    }
+
+    /// `to_sym` of `value`: `Err` where Ruby raises `EncodingError`.
+    fn to_sym_ok(&self, value: &[u8], send_begin: usize) -> bool {
+        if matches!(self.enc, ValueEncoding::Binary) || std::str::from_utf8(value).is_ok() {
+            return true;
+        }
+        let (line, col) = self.file.source.line_index().line_col(send_begin);
+        self.file.cop_error(super::CopError {
+            cop: COP_NAME,
+            line: Some(line as u64),
+            column: Some(col as u64),
+            class: "EncodingError".to_string(),
+            message: format!(
+                "invalid symbol in encoding UTF-8 :{}",
+                utf8_inspect(value, utf8_external())
+            ),
+        });
+        false
+    }
+
+    fn on_send(&mut self, name: &[u8], receiver: Option<Node<'_>>, begin: usize, end: usize) {
+        if name != b"to_sym" && name != b"intern" {
+            return;
+        }
+        let Some(receiver) = receiver else {
+            return;
+        };
+        let correction = match self.receiver(&receiver) {
+            None => return,
+            Some(Receiver::Value(value)) => {
+                if !self.to_sym_ok(&value, begin) {
+                    return;
+                }
+                self.sym_inspect(&value)
+            }
+            Some(Receiver::Dstr(true)) => {
+                let (b, e) = range(&receiver.location());
+                let source = self.text(b, e);
+                let mut s = b":\"".to_vec();
+                s.extend_from_slice(&source[1..source.len() - 1]);
+                s.push(b'"');
+                s
+            }
+            Some(Receiver::Dstr(false)) => {
+                let mut value = vec![];
+                self.dstr_value(&receiver, &mut value);
+                if !self.to_sym_ok(&value, begin) {
+                    return;
+                }
+                let mut s = b":\"".to_vec();
+                s.extend(value);
+                s.push(b'"');
+                s
+            }
+        };
+        self.register(begin, end, correction.clone(), &correction);
+    }
+
+    // ---- on_sym ---------------------------------------------------------------
+
+    /// `properly_quoted?(source, value)`.
+    fn properly_quoted(&self, source: &[u8], value: &[u8]) -> bool {
+        if !self.consistent
+            && (!source.iter().any(|&b| b == b'\'' || b == b'"') || value.ends_with(b"="))
+        {
+            return true;
+        }
+        if source == value {
+            return true;
+        }
+        let mut alt = Vec::with_capacity(source.len());
+        for &b in source {
+            match b {
+                b'"' => alt.extend_from_slice(b"\\\""),
+                b'\'' => alt.push(b'"'),
+                b => alt.push(b),
+            }
+        }
+        alt == value
+    }
+
+    /// `requires_quotes?`: the inspected name matches `/^:".*?"|=$/`.
+    fn requires_quotes(&self, s: &SymbolNode<'_>) -> bool {
+        let inspected = self.sym_inspect(&self.sym_value(s));
+        (inspected.starts_with(b":\"") && inspected[2..].contains(&b'"'))
+            || inspected.ends_with(b"=")
+    }
+
+    fn on_sym(&mut self, s: &SymbolNode<'_>, parent: Parent) {
+        if !self.symbol_is_sym(s) {
+            return;
+        }
+        let (b, e) = Self::sym_range(s);
+        if self.ignored.contains(&b) {
+            return;
+        }
+        let value = self.sym_value(s);
+        let inspected = self.sym_inspect(&value);
+        let source = self.text(b, e);
+        if self.properly_quoted(&source, &inspected) {
+            return;
+        }
+        match parent {
+            Parent::Pair {
+                first_child: true,
+                colon,
+            } => self.correct_hash_key(s, colon),
+            _ => self.register(b, e, inspected.clone(), &inspected),
+        }
+    }
+
+    fn correct_hash_key(&mut self, s: &SymbolNode<'_>, colon: bool) {
+        let value = self.sym_value(s);
+        if !starts_alnum(&value) {
+            return;
+        }
+        let mut correction = self.sym_inspect(&value);
+        if colon {
+            correction.remove(0);
+        }
+        let (b, e) = Self::sym_range(s);
+        let source = self.text(b, e);
+        if self.properly_quoted(&source, &correction) {
+            return;
+        }
+        let mut shown = correction.clone();
+        if colon {
+            shown.push(b':');
+        }
+        self.register(b, e, correction, &shown);
+    }
+
+    // ---- on_hash --------------------------------------------------------------
+
+    fn on_hash(&mut self, elements: &NodeList<'_>) {
+        if !self.consistent {
+            return;
+        }
+        let pairs: Vec<AssocNode<'_>> = elements.iter().filter_map(|e| e.as_assoc_node()).collect();
+        let keys: Vec<(SymbolNode<'_>, &AssocNode<'_>)> = pairs
+            .iter()
+            .filter_map(|p| {
+                p.key()
+                    .as_symbol_node()
+                    .filter(|s| self.symbol_is_sym(s))
+                    .map(|s| (s, p))
+            })
+            .collect();
+        if keys.iter().any(|(k, _)| self.requires_quotes(k)) {
+            for (key, pair) in &keys {
+                let (b, e) = Self::sym_range(key);
+                self.ignored.insert(b);
+                if self.requires_quotes(key) {
+                    continue;
+                }
+                if pair.location().as_slice().ends_with(b":") {
+                    continue;
+                }
+                let mut correction = b"\"".to_vec();
+                correction.extend(self.sym_value(key));
+                correction.push(b'"');
+                let source = self.text(b, e);
+                if self.properly_quoted(&source, &correction) {
+                    continue;
+                }
+                let message = format!(
+                    "{MSG_CONSISTENCY_PREFIX}{}:` instead.",
+                    String::from_utf8_lossy(&correction)
+                );
+                self.add(b, e, message, correction);
+            }
+        } else {
+            for (key, pair) in &keys {
+                self.correct_hash_key(key, pair.operator_loc().is_none());
+            }
+        }
+    }
+
+    fn visit_pair(&mut self, pair: &AssocNode<'_>) {
+        let key = pair.key();
+        let value = pair.value();
+        let colon = pair.operator_loc().is_none();
+        let key_sym = key.as_symbol_node().filter(|k| self.symbol_is_sym(k));
+        match key.as_symbol_node() {
+            Some(k) => self.on_sym(
+                &k,
+                Parent::Pair {
+                    first_child: true,
+                    colon,
+                },
+            ),
+            None => self.visit(&key),
+        }
+        match value.as_symbol_node() {
+            Some(v) => {
+                let first_child = key_sym.is_some_and(|k| {
+                    self.symbol_is_sym(&v) && self.sym_value(&k) == self.sym_value(&v)
+                });
+                self.on_sym(&v, Parent::Pair { first_child, colon });
+            }
+            None => self.visit(&value),
+        }
+    }
+}
+
+/// `value.to_s.match?(/\A[a-z0-9_]/i)`; Onigmo's case folding also maps
+/// the Kelvin sign and the long s onto `k`/`s`.
+fn starts_alnum(value: &[u8]) -> bool {
+    match value.first() {
+        Some(&b) if b.is_ascii_alphanumeric() || b == b'_' => true,
+        _ => value.starts_with("\u{212A}".as_bytes()) || value.starts_with("\u{017F}".as_bytes()),
+    }
+}
+
+impl<'pr> Visit<'pr> for Checker<'_, '_> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if !node.is_safe_navigation() {
+            let (b, e) = send_range(node);
+            self.on_send(node.name().as_slice(), node.receiver(), b, e);
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+        if !node.is_safe_navigation()
+            && let Some(m) = node.message_loc()
+        {
+            let b = node.location().start() as usize;
+            self.on_send(
+                node.read_name().as_slice(),
+                node.receiver(),
+                b,
+                m.end() as usize,
+            );
+        }
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+        if !node.is_safe_navigation()
+            && let Some(m) = node.message_loc()
+        {
+            let b = node.location().start() as usize;
+            self.on_send(
+                node.read_name().as_slice(),
+                node.receiver(),
+                b,
+                m.end() as usize,
+            );
+        }
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+        if !node.is_safe_navigation()
+            && let Some(m) = node.message_loc()
+        {
+            let b = node.location().start() as usize;
+            self.on_send(
+                node.read_name().as_slice(),
+                node.receiver(),
+                b,
+                m.end() as usize,
+            );
+        }
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+
+    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+        self.on_sym(node, Parent::Other);
+    }
+
+    fn visit_alias_method_node(&mut self, node: &AliasMethodNode<'pr>) {
+        // `alias` arguments are skipped; interpolated ones hold no `sym`
+        // Parser would visit outside their interpolations.
+        for name in [node.new_name(), node.old_name()] {
+            if name.as_symbol_node().is_none() {
+                self.visit(&name);
+            }
+        }
+    }
+
+    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+        let percent = node
+            .opening_loc()
+            .is_some_and(|o| o.as_slice().starts_with(b"%"));
+        if !percent {
+            ruby_prism::visit_array_node(self, node);
+            return;
+        }
+        for e in node.elements().iter() {
+            if e.as_symbol_node().is_none() {
+                self.visit(&e);
+            }
+        }
+    }
+
+    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
+        self.on_hash(&node.elements());
+        ruby_prism::visit_hash_node(self, node);
+    }
+
+    fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
+        self.on_hash(&node.elements());
+        ruby_prism::visit_keyword_hash_node(self, node);
+    }
+
+    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
+        self.visit_pair(node);
+    }
+
+    fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
+        if let Some(c) = node.constant() {
+            self.visit(&c);
+        }
+        for e in node.elements().iter() {
+            // `in {foo:}` is a `match_var` in Parser: no `sym`.
+            if e.as_assoc_node()
+                .is_some_and(|a| a.value().as_implicit_node().is_some())
+            {
+                continue;
+            }
+            self.visit(&e);
+        }
+        if let Some(r) = node.rest() {
+            self.visit(&r);
+        }
+    }
+}
+
+// ---- Ruby's `Symbol#inspect` ---------------------------------------------
+//
+// Private copies of `Lint/LiteralInInterpolation`'s helpers.
+
+/// Whether Ruby's `Encoding.default_external` is UTF-8 (otherwise
+/// US-ASCII).
+fn utf8_external() -> bool {
+    static UTF8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UTF8.get_or_init(|| {
+        matches!(
+            crate::source::encodings::Encoding::find("external"),
+            Ok(Some(e)) if e.name == "UTF-8"
+        )
+    })
+}
+
+/// Whether `String#inspect` prints the character as is: `[[:print:]]`,
+/// and only ASCII when the external encoding is not UTF-8.
+fn printable(c: char, utf8_external: bool) -> bool {
+    (utf8_external || c.is_ascii()) && crate::unicode::is_print(c)
+}
+
+/// Ruby's `String#inspect` for a UTF-8 string, invalid bytes as `\xNN`.
+fn utf8_inspect(s: &[u8], utf8_external: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for chunk in s.utf8_chunks() {
+        let valid = chunk.valid();
+        let mut chars = valid.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\x0c' => out.push_str("\\f"),
+                '\x0b' => out.push_str("\\v"),
+                '\x08' => out.push_str("\\b"),
+                '\x07' => out.push_str("\\a"),
+                '\x1b' => out.push_str("\\e"),
+                c if printable(c, utf8_external) => out.push(c),
+                c if (c as u32) > 0xffff => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+                c => out.push_str(&format!("\\u{:04X}", c as u32)),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Ruby's `String#inspect` for an ASCII-8BIT string.
+fn binary_inspect(s: &[u8]) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for (i, &b) in s.iter().enumerate() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'#' if matches!(s.get(i + 1), Some(b'{' | b'$' | b'@')) => out.push_str("\\#"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            0x0c => out.push_str("\\f"),
+            0x0b => out.push_str("\\v"),
+            0x08 => out.push_str("\\b"),
+            0x07 => out.push_str("\\a"),
+            0x1b => out.push_str("\\e"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02X}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `rb_str_symname_p`: whether `Symbol#inspect` prints the name bare.
+fn symname(name: &[u8], enc: ValueEncoding<'_>) -> bool {
+    let utf8 = utf8_external();
+    if name.contains(&0) {
+        return false;
+    }
+    match enc {
+        ValueEncoding::Binary => {
+            if !name.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+                return false;
+            }
+        }
+        _ => {
+            let Ok(s) = std::str::from_utf8(name) else {
+                return false;
+            };
+            if !s.chars().all(|c| printable(c, utf8)) {
+                return false;
+            }
+        }
+    }
+    symname_type(name)
+}
+
+/// `rb_enc_symname_type(..., IDSET_ATTRSET_FOR_SYNTAX) != -1`.
+fn symname_type(name: &[u8]) -> bool {
+    #[derive(PartialEq)]
+    enum Id {
+        Local,
+        Global,
+        Instance,
+        Class,
+    }
+    let Some(&first) = name.first() else {
+        return false;
+    };
+    let at = |i: usize| name.get(i).copied();
+    let (ty, start) = match first {
+        b'$' => {
+            if special_global_name(&name[1..]) {
+                return true;
+            }
+            (Id::Global, 1)
+        }
+        b'@' => {
+            if at(1) == Some(b'@') {
+                (Id::Class, 2)
+            } else {
+                (Id::Instance, 1)
+            }
+        }
+        b'<' => {
+            let m = match (at(1), at(2)) {
+                (Some(b'<'), _) => 2,
+                (Some(b'='), Some(b'>')) => 3,
+                (Some(b'='), _) => 2,
+                _ => 1,
+            };
+            return m == name.len();
+        }
+        b'>' => {
+            let m = if matches!(at(1), Some(b'>' | b'=')) {
+                2
+            } else {
+                1
+            };
+            return m == name.len();
+        }
+        b'=' => {
+            let m = match (at(1), at(2)) {
+                (Some(b'~'), _) => 2,
+                (Some(b'='), Some(b'=')) => 3,
+                (Some(b'='), _) => 2,
+                _ => return false,
+            };
+            return m == name.len();
+        }
+        b'*' => {
+            let m = if at(1) == Some(b'*') { 2 } else { 1 };
+            return m == name.len();
+        }
+        b'+' | b'-' => {
+            let m = if at(1) == Some(b'@') { 2 } else { 1 };
+            return m == name.len();
+        }
+        b'|' | b'^' | b'&' | b'/' | b'%' | b'~' | b'`' => return name.len() == 1,
+        b'[' if at(1) == Some(b']') => {
+            let m = if at(2) == Some(b'=') { 3 } else { 2 };
+            return m == name.len();
+        }
+        b'!' => {
+            if name.len() == 1 {
+                return true;
+            }
+            return matches!(at(1), Some(b'=' | b'~')) && name.len() == 2;
+        }
+        _ => (Id::Local, 0),
+    };
+    let ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric() || !b.is_ascii();
+    let mut m = start;
+    match at(m) {
+        Some(b) if b == b'_' || b.is_ascii_alphabetic() || !b.is_ascii() => {}
+        _ => return false,
+    }
+    while m < name.len() && ident(name[m]) {
+        m += 1;
+    }
+    if m == name.len() {
+        return true;
+    }
+    match name[m] {
+        b'?' | b'!' => ty == Id::Local && m + 1 == name.len(),
+        b'=' => ty == Id::Local && m + 1 == name.len(),
+        _ => false,
+    }
+}
+
+/// `is_special_global_name` on the name after `$`.
+fn special_global_name(rest: &[u8]) -> bool {
+    let Some(&first) = rest.first() else {
+        return false;
+    };
+    if b"~*$?!@/\\;,.=:<>\"&`'+0".contains(&first) {
+        return rest.len() == 1;
+    }
+    if first == b'-' {
+        let Some(&next) = rest.get(1) else {
+            return false;
+        };
+        if next == b'_' || next.is_ascii_alphanumeric() {
+            return rest.len() == 2;
+        }
+        if !next.is_ascii() {
+            let len = std::str::from_utf8(&rest[1..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            return rest.len() == 1 + len;
+        }
+        return rest.len() == 1;
+    }
+    first.is_ascii_digit() && rest.iter().all(u8::is_ascii_digit)
+}
