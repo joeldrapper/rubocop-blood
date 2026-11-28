@@ -117,13 +117,27 @@ fn scan_limit(src: &SourceFile) -> usize {
     let mut in_embdoc = false;
     for i in 0..count {
         let line = src.line_text(i);
+        // `=endfoo`/`=beginfoo` end/start an embedded document in Parser but
+        // not in Prism (the 3.4+ engine): leave those files to the exact path.
+        let marker = |m: &str| {
+            line.strip_prefix(m)
+                .map(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        };
         if in_embdoc {
-            in_embdoc = !line.starts_with("=end");
+            match marker("=end") {
+                Some(true) => in_embdoc = false,
+                Some(false) => return count,
+                None => {}
+            }
             continue;
         }
-        if line.starts_with("=begin") {
-            in_embdoc = true;
-            continue;
+        match marker("=begin") {
+            Some(true) => {
+                in_embdoc = true;
+                continue;
+            }
+            Some(false) => return count,
+            None => {}
         }
         let t = line.trim_start_matches([' ', '\t', '\x0b', '\x0c', '\r', '\u{feff}']);
         if t.is_empty() || t.starts_with('#') || t.starts_with('\\') {
