@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 116 | 0 | 176 | 102 | 394 |
+| true | 115 | 0 | 177 | 102 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 49 | 0 | 3 | 4 | 56 |
 
@@ -251,7 +251,7 @@ Default-enabled first, then by cost.
 | Style/MissingRespondToMissing | true |  | 220 | 0.04% | verified | file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge |
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | ported | 0 diffs (offenses, -a, -A) on the spec corpus and 5 real-world trees (src/default), plus scratch inputs (Ruby 2.5/2.6/3.3, CRLF, op-assign, method form with `.`/`&.`/`::`, blocks); `nil` in the patterns is a `nil` literal, `- 1` is not `(int -1)` |
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | verified | spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect |
-| Style/EmptyElse | true | safe | 199 | 0.04% | bridge |  |
+| Style/EmptyElse | true | safe | 199 | 0.04% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 10 real-world runs, scratch configs (EnforcedStyle x AllowComments x Style/MissingElse off/if/case/both/pending/department-disabled, unless/elsif/case-in/ternary, =begin comments, CRLF) |
 | Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | verified | 0 diffs incl. -a/-A: spec corpus (64 offenses), 5 default repos + 2 config variants (25), edge cases (281: %w %W %i %I x 15 delimiters, multi-line, escaped spaces, interpolation, heredoc, tabs, CRLF, BOM, Latin-1) |
