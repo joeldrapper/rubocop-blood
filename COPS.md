@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 110 | 0 | 178 | 106 | 394 |
+| true | 109 | 0 | 178 | 107 | 394 |
 | pending | 151 | 0 | 6 | 6 | 163 |
 | false | 47 | 0 | 3 | 6 | 56 |
 
@@ -168,7 +168,7 @@ Default-enabled first, then by cost.
 | Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | verified | Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect. |
 | Layout/EmptyComment | true | safe | 551 | 0.10% | bridge |  |
 | Naming/MethodParameterName | true |  | 544 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, and AllowNamesEndingInNumbers false, MinNameLength 1/6/10, ForbiddenNames, AllowedNames as array and as string (substring include?). |
-| Style/WordArray | true | safe | 534 | 0.10% | bridge |  |
+| Style/WordArray | true | safe | 534 | 0.10% | verified | zero diffs: spec corpus, 5 repos src/default, 8 option variants (brackets, MinSize 0/5/10, WordRegex regexp/string/case-insensitive, PreferredDelimiters) on the default repos, -a/-A on rails/mastodon/discourse and the spec corpus, adversarial inputs (CRLF, Latin-1, Shift_JIS, binary, __FILE__, heredocs, matrices, block contexts); unknown styles, non-numeric MinSize, non-compiling WordRegex and bad PreferredDelimiters go to the bridge |
 | Naming/BlockParameterName | true |  | 518 | 0.10% | bridge |  |
 | Style/CommentedKeyword | true | unsafe | 500 | 0.09% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus and all corpus variants (rubocop-md guides included); text-based like upstream (keyword lines inside strings count); the moved comment is inserted at column 0 (upstream quirk) |
 | Layout/MultilineBlockLayout | true | safe | 485 | 0.09% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g04, 24 offenses), all 5 default repos (6), LineLength disabled / Max 40 / Max nil variants, edge cases (CRLF+BOM, multibyte, tabs, heredocs, numbered/it blocks, lambdas, rescue/ensure bodies, comments after |args|) |
