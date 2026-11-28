@@ -111,6 +111,10 @@ impl super::NativeCop for ArgumentAlignment {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
@@ -307,18 +311,32 @@ impl<'pr> Checker<'_, '_> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let edits = if within_earlier {
-            vec![]
+        let (edits, corrector) = if within_earlier {
+            (vec![], None)
         } else {
-            alignment_corrector::correct(
-                &self.file.source.raw,
+            let src = &self.file.source.raw;
+            let edits = alignment_corrector::correct(
+                src,
                 &self.strings,
                 begin,
                 end,
                 delta,
                 false,
                 self.cfg.indentation,
-            )
+            );
+            let corrector = alignment_corrector::corrector(src, |c| {
+                alignment_corrector::correct_into(
+                    c,
+                    src,
+                    &self.strings,
+                    begin,
+                    end,
+                    delta,
+                    false,
+                    self.cfg.indentation,
+                )
+            });
+            (edits, corrector)
         };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -333,6 +351,7 @@ impl<'pr> Checker<'_, '_> {
             end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }

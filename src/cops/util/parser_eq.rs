@@ -10,7 +10,8 @@
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
 //! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
 //! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
-//! them). Node kinds without a dedicated case fall back to their source text.
+//! them), simple variable and constant assignments are `*asgn` nodes. Node
+//! kinds without a dedicated case fall back to their source text.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -192,6 +193,26 @@ impl ParserEq<'_> {
             open(out, b"regexp");
             self.parts(&n.parts(), Lit::Regexp, out);
             regopt(out, n.closing_loc().as_slice());
+        } else if let Some(n) = node.as_local_variable_write_node() {
+            open(out, b"lvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_instance_variable_write_node() {
+            open(out, b"ivasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_class_variable_write_node() {
+            open(out, b"cvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_global_variable_write_node() {
+            open(out, b"gvasgn");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_constant_write_node() {
+            open(out, b"casgn nil");
+            bytes(out, n.name().as_slice());
+            self.opt(out, Some(n.value()));
         } else if let Some(n) = node.as_constant_read_node() {
             open(out, b"const nil");
             bytes(out, n.name().as_slice());
@@ -489,7 +510,10 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
         && call.call_operator_loc().is_none()
         && call.arguments().is_none()
         && call.block().is_none()
-        && call.location().start() < r.location().start())
+        && call.location().start() < r.location().start()
+        // Parser only folds a sign into an unsigned literal: `- -1` stays
+        // `(send (int -1) :-@)`.
+        && r.location().as_slice().first().is_some_and(u8::is_ascii_digit))
     .then_some(r)
 }
 
@@ -521,4 +545,34 @@ fn regopt(out: &mut Vec<u8>, closing: &[u8]) {
     out.extend_from_slice(b" (regopt");
     bytes(out, &opts);
     out.push(b')');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signed_numeric;
+
+    /// Whether the first statement of `src`, a call, folds as a signed literal.
+    fn folds(src: &str) -> bool {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        signed_numeric(&stmt.as_call_node().unwrap()).is_some()
+    }
+
+    #[test]
+    fn folds_a_sign_into_an_unsigned_literal() {
+        assert!(folds("- 1"));
+        assert!(folds("+ 1.5"));
+        assert!(folds("- 2r"));
+    }
+
+    #[test]
+    fn keeps_a_sign_before_a_signed_literal() {
+        // Parser: (send (int -1) :-@), (send (float -1.0) :-@).
+        assert!(!folds("- -1"));
+        assert!(!folds("- -1.0"));
+        assert!(!folds("+ -1"));
+        assert!(!folds("-(1)"));
+    }
 }

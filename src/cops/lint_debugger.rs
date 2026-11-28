@@ -70,7 +70,7 @@ fn entries(cop_config: &CopConfig, key: &str) -> Result<HashSet<Vec<u8>>, String
         None => {}
         Some(Value::Array(items)) => {
             // Not flattened: only top-level strings match.
-            for i in items {
+            for i in items.iter() {
                 if let Value::Str(s) = i {
                     out.insert(s.as_bytes().to_vec());
                 }

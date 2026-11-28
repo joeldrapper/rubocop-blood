@@ -106,11 +106,19 @@ fn write_strings(out: &mut String, items: &[String]) {
     out.push(']');
 }
 
+/// The run's cop selection, for the config document's `registry`: what
+/// `Runner#mobilized_cop_classes(config)` gives `ProcessedSource#registry`.
+pub struct BridgeRegistry<'a> {
+    /// The mobilized cops (registry order).
+    pub names: &'a [String],
+    pub options: &'a RegistryOptions,
+}
+
 impl Config {
     /// The config document for the bridge worker's `config` request, as
     /// `ruby ruby/dump_config.rb DIR` printed it for the working directory
-    /// (a trailing newline included).
-    pub fn bridge_document(&self) -> Vec<u8> {
+    /// (a trailing newline included), plus the run's `registry` if given.
+    pub fn bridge_document(&self, registry: Option<&BridgeRegistry<'_>>) -> Vec<u8> {
         let ruby_version = self.target_ruby_version();
         let parser_engine = self.parser_engine();
         let mut out = String::with_capacity(200_000);
@@ -156,16 +164,33 @@ impl Config {
         write_strings(&mut out, &self.plugins());
         out.push_str(",\"enabled_cops\":");
         write_strings(&mut out, &self.enabled_cops(&RegistryOptions::default()));
+        if let Some(r) = registry {
+            let o = r.options;
+            out.push_str(",\"registry\":{\"names\":");
+            write_strings(&mut out, r.names);
+            out.push_str(",\"only\":");
+            match &o.only {
+                Some(only) => write_strings(&mut out, only),
+                None => out.push_str("null"),
+            }
+            out.push_str(&format!(
+                ",\"safe\":{},\"disable_pending_cops\":{},\"enable_pending_cops\":{},\"preview\":{}}}",
+                o.safe,
+                o.disable_pending_cops,
+                o.enable_pending_cops,
+                o.preview.map_or("null".to_string(), |b| b.to_string())
+            ));
+        }
         out.push_str(",\"config\":");
         let mut hash = self.to_h().clone();
         let mut all_cops = match hash.get(&Value::str("AllCops")) {
-            Some(Value::Hash(h)) => h.clone(),
+            Some(Value::Hash(h)) => (**h).clone(),
             _ => Default::default(),
         };
         all_cops.insert(Value::str("TargetRubyVersion"), Value::Float(ruby_version));
         all_cops.insert(Value::str("ParserEngine"), Value::Str(parser_engine));
-        hash.insert(Value::str("AllCops"), Value::Hash(all_cops));
-        write_value(&mut out, &Value::Hash(hash));
+        hash.insert(Value::str("AllCops"), Value::hash(all_cops));
+        write_value(&mut out, &Value::hash(hash));
         out.push_str("}\n");
         out.into_bytes()
     }

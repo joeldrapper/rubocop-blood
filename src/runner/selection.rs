@@ -4,6 +4,7 @@
 //! machinery needs (`CopRegistry`, `DirectiveConfig`).
 
 use crate::bridge::pool::{ConfigDoc, CopSet};
+use crate::config::bridge::BridgeRegistry;
 use crate::config::value::hget;
 use crate::config::{Config, CopConfig, RegistryOptions, Value};
 use crate::cops::ConfiguredCop;
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const REDUNDANT_DIRECTIVE_COP: &str = "Lint/RedundantCopDisableDirective";
+pub const SYNTAX_COP: &str = "Lint/Syntax";
 
 /// The run options that select cops (qualified `--only`/`--except`).
 #[derive(Clone, Debug, Default)]
@@ -25,6 +27,8 @@ pub struct Selection {
     pub bridge_only: bool,
     /// `-a`/`-A`/`-x` (and `--disable-uncorrectable`): the run corrects.
     pub autocorrect: Option<AutocorrectMode>,
+    /// `--stdin`: the cops get `options[:stdin]`.
+    pub stdin: bool,
 }
 
 /// How an autocorrecting run corrects (`options[:safe_autocorrect]`,
@@ -67,9 +71,36 @@ pub struct ConfigPlan {
     /// The `for_badge` configuration of every cop Rust reports for.
     badge_configs: Mutex<HashMap<String, Arc<CopConfig>>>,
     doc: OnceLock<ConfigDoc>,
+    /// The run's registry options, for the worker's registry.
+    registry_options: RegistryOptions,
     sets: Mutex<HashMap<Vec<String>, CopSet>>,
     pub index: Arc<CopIndex>,
     pub autocorrect: Option<AutocorrectMode>,
+    stdin: bool,
+    /// The Prism syntax version upstream parses with, when its parser is
+    /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
+    /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
+    pub prism_version: Option<ruby_prism::Version>,
+}
+
+/// The Prism version `ProcessedSource#parser_class` picks for
+/// `parser_prism` (and `PrismParser` for `prism`).
+fn prism_version(config: &Config) -> Option<ruby_prism::Version> {
+    if !matches!(config.parser_engine().as_str(), "parser_prism" | "prism") {
+        return None;
+    }
+    let v = config.target_ruby_version();
+    Some(if v == 3.3 {
+        ruby_prism::Version::CRuby3_3
+    } else if v == 3.4 {
+        ruby_prism::Version::CRuby3_4
+    } else if v == 3.5 || v == 4.0 {
+        ruby_prism::Version::CRuby4_0
+    } else if v == 4.1 {
+        ruby_prism::Version::CRuby4_1
+    } else {
+        return None;
+    })
 }
 
 impl ConfigPlan {
@@ -133,6 +164,7 @@ impl ConfigPlan {
             }
         }
         ConfigPlan {
+            prism_version: prism_version(&config),
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,
@@ -141,9 +173,11 @@ impl ConfigPlan {
             config,
             badge_configs: Mutex::new(HashMap::new()),
             doc: OnceLock::new(),
+            registry_options: sel.registry.clone(),
             sets: Mutex::new(HashMap::new()),
             index,
             autocorrect: sel.autocorrect,
+            stdin: sel.stdin,
         }
     }
 
@@ -174,7 +208,10 @@ impl ConfigPlan {
     pub fn doc(&self) -> &ConfigDoc {
         self.doc.get_or_init(|| ConfigDoc {
             id: next_id(),
-            bytes: Arc::new(self.config.bridge_document()),
+            bytes: Arc::new(self.config.bridge_document(Some(&BridgeRegistry {
+                names: &self.mobilized,
+                options: &self.registry_options,
+            }))),
         })
     }
 
@@ -187,6 +224,7 @@ impl ConfigPlan {
                 autocorrect: self.autocorrect.map(|a| {
                     serde_json::json!({"safe": a.safe, "disable_uncorrectable": a.disable_uncorrectable})
                 }),
+                stdin: self.stdin,
             })
             .clone()
     }
