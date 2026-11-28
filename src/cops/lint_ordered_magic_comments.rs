@@ -81,19 +81,20 @@ impl super::ConfiguredCop for Cfg {
         }
         let (b1, e1) = line_range(src, encoding_line);
         let (b2, e2) = line_range(src, other_line);
+        // `Range#source` is Parser's buffer text: UTF-8, CRLF as LF.
         // `replace(range1, range2.source)`, `replace(range2, range1.source)`;
         // the corrector lists its edits by position: range2, the earlier line, first.
         let edits = vec![
             Edit {
                 begin: b2,
                 end: e2,
-                replacement: src.raw[b1..e1].to_vec(),
+                replacement: src.text(b1, e1).into_owned().into_bytes(),
                 replacement_json: None,
             },
             Edit {
                 begin: b1,
                 end: e1,
-                replacement: src.raw[b2..e2].to_vec(),
+                replacement: src.text(b2, e2).into_owned().into_bytes(),
                 replacement_json: None,
             },
         ];

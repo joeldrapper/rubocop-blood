@@ -141,7 +141,11 @@ fn dir_each(call: &CallNode<'_>) -> bool {
         && call
             .receiver()
             .and_then(|r| r.as_call_node())
-            .is_some_and(|r| dir_send(&r, &[b"[]", b"glob"]))
+            // A receiver with a literal block is a Parser `block`, not a `send`.
+            .is_some_and(|r| {
+                dir_send(&r, &[b"[]", b"glob"])
+                    && !r.block().is_some_and(|b| b.as_block_node().is_some())
+            })
 }
 
 /// `(block-pass (send nil? :method (sym {:require :require_relative})))`.
