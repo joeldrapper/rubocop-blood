@@ -31,7 +31,9 @@
 //! * The correction removes the algorithm constant's `::` and name, then
 //!   replaces from after the dot to the end of the send.
 
-use super::util::{ParserEq, is_const, is_global_const, offense, parser_args, send_range};
+use super::util::{
+    ParserEq, is_const, is_global_const, offense, parser_args, send_range, signed_numeric,
+};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, ConstantPathNode, Location, Node, Visit};
@@ -85,6 +87,7 @@ impl super::ConfiguredCop for Cfg {
                 transcoded: false,
             },
             offenses: vec![],
+            fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -105,6 +108,9 @@ struct Walker<'a, 'f> {
     enc: Enc,
     eq: ParserEq<'a>,
     offenses: Vec<Offense>,
+    /// parser_whitequark lexes `- 1` as one literal; Prism's translation
+    /// keeps the `-@` send.
+    fold_signed_numeric: bool,
 }
 
 fn is_variable(n: &Node<'_>) -> bool {
@@ -115,9 +121,13 @@ fn is_variable(n: &Node<'_>) -> bool {
         || n.as_global_variable_read_node().is_some()
 }
 
-fn is_call(n: &Node<'_>) -> bool {
-    n.as_call_node()
-        .is_some_and(|c| c.block().is_none_or(|b| b.as_block_node().is_none()))
+/// `call_type?`: a send (not one with a literal block). Under
+/// parser_whitequark `- 1` is an integer literal, not a `-@` send.
+fn is_call(n: &Node<'_>, fold_signed_numeric: bool) -> bool {
+    n.as_call_node().is_some_and(|c| {
+        c.block().is_none_or(|b| b.as_block_node().is_none())
+            && !(fold_signed_numeric && signed_numeric(&c).is_some())
+    })
 }
 
 /// `(const {nil? cbase} :OpenSSL)`.
@@ -268,11 +278,13 @@ impl Walker<'_, '_> {
     }
 
     fn check<'pr>(&mut self, send: Send<'pr>) {
-        if send
-            .args
-            .iter()
-            .any(|a| is_variable(a) || is_call(a) || is_const(a))
-        {
+        if send.args.iter().any(|a| {
+            is_variable(a)
+                    || is_call(a, self.fold_signed_numeric)
+                    || is_const(a)
+                    // Parser reads `__ENCODING__` as `Encoding::UTF_8`.
+                    || a.as_source_encoding_node().is_some()
+        }) {
             return;
         }
         let Some(alg) = algorithm_const(&send.receiver) else {

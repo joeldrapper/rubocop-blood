@@ -55,7 +55,10 @@ impl super::NativeCop for EachWithObjectArgument {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
+        let mut w = Walker {
+            offenses: vec![],
+            fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
+        };
         w.visit(&file.parse.node());
         w.offenses
     }
@@ -63,10 +66,13 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker {
     offenses: Vec<Offense>,
+    /// parser_whitequark lexes `- 1` as one literal; Prism's translation
+    /// keeps the `-@` send.
+    fold_signed_numeric: bool,
 }
 
 /// `Node#immutable_literal?` for a Parser argument.
-fn immutable_literal(node: &Node<'_>) -> bool {
+fn immutable_literal(node: &Node<'_>, fold_signed_numeric: bool) -> bool {
     matches!(
         node,
         Node::IntegerNode { .. }
@@ -79,9 +85,10 @@ fn immutable_literal(node: &Node<'_>) -> bool {
             | Node::TrueNode { .. }
             | Node::FalseNode { .. }
             | Node::NilNode { .. }
-    ) || node
-        .as_call_node()
-        .is_some_and(|c| signed_numeric(&c).is_some())
+    ) || fold_signed_numeric
+        && node
+            .as_call_node()
+            .is_some_and(|c| signed_numeric(&c).is_some())
 }
 
 impl<'pr> Visit<'pr> for Walker {
@@ -89,7 +96,7 @@ impl<'pr> Visit<'pr> for Walker {
         if node.name().as_slice() == b"each_with_object" {
             let args = parser_args(node.arguments(), node.block());
             if let [arg] = args.as_slice()
-                && immutable_literal(arg)
+                && immutable_literal(arg, self.fold_signed_numeric)
             {
                 let (begin, end) = send_range(node);
                 self.offenses.push(offense(
