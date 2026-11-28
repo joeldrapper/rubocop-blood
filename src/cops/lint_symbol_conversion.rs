@@ -933,6 +933,18 @@ fn segment_value(
             u += run.len();
             continue;
         }
+        // `\` before a non-ASCII character escapes that character itself.
+        if src.get(i + 1).is_some_and(|b| !b.is_ascii()) {
+            let len = source.char_len_at(src, i + 1);
+            let ch = src.get(i + 1..i + 1 + len)?;
+            if unescaped.get(u..u + len)? != ch {
+                return None;
+            }
+            out.extend_from_slice(source.decode_bytes(ch).as_bytes());
+            i += 1 + len;
+            u += len;
+            continue;
+        }
         let (src_len, out_len) = escape_lengths(&src[i..])?;
         out.extend_from_slice(unescaped.get(u..u + out_len)?);
         i += src_len;
