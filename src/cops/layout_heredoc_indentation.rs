@@ -35,7 +35,7 @@ pub struct HeredocIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&HeredocIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g08) and all 10 corpus variants (1431 offenses), -a/-A clean",
 };
 
 #[derive(Debug)]
@@ -333,14 +333,13 @@ impl<'f> Checker<'_, 'f> {
                     unescaped: s.unescaped().to_vec(),
                 };
                 (s.opening_loc(), vec![p], s.closing_loc())
-            } else if let Some(s) = node.as_interpolated_x_string_node() {
+            } else {
+                let s = node.as_interpolated_x_string_node()?;
                 (
                     s.opening_loc(),
                     s.parts().iter().map(|p| part(&p)).collect(),
                     s.closing_loc(),
                 )
-            } else {
-                return None;
             };
         let open = opening.as_slice();
         if !open.starts_with(b"<<") {
@@ -466,7 +465,7 @@ impl<'f> Checker<'_, 'f> {
                 begin: h.body.0,
                 end: h.body.1,
                 replacement: indented_body(
-                    &buffer_bytes(&src.raw[h.body.0..h.body.1]),
+                    &buffer_bytes(src, h.body),
                     body_indent_level as usize,
                     (base + width) as usize,
                 ),
@@ -475,19 +474,15 @@ impl<'f> Checker<'_, 'f> {
             edits.push(Edit {
                 begin: h.end.0,
                 end: h.end.1,
-                replacement: indented_end(&buffer_bytes(&src.raw[h.end.0..h.end.1]), base as usize),
+                replacement: indented_end(&buffer_bytes(src, h.end), base as usize),
                 replacement_json: None,
             });
         }
         if indent_type != Some('~') {
             // adjust_minus: `node.source.sub(/<<-?/, '<<~')`.
-            let rest = if indent_type == Some('-') {
-                &open[3..]
-            } else {
-                &open[2..]
-            };
+            let rest = opener + if indent_type == Some('-') { 3 } else { 2 };
             let mut r = b"<<~".to_vec();
-            r.extend_from_slice(rest);
+            src.buffer_bytes(rest, opener_end, &mut r);
             edits.push(Edit {
                 begin: opener,
                 end: opener_end,
@@ -580,15 +575,11 @@ fn indent_level(s: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Raw bytes as Parser's buffer has them: CRLF as LF.
-fn buffer_bytes(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    for (i, &b) in raw.iter().enumerate() {
-        if b == b'\r' && raw.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(b);
-    }
+/// The range's text as Parser's buffer has it (`SourceFile::buffer_bytes`:
+/// re-encoded from the magic comment's encoding, CRLF as LF).
+fn buffer_bytes(src: &crate::source::SourceFile, (begin, end): (usize, usize)) -> Vec<u8> {
+    let mut out = Vec::with_capacity(end - begin);
+    src.buffer_bytes(begin, end, &mut out);
     out
 }
 
