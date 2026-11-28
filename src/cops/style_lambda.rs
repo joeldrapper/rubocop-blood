@@ -42,7 +42,7 @@ pub const COP_NAME: &str = "Style/Lambda";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&Lambda),
-    notes: "0 offense diffs on the spec corpus and the repo corpus outside rails' Markdown guides (rubocop-md files: correctable flag and -a/-A corrections wrong in bridge-only mode too, a runner issue); native_autocorrect off until that is fixed",
+    notes: "0 diffs (offenses, -a, -A) on the repo corpus and the spec corpus",
 };
 
 const LITERAL_MESSAGE: &str = "Use the `-> { ... }` lambda literal syntax for %s lambdas.";
@@ -110,8 +110,9 @@ impl super::NativeCop for Lambda {
         }))
     }
 
+    /// `-a`/`-A` difftests: 0 diffs on the corpus and the cop's spec dirs.
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 
