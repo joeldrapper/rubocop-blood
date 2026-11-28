@@ -22,6 +22,7 @@
 //! No `Alignment` mixin code is needed beyond `align_end` (whose
 //! `using_tabs?` is a plain config read) and `effective_column`.
 
+use super::util::alignment_corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{CallNode, DefNode, Node, Visit};
@@ -57,6 +58,10 @@ pub struct DefEndAlignment;
 impl super::NativeCop for DefEndAlignment {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -231,12 +236,12 @@ impl<'a> Walker<'a> {
             Edit {
                 begin: ls,
                 end: end.0,
-                replacement: indent,
+                replacement: indent.clone(),
                 replacement_json: None,
             }
         } else {
             let mut r = vec![b'\n'];
-            r.extend(indent);
+            r.extend_from_slice(&indent);
             Edit {
                 begin: end.0,
                 end: end.0,
@@ -255,6 +260,9 @@ impl<'a> Walker<'a> {
             end: end.1,
             correctable: !empty,
             edits: if empty { vec![] } else { vec![edit] },
+            corrector: alignment_corrector::corrector(self.src, |c| {
+                alignment_corrector::align_end_into(c, self.src, ls, end.0, &indent)
+            }),
             ..Offense::default()
         });
     }
