@@ -49,6 +49,7 @@
 use crate::config::value::Regexp;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Naming/FileName";
@@ -106,7 +107,7 @@ impl super::NativeCop for FileName {
                 return Err(format!(
                     "CheckDefinitionPathHierarchyRoots: {}",
                     other.inspect()
-                ))
+                ));
             }
         };
         let acronyms = match cop_config.get("AllowedAcronyms") {
@@ -261,6 +262,7 @@ impl Cfg {
         let name = namespace.pop();
         let mut s = Search {
             cfg: self,
+            src: file.source,
             name,
             expected: namespace,
             ancestors: vec![],
@@ -695,19 +697,21 @@ struct Chain {
     error: Option<&'static str>,
 }
 
-fn name_of(id: ruby_prism::ConstantId<'_>) -> String {
-    String::from_utf8_lossy(id.as_slice()).into_owned()
+/// A constant's name decoded from the source encoding, as Parser's buffer
+/// re-encodes it.
+fn name_of(src: &SourceFile, id: ruby_prism::ConstantId<'_>) -> String {
+    src.decode_bytes(id.as_slice()).into_owned()
 }
 
 /// The chain of a Parser namespace child (`None` is `nil`).
-fn chain(ns: Option<Node<'_>>) -> Chain {
+fn chain(src: &SourceFile, ns: Option<Node<'_>>) -> Chain {
     let mut c = Chain::default();
     let mut cur = ns;
     while let Some(n) = cur.take() {
         if let Some(r) = n.as_constant_read_node() {
-            c.names.push(Some(name_of(r.name())));
+            c.names.push(Some(name_of(src, r.name())));
         } else if let Some(p) = n.as_constant_path_node() {
-            c.names.push(p.name().map(name_of));
+            c.names.push(p.name().map(|id| name_of(src, id)));
             // No parent: `cbase`, which ends the walk.
             cur = p.parent();
         } else if let Some(call) = n.as_call_node() {
@@ -715,7 +719,7 @@ fn chain(ns: Option<Node<'_>>) -> Chain {
                 // `(block send args body)`: the args node is no name.
                 c.names.push(None);
             }
-            c.names.push(Some(name_of(call.name())));
+            c.names.push(Some(name_of(src, call.name())));
             cur = call.receiver();
         } else {
             match first_child(&n) {
@@ -864,6 +868,7 @@ enum Ancestor {
 
 struct Search<'c> {
     cfg: &'c Cfg,
+    src: &'c SourceFile,
     name: Option<String>,
     expected: Vec<String>,
     ancestors: Vec<Ancestor>,
@@ -960,17 +965,17 @@ fn is_match(expected: &[String]) -> bool {
 }
 
 /// The `(const ns name)` of a class or module's `constant_path`.
-fn const_def(path: &Node<'_>) -> Option<Def> {
+fn const_def(src: &SourceFile, path: &Node<'_>) -> Option<Def> {
     if let Some(c) = path.as_constant_read_node() {
         return Some(Def {
-            name: name_of(c.name()),
+            name: name_of(src, c.name()),
             ns: Chain::default(),
         });
     }
     let p = path.as_constant_path_node()?;
     Some(Def {
-        name: name_of(p.name()?),
-        ns: chain(p.parent()),
+        name: name_of(src, p.name()?),
+        ns: chain(src, p.parent()),
     })
 }
 
@@ -979,7 +984,7 @@ impl<'pr> Visit<'pr> for Search<'_> {
         if self.done() {
             return;
         }
-        let def = const_def(&node.constant_path());
+        let def = const_def(self.src, &node.constant_path());
         self.candidate(def.as_ref());
         self.ancestors.push(Ancestor::Module(def));
         ruby_prism::visit_class_node(self, node);
@@ -990,7 +995,7 @@ impl<'pr> Visit<'pr> for Search<'_> {
         if self.done() {
             return;
         }
-        let def = const_def(&node.constant_path());
+        let def = const_def(self.src, &node.constant_path());
         self.candidate(def.as_ref());
         self.ancestors.push(Ancestor::Module(def));
         ruby_prism::visit_module_node(self, node);
@@ -1010,7 +1015,11 @@ impl<'pr> Visit<'pr> for Search<'_> {
         if self.done() {
             return;
         }
-        let anc = self.casgn(name_of(node.name()), Chain::default(), &node.value());
+        let anc = self.casgn(
+            name_of(self.src, node.name()),
+            Chain::default(),
+            &node.value(),
+        );
         self.ancestors.push(anc);
         ruby_prism::visit_constant_write_node(self, node);
         self.ancestors.pop();
@@ -1022,7 +1031,11 @@ impl<'pr> Visit<'pr> for Search<'_> {
         }
         let target = node.target();
         let anc = match target.name() {
-            Some(name) => self.casgn(name_of(name), chain(target.parent()), &node.value()),
+            Some(name) => self.casgn(
+                name_of(self.src, name),
+                chain(self.src, target.parent()),
+                &node.value(),
+            ),
             None => Ancestor::Module(None),
         };
         self.ancestors.push(anc);
@@ -1033,7 +1046,7 @@ impl<'pr> Visit<'pr> for Search<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capitalize, DOWNCASE_KEPT, TITLECASE};
+    use super::{DOWNCASE_KEPT, TITLECASE, capitalize};
 
     #[test]
     fn tables_sorted() {
