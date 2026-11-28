@@ -30,6 +30,7 @@ use super::mixins::multiline_element_indentation::{
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, column, is_space, line_end_of, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{CallNode, HashNode, Node, Visit};
@@ -42,7 +43,7 @@ pub struct FirstHashElementIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&FirstHashElementIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g24, 46 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g24, 45 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses, -a/-A 0 correction diffs)",
 };
 
 #[derive(Debug)]
@@ -66,6 +67,10 @@ fn is_str(v: Option<&Value>, s: &str) -> bool {
 impl super::NativeCop for FirstHashElementIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -261,22 +266,14 @@ impl<'pr> Checker<'_, '_> {
         }
         // `autocorrect`: the whole pair, or only its first line when the
         // value starts on a later line than the key.
-        let edits = if self.line(first_pair.value_begin) <= self.line(first_pair.key_begin) {
-            alignment_corrector::correct(
-                &self.src().raw,
-                &self.strings,
-                begin,
-                end,
-                delta,
-                false,
-                self.cfg.indentation,
-            )
+        let correction = if self.line(first_pair.value_begin) <= self.line(first_pair.key_begin) {
+            self.correct(begin, end, delta, false)
         } else {
             let line_begin = line_start_of(self.src(), begin);
             let line_end = line_end_of(&self.src().raw, line_begin);
-            self.correct_range(line_begin, line_end, delta)
+            self.correct(line_begin, line_end, delta, true)
         };
-        self.push(begin, end, message, edits);
+        self.push(begin, end, message, correction);
     }
 
     /// `separator_aligned?(hash_node, first_pair)`.
@@ -380,26 +377,55 @@ impl<'pr> Checker<'_, '_> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let edits = self.correct_range(begin, end, delta);
-        self.push(begin, end, message_for_right_brace(ty).to_string(), edits);
-    }
-
-    /// `AlignmentCorrector.correct` for a `Parser::Source::Range` (the
-    /// right brace, or a pair's first line): its taboo ranges are those of
-    /// every string in the file.
-    fn correct_range(&self, begin: usize, end: usize, delta: i64) -> Vec<Edit> {
-        alignment_corrector::correct_range(
-            &self.src().raw,
-            &self.strings,
+        let correction = self.correct(begin, end, delta, true);
+        self.push(
             begin,
             end,
-            delta,
-            false,
-            self.cfg.indentation,
-        )
+            message_for_right_brace(ty).to_string(),
+            correction,
+        );
     }
 
-    fn push(&mut self, begin: usize, end: usize, message: String, edits: Vec<Edit>) {
+    /// `AlignmentCorrector.correct(corrector, processed_source, line_range,
+    /// @column_delta)`, as edits and as upstream's corrector calls. For a
+    /// `Parser::Source::Range` (`range`: the right brace, or a pair's first
+    /// line) the taboo ranges are those of every string in the file.
+    fn correct(
+        &self,
+        begin: usize,
+        end: usize,
+        delta: i64,
+        range: bool,
+    ) -> (Vec<Edit>, Option<Corrector>) {
+        let (src, strings, ind) = (&self.src().raw, &self.strings, self.cfg.indentation);
+        if range {
+            (
+                alignment_corrector::correct_range(src, strings, begin, end, delta, false, ind),
+                alignment_corrector::corrector(src, |c| {
+                    alignment_corrector::correct_range_into(
+                        c, src, strings, begin, end, delta, false, ind,
+                    )
+                }),
+            )
+        } else {
+            (
+                alignment_corrector::correct(src, strings, begin, end, delta, false, ind),
+                alignment_corrector::corrector(src, |c| {
+                    alignment_corrector::correct_into(
+                        c, src, strings, begin, end, delta, false, ind,
+                    )
+                }),
+            )
+        }
+    }
+
+    fn push(
+        &mut self,
+        begin: usize,
+        end: usize,
+        message: String,
+        (edits, corrector): (Vec<Edit>, Option<Corrector>),
+    ) {
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -408,6 +434,7 @@ impl<'pr> Checker<'_, '_> {
             end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }

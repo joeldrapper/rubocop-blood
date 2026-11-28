@@ -28,8 +28,9 @@ use super::mixins::multiline_element_indentation::{
     each_argument_node, indent_base, parent_pairs,
 };
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{column, is_space, line0, line_start_of};
+use super::util::{column, is_space, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{ArrayNode, CallNode, Node, Visit};
@@ -42,7 +43,7 @@ pub struct FirstArrayElementIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&FirstArrayElementIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g19, 33 offenses), 10 edge configs (1276 offenses, -a/-A identical) and all 10 corpus variants (358 offenses, -a/-A 0 correction diffs)",
 };
 
 #[derive(Debug)]
@@ -62,6 +63,10 @@ fn is_str(v: Option<&Value>, s: &str) -> bool {
 impl super::NativeCop for FirstArrayElementIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -165,7 +170,11 @@ impl<'pr> Checker<'_, '_> {
     }
 
     /// `autocorrect_incompatible_with_other_cops?(array_node, left_parenthesis)`.
-    fn incompatible_with_other_cops(&self, array: &ArrayNode<'pr>, left_paren: Option<usize>) -> bool {
+    fn incompatible_with_other_cops(
+        &self,
+        array: &ArrayNode<'pr>,
+        left_paren: Option<usize>,
+    ) -> bool {
         if !self.cfg.fixed_arrays {
             return false;
         }
@@ -199,14 +208,23 @@ impl<'pr> Checker<'_, '_> {
         let left_bracket = open.start() as usize;
         let first: Option<Node<'pr>> = array.elements().iter().next();
         if let Some(first) = &first {
-            let (begin, end) = (first.location().start() as usize, first.location().end() as usize);
+            let (begin, end) = (
+                first.location().start() as usize,
+                first.location().end() as usize,
+            );
             if self.line(begin) == self.line(left_bracket) {
                 return;
             }
             self.check_first_element(start, begin, end, left_bracket, left_paren);
         }
         let right_bracket = close.start() as usize;
-        self.check_right_bracket(start, right_bracket, first.is_some(), left_bracket, left_paren);
+        self.check_right_bracket(
+            start,
+            right_bracket,
+            first.is_some(),
+            left_bracket,
+            left_paren,
+        );
     }
 
     /// `check_first(first_elem, left_bracket, left_parenthesis, 0)`.
@@ -239,16 +257,8 @@ impl<'pr> Checker<'_, '_> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let edits = alignment_corrector::correct(
-            &self.src().raw,
-            &self.strings,
-            begin,
-            end,
-            delta,
-            false,
-            self.cfg.indentation,
-        );
-        self.push(begin, end, message, edits);
+        let correction = self.correct(begin, end, delta, false);
+        self.push(begin, end, message, correction);
     }
 
     fn check_right_bracket(
@@ -261,7 +271,10 @@ impl<'pr> Checker<'_, '_> {
     ) {
         // If the right bracket is on the same line as the last value, accept.
         let start = line_start_of(self.src(), right_bracket);
-        if self.src().raw[start..right_bracket].iter().any(|&b| !is_space(b)) {
+        if self.src().raw[start..right_bracket]
+            .iter()
+            .any(|&b| !is_space(b))
+        {
             return;
         }
         let (expected, ty) = indent_base(
@@ -280,26 +293,55 @@ impl<'pr> Checker<'_, '_> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let edits = self.correct_range(begin, end, delta);
-        self.push(begin, end, message_for_right_bracket(ty).to_string(), edits);
-    }
-
-    /// `AlignmentCorrector.correct` for the right bracket's
-    /// `Parser::Source::Range`: its taboo ranges are those of every string
-    /// in the file.
-    fn correct_range(&self, begin: usize, end: usize, delta: i64) -> Vec<Edit> {
-        alignment_corrector::correct_range(
-            &self.src().raw,
-            &self.strings,
+        let correction = self.correct(begin, end, delta, true);
+        self.push(
             begin,
             end,
-            delta,
-            false,
-            self.cfg.indentation,
-        )
+            message_for_right_bracket(ty).to_string(),
+            correction,
+        );
     }
 
-    fn push(&mut self, begin: usize, end: usize, message: String, edits: Vec<Edit>) {
+    /// `AlignmentCorrector.correct(corrector, processed_source, node,
+    /// @column_delta)`, as edits and as upstream's corrector calls. For the
+    /// right bracket's `Parser::Source::Range` (`range`) the taboo ranges
+    /// are those of every string in the file.
+    fn correct(
+        &self,
+        begin: usize,
+        end: usize,
+        delta: i64,
+        range: bool,
+    ) -> (Vec<Edit>, Option<Corrector>) {
+        let (src, strings, ind) = (&self.src().raw, &self.strings, self.cfg.indentation);
+        if range {
+            (
+                alignment_corrector::correct_range(src, strings, begin, end, delta, false, ind),
+                alignment_corrector::corrector(src, |c| {
+                    alignment_corrector::correct_range_into(
+                        c, src, strings, begin, end, delta, false, ind,
+                    )
+                }),
+            )
+        } else {
+            (
+                alignment_corrector::correct(src, strings, begin, end, delta, false, ind),
+                alignment_corrector::corrector(src, |c| {
+                    alignment_corrector::correct_into(
+                        c, src, strings, begin, end, delta, false, ind,
+                    )
+                }),
+            )
+        }
+    }
+
+    fn push(
+        &mut self,
+        begin: usize,
+        end: usize,
+        message: String,
+        (edits, corrector): (Vec<Edit>, Option<Corrector>),
+    ) {
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -308,6 +350,7 @@ impl<'pr> Checker<'_, '_> {
             end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
