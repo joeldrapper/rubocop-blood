@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 193 | 135 | 394 |
-| pending | 126 | 0 | 24 | 13 | 163 |
+| pending | 125 | 0 | 24 | 14 | 163 |
 | false | 36 | 0 | 13 | 7 | 56 |
 
 ## All cops
@@ -624,7 +624,7 @@ Default-enabled first, then by cost.
             rescue lists, implicit arrays, keyword hashes, Set[] in op-assign |
 | Naming/BlockForwarding | pending | safe | 0 | 0.00% | bridge |  |
 | Security/CompoundHash | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
-| Security/IoMethods | pending | unsafe | 0 | 0.00% | bridge |  |
+| Security/IoMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match) |
 | Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ArrayIntersect | pending | unsafe | 0 | 0.00% | bridge |  |
