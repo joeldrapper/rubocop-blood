@@ -1,6 +1,111 @@
-//! `Lint/EmptyExpression`: not native yet, so it runs in the Ruby bridge.
+//! `Lint/EmptyExpression`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) flags every Parser `begin` node without
+//! children (`on_begin` + `children.empty?`), over the whole node. There is
+//! no exception for interpolations or argument parentheses: Parser's
+//! interpolation `#{}` is a `begin` too, and is flagged. Parser-vs-Prism
+//! mapping:
+//!
+//! * An empty `()` (also `(;)`, `(\n)`, a comment or a line continuation
+//!   inside) = a Prism ParenthesesNode without a body, in any position:
+//!   statement, assignment value, condition, argument (`foo(())`,
+//!   `foo ()`), element (`[()]`), `-> { () }`, `defined?(())`.
+//! * An empty interpolation `#{}` (strings, symbols, xstrings, regexps,
+//!   heredocs, `%W`/`%I` words) = a Prism EmbeddedStatementsNode without
+//!   statements; its location (`#{` to `}`) is Parser's `begin` range.
+//! * `not()` / `not(())`: Parser gives the `!` send a single empty `begin`
+//!   receiver at the innermost parens; Prism's receiver is the same empty
+//!   ParenthesesNode, so it needs no special case.
+//! * A non-empty Parser `begin` (several statements, or parens holding an
+//!   expression) is never an offense, so other `begin` sources (bodies
+//!   with several statements) need no reconstruction.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::offense;
+use crate::config::{Config, CopConfig};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{EmbeddedStatementsNode, Location, ParenthesesNode, Visit};
+
+pub const COP_NAME: &str = "Lint/EmptyExpression";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&EmptyExpression),
+    notes: "",
+};
+
+const MSG: &str = "Avoid empty expressions.";
+
+pub struct EmptyExpression;
+
+pub struct Cfg;
+
+impl super::NativeCop for EmptyExpression {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg))
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let mut w = Walker { offenses: vec![] };
+        w.visit(&file.parse.node());
+        w.offenses
+    }
+}
+
+struct Walker {
+    offenses: Vec<Offense>,
+}
+
+impl Walker {
+    fn add(&mut self, loc: Location<'_>) {
+        let (begin, end) = (loc.start() as usize, loc.end() as usize);
+        if !self
+            .offenses
+            .iter()
+            .any(|o| o.begin == begin && o.end == end)
+        {
+            self.offenses.push(offense(
+                COP_NAME,
+                Severity::Warning,
+                MSG.to_string(),
+                begin,
+                end,
+                None,
+            ));
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Walker {
+    fn visit_parentheses_node(&mut self, node: &ParenthesesNode<'pr>) {
+        let empty = match node.body() {
+            None => true,
+            Some(body) => body
+                .as_statements_node()
+                .is_some_and(|s| s.body().iter().next().is_none()),
+        };
+        if empty {
+            self.add(node.location());
+        }
+        ruby_prism::visit_parentheses_node(self, node);
+    }
+
+    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
+        let empty = node
+            .statements()
+            .is_none_or(|s| s.body().iter().next().is_none());
+        if empty {
+            self.add(node.location());
+        }
+        ruby_prism::visit_embedded_statements_node(self, node);
+    }
+}

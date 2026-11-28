@@ -62,6 +62,10 @@ impl super::NativeCop for SafeNavigationConsistency {
         let nil_methods = nil_methods(cop_config, config)?;
         Ok(Box::new(Cfg { nil_methods }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

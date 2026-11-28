@@ -22,8 +22,11 @@ pub enum Value {
     Str(String),
     Sym(String),
     Regexp(Arc<Regexp>),
-    Array(Vec<Value>),
-    Hash(Hash),
+    /// Arrays and hashes are shared, so that cloning a configuration (each
+    /// directory's config is the default merged with a few settings) copies
+    /// only what changes. Change one with `Arc::make_mut`.
+    Array(Arc<Vec<Value>>),
+    Hash(Arc<Hash>),
 }
 
 /// A Ruby `Regexp`: its source and option bits (`Regexp#options`), compiled
@@ -134,9 +137,19 @@ impl Value {
 
     pub fn as_hash_mut(&mut self) -> Option<&mut Hash> {
         match self {
-            Value::Hash(h) => Some(h),
+            Value::Hash(h) => Some(Arc::make_mut(h)),
             _ => None,
         }
+    }
+
+    /// A hash value.
+    pub fn hash(h: Hash) -> Value {
+        Value::Hash(Arc::new(h))
+    }
+
+    /// An array value.
+    pub fn array(a: Vec<Value>) -> Value {
+        Value::Array(Arc::new(a))
     }
 
     pub fn as_array(&self) -> Option<&Vec<Value>> {
@@ -183,7 +196,7 @@ impl Value {
             }
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.ruby_eq(y))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.ruby_eq(y))
             }
             (Value::Hash(a), Value::Hash(b)) => {
                 a.len() == b.len()
@@ -199,10 +212,10 @@ impl Value {
     pub fn to_array(&self) -> Vec<Value> {
         match self {
             Value::Nil => vec![],
-            Value::Array(a) => a.clone(),
+            Value::Array(a) => (**a).clone(),
             Value::Hash(h) => h
                 .iter()
-                .map(|(k, v)| Value::Array(vec![k.clone(), v.clone()]))
+                .map(|(k, v)| Value::array(vec![k.clone(), v.clone()]))
                 .collect(),
             v => vec![v.clone()],
         }

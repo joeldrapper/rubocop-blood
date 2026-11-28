@@ -447,7 +447,7 @@ fn leading_numeric(node: &Node<'_>) -> bool {
 /// Whether `match_op` makes `node =~ x` a `match_with_lvasgn`: a regexp
 /// literal without interpolation (`static_regexp_node`). The Parser gem
 /// also takes interpolations of nothing but string literals.
-fn static_regexp(node: &Node<'_>, prism: bool) -> bool {
+pub(crate) fn static_regexp(node: &Node<'_>, prism: bool) -> bool {
     match node {
         Node::RegularExpressionNode { .. } => true,
         Node::InterpolatedRegularExpressionNode { .. } if !prism => node
@@ -1791,7 +1791,7 @@ fn define_method_name(node: &CallNode<'_>, src: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn opening_interpolates(opening: Option<Location<'_>>) -> bool {
+pub(crate) fn opening_interpolates(opening: Option<Location<'_>>) -> bool {
     match opening {
         None => false,
         Some(o) => {
@@ -1808,7 +1808,7 @@ fn opening_interpolates(opening: Option<Location<'_>>) -> bool {
 /// Whether Parser splits a literal with this content into one `str` per
 /// line (making it a `dstr`/`dsym`): a newline before the last byte, other
 /// than an escaped one in an interpolating literal.
-fn splits_lines(src: &[u8], begin: usize, end: usize, interpolating: bool) -> bool {
+pub(crate) fn splits_lines(src: &[u8], begin: usize, end: usize, interpolating: bool) -> bool {
     let content = &src[begin..end];
     let last = content.len().saturating_sub(1);
     let mut i = 0;

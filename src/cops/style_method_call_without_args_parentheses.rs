@@ -22,7 +22,9 @@
 //!   variable's name (the last segment of a constant path). `Call*Write` and
 //!   `Index*Write` have a call-type lhs and are skipped. In a `masgn`,
 //!   `CallTargetNode`/`IndexTargetNode` are `send`s (rejected); an anonymous
-//!   splat makes upstream raise `NoMethodError` (no offense for that call).
+//!   splat reached before a match makes upstream's `on_send` raise
+//!   `NoMethodError` (`splat.name`): the call gets no offense and we report
+//!   the same cop error at it.
 //! * `processed_source.contains_comment?` is line based: any comment
 //!   starting on a line of the `()` range.
 
@@ -36,7 +38,7 @@ const MSG: &str = "Do not use parentheses for method calls with no arguments.";
 pub const COP: super::Cop = super::Cop {
     native: Some(&MethodCallWithoutArgsParentheses),
     status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: no offense here, error not reproduced",
+    notes: "0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: same cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -121,6 +123,10 @@ impl super::NativeCop for MethodCallWithoutArgsParentheses {
             parser: reparsed_equivalence::Parser::for_config(config),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
@@ -136,8 +142,19 @@ impl super::ConfiguredCop for Configured {
             comment_lines: &comment_lines,
             stack: vec![],
             items: vec![],
+            errors: vec![],
         };
         finder.visit(&file.parse.node());
+        for at in finder.errors {
+            let (line, column) = index.line_col(at);
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line as u64),
+                column: Some(column as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `name' for an instance of RuboCop::AST::Node".into(),
+            });
+        }
         let items = finder.items;
         if items.is_empty() {
             return vec![];
@@ -175,6 +192,18 @@ struct Finder<'a, 'pr> {
     /// The Prism ancestors of the node being visited, itself included.
     stack: Vec<Node<'pr>>,
     items: Vec<reparsed_equivalence::Item>,
+    /// Byte starts of the calls whose `on_send` raises upstream.
+    errors: Vec<usize>,
+}
+
+/// What `same_name_assignment?` does for a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    No,
+    Yes,
+    /// `variable_in_mass_assignment?` reaches an anonymous splat, whose
+    /// `name` raises `NoMethodError`.
+    Raise,
 }
 
 fn same_loc(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -240,8 +269,16 @@ impl<'pr> Finder<'_, 'pr> {
         {
             return;
         }
-        if call.receiver().is_none() && self.same_name_assignment(name) {
-            return;
+        if call.receiver().is_none() {
+            match self.same_name_assignment(name) {
+                Hit::No => {}
+                Hit::Yes => return,
+                Hit::Raise => {
+                    // `node.loc.line`/`column` of the (receiverless) call.
+                    self.errors.push(call.location().start() as usize);
+                    return;
+                }
+            }
         }
         if name == b"it" && !has_literal_block && self.parenthesized_it_method_in_block(call) {
             return;
@@ -258,24 +295,23 @@ impl<'pr> Finder<'_, 'pr> {
             .push(reparsed_equivalence::Item { begin, end, scope });
     }
 
-    /// `same_name_assignment?` for a receiverless call (also true where
-    /// upstream raises).
-    fn same_name_assignment(&self, name: &[u8]) -> bool {
+    /// `same_name_assignment?` for a receiverless call.
+    fn same_name_assignment(&self, name: &[u8]) -> Hit {
         let n = self.stack.len();
         for anc in self.stack[..n - 1].iter().rev() {
             if let Some(m) = anc.as_multi_write_node() {
-                if masgn_matches(&m, name) {
-                    return true;
+                match masgn_matches(&m, name) {
+                    Hit::No => continue,
+                    hit => return hit,
                 }
-                continue;
             }
             if let Some(var) = asgn_name(anc)
                 && var == name
             {
-                return true;
+                return Hit::Yes;
             }
         }
-        false
+        Hit::No
     }
 
     /// `parenthesized_it_method_in_block?` for a receiverless `it()` without
@@ -381,9 +417,9 @@ fn asgn_name<'pr>(node: &Node<'pr>) -> Option<&'pr [u8]> {
 }
 
 /// `variable_in_mass_assignment?`: walks `masgn.assignments` (flattened,
-/// `send`s rejected) in order; an anonymous splat raises upstream, which
-/// also drops the call.
-fn masgn_matches(m: &MultiWriteNode<'_>, name: &[u8]) -> bool {
+/// `send`s rejected) in order (`any?` stops at the first match); an
+/// anonymous splat reached first raises upstream.
+fn masgn_matches(m: &MultiWriteNode<'_>, name: &[u8]) -> Hit {
     targets_match(m.lefts(), m.rest(), m.rights(), name)
 }
 
@@ -392,19 +428,20 @@ fn targets_match(
     rest: Option<Node<'_>>,
     rights: NodeList<'_>,
     name: &[u8],
-) -> bool {
+) -> Hit {
     let mut all: Vec<Node<'_>> = lefts.iter().collect();
     all.extend(rest);
     all.extend(rights.iter());
     for t in all {
-        if target_matches(&t, name) {
-            return true;
+        match target_matches(&t, name) {
+            Hit::No => {}
+            hit => return hit,
         }
     }
-    false
+    Hit::No
 }
 
-fn target_matches(t: &Node<'_>, name: &[u8]) -> bool {
+fn target_matches(t: &Node<'_>, name: &[u8]) -> Hit {
     if let Some(mt) = t.as_multi_target_node() {
         return multi_target_matches(&mt, name);
     }
@@ -412,7 +449,7 @@ fn target_matches(t: &Node<'_>, name: &[u8]) -> bool {
         return match s.expression() {
             // `node.child_nodes.first || node`: the splat itself, whose
             // `name` raises.
-            None => true,
+            None => Hit::Raise,
             Some(e) => target_matches(&e, name),
         };
     }
@@ -420,7 +457,7 @@ fn target_matches(t: &Node<'_>, name: &[u8]) -> bool {
         || t.as_call_target_node().is_some()
         || t.as_index_target_node().is_some()
     {
-        return false;
+        return Hit::No;
     }
     let n = if let Some(x) = t.as_local_variable_target_node() {
         Some(x.name().as_slice())
@@ -437,10 +474,10 @@ fn target_matches(t: &Node<'_>, name: &[u8]) -> bool {
     } else {
         None
     };
-    n == Some(name)
+    if n == Some(name) { Hit::Yes } else { Hit::No }
 }
 
-fn multi_target_matches(m: &MultiTargetNode<'_>, name: &[u8]) -> bool {
+fn multi_target_matches(m: &MultiTargetNode<'_>, name: &[u8]) -> Hit {
     targets_match(m.lefts(), m.rest(), m.rights(), name)
 }
 
@@ -992,5 +1029,54 @@ mod tests {
         ));
         assert!(!same("a = 1\n", "a = 2\n"));
         assert!(!same("a.b\n", "a&.b\n"));
+    }
+
+    /// (candidate starts, raising call starts) for `src`.
+    fn candidates(src: &str) -> (Vec<usize>, Vec<usize>) {
+        let result = ruby_prism::parse(src.as_bytes());
+        assert!(result.errors().next().is_none(), "syntax error in {src:?}");
+        let index = crate::source::LineIndex::new(src.as_bytes());
+        let cfg = super::Configured {
+            allowed_methods: vec![],
+            patterns: vec![],
+            safe: true,
+            parser: P34,
+        };
+        let comment_lines = std::collections::HashSet::new();
+        let mut f = super::Finder {
+            cfg: &cfg,
+            index: &index,
+            comment_lines: &comment_lines,
+            stack: vec![],
+            items: vec![],
+            errors: vec![],
+        };
+        ruby_prism::Visit::visit(&mut f, &result.node());
+        (f.items.iter().map(|i| i.begin).collect(), f.errors)
+    }
+
+    /// `variable_in_mass_assignment?` raises on an anonymous splat it
+    /// reaches before a match (`any?` stops at the first one).
+    #[test]
+    fn anonymous_splat_in_masgn_raises() {
+        for (src, items, errors) in [
+            ("a, * = b()\n", vec![], vec![7]),
+            ("b, * = b()\n", vec![], vec![]),
+            ("*, b = b()\n", vec![], vec![7]),
+            ("x, (y, *) = b()\n", vec![], vec![12]),
+            ("(a, *), c = c()\n", vec![], vec![12]),
+            ("a, (*) = b()\n", vec![], vec![9]),
+            ("a[0], * = b()\n", vec![], vec![10]),
+            ("A::B, * = b()\n", vec![], vec![10]),
+            ("a, * = [b(), c()]\n", vec![], vec![8, 13]),
+            ("b = (a, * = b())\n", vec![], vec![12]),
+            ("a, * = (b = b())\n", vec![], vec![]),
+            ("a, * = x.b()\n", vec![10], vec![]),
+            ("a, * = Foo()\n", vec![], vec![]),
+            ("a, *b = c()\n", vec![9], vec![]),
+            ("a, = b()\n", vec![6], vec![]),
+        ] {
+            assert_eq!(candidates(src), (items, errors), "{src}");
+        }
     }
 }
