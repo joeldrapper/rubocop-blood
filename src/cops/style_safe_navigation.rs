@@ -1061,7 +1061,7 @@ impl<'a, 'pr> Cop<'a, '_, 'pr> {
         let (line, col) = self.file.source.line_index().line_col(self.t[node].start);
         self.file.cop_error(super::CopError {
             cop: COP_NAME,
-            line: Some(line as u64 + 1),
+            line: Some(line as u64),
             column: Some(col as u64),
             class: e.class.into(),
             message: e.message,
