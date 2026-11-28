@@ -918,11 +918,18 @@ fn segment_value(
                 i += source.char_len_at(src, i);
             }
             i = i.min(src.len());
-            let run = &src[start..i];
-            if unescaped.get(u..u + run.len())? != run {
+            // Prism's value (like Parser's buffer) has every CRLF as LF.
+            let raw = &src[start..i];
+            let mut run = Vec::with_capacity(raw.len());
+            for (k, &b) in raw.iter().enumerate() {
+                if !(b == b'\r' && raw.get(k + 1) == Some(&b'\n')) {
+                    run.push(b);
+                }
+            }
+            if unescaped.get(u..u + run.len())? != run.as_slice() {
                 return None;
             }
-            out.extend_from_slice(source.decode_bytes(run).as_bytes());
+            out.extend_from_slice(source.decode_bytes(&run).as_bytes());
             u += run.len();
             continue;
         }
