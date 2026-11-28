@@ -112,7 +112,7 @@ impl super::NativeCop for OutOfRangeRegexpRef {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
-            src: &file.source.raw,
+            source: file.source,
             static_begin: self.static_begin,
             valid_ref: Some(0),
             offenses: vec![],
@@ -241,17 +241,24 @@ fn is_str(node: &Node<'_>) -> bool {
 }
 
 struct Walker<'s> {
-    src: &'s [u8],
+    /// Regexp text is taken as Parser's buffer holds it (re-encoded to UTF-8).
+    source: &'s crate::source::SourceFile,
     static_begin: bool,
     valid_ref: Option<u32>,
     offenses: Vec<Offense>,
 }
 
 impl Walker<'_> {
+    fn buffer(&self, b: usize, e: usize) -> String {
+        let mut out = Vec::new();
+        self.source.buffer_bytes(b, e, &mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     /// `check_regexp`: the count it assigns, or `None` for interpolation.
     fn check_regexp(&mut self, lit: &RegexpLit<'_>) -> Option<u32> {
         let source = match lit.content {
-            Some((b, e)) => String::from_utf8_lossy(&self.src[b..e]).into_owned(),
+            Some((b, e)) => self.buffer(b, e),
             None => {
                 let mut s = String::new();
                 for p in &lit.parts {
@@ -262,9 +269,7 @@ impl Walker<'_> {
                         Some(v) => v.variable().location(),
                         None => p.location(),
                     };
-                    s.push_str(&String::from_utf8_lossy(
-                        &self.src[l.start() as usize..l.end() as usize],
-                    ));
+                    s.push_str(&self.buffer(l.start() as usize, l.end() as usize));
                 }
                 s
             }
@@ -351,7 +356,7 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             && node.call_operator_loc().is_none()
             && node
                 .receiver()
-                .is_some_and(|r| static_regexp(&r, self.src, self.static_begin))
+                .is_some_and(|r| static_regexp(&r, &self.source.raw, self.static_begin))
         {
             // match_with_lvasgn
             self.check_node(&node.receiver().unwrap());

@@ -70,17 +70,27 @@ impl super::NativeCop for MixedRegexpCaptureTypes {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
+        let mut w = Walker {
+            source: file.source,
+            offenses: vec![],
+        };
         w.visit(&file.parse.node());
         w.offenses
     }
 }
 
-struct Walker {
+struct Walker<'s> {
+    /// Text is taken as Parser's buffer holds it (re-encoded to UTF-8).
+    source: &'s crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
 
-impl Walker {
+impl Walker<'_> {
+    fn buffer(&self, loc: &Location<'_>, out: &mut Vec<u8>) {
+        self.source
+            .buffer_bytes(loc.start() as usize, loc.end() as usize, out);
+    }
+
     /// `on_regexp` for a regexp whose text (interpolations blanked) is
     /// `text` and whose closing delimiter plus flags is `closing`.
     fn check(&mut self, loc: &Location<'_>, text: &[u8], closing: &[u8]) {
@@ -110,32 +120,28 @@ impl Walker {
         let mut text = Vec::new();
         for part in parts {
             if let Some(v) = part.as_embedded_variable_node() {
-                text.extend_from_slice(v.variable().location().as_slice());
+                self.buffer(&v.variable().location(), &mut text);
             } else if part.as_embedded_statements_node().is_some() {
                 return;
             } else {
-                text.extend_from_slice(part.location().as_slice());
+                self.buffer(&part.location(), &mut text);
             }
         }
         self.check(loc, &text, closing);
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
+impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        self.check(
-            &node.location(),
-            node.content_loc().as_slice(),
-            node.closing_loc().as_slice(),
-        );
+        let mut text = Vec::new();
+        self.buffer(&node.content_loc(), &mut text);
+        self.check(&node.location(), &text, node.closing_loc().as_slice());
     }
 
     fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        self.check(
-            &node.location(),
-            node.content_loc().as_slice(),
-            node.closing_loc().as_slice(),
-        );
+        let mut text = Vec::new();
+        self.buffer(&node.content_loc(), &mut text);
+        self.check(&node.location(), &text, node.closing_loc().as_slice());
     }
 
     fn visit_interpolated_regular_expression_node(
