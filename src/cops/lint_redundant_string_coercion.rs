@@ -72,13 +72,17 @@ impl super::NativeCop for RedundantStringCoercion {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
+        let mut w = Walker {
+            source: file.source,
+            offenses: vec![],
+        };
         w.visit(&file.parse.node());
         w.offenses
     }
 }
 
-struct Walker {
+struct Walker<'a> {
+    source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -88,7 +92,7 @@ fn to_s_without_args(call: &CallNode<'_>) -> bool {
     call.name().as_slice() == b"to_s" && call.arguments().is_none() && call.block().is_none()
 }
 
-impl Walker {
+impl Walker<'_> {
     fn register_offense(&mut self, call: &CallNode<'_>, context: &str) {
         let Some(selector) = call.message_loc() else {
             return;
@@ -108,7 +112,14 @@ impl Walker {
             MSG_SELF
         };
         let replacement = match &receiver {
-            Some(r) => r.location().as_slice().to_vec(),
+            // `receiver.source`: Parser's buffer (UTF-8, CRLF as LF).
+            Some(r) => {
+                let l = r.location();
+                self.source
+                    .text(l.start() as usize, l.end() as usize)
+                    .into_owned()
+                    .into_bytes()
+            }
             None => b"self".to_vec(),
         };
         let loc = call.location();
@@ -158,7 +169,7 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
+impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
         self.on_interpolation(node);
         ruby_prism::visit_embedded_statements_node(self, node);
