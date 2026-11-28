@@ -1004,7 +1004,50 @@ impl<'pr> Checker<'_, '_, 'pr> {
                     .is_some_and(|a| a.arguments().iter().any(|x| x.location().start() == start));
             return is_child && send(&call, n - 2);
         }
-        false
+        // Parser keeps a `send` for the receiver and index arguments of
+        // `a.b += 1`, `a[i] ||= 1`, `a.b, c = ...` and the like (Prism's
+        // `Call*Write`, `Index*Write` and `*Target` nodes); the assigned
+        // value is not a child of that `send`.
+        let start = me.location().start();
+        let is = |r: Option<Node<'_>>| r.is_some_and(|r| r.location().start() == start);
+        let arg = |a: Option<ruby_prism::ArgumentsNode<'_>>| {
+            a.is_some_and(|a| a.arguments().iter().any(|x| x.location().start() == start))
+        };
+        match parent {
+            Node::CallOperatorWriteNode { .. } => {
+                let w = parent.as_call_operator_write_node().unwrap();
+                !w.is_safe_navigation() && is(w.receiver())
+            }
+            Node::CallOrWriteNode { .. } => {
+                let w = parent.as_call_or_write_node().unwrap();
+                !w.is_safe_navigation() && is(w.receiver())
+            }
+            Node::CallAndWriteNode { .. } => {
+                let w = parent.as_call_and_write_node().unwrap();
+                !w.is_safe_navigation() && is(w.receiver())
+            }
+            Node::CallTargetNode { .. } => {
+                let w = parent.as_call_target_node().unwrap();
+                !w.is_safe_navigation() && is(Some(w.receiver()))
+            }
+            Node::IndexOperatorWriteNode { .. } => {
+                let w = parent.as_index_operator_write_node().unwrap();
+                !w.is_safe_navigation() && (is(w.receiver()) || arg(w.arguments()))
+            }
+            Node::IndexOrWriteNode { .. } => {
+                let w = parent.as_index_or_write_node().unwrap();
+                !w.is_safe_navigation() && (is(w.receiver()) || arg(w.arguments()))
+            }
+            Node::IndexAndWriteNode { .. } => {
+                let w = parent.as_index_and_write_node().unwrap();
+                !w.is_safe_navigation() && (is(w.receiver()) || arg(w.arguments()))
+            }
+            Node::IndexTargetNode { .. } => {
+                let w = parent.as_index_target_node().unwrap();
+                !w.is_safe_navigation() && (is(Some(w.receiver())) || arg(w.arguments()))
+            }
+            _ => false,
+        }
     }
 }
 
