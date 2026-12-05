@@ -377,7 +377,7 @@ Default-enabled first, then by cost.
             corrector block), as upstream |
 | Lint/ScriptPermission | true | safe | 82 | 0.02% | verified | Verified: spec corpus, 5 real repos (own and default config), 
             CRLF/BOM/lone-CR shebangs, symlinks, owner/group/other bits as root and non-root. 
-            No options. Autocorrect (chmod +x) stays in the bridge. |
+            No options. Autocorrect (chmod +x) is native. |
 | Style/ModuleFunction | true | unsafe | 82 | 0.02% | ported | zero diffs: spec corpus, real-world corpus (all three styles), adversarial inputs, autocorrect -a/-A |
 | Style/MixinUsage | true |  | 77 | 0.01% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (scope through begin/kwbegin/if/unless/elsif/ternary/def, rescue/ensure, defs, param defaults, blocks, interpolation, block-pass, non-ASCII constants, CRLF, endless def); no options |
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | verified | AllowedMethods, InferNonNilReceiver on/off, AdditionalNilMethods, Ruby 3.4 `it`, -a/-A |
