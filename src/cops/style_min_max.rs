@@ -37,9 +37,9 @@ pub const COP_NAME: &str = "Style/MinMax";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Verified,
+    status: super::Status::Ported,
     native: Some(&MinMax),
-    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7 (parser_whitequark) and 3.4, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, rescue lists, literal-block receivers incl. _1/it/params/whitespace, complex `1i == 1.0i`, whitequark `- 1` folding at any depth incl. across comments, heredoc bodies and with __LINE__; one reparse per file)",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7 (parser_whitequark) and 3.4, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, rescue lists, literal-block receivers incl. _1/it/params/whitespace, complex `1i == 1.0i`, whitequark `- 1` folding at any depth incl. across comments, heredoc bodies and with __LINE__; one reparse per file); left Ported only for a parser_whitequark bug: with signs split by comments across nested heredocs (`[x(<<~S, - # c` + an interpolated signed array + `S` + `  1).min, ...]`) Parser drops the first array element, so upstream misses offenses native reports",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -353,12 +353,13 @@ fn heredoc_bodies(root: &Node<'_>, src: &[u8]) -> Vec<(usize, usize)> {
 /// Matches the [`Folded`] candidates (once per file): the source is
 /// rewritten with each of their signs moved onto its literal and parsed
 /// again, so Prism reads the signed literals as whitequark does, and each
-/// candidate's elements are matched in that parse. The rewrite keeps every
-/// offset outside the sign-to-literal gaps: a gap `-G1` becomes `G'-1`, the
-/// gap shifted left by one byte with heredoc bodies kept and everything else
-/// (spaces, comments, line breaks) blanked, so the expression stays on one
-/// logical line. `ParserEq` reads the rewritten text with the gaps' line
-/// breaks back in place, for `__LINE__`.
+/// candidate's elements are matched in that parse. A gap `-G1` becomes
+/// `G'-1`: the gap shifted left by one byte, keeping the heredoc bodies that
+/// start in it (pending bodies, interpolations and all) and blanking its own
+/// trivia (spaces, comments, line breaks), so the expression stays on one
+/// logical line. Every byte's move is tracked, so nodes are found and mapped
+/// back by where their bytes went. `ParserEq` reads the rewritten text with
+/// the gaps' line breaks back in place, for `__LINE__`.
 fn resolve_folded(
     root: &Node<'_>,
     eq: &ParserEq<'_>,
@@ -372,40 +373,49 @@ fn resolve_folded(
         .collect();
     signs.sort_unstable();
     signs.dedup();
-    let mut kept = vec![false; raw.len()];
-    for (b, e) in heredoc_bodies(root, raw) {
-        kept[b..e].fill(true);
-    }
+    let mut bodies = heredoc_bodies(root, raw);
+    bodies.sort_unstable();
     let mut parsed = raw.to_vec();
     let mut text = raw.to_vec();
-    // Last sign first: one inside an earlier sign's gap (in a heredoc
-    // body's interpolation) is moved before that gap shifts it.
+    // `origin[i]`: the source offset of the byte now at `i`.
+    let mut origin: Vec<usize> = (0..raw.len()).collect();
+    // Last sign first: one inside an earlier sign's gap (in the
+    // interpolation of a body that gap keeps) is moved before that gap
+    // shifts it.
     for &(sign, lit) in signs.iter().rev() {
+        // The bodies starting in this gap (they also end in it, before the
+        // literal).
+        let from = bodies.partition_point(|&(b, _)| b <= sign);
+        let to = bodies.partition_point(|&(b, _)| b < lit);
+        let kept = &bodies[from..to];
+        let sign_origin = origin[sign];
         for i in sign + 1..lit {
-            let keep = kept[i];
+            let keep = kept.iter().any(|&(b, e)| (b..e).contains(&i));
             parsed[i - 1] = if keep { parsed[i] } else { b' ' };
             text[i - 1] = if keep || raw[i] == b'\n' {
                 text[i]
             } else {
                 b' '
             };
+            origin[i - 1] = origin[i];
         }
         parsed[lit - 1] = raw[sign];
         text[lit - 1] = raw[sign];
+        origin[lit - 1] = sign_origin;
+    }
+    let mut moved_to = vec![0; raw.len()];
+    for (i, &o) in origin.iter().enumerate() {
+        moved_to[o] = i;
     }
     let result = ruby_prism::parse(&parsed);
     let new_root = result.node();
     let eq = ParserEq { src: &text, ..*eq };
-    // An element moved right at most by its own leading sign.
+    // An element starts where its first byte went (a leading sign: onto its
+    // literal) and ends after its last byte.
     let target = |(start, end): (usize, usize)| {
-        let hi = signs
-            .binary_search_by_key(&start, |&(sign, _)| sign)
-            .map_or(start, |i| signs[i].1 - 1);
-        (start, hi, end)
+        let s = moved_to[start];
+        (s, s, moved_to[end - 1] + 1)
     };
-    // Where each moved sign landed.
-    let moved_from: std::collections::HashMap<usize, usize> =
-        signs.iter().map(|&(sign, lit)| (lit - 1, sign)).collect();
     let targets: Vec<_> = folded
         .iter()
         .flat_map(|f| [target(f.min), target(f.max)])
@@ -421,15 +431,16 @@ fn resolve_folded(
         if !eq.equal(&a, &b) {
             continue;
         }
-        // Back to the source: a receiver starting at a moved sign starts
-        // where the sign was written.
+        // Back to the source (a receiver starting at a moved sign starts
+        // where the sign was written).
         let loc = a.location();
-        let start = loc.start() as usize;
-        let begin = moved_from.get(&start).copied().unwrap_or(start);
         found[f.slot] = Some(Match {
             begin: f.begin,
             end: f.end,
-            receiver: (begin, loc.end() as usize),
+            receiver: (
+                origin[loc.start() as usize],
+                origin[loc.end() as usize - 1] + 1,
+            ),
         });
     }
 }
@@ -609,6 +620,25 @@ mod tests {
         let src = "[x(<<~S, - # c\n  #{__LINE__}\nS\n  1).min, x(\"#{2}\\n\", -1).max]\n\
                    [- 1.foo.min, -1.foo.max]\n";
         assert_eq!(run(src).len(), 2);
+    }
+
+    #[test]
+    fn whitequark_sign_in_heredoc_interpolation() {
+        // The inner gap's trivia is blanked though it lies in a body.
+        let src = "[x(<<~S).min, x(<<~T).max]\n#{return - # c\n1}\nS\n#{return -1}\nT\n";
+        assert_eq!(
+            run(src)[0].1,
+            "Use `x(<<~S).minmax` instead of `[x(<<~S).min, x(<<~T).max]`."
+        );
+        // An inner candidate in a body an outer gap shifts.
+        let src = "[x(<<~S, - # c\n#{[- 1.min, -1.max]}\nS\n  1).min, y.max]\n";
+        let offs = run(src);
+        assert_eq!(offs.len(), 1);
+        assert_eq!(offs[0].0, "[- 1.min, -1.max]");
+        assert_eq!(
+            offs[0].1,
+            "Use `- 1.minmax` instead of `[- 1.min, -1.max]`."
+        );
     }
 
     /// Elements that cannot be `min`/`max` sends never reach the reparse.
