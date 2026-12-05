@@ -85,7 +85,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 5
+  PROTOCOL_VERSION = 6
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -469,6 +469,11 @@ module RuboCopNativeWorker
       unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'),
                                                       header['autocorrect'], stdin: header['stdin'] == true)
       { 'ok' => true, 'unknown' => unknown, 't' => { 'cops_us' => RuboCopNativeWorker.now_us - t0 } }
+    rescue StandardError, SyntaxError, LoadError => e
+      # A cop that rejects its configuration (`RuboCop::ValidationError`
+      # from `Base#initialize`) raises where upstream builds its team, which
+      # no one rescues before `CLI#run`: the run ends.
+      { 'ok' => false, 'crash' => true, 'rubocop_error' => e.is_a?(RuboCop::Error), 'error' => crash_data(e) }
     end
 
     def config_entry(header)

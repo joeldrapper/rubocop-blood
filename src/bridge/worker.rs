@@ -283,7 +283,9 @@ impl Worker {
         if stdin {
             header["stdin"] = json!(true);
         }
-        self.request_ok("cops", header, None)
+        // An `"ok": false` response may be a crash, which the caller
+        // reports as upstream's `CLI#run` does.
+        self.request("cops", header, None)
     }
 
     pub fn shutdown(mut self) {

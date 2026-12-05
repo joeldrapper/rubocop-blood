@@ -793,9 +793,13 @@ fn pass(
         if let Some(crash) = result.crash {
             // An exception upstream's Commissioner does not rescue: it ends
             // upstream's run (`CLI#run` prints it and exits 2).
-            rep.fatal = Some(Fatal {
-                message: crash,
-                red: false,
+            rep.fatal = Some(if result.crash_rubocop_error {
+                Fatal::error(crash)
+            } else {
+                Fatal {
+                    message: crash,
+                    red: false,
+                }
             });
             return None;
         }
