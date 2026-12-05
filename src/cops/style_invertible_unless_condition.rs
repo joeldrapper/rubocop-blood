@@ -82,6 +82,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
             inverse,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             pre33: config.target_ruby_version() < 3.3,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -96,6 +97,8 @@ struct Configured {
     safe: bool,
     /// Parser `@parser.version < 33` (static-regexp rule).
     pre33: bool,
+    /// `ParserEngine: parser_whitequark` (non-ASCII constant names).
+    whitequark: bool,
 }
 
 impl super::ConfiguredCop for Configured {
@@ -202,13 +205,14 @@ fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
 }
 
 /// The name of a Parser `const` node, if `node` is one.
-fn parser_const_name<'a>(node: &Node<'a>) -> Option<&'a [u8]> {
+fn parser_const_name<'a>(node: &Node<'a>, whitequark: bool) -> Option<&'a [u8]> {
     let name = match node.as_constant_read_node() {
         Some(c) => c.name().as_slice(),
         None => node.as_constant_path_node()?.name()?.as_slice(),
     };
-    // Parser lexes a name starting with a non-ASCII letter as a method call.
-    name.first().is_some_and(|b| b.is_ascii()).then_some(name)
+    // The Parser gem lexes a name starting with a non-ASCII letter as a
+    // method call; Prism (`parser_prism`) keeps it a constant.
+    (!whitequark || name.first().is_some_and(|b| b.is_ascii())).then_some(name)
 }
 
 /// An upstream exception raised in `invertible?`: `(class, message)`.
@@ -260,7 +264,7 @@ impl Checker<'_, '_> {
                 "undefined method `const_type?' for nil",
             ));
         };
-        let Some(name) = parser_const_name(&arg) else {
+        let Some(name) = parser_const_name(&arg, self.cfg.whitequark) else {
             return Ok(false);
         };
         let name = String::from_utf8_lossy(name);
@@ -422,5 +426,18 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
     fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         self.on_unless(node);
         ruby_prism::visit_unless_node(self, node);
+    }
+
+    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
+        // A guard is Parser's `unless_guard`, not an `if` node.
+        let pattern = node.pattern();
+        if let Some(guard) = pattern.as_unless_node() {
+            ruby_prism::visit_unless_node(self, &guard);
+        } else {
+            self.visit(&pattern);
+        }
+        if let Some(s) = node.statements() {
+            self.visit_statements_node(&s);
+        }
     }
 }
