@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 8 | 0 | 39 | 347 | 394 |
-| pending | 2 | 0 | 24 | 137 | 163 |
+| pending | 1 | 0 | 24 | 138 | 163 |
 | false | 0 | 0 | 4 | 52 | 56 |
 
 ## All cops
@@ -447,7 +447,7 @@ Default-enabled first, then by cost.
 | Lint/LambdaWithoutLiteralBlock | pending | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 real repos (own and default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus. No options. |
 | Lint/LiteralAssignmentInCondition | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src/default repos (also with an Enabled: true config), and stress cases (multi-line strings/heredocs as dstr, `- 1` under parser_whitequark, kwsplat hashes, in-guards, while_post, block/def/lambda bodies, send/super == body quirk). No options; no autocorrect. |
 | Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (15 offenses), 30 edge-case files (BOM, CRLF, binary, shebang, Emacs/Vim, `=begin`, `__END__`; 41 offenses) at Ruby 2.7 and 3.4, src+default rails/mastodon/discourse/sinatra/rubocop-rspec (0 offenses); autocorrect -a/-A on rails/mastodon/discourse, specs -A (18 files corrected) and the edge files -A (35 corrected). No config options. |
-| Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (14), 5 repos src/default (24), rubocop spec suite -A, edge set at TargetRubyVersion 2.7/3.4 (POSIX classes, \p{}, escaped bounds, nested sets, && intersections, #{}/#@var interpolation quirks, /x /i /e /s /n flags, unicode, CRLF, binary, Shift_JIS/EUC-JP/Windows-31J/ISO-8859-1/5/15 sources, string ranges with non-letters, flip-flops, patterns); uses the shared regexp_tree emulation |
 | Lint/NameTypo | pending |  | 0 | 0.00% | verified | index-only upstream: without a project index it never reports, so natively it reports nothing; zero diffs on the spec corpus, 10 real-world runs and CheckConstants/CheckMethods/AllowedNames variants; UseProjectIndex goes to the bridge |
 | Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect |
 | Lint/NonAtomicFileOperation | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), extra fixtures at Ruby 2.7 and 3.4 (modifier/elsif/unless-else/heredoc/comment/disable cases, ClobberingError, CRLF, ISO-8859-1 and Shift_JIS), difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus; argument equality via util::ParserEq |

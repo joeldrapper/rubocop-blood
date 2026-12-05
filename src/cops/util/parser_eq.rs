@@ -164,6 +164,55 @@ impl ParserEq<'_> {
         }
     }
 
+    /// The single child of a `kwbegin` with rescue/ensure:
+    /// `(ensure (rescue body resbody... else) ensure_body)`.
+    fn kwbegin_body(&self, n: &ruby_prism::BeginNode<'_>, out: &mut Vec<u8>) {
+        let ensure = n.ensure_clause();
+        if ensure.is_some() {
+            open(out, b"ensure ");
+        }
+        if let Some(r) = n.rescue_clause() {
+            open(out, b"rescue");
+            self.body(out, n.statements());
+            let mut clause = Some(r);
+            while let Some(c) = clause {
+                out.push(b' ');
+                open(out, b"resbody");
+                let exceptions = c.exceptions();
+                if exceptions.is_empty() {
+                    out.extend_from_slice(b" nil");
+                } else {
+                    out.push(b' ');
+                    open(out, b"array");
+                    for e in &exceptions {
+                        self.opt(out, Some(e));
+                    }
+                    out.push(b')');
+                }
+                match c.reference() {
+                    Some(r) => bytes(out, r.location().as_slice()),
+                    None => out.extend_from_slice(b" nil"),
+                }
+                self.body(out, c.statements());
+                out.push(b')');
+                clause = c.subsequent();
+            }
+            match n.else_clause() {
+                Some(e) => self.body(out, e.statements()),
+                None => out.extend_from_slice(b" nil"),
+            }
+            out.push(b')');
+        } else {
+            let mut body = vec![];
+            self.body(&mut body, n.statements());
+            out.extend_from_slice(body.strip_prefix(b" ").unwrap_or(&body));
+        }
+        if let Some(e) = ensure {
+            self.body(out, e.statements());
+            out.push(b')');
+        }
+    }
+
     /// A branch body: `nil` when empty, the statement when single, else a
     /// `begin` of them.
     fn body(&self, out: &mut Vec<u8>, stmts: Option<ruby_prism::StatementsNode<'_>>) {
@@ -401,11 +450,16 @@ impl ParserEq<'_> {
                 }
             }
         } else if let Some(n) = node.as_begin_node().filter(|n| {
-            n.rescue_clause().is_none() && n.else_clause().is_none() && n.ensure_clause().is_none()
+            n.begin_keyword_loc().is_some()
+                && (n.else_clause().is_none() || n.rescue_clause().is_some())
         }) {
-            // `begin ... end` without rescue/ensure: `(kwbegin stmt...)`.
+            // `begin ... end`: `(kwbegin stmt...)`, its body wrapped in
+            // `(rescue ...)` and `(ensure ...)` as Parser does.
             open(out, b"kwbegin");
-            if let Some(st) = n.statements() {
+            if n.rescue_clause().is_some() || n.ensure_clause().is_some() {
+                out.push(b' ');
+                self.kwbegin_body(&n, out);
+            } else if let Some(st) = n.statements() {
                 for c in &st.body() {
                     self.opt(out, Some(c));
                 }
@@ -1795,8 +1849,10 @@ mod tests {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
+                it_blocks: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
+                it_blocks: false,
             };
             String::from_utf8(eq.sexp(&node)).unwrap()
         };
