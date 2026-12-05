@@ -48,9 +48,9 @@ pub struct Settings {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DefEndAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses)",
+    notes: "Verified 0 diffs: spec corpus (10 offenses), corpus src+default own config (0), corpus src under start_of_line, def (23), Prism 3.4 start_of_line, Prism 3.4 def+tabs+extended SupportedStyles+Severity (23); adversarial (modifier chains, csend/receiver, endless, line continuation, blocks/_1/it, heredocs, directives, CRLF, BOM, multibyte, binary, tabs; Ruby 2.7/3.3/3.4/4.0); -a/-A identical on spec corpus, adversarial, discourse and rails. Bridge: EnforcedStyleAlignWith not in SupportedStylesAlignWith (upstream raises).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
