@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 137 | 238 | 394 |
+| true | 19 | 0 | 136 | 239 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -248,7 +248,7 @@ Default-enabled first, then by cost.
 | Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | ported | zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus |
 | Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/RescueStandardError | true | safe | 145 | 0.03% | ported | zero diffs: spec corpus (both styles), real-world corpus, both styles and Preview on corpus copies and adversarial inputs |
-| Style/RedundantConditional | true | safe | 144 | 0.03% | ported | zero diffs: spec corpus, real-world corpus (default and own config), IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses) |
+| Style/RedundantConditional | true | safe | 144 | 0.03% | verified | zero diffs: spec corpus (8 offenses), real-world corpus own and default config, IndentationWidth / Layout/IndentationWidth Width variants and TargetRubyVersion 3.4 (edge fixtures incl. elsif, unless, ternary, csend, block-pass), ISO-8859-1 and Shift_JIS LF/CRLF -A byte-identical, autocorrect -a/-A on rails/mastodon/discourse and rubocop spec suite (53 offenses, 53 corrected) |
 | Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | verified | 0 diffs incl. -a/-A corrections: spec corpus (28), 10 repo dirs (648), each Allow* option alone, all together and non-boolean truthy values on 2 repos + edge files; edge cases (shebangs and shebang continuations incl. after a disabled offense, config.ru #\, Gemfile vs Gemfile.rb/gems.rb/.gemspec, #: #[..] #| #$ #* #- #-- #++ #=, =begin, heredocs, __END__, CRLF, BOM, Latin-1, multibyte, tabs, \v/\f, it) |
 | Style/YodaCondition | true | unsafe | 143 | 0.03% | verified | 0 diffs (offenses, -a, -A): spec corpus (all 4 styles), full corpus, default repos under each non-default style, edge file (heredoc, CRLF, multibyte, &., numblock/itblock, block pass) under all styles at 2.7/3.4 and parser_prism |
 | Style/Sample | true | safe | 141 | 0.03% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (op-assign sends, block-pass, literal blocks, `- 1` under both parser engines, `__LINE__`, bignums, CRLF); autocorrect -a/-A 0 diffs |
