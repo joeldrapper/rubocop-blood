@@ -35,9 +35,9 @@ pub enum EnforcedStyle {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&PercentQLiterals),
-    notes: "zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (both styles, escapes, interpolation, implicit concatenation, CRLF, Shift_JIS, binary, both parser engines, `#@1` before Ruby 2.7); an unknown EnforcedStyle goes to the bridge",
+    notes: "verified 2026-12-05: 0 diffs on copdiff (spec corpus + default/* + src/*, 115 offenses), repo difftest (113), spec-suite difftest (38), -a/-A on repos and mini corpus, and 162 adversarial runs (both styles + invalid, every delimiter, escapes, `#{}` in %q, multi-line, heredocs, interpolation, CRLF, Shift_JIS, binary, Ruby 2.7/3.4, Prism; offenses and -a/-A output); an unknown EnforcedStyle goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

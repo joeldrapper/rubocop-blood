@@ -32,9 +32,9 @@ const FORBIDDEN_MSG: &str = "Do not use `module_function` or `extend self`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ModuleFunction),
-    notes: "zero diffs: spec corpus, real-world corpus (all three styles), adversarial inputs, autocorrect -a/-A",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, all 3 EnforcedStyles + TargetRubyVersion 2.7/3.4 + Preview on 4 repos, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., _1/it); autocorrect -a/-A on spec+rails/mastodon/sinatra+edge in every style",
 };
 
 pub struct ModuleFunction;

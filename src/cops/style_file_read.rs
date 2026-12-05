@@ -22,14 +22,15 @@
 use crate::config::{Config, CopConfig};
 use crate::cops::util::{BlockKind, block_kind, is_global_const, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{BlockNode, CallNode, Location, Node, Visit};
 
 pub const COP_NAME: &str = "Style/FileRead";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FileRead),
-    notes: "zero diffs: spec corpus, src + default corpus (--only), adversarial set; autocorrect a/A by hand",
+    notes: "no options; zero diffs: spec corpus, default + src copdiff, repos, rubocop spec suite; edge set (&., numblock/itblock, heredoc/escaped modes, op-assign, CRLF, ISO-8859-1/Shift_JIS); native autocorrect a/A 0 diffs (repos + mini corpus)",
 };
 
 pub struct FileRead;
@@ -58,12 +59,12 @@ pub struct Cfg;
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), &file.source.raw)
+        check(&file.parse.node(), file.source)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
+pub fn check(root: &Node<'_>, src: &SourceFile) -> Vec<Offense> {
     let mut v = Checker {
         src,
         offenses: Vec::new(),
@@ -73,7 +74,7 @@ pub fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
 }
 
 struct Checker<'s> {
-    src: &'s [u8],
+    src: &'s SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -207,12 +208,16 @@ impl Checker<'_> {
         let Some(selector) = open.message_loc() else {
             return;
         };
-        let fname = loc_src(self.src, &fo.filename.location());
-        let replacement = format!("{method}({fname})");
+        // The filename as Parser's buffer holds it (UTF-8, LF line ends).
+        let loc = fo.filename.location();
+        let mut replacement = format!("{method}(").into_bytes();
+        self.src
+            .buffer_bytes(loc.start() as usize, loc.end() as usize, &mut replacement);
+        replacement.push(b')');
         let edit = Edit {
             begin: selector.start() as usize,
             end,
-            replacement: replacement.into_bytes(),
+            replacement,
             replacement_json: None,
         };
         self.offenses.push(offense(
@@ -281,10 +286,6 @@ fn send_end(call: &CallNode<'_>) -> usize {
         .map_or(call.location().end() as usize, |l| l.end() as usize)
 }
 
-fn loc_src(src: &[u8], loc: &Location<'_>) -> String {
-    String::from_utf8_lossy(&src[loc.start() as usize..loc.end() as usize]).into_owned()
-}
-
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         self.on_call(node);
@@ -332,7 +333,8 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node(), src.as_bytes())
+        let sf = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        check(&result.node(), &sf)
             .into_iter()
             .map(|o| {
                 let mut out = src.as_bytes().to_vec();

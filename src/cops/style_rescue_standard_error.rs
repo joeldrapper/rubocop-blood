@@ -29,9 +29,9 @@ const MSG_EXPLICIT: &str = "Avoid rescuing without specifying an error class.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RescueStandardError),
-    notes: "zero diffs: spec corpus (both styles), real-world corpus, both styles and Preview on corpus copies and adversarial inputs",
+    notes: "0 diffs: spec corpus; src+default repos; EnforcedStyle implicit, Preview, TargetRubyVersion 3.4 (both styles) on default repos; ISO-8859-1/Shift_JIS LF/CRLF fixtures (offenses and -A output); difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus",
 };
 
 pub struct RescueStandardError;

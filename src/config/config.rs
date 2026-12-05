@@ -922,6 +922,7 @@ fn fingerprint(v: &Value, h: &mut impl std::hash::Hasher) {
         Value::Nil => {}
         Value::Bool(b) => b.hash(h),
         Value::Int(i) => i.hash(h),
+        Value::BigInt(s) => s.hash(h),
         Value::Float(f) => f.to_bits().hash(h),
         Value::Str(s) | Value::Sym(s) => s.hash(h),
         Value::Regexp(r) => {

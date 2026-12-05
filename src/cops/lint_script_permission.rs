@@ -21,17 +21,15 @@
 //!
 //! Autocorrect: upstream's corrector block calls `FileUtils.chmod('+x')`
 //! and leaves the corrector empty, so the offense's status is
-//! `:unsupported` (never correctable). That side effect is not reproduced
-//! natively: autocorrecting runs keep the cop in the bridge, whose worker
-//! runs upstream's block on the real file.
+//! `:unsupported` (never correctable). The offense carries that side
+//! effect ([`Effect::ChmodPlusX`]); the runner performs it when the cop
+//! corrects and no directive disables the offense.
 //!
-//! Not reproduced: `--stdin` (upstream skips the cop). A native cop is not
-//! told the run reads stdin; the bridge worker isn't either, so both stat
-//! the file at the given path.
+//! `--stdin`: upstream skips the cop ([`super::FileContext::stdin`]).
 
 use super::util::offense;
 use crate::config::{Config, CopConfig};
-use crate::offense::{Offense, Severity};
+use crate::offense::{Effect, Offense, Severity};
 
 pub const COP_NAME: &str = "Lint/ScriptPermission";
 
@@ -40,7 +38,7 @@ pub const COP: super::Cop = super::Cop {
     native: Some(&ScriptPermission),
     notes: "Verified: spec corpus, 5 real repos (own and default config), \
             CRLF/BOM/lone-CR shebangs, symlinks, owner/group/other bits as root and non-root. \
-            No options. Autocorrect (chmod +x) stays in the bridge.",
+            No options. Autocorrect (chmod +x) is native.",
 };
 
 pub struct ScriptPermission;
@@ -58,6 +56,10 @@ impl super::NativeCop for ScriptPermission {
         _config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -81,7 +83,9 @@ impl super::ConfiguredCop for Cfg {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let message = format!("Script file {basename} doesn't have execute permission.");
-        vec![offense(COP_NAME, Severity::Warning, message, 0, end, None)]
+        let mut o = offense(COP_NAME, Severity::Warning, message, 0, end, None);
+        o.effect = Some(Effect::ChmodPlusX);
+        vec![o]
     }
 }
 

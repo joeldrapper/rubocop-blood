@@ -31,8 +31,8 @@ use ruby_prism::{Location, Node, Visit};
 pub const COP_NAME: &str = "Style/SignalException";
 pub const COP: super::Cop = super::Cop {
     native: Some(&SignalException),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus (all 3 EnforcedStyles), 10 real-world runs, scratch configs (only_raise/only_fail/semantic incl. nested rescue/else/ensure, rescue modifiers, Kernel op-assigns, csend, def fail, CRLF); autocorrect a/A 0 diffs on repos, A on specs (a on specs: rn OOM-killed in shared cgroup, 0 correction diffs before the kill)",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff spec dirs + 10 repo runs (137), difftest repos (113) + full spec suite (82); repos with only_fail (8050) / semantic (7254) / semantic+parser_prism 3.4; edge file (all 3 styles x whitequark 2.7/3.4, prism 3.4; nested rescue/else/ensure, modifiers, numblock/itblock, heredoc, CRLF, multibyte, &., Kernel op-assigns, def fail) incl. -a/-A, Safe/SafeAutoCorrect/AutoCorrect false; autocorrect a/A 0 diffs on repos and mini spec corpus",
 };
 
 const FAIL_MSG: &str = "Use `fail` instead of `raise` to signal exceptions.";

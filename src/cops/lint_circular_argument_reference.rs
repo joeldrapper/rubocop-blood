@@ -26,9 +26,9 @@ use ruby_prism::{Node, OptionalKeywordParameterNode, OptionalParameterNode, Visi
 pub const COP_NAME: &str = "Lint/CircularArgumentReference";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CircularArgumentReference),
-    notes: "",
+    notes: "No options, no autocorrect. 0 diffs: spec corpus (7), 10 real-repo runs (src+default, 0 offenses), adversarial edge cases at TargetRubyVersion 3.4/3.3/2.6 (163: lvasgn chains, parens, kwoptarg, lambda/block/define_method params, nested defs and lambdas, op-asgn, rescue modifier, heredoc, defined?, mlhs).",
 };
 
 pub struct CircularArgumentReference;

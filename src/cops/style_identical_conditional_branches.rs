@@ -70,6 +70,10 @@ impl super::NativeCop for IdenticalConditionalBranches {
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {
@@ -97,6 +101,7 @@ impl super::ConfiguredCop for Configured {
                 src: &file.source.raw,
                 file_path: Some(path),
                 fold_signed_numeric: true,
+                legacy_static_regexp: false,
                 stale_heredoc_hash: true,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             }),
@@ -1767,8 +1772,14 @@ enum Pos {
 struct NilError(&'static str);
 
 impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
+    /// `Range#source` as Parser's buffer holds it (transcoded from the
+    /// magic-comment encoding, CRLF as LF, a binary file's raw bytes): for
+    /// insertions, and for comparisons, where a lossy decoding would make
+    /// different non-UTF-8 bytes equal.
     fn text(&self, b: usize, e: usize) -> Vec<u8> {
-        self.file.source.text(b, e).into_owned().into_bytes()
+        let mut out = vec![];
+        self.file.source.buffer_bytes(b, e, &mut out);
+        out
     }
 
     fn node_text(&self, n: &Node<'_>) -> Vec<u8> {
@@ -1776,17 +1787,22 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
         self.text(b, e)
     }
 
-    /// `Range#source` as Parser's buffer holds it, for insertions.
-    fn buffer(&self, b: usize, e: usize) -> Vec<u8> {
-        let mut out = vec![];
-        self.file.source.buffer_bytes(b, e, &mut out);
-        out
-    }
-
     /// `node_parts[0].to_s` of an assignment: a variable's name (`Symbol`),
     /// "" for `nil` (`X = v`), else the node's S-expression (`(mlhs ...)`,
     /// `(lvasgn :x)` of `x += v`, `(const nil :A)` of `A::B = v`, ...).
     fn node_parts0(&self, head: &Node<'pr>) -> Vec<u8> {
+        // A variable's name as the buffer holds it (Parser's `Symbol` is
+        // transcoded like the source it is compared with), not Prism's raw
+        // name bytes.
+        let name_loc = head
+            .as_local_variable_write_node()
+            .map(|w| w.name_loc())
+            .or_else(|| head.as_instance_variable_write_node().map(|w| w.name_loc()))
+            .or_else(|| head.as_class_variable_write_node().map(|w| w.name_loc()))
+            .or_else(|| head.as_global_variable_write_node().map(|w| w.name_loc()));
+        if let Some(l) = name_loc {
+            return self.text(l.start() as usize, l.end() as usize);
+        }
         let parser_eq::Val::Node(mut p) = parser_eq::lower(&self.eq, head) else {
             return vec![];
         };
@@ -2201,11 +2217,11 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
                 if pos == Pos::After {
                     let mut text = b"\n".to_vec();
                     text.extend_from_slice(ind.as_bytes());
-                    text.extend(self.buffer(p.range.0, nb));
-                    text.extend(self.buffer(eb, ee));
+                    text.extend(self.text(p.range.0, nb));
+                    text.extend(self.text(eb, ee));
                     c.remove(p.range.0, nb).is_ok() && c.insert_after(nb, ne, text).is_ok()
                 } else {
-                    let mut text = self.buffer(eb, ee);
+                    let mut text = self.text(eb, ee);
                     text.push(b'\n');
                     text.extend_from_slice(ind.as_bytes());
                     c.insert_before(p.range.0, p.range.1, text).is_ok()
@@ -2216,10 +2232,10 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
                 if pos == Pos::After {
                     let mut text = b"\n".to_vec();
                     text.extend_from_slice(ind.as_bytes());
-                    text.extend(self.buffer(eb, ee));
+                    text.extend(self.text(eb, ee));
                     c.insert_after(nb, ne, text).is_ok()
                 } else {
-                    let mut text = self.buffer(eb, ee);
+                    let mut text = self.text(eb, ee);
                     text.push(b'\n');
                     text.extend_from_slice(ind.as_bytes());
                     c.insert_before(nb, ne, text).is_ok()
