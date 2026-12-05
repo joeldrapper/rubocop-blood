@@ -43,7 +43,7 @@ pub struct FirstArrayElementIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&FirstArrayElementIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g19, 33 offenses), 10 edge configs (1276 offenses, -a/-A identical) and all 10 corpus variants (358 offenses, -a/-A 0 correction diffs)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g19, 33 offenses), 10 edge configs (1276 offenses, -a/-A identical) and all 10 corpus variants (358 offenses, -a/-A 0 correction diffs); cargo test and clippy clean",
 };
 
 #[derive(Debug)]
