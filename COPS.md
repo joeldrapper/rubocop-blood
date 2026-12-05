@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 37 | 0 | 188 | 169 | 394 |
-| pending | 50 | 0 | 59 | 54 | 163 |
+| pending | 47 | 0 | 59 | 57 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -792,9 +792,13 @@ Default-enabled first, then by cost.
 | Style/MapIntoArray | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, tap/asgn paths, return value use, CRLF, multibyte, numbered/it blocks, PreferredMethods), -a/-A by hand |
 | Style/MapJoin | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/MapToHash | pending | unsafe | 0 | 0.00% | verified | 0 diffs: copdiff, repo and spec-suite difftests, -a/-A on repos and mini corpus; edge cases (mlhs unwrap, op-assign, ::, CRLF, line breaks) checked. |
-| Style/MapToSet | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | bridge |  |
+| Style/MapToSet | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (default and enabled config), edge cases (&., numbered/it blocks, block-pass, op-assign, multiline, CRLF, comments); -a/-A autocorrect. No options. |
+| Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | verified | no own options; 0 diffs: spec corpus (14), 5 repos default (13), src repos with 
+            AutoCorrect false/Severity/parser_prism/TargetRubyVersion 2.7+3.4 variants, edge 
+            files (CRLF, BOM, ISO-8859-1, heredocs, elsif, unless, nested); autocorrect -a/-A 
+            on spec corpus, rails, mastodon, sinatra, edge files and config variants |
+| Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (default and own config), edge cases (argument-send double offense, 
+            forwarded `*`/`...`, block-pass, kwargs, blocks, `&.`, CRLF, BOM, multibyte, heredoc); -a/-A autocorrect. No options. |
 | Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus src+default (cop forced on, Enabled: true, TargetRubyVersion 3.4; no real-corpus offenses), edge fixtures (guards, endless ranges in array/hash/paren/pin/alternation patterns, heredoc bodies, ISO-8859-1/Shift_JIS LF+CRLF); autocorrect -a/-A and spec -A |
 | Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, rubocop spec suite, scratch cases (unless/ternary/then/`;`, begin unwrapping, block-pass, CRLF, directives, nested corrections); upstream's NoMethodError (`a.!=` without args) and ClobberingError (`if !x then else b end`) reproduced as cop errors |
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (with --only) |
