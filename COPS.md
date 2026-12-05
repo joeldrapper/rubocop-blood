@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 61 | 0 | 188 | 145 | 394 |
-| pending | 114 | 0 | 29 | 20 | 163 |
+| pending | 113 | 0 | 29 | 21 | 163 |
 | false | 26 | 0 | 13 | 17 | 56 |
 
 ## All cops
@@ -645,7 +645,7 @@ Default-enabled first, then by cost.
 | Style/ArrayIntersectWithSingleElement | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/BitwisePredicate | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
-| Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF) |
 | Style/CombinableDefined | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ComparableBetween | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
 | Style/ComparableClamp | pending | safe | 0 | 0.00% | bridge |  |
