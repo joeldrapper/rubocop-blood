@@ -33,8 +33,8 @@ const MSG: &str = "Redundant line continuation.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantLineContinuation),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus (36 offenses), 10 real-world runs (60), stress (default repos and synthesized corpora, Ruby 2.7/3.3/3.4, parser_whitequark, ~19k offenses); ReparsedEquivalence emulated on Prism trees (mixins::reparsed_equivalence, ignore_layout)",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A: spec corpus, default+src repos (96 offenses), rubocop spec suite (50), ~160 hand-written edge cases (operators, chains, heredocs, comments, `__END__`, CRLF, ISO-8859-1/Shift_JIS, whitespace lines before leading dots) at Ruby 2.7/3.0/3.1/3.3 (both engines)/3.4/4.0; ReparsedEquivalence emulated on Prism trees (mixins::reparsed_equivalence, ignore_layout, Parser's leading-dot lookahead under parser_whitequark)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
