@@ -65,6 +65,7 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },

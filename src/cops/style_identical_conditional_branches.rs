@@ -97,6 +97,7 @@ impl super::ConfiguredCop for Configured {
                 src: &file.source.raw,
                 file_path: Some(path),
                 fold_signed_numeric: true,
+                legacy_static_regexp: false,
                 stale_heredoc_hash: true,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             }),

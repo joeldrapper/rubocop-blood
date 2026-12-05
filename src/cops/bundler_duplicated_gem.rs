@@ -96,6 +96,7 @@ impl super::ConfiguredCop for Cfg {
             src,
             file_path: Some(path),
             fold_signed_numeric: whitequark,
+            legacy_static_regexp: false,
             stale_heredoc_hash: whitequark,
             transcoded,
         };

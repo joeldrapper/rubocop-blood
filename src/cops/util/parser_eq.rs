@@ -35,6 +35,10 @@ pub struct ParserEq<'a> {
     /// parser_whitequark lexes `- 1` as one literal (Prism's translation
     /// keeps the `-@` send).
     pub fold_signed_numeric: bool,
+    /// The Parser gem below Ruby 3.3 folds an interpolation of plain strings
+    /// (`/#{"a"}/`) into a static regexp, so infix `=~` on it is a
+    /// `match_with_lvasgn` (parser_whitequark and target < 3.3).
+    pub legacy_static_regexp: bool,
     pub stale_heredoc_hash: bool,
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
@@ -52,6 +56,7 @@ pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
         src,
         file_path: None,
         fold_signed_numeric: false,
+        legacy_static_regexp: false,
         stale_heredoc_hash: false,
         transcoded: false,
     }
@@ -64,6 +69,7 @@ pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
         src,
         file_path: None,
         fold_signed_numeric: false,
+        legacy_static_regexp: false,
         stale_heredoc_hash: false,
         transcoded: false,
     }
@@ -595,8 +601,7 @@ impl ParserEq<'_> {
 
     /// Parser's `static_regexp_node` receiver of an infix `=~`, which makes
     /// it a `match_with_lvasgn`. An interpolation of plain strings counts
-    /// only for the Parser gem below 3.3; `fold_signed_numeric` (set under
-    /// parser_whitequark) stands in for that.
+    /// only for the Parser gem below 3.3 (`legacy_static_regexp`).
     fn match_with_lvasgn(&self, call: &ruby_prism::CallNode<'_>) -> bool {
         if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
             return false;
@@ -604,7 +609,7 @@ impl ParserEq<'_> {
         match call.receiver() {
             Some(r) if r.as_regular_expression_node().is_some() => true,
             Some(r) => {
-                self.fold_signed_numeric
+                self.legacy_static_regexp
                     && r.as_interpolated_regular_expression_node()
                         .is_some_and(|re| {
                             re.parts().iter().all(|p| {
