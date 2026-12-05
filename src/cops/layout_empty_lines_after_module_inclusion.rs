@@ -14,9 +14,10 @@
 //!   `rescue`, `ensure`, `and` or `or`): an offense unless it is missing or
 //!   an inclusion `send`, looking through a modifier `if`/`unless`/`while`/
 //!   `until`. [`Walker::role`] rebuilds the Parser parent and its next child
-//!   from Prism. Two shapes raise upstream and are reproduced as errors: a
-//!   lone top-level statement (`nil.type?`) and the receiver of a `csend`,
-//!   whose right sibling is the method name (`Symbol#send_type?`).
+//!   from Prism (a superclass's sibling is the class body). Shapes that
+//!   raise upstream are reproduced as errors: a lone top-level statement
+//!   (`nil.type?`), and a call followed by a name (`Symbol#send_type?`): the
+//!   receiver of a `csend` or `defs`, the scope of a `const` or `casgn`.
 //! * The correction inserts `"\n"` after the last line, or after the enable
 //!   directive comment on the line after it.
 
@@ -33,7 +34,7 @@ use super::util::{column, has_parser_args, line_end_of, line0, literal_block, se
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAfterModuleInclusion),
     status: super::Status::Verified,
-    notes: "0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 26 edge-case files (73; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's two `NoMethodError`s)",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 41 edge-case files (83; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's `NoMethodError`s)",
 };
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAfterModuleInclusion";
@@ -152,6 +153,16 @@ fn body_next<'pr>(stmts: Option<StatementsNode<'pr>>) -> Next<'pr> {
         0 => Next::Nil,
         1 => body.iter().next().map_or(Next::Nil, Next::Node),
         _ => Next::NonSend,
+    }
+}
+
+/// The Parser body of a `class`/`sclass` as a sibling: a Prism
+/// `BeginNode` body (with `rescue`/`ensure`) is a Parser `rescue`/`ensure`.
+fn class_body_next(body: Option<Node<'_>>) -> Next<'_> {
+    match body {
+        None => Next::Nil,
+        Some(Node::StatementsNode { .. }) => body_next(body.and_then(|b| b.as_statements_node())),
+        Some(_) => Next::NonSend,
     }
 }
 
@@ -294,6 +305,13 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 )) => next_in(a.as_arguments_node()?.arguments().iter(), node, Next::Nil),
                 _ => return None,
             },
+            // `def (expr).name`: Parser drops the parentheses, so the call
+            // is the `defs` receiver, whose sibling is the method name.
+            Frame::Node(parens @ Node::ParenthesesNode { .. })
+                if def_receiver(grand).is_some_and(|r| same(&r, parens)) =>
+            {
+                Next::Symbol
+            }
             Frame::Node(p) => self.direct_child_next(p, node)?,
             Frame::Transparent => return None,
         }))
@@ -405,6 +423,58 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 }
                 Next::NonSend
             }
+            // `(class name superclass body)`, `(sclass expr body)`: the
+            // superclass's (expression's) sibling is the Parser body.
+            Node::ClassNode { .. } => {
+                let c = p.as_class_node()?;
+                if !is(c.superclass()) {
+                    return Some(Next::Nil);
+                }
+                class_body_next(c.body())
+            }
+            Node::SingletonClassNode { .. } => {
+                let s = p.as_singleton_class_node()?;
+                if !is(Some(s.expression())) {
+                    return Some(Next::Nil);
+                }
+                class_body_next(s.body())
+            }
+            // `(const scope :name)`, `(casgn scope :name ...)`,
+            // `(defs recv :name ...)`: the sibling is the name, a Symbol.
+            Node::ConstantPathNode { .. } => {
+                if !is(p.as_constant_path_node()?.parent()) {
+                    return Some(Next::Nil);
+                }
+                Next::Symbol
+            }
+            Node::ConstantPathTargetNode { .. } => {
+                if !is(p.as_constant_path_target_node()?.parent()) {
+                    return Some(Next::Nil);
+                }
+                Next::Symbol
+            }
+            // `X::Y = ...`, `X::Y ||= ...` etc.: the Prism visitor walks
+            // the `ConstantPathNode` target without a frame, so the call is
+            // its scope (`(casgn scope :name ...)`) or the assigned value.
+            Node::ConstantPathWriteNode { .. } => {
+                const_target_next(is(p.as_constant_path_write_node()?.target().parent()))
+            }
+            Node::ConstantPathOperatorWriteNode { .. } => const_target_next(is(p
+                .as_constant_path_operator_write_node()?
+                .target()
+                .parent())),
+            Node::ConstantPathOrWriteNode { .. } => {
+                const_target_next(is(p.as_constant_path_or_write_node()?.target().parent()))
+            }
+            Node::ConstantPathAndWriteNode { .. } => {
+                const_target_next(is(p.as_constant_path_and_write_node()?.target().parent()))
+            }
+            Node::DefNode { .. } => {
+                if !is(p.as_def_node()?.receiver()) {
+                    return Some(Next::Nil);
+                }
+                Next::Symbol
+            }
             // An array element, or an `if`/`and`/`or`/`rescue` child, or
             // the last child of everything else.
             _ => Next::Nil,
@@ -509,6 +579,20 @@ fn receiver_next<'pr>(is_receiver: bool, safe_nav: bool) -> Option<Next<'pr>> {
         (true, false) => None,
         (true, true) => Some(Next::Symbol),
     }
+}
+
+/// The receiver of a `def` frame (`def recv.name`).
+fn def_receiver<'pr>(frame: Option<&Frame<'pr>>) -> Option<Node<'pr>> {
+    match frame? {
+        Frame::Node(d) => d.as_def_node()?.receiver(),
+        _ => None,
+    }
+}
+
+/// The sibling of a call in a constant-path assignment: the constant's
+/// name (a Symbol) when the call is its scope, else none (the value).
+fn const_target_next<'pr>(is_scope: bool) -> Next<'pr> {
+    if is_scope { Next::Symbol } else { Next::Nil }
 }
 
 /// `allowed_method?`: looking through a modifier `if`/`unless`/`while`/
