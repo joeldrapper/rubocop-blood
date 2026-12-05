@@ -47,9 +47,9 @@ pub const COP_NAME: &str = "Layout/ElseAlignment";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ElseAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses)",
+    notes: "Verified 0 diffs on 1.92.3: spec corpus (23), corpus own config (271), stress configs on src/* for Layout/EndAlignment EnforcedStyleAlignWith keyword/variable/start_of_line, IndentationStyle tabs (uncorrectable), Severity+AutoCorrect, Prism 3.4 (keyword and variable); adversarial (CRLF, BOM, binary, heredocs, &., _1/it blocks, directives, rescue/else parents, recv.(def) NoMethodError) at 2.7/3.1/3.3/3.4-prism; -a/-A identical. Only a non-string EnforcedStyleAlignWith goes to the bridge.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
