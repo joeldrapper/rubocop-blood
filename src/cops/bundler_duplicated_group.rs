@@ -125,6 +125,7 @@ impl super::ConfiguredCop for Cfg {
             fold_signed: file.config.parser_engine() == "parser_whitequark",
             sources: vec![],
             groups: vec![],
+            scan: std::cell::OnceCell::new(),
         };
         w.visit(&file.parse.node());
 
@@ -167,11 +168,33 @@ struct Walker<'a, 'f> {
     /// Keys of the enclosing `source`/`git`/`platforms`/`path` blocks.
     sources: Vec<Vec<u8>>,
     groups: Vec<Group>,
+    /// The source for byte scans (newlines, backslashes, indentation),
+    /// with multibyte characters' bytes masked so that a Shift_JIS trail
+    /// byte `0x5C` is not read as a backslash. Built on first use.
+    scan: std::cell::OnceCell<Vec<u8>>,
 }
 
 const SOURCE_BLOCK_NAMES: [&[u8]; 4] = [b"source", b"git", b"platforms", b"path"];
 
 impl Walker<'_, '_> {
+    /// [`Walker::scan`]: the raw source, or for a multibyte encoding a
+    /// copy with each multibyte character's bytes as `0x80`.
+    fn scan(&self) -> &[u8] {
+        self.scan.get_or_init(|| {
+            let src = self.file.source;
+            let mut out = src.raw.to_vec();
+            let mut i = 0;
+            while i < out.len() {
+                let len = src.char_len_at(&src.raw, i);
+                if len > 1 {
+                    out[i..i + len].fill(0x80);
+                }
+                i += len;
+            }
+            out
+        })
+    }
+
     fn src(&self, node: &Node<'_>) -> &[u8] {
         let l = node.location();
         &self.file.source.raw[l.start() as usize..l.end() as usize]
@@ -263,26 +286,25 @@ impl Walker<'_, '_> {
         &self,
         open: &[u8],
         body: (usize, usize),
+        interpolations: &[(usize, usize)],
         chunk: (usize, usize),
-        forced_utf8: bool,
     ) -> Vec<u8> {
-        let raw = &self.file.source.raw[..];
+        let raw = self.scan();
         let squiggly = open.starts_with(b"<<~");
         let mut segments = vec![];
         for (b, e) in continued_segments(raw, chunk.0, chunk.1) {
-            let Some(v) = unescape_heredoc(&raw[b..e]) else {
-                return [&b"\0"[..], &crlf_to_lf(&raw[chunk.0..chunk.1])].concat();
+            let Some(v) = unescape_heredoc(&self.text(b, e)) else {
+                return [&b"\0"[..], &crlf_to_lf(&self.text(chunk.0, chunk.1))].concat();
             };
             segments.push(v);
         }
         let v = match squiggly
-            .then(|| dedent_level(raw, body.0, body.1))
+            .then(|| dedent_level(raw, body.0, body.1, interpolations))
             .flatten()
         {
             Some(level) => dedent(&segments.join(&b"\\\n"[..]), level),
             None => segments.concat(),
         };
-        let v = utf8_bytes(self.file.source, &v, forced_utf8);
         format!("(str {})", ruby_inspect(&v)).into_bytes()
     }
 
@@ -296,21 +318,112 @@ impl Walker<'_, '_> {
         end: usize,
         open: &[u8],
         close: &[u8],
-        forced_utf8: bool,
     ) -> Option<Vec<u8>> {
-        let raw = &self.file.source.raw;
-        let (s, e) = *line_chunks(raw, begin, end, true).first()?;
+        let (s, e) = *line_chunks(self.scan(), begin, end, true).first()?;
         // Parsed even without escapes: the value has Parser's CRLF to LF.
-        let mut lit = open.to_vec();
-        lit.extend_from_slice(&raw[s..e]);
-        lit.extend_from_slice(close);
-        let v = match literal_value(&lit) {
-            Some(v) => v,
+        let text = self.text(s, e);
+        let lit = [open, &text, close].concat();
+        match literal_value(&lit) {
+            Some(v) => Some(v),
             // Without escapes the line is its value (a lone `(` in `%x(`).
-            None if !raw[s..e].contains(&b'\\') => crlf_to_lf(&raw[s..e]),
-            None => return None,
+            None if !text.contains(&b'\\') => Some(crlf_to_lf(&text)),
+            None => None,
+        }
+    }
+
+    /// Whether Parser reads this source transcoded to UTF-8 (neither UTF-8
+    /// nor binary): a literal non-ASCII character changes bytes, a byte
+    /// from an escape does not.
+    fn transcoded(&self) -> bool {
+        let enc = self.file.source.encoding();
+        !enc.is_binary() && !enc.name.eq_ignore_ascii_case("UTF-8")
+    }
+
+    /// Source `begin..end` as Parser's UTF-8 buffer holds it (CRLF kept).
+    fn text(&self, begin: usize, end: usize) -> Vec<u8> {
+        let raw = &self.file.source.raw[begin..end];
+        if self.transcoded() && !raw.is_ascii() {
+            return self.file.source.decode_bytes(raw).into_owned().into_bytes();
+        }
+        raw.to_vec()
+    }
+
+    /// A literal's Parser value: Prism's `unescaped` unless the source is
+    /// transcoded and it is not ASCII, then the value of the literal's
+    /// source as Parser's buffer holds it, re-parsed alone (`snippet`).
+    fn literal(
+        &self,
+        unescaped: &[u8],
+        snippet: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        if !self.transcoded() || unescaped.is_ascii() {
+            return Some(unescaped.to_vec());
+        }
+        literal_value(&snippet()?)
+    }
+
+    /// For a `<<~` heredoc with interpolation in a transcoded source, with a
+    /// non-ASCII string part: its string parts' values, from the heredoc's
+    /// source as Parser's buffer holds it, re-parsed alone (Prism dedents
+    /// as Parser does). `None` when not needed (Prism's values are
+    /// Parser's) or when the re-read does not line up.
+    fn squiggly_parts(&self, n: &ruby_prism::InterpolatedStringNode<'_>) -> Option<Vec<Vec<u8>>> {
+        let open = n.opening_loc()?;
+        if !open.as_slice().starts_with(b"<<~")
+            || !self.transcoded()
+            || n.parts()
+                .iter()
+                .all(|p| p.as_string_node().is_none_or(|s| s.unescaped().is_ascii()))
+        {
+            return None;
+        }
+        let raw = self.scan();
+        let first = n.parts().iter().next()?.location().start() as usize;
+        let body = raw[..first]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        let close = n.closing_loc()?;
+        let (cs, ce) = (close.start() as usize, close.end() as usize);
+        let lit = [
+            self.text(open.start() as usize, open.end() as usize),
+            b"\n".to_vec(),
+            self.text(body, cs),
+            self.text(cs, ce),
+        ]
+        .concat();
+        let parsed = ruby_prism::parse(&lit);
+        if parsed.errors().count() > 0 {
+            return None;
+        }
+        let stmts = parsed.node().as_program_node()?.statements();
+        let again = stmts.body().iter().next()?.as_interpolated_string_node()?;
+        let kinds = |l: ruby_prism::NodeList<'_>| -> Vec<bool> {
+            l.iter().map(|p| p.as_string_node().is_some()).collect()
         };
-        Some(utf8_bytes(self.file.source, &v, forced_utf8))
+        if kinds(again.parts()) != kinds(n.parts()) {
+            return None;
+        }
+        Some(
+            again
+                .parts()
+                .iter()
+                .filter_map(|p| p.as_string_node().map(|s| s.unescaped().to_vec()))
+                .collect(),
+        )
+    }
+
+    /// The source of a string literal (a heredoc's opening, body and
+    /// closing) as Parser's buffer holds it; `None` for a string part.
+    fn string_snippet(&self, n: &ruby_prism::StringNode<'_>) -> Option<Vec<u8>> {
+        let open = n.opening_loc()?;
+        if open.as_slice().starts_with(b"<<") {
+            let (c, close) = (n.content_loc(), n.closing_loc()?);
+            let at = |l: ruby_prism::Location<'_>| self.text(l.start() as usize, l.end() as usize);
+            return Some([at(open), b"\n".to_vec(), at(c), at(close)].concat());
+        }
+        let l = n.location();
+        Some(self.text(l.start() as usize, l.end() as usize))
     }
 
     /// `to_s` of an interpolated `xstr`'s first child: its first line's
@@ -325,7 +438,7 @@ impl Walker<'_, '_> {
     ) -> Option<Vec<u8>> {
         let fallback = |b: usize, e: usize| {
             let mut k = b"\0".to_vec();
-            k.extend_from_slice(&crlf_to_lf(&self.file.source.raw[b..e]));
+            k.extend_from_slice(&crlf_to_lf(&self.text(b, e)));
             Some(k)
         };
         let open = n.opening_loc().as_slice();
@@ -343,15 +456,20 @@ impl Walker<'_, '_> {
                 .iter()
                 .map_while(|p| p.as_string_node())
                 .collect();
-            if let Some(s) = strings.first() {
+            if !strings.is_empty() {
                 // Up to the interpolation: Prism's string parts can leave
                 // out the indentation before it.
                 let e = match parts_list.get(strings.len()) {
                     Some(p) => p.location().start() as usize,
                     None => body.1,
                 };
-                let (cb, ce) = *line_chunks(&self.file.source.raw, body.0, e, true).first()?;
-                let key = self.heredoc_first_str(open, body, (cb, ce), s.is_forced_utf8_encoding());
+                let (cb, ce) = *line_chunks(self.scan(), body.0, e, true).first()?;
+                let interpolations: Vec<(usize, usize)> = parts_list
+                    .iter()
+                    .filter(|p| p.as_string_node().is_none())
+                    .map(|p| (p.location().start() as usize, p.location().end() as usize))
+                    .collect();
+                let key = self.heredoc_first_str(open, body, &interpolations, (cb, ce));
                 // `<<~`: a string before an interpolation that dedents to
                 // nothing is dropped, and the interpolation comes first.
                 if key != b"(str \"\")" || ce < e || strings.len() == parts_list.len() {
@@ -366,14 +484,10 @@ impl Walker<'_, '_> {
         if let Some(s) = part.as_string_node() {
             let l = s.location();
             let (b, e) = (l.start() as usize, l.end() as usize);
-            let Some(line) = self.first_line_value(
-                b,
-                e,
-                n.opening_loc().as_slice(),
-                n.closing_loc().as_slice(),
-                s.is_forced_utf8_encoding(),
-            ) else {
-                let (cb, ce) = *line_chunks(&self.file.source.raw, b, e, true).first()?;
+            let Some(line) =
+                self.first_line_value(b, e, n.opening_loc().as_slice(), n.closing_loc().as_slice())
+            else {
+                let (cb, ce) = *line_chunks(self.scan(), b, e, true).first()?;
                 return fallback(cb, ce);
             };
             return Some(format!("(str {})", ruby_inspect(&line)).into_bytes());
@@ -415,7 +529,7 @@ impl Walker<'_, '_> {
 
     /// Whether literal content `begin..end` is one Parser string token.
     fn one_line(&self, begin: usize, end: usize, interpolating: bool) -> bool {
-        line_chunks(&self.file.source.raw, begin, end, interpolating).len() == 1
+        line_chunks(self.scan(), begin, end, interpolating).len() == 1
     }
 
     /// Parser's `(begin ...)` of statements, at `indent`.
@@ -618,7 +732,6 @@ impl Walker<'_, '_> {
             // more make a `dstr`.
             let c = n.content_loc();
             let interp = interpolating(n.opening_loc().map(|o| o.as_slice()));
-            let forced = n.is_forced_utf8_encoding();
             if !self.one_line(c.start() as usize, c.end() as usize, interp) {
                 // A `dstr` of each line's value, read by parsing the line
                 // alone in the literal's delimiters.
@@ -626,21 +739,21 @@ impl Walker<'_, '_> {
                 if open.as_slice().starts_with(b"<<") {
                     return None;
                 }
-                let raw = &self.file.source.raw;
                 let mut items = vec![];
-                for (b, e) in line_chunks(raw, c.start() as usize, c.end() as usize, interp) {
-                    let lit = [open.as_slice(), &raw[b..e], close.as_slice()].concat();
+                for (b, e) in line_chunks(self.scan(), c.start() as usize, c.end() as usize, interp)
+                {
+                    let text = self.text(b, e);
+                    let lit = [open.as_slice(), &text, close.as_slice()].concat();
                     let v = match literal_value(&lit) {
                         Some(v) => v,
-                        None if !raw[b..e].contains(&b'\\') => crlf_to_lf(&raw[b..e]),
+                        None if !text.contains(&b'\\') => crlf_to_lf(&text),
                         None => return None,
                     };
-                    let v = utf8_bytes(self.file.source, &v, forced);
                     items.push(Some(Ok(format!("{ind}  (str {})", str_inspect(&v)?))));
                 }
                 return with("dstr", items);
             }
-            let v = utf8_bytes(self.file.source, n.unescaped(), forced);
+            let v = self.literal(n.unescaped(), || self.string_snippet(&n))?;
             return atom("str", str_inspect(&v)?);
         }
         if let Some(n) = node.as_symbol_node() {
@@ -707,23 +820,58 @@ impl Walker<'_, '_> {
     /// `node.value.to_s` for nodes that respond to `value`.
     fn value(&self, node: &Node<'_>) -> Option<Vec<u8>> {
         // Values as Parser's UTF-8 buffer holds them.
+        let decoded = |v: &[u8], forced: bool| utf8_bytes(self.file.source, v, forced);
         if let Some(n) = node.as_string_node() {
-            return Some(utf8_bytes(
-                self.file.source,
-                n.unescaped(),
-                n.is_forced_utf8_encoding(),
-            ));
+            let forced = n.is_forced_utf8_encoding();
+            return Some(
+                self.literal(n.unescaped(), || self.string_snippet(&n))
+                    .unwrap_or_else(|| decoded(n.unescaped(), forced)),
+            );
         }
         if let Some(n) = node.as_symbol_node() {
-            return Some(utf8_bytes(
-                self.file.source,
-                n.unescaped(),
-                n.is_forced_utf8_encoding(),
-            ));
+            let l = n.location();
+            let snippet = || Some(self.text(l.start() as usize, l.end() as usize));
+            return Some(
+                self.literal(n.unescaped(), snippet)
+                    .unwrap_or_else(|| decoded(n.unescaped(), n.is_forced_utf8_encoding())),
+            );
         }
         if let Some(n) = node.as_interpolated_string_node() {
             let mut out = vec![];
+            let open = n.opening_loc().map(|o| o.as_slice());
+            let close = n.closing_loc().map(|o| o.as_slice());
+            let squiggly = self.squiggly_parts(&n);
+            let mut string_index = 0;
             for p in n.parts().iter() {
+                // A string part is re-read in the parent's delimiters (a
+                // heredoc's as a plain heredoc; a `<<~` heredoc's from the
+                // whole heredoc re-read, for the dedent).
+                if let Some(s) = p.as_string_node()
+                    && s.opening_loc().is_none()
+                {
+                    let l = s.location();
+                    let text = || self.text(l.start() as usize, l.end() as usize);
+                    string_index += 1;
+                    let v = match (open, close) {
+                        (Some(o), _) if o.starts_with(b"<<~") => squiggly
+                            .as_ref()
+                            .and_then(|values| values.get(string_index - 1).cloned()),
+                        (Some(o), _) if o.starts_with(b"<<") => {
+                            if self.transcoded() && !s.unescaped().is_ascii() {
+                                unescape_heredoc(&text())
+                            } else {
+                                Some(s.unescaped().to_vec())
+                            }
+                        }
+                        (Some(o), Some(c)) => {
+                            self.literal(s.unescaped(), || Some([o, &text(), c].concat()))
+                        }
+                        _ => None,
+                    };
+                    let forced = s.is_forced_utf8_encoding();
+                    out.extend_from_slice(&v.unwrap_or_else(|| decoded(s.unescaped(), forced)));
+                    continue;
+                }
                 match self.value(&p) {
                     Some(v) => out.extend_from_slice(&v),
                     None => {
@@ -742,15 +890,14 @@ impl Walker<'_, '_> {
                 if b == e {
                     return Some(vec![]);
                 }
-                let (cb, ce) = *line_chunks(&self.file.source.raw, b, e, true).first()?;
-                return Some(self.heredoc_first_str(
-                    open.as_slice(),
-                    (b, e),
-                    (cb, ce),
-                    n.is_forced_utf8_encoding(),
-                ));
+                let (cb, ce) = *line_chunks(self.scan(), b, e, true).first()?;
+                return Some(self.heredoc_first_str(open.as_slice(), (b, e), &[], (cb, ce)));
             }
-            let v = &utf8_bytes(self.file.source, n.unescaped(), n.is_forced_utf8_encoding())[..];
+            let l = n.location();
+            let snippet = || Some(self.text(l.start() as usize, l.end() as usize));
+            let v = &self
+                .literal(n.unescaped(), snippet)
+                .unwrap_or_else(|| decoded(n.unescaped(), n.is_forced_utf8_encoding()))[..];
             let single_line = !n.location().as_slice().contains(&b'\n');
             if v.is_empty() {
                 return Some(vec![]);
@@ -765,7 +912,6 @@ impl Walker<'_, '_> {
                 c.end() as usize,
                 open.as_slice(),
                 close.as_slice(),
-                n.is_forced_utf8_encoding(),
             )?;
             return Some(format!("(str {})", ruby_inspect(&line)).into_bytes());
         }
@@ -826,7 +972,7 @@ fn numeric(node: &Node<'_>, neg: bool) -> Option<String> {
     None
 }
 
-/// The value of a lone string or command literal's source; `None` if it
+/// The value of a lone string, symbol or command literal's source; `None` if it
 /// does not parse as one.
 fn literal_value(lit: &[u8]) -> Option<Vec<u8>> {
     let parsed = ruby_prism::parse(lit);
@@ -840,6 +986,9 @@ fn literal_value(lit: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     if let Some(x) = first.as_x_string_node() {
+        return Some(x.unescaped().to_vec());
+    }
+    if let Some(x) = first.as_symbol_node() {
         return Some(x.unescaped().to_vec());
     }
     Some(first.as_string_node()?.unescaped().to_vec())
@@ -920,12 +1069,24 @@ fn unescape_heredoc(text: &[u8]) -> Option<Vec<u8>> {
 /// Parser's `<<~` indentation level of a heredoc body (`infer_indent_level`
 /// on each line): the least indentation (a tab to the next multiple of 8)
 /// of a line with a non-blank character; a line after a line continuation
-/// is not measured. `None` without such a line.
-fn dedent_level(src: &[u8], begin: usize, end: usize) -> Option<usize> {
+/// or starting inside an interpolation (`begin..end` ranges of
+/// `interpolations`) is not measured. `None` without such a line.
+fn dedent_level(
+    src: &[u8],
+    begin: usize,
+    end: usize,
+    interpolations: &[(usize, usize)],
+) -> Option<usize> {
     let mut level: Option<usize> = None;
     let mut continued = false;
+    let mut line_start = begin;
     for line in src[begin..end].split_inclusive(|b| *b == b'\n') {
-        let measured = !continued;
+        let start = line_start;
+        line_start += line.len();
+        // A line that starts inside an interpolation is Ruby code, which
+        // the lexer does not measure.
+        let in_code = interpolations.iter().any(|&(b, e)| b < start && start < e);
+        let measured = !continued && !in_code;
         let mut text = line.strip_suffix(b"\n").unwrap_or(line);
         // Parser sees `\r\n` as `\n`.
         let eol = match text.strip_suffix(b"\r") {
@@ -1128,36 +1289,40 @@ fn sym_inspect(b: &[u8]) -> Option<String> {
     simple.then(|| format!(":{s}"))
 }
 
-/// `String#inspect` of a value whose characters [`ruby_inspect`] renders
-/// as Ruby does (valid UTF-8, non-ASCII only if alphanumeric).
+/// [`ruby_inspect`], as an `Option` for the renderer.
 fn str_inspect(v: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(v).ok()?;
-    s.chars()
-        .all(|c| c.is_ascii() || c.is_alphanumeric())
-        .then(|| ruby_inspect(v))
+    Some(ruby_inspect(v))
 }
 
-/// `String#inspect` of a UTF-8 string (printable characters as they are).
+/// `String#inspect`-style rendering of a value, losslessly: valid UTF-8
+/// characters as Ruby shows printable ones (other characters as they are,
+/// which only matters for equality), invalid bytes as `\xHH`. Distinct
+/// values never render alike.
 fn ruby_inspect(v: &[u8]) -> String {
-    let s = String::from_utf8_lossy(v);
     let mut out = String::from("\"");
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x0c' => out.push_str("\\f"),
-            '\x0b' => out.push_str("\\v"),
-            '\x08' => out.push_str("\\b"),
-            '\x07' => out.push_str("\\a"),
-            '\x1b' => out.push_str("\\e"),
-            '\x7f' => out.push_str("\\x7F"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
+    for chunk in v.utf8_chunks() {
+        let mut chars = chunk.valid().chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x0c' => out.push_str("\\f"),
+                '\x0b' => out.push_str("\\v"),
+                '\x08' => out.push_str("\\b"),
+                '\x07' => out.push_str("\\a"),
+                '\x1b' => out.push_str("\\e"),
+                '\x7f' => out.push_str("\\x7F"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        // A `#` before an invalid byte stays as it is, like Ruby's.
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02X}"));
         }
     }
     out.push('"');
