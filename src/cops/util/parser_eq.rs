@@ -819,6 +819,16 @@ impl ParserEq<'_> {
     /// spans source lines.
     fn string(&self, n: &StringNode<'_>, out: &mut Vec<u8>) {
         let opening = n.opening_loc().map(|l| l.as_slice());
+        // Parser builds an empty `%q()`/`%()`/`%Q()` (also `%Q(\` newline `)`)
+        // or heredoc as `(dstr)`. (A `"\` newline `"` is `(str "")` under
+        // parser_whitequark but `(dstr)` under Prism's translation; this
+        // keeps the former.)
+        if n.unescaped().is_empty()
+            && opening.is_some_and(|o| o.starts_with(b"%") || o.starts_with(b"<<"))
+        {
+            out.extend_from_slice(b"(dstr)");
+            return;
+        }
         let kind = match heredoc_kind(opening) {
             Some(b'~') => Lit::Squiggly,
             Some(_) if opening.is_some_and(|o| o.contains(&b'\'')) => Lit::Plain,

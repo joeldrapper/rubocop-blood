@@ -26,9 +26,14 @@ use ruby_prism::{DefNode, Node, Visit};
 pub const COP_NAME: &str = "Lint/DisjunctiveAssignmentInConstructor";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DisjunctiveAssignmentInConstructor),
-    notes: "",
+    notes: "0 diffs: spec corpus (2), 10 real-repo dirs own/default config (rails 4 each), \
+            edge files at TargetRubyVersion 2.7 and 3.4 (def self.initialize, rescue/ensure \
+            bodies, one-line/endless defs, parens/begin/nested parens, multiple and non-ivar \
+            ||=, modifiers, top-level/singleton-class/nested defs; 47 offenses, -A output \
+            identical); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec \
+            corpus; no options",
 };
 
 const MSG: &str = "Unnecessary disjunctive assignment. Use plain assignment.";

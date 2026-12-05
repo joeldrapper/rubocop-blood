@@ -53,10 +53,14 @@ const MSG: &str = "Interpolation in single quoted string detected. \
                    Use double quoted strings if you need interpolation.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&InterpolationCheck),
-    notes: "0 diffs: spec corpus, corpus (own/default config); the re-parse \
-            emulates Parser below Ruby 3.3 on Prism",
+    notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), \
+            edge cases (quotes, juxtaposed parts, heredocs, CRLF, \
+            version-gated syntax) on targets 2.7-3.4 (parser) and 3.4/4.0 \
+            (parser_prism, prism); autocorrect -a/-A on rails, mastodon, \
+            discourse and -A on the rubocop specs; the re-parse emulates \
+            Parser below Ruby 3.3 on Prism",
 };
 
 pub struct InterpolationCheck;

@@ -9,15 +9,22 @@
 //!
 //! Parser shapes over Prism:
 //!
-//! * `send` nodes: non-safe-navigation `CallNode`s (except the one inside a
-//!   `MatchWriteNode`, Parser's `match_with_lvasgn`), plus the sends Parser
+//! * `send` nodes: non-safe-navigation `CallNode`s, except Parser's
+//!   `match_with_lvasgn` (a `MatchWriteNode`'s call, and any binary `=~`
+//!   whose receiver is a static regexp: `Builder#static_regexp_node`, below
+//!   Ruby 3.3 also `/#{"a"}/`) and, under the Parser gem, a sign folded
+//!   into a numeric literal (`- 1` is an `int`); plus the sends Parser
 //!   builds for `a.b op= v` / `a[i] op= v` (`Call*WriteNode`,
 //!   `Index*WriteNode`: `b`, `[]`) and for multiple-assignment targets
-//!   (`CallTargetNode` `b=`, `IndexTargetNode` `[]=`).
+//!   (`CallTargetNode` `b=`, `IndexTargetNode` `[]=`), and the
+//!   `(send nil :lambda)` every engine builds for `->` (RuboCop leaves
+//!   `emit_lambda` off): `(block (send nil :lambda) args body)`, the send's
+//!   range being the `->`.
 //! * The chain walks receivers: a `send` gives its method name, a `const` its
 //!   `const_name` and stops, a block (`CallNode` with a literal block) or a
 //!   `csend` gives an empty name and goes on with the call's receiver,
-//!   anything else gives an empty name and stops.
+//!   anything else gives an empty name and stops. `not()` is
+//!   `(send (begin) :!)`: its empty `begin` receiver adds an empty segment.
 //! * `assumed_usage_context?` needs the Parser parent and ancestors: a call
 //!   is an ancestor of its receiver and arguments but not of its literal
 //!   block's body, and a literal block is an ancestor of the call's receiver
@@ -29,7 +36,7 @@
 //!   value is transparent; the implicit call's range ends before the `:`).
 //!   Parentheses and interpolation are Parser `begin`s, not the call.
 
-use super::util::{has_parser_args, literal_block, offense, send_range};
+use super::util::{has_parser_args, literal_block, offense, send_range, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -39,9 +46,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/Debugger";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Debugger),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 real-world runs, 6 option variants on default repos (DebuggerMethods custom hash group + scalar group, array incl. non-strings/operators, `=~`/`!`/`lambda`/`-@`; DebuggerRequires custom group and array; every default group disabled with nil), edge cases (Ruby 2.7, 3.3 parser_whitequark, 3.4 parser_prism and prism engines); no autocorrect",
 };
 
 pub struct Debugger;
@@ -51,6 +58,11 @@ pub struct Cfg {
     /// The last `.` segment of each method: a cheap filter on the name.
     last_names: HashSet<Vec<u8>>,
     requires: HashSet<Vec<u8>>,
+    /// The Parser gem: `- 1` is an `int`.
+    whitequark: bool,
+    /// Below Ruby 3.3, `static_regexp_node` also takes a `begin` holding
+    /// only static strings (`/#{"a"}/`).
+    static_begin: bool,
 }
 
 /// `cop_config.fetch(key, [])`, then the array, or the hash's values
@@ -96,7 +108,7 @@ impl super::NativeCop for Debugger {
     fn configure(
         &self,
         cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let methods = entries(cop_config, "DebuggerMethods")?;
         let last_names = methods
@@ -110,6 +122,8 @@ impl super::NativeCop for Debugger {
             methods,
             last_names,
             requires: entries(cop_config, "DebuggerRequires")?,
+            whitequark: config.parser_engine() == "parser_whitequark",
+            static_begin: config.target_ruby_version() < 3.3,
         }))
     }
 }
@@ -183,31 +197,94 @@ fn const_name(node: &Node<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A Parser `send`'s receiver.
+enum Recv<'pr> {
+    Node(Node<'pr>),
+    /// The empty `begin` of `not()`.
+    EmptyBegin,
+}
+
+/// The Parser receiver of a call named `name`.
+fn parser_receiver<'pr>(name: &[u8], receiver: Option<Node<'pr>>) -> Option<Recv<'pr>> {
+    match receiver {
+        Some(r) => Some(Recv::Node(r)),
+        None if name == b"!" => Some(Recv::EmptyBegin),
+        None => None,
+    }
+}
+
 /// One receiver's part of `chained_method_name`, and the next receiver.
-fn segment<'pr>(r: &Node<'pr>) -> (Vec<u8>, Option<Node<'pr>>) {
+fn segment<'pr>(r: &Node<'pr>, whitequark: bool) -> (Vec<u8>, Option<Recv<'pr>>) {
     match r.as_call_node() {
-        Some(c) if literal_block(&c).is_some() || c.is_safe_navigation() => (vec![], c.receiver()),
-        Some(c) => (c.name().as_slice().to_vec(), c.receiver()),
+        Some(c) if whitequark && signed_numeric(&c).is_some() => (vec![], None),
+        Some(c) if literal_block(&c).is_some() || c.is_safe_navigation() => {
+            (vec![], c.receiver().map(Recv::Node))
+        }
+        Some(c) => (
+            c.name().as_slice().to_vec(),
+            parser_receiver(c.name().as_slice(), c.receiver()),
+        ),
         None => (const_name(r).unwrap_or_default(), None),
     }
 }
 
 /// `chained_method_name`.
-fn chained_name(name: &[u8], receiver: Option<&Node<'_>>) -> Vec<u8> {
+fn chained_name(name: &[u8], receiver: Option<&Node<'_>>, whitequark: bool) -> Vec<u8> {
     let mut chain = name.to_vec();
-    let Some(first) = receiver else {
-        return chain;
+    let mut next = match receiver {
+        Some(r) => Some(segment(r, whitequark)),
+        None if name == b"!" => Some((vec![], None)),
+        None => None,
     };
-    let (mut seg, mut next) = segment(first);
-    loop {
+    while let Some((mut seg, n)) = next {
         seg.push(b'.');
         seg.extend_from_slice(&chain);
         chain = seg;
-        let Some(n) = next else {
-            return chain;
-        };
-        (seg, next) = segment(&n);
+        next = n.map(|r| match r {
+            Recv::Node(r) => segment(&r, whitequark),
+            Recv::EmptyBegin => (vec![], None),
+        });
     }
+    chain
+}
+
+/// `Builder#static_regexp_node`: whether `recv =~ arg` is a
+/// `match_with_lvasgn`.
+fn static_regexp(node: &Node<'_>, src: &[u8], static_begin: bool) -> bool {
+    if node.as_regular_expression_node().is_some() {
+        return true;
+    }
+    let Some(r) = node.as_interpolated_regular_expression_node() else {
+        return false;
+    };
+    r.parts().iter().all(|p| {
+        p.as_string_node().is_some()
+            || p.as_embedded_statements_node()
+                .is_some_and(|e| static_begin && static_body(e.statements(), src))
+    })
+}
+
+/// `Builder#static_string` on a `begin`'s children.
+fn static_body(body: Option<ruby_prism::StatementsNode<'_>>, src: &[u8]) -> bool {
+    body.is_none_or(|b| b.body().iter().all(|n| static_string(&n, src)))
+}
+
+fn static_string(node: &Node<'_>, src: &[u8]) -> bool {
+    if let Some(s) = node.as_string_node() {
+        // A string spanning lines is a `dstr` in Parser.
+        let l = s.location();
+        return !src[l.start() as usize..l.end() as usize].contains(&b'\n');
+    }
+    if let Some(p) = node.as_parentheses_node() {
+        return match p.body() {
+            None => true,
+            Some(b) => match b.as_statements_node() {
+                Some(s) => static_body(Some(s), src),
+                None => static_string(&b, src),
+            },
+        };
+    }
+    false
 }
 
 fn call_args<'pr>(
@@ -224,10 +301,11 @@ fn call_args<'pr>(
 impl Walker<'_> {
     fn check(&mut self, send: &Send<'_, '_>, parent: Parent) {
         let method = self.cfg.last_names.contains(send.name)
-            && self
-                .cfg
-                .methods
-                .contains(&chained_name(send.name, send.receiver.as_ref()));
+            && self.cfg.methods.contains(&chained_name(
+                send.name,
+                send.receiver.as_ref(),
+                self.cfg.whitequark,
+            ));
         let require = send.name == b"require"
             && send.args.len() == 1
             && send.args[0]
@@ -303,6 +381,27 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         let parent = self.cur_parent;
         let implicit = std::mem::take(&mut self.implicit);
+        if self.cfg.whitequark && signed_numeric(node).is_some() {
+            // An `int`/`float`/...: nothing below it is a `send`.
+            return;
+        }
+        if node.name().as_slice() == b"=~"
+            && node.call_operator_loc().is_none()
+            && node.block().is_none()
+            && node.arguments().is_some()
+            && node
+                .receiver()
+                .is_some_and(|r| static_regexp(&r, &self.src.raw, self.cfg.static_begin))
+        {
+            // `match_with_lvasgn`: its operands' parent, not a `send`.
+            if let Some(r) = node.receiver() {
+                self.visit_as(&r, Parent::Other);
+            }
+            for a in call_args(node.arguments(), None) {
+                self.visit_as(&a, Parent::Other);
+            }
+            return;
+        }
         let mut range = send_range(node);
         if implicit && let Some(m) = node.message_loc() {
             range.1 = m.end() as usize;
@@ -346,6 +445,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
 
     fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
         self.blocks += 1;
+        // `(block (send nil :lambda) ...)`: the send's parent is the block.
+        let op = node.operator_loc();
+        let send = Send {
+            name: b"lambda",
+            receiver: None,
+            args: vec![],
+            range: (op.start() as usize, op.end() as usize),
+        };
+        self.check(&send, Parent::Other);
         ruby_prism::visit_lambda_node(self, node);
         self.blocks -= 1;
     }
