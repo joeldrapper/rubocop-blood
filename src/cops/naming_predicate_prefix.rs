@@ -13,8 +13,15 @@
 //!   into `~`/`!`.
 //! * `(send nil? #method_definition_macro? (sym $_) ...)` = a CallNode with
 //!   no receiver whose first argument is a SymbolNode (Parser's `sym`; an
-//!   interpolated symbol is `dsym`, Prism's InterpolatedSymbolNode). The
-//!   symbol's value is Prism's `unescaped`, the offense its whole range.
+//!   interpolated symbol is `dsym`, Prism's InterpolatedSymbolNode, and so
+//!   is a quoted or `%s` symbol that is empty or spans lines: see
+//!   [`parser_dsym`]). A string argument is never a `sym`. The offense is the
+//!   symbol's whole range; its value is Prism's `unescaped`, read as Parser
+//!   reads it: in a transcoded (non-UTF-8, non-binary) file escapes keep
+//!   their bytes as UTF-8 while source characters are transcoded (see
+//!   [`Walker::symbol_value`]), and in a binary file a name is binary (so
+//!   equal to no non-ASCII `AllowedMethods` entry) unless whitequark made a
+//!   `\u`-escaped symbol UTF-8.
 //! * `add_offense` keeps one offense per range: with several matching
 //!   prefixes only the first prefix's message is reported.
 //! * `UseSorbetSigs`: `node.left_sibling` is the Parser child just before
@@ -56,7 +63,7 @@ use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, DefNode, Node, StatementsNode, SymbolNode, Visit};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Naming/PredicatePrefix";
@@ -64,7 +71,7 @@ pub const COP_NAME: &str = "Naming/PredicatePrefix";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&PredicatePrefix),
-    notes: "zero diffs (all confirmed native with no Ruby worker): spec corpus (12), 10 real-world runs (own and default config, 2237), NamePrefix/ForbiddenPrefixes (incl. regexp metacharacters and an empty prefix, 86683), AllowedMethods plus deprecated IgnoredMethods/ExcludedMethods, MethodDefinitionMacros as an array and as a string (substring test), UseSorbetSigs variants, and adversarial sig/left-sibling shapes (flip-flops, pattern guards, case/when, rescue/ensure, call/array/hash/return arguments) with `_1`/`it` sigs at target Ruby 2.6/2.7/3.3/3.4 under whitequark and parser_prism; no autocorrect; misconfigured ForbiddenPrefixes and UseProjectIndex go to the bridge",
+    notes: "zero diffs (all confirmed native with no Ruby worker): spec corpus (12), 10 real-world runs (own and default config, 2237), NamePrefix/ForbiddenPrefixes (incl. regexp metacharacters and an empty prefix, 86683), AllowedMethods plus deprecated IgnoredMethods/ExcludedMethods, MethodDefinitionMacros as an array and as a string (substring test), UseSorbetSigs variants, adversarial sig/left-sibling shapes (flip-flops, pattern guards, case/when, rescue/ensure, call/array/hash/return arguments) with `_1`/`it` sigs at target Ruby 2.6/2.7/3.3/3.4 under whitequark and parser_prism, and macro symbols that are Parser dsyms (multiline, empty) or carry escapes in UTF-8, ISO-8859-1, EUC-JP and binary files (with non-ASCII AllowedMethods, both engines); no autocorrect; misconfigured ForbiddenPrefixes and UseProjectIndex go to the bridge",
 };
 
 pub struct PredicatePrefix;
@@ -103,6 +110,9 @@ pub struct Cfg {
     /// Parser builds `itblock`s: only Prism's translation, from target Ruby
     /// 3.4 (whitequark's Ruby34 keeps `it` a method call).
     itblock: bool,
+    /// whitequark's Parser makes a symbol with a `\u` escape UTF-8 in a
+    /// binary file; Prism's translation keeps it binary.
+    binary_utf8_escapes: bool,
 }
 
 /// An array of strings, or `Err` for anything else.
@@ -174,6 +184,7 @@ impl super::NativeCop for PredicatePrefix {
         Ok(Box::new(Cfg {
             numblock: prism || ruby >= 2.7,
             itblock: prism && ruby >= 3.4,
+            binary_utf8_escapes: !prism,
             prefixes,
             macros,
             use_sorbet_sigs: cop_config.get("UseSorbetSigs").is_some_and(Value::truthy),
@@ -197,12 +208,14 @@ impl Cfg {
         new_name
     }
 
-    /// `allowed_method_name?(method_name, prefix)`.
-    fn allowed_method_name(&self, name: &str, prefix: &Prefix) -> bool {
+    /// `allowed_method_name?(method_name, prefix)`. A `binary` name is an
+    /// `ASCII-8BIT` string, which equals no non-ASCII (UTF-8) entry of
+    /// `AllowedMethods`.
+    fn allowed_method_name(&self, name: &str, prefix: &Prefix, binary: bool) -> bool {
         !(name.starts_with(&prefix.text) && prefix.regex.find(name).is_some())
             || name == self.expected_name(name, prefix)
             || name.ends_with('=')
-            || self.allowed.allowed_method(name)
+            || (!(binary && !name.is_ascii()) && self.allowed.allowed_method(name))
     }
 
     fn message(&self, name: &str, prefix: &Prefix) -> String {
@@ -223,9 +236,12 @@ impl Cfg {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let enc = file.source.encoding();
         let mut w = Walker {
             cfg: self,
             source: file.source,
+            transcoded: !enc.is_binary() && !enc.name.eq_ignore_ascii_case("UTF-8"),
+            binary: enc.is_binary(),
             offenses: vec![],
             boolean_sig_defs: HashSet::new(),
         };
@@ -238,6 +254,10 @@ struct Walker<'c> {
     cfg: &'c Cfg,
     /// Decodes names from the source encoding, as Parser's buffer does.
     source: &'c crate::source::SourceFile,
+    /// The source is neither UTF-8 nor binary: Parser transcodes it.
+    transcoded: bool,
+    /// The source is `ASCII-8BIT`: names are binary strings.
+    binary: bool,
     offenses: Vec<Offense>,
     /// Start offsets of the defs whose Parser left sibling is a
     /// `sig { returns(T::Boolean) }` block.
@@ -259,6 +279,46 @@ fn single_statement<'pr>(statements: Option<StatementsNode<'pr>>) -> Option<Node
 /// Parser `rescue`/`ensure`/`kwbegin`).
 fn single_body_statement<'pr>(body: Option<Node<'pr>>) -> Option<Node<'pr>> {
     single_statement(body?.as_statements_node())
+}
+
+/// Whether a newline at `i` inside `content` (`begin..end`) of an
+/// interpolating literal is a line continuation (an odd number of
+/// backslashes before it). Naming/MethodName's helper.
+fn continued(src: &[u8], begin: usize, i: usize) -> bool {
+    let mut j = i;
+    if j > begin && src[j - 1] == b'\r' {
+        j -= 1;
+    }
+    src[begin..j]
+        .iter()
+        .rev()
+        .take_while(|b| **b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Whether some line break in `begin..end` starts a new Parser `str` part
+/// (one not followed by the end of the content, nor a line continuation in
+/// an interpolating literal). Naming/MethodName's helper.
+fn splits_lines(src: &[u8], begin: usize, end: usize, interpolating: bool) -> bool {
+    (begin..end)
+        .any(|i| src[i] == b'\n' && i + 1 < end && !(interpolating && continued(src, begin, i)))
+}
+
+/// Whether Parser makes a `dsym` of a Prism `SymbolNode` (which the macro
+/// matcher's `(sym $_)` rejects): an empty quoted symbol (`:""`, `%s()`) or
+/// one whose content spans lines. Naming/MethodName's helper.
+fn parser_dsym(src: &[u8], s: &SymbolNode<'_>) -> bool {
+    let Some(opening) = s.opening_loc().map(|l| l.as_slice()) else {
+        return false;
+    };
+    if !(opening.starts_with(b":\"") || opening.starts_with(b":'") || opening.starts_with(b"%s")) {
+        return false;
+    }
+    let content = s.content_loc();
+    let (begin, end) = (content.start() as usize, content.end() as usize);
+    begin == end || splits_lines(src, begin, end, opening.starts_with(b":\""))
 }
 
 /// `sorbet_return_type(node)` matched and the type's source is
@@ -337,6 +397,38 @@ impl Walker<'_> {
         }
     }
 
+    /// A Parser `sym`'s value, as a string. Parser transcodes a source in
+    /// another encoding to UTF-8 before lexing, so the value's source
+    /// characters are UTF-8 while escapes (`\u00e9`, `\303\251`) keep the
+    /// bytes they produce, which a UTF-8 string reads as UTF-8. Prism's value
+    /// keeps the source encoding and cannot tell the two apart: an ASCII
+    /// literal's value is read as UTF-8, and otherwise the literal's source,
+    /// transcoded, is parsed again on its own (as Naming/MethodName does).
+    fn symbol_value(&self, sym: &SymbolNode<'_>) -> String {
+        let unescaped = sym.unescaped();
+        if !self.transcoded {
+            return self.source.decode_bytes(unescaped).into_owned();
+        }
+        let loc = sym.location();
+        let mut snippet: Vec<u8> = Vec::new();
+        if sym.opening_loc().is_none() {
+            snippet.push(b':');
+        }
+        snippet.extend_from_slice(&self.source.raw[loc.start() as usize..loc.end() as usize]);
+        if snippet.is_ascii() {
+            return String::from_utf8_lossy(unescaped).into_owned();
+        }
+        let text = self.source.decode_bytes(&snippet).into_owned();
+        let result = ruby_prism::parse(text.as_bytes());
+        result
+            .node()
+            .as_program_node()
+            .and_then(|p| p.statements().body().iter().next())
+            .and_then(|n| n.as_symbol_node())
+            .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+            .unwrap_or_else(|| self.source.decode_bytes(unescaped).into_owned())
+    }
+
     fn on_send(&mut self, call: &CallNode<'_>) {
         if call.receiver().is_some() {
             return;
@@ -352,10 +444,17 @@ impl Walker<'_> {
         else {
             return;
         };
-        let name = self.source.decode_bytes(sym.unescaped()).into_owned();
+        if parser_dsym(&self.source.raw, &sym) {
+            return;
+        }
+        let name = self.symbol_value(&sym);
+        // In a binary file a symbol is binary, except that whitequark's
+        // Parser makes one with a `\u` escape UTF-8 (as Ruby does).
+        let binary =
+            self.binary && !(sym.is_forced_utf8_encoding() && self.cfg.binary_utf8_escapes);
         let loc = sym.location();
         for prefix in &self.cfg.prefixes {
-            if self.cfg.allowed_method_name(&name, prefix) {
+            if self.cfg.allowed_method_name(&name, prefix, binary) {
                 continue;
             }
             let message = self.cfg.message(&name, prefix);
@@ -374,7 +473,7 @@ impl Walker<'_> {
             .cfg
             .prefixes
             .iter()
-            .filter(|p| !self.cfg.allowed_method_name(&name, p))
+            .filter(|p| !self.cfg.allowed_method_name(&name, p, self.binary))
             .collect();
         if prefixes.is_empty()
             || (self.cfg.use_sorbet_sigs
@@ -614,10 +713,13 @@ mod tests {
             allowed: AllowedMethods::default(),
             numblock,
             itblock,
+            binary_utf8_escapes: true,
         };
         let mut w = Walker {
             cfg: &cfg,
             source: &source,
+            transcoded: false,
+            binary: false,
             offenses: vec![],
             boolean_sig_defs: HashSet::new(),
         };
@@ -682,6 +784,115 @@ mod tests {
         assert!(!configures(
             "  NamePrefix: [is_]\n  ForbiddenPrefixes: [is_, has_]\n"
         ));
+    }
+
+    /// The messages the configured cop reports for `src` under `options`.
+    fn messages(options: &str, src: &[u8]) -> Vec<String> {
+        messages_with("", options, src)
+    }
+
+    /// [`messages`] with `AllCops` settings.
+    fn messages_with(all_cops: &str, options: &str, src: &[u8]) -> Vec<String> {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::{FileContext, NativeCop};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-predicate-prefix-run-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!("{all_cops}Naming/PredicatePrefix:\n  Enabled: true\n{options}"),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = PredicatePrefix
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .unwrap();
+        let path = dir.join("t.rb");
+        let source = crate::source::SourceFile::from_bytes(path.clone(), src.to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let mut offenses = cop.investigate(&file);
+        offenses.sort_by_key(|o| o.begin);
+        let _ = std::fs::remove_dir_all(&dir);
+        offenses.into_iter().map(|o| o.message).collect()
+    }
+
+    #[test]
+    fn multiline_symbols_are_parser_dsyms() {
+        let src = b"define_method(:\"is_a\nb\") {}\n\
+                    define_method(:'is_c\nd') {}\n\
+                    define_method(%s(is_e\nf)) {}\n\
+                    define_method(%s()) {}\n\
+                    define_method(:\"is_g\\\nh\") {}\n\
+                    define_method(:\"is_i\n\") {}\n\
+                    define_method(:'is_j') {}\n\
+                    define_method(\"is_k\") {}\n";
+        assert_eq!(
+            messages("", src),
+            [
+                "Rename `is_gh` to `gh?`.",
+                "Rename `is_i\n` to `i\n?`.",
+                "Rename `is_j` to `j?`."
+            ]
+        );
+    }
+
+    #[test]
+    fn transcoded_symbols_keep_escape_bytes() {
+        // ISO-8859-1: `\xE9` is a source `é`; `\u00e9` and `\303\251` are
+        // escapes whose bytes are UTF-8 in Parser's (transcoded) value.
+        let src = b"# encoding: ISO-8859-1\n\
+                    define_method(:\"is_\\u00e9\") {}\n\
+                    define_method(:\"is_\xE9\") {}\n\
+                    define_method(:is_\xE9) {}\n\
+                    define_method(%s(is_\xE9)) {}\n\
+                    define_method(:\"has_\\303\\251\") {}\n\
+                    define_method(:\"is_\\u00e9x\xE9\") {}\n\
+                    def is_\xE9; end\n";
+        let all = messages("", src);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[0], "Rename `is_\u{e9}` to `\u{e9}?`.");
+        assert_eq!(all[4], "Rename `has_\u{e9}` to `\u{e9}?`.");
+        assert_eq!(all[5], "Rename `is_\u{e9}x\u{e9}` to `\u{e9}x\u{e9}?`.");
+        assert!(
+            all.iter()
+                .enumerate()
+                .all(|(i, m)| i == 4 || i == 5 || m == "Rename `is_\u{e9}` to `\u{e9}?`.")
+        );
+        // `AllowedMethods` compares the UTF-8 value.
+        assert_eq!(
+            messages("  AllowedMethods: [\"is_\u{e9}\"]\n", src),
+            [
+                "Rename `has_\u{e9}` to `\u{e9}?`.",
+                "Rename `is_\u{e9}x\u{e9}` to `\u{e9}x\u{e9}?`."
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_names_match_no_utf8_allowed_method() {
+        let src = b"# encoding: binary\n\
+                    define_method(:\"is_\\u00e9\") {}\n\
+                    define_method(:\"is_\xC3\xA9\") {}\n\
+                    def is_\xC3\xA9; end\n";
+        let allow = "  AllowedMethods: [\"is_\u{e9}\"]\n";
+        let msg = "Rename `is_\u{e9}` to `\u{e9}?`.";
+        assert_eq!(messages("", src), [msg, msg, msg]);
+        // whitequark makes the `\u` symbol UTF-8, Prism's translation does
+        // not.
+        let whitequark = "AllCops:\n  TargetRubyVersion: 3.3\n  ParserEngine: parser_whitequark\n";
+        assert_eq!(messages_with(whitequark, allow, src), [msg, msg]);
+        let prism = "AllCops:\n  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n";
+        assert_eq!(messages_with(prism, allow, src), [msg, msg, msg]);
     }
 
     #[test]
