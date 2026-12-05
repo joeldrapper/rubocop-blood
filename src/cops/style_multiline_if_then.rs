@@ -5,16 +5,24 @@
 //! keyword, when the node spans several lines and the `then` is not on the
 //! line where the `if` branch (the body run when the condition holds)
 //! starts. In Prism each of those is an `IfNode`/`UnlessNode` with a
-//! `then_keyword_loc` (an `elsif` is a nested `IfNode`). Prism gives an
-//! `elsif` without a `then` its parent's, which lies before the `elsif`;
-//! upstream's `own_then?` drops it, and so does this port (the Parser gem
-//! gives such an `elsif` no `loc.begin` at all).
+//! `then_keyword_loc` (an `elsif` is a nested `IfNode`).
 //!
-//! `multiline?` reads the Parser node's expression: an `if`/`unless` ends at
-//! its `end`; an `elsif` (no `end` of its own) ends where Parser's
-//! `condition_map` ends it: the else body, else the `else` keyword, else the
-//! body, else the `then`, else the condition (a following `elsif` ends where
-//! that one does).
+//! `multiline?` and `own_then?` read the node's expression: an
+//! `if`/`unless` runs from its keyword to its `end`; an `elsif` (no `end` of
+//! its own) is its keyword joined with where `condition_map` ends it: the
+//! else branch (a following `elsif`'s expression, or the `else` body), else
+//! the `else` keyword, else the body, else the `begin` token, else the
+//! condition.
+//!
+//! The `begin` token depends on the parser engine. The Parser gem gives an
+//! `elsif` without a `then` none. Prism (`parser_prism`, Ruby 3.3+) gives it
+//! the previous branch's `then`, which lies before the `elsif`; the
+//! translator's `condition_map` then joins the keyword with that `then` when
+//! the `elsif` has no body and no else branch, so the expression contains
+//! the borrowed `then`, `own_then?` holds, and upstream reports (and
+//! removes) the earlier branch's `then` with an `elsif` message. The port
+//! reproduces that, and drops a second offense at a range already reported
+//! (`current_offense_locations`), as when the `if` itself reported it.
 //!
 //! The correction removes the `then` with the spaces and tabs, then the
 //! newlines (a CRLF is one newline of the buffer), to its left
@@ -27,9 +35,9 @@ pub const COP_NAME: &str = "Style/MultilineIfThen";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MultilineIfThen),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 (Parser/Prism) on rails/mastodon/sinatra, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, Prism borrowed elsif then), acdiff -a/-A",
 };
 
 pub struct MultilineIfThen;
@@ -56,13 +64,15 @@ impl super::NativeCop for MultilineIfThen {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        let prism = file.config.parser_engine() != "parser_whitequark";
+        check(&file.source.raw, &file.parse.node(), prism)
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+pub fn check(src: &[u8], root: &Node<'_>, prism: bool) -> Vec<Offense> {
     let mut v = Checker {
         src,
+        prism,
         line_starts: line_starts(src),
         offenses: vec![],
     };
@@ -85,6 +95,8 @@ fn line_starts(src: &[u8]) -> Vec<usize> {
 
 struct Checker<'a> {
     src: &'a [u8],
+    /// The Prism translator builds the AST (its `elsif` `begin` tokens).
+    prism: bool,
     line_starts: Vec<usize>,
     offenses: Vec<Offense>,
 }
@@ -109,20 +121,27 @@ impl Checker<'_> {
     fn on_normal_if_unless(
         &mut self,
         keyword: &[u8],
-        start: usize,
-        last: usize,
+        (start, last): (usize, usize),
         then: Location<'_>,
         body: Option<StatementsNode<'_>>,
     ) {
-        // `own_then?`: Prism hands an `elsif` without a `then` its parent's.
-        if then.as_slice() != b"then" || (then.start() as usize) < start {
+        let (then_begin, then_end) = (then.start() as usize, then.end() as usize);
+        // `own_then?`: `then?` and the expression contains it.
+        if then.as_slice() != b"then" || then_begin < start || then_end > last {
             return;
         }
         if self.line(start) == self.line(last) {
             return;
         }
-        let (then_begin, then_end) = (then.start() as usize, then.end() as usize);
         if self.body_line(body) == Some(self.line(then_begin)) {
+            return;
+        }
+        // `current_offense_locations`.
+        if self
+            .offenses
+            .iter()
+            .any(|o| o.begin == then_begin && o.end == then_end)
+        {
             return;
         }
         let s = self.src;
@@ -157,30 +176,42 @@ impl Checker<'_> {
     }
 }
 
-/// The end of the Parser expression of an `elsif` (see the module docs).
-fn elsif_end(node: &IfNode<'_>) -> usize {
-    match node.subsequent() {
+fn range(loc: Location<'_>) -> (usize, usize) {
+    (loc.start() as usize, loc.end() as usize)
+}
+
+/// The expression of an `elsif`: `condition_map`'s `keyword.join(end_l)`
+/// (see the module docs).
+fn elsif_range(node: &IfNode<'_>, prism: bool) -> (usize, usize) {
+    let kw = range(node.if_keyword_loc().expect("an elsif has a keyword"));
+    let begin_t = if prism {
+        node.then_keyword_loc()
+    } else {
+        own_then(node)
+    };
+    let end_l = match node.subsequent() {
         Some(sub) => {
             if let Some(e) = sub.as_else_node() {
                 match e.statements() {
-                    Some(st) => st.location().end() as usize,
-                    None => e.else_keyword_loc().end() as usize,
+                    Some(st) => range(st.location()),
+                    None => range(e.else_keyword_loc()),
                 }
             } else if let Some(i) = sub.as_if_node() {
-                elsif_end(&i)
+                elsif_range(&i, prism)
             } else {
-                sub.location().end() as usize
+                range(sub.location())
             }
         }
-        None => match (node.statements(), own_then(node)) {
-            (Some(st), _) => st.location().end() as usize,
-            (None, Some(t)) => t.end() as usize,
-            (None, None) => node.predicate().location().end() as usize,
+        None => match (node.statements(), begin_t) {
+            (Some(st), _) => range(st.location()),
+            (None, Some(t)) => range(t),
+            (None, None) => range(node.predicate().location()),
         },
-    }
+    };
+    (kw.0.min(end_l.0), kw.1.max(end_l.1))
 }
 
-/// The node's own `then_keyword_loc` (see `own_then?` upstream).
+/// The node's own `then_keyword_loc`: the Parser gem's `loc.begin`.
 fn own_then<'pr>(node: &IfNode<'pr>) -> Option<Location<'pr>> {
     let then = node.then_keyword_loc()?;
     let start = node.if_keyword_loc().map_or(0, |k| k.start());
@@ -191,15 +222,15 @@ impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
         if let (Some(kw), Some(then)) = (node.if_keyword_loc(), node.then_keyword_loc()) {
             let keyword = kw.as_slice();
-            let start = kw.start() as usize;
-            let last = if keyword == b"elsif" {
-                Some(elsif_end(node))
+            let expr = if keyword == b"elsif" {
+                Some(elsif_range(node, self.prism))
             } else {
                 // A modifier `if` has no `then`, so this is a normal `if`.
-                node.end_keyword_loc().map(|e| e.end() as usize)
+                node.end_keyword_loc()
+                    .map(|e| (kw.start() as usize, e.end() as usize))
             };
-            if let Some(last) = last {
-                self.on_normal_if_unless(keyword, start, last, then, node.statements());
+            if let Some(expr) = expr {
+                self.on_normal_if_unless(keyword, expr, then, node.statements());
             }
         }
         ruby_prism::visit_if_node(self, node);
@@ -210,8 +241,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             let kw = node.unless_keyword_loc();
             self.on_normal_if_unless(
                 kw.as_slice(),
-                kw.start() as usize,
-                end.end() as usize,
+                (kw.start() as usize, end.end() as usize),
                 then,
                 node.statements(),
             );
@@ -225,9 +255,13 @@ mod tests {
     use super::*;
 
     fn run(src: &str) -> Vec<(String, String, String)> {
+        run_with(src, false)
+    }
+
+    fn run_with(src: &str, prism: bool) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node())
+        check(src.as_bytes(), &result.node(), prism)
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];
@@ -281,5 +315,21 @@ mod tests {
         assert!(run("if a then b\nelsif c\nend\n").is_empty());
         assert!(run("if a then\n  b\nelsif c\n  d\nend\n").len() == 1);
         assert!(run("if a\nthen b\nend\n").is_empty());
+    }
+
+    #[test]
+    fn prism_borrowed_then() {
+        // The `elsif` borrows the `if`'s `then`; its expression spans both.
+        assert_eq!(
+            run_with("if a then b\nelsif c\nend\n", true),
+            vec![("then".into(), msg("elsif"), " then".into())]
+        );
+        // Reported once, by the `if`.
+        assert_eq!(
+            run_with("if a then\n  b\nelsif c\nend\n", true),
+            vec![("then".into(), msg("if"), " then".into())]
+        );
+        assert!(run_with("if a then b\nelsif c\n  d\nend\n", true).is_empty());
+        assert!(run_with("if a then b elsif c\nend\n", true).is_empty());
     }
 }

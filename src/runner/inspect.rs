@@ -531,10 +531,102 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
         .encoding_locked(true)
         .partial_script(true)
         .build();
-    ruby_prism::parse_with_options(raw, &opts)
-        .errors()
-        .next()
-        .is_none()
+    let result = ruby_prism::parse_with_options(raw, &opts);
+    if result.errors().next().is_some() {
+        return false;
+    }
+    let mut check = RegexpCheck { ok: true };
+    ruby_prism::Visit::visit(&mut check, &result.node());
+    check.ok
+}
+
+/// rubocop-ast's `PrismCompiler#check_regexp`: a regexp literal without
+/// interpolation that `Regexp.new` rejects is a syntax error (`Lint/Syntax`)
+/// although Prism accepts it. Only a doubt is needed here, since the file
+/// then goes to the bridge and upstream's parser decides: escapes Ruby
+/// preprocesses before Onigmo sees the source (`\M-`, `\C-`, `\c`, bytes
+/// over 0x7F, octal escapes from `\200` up, which include the invalid
+/// `\400`-`\777`, an escaped multibyte character), `\p{...}` properties
+/// and look-behinds (Onigmo's rules and tables differ from Oniguruma's),
+/// and any regexp with the `n`, `e` or `s` flag count as doubts.
+struct RegexpCheck {
+    ok: bool,
+}
+
+impl RegexpCheck {
+    fn check(&mut self, content: &[u8], extended: bool, other_encoding: bool) {
+        if !self.ok {
+            return;
+        }
+        self.ok = regexp_compiles(content, extended, other_encoding);
+    }
+}
+
+fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool {
+    // The `n`, `e` and `s` flags change the encoding Ruby compiles in
+    // (`/\u00e9/n` is an error); Oniguruma is never told, so any such
+    // regexp is a doubt.
+    if other_encoding {
+        return false;
+    }
+    // Onigmo's look-behind rules differ from Oniguruma's (`(?<=a*)b` is
+    // valid in Oniguruma, an error in Ruby).
+    if has_lookbehind(content) {
+        return false;
+    }
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == b'\\' {
+            match content.get(i + 1) {
+                // `\p{...}`: Oniguruma's Unicode tables are newer than
+                // Ruby 3.3's, so it knows property names Ruby rejects.
+                Some(b'M' | b'C' | b'c' | b'p' | b'P') => return false,
+                Some(&b) if !b.is_ascii() => return false,
+                Some(b'x')
+                    if content
+                        .get(i + 2)
+                        .is_some_and(|d| matches!(d, b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F')) =>
+                {
+                    return false;
+                }
+                Some(b'2'..=b'7')
+                    if content.get(i + 2).is_some_and(|d| matches!(d, b'0'..=b'7'))
+                        && content.get(i + 3).is_some_and(|d| matches!(d, b'0'..=b'7')) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return false;
+    };
+    !crate::cops::lint_interpolation_check::inverted_interval(content)
+        && crate::config::regex::compile(text, if extended { 2 } else { 0 }).is_ok()
+}
+
+/// `(?<=` or `(?<!` anywhere in the source (an escaped `(` included: a
+/// doubt only costs a bridge trip).
+fn has_lookbehind(content: &[u8]) -> bool {
+    content
+        .windows(4)
+        .any(|w| w[..3] == *b"(?<" && matches!(w[3], b'=' | b'!'))
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
+    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
+        let other = node.is_ascii_8bit() || node.is_euc_jp() || node.is_windows_31j();
+        self.check(node.content_loc().as_slice(), node.is_extended(), other);
+    }
+
+    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
+        let other = node.is_ascii_8bit() || node.is_euc_jp() || node.is_windows_31j();
+        self.check(node.content_loc().as_slice(), node.is_extended(), other);
+    }
 }
 
 /// Native cops on one source. With `correcting`, each offense's correction
@@ -571,6 +663,8 @@ fn run_native(
         };
         let cop_config = plan.badge_config(name);
         let mut cop_corrector = Corrector::new(len);
+        // Where each `ClobberingError` was raised (the visited node).
+        let mut clobbers: Vec<(usize, usize)> = vec![];
         for mut o in cop.investigate(fctx) {
             if o.edits.is_empty()
                 && let Some(c) = &o.corrector
@@ -604,7 +698,7 @@ fn run_native(
                             .source
                             .line_index()
                             .line_col(o.visited_at.unwrap_or(o.begin));
-                        clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
+                        clobbers.push(at);
                         continue;
                     }
                     o.correctable = true;
@@ -622,12 +716,25 @@ fn run_native(
             }
             if cop_corrector.merge(&c.corrector).is_err() {
                 clobbered_visit = Some(c.visited_at);
-                let at = fctx.source.line_index().line_col(c.visited_at);
-                clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
+                clobbers.push(fctx.source.line_index().line_col(c.visited_at));
             }
         }
+        // Upstream's Commissioner reports a cop's errors as its visit meets
+        // them, so a `ClobberingError` and an error the cop raised come out
+        // in the order of their nodes. Both lists are in visit order; merge
+        // them by position (an error with no node, from the end of the
+        // investigation, goes last).
+        clobbers.sort();
         let pstr = path_str(path);
+        let mut clobbers = clobbers.into_iter().peekable();
         for e in fctx.errors.take() {
+            let at = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize));
+            while let Some(&c) = clobbers.peek()
+                && at.is_none_or(|a| c < a)
+            {
+                clobbers.next();
+                clobbered(ctx, rep, name, &pstr, Some(c));
+            }
             report_cop_error(
                 ctx,
                 rep,
@@ -639,6 +746,9 @@ fn run_native(
                 &e.message,
                 &[],
             );
+        }
+        for c in clobbers {
+            clobbered(ctx, rep, name, &pstr, Some(c));
         }
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
@@ -670,6 +780,21 @@ fn pass(
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
     let native_tree = prism_ok && !parser_reads_differently(plan, &src.raw);
+    if prism_ok
+        && !native_tree
+        && let Some(x) = super::selection::expect_native()
+    {
+        // Not fatal: upstream's Parser tree differs for this file, so every
+        // cop has to run in the bridge here. Say so for the harnesses.
+        for name in plan.enabled.iter().filter(|n| plan.native(n).is_some()) {
+            if super::selection::expects(x, name) {
+                rep.stderr.push_str(&format!(
+                    "rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: {name} ran in the Ruby bridge \
+                     for {pstr}: the Parser gem reads it differently from Prism\n"
+                ));
+            }
+        }
+    }
     let dcfg = FileDirectiveConfig {
         plan,
         sel: &ctx.sel,
@@ -739,6 +864,7 @@ fn pass(
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
     fctx.stdin = ctx.stdin.is_some();
     fctx.parallel = ctx.parallel;
+    fctx.registry = Some(&ctx.sel.registry);
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 

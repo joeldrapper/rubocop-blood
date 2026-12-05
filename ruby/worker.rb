@@ -523,7 +523,14 @@ module RuboCopNativeWorker
       map = OffsetMap.for(src, document ? document.buffer : ps.buffer)
       status = cop_set.autocorrect?
       offenses = report.offenses.map { |o| offense_data(o, map, status) }
-      errors = report.errors.map { |e| cop_error_data(e) }
+      begin
+        errors = report.errors.map { |e| cop_error_data(e) }
+      rescue StandardError => e
+        # `Team#process_errors` itself raised, e.g. `#line` of an error whose
+        # offense has no location (Metrics/ParameterLists with `Max: -1`):
+        # nothing rescues that upstream, so the run ends.
+        return { 'ok' => false, 'crash' => true, 'error' => crash_data(e) }
+      end
       response = {
         'ok' => true,
         'offenses' => offenses,

@@ -188,6 +188,10 @@ pub struct FileContext<'a> {
     /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
     /// process (`Lint/ShadowedException` resolves constants in it).
     pub parallel: bool,
+    /// The run's registry options (`--only`, `--safe`, pending and preview
+    /// flags), for cops that ask `processed_source.registry.enabled?` about
+    /// another cop. `None` outside a run: default options.
+    pub registry: Option<&'a crate::config::RegistryOptions>,
     /// Corrections tied to no offense ([`Self::correct`]), drained by the
     /// runner after each cop.
     pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
@@ -238,6 +242,7 @@ impl<'a> FileContext<'a> {
             autocorrect: false,
             stdin: false,
             parallel: false,
+            registry: None,
             corrections: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -2517,7 +2522,57 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Style/ZeroLengthPredicate").is_none());
+        // Any cop still on the bridge has no native implementation.
+        if let Some((name, _)) = ALL.iter().find(|(_, c)| c.native.is_none()) {
+            assert!(find(name).is_none(), "{name}");
+        }
         assert!(find("Custom/NotACop").is_none());
+    }
+
+    /// Every native cop configures with the default configuration (at the
+    /// default target Ruby and at a Prism one). A cop whose `configure`
+    /// fails runs in the bridge without a word, so its port would do
+    /// nothing, and bench/copdiff.rb would compare upstream with upstream.
+    #[test]
+    fn every_native_cop_configures_with_the_default_config() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        let mut failures = vec![];
+        let mut checked = 0;
+        for yml in ["", "AllCops:\n  TargetRubyVersion: 3.4\n"] {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-default-configure-{}-{}",
+                std::process::id(),
+                yml.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            if !yml.is_empty() {
+                std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            }
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            for (name, cop) in ALL {
+                let Some(native) = cop.native else { continue };
+                checked += 1;
+                let cop_config = config.for_badge_owned(name);
+                if let Err(e) = native.configure(&cop_config, &config) {
+                    let target = if yml.is_empty() {
+                        "default target"
+                    } else {
+                        "Ruby 3.4"
+                    };
+                    failures.push(format!("{name} ({target}): {e}"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(checked > 400, "{checked}");
+        assert!(
+            failures.is_empty(),
+            "configure failed:\n{}",
+            failures.join("\n")
+        );
     }
 }

@@ -89,6 +89,10 @@ impl super::NativeCop for MutableConstant {
             safe: not_false("Safe") && not_false("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {
