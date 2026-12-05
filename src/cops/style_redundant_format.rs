@@ -1372,6 +1372,31 @@ pub mod rb {
         Some((out, i))
     }
 
+    /// `ldexp(x, n)`: exact, except for one round-half-even step where the
+    /// result is subnormal (musl's `scalbn`).
+    fn ldexp(mut x: f64, mut n: i64) -> f64 {
+        let p2 = |e: i64| f64::from_bits(((0x3ff + e) as u64) << 52);
+        if n > 1023 {
+            x *= p2(1023);
+            n -= 1023;
+            if n > 1023 {
+                x *= p2(1023);
+                n -= 1023;
+                n = n.min(1023);
+            }
+        } else if n < -1022 {
+            // Stay normal (the extra 2**53) so that only the last step rounds.
+            x *= p2(-1022) * p2(53);
+            n += 1022 - 53;
+            if n < -1022 {
+                x *= p2(-1022) * p2(53);
+                n += 1022 - 53;
+                n = n.max(-1022);
+            }
+        }
+        x * p2(n)
+    }
+
     /// `Float(str)` (`rb_cstr_to_dbl(str, TRUE)`), `None` where it raises.
     pub fn parse_float(s: &[u8]) -> Option<f64> {
         if s.contains(&0) {
@@ -1392,33 +1417,58 @@ pub mod rb {
             i += 2;
             let (int, e) = digits_us(s, i, true)?;
             i = e;
-            let mut frac = vec![];
-            if i < n && s[i] == b'.' {
-                let (f, e) = digits_us(s, i + 1, true)?;
-                frac = f;
-                i = e;
+            // `ruby_strtod`'s hex branch: the digits are summed into a
+            // double one at a time (each addition rounding), then scaled by
+            // `ldexp`, which rounds once more where the result is subnormal.
+            let mut adj = 0f64;
+            let mut aadj = 1f64;
+            let mut nd0: i64 = -4;
+            let lead = int.iter().position(|&b| b != b'0').unwrap_or(int.len());
+            for &b in &int[lead..] {
+                adj += aadj * digit_value(b)? as f64;
+                nd0 += 4;
+                aadj /= 16.0;
             }
-            let mut exp: i64 = 0;
+            let has_frac = i < n && s[i] == b'.';
+            if has_frac {
+                let (f, e) = digits_us(s, i + 1, true)?;
+                i = e;
+                let mut f = &f[..];
+                if nd0 < 0 {
+                    let z = f.iter().position(|&b| b != b'0').unwrap_or(f.len());
+                    nd0 -= 4 * z as i64;
+                    f = &f[z..];
+                }
+                for &b in f {
+                    adj += aadj * digit_value(b)? as f64;
+                    aadj /= 16.0;
+                    if aadj == 0.0 {
+                        break;
+                    }
+                }
+            }
             if i < n && (s[i] == b'p' || s[i] == b'P') {
                 i += 1;
-                let mut eneg = false;
+                let mut dsign = 1;
                 if i < n && (s[i] == b'+' || s[i] == b'-') {
-                    eneg = s[i] == b'-';
+                    dsign = if s[i] == b'-' { -1 } else { 1 };
                     i += 1;
                 }
                 let (d, e) = digits_us(s, i, false)?;
                 i = e;
-                let v = std::str::from_utf8(&d)
-                    .ok()?
-                    .parse::<i64>()
-                    .unwrap_or(i64::MAX / 2);
-                exp = if eneg { -v } else { v };
+                // The exponent stops growing once it is out of range.
+                let mut nd: i64 = 0;
+                for &c in &d {
+                    nd = nd * 10 + (c - b'0') as i64;
+                    if nd + dsign * nd0 > 2095 {
+                        break;
+                    }
+                }
+                nd0 += nd * dsign;
+            } else if has_frac {
+                return None;
             }
-            let mut m = 0f64;
-            for &b in int.iter().chain(frac.iter()) {
-                m = m * 16.0 + digit_value(b)? as f64;
-            }
-            value = m * 2f64.powi((exp - 4 * frac.len() as i64).clamp(-2000, 2000) as i32);
+            value = ldexp(adj, nd0);
         } else {
             let mut text = String::new();
             if i < n && s[i] == b'.' {
@@ -1647,6 +1697,143 @@ pub mod rb {
         )
     }
 
+    /// The digits and decimal point position of `BSD__dtoa(d, 0, ...)`
+    /// (Gay's shortest round-trip mode, exact arithmetic) for a positive
+    /// finite `d`. Where two shortest candidates are equally close it takes
+    /// the even last digit, but where the next digit up lands exactly on the
+    /// (inclusive) upper bound it keeps the lower one unconditionally.
+    fn shortest_digits(d: f64) -> (Vec<u8>, i64) {
+        let bits = d.to_bits();
+        let biased = ((bits >> 52) & 0x7ff) as i64;
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        let (mant, e) = if biased == 0 {
+            (frac, -1074)
+        } else {
+            (frac | 1 << 52, biased - 1075)
+        };
+        let even = mant & 1 == 0;
+        // A normalized power of two has a closer neighbour below.
+        let spec = frac == 0 && biased > 1;
+        // value = b * 2**sh; the half gaps above and below are mhi and mlo.
+        let (mut b, mut mhi, mut mlo, sh) = if spec {
+            (
+                U::from_u64(mant << 2),
+                U::from_u64(2),
+                U::from_u64(1),
+                e - 2,
+            )
+        } else {
+            (
+                U::from_u64(mant << 1),
+                U::from_u64(1),
+                U::from_u64(1),
+                e - 1,
+            )
+        };
+        let mut s = U::from_u64(1);
+        if sh >= 0 {
+            b = b.shl(sh as usize);
+            mhi = mhi.shl(sh as usize);
+            mlo = mlo.shl(sh as usize);
+        } else {
+            s = s.shl((-sh) as usize);
+        }
+        let mut k = d.log10().floor() as i64;
+        if k >= 0 {
+            s = s.mul(&U::pow10(k as u64));
+        } else {
+            let t = U::pow10((-k) as u64);
+            b = b.mul(&t);
+            mhi = mhi.mul(&t);
+            mlo = mlo.mul(&t);
+        }
+        // Fix the estimate so that 1 <= b / s < 10.
+        loop {
+            let mut s10 = s.clone();
+            s10.mul_add(10, 0);
+            if b.cmp(&s10) != Ordering::Less {
+                s = s10;
+                k += 1;
+            } else if b.cmp(&s) == Ordering::Less {
+                b.mul_add(10, 0);
+                mhi.mul_add(10, 0);
+                mlo.mul_add(10, 0);
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut out: Vec<u8> = vec![];
+        let mut round_9_up = false;
+        loop {
+            let mut dig = b'0';
+            while b.cmp(&s) != Ordering::Less {
+                b = b.sub(&s);
+                dig += 1;
+            }
+            let j = b.cmp(&mlo);
+            let j1 = if mhi.cmp(&s) == Ordering::Greater {
+                Ordering::Greater
+            } else {
+                b.cmp(&s.sub(&mhi))
+            };
+            if j1 == Ordering::Equal && even {
+                if dig == b'9' {
+                    round_9_up = true;
+                    break;
+                }
+                if j == Ordering::Greater {
+                    dig += 1;
+                }
+                out.push(dig);
+                break;
+            }
+            if j == Ordering::Less || (j == Ordering::Equal && even) {
+                if !b.is_zero() && j1 == Ordering::Greater {
+                    let c = b.shl(1).cmp(&s);
+                    if c == Ordering::Greater || (c == Ordering::Equal && dig & 1 == 1) {
+                        if dig == b'9' {
+                            round_9_up = true;
+                            break;
+                        }
+                        dig += 1;
+                    }
+                }
+                out.push(dig);
+                break;
+            }
+            if j1 == Ordering::Greater {
+                if dig == b'9' {
+                    round_9_up = true;
+                    break;
+                }
+                out.push(dig + 1);
+                break;
+            }
+            out.push(dig);
+            b.mul_add(10, 0);
+            mhi.mul_add(10, 0);
+            mlo.mul_add(10, 0);
+        }
+        if round_9_up {
+            // `roundoff`: drop the trailing nines and bump the digit before.
+            while out.last() == Some(&b'9') {
+                out.pop();
+            }
+            match out.last_mut() {
+                Some(c) => *c += 1,
+                None => {
+                    k += 1;
+                    out.push(b'1');
+                }
+            }
+        }
+        while out.len() > 1 && out.last() == Some(&b'0') {
+            out.pop();
+        }
+        (out, k + 1)
+    }
+
     /// `Float#to_s`.
     pub fn float_to_s(f: f64) -> String {
         if f.is_nan() {
@@ -1666,10 +1853,8 @@ pub mod rb {
                 "0.0".into()
             };
         }
-        let e = format!("{:e}", f.abs());
-        let (mant, exp) = e.split_once('e').unwrap();
-        let digits: String = mant.chars().filter(|c| *c != '.').collect();
-        let decpt: i64 = exp.parse::<i64>().unwrap() + 1;
+        let (digits, decpt) = shortest_digits(f.abs());
+        let digits = String::from_utf8(digits).unwrap();
         let nd = digits.len() as i64;
         let mut out = String::new();
         if f < 0.0 {
