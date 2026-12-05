@@ -164,9 +164,6 @@ pub struct Ctx<'a> {
     pub prism: bool,
     /// The file's path: Parser's `__FILE__` is a `str` holding it.
     pub path: &'a [u8],
-    /// The source is `# encoding: binary` (method names are binary
-    /// strings, which the message quotes as they are).
-    pub binary: bool,
 }
 
 /// A Parser `send`/`csend`.
@@ -1676,11 +1673,11 @@ impl crate::cops::ConfiguredCop for Configured {
             ruby34: file.config.target_ruby_version() >= 3.4,
             prism: file.config.parser_engine() == "parser_prism",
             path: file.path.as_os_str().as_encoded_bytes(),
-            binary: file.source.encoding().is_binary(),
         };
         let mut finder = Finder {
             cop: self,
             ctx: &ctx,
+            source: file.source,
             offenses: vec![],
             seen: HashSet::new(),
         };
@@ -1693,14 +1690,19 @@ impl crate::cops::ConfiguredCop for Configured {
 struct Finder<'a> {
     cop: &'a Configured,
     ctx: &'a Ctx<'a>,
+    /// Decodes the method name: Parser's buffer is UTF-8 whatever the
+    /// source encoding (`def laté` in a Latin-1 file is named `laté`).
+    source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
 }
 
 impl Finder<'_> {
     fn check(&mut self, name: &[u8], body: &Node<'_>, begin: usize, end: usize) {
-        let quote = crate::source::Quote::of_bytes(name, self.ctx.binary);
-        let name = String::from_utf8_lossy(name);
+        // Parser's buffer is UTF-8 whatever the source encoding; a binary
+        // source's bytes stay as they are.
+        let quote = self.source.quote_bytes(name);
+        let name = self.source.decode_bytes(name);
         if self.cop.allowed.allowed(&name) {
             return;
         }
@@ -1877,7 +1879,7 @@ fn round2(x: f64) -> f64 {
     f / s
 }
 
-/// Ruby's `format('%.4g', v)` for a non-negative finite value.
+/// Ruby's `format('%.4g', v)` for a finite value.
 ///
 /// Ruby's `BSD__dtoa` (missing/dtoa.c) first generates digits in floating
 /// point. When what is left is within its error estimate of one half, it
@@ -1892,6 +1894,10 @@ fn round2(x: f64) -> f64 {
 /// small-integer path, which does not trim either (`10005.0` prints as
 /// `1.000e+04`).
 fn format_g4(v: f64) -> String {
+    // A negative `Max` (`-1` prints as `-1`, `-0.0` as `-0`).
+    if v.is_sign_negative() {
+        return format!("-{}", format_g4(-v));
+    }
     if v == 0.0 {
         return "0".to_string();
     }
@@ -2003,6 +2009,97 @@ mod tests {
         assert_eq!(format_g4(0.15), "0.15");
         assert_eq!(format_g4(10005.0), "1.000e+04");
         assert_eq!(format_g4(10004.0), "1e+04");
+    }
+
+    #[test]
+    fn g4_keeps_the_sign() {
+        assert_eq!(format_g4(-1.0), "-1");
+        assert_eq!(format_g4(-0.5), "-0.5");
+        assert_eq!(format_g4(-0.0), "-0");
+        assert_eq!(format_g4(0.0), "0");
+    }
+
+    /// The messages of `kind` under `yml` for `src`.
+    fn messages(kind: Kind, name: &'static str, yml: &str, src: &[u8]) -> Vec<String> {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::{ConfiguredCop, FileContext};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-method-complexity-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = configure(kind, name, &config.for_badge_owned(name), &config).unwrap();
+        let path = dir.join("t.rb");
+        let source = crate::source::SourceFile::from_bytes(path.clone(), src.to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let offenses = cop.investigate(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        offenses.into_iter().map(|o| o.message).collect()
+    }
+
+    /// Parser's buffer is UTF-8 whatever the source encoding: `def lat\xE9`
+    /// in a Latin-1 file is named `laté` (upstream 1.92.3's messages).
+    #[test]
+    fn latin1_method_names() {
+        let src = b"# encoding: iso-8859-1\ndef lat\xe9\n  a if b\nend\n";
+        let cases = [
+            (
+                Kind::AbcSize,
+                "Metrics/AbcSize",
+                "0",
+                "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/0]",
+            ),
+            (
+                Kind::AbcSize,
+                "Metrics/AbcSize",
+                "-1",
+                "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-1]",
+            ),
+            (
+                Kind::AbcSize,
+                "Metrics/AbcSize",
+                "-0.0",
+                "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-0]",
+            ),
+            (
+                Kind::Cyclomatic,
+                "Metrics/CyclomaticComplexity",
+                "0",
+                "Cyclomatic complexity for `laté` is too high. [2/0]",
+            ),
+            (
+                Kind::Cyclomatic,
+                "Metrics/CyclomaticComplexity",
+                "-1",
+                "Cyclomatic complexity for `laté` is too high. [2/-1]",
+            ),
+            (
+                Kind::Perceived,
+                "Metrics/PerceivedComplexity",
+                "0",
+                "Perceived complexity for `laté` is too high. [2/0]",
+            ),
+            (
+                Kind::Perceived,
+                "Metrics/PerceivedComplexity",
+                "-1",
+                "Perceived complexity for `laté` is too high. [2/-1]",
+            ),
+        ];
+        for (kind, name, max, want) in cases {
+            let yml = format!("AllCops:\n  NewCops: disable\n{name}:\n  Max: {max}\n");
+            assert_eq!(messages(kind, name, &yml, src), [want], "{name} Max {max}");
+        }
     }
 
     #[test]
