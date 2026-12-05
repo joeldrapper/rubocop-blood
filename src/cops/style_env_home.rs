@@ -28,8 +28,8 @@ const MSG: &str = "Use `Dir.home` instead.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EnvHome),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus, 9 real-world runs, full spec suite; Index*WriteNode sends (`ENV['HOME'] ||= x`) reported as upstream",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, full rubocop spec suite (4 offenses), Safe/SafeAutoCorrect true and TargetRubyVersion 2.7/3.4 variants, edge cases (`&.` skipped, `::ENV`/`Foo::ENV`, fetch with nil/default/block-pass/splat/kwargs/3 args, literal/numbered/`it` blocks, escaped and adjacent strings, heredoc, `Index*WriteNode` sends like `ENV['HOME'] ||= x`, CRLF, ISO-8859-1, Shift_JIS)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

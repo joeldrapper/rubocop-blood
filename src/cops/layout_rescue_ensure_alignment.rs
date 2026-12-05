@@ -31,7 +31,8 @@
 
 use super::util::{is_class_constructor_send, is_space, send_range};
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::LineIndex;
+use crate::rstring::State;
+use crate::source::{LineIndex, Quote};
 use ruby_prism::{CallNode, Location, Node, Visit};
 
 pub const COP_NAME: &str = "Layout/RescueEnsureAlignment";
@@ -690,20 +691,19 @@ impl<'pr> Walker<'_, '_, 'pr> {
         };
         let (kw_line, kw_col) = self.idx.line_col(kw.0);
         let (loc_line, loc_col) = self.idx.line_col(loc);
+        let kw_source = self.file.source.quote(kw.0, kw.1);
+        let beginning = self.file.source.quote(loc, end);
+        let message_state = Quote::state_of([&kw_source, &beginning], State::FORMATTED_BINARY);
         let message = format!(
             "`{}` at {}, {} is not aligned with `{}` at {}, {}.",
-            self.file.source.text(kw.0, kw.1),
-            kw_line,
-            kw_col,
-            self.file.source.text(loc, end),
-            loc_line,
-            loc_col,
+            kw_source.text, kw_line, kw_col, beginning.text, loc_line, loc_col,
         );
         let edits = self.autocorrect(kw.0, loc);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: kw.0,
             end: kw.1,
             // A block that makes no correction leaves the corrector empty,

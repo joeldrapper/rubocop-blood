@@ -8,6 +8,7 @@ use crate::config::bridge::BridgeRegistry;
 use crate::config::value::hget;
 use crate::config::{Config, CopConfig, RegistryOptions, Value};
 use crate::cops::ConfiguredCop;
+use crate::cops::mixins::variable_force::JOINING_COPS;
 use crate::directives::{CopIndex, DirectiveConfig};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -103,6 +104,48 @@ fn prism_version(config: &Config) -> Option<ruby_prism::Version> {
     })
 }
 
+/// `RUBOCOP_NATIVE_EXPECT_NATIVE=Dept/A,Dept/B`: the cops a test harness
+/// (bench/copdiff.rb, bench/difftest.rb) is checking. A native cop that
+/// quietly falls back to the bridge (its `configure` failing, say) would make
+/// the harness compare upstream with upstream and report no diffs, so the run
+/// stops instead.
+pub(crate) fn expect_native() -> Option<&'static std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("RUBOCOP_NATIVE_EXPECT_NATIVE").ok()?;
+        let set: std::collections::HashSet<String> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
+}
+
+/// `name` (qualified) is listed: by itself, by its department, or
+/// unqualified (`--only InclusiveLanguage` selects `Naming/InclusiveLanguage`).
+pub(crate) fn expects(list: &std::collections::HashSet<String>, name: &str) -> bool {
+    list.contains(name)
+        || name
+            .split_once('/')
+            .is_some_and(|(d, c)| list.contains(d) || list.contains(c))
+}
+
+fn expected_native_failed(cop: &str, why: &str, config: &Config) -> ! {
+    let at = config.loaded_path().map_or_else(
+        || "the default configuration".to_string(),
+        |p| p.to_string(),
+    );
+    eprintln!(
+        "rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: {cop} would run in the Ruby bridge \
+         (configuration {at}): {why}"
+    );
+    std::process::exit(2);
+}
+
 impl ConfigPlan {
     pub fn new(config: Arc<Config>, sel: &Selection, index: Arc<CopIndex>) -> ConfigPlan {
         let style_guide_only = sel.only_guide_cops
@@ -145,22 +188,62 @@ impl ConfigPlan {
         }
         let mut native = HashMap::new();
         let disable_uncorrectable = sel.autocorrect.is_some_and(|a| a.disable_uncorrectable);
+        let expect = expect_native();
         if !sel.bridge_only && !disable_uncorrectable {
             for n in &names {
-                if let Some(cop) = crate::cops::find(n) {
+                let why = if let Some(cop) = crate::cops::find(n) {
                     // Corrections stay in the bridge until the port's are
                     // verified (`NativeCop::native_autocorrect`).
                     if sel.autocorrect.is_some()
                         && super::correct::supports_autocorrect(n)
                         && !crate::cops::native_autocorrect(cop)
                     {
-                        continue;
+                        "its native_autocorrect is false, so -a/-A runs it in the bridge".into()
+                    } else {
+                        let cop_config = config.for_badge_arc(n);
+                        match cop.configure(&cop_config, &config) {
+                            Ok(c) => {
+                                native.insert(n.clone(), Arc::from(c));
+                                continue;
+                            }
+                            Err(e) => format!("configure failed: {e}"),
+                        }
                     }
-                    let cop_config = config.for_badge_arc(n);
-                    if let Ok(c) = cop.configure(&cop_config, &config) {
-                        native.insert(n.clone(), Arc::from(c));
+                } else {
+                    "it has no native implementation".to_string()
+                };
+                if expect.is_some_and(|x| expects(x, n)) && enabled.contains(n) {
+                    expected_native_failed(n, &why, &config);
+                }
+            }
+            // Upstream's VariableForce cops share one force, whose hook
+            // errors stop all of them: keep them on one side, all in the
+            // bridge when one of them can't be native.
+            if JOINING_COPS
+                .iter()
+                .any(|j| names.iter().any(|n| n == j) && !native.contains_key(*j))
+            {
+                for j in JOINING_COPS {
+                    if native.remove(j).is_some()
+                        && expect.is_some_and(|x| expects(x, j))
+                        && enabled.iter().any(|n| n == j)
+                    {
+                        expected_native_failed(
+                            j,
+                            "another VariableForce cop runs in the bridge, and the cops sharing upstream's force go there together",
+                            &config,
+                        );
                     }
                 }
+            }
+        } else if let Some(x) = expect {
+            if let Some(n) = enabled.iter().find(|n| expects(x, n)) {
+                let why = if sel.bridge_only {
+                    "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge"
+                } else {
+                    "--disable-uncorrectable runs every cop in the bridge"
+                };
+                expected_native_failed(n, why, &config);
             }
         }
         ConfigPlan {

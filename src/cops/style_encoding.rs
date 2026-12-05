@@ -31,9 +31,9 @@ const MSG: &str = "Unnecessary utf-8 encoding comment.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Encoding),
-    notes: "line-based; private port of MagicComment (Emacs/Vim/simple); zero diffs on spec, src and default corpora and adversarial inputs, autocorrect a/A identical",
+    notes: "line-based; private port of MagicComment (Emacs/Vim/simple); 0 diffs: spec corpus, src+default repos, ISO-8859-1/Shift_JIS/binary LF+CRLF fixtures (-A byte-identical), difftest -a/-A repos and -A specs; no options",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

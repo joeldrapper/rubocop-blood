@@ -23,6 +23,16 @@
 //!   lexers are emulated from the source ([`old_lexer_content`]). Parser
 //!   reads the buffer with CRLF as LF, so a literal CRLF is LF here too.
 //! * `source` is the range's text as the buffer has it (UTF-8, LF).
+//!
+//! Upstream quirks kept on purpose:
+//!
+//! * `preferred_argument` escapes single quotes after `\"` has become
+//!   `"`, so content holding both `"` and `\'` (`/"\'/`) is corrected to
+//!   `'"\\''`, which is not valid Ruby.
+//! * A regexp spanning lines becomes a single-quoted string with the
+//!   newline in it, and a line continuation inside it is dropped.
+//! * `DETERMINISTIC_REGEX` is checked against the source, so an escaped
+//!   non-ASCII character (`/\é/`) qualifies while a bare one does not.
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Visit};
@@ -32,7 +42,7 @@ pub const COP_NAME: &str = "Style/RedundantRegexpArgument";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpArgument),
     status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\\M-\\xHH` masking quirk), \\xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages)",
+    notes: "0 diffs, autocorrect -a/-A byte-identical: spec corpus, real repos (own and default config), Style/StringLiterals double_quotes (enabled and disabled), TargetRubyVersion 2.7-3.4 (regexp content per Parser lexer: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 incl. `\\M-\\xHH` masking quirk, Prism unescaped 3.3+, reparsed with LF when the literal has CRLF), ISO-8859-1/Shift_JIS/binary fixtures LF and CRLF with escaped non-ASCII text. Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge (their non-UTF-8 messages match upstream since issue #181)",
 };
 
 pub struct RedundantRegexpArgument;

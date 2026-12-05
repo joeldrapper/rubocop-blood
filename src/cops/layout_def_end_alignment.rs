@@ -24,6 +24,7 @@
 
 use super::util::alignment_corrector;
 use crate::offense::{Edit, Offense, Severity};
+use crate::rstring::State;
 use crate::source::LineIndex;
 use ruby_prism::{CallNode, DefNode, Node, Visit};
 use std::collections::HashSet;
@@ -208,11 +209,13 @@ impl<'a> Walker<'a> {
         {
             return;
         }
+        let source = self.source.quote(align.0, align.1);
+        let message_state = source.state(State::FORMATTED_BINARY);
         let message = format!(
             "`end` at {}, {} is not aligned with `{}` at {}, {}.",
             self.line(end.0) + 1,
             self.col(end.0),
-            self.source.text(align.0, align.1),
+            source.text,
             self.line(align.0) + 1,
             self.col(align.0),
         );
@@ -256,6 +259,7 @@ impl<'a> Walker<'a> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: end.0,
             end: end.1,
             correctable: !empty,

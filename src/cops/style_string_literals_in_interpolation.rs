@@ -26,9 +26,12 @@ const MSG_DOUBLE: &str = "Prefer double-quoted strings inside interpolations.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StringLiteralsInInterpolation),
-    notes: "zero diffs: spec corpus (both styles) and real-world corpus",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), \
+            fixtures for both EnforcedStyles, Preview, bad style, TargetRubyVersion 2.6/3.4 \
+            (_1/it blocks), CRLF, latin-1/shift_jis/invalid UTF-8, heredocs, dsym, regexp, %r, \
+            %W/%I, xstr nesting, csend, ::Const, directives, escapes and %/?/__FILE__ literals",
 };
 
 pub struct StringLiteralsInInterpolation;

@@ -34,9 +34,12 @@ use ruby_prism::{Node, Visit};
 pub const COP_NAME: &str = "Lint/ConstantDefinitionInBlock";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConstantDefinitionInBlock),
-    notes: "",
+    notes: "0 diffs: spec corpus, 10 real-repo runs (src+default), AllowedMethods, \
+            IgnoredMethods/ExcludedMethods (strings, symbol entry, regexp entry), \
+            Ruby 3.4 it/numblock, adversarial edge files (parens, rescue/ensure bodies, \
+            lambda/super/csend/index blocks, op/or/multi-assign, scoped casgn).",
 };
 
 const MSG: &str = "Do not define constants this way within a block.";

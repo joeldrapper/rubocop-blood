@@ -38,8 +38,8 @@ pub const COP_NAME: &str = "Style/NegatedIfElseCondition";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&NegatedIfElseCondition),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus, 9 real-world runs, rubocop spec suite, scratch cases (unless/ternary/then/`;`, begin unwrapping, block-pass, CRLF, directives, nested corrections); upstream's NoMethodError (`a.!=` without args) and ClobberingError (`if !x then else b end`) reproduced as cop errors",
+    status: super::Status::Verified,
+    notes: "verified 0 diffs: spec corpus (28), 5 default repos (115), Enabled/TargetRubyVersion 2.7/3.4/SafeAutoCorrect:false variants on rails/discourse/mastodon, -a/-A acdiff on specs+rails/mastodon/sinatra+variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it, unless/then/;, begin unwrapping, directives); upstream NoMethodError/ClobberingError reproduced",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

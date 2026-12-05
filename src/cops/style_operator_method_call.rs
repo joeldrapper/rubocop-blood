@@ -16,6 +16,12 @@
 //! * the argument is a splat, forwarded argument or block pass, or a hash
 //!   (braced or not) whose first element is a double splat.
 //!
+//! Under parser_whitequark a spaced sign folds into the numeric literal
+//! below any postfix calls (`- 1.+(2)` is `(send (int -1) :+ (int 2))`),
+//! where Prism has a `-@`/`+@` call around `1.+(2)`
+//! (`util::signed_numeric_operand`): that operand takes the sign call's
+//! Parser parent, and it starts at the sign.
+//!
 //! The correction: when the call is "chained" (its Parser parent is a
 //! `send`/`csend` and the call is not that parent's first argument, or is the
 //! first argument of a binary operator other than `[]`), the parenthesized
@@ -28,6 +34,7 @@
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, Visit};
+use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/OperatorMethodCall";
 
@@ -58,6 +65,8 @@ struct Configured {
     /// `it` is `(lvar :it)` (Prism translation, target 3.4+), not
     /// `(send nil :it)`.
     it_lvar: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for OperatorMethodCall {
@@ -73,6 +82,7 @@ impl super::NativeCop for OperatorMethodCall {
         Ok(Box::new(Configured {
             it_lvar: config.parser_engine() != "parser_whitequark"
                 && config.target_ruby_version() >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -87,6 +97,8 @@ impl super::ConfiguredCop for Configured {
         let mut w = Walker {
             buf: &buf,
             it_lvar: self.it_lvar,
+            whitequark: self.whitequark,
+            signs: HashMap::new(),
             ctx: None,
             offenses: vec![],
         };
@@ -109,6 +121,9 @@ struct Parent {
 struct Walker<'b, 'a> {
     buf: &'b parentheses_corrector::Buffer<'a>,
     it_lvar: bool,
+    whitequark: bool,
+    /// A folded literal's start to its spaced sign's start (whitequark).
+    signs: HashMap<usize, usize>,
     /// The range of the child about to be visited, with its Parser parent.
     ctx: Option<(usize, usize, Parent)>,
     offenses: Vec<Offense>,
@@ -203,6 +218,7 @@ impl Walker<'_, '_> {
         let sel = call.message_loc().expect("operator call has a selector");
         let (sb, se) = (sel.start() as usize, sel.end() as usize);
         let (nb, ne) = range(&call.as_node());
+        let nb = self.signs.get(&nb).copied().unwrap_or(nb);
         // `chained?`
         let chained = parent.is_some_and(|p| !p.first_arg || p.binop_not_index);
         let rhs_begin = rhs.location().start() as usize;
@@ -319,6 +335,14 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
         let ctx = self.ctx.take();
         let me = range(&node.as_node());
         let parent = ctx.and_then(|(b, e, p)| ((b, e) == me).then_some(p));
+        if self.whitequark
+            && let Some((operand, lit)) = super::util::signed_numeric_operand(node)
+        {
+            // No `-@` send in Parser: the operand is the sign call's node.
+            self.signs.insert(lit.location().start() as usize, me.0);
+            self.with_ctx(&operand, parent);
+            return;
+        }
         self.check(node, parent);
         let start = node.location().start() as usize;
         let name = node.name();
@@ -806,12 +830,18 @@ mod tests {
 
     /// (offense begin, corrected source) per offense, each corrected alone.
     fn run(src: &str, it_lvar: bool) -> Vec<(usize, String)> {
+        run_engine(src, it_lvar, false)
+    }
+
+    fn run_engine(src: &str, it_lvar: bool, whitequark: bool) -> Vec<(usize, String)> {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         let buf = parentheses_corrector::Buffer::new(&source);
         let mut w = Walker {
             buf: &buf,
             it_lvar,
+            whitequark,
+            signs: HashMap::new(),
             ctx: None,
             offenses: vec![],
         };
@@ -843,6 +873,20 @@ mod tests {
         assert_eq!(fixed("a[foo.+(x)] = 1"), ["a[(foo + x)] = 1"]);
         assert_eq!(fixed("bar foo.+ x"), ["bar foo + x"]);
         assert_eq!(fixed("qux(1, foo.+(\n  y\n), 2)"), ["qux(1, (foo + y), 2)"]);
+    }
+
+    #[test]
+    fn spaced_sign_folds_under_whitequark() {
+        let wq = |src: &str| -> Vec<String> {
+            run_engine(src, false, true)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect()
+        };
+        // `(send (int -1) :+ (int 2))` has no `send` parent.
+        assert_eq!(wq("- 1.+(2)"), ["- 1 + (2)"]);
+        assert_eq!(wq("x = - 1.+(2)"), ["x = - 1 + (2)"]);
+        assert_eq!(fixed("- 1.+(2)"), Vec::<String>::new());
     }
 
     #[test]

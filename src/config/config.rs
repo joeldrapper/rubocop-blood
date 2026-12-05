@@ -810,6 +810,25 @@ impl Config {
         let g = self.ctx.globals();
         !g.feature_targets.is_empty() || !g.loaded_plugins.is_empty()
     }
+
+    /// Whether the plugin or required feature `gem` is loaded so far
+    /// (process-wide, like [`Config::extensions_loaded`]).
+    pub fn extension_loaded(&self, gem: &str) -> bool {
+        let g = self.ctx.globals();
+        g.loaded_plugins.iter().any(|p| p == gem) || g.feature_targets.iter().any(|f| f == gem)
+    }
+
+    /// The installed gem's directory, as the config loader finds it for an
+    /// `inherit_gem`; `None` when the helper can't say.
+    pub fn gem_dir(&self, gem: &str) -> Option<String> {
+        let resp =
+            super::helper::call(&self.ctx, serde_json::json!({"op": "gem_path", "gem": gem}))
+                .ok()?;
+        resp.get("path")
+            .and_then(|p| p.as_str())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    }
 }
 
 /// `Array#|`.

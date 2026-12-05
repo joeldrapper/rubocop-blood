@@ -45,7 +45,9 @@
 //!   Ruby and Rails versions as recorded in `vendor/rubocop/registry.json`.
 //! - Syntax: a cop never sees a file Prism rejects, or one the worker's
 //!   parser rejects for the target Ruby (upstream runs no cop but
-//!   `Lint/Syntax` on those); such files go to the bridge whole.
+//!   `Lint/Syntax` on those). At a Prism target, when every cop in the
+//!   team is a core cop, the runner reports `Lint/Syntax` for them natively
+//!   (`lint_syntax::prism_offenses`); otherwise they go to the bridge whole.
 //! - Disable comments, `Lint/RedundantCopDisableDirective`, sorting.
 //! - Autocorrect: whether the cop corrects in this run (`-a`/`-A`,
 //!   `AutoCorrect`, `Safe`/`SafeAutoCorrect`, from the cop's
@@ -72,6 +74,14 @@
 //!   `Lint` and `Security` warning, `Metrics` refactor, everything else
 //!   convention) unless the cop passes `severity:` itself;
 //! - `message`: the bare message (no `Cop/Name: ` prefix, no details);
+//! - `message_state`: `None` for a plain UTF-8 message. A message that
+//!   quotes non-ASCII bytes of a `# encoding: binary` source is a binary
+//!   Ruby string upstream, written out byte for byte (or making a formatter
+//!   raise): quote such text with `SourceFile::quote` (or `exact_text` when
+//!   the correction uses it too, turned back into bytes with `text_bytes`),
+//!   and set the state of the string upstream's cop builds
+//!   (`State::FORMATTED_BINARY` for `format`, `State::BINARY` for
+//!   interpolation); see `src/rstring.rs`;
 //! - `begin`/`end`: the offense range as byte offsets into
 //!   `SourceFile::raw` (upstream's character offsets are converted at the
 //!   reporting boundary; CRLF and non-UTF-8 encodings are handled there);
@@ -188,9 +198,22 @@ pub struct FileContext<'a> {
     /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
     /// process (`Lint/ShadowedException` resolves constants in it).
     pub parallel: bool,
+    /// The run's registry options (`--only`, `--safe`, pending and preview
+    /// flags), for cops that ask `processed_source.registry.enabled?` about
+    /// another cop. `None` outside a run: default options.
+    pub registry: Option<&'a crate::config::RegistryOptions>,
     /// Corrections tied to no offense ([`Self::correct`]), drained by the
     /// runner after each cop.
     pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
+    /// The cops of [`mixins::variable_force::JOINING_COPS`] that share
+    /// upstream's one `VariableForce` with the cop being run on this file
+    /// (the native cops of its `Commissioner`: correcting or not), in team
+    /// order; set by the runner. See `VariableForce::run_joined`.
+    pub force_cops: std::cell::RefCell<Vec<&'static str>>,
+    /// Where `Lint/UselessAssignment`'s hook raises on this file (the
+    /// ordinal of the `after_leaving_scope` call), computed once by
+    /// `VariableForce::run_joined`.
+    pub vf_abort: std::cell::OnceCell<Option<usize>>,
 }
 
 /// A correction a cop makes with upstream's `Base#correct(range)` outside
@@ -238,7 +261,10 @@ impl<'a> FileContext<'a> {
             autocorrect: false,
             stdin: false,
             parallel: false,
+            registry: None,
             corrections: std::cell::RefCell::new(Vec::new()),
+            force_cops: std::cell::RefCell::new(Vec::new()),
+            vf_abort: std::cell::OnceCell::new(),
         }
     }
 
@@ -2517,7 +2543,57 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Style/ZeroLengthPredicate").is_none());
+        // Any cop still on the bridge has no native implementation.
+        if let Some((name, _)) = ALL.iter().find(|(_, c)| c.native.is_none()) {
+            assert!(find(name).is_none(), "{name}");
+        }
         assert!(find("Custom/NotACop").is_none());
+    }
+
+    /// Every native cop configures with the default configuration (at the
+    /// default target Ruby and at a Prism one). A cop whose `configure`
+    /// fails runs in the bridge without a word, so its port would do
+    /// nothing, and bench/copdiff.rb would compare upstream with upstream.
+    #[test]
+    fn every_native_cop_configures_with_the_default_config() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        let mut failures = vec![];
+        let mut checked = 0;
+        for yml in ["", "AllCops:\n  TargetRubyVersion: 3.4\n"] {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-default-configure-{}-{}",
+                std::process::id(),
+                yml.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            if !yml.is_empty() {
+                std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            }
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            for (name, cop) in ALL {
+                let Some(native) = cop.native else { continue };
+                checked += 1;
+                let cop_config = config.for_badge_owned(name);
+                if let Err(e) = native.configure(&cop_config, &config) {
+                    let target = if yml.is_empty() {
+                        "default target"
+                    } else {
+                        "Ruby 3.4"
+                    };
+                    failures.push(format!("{name} ({target}): {e}"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(checked > 400, "{checked}");
+        assert!(
+            failures.is_empty(),
+            "configure failed:\n{}",
+            failures.join("\n")
+        );
     }
 }

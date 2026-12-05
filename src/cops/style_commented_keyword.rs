@@ -39,9 +39,9 @@ pub const COP_NAME: &str = "Style/CommentedKeyword";
 
 /// The native-cop hook ([`super::NativeCop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CommentedKeyword),
-    notes: "0 diffs incl. autocorrect -a/-A: spec corpus and all corpus variants (rubocop-md guides included); text-based like upstream (keyword lines inside strings count); the moved comment is inserted at column 0 (upstream quirk)",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture; text-based like upstream (keyword lines inside strings count); the moved comment is inserted at column 0 (upstream quirk)",
 };
 
 pub struct CommentedKeyword;

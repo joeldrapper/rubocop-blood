@@ -37,9 +37,9 @@ const MSG: &str = "Use the double pipe equals operator `||=` instead.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&OrAssignment),
-    notes: "0 diffs on the spec corpus, src and default corpora, and adversarial inputs (unless/else swaps, elsif, multi-statement branches, CRLF, heredocs); autocorrect: difftest -a 0 diffs (corpus + rubocop specs), -A by hand on adversarial inputs. Reproduces upstream `unless` quirk: `x = unless x then 1 else x end` corrects to `x ||= x`",
+    notes: "Verified 2026-12-05 against 1.92.3: 0 diffs on offenses and on autocorrect -a/-A (spec corpus and full corpus), plus adversarial inputs at TargetRubyVersion 2.7 and 3.4 (unless/else swaps, elsif, multi-statement branches, nested offenses, CRLF, heredocs, `it`). An `elsif` offense ends at its else body (Parser has no `end` there). Ruby 3.4's bare `it` counts as `(lvar :it)`. Reproduces upstream `unless` quirk: `x = unless x then 1 else x end` corrects to `x ||= x`",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -69,14 +69,17 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        let it_lvar = file.config.target_ruby_version() >= 3.4;
+        check(file.source, &file.parse.node(), it_lvar)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+/// `it_lvar`: Ruby 3.4+, where Parser reads a bare `it` as `(lvar :it)`.
+pub fn check(source: &SourceFile, root: &Node<'_>, it_lvar: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
+        it_lvar,
         offenses: Vec::new(),
     };
     v.visit(root);
@@ -183,13 +186,16 @@ fn is_if_type(n: &Node<'_>) -> bool {
 }
 
 /// The name of `{lvar ivar cvar gvar}`.
-fn var_name<'pr>(n: &Node<'pr>) -> Option<&'pr [u8]> {
+fn var_name<'pr>(n: &Node<'pr>, it_lvar: bool) -> Option<&'pr [u8]> {
     if let Some(v) = n.as_local_variable_read_node() {
         Some(v.name().as_slice())
     } else if let Some(v) = n.as_instance_variable_read_node() {
         Some(v.name().as_slice())
     } else if let Some(v) = n.as_class_variable_read_node() {
         Some(v.name().as_slice())
+    } else if it_lvar && n.as_it_local_variable_read_node().is_some() {
+        // Ruby 3.4's `it` is `(lvar :it)` in Parser, a `send` before.
+        Some(b"it")
     } else {
         n.as_global_variable_read_node()
             .map(|v| v.name().as_slice())
@@ -222,13 +228,13 @@ fn parser_if<'pr>(n: &Node<'pr>) -> Option<ParserIf<'pr>> {
 
 struct Checker<'a> {
     source: &'a SourceFile,
+    it_lvar: bool,
     offenses: Vec<Offense>,
 }
 
 impl Checker<'_> {
-    fn add(&mut self, node: &Node<'_>, name: (usize, usize), default: (usize, usize)) {
-        let l = node.location();
-        let (begin, end) = (l.start() as usize, l.end() as usize);
+    fn add(&mut self, node: &Node<'_>, end: usize, name: (usize, usize), default: (usize, usize)) {
+        let begin = node.location().start() as usize;
         let replacement = format!(
             "{} ||= {}",
             self.source.text(name.0, name.1),
@@ -257,13 +263,13 @@ impl Checker<'_> {
         let Some(pif) = parser_if(&value) else {
             return;
         };
-        if var_name(&pif.cond) != Some(name) {
+        if var_name(&pif.cond, self.it_lvar) != Some(name) {
             return;
         }
         let Some(Branch::Node(ib)) = &pif.if_branch else {
             return;
         };
-        if var_name(ib) != Some(name) {
+        if var_name(ib, self.it_lvar) != Some(name) {
             return;
         }
         let Some(else_branch) = &pif.else_branch else {
@@ -281,12 +287,12 @@ impl Checker<'_> {
         } else {
             else_branch.range()
         };
-        self.add(node, name_range, default);
+        self.add(node, node.location().end() as usize, name_range, default);
     }
 
     /// `on_if`.
     fn on_if(&mut self, node: &Node<'_>, pif: ParserIf<'_>) {
-        let Some(name) = var_name(&pif.cond) else {
+        let Some(name) = var_name(&pif.cond, self.it_lvar) else {
             return;
         };
         if pif.if_branch.is_some() {
@@ -302,7 +308,23 @@ impl Checker<'_> {
             return;
         }
         let l = value.location();
-        self.add(node, name_range, (l.start() as usize, l.end() as usize));
+        // Parser's `elsif` node has no `end`: its expression stops at the
+        // else body (here the assignment), where Prism's runs to `end`.
+        let is_elsif = node
+            .as_if_node()
+            .and_then(|i| i.if_keyword_loc())
+            .is_some_and(|k| k.as_slice() == b"elsif");
+        let end = if is_elsif {
+            eb.location().end() as usize
+        } else {
+            node.location().end() as usize
+        };
+        self.add(
+            node,
+            end,
+            name_range,
+            (l.start() as usize, l.end() as usize),
+        );
     }
 }
 
@@ -346,7 +368,7 @@ mod tests {
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node());
+        let mut offs = check(&file, &result.node(), true);
         crate::offense::sort(&mut offs);
         offs.iter()
             .map(|o| {
@@ -398,5 +420,10 @@ mod tests {
         assert!(corrections("unless x\n  x = 2\nend\n").is_empty());
         assert!(corrections("x = 1\nunless x\n  y = 2\nend\n").is_empty());
         assert!(corrections("x = 1\nunless x\n  x = 2\n  y\nend\n").is_empty());
+        // An `elsif` ends at its else body, not at the shared `end`.
+        assert_eq!(
+            run("x = 1\nif a\nelsif x\nelse\n  x = 2\nend\n"),
+            vec![(11, 31, "x ||= 2".to_string())]
+        );
     }
 }

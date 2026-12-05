@@ -35,8 +35,8 @@ use ruby_prism::{Location, Node, Visit};
 pub const COP_NAME: &str = "Style/SwapValues";
 pub const COP: super::Cop = super::Cop {
     native: Some(&SwapValues),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus); fixtures for all assignment types, ::Const/foo::Const const_name quirk, call/super/yield/return/array/if/unless/when/rescue siblings, csend, _1/it at 2.6/3.4, for-loop NoMethodError, overlapping-correction ClobberingError, directives, heredocs, CRLF, ISO-8859-1, SafeAutoCorrect/AutoCorrect false",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

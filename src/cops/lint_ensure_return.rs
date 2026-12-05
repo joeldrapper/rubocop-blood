@@ -32,9 +32,9 @@ pub const COP_NAME: &str = "Lint/EnsureReturn";
 const MSG: &str = "Do not return from an `ensure` block.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EnsureReturn),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 5 repos own+default config, edge cases (lambda/-> forms, &., def/defs, nested ensure, numblock/itblock, CRLF, heredoc, multibyte) at Ruby 2.7 and 3.4; no options, no autocorrect",
 };
 
 pub struct EnsureReturn;

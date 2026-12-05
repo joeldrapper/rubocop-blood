@@ -31,10 +31,13 @@
 //!   `casgn` with a scope) whose value is an IntegerNode; `binary_operator`
 //!   is Parser's operator. The variable's source is the name (the target
 //!   path for a constant path).
+//! * Under parser_whitequark a spaced sign folds into the literal (`x + - 0`
+//!   is `(send (lvar :x) :+ (int 0))`, `x * + 1` multiplies by `(int 1)`),
+//!   where Prism has a `-@`/`+@` CallNode (`util::signed_numeric`).
 //! * Offenses can't nest (an offending call's receiver is never itself an
 //!   offending node), so plain `replace` edits are enough.
 
-use super::util::{offense, send_range};
+use super::util::{offense, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Location, Node, Visit};
@@ -78,6 +81,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -87,13 +91,28 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'s> {
     src: &'s [u8],
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
 /// `useless?(operation, number)` for a value matching `(int $_)`.
 /// Parser also builds `__LINE__` as an `int` (its line), so on line 1 it is
 /// the number 1 (Prism's SourceLineNode).
-fn useless(src: &[u8], op: &[u8], value: &Node<'_>) -> bool {
+fn useless(src: &[u8], op: &[u8], value: &Node<'_>, whitequark: bool) -> bool {
+    // A spaced sign Parser folds into the literal (`- 0`, `+ 1`).
+    let mut negate = false;
+    let folded;
+    let value = match value.as_call_node().filter(|_| whitequark) {
+        Some(sign) => match signed_numeric(&sign) {
+            Some(lit) => {
+                negate = sign.name().as_slice() == b"-@";
+                folded = lit;
+                &folded
+            }
+            None => return false,
+        },
+        None => value,
+    };
     if let Some(line) = value.as_source_line_node() {
         let start = line.location().start() as usize;
         let first_line = !src[..start].contains(&b'\n');
@@ -104,6 +123,7 @@ fn useless(src: &[u8], op: &[u8], value: &Node<'_>) -> bool {
     };
     let v = int.value();
     let (negative, digits) = v.to_u32_digits();
+    let negative = negative != negate;
     let len = digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
     match &digits[..len] {
         [] => matches!(op, b"+" | b"-"),
@@ -178,7 +198,7 @@ impl Walker<'_> {
             return;
         };
         let args: Vec<Node<'_>> = args.arguments().iter().collect();
-        if args.len() != 1 || !useless(self.src, name, &args[0]) {
+        if args.len() != 1 || !useless(self.src, name, &args[0], self.whitequark) {
             return;
         }
         let (b, e) = send_range(call);
@@ -193,7 +213,7 @@ impl Walker<'_> {
         op: &[u8],
         value: &Node<'_>,
     ) {
-        if !useless(self.src, op, value) {
+        if !useless(self.src, op, value, self.whitequark) {
             return;
         }
         let v = self.slice(var).to_vec();

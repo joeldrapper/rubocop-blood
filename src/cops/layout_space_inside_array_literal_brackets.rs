@@ -37,8 +37,8 @@ pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceInsideArrayLiteralBrackets),
     status: super::Status::Verified,
     notes: "Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). \
-            Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files \
-            (rails src), where no native correction is applied yet (runner gap, any cop).",
+            Native autocorrect: difftest `-a`/`-A` clean on the spec suites and the full corpus \
+            (rubocop-md Markdown files in rails src included).",
     ..super::Cop::BRIDGE
 };
 
@@ -95,10 +95,8 @@ impl super::NativeCop for SpaceInsideArrayLiteralBrackets {
         }))
     }
 
-    /// `false` until native corrections work on rubocop-md Markdown files
-    /// (see `notes`); every other file gives 0 diffs with `-a` and `-A`.
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 

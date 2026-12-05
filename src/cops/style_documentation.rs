@@ -43,6 +43,9 @@
 //! raise (`NoMethodError`, `namespace` on that node's `RuboCop::AST` class),
 //! so the class gets no offense and we report the same cop error at it.
 //!
+//! Names, source slices and comment text are decoded with the file's
+//! encoding (`SourceFile::decode_bytes`), as Parser's UTF-8 buffer has them.
+//!
 //! `AllCops: UseProjectIndex` sends the cop to the bridge (see
 //! `docs/project-index.md`); without an index upstream is file-local, which
 //! is what runs here.
@@ -58,9 +61,9 @@ pub const COP_NAME: &str = "Style/Documentation";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Documentation),
-    notes: "Parser comment association rebuilt on Prism; zero diffs on the spec corpus, 9 real-world runs and adversarial AllowedConstants/Keywords configs; UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error",
+    notes: "Parser comment association rebuilt on Prism. Verified 0 diffs: spec corpus, 5 repos src + default; AllowedConstants (plain and non-ASCII names; namespaced names, which never match the short name upstream either), Style/CommentAnnotation Keywords (custom, empty, non-ASCII), AllCops Preview (--preview and Preview: true disable it, an explicit Enabled: true keeps it), default/replaced/merged/empty Exclude and spec/test Include, at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism); edge cases (:nodoc: and :nodoc: all, annotations, magic and directive comments, namespaces, include-only, constants-only, private_constant, Struct.new/Class.new, class << self, heredocs, CRLF, ISO-8859-1 names and comments). UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -151,8 +154,16 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let comments = crate::directives::comments(file.parse);
         let lines = file.source.line_index();
-        let (offenses, raised) =
-            check(&file.source.raw, &file.parse.node(), &comments, lines, self);
+        // Names and source text as Parser's buffer has them: in UTF-8.
+        let decode = |b: &[u8]| file.source.decode_bytes(b).into_owned();
+        let (offenses, raised) = check(
+            &file.source.raw,
+            &file.parse.node(),
+            &comments,
+            lines,
+            self,
+            &decode,
+        );
         for r in raised {
             let (line, column) = lines.line_col(r.at);
             file.cop_error(super::CopError {
@@ -1587,7 +1598,12 @@ struct Ctx<'a, 'pr, 's> {
     assoc: &'a [Vec<usize>],
     lines: &'a crate::source::LineIndex,
     cop: &'a Configured,
+    /// Source bytes as UTF-8 (`SourceFile::decode_bytes`).
+    decode: &'a Decode<'a>,
 }
+
+/// Re-encodes bytes of the file's source encoding to UTF-8.
+pub type Decode<'a> = dyn Fn(&[u8]) -> String + Sync + 'a;
 
 /// Whether the file has a class or module at all.
 /// Whether the file has a class or module at all, and how deep it nests.
@@ -1634,6 +1650,7 @@ pub fn check(
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
+    decode: &Decode<'_>,
 ) -> (Vec<Offense>, Vec<Raised>) {
     let mut scan = Scan::default();
     scan.visit(root);
@@ -1647,7 +1664,7 @@ pub fn check(
                 .stack_size(DEEP_STACK)
                 .spawn_scoped(s, || {
                     let parse = ruby_prism::parse(src);
-                    run(src, &parse.node(), comments, lines, cop)
+                    run(src, &parse.node(), comments, lines, cop, decode)
                 })
                 .ok()
                 .map(|h| h.join())
@@ -1658,7 +1675,7 @@ pub fn check(
             None => {}
         }
     }
-    run(src, root, comments, lines, cop)
+    run(src, root, comments, lines, cop, decode)
 }
 
 fn run(
@@ -1667,14 +1684,33 @@ fn run(
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
+    decode: &Decode<'_>,
 ) -> (Vec<Offense>, Vec<Raised>) {
     let tree = Builder::build(root, cop.settings.whitequark);
+    // `Comment#text` comes from Parser's buffer: transcoded to UTF-8, so a
+    // non-ASCII annotation keyword matches in a non-UTF-8 file.
+    let texts: Vec<std::borrow::Cow<'_, [u8]>> = comments
+        .iter()
+        .map(|c| {
+            let raw = c.text(src);
+            if raw.is_ascii() {
+                return std::borrow::Cow::Borrowed(raw);
+            }
+            let text = decode(raw);
+            if text.as_bytes() == raw {
+                std::borrow::Cow::Borrowed(raw)
+            } else {
+                std::borrow::Cow::Owned(text.into_bytes())
+            }
+        })
+        .collect();
     let infos: Vec<CommentInfo<'_>> = comments
         .iter()
-        .map(|c| CommentInfo {
+        .zip(&texts)
+        .map(|(c, text)| CommentInfo {
             end: c.end,
             line: lines.line_of(c.begin),
-            text: c.text(src),
+            text,
         })
         .collect();
     let assoc = associate(&tree, &infos, lines);
@@ -1685,6 +1721,7 @@ fn run(
         assoc: &assoc,
         lines,
         cop,
+        decode,
     };
     let mut out = vec![];
     let mut raised = vec![];
@@ -1894,7 +1931,7 @@ impl Ctx<'_, '_, '_> {
             .settings
             .allowed_constants
             .iter()
-            .any(|a| a.as_bytes() == short.as_slice())
+            .any(|a| *a == (self.decode)(&short))
     }
 
     // `nodoc_self_or_outer_module?`
@@ -1973,7 +2010,7 @@ impl Ctx<'_, '_, '_> {
 
     /// `qualify_const`.
     fn qualify_const(&self, node: &Node<'_>) -> Unqualified<Vec<String>> {
-        let name = |id: &[u8]| String::from_utf8_lossy(id).into_owned();
+        let name = |id: &[u8]| (self.decode)(id);
         if let Some(c) = node.as_constant_read_node() {
             return Ok(vec![name(c.name().as_slice())]);
         }
@@ -2001,7 +2038,7 @@ impl Ctx<'_, '_, '_> {
                     self.qualify_const(&scope)?
                 } else if lexer_const.is_some() || qualifies_by_source(&scope) {
                     let (s, e) = range(&scope.location());
-                    vec![String::from_utf8_lossy(&self.src[s..e]).into_owned()]
+                    vec![(self.decode)(&self.src[s..e])]
                 } else {
                     return Err(Some(ast_class(&scope)));
                 }
@@ -2144,7 +2181,8 @@ mod tests {
         let comments = crate::directives::comments(&parse);
         let lines = crate::source::LineIndex::new(src);
         let cop = Configured::new(settings);
-        let mut v: Vec<_> = check(src, &parse.node(), &comments, &lines, &cop)
+        let decode = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let mut v: Vec<_> = check(src, &parse.node(), &comments, &lines, &cop, &decode)
             .0
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
@@ -2268,7 +2306,9 @@ mod tests {
         let comments = crate::directives::comments(&parse);
         let lines = crate::source::LineIndex::new(src);
         let cop = Configured::new(settings());
-        let (_, raised) = check(src, &parse.node(), &comments, &lines, &cop);
+        let (_, raised) = check(src, &parse.node(), &comments, &lines, &cop, &|b| {
+            String::from_utf8_lossy(b).into_owned()
+        });
         raised.into_iter().map(|r| (r.at, r.class)).collect()
     }
 
@@ -2344,7 +2384,11 @@ mod tests {
                         let comments = crate::directives::comments(&parse);
                         let lines = crate::source::LineIndex::new(&src);
                         let cop = Configured::new(Settings::default());
-                        check(&src, &parse.node(), &comments, &lines, &cop).0.len()
+                        check(&src, &parse.node(), &comments, &lines, &cop, &|b| {
+                            String::from_utf8_lossy(b).into_owned()
+                        })
+                        .0
+                        .len()
                     })
                     .unwrap()
                     .join()

@@ -47,8 +47,8 @@ pub const COP_NAME: &str = "Style/MapCompactWithConditionalBlock";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&MapCompactWithConditionalBlock),
-    status: super::Status::Ported,
-    notes: "first-match pattern semantics, `ignore_node` early return (drops nested and `filter_map { ... }.compact` duplicates) and the NoMethodError on `if c; else; next; end` guards reproduced",
+    status: super::Status::Verified,
+    notes: "verified 0 diffs: spec corpus, 5 default repos, enabled + TargetRubyVersion 3.4 variants, -a/-A acdiff (spec, rails/mastodon/sinatra, edge files: CRLF/BOM, multibyte, tabs, heredoc, comments, `&.`, it/numbered blocks, `next()` guards via `NextNode#arguments` begin-unwrapping); NoMethodError on `if c; else; next; end` guards reproduced",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -177,12 +177,27 @@ fn lvar_name<'pr>(b: &Branch<'pr>) -> Option<&'pr [u8]> {
     }
 }
 
-/// `next` (any arguments): whether it has Parser arguments.
+/// `next` (any arguments): whether `NextNode#arguments` is non-empty.
+/// rubocop-ast's `WrappedArguments#arguments` returns the children of a
+/// leading Parser `begin` (a parenthesized first argument), so `next()` and
+/// `next (), 1` have none.
 fn next_args(b: &Branch<'_>) -> Option<bool> {
-    match b {
-        Branch::One(n) => n.as_next_node().map(|x| x.arguments().is_some()),
-        _ => None,
-    }
+    let Branch::One(n) = b else {
+        return None;
+    };
+    let args = n.as_next_node()?.arguments();
+    let Some(first) = args.as_ref().and_then(|a| a.arguments().iter().next()) else {
+        return Some(false);
+    };
+    Some(match first.as_parentheses_node() {
+        Some(p) => p
+            .body()
+            .is_some_and(|body| match body.as_statements_node() {
+                Some(st) => !st.body().is_empty(),
+                None => true,
+            }),
+        None => true,
+    })
 }
 
 fn is_next(b: &Branch<'_>) -> bool {

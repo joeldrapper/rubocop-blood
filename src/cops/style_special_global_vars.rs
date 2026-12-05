@@ -34,9 +34,9 @@ pub const COP_NAME: &str = "Style/SpecialGlobalVars";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SpecialGlobalVars),
-    notes: "zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus",
+    notes: "0 diffs: spec corpus (4 groups), 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures for all 3 EnforcedStyles x RequireEnglish true/false x TargetRubyVersion 2.6/3.4 with -a/-A (every perl/English name, ARGV/$ARGV, dstr/xstr/regexp/%W/dsym/heredoc interpolation incl. #$x and #{($x)}, require 'English' before/after/Kernel./::Kernel., nested require, paren-root ClobberingError, alias/assignment/defined?, csend, _1/it blocks, def ($0).foo, disable/enable directives, CRLF, binary and euc-jp encodings), invalid EnforcedStyle, SafeAutoCorrect true, --preview",
 };
 
 /// Each Perl-style variable with its `English` names, as `ENGLISH_VARS`.

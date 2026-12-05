@@ -18,6 +18,8 @@
 //! * A parameterless block's `it` (Prism `ItLocalVariableReadNode`) is
 //!   `(send nil :it)` unless `Prism::Translation::Parser` parses for target
 //!   Ruby 3.4+ (then `(lvar :it)`).
+//! * A numbered parameter `_1` (Prism `LocalVariableReadNode`) is
+//!   `(send nil :_1)` for target Ruby below 2.7.
 //! * `a.()` is a `send` of `call` without a selector: `add_offense(nil)`
 //!   raises `RuntimeError`, reported as the same cop error.
 
@@ -29,8 +31,8 @@ pub const COP_NAME: &str = "Style/StringMethods";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&StringMethods),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus, 9 real-world runs, rubocop spec suite (16), scratch configs (overrides, operators, index/op-asgn/masgn sends, static-regexp `=~` and `it` per target Ruby/ParserEngine); `a.()` with `call` configured raises upstream: same cop error",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A difftests (corpus + spec mini corpus), fixtures with -a/-A for PreferredMethods default/override (to_sym: intern)/many keys (operators, unary, index []/[]=, setters, lambda, it, _1/_2/_9, non-ASCII names)/nil and false values/empty/integer value (cop error)/symbol key/non-hash, Safe and SafeAutoCorrect false, `call` with `a.()` (cop error), TargetRubyVersion 2.6/2.7/3.2/3.3/3.4 under parser_whitequark and parser_prism, csend, op-asgn/masgn/rescue/for targets, static-regexp `=~`, heredocs, dstr/xstr/dsym, CRLF, magic encoding and invalid UTF-8, disable directives; pre-2.7 `_1` as send fixed",
 };
 
 /// `ConfigLoader.default_configuration['Style/StringMethods']['PreferredMethods']`.
@@ -49,6 +51,9 @@ struct Configured {
     /// `Prism::Translation::Parser` for target Ruby 3.4+ (Prism parses it
     /// as an `ItLocalVariableReadNode` regardless).
     it_send: bool,
+    /// A numbered parameter (`_1`..`_9`, Prism `LocalVariableReadNode`) is
+    /// `(send nil :_1)`: Parser before Ruby 2.7 has no numbered parameters.
+    numparam_send: bool,
     /// `parser_whitequark` lexes `- 1` as one numeric literal, not a send.
     fold_signed_numeric: bool,
 }
@@ -82,7 +87,7 @@ pub mod method_preference {
                     return Err(format!(
                         "unsupported PreferredMethods value {}",
                         v.inspect()
-                    ))
+                    ));
                 }
             };
             pairs.push((k.clone(), v));
@@ -129,6 +134,7 @@ impl super::NativeCop for StringMethods {
             pre33: config.target_ruby_version() < 3.3,
             it_send: config.parser_engine() == "parser_whitequark"
                 || config.target_ruby_version() < 3.4,
+            numparam_send: config.target_ruby_version() < 2.7,
             fold_signed_numeric: config.parser_engine() == "parser_whitequark",
         }))
     }
@@ -338,6 +344,21 @@ impl<'pr> Visit<'pr> for Finder<'_> {
         if self.cfg.it_send {
             let loc = node.location();
             self.on_send(b"it", loc.start() as usize, Some(loc));
+        }
+    }
+
+    fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+        // Prism reads `_1` only as a numbered parameter (a local of that
+        // name is a syntax error at its version).
+        let name = node.name();
+        let name = name.as_slice();
+        if self.cfg.numparam_send
+            && name.len() == 2
+            && name[0] == b'_'
+            && matches!(name[1], b'1'..=b'9')
+        {
+            let loc = node.location();
+            self.on_send(name, loc.start() as usize, Some(loc));
         }
     }
 

@@ -92,9 +92,9 @@ impl Config {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&PercentLiteralDelimiters),
-    notes: "zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge",
+    notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos x src/default config, full spec suite; -a/-A 0 diffs on repos and mini corpus; 17 config stress variants (Ruby 2.7/3.4, parser_prism, CRLF, Shift_JIS, binary, Latin-1) incl. bridge fallbacks; non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

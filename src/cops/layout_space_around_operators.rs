@@ -39,8 +39,8 @@ use std::collections::{HashMap, HashSet};
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceAroundOperators),
-    status: super::Status::Ported,
-    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`.",
+    status: super::Status::Verified,
+    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. Native autocorrect. 0 diffs: spec corpus (offenses and -A), 10 corpus variants, -a/-A on rails, mastodon and discourse, every option (AllowForAlignment: false, EnforcedStyleForExponentOperator/EnforcedStyleForRationalLiterals: space, ExtraSpacing ForceEqualSignAlignment, HashAlignment table) and TargetRubyVersion 2.7/3.0/3.4, adversarial files (CRLF, multibyte, BOM, __END__, binary encoding, tabs, heredocs, comments, line continuations, directives) with -a/-A output byte for byte.",
     ..super::Cop::BRIDGE
 };
 

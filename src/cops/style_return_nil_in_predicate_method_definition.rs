@@ -29,8 +29,8 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/ReturnNilInPredicateMethodDefinition";
 pub const COP: super::Cop = super::Cop {
     native: Some(&ReturnNilInPredicateMethodDefinition),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, autocorrect a/A, scratch configs (string/regexp/non-string allow entries, SafeAutoCorrect, Latin-1, CRLF, nested defs, ternaries, `&&`/`and`, rescue/ensure bodies, endless defs)",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, AllowedMethods/AllowedPatterns/deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns (string, regexp, symbol, scalar, nil entries)/SafeAutoCorrect variants on the default repos and edge cases (return in &&/and/ternary/args/blocks/numblock/itblock/lambdas/nested defs, return(nil), rescue/ensure/kwbegin bodies, elsif/unless/ternary/parenthesised branches, endless defs, heredocs, CRLF, Latin-1/Shift_JIS names vs allow lists, Ruby 2.7/3.4); non-string/invalid patterns go to the bridge",
 };
 
 const MSG: &str = "Return `false` instead of `nil` in predicate methods.";
@@ -68,6 +68,7 @@ struct Configured {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
+            source: file.source,
             allowed: &self.allowed,
             safe: self.safe,
             seen: HashSet::new(),
@@ -79,6 +80,7 @@ impl super::ConfiguredCop for Configured {
 }
 
 struct Walker<'a> {
+    source: &'a crate::source::SourceFile,
     allowed: &'a AllowedMethods,
     safe: bool,
     /// `current_offense_locations`.
@@ -181,7 +183,9 @@ impl Walker<'_> {
     }
 
     fn on_def(&mut self, node: &ruby_prism::DefNode<'_>) {
-        let name = String::from_utf8_lossy(node.name().as_slice());
+        // Parser's buffer is UTF-8: a name in a Latin-1/Shift_JIS file is
+        // compared with `AllowedMethods`/`AllowedPatterns` re-encoded.
+        let name = self.source.decode_bytes(node.name().as_slice());
         if !name.ends_with('?') || self.allowed.allowed(&name) {
             return;
         }

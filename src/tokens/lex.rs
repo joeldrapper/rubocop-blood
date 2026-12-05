@@ -371,7 +371,14 @@ pub fn translate(src: &[u8], lexed: &[PTok], whitequark: Option<&Whitequark>) ->
                     .windows(2)
                     .any(|w| w == b"\n\n")
             };
-            if kind != Kind::tCOMMENT || (whitequark.is_some() && empty_line_before()) {
+            // Its lookahead also stops at an `=begin` line and at a comment
+            // that ends the file without a newline.
+            if kind != Kind::tCOMMENT
+                || (whitequark.is_some()
+                    && (empty_line_before()
+                        || token.t == pt::EMBDOC_BEGIN
+                        || token.end as usize == src.len()))
+            {
                 push(&mut tokens, Kind::tNL, Text::Nil, loc);
                 comment_newline_location = None;
             }
@@ -395,10 +402,23 @@ pub fn translate(src: &[u8], lexed: &[PTok], whitequark: Option<&Whitequark>) ->
                     if let Some(next) = lexed.get(index) {
                         text = Text::Slice(token.start, next.end);
                         location = (token.start, next.end);
+                        // Parser's range for an `=end` line that ends the
+                        // file without a newline ends two characters past it.
+                        if whitequark.is_some()
+                            && next.end as usize == src.len()
+                            && !src.ends_with(b"\n")
+                        {
+                            location.1 += 2;
+                        }
                     }
                     index += 1;
                 } else {
-                    let ch = chomp(value);
+                    // Parser keeps a CR before the newline (a raw `\r\r\n`).
+                    let ch = if whitequark.is_some() {
+                        value.strip_suffix(b"\n").unwrap_or(value)
+                    } else {
+                        chomp(value)
+                    };
                     if ch.len() != value.len() {
                         text = Text::Slice(token.start, token.start + ch.len() as u32);
                         location = (token.start, token.end - 1);
