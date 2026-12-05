@@ -22,7 +22,10 @@
 //!   Every other argument contributes its source text.
 //! * Texts compared or copied (`OpenSSL::Cipher`, the constant name, the
 //!   arguments) are `Range#source` (`SourceFile::text`); so `::OpenSSL::Cipher`
-//!   takes the digest branch, as upstream. `.{3}` scanning counts
+//!   takes the digest branch, as upstream. Under parser_whitequark a
+//!   constant name starting with a non-ASCII character is a `send` (its
+//!   lexer's constants start with `[A-Z]`), so such an algorithm constant
+//!   does not match there. `.{3}` scanning counts
 //!   characters; `downcase`/`upcase` are Rust's Unicode case mappings.
 //! * Upstream's exceptions are reproduced as cop errors (plus the `tr` one):
 //!   `OpenSSL::Cipher::Cipher.new` without arguments (`source` for nil) and a
@@ -41,9 +44,11 @@ use ruby_prism::{CallNode, ConstantPathNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Lint/DeprecatedOpenSSLConstant";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DeprecatedOpenSSLConstant),
-    notes: "upstream NoMethodErrors reproduced as cop errors; Rust Unicode case mapping",
+    notes: "0 diffs: spec corpus, 10 real-repo runs, adversarial edge cases (2.7/3.4), \
+            autocorrect a/A on rails/mastodon/discourse and A on the spec corpus; upstream \
+            NoMethodErrors reproduced as cop errors; Rust Unicode case mapping",
 };
 
 const NO_ARG_ALGORITHM: [&str; 4] = ["BF", "DES", "IDEA", "RC4"];
@@ -113,8 +118,8 @@ struct Walker<'a, 'f> {
     enc: Enc,
     eq: ParserEq<'a>,
     offenses: Vec<Offense>,
-    /// parser_whitequark lexes `- 1` as one literal; Prism's translation
-    /// keeps the `-@` send.
+    /// The engine is parser_whitequark: it lexes `- 1` as one literal
+    /// (Prism's translation keeps the `-@` send) and `Foo::Éx` as a send.
     fold_signed_numeric: bool,
 }
 
@@ -296,6 +301,11 @@ impl Walker<'_, '_> {
             return;
         };
         if alg.name().is_some_and(|n| n.as_slice() == b"Digest") {
+            return;
+        }
+        // parser_whitequark lexes `::Éx` (a name starting with a non-ASCII
+        // character) as a method call, so the receiver is no `const` there.
+        if self.fold_signed_numeric && alg.name().is_some_and(|n| !n.as_slice()[0].is_ascii()) {
             return;
         }
         let parent = alg.parent().expect("matched");
