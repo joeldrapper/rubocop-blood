@@ -36,14 +36,21 @@ Both lex the buffer's source, in which CRLF has become LF.
      `alias` and `undef` (read off the AST);
    - the newline deferred past a run of comments comes out at the first
      *empty* line in the run (whitespace-only lines do not count), and is
-     also deferred when whitespace-only lines precede the comment;
+     also deferred when whitespace-only lines precede the comment; it comes
+     out before an `=begin` comment, and before a comment that ends the file
+     without a newline;
    - the newline of a line that opens a heredoc and ends in a method name or
      constant (not a local variable) sits after the heredoc's terminator
      (Parser looks past the body for a leading `.`);
    - the newline after `def m(a, ...)` (leading parameters before `...`) is a
      `tNL`; Prism ignores it;
    - a `+` before a number is `tUNARY_NUM`, split off floats, rationals and
-     imaginaries as well as integers.
+     imaginaries as well as integers;
+   - a comment keeps a CR at its end (before the newline of a raw
+     `\r\r\n`, which is `\r\n` in the buffer source, or at the end of the
+     file); `PrismLexer` chomps it;
+   - an `=begin`/`=end` comment that ends the file without a newline ends
+     two characters past the end of the buffer, as Parser reports it.
 
 ## Verification
 
@@ -84,7 +91,5 @@ diffs; fix the gap here rather than in the cop.
 - `"#$+"`: the back reference is a `tGVAR` in Parser.
 - `"...#$-..."` (a `#$` that is not interpolation): Parser keeps
   `tSTRING_BEG`/`tSTRING_CONTENT`/`tSTRING_END` instead of one `tSTRING`.
-- An `=begin`/`=end` comment at the very end of a file: Parser's range ends
-  two characters later.
 - A regexp whose closing `/` follows an escaped delimiter in one spec
   example: Parser emits the closing `tSTRING_END`, the translation does not.

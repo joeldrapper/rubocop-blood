@@ -182,6 +182,10 @@ impl super::NativeCop for HashSyntax {
             target_ruby_version: config.target_ruby_version(),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {

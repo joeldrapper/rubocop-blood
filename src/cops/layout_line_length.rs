@@ -34,6 +34,7 @@ mod uri_regexps;
 use super::util::{self, display_column};
 use crate::config::Value;
 use crate::config::value::Regexp;
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use crate::tokens::Kind as TokenKind;
@@ -94,6 +95,10 @@ fn opt_int(v: Option<&Value>, what: &str) -> Result<Option<i64>, String> {
 impl super::NativeCop for LineLength {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -405,13 +410,15 @@ impl super::ConfiguredCop for Config {
             let Some(action) = self.check_line(&prep, &comment_at, src, *l, line, *length) else {
                 continue;
             };
-            let (cols, length, edits) = match action {
-                Action::Endless { cols, edit } => (cols, *length, edit.into_iter().collect()),
+            // The endless method rewrites only `replace`, flat edits; the
+            // line breaks are `insert_before`s, a corrector.
+            let (cols, length, edits, corrector) = match action {
+                Action::Endless { cols, edit } => (cols, *length, edit.into_iter().collect(), None),
                 Action::Register { cols, length } => {
                     let b = breaks.get_or_insert_with(|| {
                         Breaker::run(self, file, &prep, &line_len, &comments)
                     });
-                    (cols, length, b.edits(self, src, *l))
+                    (cols, length, vec![], b.corrector(self, src, *l))
                 }
             };
             let line_char = idx.char_offset(idx.line_start(*l)) as i64;
@@ -428,8 +435,9 @@ impl super::ConfiguredCop for Config {
                 message: format!("Line is too long. [{length}/{max}]"),
                 begin,
                 end,
-                correctable: !edits.is_empty(),
+                correctable: !edits.is_empty() || corrector.is_some(),
                 edits,
+                corrector,
                 ..Default::default()
             });
         }
@@ -676,19 +684,11 @@ fn unwrap_statements<'pr>(n: Node<'pr>) -> Node<'pr> {
     n
 }
 
-/// The source text upstream gives a range: `Range#source` (CRLF as LF).
+/// The source text upstream gives a range: `Range#source`, from Parser's
+/// buffer (UTF-8, CRLF as LF).
 fn source_bytes(src: &SourceFile, b: usize, e: usize) -> Vec<u8> {
-    let raw = &src.raw[b..e];
-    if !raw.contains(&b'\r') {
-        return raw.to_vec();
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    for (i, &c) in raw.iter().enumerate() {
-        if c == b'\r' && raw.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(c);
-    }
+    let mut out = Vec::with_capacity(e - b);
+    src.buffer_bytes(b, e, &mut out);
     out
 }
 
@@ -824,7 +824,13 @@ impl PrepVisitor<'_> {
                     .take_while(|&&c| c == 0 || util::is_space(c))
                     .count();
                 r.extend_from_slice(&recv[lead..]);
-                r.extend_from_slice(d.name().as_slice());
+                // `method_name`, a UTF-8 symbol.
+                let name = d.name_loc();
+                r.extend(source_bytes(
+                    src,
+                    name.start() as usize,
+                    name.end() as usize,
+                ));
                 // `arguments(node)`: the source of a non-empty `args`.
                 if d.parameters().is_some()
                     && let (Some(lp), Some(rp)) = (d.lparen_loc(), d.rparen_loc())
@@ -941,8 +947,9 @@ impl<'pr> Visit<'pr> for PrepVisitor<'_> {
 
 #[derive(Default)]
 struct Breaks {
-    /// `breakable_range_by_line_index`: the break's begin offset.
-    range: HashMap<usize, usize>,
+    /// `breakable_range_by_line_index`: the break's byte range, as wide
+    /// as upstream's (a whole node, or one character).
+    range: HashMap<usize, (usize, usize)>,
     /// `breakable_string_delimiters`.
     delims: HashMap<usize, u8>,
     /// `breakable_strings`.
@@ -950,17 +957,17 @@ struct Breaks {
 }
 
 impl Breaks {
-    /// The corrector edits of `register_offense` for line `l`.
-    fn edits(&self, cfg: &Config, src: &SourceFile, l: usize) -> Vec<Edit> {
-        let Some(&pos) = self.range.get(&l) else {
-            return vec![];
-        };
+    /// The correction of `register_offense` for line `l`: an
+    /// `insert_before` at each break range, in `break_ranges` order.
+    fn corrector(&self, cfg: &Config, src: &SourceFile, l: usize) -> Option<Corrector> {
+        let &first = self.range.get(&l)?;
+        let pos = first.0;
         let delim = self.delims.get(&l).copied();
         let insertion = match delim {
             Some(d) => vec![d, b' ', b'\\', b'\n', d],
             None => b"\n".to_vec(),
         };
-        let mut positions = vec![pos];
+        let mut ranges = vec![first];
         if let (Some(node), Some(d)) = (self.strings.get(&l), delim)
             && node.end_begin.is_some()
         {
@@ -983,19 +990,36 @@ impl Breaks {
                     break;
                 };
                 p = p + rp - 1;
-                positions.push(util::byte_at_char(src, p));
+                ranges.push(char_range(src, char_boundary(src, p)));
             }
         }
-        positions
-            .into_iter()
-            .map(|p| Edit {
-                begin: p,
-                end: p,
-                replacement: insertion.clone(),
-                replacement_json: None,
-            })
-            .collect()
+        let mut c = Corrector::new(src.raw.len());
+        for (b, e) in ranges {
+            c.insert_before(b, e, insertion.clone()).ok()?;
+        }
+        Some(c)
     }
+}
+
+/// The byte where character `chars` begins. `util::byte_at_char` gives
+/// the smallest byte whose `char_offset` is `chars`, and after a
+/// multi-byte character that is the character's first trail byte (a trail
+/// byte already counts the character it belongs to); step over trail
+/// bytes, but not over the CR of a CRLF.
+fn char_boundary(src: &SourceFile, chars: usize) -> usize {
+    let idx = src.line_index();
+    let len = src.raw.len();
+    let mut b = util::byte_at_char(src, chars);
+    while b < len && src.raw[b] != b'\r' && idx.char_offset(b + 1) == idx.char_offset(b) {
+        b += 1;
+    }
+    b
+}
+
+/// `range_between(pos, pos + 1)` (in characters) for byte offset `p`.
+fn char_range(src: &SourceFile, p: usize) -> (usize, usize) {
+    let end = char_boundary(src, src.line_index().char_offset(p) + 1).min(src.raw.len());
+    (p, end)
 }
 
 /// A Parser `str` node as `breakable_string_position` sees it, in
@@ -1273,8 +1297,9 @@ impl<'a> Breaker<'a> {
             if self.after_heredoc_opener(p) {
                 continue;
             }
+            // breakable_range_after_semicolon: the character after it.
             let l = self.line(p);
-            self.b.range.insert(l, p);
+            self.b.range.insert(l, char_range(self.src, p));
         }
     }
 
@@ -1301,7 +1326,7 @@ impl<'a> Breaker<'a> {
         if self.after_heredoc_opener(pos) {
             return;
         }
-        self.b.range.insert(li, pos);
+        self.b.range.insert(li, char_range(self.src, pos));
     }
 
     /// The closing `|` of a block's arguments, when `arguments?`.
@@ -1401,7 +1426,8 @@ impl<'a> Breaker<'a> {
         if self.b.range.contains_key(&li) || self.after_heredoc_opener(chosen.begin) {
             return;
         }
-        self.b.range.insert(li, chosen.begin);
+        // The whole node's `source_range`.
+        self.b.range.insert(li, (chosen.begin, chosen.end));
     }
 
     fn push_anc(&mut self, begin: usize, elems: Vec<Elem>) -> bool {
@@ -1487,8 +1513,8 @@ impl<'a> Breaker<'a> {
         let Some(pos) = breakable_string_position(self.cfg.max, &node) else {
             return;
         };
-        let pos = util::byte_at_char(self.src, pos);
-        self.b.range.insert(li, pos);
+        let pos = char_boundary(self.src, pos);
+        self.b.range.insert(li, char_range(self.src, pos));
         self.b.delims.insert(li, delim);
         self.b.strings.insert(li, node);
     }
@@ -1527,7 +1553,7 @@ impl<'a> Breaker<'a> {
             {
                 continue;
             }
-            self.b.range.insert(li, ib);
+            self.b.range.insert(li, char_range(self.src, ib));
             self.b.delims.insert(li, delim);
             return;
         }
