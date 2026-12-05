@@ -29,9 +29,9 @@ const MSG: &str = "Remove the redundant `Array` constructor.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantArrayConstructor),
-    notes: "zero diffs: spec corpus and real-world corpus, autocorrect included",
+    notes: "verified 0 diffs: spec corpus (14), 5 default repos, enabled variant on 3 repos, edge files (Array.new/::Array/Array[]/Array(), blocks, &., comments, heredocs, `- 1`, CRLF, BOM, multibyte, tabs) at Ruby 2.7 and 3.4; acdiff -a/-A 0 diffs",
 };
 
 pub struct RedundantArrayConstructor;

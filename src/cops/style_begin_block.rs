@@ -17,9 +17,9 @@ const MSG: &str = "Avoid the use of `BEGIN` blocks.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BeginBlock),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture",
 };
 
 pub struct BeginBlock;

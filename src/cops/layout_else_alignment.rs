@@ -38,7 +38,8 @@
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::is_space;
 use crate::offense::{Offense, Severity};
-use crate::source::LineIndex;
+use crate::rstring::State;
+use crate::source::{LineIndex, Quote};
 use ruby_prism::{Location, Node, Visit};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -288,12 +289,12 @@ impl Walker<'_, '_> {
 
     /// `base_range.source[/^\S*/]`: the range's source up to its first
     /// whitespace.
-    fn leading_word(&self, r: Key) -> String {
+    fn leading_word(&self, r: Key) -> Quote {
         let end = self.src[r.0..r.1]
             .iter()
             .position(|&b| is_space(b))
             .map_or(r.1, |p| r.0 + p);
-        self.file.source.text(r.0, end).to_string()
+        self.file.source.quote(r.0, end)
     }
 
     /// `start_line_range`: the line of `byte` without its leading and
@@ -560,11 +561,10 @@ impl Walker<'_, '_> {
         if !self.seen.insert(else_range) {
             return;
         }
-        let message = format!(
-            "Align `{}` with `{}`.",
-            self.file.source.text(else_range.0, else_range.1),
-            self.leading_word(base)
-        );
+        let else_source = self.file.source.quote(else_range.0, else_range.1);
+        let base_word = self.leading_word(base);
+        let message = format!("Align `{}` with `{}`.", else_source.text, base_word.text);
+        let message_state = Quote::state_of([&else_source, &base_word], State::FORMATTED_BINARY);
         let strings = self
             .strings
             .get_or_init(|| StringRanges::new(self.src, self.file.parse));
@@ -593,6 +593,7 @@ impl Walker<'_, '_> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: else_range.0,
             end: else_range.1,
             // An empty corrector makes the offense `:unsupported`.

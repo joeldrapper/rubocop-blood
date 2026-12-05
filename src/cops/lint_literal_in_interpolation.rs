@@ -14,6 +14,9 @@
 //! * an empty or multi-line `:"..."`/`%s()`/label symbol is a `dsym`;
 //! * `__LINE__` is an `int`, a `KeywordHashNode` a `hash`, an `AssocNode` a
 //!   `pair`.
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   (`- 1` is `(int -1)` with source `- 1`), where Prism has a `-@`/`+@`
+//!   CallNode (`util::signed_numeric`); `- 1.abs` stays a send.
 //!
 //! The expanded value is built as upstream builds it, including Ruby's
 //! `Integer#to_s`, `Float#to_s`, `String#inspect` and `Symbol#inspect` for
@@ -42,7 +45,10 @@ pub const COP: super::Cop = super::Cop {
 
 pub struct LiteralInInterpolation;
 
-struct Configured;
+struct Configured {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
+}
 
 impl super::NativeCop for LiteralInInterpolation {
     fn name(&self) -> &'static str {
@@ -52,9 +58,11 @@ impl super::NativeCop for LiteralInInterpolation {
     fn configure(
         &self,
         _cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Configured))
+        Ok(Box::new(Configured {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -68,6 +76,7 @@ impl super::ConfiguredCop for Configured {
             file,
             src: &file.source.raw,
             enc: ValueEncoding::of(file.source),
+            whitequark: self.whitequark,
             offenses: vec![],
         };
         checker.visit(&file.parse.node());
@@ -122,6 +131,7 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     enc: ValueEncoding<'a>,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -140,7 +150,21 @@ fn final_node<'pr>(emb: &EmbeddedStatementsNode<'pr>) -> Option<Node<'pr>> {
 impl Checker<'_, '_> {
     // ---- Parser shapes ------------------------------------------------
 
+    /// Under parser_whitequark, the literal a spaced sign call folds into
+    /// and whether the sign negates it.
+    fn folded<'pr>(&self, node: &Node<'pr>) -> Option<(Node<'pr>, bool)> {
+        if !self.whitequark {
+            return None;
+        }
+        let call = node.as_call_node()?;
+        let lit = super::util::signed_numeric(&call)?;
+        Some((lit, call.name().as_slice() == b"-@"))
+    }
+
     fn ty(&self, node: &Node<'_>) -> Ty {
+        if let Some((lit, _)) = self.folded(node) {
+            return self.ty(&lit);
+        }
         match node {
             Node::IntegerNode { .. } | Node::SourceLineNode { .. } => Ty::Int,
             Node::FloatNode { .. } => Ty::Float,
@@ -269,6 +293,11 @@ impl Checker<'_, '_> {
     }
 
     fn int_value(&self, node: &Node<'_>) -> String {
+        if let Some((lit, neg)) = self.folded(node) {
+            let value = lit.as_integer_node().expect("an int").value();
+            let (negative, digits) = value.to_u32_digits();
+            return int_to_s(negative != neg, digits);
+        }
         if let Some(i) = node.as_integer_node() {
             let value = i.value();
             let (negative, digits) = value.to_u32_digits();
@@ -278,7 +307,11 @@ impl Checker<'_, '_> {
         (super::util::line0(self.file.source, b) + 1).to_string()
     }
 
-    fn float_value(node: &Node<'_>) -> String {
+    fn float_value(&self, node: &Node<'_>) -> String {
+        if let Some((lit, neg)) = self.folded(node) {
+            let v = lit.as_float_node().expect("a float").value();
+            return float_to_s(if neg { -v } else { v });
+        }
         float_to_s(node.as_float_node().unwrap().value())
     }
 
@@ -373,7 +406,7 @@ impl Checker<'_, '_> {
     fn autocorrected_value(&self, node: &Node<'_>) -> Vec<u8> {
         match self.ty(node) {
             Ty::Int => self.int_value(node).into_bytes(),
-            Ty::Float => Self::float_value(node).into_bytes(),
+            Ty::Float => self.float_value(node).into_bytes(),
             Ty::Str => {
                 if self.valid_value(node) {
                     escape_string_content(&self.str_value(node))
@@ -435,7 +468,7 @@ impl Checker<'_, '_> {
     fn value_in_hash(&self, node: &Node<'_>) -> Vec<u8> {
         match self.ty(node) {
             Ty::Int => self.int_value(node).into_bytes(),
-            Ty::Float => Self::float_value(node).into_bytes(),
+            Ty::Float => self.float_value(node).into_bytes(),
             Ty::Str => escape_string_content(&self.inspect(&self.str_value(node))),
             Ty::Sym => {
                 let sym = node.as_symbol_node().unwrap();

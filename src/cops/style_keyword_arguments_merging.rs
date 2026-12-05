@@ -45,11 +45,11 @@ pub const COP_NAME: &str = "Style/KeywordArgumentsMerging";
 const MSG: &str = "Provide additional arguments directly rather than using `merge`.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&KeywordArgumentsMerging),
-    notes: "0 diffs: spec corpus, corpus --only (own/default config), adversarial -a/-A; \
-            reproduces the any-sibling-kwsplat correction quirk and the receiverless \
-            `merge` NoMethodError",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, enabled config on 3 repos, -a/-A \
+            acdiff (spec + rails/mastodon/sinatra + config), edge files (CRLF/BOM/multibyte/tabs/\
+            heredoc/comments/&./_1/it/index forms/directives, Ruby 2.7 + 3.4)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

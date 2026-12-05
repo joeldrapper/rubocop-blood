@@ -151,9 +151,10 @@ pub fn similar_cop_name(reg: &dyn CopRegistry, cop: &str) -> Option<String> {
 
 /// `NameSimilarity.find_similar_name`.
 ///
-/// Upstream sorts candidates with Ruby's unstable `sort_by!`; this uses a
-/// stable sort, so candidates with exactly equal Jaro-Winkler distances may
-/// come out in a different order (no such case is known for cop names).
+/// Upstream sorts candidates with Ruby's unstable `sort_by!`, reproduced by
+/// [`ruby_sort_by_float`], so candidates with exactly equal Jaro-Winkler
+/// distances come out in Ruby's order (`Style/Fo` suggests `Style/For`, not
+/// `Style/Not`).
 pub fn find_similar_name(target: &str, names: &[&str]) -> Option<String> {
     let dictionary: Vec<&str> = names.iter().copied().filter(|n| *n != target).collect();
     spell_correct(target, &dictionary).into_iter().next()
@@ -192,7 +193,7 @@ fn spell_correct(input: &str, dictionary: &[&str]) -> Vec<String> {
             )
         })
         .collect();
-    keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    ruby_sort_by_float(&mut keyed);
     keyed.reverse();
     words = keyed.into_iter().map(|(_, w)| w).collect();
 
@@ -214,6 +215,140 @@ fn spell_correct(input: &str, dictionary: &[&str]) -> Vec<String> {
         })
         .map(|s| vec![s.to_string()])
         .unwrap_or_default()
+}
+
+/// Ruby 3.3's `sort_by`/`sort_by!` when every key is a Float (or Fixnum):
+/// `rb_uniform_intro_sort_2` in `enum.c`, an unstable introsort. Equal keys
+/// end up exactly where Ruby puts them. Keys must not be NaN.
+pub fn ruby_sort_by_float<T: Copy>(v: &mut [(f64, T)]) {
+    // `RARRAY_LEN(ary) > 2`: the buffer holds key/value pairs.
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    if v.windows(2).all(|w| w[0].0 <= w[1].0) {
+        return;
+    }
+    // `CHAR_BIT * sizeof(n) - nlz_intptr(n) - 1`: floor(log2(n)).
+    let d = (usize::BITS - n.leading_zeros() - 1) as usize;
+    uniform_quicksort_intro(v, 0, n, d << 1);
+}
+
+/// `rb_uniform_quicksort_intro_2` on `v[begin..end]`.
+fn uniform_quicksort_intro<T: Copy>(v: &mut [(f64, T)], begin: usize, end: usize, d: usize) {
+    if end - begin <= 16 {
+        uniform_insertionsort(v, begin, end);
+        return;
+    }
+    if d == 0 {
+        uniform_heapsort(v, begin, end);
+        return;
+    }
+    let (a, b, c) = (v[begin].0, v[begin + ((end - begin) >> 1)].0, v[end - 1].0);
+    // `med3_val`.
+    let x = if a < b {
+        if b < c {
+            b
+        } else if c < a {
+            a
+        } else {
+            c
+        }
+    } else if c < b {
+        b
+    } else if a < c {
+        a
+    } else {
+        c
+    };
+    let mut i = begin as isize;
+    let mut j = end as isize - 1;
+    loop {
+        while v[i as usize].0 < x {
+            i += 1;
+        }
+        while x < v[j as usize].0 {
+            j -= 1;
+        }
+        if i <= j {
+            v.swap(i as usize, j as usize);
+            i += 1;
+            j -= 1;
+        }
+        if i > j {
+            break;
+        }
+    }
+    let j = (j + 1) as usize;
+    let i = i as usize;
+    if end - j > 1 {
+        uniform_quicksort_intro(v, j, end, d - 1);
+    }
+    if i - begin > 1 {
+        uniform_quicksort_intro(v, begin, i, d - 1);
+    }
+}
+
+/// `rb_uniform_insertionsort_2`.
+fn uniform_insertionsort<T: Copy>(v: &mut [(f64, T)], begin: usize, end: usize) {
+    if end - begin < 2 {
+        return;
+    }
+    for index in begin + 1..end {
+        let tmp = v[index];
+        let mut j = index;
+        if tmp.0 < v[begin].0 {
+            while begin < j {
+                v[j] = v[j - 1];
+                j -= 1;
+            }
+        } else {
+            while tmp.0 < v[j - 1].0 {
+                v[j] = v[j - 1];
+                j -= 1;
+            }
+        }
+        v[j] = tmp;
+    }
+}
+
+/// `rb_uniform_heap_down_2`: `len` is the last index.
+fn uniform_heap_down<T: Copy>(v: &mut [(f64, T)], begin: usize, mut offset: usize, len: usize) {
+    let tmp = v[begin + offset];
+    loop {
+        let mut c = (offset << 1) + 1;
+        if c > len {
+            break;
+        }
+        if c < len && v[begin + c].0 < v[begin + c + 1].0 {
+            c += 1;
+        }
+        if tmp.0 >= v[begin + c].0 {
+            break;
+        }
+        v[begin + offset] = v[begin + c];
+        offset = c;
+    }
+    v[begin + offset] = tmp;
+}
+
+/// `rb_uniform_heapsort_2`.
+fn uniform_heapsort<T: Copy>(v: &mut [(f64, T)], begin: usize, end: usize) {
+    let n = end - begin;
+    if n < 2 {
+        return;
+    }
+    let mut offset = n >> 1;
+    while offset > 0 {
+        offset -= 1;
+        uniform_heap_down(v, begin, offset, n - 1);
+    }
+    let mut offset = n - 1;
+    while offset > 0 {
+        v.swap(begin, begin + offset);
+        offset -= 1;
+        uniform_heap_down(v, begin, 0, offset);
+    }
 }
 
 /// `DidYouMean::Jaro.distance`.
@@ -380,5 +515,34 @@ mod tests {
             Some("Style/StringLiterals")
         );
         assert_eq!(similar_cop_name(&reg, "Foo/Bar"), None);
+        // `Style/For` and `Style/Not` tie; Ruby's `sort_by!` puts `For` first.
+        assert_eq!(
+            similar_cop_name(&reg, "Style/Fo").as_deref(),
+            Some("Style/For")
+        );
+    }
+
+    /// Ruby 3.3: `(0..20).sort_by { |i| (i % 3).to_f }` and for
+    /// 40 elements mod 7 (insertion sort and quicksort paths).
+    #[test]
+    fn ruby_sort_by_matches_ruby() {
+        let run = |n: usize, m: usize| {
+            let mut v: Vec<(f64, usize)> = (0..n).map(|i| ((i % m) as f64, i)).collect();
+            ruby_sort_by_float(&mut v);
+            v.into_iter().map(|(_, i)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(21, 3),
+            [
+                0, 18, 3, 15, 6, 12, 9, 19, 16, 13, 10, 7, 4, 1, 11, 8, 14, 5, 17, 2, 20
+            ]
+        );
+        assert_eq!(
+            run(40, 7),
+            [
+                28, 21, 14, 35, 7, 0, 22, 1, 29, 15, 36, 8, 2, 9, 16, 30, 37, 23, 10, 3, 17, 31,
+                24, 38, 32, 39, 25, 18, 11, 4, 26, 19, 33, 12, 5, 27, 20, 13, 34, 6
+            ]
+        );
     }
 }

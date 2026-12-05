@@ -29,9 +29,9 @@ use ruby_prism::{Location, Visit};
 pub const COP_NAME: &str = "Style/ItAssignment";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ItAssignment),
-    notes: "0 diffs: spec corpus, corpus (--only), adversarial file (op/or/and-assign, masgn, for, rescue, params of all kinds, patterns, named captures, shadowargs, CRLF, multibyte); no options, no autocorrect",
+    notes: "0 diffs: spec corpus (g01-g03), 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/2.7/3.0/3.3/3.4/3.5 (emacs output incl. errors): lvasgn incl. op/or/and-assign, masgn (nested, splat, trailing comma), for, rescue =>, interpolation/heredoc/xstr/%W, BEGIN, while/if modifiers, def/defs/endless params of all kinds, block/lambda/numblock/it-block params (procarg0, destructured, shadowargs), patterns (match_var, pin, guards, =>/in), named captures, self./@/$/const/::Const/index/attr assignment, csend, disable directives, CRLF, binary/invalid UTF-8/multibyte, syntax errors; no options, no autocorrect",
 };
 
 const MSG: &str = "`it` is the default block parameter; consider another name.";

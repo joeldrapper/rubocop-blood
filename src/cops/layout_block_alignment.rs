@@ -36,7 +36,8 @@
 
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
-use crate::source::LineIndex;
+use crate::rstring::State;
+use crate::source::{LineIndex, Quote};
 use ruby_prism::{
     BeginNode, BlockArgumentNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
     CallOrWriteNode, ConstantPathNode, ForwardingSuperNode, IndexAndWriteNode,
@@ -206,13 +207,13 @@ enum Start {
 
 /// `source_line_column`.
 struct Slc {
-    source: String,
+    source: Quote,
     line: usize,
     column: usize,
 }
 
 fn format_slc(s: &Slc) -> String {
-    format!("`{}` at {}, {}", s.source, s.line, s.column)
+    format!("`{}` at {}, {}", s.source.text, s.line, s.column)
 }
 
 struct Walker<'a, 'f> {
@@ -535,12 +536,19 @@ impl Walker<'_, '_> {
         } else {
             format!(" or {}", format_slc(&do_slc))
         };
+        let current = self.loc_to_slc(end);
+        let prefer = error_slc.as_ref().unwrap_or(&do_slc);
         let message = format!(
             "{} is not aligned with {}{}.",
-            format_slc(&self.loc_to_slc(end)),
-            format_slc(error_slc.as_ref().unwrap_or(&do_slc)),
+            format_slc(&current),
+            format_slc(prefer),
             alt
         );
+        let mut quotes = vec![&current.source, &prefer.source];
+        if !alt.is_empty() {
+            quotes.push(&do_slc.source);
+        }
+        let message_state = Quote::state_of(quotes, State::FORMATTED_BINARY);
         let corrector =
             super::util::alignment_corrector::corrector(self.src, |c| self.autocorrect(c, b, lin))
                 .filter(|c| !c.is_empty());
@@ -548,6 +556,7 @@ impl Walker<'_, '_> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: end.0,
             end: end.1,
             correctable: corrector.is_some(),
@@ -558,12 +567,12 @@ impl Walker<'_, '_> {
 
     /// `loc_to_source_line_column`: the first line of the range's source.
     fn loc_to_slc(&self, r: R) -> Slc {
-        let text = self.file.source.text(r.0, r.1);
-        let first = text.split_inclusive('\n').next().unwrap_or("");
+        let q = self.file.source.quote(r.0, r.1);
+        let first = q.text.split_inclusive('\n').next().unwrap_or("");
         let first = first.strip_suffix('\n').unwrap_or(first);
         let first = first.strip_suffix('\r').unwrap_or(first);
         Slc {
-            source: first.to_string(),
+            source: q.part(first),
             line: self.line(r.0) + 1,
             column: self.col(r.0),
         }
@@ -581,7 +590,7 @@ impl Walker<'_, '_> {
             return None;
         }
         Some(Slc {
-            source: self.file.source.text(ls + indentation, le).into_owned(),
+            source: self.file.source.quote(ls + indentation, le),
             line: self.line(anchor) + 1,
             column: indentation,
         })

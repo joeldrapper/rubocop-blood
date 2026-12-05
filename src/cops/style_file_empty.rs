@@ -33,8 +33,8 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/FileEmpty";
 pub const COP: super::Cop = super::Cop {
     native: Some(&FileEmpty),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "copdiff specs+default+src 17/17, difftest repos/specs (15) and -a/-A repos+minicorpus (30) 0 diffs; edge file (`&.`, blocks/numblock/itblock, `- 0`/`0x0`, `%()`/`\\`-newline/`\\u{}` empty strings, `...`/anonymous args, CRLF, multibyte, iso-8859-1 -A) at 2.3/2.7/3.3 prism/3.4 prism+whitequark, Safe/SafeAutoCorrect true; fixed: Prism translation makes `\"\\<nl>\"` a dstr",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -56,6 +56,7 @@ impl super::NativeCop for FileEmpty {
         Ok(Box::new(Configured {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             fold_signed: config.parser_engine() == "parser_whitequark",
+            prism: config.parser_engine() == "parser_prism",
         }))
     }
 
@@ -69,6 +70,10 @@ struct Configured {
     /// parser_whitequark (every target version) lexes `- 0` (a sign, a space,
     /// then an unsigned literal) as one `(int 0)`; Prism keeps a `-@` call.
     fold_signed: bool,
+    /// `parser_prism`: Prism's Parser translation builds a childless `dstr`
+    /// for a non-heredoc literal whose content has a newline but whose value
+    /// is empty (`"\<newline>"`), which parser_whitequark keeps a `str`.
+    prism: bool,
 }
 
 impl super::ConfiguredCop for Configured {
@@ -79,6 +84,7 @@ impl super::ConfiguredCop for Configured {
             &file.parse.node(),
             file.path.as_os_str().as_bytes(),
             self.fold_signed,
+            self.prism,
         );
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -93,11 +99,13 @@ pub fn check(
     root: &Node<'_>,
     path: &[u8],
     fold_signed: bool,
+    prism: bool,
 ) -> Vec<Offense> {
     let mut v = Checker {
         source,
         path,
         fold_signed,
+        prism,
         buffer: std::cell::OnceCell::new(),
         offenses: vec![],
     };
@@ -109,6 +117,7 @@ struct Checker<'a> {
     source: &'a crate::source::SourceFile,
     path: &'a [u8],
     fold_signed: bool,
+    prism: bool,
     /// [`crate::source::SourceFile::buffer_source`], computed on first use.
     buffer: std::cell::OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
     offenses: Vec<Offense>,
@@ -192,7 +201,18 @@ impl Checker<'_> {
             path: self.path,
             source: self.source,
         };
-        is_parser_str(node) && parser_str_value(node, ctx).is_some_and(|v| v.is_empty())
+        if !is_parser_str(node) || !parser_str_value(node, ctx).is_some_and(|v| v.is_empty()) {
+            return false;
+        }
+        // An empty value from non-empty content (line continuations, `\u{}`):
+        // a `%`-literal is a childless `dstr` under both engines, and under
+        // Prism's translation so is any literal whose content has a newline.
+        let Some(s) = node.as_string_node() else {
+            return true;
+        };
+        let open = s.opening_loc().map_or(&b""[..], |l| l.as_slice());
+        let content = s.content_loc().as_slice();
+        !(open.starts_with(b"%") || (self.prism && content.contains(&b'\n')))
     }
 
     /// `offensive?`: the captured constant and argument, and whether the

@@ -35,6 +35,8 @@ use crate::config::value::{Regexp, Value};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
+use crate::source::Quote;
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::HashSet;
 
@@ -300,9 +302,17 @@ impl Walker<'_, '_> {
         self.file.source.text(range.0, range.1)
     }
 
-    fn add(&mut self, range: (usize, usize), message: String, corrector: Option<Corrector>) {
+    /// Adds an offense whose message `format` built from `quotes`.
+    fn add(
+        &mut self,
+        range: (usize, usize),
+        message: String,
+        quotes: &[&Quote],
+        corrector: Option<Corrector>,
+    ) {
         if self.seen.insert(range) {
             let mut o = offense(COP_NAME, Severity::Warning, message, range.0, range.1, None);
+            o.message_state = Quote::state_of(quotes.iter().copied(), State::FORMATTED_BINARY);
             o.correctable = corrector.is_some();
             o.corrector = corrector;
             self.offenses.push(o);
@@ -332,11 +342,12 @@ impl Walker<'_, '_> {
             return;
         }
         let last_loc = last.location();
+        let param = (self.file.source).quote(last_loc.start() as usize, last_loc.end() as usize);
+        let method = self.file.source.quote(arg.send.0, arg.send.1);
         let message = format!(
             "Parenthesize the param `{}` to make sure that the block will be associated \
              with the `{}` method call.",
-            self.text((last_loc.start() as usize, last_loc.end() as usize)),
-            self.text(arg.send),
+            param.text, method.text,
         );
         // `wrap_in_parentheses`: `range` runs from the selector's end to the
         // first argument's begin; `remove(range)`, `insert_before(range, '(')`,
@@ -351,7 +362,7 @@ impl Walker<'_, '_> {
                 .ok()?;
             Some(c)
         });
-        self.add(send_range(call), message, corrector);
+        self.add(send_range(call), message, &[&param, &method], corrector);
     }
 
     fn on_block(&mut self, call: &CallNode<'_>) {
@@ -384,13 +395,14 @@ impl Walker<'_, '_> {
         {
             return;
         }
+        let inner = self.file.source.quote_bytes(inner_name);
+        let outer = self.file.source.quote_bytes(call.name().as_slice());
         let message = format!(
             "`{}` is called without a block because the `do` block binds to `{}`. \
              Use braces or extract to a variable.",
-            String::from_utf8_lossy(inner_name),
-            String::from_utf8_lossy(call.name().as_slice()),
+            inner.text, outer.text,
         );
-        self.add(range, message, None);
+        self.add(range, message, &[&inner, &outer], None);
     }
 }
 

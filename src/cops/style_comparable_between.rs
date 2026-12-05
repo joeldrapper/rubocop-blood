@@ -32,8 +32,8 @@ use ruby_prism::{AndNode, CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/ComparableBetween";
 pub const COP: super::Cop = super::Cop {
     native: Some(&ComparableBetween),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`)",
+    status: super::Status::Verified,
+    notes: "Verified: 0 diffs (offenses, -a, -A) on spec corpus, 5 repos x src/default, full rubocop spec suite (mini corpus for -a/-A); scratch configs Safe/SafeAutoCorrect/AutoCorrect true/false, Ruby 2.7/3.4 (parser_prism), CRLF, ISO-8859-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, anonymous forwarding, block pass; `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
