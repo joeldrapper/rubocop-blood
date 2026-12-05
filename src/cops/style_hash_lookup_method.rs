@@ -43,8 +43,8 @@ pub const COP_NAME: &str = "Style/HashLookupMethod";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&HashLookupMethod),
-    status: super::Status::Ported,
-    notes: "both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs",
+    status: super::Status::Verified,
+    notes: "both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs. Verified against 1.92.3: native path (no worker) for brackets/fetch with and without AllowedReceivers; copdiff spec+default+src 2679/2679, difftest spec 37/37 and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments, heredocs, csend/numblock/itblock, nested lookups, `...`/`*`/`**`/`&` forwarding, ENV with FetchEnvVar on/off and --enable-pending-cops) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both styles. Fixed: an `itblock` receiver (`foo.bar { it }.fetch(k)`) has rubocop-ast's `BlockNode#receiver` like `block`/`numblock`, so `AllowedReceivers: [foo.bar]` matches it at 3.4. native_autocorrect off, so no -a/-A runs",
 };
 
 const BRACKET_MSG: &str = "Use `Hash#[]` instead of `Hash#fetch`.";
@@ -61,7 +61,7 @@ impl super::NativeCop for HashLookupMethod {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        config: &crate::config::Config,
+        _config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // `ConfigurableEnforcedStyle#style` raises for anything else.
         let fetch_style = match cop_config.get("EnforcedStyle").and_then(Value::as_str) {
@@ -86,7 +86,6 @@ impl super::NativeCop for HashLookupMethod {
             fetch_style,
             allowed,
             correction_safe: truthy("Safe") && truthy("SafeAutoCorrect"),
-            itblock: config.target_ruby_version() >= 3.4,
         }))
     }
 }
@@ -97,8 +96,6 @@ struct Cfg {
     /// `AllowedReceivers` (string entries; others can never match).
     allowed: Vec<Vec<u8>>,
     correction_safe: bool,
-    /// Parser emits `itblock` for `it` blocks (target Ruby >= 3.4).
-    itblock: bool,
 }
 
 impl super::ConfiguredCop for Cfg {
@@ -330,17 +327,10 @@ impl Checker<'_> {
     }
 
     /// `Node#receiver` on the Parser node: a send's or csend's receiver,
-    /// the receiver of a `block`/`numblock`'s call (not an `itblock`'s), a
-    /// `defs`'s receiver.
+    /// the receiver of a `block`/`numblock`/`itblock`'s call (rubocop-ast's
+    /// `BlockNode#receiver`), a `defs`'s receiver.
     fn parser_receiver<'pr>(&self, node: &Node<'pr>) -> Option<Node<'pr>> {
         if let Some(c) = node.as_call_node() {
-            if let Some(b) = c.block().and_then(|b| b.as_block_node())
-                && self.cfg.itblock
-                && b.parameters()
-                    .is_some_and(|p| p.as_it_parameters_node().is_some())
-            {
-                return None;
-            }
             return c.receiver();
         }
         if let Some(d) = node.as_def_node() {
