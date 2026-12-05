@@ -40,9 +40,9 @@ const MSG: &str = "Convert `if` nested inside `else` to `elsif`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfInsideElse),
-    notes: "0 diffs: spec corpus, corpus (src/default), autocorrect -a/-A; `range_with_comments` association rebuilt for the nested `if` branch only; upstream quirks kept: a trailing comment a descendant takes is dropped (`foo(1) # c`), `else# c` is not a comment between",
+    notes: "0 diffs: spec corpus, corpus (src/default), autocorrect -a/-A; `range_with_comments` association rebuilt for the nested `if` branch only; upstream quirks kept: a trailing comment a descendant takes is dropped (`foo(1) # c`), `else# c` is not a comment between. Verified: native path for AllowIfModifier true/false; copdiff spec+default+src 225/225; difftest spec, repos and -a/-A 0 diffs; edges (CRLF, binary/Latin-1/Shift_JIS incl. then/modifier forms, multibyte, shebang+magic, heredocs, comments, numblock/itblock/csend bodies, nested/then/modifier/unless/ternary/parenthesized shapes, disable directive) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both option values, offenses and -a/-A; fixed corrections copying source via lossy UTF-8 (binary bytes became U+FFFD), now `buffer_bytes`",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -236,8 +236,12 @@ impl Checker<'_, '_> {
         super::util::line0(self.source, byte)
     }
 
-    fn text(&self, b: usize, e: usize) -> String {
-        self.source.text(b, e).into_owned()
+    /// `Range#source` as bytes (`Buffer#source`: re-encoded to UTF-8 from
+    /// a single/multi-byte magic encoding, binary bytes kept, CRLF as LF).
+    fn text(&self, b: usize, e: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.source.buffer_bytes(b, e, &mut out);
+        out
     }
 
     fn on_if(&mut self, node: &IfNode<'_>) {
@@ -392,7 +396,8 @@ impl Checker<'_, '_> {
             return Some(c);
         }
         let cond = range(&inner.predicate());
-        let elsif = format!("elsif {}", self.text(cond.0, cond.1));
+        let mut elsif = b"elsif ".to_vec();
+        elsif.extend(self.text(cond.0, cond.1));
         if is_modifier(inner) {
             c.replace(else_kw.0, else_kw.1, elsif).ok()?;
             let body_end = branch(inner.statements())?.range().1;
@@ -418,7 +423,7 @@ impl Checker<'_, '_> {
     }
 
     /// `IfThenCorrector#replacement` with `indentation: 0`.
-    fn then_replacement(&self, node: &IfNode<'_>, indentation: Option<&str>) -> String {
+    fn then_replacement(&self, node: &IfNode<'_>, indentation: Option<&str>) -> Vec<u8> {
         let start = range(&node.as_node()).0;
         let own;
         let ind = match indentation {
@@ -435,28 +440,33 @@ impl Checker<'_, '_> {
                 let (s, e) = b.range();
                 self.text(s, e)
             }
-            None => "nil".to_string(),
+            None => b"nil".to_vec(),
         };
         let cond = range(&node.predicate());
-        let mut out = format!(
-            "{}{} {}\n{}{}\n",
-            if elsif { ind } else { "" },
-            String::from_utf8_lossy(kw.as_slice()),
-            self.text(cond.0, cond.1),
-            ind,
-            if_src
-        );
+        let mut out = Vec::new();
+        if elsif {
+            out.extend_from_slice(ind.as_bytes());
+        }
+        out.extend_from_slice(kw.as_slice());
+        out.push(b' ');
+        out.extend(self.text(cond.0, cond.1));
+        out.push(b'\n');
+        out.extend_from_slice(ind.as_bytes());
+        out.extend(if_src);
+        out.push(b'\n');
         match node.subsequent() {
-            None => out.push_str("end"),
+            None => out.extend_from_slice(b"end"),
             Some(s) => {
                 if let Some(elsif_node) = s.as_if_node() {
-                    out.push_str(&self.then_replacement(&elsif_node, Some(ind)));
+                    out.extend(self.then_replacement(&elsif_node, Some(ind)));
                 } else if let Some(e) = s.as_else_node() {
                     match branch(e.statements()) {
-                        None => out.push_str("end"),
+                        None => out.extend_from_slice(b"end"),
                         Some(b) => {
                             let (s, e) = b.range();
-                            out.push_str(&format!("{ind}else\n{ind}{}\n{ind}end", self.text(s, e)));
+                            out.extend_from_slice(format!("{ind}else\n{ind}").as_bytes());
+                            out.extend(self.text(s, e));
+                            out.extend_from_slice(format!("\n{ind}end").as_bytes());
                         }
                     }
                 }
