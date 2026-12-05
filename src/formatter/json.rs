@@ -7,7 +7,8 @@
 
 use super::path::{self, smart_path};
 use super::{Formatter, FormatterOptions, Output};
-use crate::offense::Offense;
+use crate::offense::{Offense, ReplacementJson};
+use crate::rstring::{Cr, RStr, RubyError, State};
 use crate::source::SourceFile;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -52,7 +53,16 @@ pub struct JsonFormatter {
     problems: HashMap<PathBuf, (Vec<u8>, usize, usize)>,
     error_count: usize,
     warning_count: usize,
+    /// What generating the document raises (a message or replacement that
+    /// is not UTF-8), found on the way.
+    error: Option<RubyError>,
 }
+
+/// How much of the document a formatter that has its output to itself
+/// holds back before it writes as it goes. Upstream writes nothing when
+/// generating the document raises; past this size rubocop-native has
+/// already written the start of it.
+const STREAM_AFTER: usize = 64 << 20;
 
 impl JsonFormatter {
     pub fn new(out: Output, opts: &FormatterOptions) -> JsonFormatter {
@@ -68,16 +78,28 @@ impl JsonFormatter {
             problems: HashMap::new(),
             error_count: 0,
             warning_count: 0,
+            error: None,
         }
     }
 
+    /// Adds to the document. It is held back, as upstream writes it all in
+    /// `finished` (where generating it can raise and write nothing); only a
+    /// formatter with its output to itself writes a large document as it
+    /// goes ([`STREAM_AFTER`]).
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.out.exclusive {
-            self.out.write_all(bytes)
-        } else {
-            self.buf.extend_from_slice(bytes);
-            Ok(())
+        self.buf.extend_from_slice(bytes);
+        if self.out.exclusive && self.buf.len() >= STREAM_AFTER {
+            let buf = std::mem::take(&mut self.buf);
+            self.out.write_all(&buf)?;
         }
+        Ok(())
+    }
+
+    /// Generating the document raises `e` (in upstream's `finished`).
+    fn fail(&mut self, e: RubyError) -> io::Result<()> {
+        self.error = Some(e);
+        self.buf.clear();
+        Ok(())
     }
 
     fn head(&self, w: &mut Vec<u8>) {
@@ -115,6 +137,87 @@ pub(super) fn string(w: &mut Vec<u8>, s: &str) {
     bytes_string(w, s.as_bytes());
 }
 
+/// A Ruby string as json 2.7.2's generator writes it, or the
+/// `JSON::GeneratorError` it raises. A binary string is exported to UTF-8
+/// first, which only works when Ruby takes it for ASCII; a string Ruby
+/// takes for ASCII (rightly or not: `format` of a binary string) is copied
+/// as is, any other is checked as UTF-8 character by character
+/// (`convert_UTF8_to_JSON`), the first bad character deciding the message.
+fn ruby_string(w: &mut Vec<u8>, s: &RStr) -> Result<(), RubyError> {
+    if s.cr() != Cr::SevenBit {
+        check_utf8(&s.bytes)?;
+    }
+    bytes_string(w, &s.bytes);
+    Ok(())
+}
+
+/// The bytes of a string json 2.7.2's generator does not take for ASCII:
+/// `trailingBytesForUTF8` and `isLegalUTF8` of the ConvertUTF code it uses.
+fn check_utf8(s: &[u8]) -> Result<(), RubyError> {
+    let error = |m: &str| RubyError {
+        class: "JSON::GeneratorError",
+        message: m.to_string(),
+    };
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < 0x80 {
+            i += 1;
+            continue;
+        }
+        let len = 1 + match c {
+            0xC0..=0xDF => 1,
+            0xE0..=0xEF => 2,
+            0xF0..=0xF7 => 3,
+            0xF8..=0xFB => 4,
+            0xFC..=0xFF => 5,
+            _ => 0,
+        };
+        if i + len > s.len() {
+            return Err(error("partial character in source, but hit end"));
+        }
+        if !legal_utf8(&s[i..i + len]) {
+            return Err(error("source sequence is illegal/malformed utf-8"));
+        }
+        i += len;
+    }
+    Ok(())
+}
+
+/// ConvertUTF's `isLegalUTF8`.
+fn legal_utf8(src: &[u8]) -> bool {
+    let first = src[0];
+    let len = src.len();
+    if len > 4 {
+        return false;
+    }
+    if len >= 2 {
+        for &t in &src[2..] {
+            if !(0x80..=0xBF).contains(&t) {
+                return false;
+            }
+        }
+        let a = src[1];
+        if a > 0xBF {
+            return false;
+        }
+        let ok = match first {
+            0xE0 => a >= 0xA0,
+            0xED => a <= 0x9F,
+            0xF0 => a >= 0x90,
+            0xF4 => a <= 0x8F,
+            _ => a >= 0x80,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if (0x80..0xC2).contains(&first) {
+        return false;
+    }
+    first <= 0xF4
+}
+
 fn bytes_string(w: &mut Vec<u8>, s: &[u8]) {
     w.push(b'"');
     let mut start = 0;
@@ -150,14 +253,17 @@ fn boolean(w: &mut Vec<u8>, b: bool) {
     w.extend_from_slice(if b { b"true" } else { b"false" });
 }
 
-/// `hash_for_offense`.
-fn offense(w: &mut Vec<u8>, o: &Offense, source: &SourceFile) {
+/// `hash_for_offense`, or what generating it raises.
+fn offense(w: &mut Vec<u8>, o: &Offense, source: &SourceFile) -> Result<(), RubyError> {
     let source = o.source.as_deref().unwrap_or(source);
     let idx = source.line_index();
     w.extend_from_slice(b"{\"severity\":");
     string(w, o.severity.name());
     w.extend_from_slice(b",\"message\":");
-    string(w, &o.message);
+    match o.message_state {
+        None => string(w, &o.message),
+        Some(_) => ruby_string(w, &o.message_rstr())?,
+    }
     w.extend_from_slice(b",\"cop_name\":");
     string(w, &o.cop_name);
     w.extend_from_slice(b",\"corrected\":");
@@ -220,14 +326,20 @@ fn offense(w: &mut Vec<u8>, o: &Offense, source: &SourceFile) {
             number(w, idx.char_offset(e.end));
             w.extend_from_slice(b",\"replacement\":");
             match &e.replacement_json {
-                Some(json) => w.extend_from_slice(json.as_bytes()),
-                None => string(w, &e.replacement_str()),
+                Some(ReplacementJson::Object(json)) => w.extend_from_slice(json.as_bytes()),
+                Some(ReplacementJson::String(state)) => {
+                    ruby_string(w, &RStr::new(e.replacement.clone(), *state))?
+                }
+                // The replacement's bytes; not valid UTF-8 only from a
+                // binary source, where Ruby's string is binary too.
+                None => ruby_string(w, &RStr::new(e.replacement.clone(), State::BINARY))?,
             }
             w.push(b'}');
         }
         w.extend_from_slice(b"]}");
     }
     w.push(b'}');
+    Ok(())
 }
 
 /// `hash_for_problems` for one list: messages that only differ in the
@@ -328,19 +440,26 @@ impl Formatter for JsonFormatter {
         offenses: &[Offense],
     ) -> io::Result<()> {
         self.begin()?;
+        if self.error.is_some() {
+            return Ok(());
+        }
         let mut w = Vec::with_capacity(128 + offenses.len() * 320);
         if self.files_written > 0 {
             w.push(b',');
         }
         self.files_written += 1;
         w.extend_from_slice(b"{\"path\":");
-        bytes_string(&mut w, &smart_path(path, &self.pwd));
+        if let Err(e) = ruby_string(&mut w, &RStr::utf8(smart_path(path, &self.pwd))) {
+            return self.fail(e);
+        }
         w.extend_from_slice(b",\"offenses\":[");
         for (i, o) in offenses.iter().enumerate() {
             if i > 0 {
                 w.push(b',');
             }
-            offense(&mut w, o, source);
+            if let Err(e) = offense(&mut w, o, source) {
+                return self.fail(e);
+            }
         }
         w.push(b']');
         if let Some((p, errors, warnings)) = self.problems.remove(path) {
@@ -355,6 +474,13 @@ impl Formatter for JsonFormatter {
 
     fn finished(&mut self, inspected_files: &[PathBuf]) -> io::Result<()> {
         self.begin()?;
+        if let Some(e) = self.error.take() {
+            // Upstream generates the document here and raises: it writes
+            // nothing.
+            self.buf.clear();
+            self.out.flush()?;
+            return Err(e.into_io());
+        }
         let mut w = Vec::new();
         w.extend_from_slice(b"],\"summary\":{\"offense_count\":");
         number(&mut w, self.offense_count);
@@ -374,10 +500,8 @@ impl Formatter for JsonFormatter {
         }
         w.extend_from_slice(b"}}");
         self.emit(&w)?;
-        if !self.out.exclusive {
-            let buf = std::mem::take(&mut self.buf);
-            self.out.write_all(&buf)?;
-        }
+        let buf = std::mem::take(&mut self.buf);
+        self.out.write_all(&buf)?;
         self.out.flush()
     }
 }

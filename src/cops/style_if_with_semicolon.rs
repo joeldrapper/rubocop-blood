@@ -542,8 +542,9 @@ struct Checker<'a, 'pr> {
 }
 
 impl<'a, 'pr> Checker<'a, 'pr> {
+    /// `Range#source` (exact: a binary source's bytes spelled).
     fn text(&self, r: (usize, usize)) -> String {
-        self.src.text(r.0, r.1).into_owned()
+        self.src.exact_text(r.0, r.1)
     }
 
     fn mark(&mut self, n: &Node<'pr>, parent: Parent) {
@@ -673,6 +674,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         let message = template
             .replace("%k", &keyword)
             .replace("%e", &self.text(range(&view.predicate)));
+        let message_state = self.src.formatted_state(&message);
 
         let edit = if require_newline || masgn_or_block {
             Edit {
@@ -685,18 +687,21 @@ impl<'a, 'pr> Checker<'a, 'pr> {
             Edit {
                 begin: b,
                 end: e,
-                replacement: self.replacement(&view, parent).into_bytes(),
+                replacement: self.src.text_bytes(&self.replacement(&view, parent)),
                 replacement_json: None,
             }
         };
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            b,
-            e,
-            Some(vec![edit]),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Convention,
+                message,
+                b,
+                e,
+                Some(vec![edit]),
+            )
+            .with_message_state(message_state),
+        );
         self.ignored.push((b, e));
     }
 

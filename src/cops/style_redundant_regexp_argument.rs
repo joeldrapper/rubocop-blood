@@ -42,7 +42,7 @@ pub const COP_NAME: &str = "Style/RedundantRegexpArgument";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpArgument),
     status: super::Status::Ported,
-    notes: "Stays Ported only for binary-encoding offense messages (issue #181; Joel 2026-12-05). Otherwise 0 diffs, autocorrect -a/-A byte-identical: spec corpus, real repos (own and default config), Style/StringLiterals double_quotes (enabled and disabled), TargetRubyVersion 2.7-3.4 (regexp content per Parser lexer: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 incl. `\\M-\\xHH` masking quirk, Prism unescaped 3.3+, reparsed with LF when the literal has CRLF), ISO-8859-1/Shift_JIS/binary fixtures LF and CRLF with escaped non-ASCII text. Binary-encoded sources: offense messages are UTF-8 (upstream's are raw bytes, which its formatters cannot print; issue #181); files Prism rejects but Parser accepts (e.g. binary `/\\M-\\M-a/` at 3.1/3.2) go to the bridge",
+    notes: "0 diffs, autocorrect -a/-A byte-identical: spec corpus, real repos (own and default config), Style/StringLiterals double_quotes (enabled and disabled), TargetRubyVersion 2.7-3.4 (regexp content per Parser lexer: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 incl. `\\M-\\xHH` masking quirk, Prism unescaped 3.3+, reparsed with LF when the literal has CRLF), ISO-8859-1/Shift_JIS/binary fixtures LF and CRLF with escaped non-ASCII text. Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge (their non-UTF-8 messages match upstream since issue #181)",
 };
 
 pub struct RedundantRegexpArgument;

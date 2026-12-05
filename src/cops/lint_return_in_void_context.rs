@@ -76,7 +76,7 @@ struct Walker<'f, 'a> {
     file: &'f super::FileContext<'a>,
     /// The enclosing defs, innermost last: the method name when the def is
     /// a void context, `None` otherwise.
-    defs: Vec<Option<String>>,
+    defs: Vec<Option<crate::source::Quote>>,
     /// How many enclosing blocks are scope-changing.
     scope_blocks: usize,
     offenses: Vec<Offense>,
@@ -95,7 +95,7 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
         let entry = void_context(node).then(|| {
             let loc = node.name_loc();
             let (b, e) = (loc.start() as usize, loc.end() as usize);
-            self.file.source.text(b, e).into_owned()
+            self.file.source.quote(b, e)
         });
         self.defs.push(entry);
         ruby_prism::visit_def_node(self, node);
@@ -122,14 +122,17 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             && let Some(Some(name)) = self.defs.last()
         {
             let kw = node.keyword_loc();
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                format!("Do not return a value in `{name}`."),
-                kw.start() as usize,
-                kw.end() as usize,
-                None,
-            ));
+            self.offenses.push(
+                offense(
+                    COP_NAME,
+                    Severity::Warning,
+                    format!("Do not return a value in `{}`.", name.text),
+                    kw.start() as usize,
+                    kw.end() as usize,
+                    None,
+                )
+                .with_message_state(name.state(crate::rstring::State::FORMATTED_BINARY)),
+            );
         }
         ruby_prism::visit_return_node(self, node);
     }
