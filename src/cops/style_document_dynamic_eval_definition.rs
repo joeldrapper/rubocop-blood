@@ -284,6 +284,17 @@ fn whitequark_children(node: &InterpolatedStringNode<'_>, src: &SourceFile) -> O
         }
     }
     interps.sort_by_key(|&(b, _, _)| b);
+    // An inner heredoc whose body sits inside its own (multiline)
+    // interpolation is skipped with it: the lexer only rereads a body that
+    // follows the interpolation's `}`.
+    let mut covered_to = 0;
+    interps.retain(|&(b, e, _)| {
+        let keep = b >= covered_to;
+        if keep {
+            covered_to = e;
+        }
+        keep
+    });
     if interps.iter().any(|&(b, e, _)| b < start || e > end) {
         return None;
     }
@@ -1341,6 +1352,10 @@ mod tests {
         let src = "class_eval <<~RUBY\n  a #{<<~A} # doc\n    in #{y}\n  A\nRUBY\n";
         assert_eq!(offenses_for(src, "3.2"), [(0, 10)]);
         assert!(offenses_for(src, "3.4").is_empty());
+        // A body inside its own multiline interpolation is not reread.
+        let src = "class_eval <<~RUBY\n  #{foo(<<~A) # doc\n    #{bar}\n  A\n  }\n  #{baz}\nRUBY\n";
+        assert_eq!(offenses_for(src, "3.2"), [(0, 10)]);
+        assert_eq!(offenses_for(src, "3.4"), [(0, 10)]);
     }
 
     #[test]
