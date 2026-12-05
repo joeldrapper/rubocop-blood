@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 152 | 223 | 394 |
+| true | 19 | 0 | 150 | 225 | 394 |
 | pending | 24 | 0 | 63 | 76 | 163 |
 | false | 8 | 0 | 17 | 31 | 56 |
 
@@ -66,7 +66,7 @@ Default-enabled first, then by cost.
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Style/HashSyntax | true | safe | 2348 | 0.44% | verified | all EnforcedStyle/EnforcedShorthandSyntax values native (an EnforcedStyle outside SupportedStyles goes to the bridge); 0 diffs: spec corpus + default/src copdiff, repos, full spec suite, 96 option configs (4 styles x 5 shorthand, symbol-value/non-alnum flags, Ruby 2.7/3.0/3.1/3.4, Prism engine) on CRLF/Shift_JIS/binary/heredoc/&./numblock/itblock edge files; autocorrect native (-a/-A on repos, mini spec corpus, edge files) |
-| Metrics/MethodLength | true |  | 2336 | 0.43% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error. |
+| Metrics/MethodLength | true |  | 2336 | 0.43% | verified | 0 diffs: spec corpus (14), 5 repos own and default config (28,290), edge file x 15 option sets x {2.7, 3.4, parser_prism} plus define_method(__FILE__) with AllowedMethods/AllowedPatterns on the path, 29 stress variants on the 5 default/ repos (Max: 0/5; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7, 3.4, parser_prism). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error. |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match |
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | verified | 0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default (210), new_line/same_line/HeredocMethodCallPosition on 3 repos (up to 47,196), edge cases (CRLF, BOM, tabs, heredocs incl. upstream's heredoc-chain errors, comments, &., blocks, numbered/it, block-pass, forwarding) |
@@ -311,7 +311,7 @@ Default-enabled first, then by cost.
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | verified | 0 diffs: spec corpus, edge cases (Ruby 2.7 and 3.4, CRLF, EUC-JP and Latin-1 method names), rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config); no options |
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | verified | 0 diffs: spec corpus, real repos (own and default config), PreferredName err/error/ex/exception on default repos, Ruby 3.4 implicit `it` edge cases, difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus |
 | Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (blocks, lambdas, super, `return ()`); autocorrect a/A on rails/mastodon/discourse and the rubocop spec corpus. |
-| Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | ported |  |
+| Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | verified | no options but Safe/SafeAutoCorrect; 0 diffs on main 2026-12-05: copdiff spec corpus + default/src (713), difftest repos and rubocop spec suite, -a/-A on repos and mini corpus, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect true, edge file (`&.`, `__LINE__`, `- 0`, block-pass/literal blocks, File/Tempfile/StringIO exceptions, heredoc, CRLF, multibyte, numblock/itblock); reproduces the `x.length&.==(0)` -> `!x.empty?` bug |
 | Lint/RaiseException | true | unsafe | 42 | 0.01% | verified | Verified: spec corpus, 5 repos own + default config, AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
 | Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | verified | 0 diffs incl. -a/-A: spec corpus (11 offenses), 5 default repos (125), both EnforcedStyles (require_space: 848 on discourse/mastodon), edge cases (no-paren args, do-end, tabs, numbered/it, nested, CRLF, BOM, multibyte, heredocs) |
