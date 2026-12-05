@@ -307,12 +307,15 @@ fn unescape(s: &[u8], kind: Kind) -> Option<Vec<u8>> {
                             (d, false)
                         };
                         let text = std::str::from_utf8(&digits).ok()?.trim();
-                        if text.is_empty() || (braced && text.contains(char::is_whitespace)) {
+                        if text.is_empty() || (!braced && text.contains(char::is_whitespace)) {
                             return None;
                         }
-                        let ch = char::from_u32(u32::from_str_radix(text, 16).ok()?)?;
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        // `\u{6e 75 6c 6c}` holds several codepoints.
+                        for cp in text.split_ascii_whitespace() {
+                            let ch = char::from_u32(u32::from_str_radix(cp, 16).ok()?)?;
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
                     }
                     b'c' | b'C' | b'M' => return None,
                     other => out.push(other),
