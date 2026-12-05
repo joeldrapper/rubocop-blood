@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 60 | 0 | 188 | 146 | 394 |
+| true | 58 | 0 | 188 | 148 | 394 |
 | pending | 100 | 0 | 34 | 29 | 163 |
 | false | 24 | 0 | 15 | 17 | 56 |
 
@@ -481,7 +481,7 @@ Default-enabled first, then by cost.
             CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
 | Lint/EmptyEnsure | true | safe | 10 | 0.00% | ported |  |
 | Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options |
-| Lint/MultipleComparison | true | safe | 9 | 0.00% | bridge |  |
+| Lint/MultipleComparison | true | safe | 9 | 0.00% | verified | spec corpus, 5 repos own+default config, autocorrect a/A on repos and specs: 0 diffs |
 | Style/EvalWithLocation | true | safe | 7 | 0.00% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted) |
 | Style/EmptyCaseCondition | true | safe | 7 | 0.00% | bridge |  |
 | Style/ArrayJoin | true | safe | 6 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A) |
@@ -530,7 +530,9 @@ Default-enabled first, then by cost.
             difftest -a/-A (repos) and -A (specs). A non-integer or negative 
             width goes to the bridge. |
 | Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures (rubocop 1.92.3 emacs/copdiff) for RUBY_VERSION/::RUBY_VERSION/Ruby::VERSION/::Ruby::VERSION, scoped non-matches (Foo::, foo::, Foo::Ruby::), nested Ruby::VERSION::X, dstr/heredoc/xstr/%W/regexp/dsym interpolation, class/module/def-self/class << names, casgn targets (=, ||=, +=, &&=, masgn, rescue =>, for), rescue lists, patterns, defined?, csend args, _1/it blocks at TargetRubyVersion 2.6/3.4, disable directive, ISO-8859-1 magic encoding, CRLF + invalid UTF-8, Gemfile/.rb excluded, Include override, Severity override, Enabled false; not correctable; `gem_specification` without a block is always truthy upstream |
-| Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
+| Lint/RandOne | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own+default config, edge cases at 
+            TargetRubyVersion 2.7 (parser_whitequark), 3.3 and 3.4 incl. CRLF, 
+            Shift_JIS/Latin-1/binary, BOM, invalid UTF-8; no options, no autocorrect |
 | Style/Attr | true | safe | 1 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             edge cases at Ruby 2.7 and 3.4 (numblock/itblock), autocorrect -a/-A 
             on rails/mastodon/discourse and the spec corpus; no options |
