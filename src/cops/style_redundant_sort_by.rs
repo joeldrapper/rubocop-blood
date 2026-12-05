@@ -19,14 +19,15 @@
 use crate::config::{Config, CopConfig};
 use crate::cops::util::{BlockKind, block_kind, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/RedundantSortBy";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantSortBy),
-    notes: "zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A",
+    notes: "0 diffs: spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism) incl. autocorrect a/A; src + default corpus, --only, --only autocorrect a/A (corpus has no offenses); adversarial set at Ruby 2.6/2.7/3.3/3.4/unset (&., ::, receiverless, do..end, multi-line, |x,| |(x)| |x, *| |*x| |x; y| |x = 1|, _1/_2, it vs outer `it` local, |it|, nested, comments inside the block (dropped by the correction as upstream does), disable directive, CRLF, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8) incl. -a/-A file contents. Known gap: a non-ASCII parameter name in a binary-encoded file gives upstream a raw invalid-UTF-8 byte in the message; native prints U+FFFD (upstream's text formatters crash on it)",
 };
 
 pub struct RedundantSortBy;
@@ -63,14 +64,15 @@ impl super::NativeCop for RedundantSortBy {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self)
+        check(&file.parse.node(), file.source, self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
+pub fn check(root: &Node<'_>, source: &SourceFile, cfg: &Cfg) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
+        source,
         offenses: Vec::new(),
     };
     v.visit(root);
@@ -79,6 +81,7 @@ pub fn check(root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
 
 struct Checker<'a> {
     cfg: &'a Cfg,
+    source: &'a SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -143,7 +146,8 @@ impl Checker<'_> {
                 if lvar.name().as_slice() != name.as_slice() {
                     return None;
                 }
-                let var = String::from_utf8_lossy(name.as_slice());
+                // Parser's symbol name, re-encoded to UTF-8 like its buffer.
+                let var = self.source.decode_bytes(name.as_slice());
                 Some(format!(
                     "Use `sort` instead of `sort_by {{ |{var}| {var} }}`."
                 ))
@@ -189,13 +193,18 @@ mod tests {
     use super::*;
 
     fn run(src: &str, ruby: f64) -> Vec<(usize, usize, String)> {
-        let result = ruby_prism::parse(src.as_bytes());
+        run_bytes(src.as_bytes(), ruby)
+    }
+
+    fn run_bytes(src: &[u8], ruby: f64) -> Vec<(usize, usize, String)> {
+        let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
+        let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
         let cfg = Cfg {
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
         };
-        check(&result.node(), &cfg)
+        check(&result.node(), &source, &cfg)
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()
@@ -225,5 +234,14 @@ mod tests {
         assert!(run("a.sort_by { _2 }", 3.3).is_empty());
         assert_eq!(run("a.sort_by { it }", 3.4).len(), 1);
         assert!(run("a.sort_by { it }", 3.3).is_empty());
+    }
+
+    #[test]
+    fn message_is_utf8() {
+        let r = run_bytes(b"# encoding: iso-8859-1\na.sort_by { |\xe9| \xe9 }", 3.3);
+        assert_eq!(
+            r[0].2,
+            "Use `sort` instead of `sort_by { |\u{e9}| \u{e9} }`."
+        );
     }
 }
