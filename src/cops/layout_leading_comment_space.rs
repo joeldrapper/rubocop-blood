@@ -14,6 +14,7 @@ use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::directives::comments;
 use crate::offense::{Offense, Severity};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
@@ -86,6 +87,17 @@ fn rbs_inline_annotation(text: &[u8]) -> bool {
     text.starts_with(b"#[") && text.len() > 3 && text[3..].contains(&b']')
 }
 
+/// The comment as the bytes upstream's regexp sees: Parser's buffer is
+/// UTF-8, re-encoded from a magic comment's other encoding, so a multibyte
+/// character there (Windows-31J `ゾ` is `83 5D`) never holds a `]` byte.
+fn rbs_text<'t>(file: &FileContext<'_>, text: &'t [u8]) -> Cow<'t, [u8]> {
+    let enc = file.source.encoding();
+    if text.is_ascii() || enc.is_binary() || enc.name == "UTF-8" {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(file.source.decode_bytes(text).into_owned().into_bytes())
+}
+
 /// `match?(/\A#-\s*\z/)`.
 fn yard_comment_block_separator(text: &[u8]) -> bool {
     text.strip_prefix(b"#-").is_some_and(|rest| {
@@ -122,7 +134,7 @@ impl super::ConfiguredCop for Cfg {
                             })))
                 && !(self.doxygen && text.starts_with(b"#*"))
                 && !(self.gemfile_ruby && gemfile && text.starts_with(b"#ruby"))
-                && !(self.rbs_inline && rbs_inline_annotation(text))
+                && !(self.rbs_inline && rbs_inline_annotation(&rbs_text(file, text)))
                 && !(self.steep && (text.starts_with(b"#$") || text.starts_with(b"#:")))
                 && !(self.yard_separator && yard_comment_block_separator(text));
             at_line.insert(line0, (shebang, reported));
