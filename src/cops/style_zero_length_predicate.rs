@@ -63,8 +63,7 @@ impl super::NativeCop for ZeroLengthPredicate {
         let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
         Ok(Box::new(Configured {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
-            fold_signed: config.parser_engine() == "parser_whitequark"
-                && config.target_ruby_version() < 3.3,
+            fold_signed: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -75,8 +74,8 @@ impl super::NativeCop for ZeroLengthPredicate {
 
 struct Configured {
     safe: bool,
-    /// Parser before `Parser::Ruby33` lexes `- 0` (a sign, then space)
-    /// as one literal, `(int 0)`.
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, then
+    /// space) as one literal, `(int 0)`.
     fold_signed: bool,
 }
 

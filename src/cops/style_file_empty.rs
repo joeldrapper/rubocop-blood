@@ -48,13 +48,14 @@ impl super::NativeCop for FileEmpty {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // No parameters. `Offense#correction_safe` is `safe_autocorrect?`
         // (`Safe: false` by default).
         let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
         Ok(Box::new(Configured {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
+            fold_signed: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -65,6 +66,9 @@ impl super::NativeCop for FileEmpty {
 
 struct Configured {
     safe: bool,
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, a space,
+    /// then an unsigned literal) as one `(int 0)`; Prism keeps a `-@` call.
+    fold_signed: bool,
 }
 
 impl super::ConfiguredCop for Configured {
@@ -74,6 +78,7 @@ impl super::ConfiguredCop for Configured {
             file.source,
             &file.parse.node(),
             file.path.as_os_str().as_bytes(),
+            self.fold_signed,
         );
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -83,10 +88,16 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// Runs the cop over one parsed file; `path` is the value of `__FILE__`.
-pub fn check(source: &crate::source::SourceFile, root: &Node<'_>, path: &[u8]) -> Vec<Offense> {
+pub fn check(
+    source: &crate::source::SourceFile,
+    root: &Node<'_>,
+    path: &[u8],
+    fold_signed: bool,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         path,
+        fold_signed,
         buffer: std::cell::OnceCell::new(),
         offenses: vec![],
     };
@@ -97,6 +108,7 @@ pub fn check(source: &crate::source::SourceFile, root: &Node<'_>, path: &[u8]) -
 struct Checker<'a> {
     source: &'a crate::source::SourceFile,
     path: &'a [u8],
+    fold_signed: bool,
     /// [`crate::source::SourceFile::buffer_source`], computed on first use.
     buffer: std::cell::OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
     offenses: Vec<Offense>,
@@ -139,12 +151,22 @@ fn negated<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     c.receiver()
 }
 
-fn is_int_zero(node: &Node<'_>) -> bool {
-    node.as_integer_node().is_some_and(|i| {
-        let value = i.value();
-        let (_, digits) = value.to_u32_digits();
-        digits.iter().all(|&d| d == 0)
-    })
+/// `(int 0)`. With `fold_signed`, a sign call on an unsigned integer
+/// literal (`- 0`) is the folded literal Parser builds.
+fn is_int_zero(node: &Node<'_>, fold_signed: bool) -> bool {
+    let folded = node
+        .as_call_node()
+        .filter(|_| fold_signed)
+        .and_then(|c| super::util::signed_numeric(&c));
+    folded
+        .as_ref()
+        .unwrap_or(node)
+        .as_integer_node()
+        .is_some_and(|i| {
+            let value = i.value();
+            let (_, digits) = value.to_u32_digits();
+            digits.iter().all(|&d| d == 0)
+        })
 }
 
 impl Checker<'_> {
@@ -200,7 +222,9 @@ impl Checker<'_> {
                 let (c, a) = file_call(&recv, &[b"size"])?;
                 Some((c, a, false))
             }
-            b"==" | b">=" if args.len() == 1 && is_int_zero(&args[0]) => inner(&[b"size"]),
+            b"==" | b">=" if args.len() == 1 && is_int_zero(&args[0], self.fold_signed) => {
+                inner(&[b"size"])
+            }
             b"==" | b"!=" if args.len() == 1 && self.is_empty_str(&args[0]) => {
                 inner(&[b"read", b"binread"])
             }
