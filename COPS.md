@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 19 | 0 | 144 | 231 | 394 |
-| pending | 21 | 0 | 65 | 77 | 163 |
+| pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
 ## All cops
@@ -455,7 +455,7 @@ Default-enabled first, then by cost.
 | Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own + default config, adversarial edge files (2.7 whitequark, 3.3 parser_prism, 3.4: `it`, `- 0`, blocks, block-pass, lvar vs vcall, op-asgn); difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus; no config options |
 | Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own and default config), autocorrect -a/-A on rails/mastodon/discourse and specs. No options. |
 | Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.7/3.0/3.2/3.3/3.4, edge files; autocorrect a/A |
-| Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, real-world corpus (src/default), Severity/AutoCorrect variant, edge files (CRLF, BOM, binary/EUC-JP, x mode, #@var, chained quantifiers); native autocorrect (-a/-A 0 diffs). Tree from style_redundant_regexp_escape::regexp_tree. |
 | Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
 | Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.0/3.1/3.3 on 2 repos, edge files at 3.0-3.4 (it/numblock, CRLF, BOM, heredoc, rescue/ensure bodies); autocorrect a/A 0 diffs |
 | Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.2/3.4 and disabled variants, edge files (CRLF, BOM, tabs, heredoc, multibyte, __END__, flip-flop conditions, begin/kwbegin parents, defined?, pins); no upstream autocorrect (difftest a/A 0 diffs) |
