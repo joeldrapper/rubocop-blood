@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 62 | 0 | 189 | 143 | 394 |
+| true | 61 | 0 | 190 | 143 | 394 |
 | pending | 117 | 0 | 28 | 18 | 163 |
 | false | 30 | 0 | 14 | 12 | 56 |
 
@@ -52,7 +52,7 @@ Default-enabled first, then by cost.
 | Lint/SafeNavigationChain | true | unsafe | 3391 | 0.63% | verified | Verified 0 diffs: spec corpus (74), src+default repos, AllowedMethods/IgnoredMethods variants (empty: 201), -a/-A difftest (repos, empty AllowedMethods, spec suite); nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge |
 | Layout/CommentIndentation | true | safe | 3386 | 0.63% | ported | 0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense) |
 | Layout/ElseAlignment | true | safe | 3313 | 0.62% | ported | 0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses) |
-| Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 46 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses) |
+| Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 45 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses, -a/-A 0 correction diffs); native autocorrect via the shared MultilineElementIndentation mixin |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
 | Naming/VariableName | true |  | 3047 | 0.57% | ported | 0 diffs on specs, corpus and option stress (both styles, allowed/forbidden identifiers and patterns, Ruby 2.7/3.4). |
 | Layout/DefEndAlignment | true | safe | 2967 | 0.55% | ported | 0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses) |
@@ -61,7 +61,7 @@ Default-enabled first, then by cost.
 | Style/Semicolon | true | safe | 2892 | 0.54% | ported | Token positions, `begin` nodes, heredoc, range and value-omission corrections and the `return x, a:;` `NoMethodError` verified against upstream on the spec and real-world corpora, with `AllowAsExpressionSeparator` both ways. |
 | Layout/BlockAlignment | true | safe | 2884 | 0.54% | ported | 0 diffs incl. edits: spec corpus (g01-g10, all 3 styles, tabs) and all 10 corpus variants |
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | ported | 0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses) |
-| Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
+| Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | ported | 0 diffs incl. edits: spec corpus (g01-g19, 33 offenses), 10 edge configs (1276 offenses, -a/-A identical) and all 10 corpus variants (358 offenses, -a/-A 0 correction diffs); cargo test and clippy clean |
 | Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
 | Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | ported | 0 diffs incl. edits: spec corpus (g01-g06, 69 offenses), extra edge cases (2.7/3.3/3.4 prism, no_space braces, CRLF, BOM, Shift_JIS) and all 10 corpus variants (258 offenses) |
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | verified | 0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism |
