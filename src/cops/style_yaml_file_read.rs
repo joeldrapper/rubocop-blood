@@ -29,9 +29,9 @@ pub const COP_NAME: &str = "Style/YAMLFileRead";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&YamlFileReadCop),
-    notes: "zero diffs: spec corpus, real-world corpus and autocorrect (`a`/`A`); target Ruby 2.7/3.0 and Shift_JIS/ISO-8859-1 fixtures checked",
+    notes: "0 diffs vs 1.92.3: copdiff (spec+default+src, 18 offenses), difftest real-world + rubocop specs, autocorrect a/A on corpus and minicorpus; no options; edge file (blocks/numblock/itblock, &., heredoc, CRLF, multibyte, splats) at Ruby 2.7/3.4 and parser_prism",
 };
 
 pub struct YamlFileReadCop;
