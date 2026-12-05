@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 10 | 0 | 48 | 336 | 394 |
 | pending | 2 | 0 | 34 | 127 | 163 |
-| false | 2 | 0 | 6 | 48 | 56 |
+| false | 1 | 0 | 7 | 48 | 56 |
 
 ## All cops
 
@@ -604,7 +604,7 @@ Default-enabled first, then by cost.
 | Style/AutoResourceCleanup | false |  | 0 | 0.00% | verified | Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture |
 | Style/ClassMethodsDefinitions | false | safe | 0 | 0.00% | ported | both EnforcedStyles native; 0 diffs: spec corpus (15), 5 repos own + default config (542); edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives); not run: self_class on default repos, difftest -a/-A, cargo test |
 | Style/CollectionMethods | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (own and default config); option variants and autocorrect not yet verified; operator/setter/lambda/super/call keys and non-string keys or values use the bridge |
-| Style/ConstantVisibility | false |  | 0 | 0.00% | bridge |  |
+| Style/ConstantVisibility | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), IgnoreModules true/false scratch dirs; Parser casgn parents (begin chains, superclass) mapped on Prism |
 | Style/Copyright | false | safe | 0 | 0.00% | verified | zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, Notice variants on the default repos, 72 Notice/AutocorrectNotice configs at TargetRubyVersion 2.7 and 3.4 on adversarial inputs (shebang/encoding placement, CRLF, BOM, blank/comment-only/__END__ files, =begin, multiline notices, ISO-8859-1, Shift_JIS), nil Notice (upstream's NoMethodError); forced-native -a/-A match upstream's corrections byte for byte when AutocorrectNotice matches Notice. Non-string Notice, Notice Onigmo rejects, or Notice with escapes Ruby reads differently (\x{}, \M-, \o{}, \y, high octal) go to the bridge. Corrects in the bridge: upstream raises RuboCop::Warning when correcting with an empty (default) or non-matching AutocorrectNotice, which the runner can't report natively |
 | Style/DateTime | false | unsafe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/"no" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument) |
 | Style/DisableCopsWithinSourceCodeDirective | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (12 configs), 13 scratch configs (AllowedCops incl. departments/non-strings/scalar, DisallowedCops, AllowedDirectives, AllowWithReason, AllowTrailingComment false/nil), default+src corpora, repos, full spec suite; -a/-A 0 diffs on repos, mini spec corpus and scratch; upstream's `sub` quirk (first occurrence anywhere in the comment) reproduced |
