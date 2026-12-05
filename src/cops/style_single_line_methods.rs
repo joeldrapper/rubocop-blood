@@ -30,11 +30,11 @@ pub const COP_NAME: &str = "Style/SingleLineMethods";
 const MSG: &str = "Avoid single-line method definitions.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SingleLineMethods),
     notes: "zero diffs: spec corpus (32 groups), 5 repos src + default, AllowIfMethodIsEmpty \
-            false and endless/IndentationWidth variants, -a/-A on rails/mastodon/discourse; \
-            not yet run: specs -A difftest, cargo test, clippy",
+            false and endless/IndentationWidth variants, -a/-A on rails/mastodon/discourse, -A on specs; \
+            cargo test, clippy",
 };
 
 pub struct SingleLineMethods;

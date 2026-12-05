@@ -28,9 +28,9 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Lint/EachWithObjectArgument";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EachWithObjectArgument),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus (4), 5 repos own + default config (0 offenses), adversarial edges at TargetRuby 2.7 and 3.4 (send/csend/::, signed numerics, rational/imaginary, dsym, __LINE__/__FILE__/__ENCODING__, parens, ranges, block-pass, splat, heredoc, CRLF, multibyte, numblock/itblock); no options, no correction",
 };
 
 const MSG: &str = "The argument to each_with_object cannot be immutable.";

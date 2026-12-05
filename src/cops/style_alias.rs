@@ -29,12 +29,9 @@ const MSG_ALIAS: &str = "Use `alias_method` instead of `alias`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Alias),
-    notes: "0 diffs (cargo test not yet run): spec corpus (both styles), src+default repos, prefer_alias_method on \
-            default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on specs; \
-            `alias_method` corrects to `alias :new :old` (a second pass drops the colons), \
-            as upstream",
+    notes: "0 diffs: cargo test, clippy, spec corpus (both styles), src+default repos, prefer_alias_method on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on specs; `alias_method` corrects to `alias :new :old` (a second pass drops the colons), as upstream",
 };
 
 pub struct Alias;

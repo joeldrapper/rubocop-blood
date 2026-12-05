@@ -20,7 +20,7 @@
 
 use crate::config::value::{Hash, Value};
 use crate::corrector::Corrector;
-use crate::offense::{Edit, Offense, Severity};
+use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::{HashMap, HashSet};
 
@@ -52,6 +52,9 @@ struct Configured {
     methods: HashMap<Vec<u8>, String>,
     blocks: HashMap<Vec<u8>, String>,
     correction_safe: bool,
+    /// The Parser gem below 3.3 (`parser_whitequark`), whose `match_op`
+    /// also takes a regexp interpolating only string literals as static.
+    static_interpolation: bool,
 }
 
 /// `hash.merge(hash.invert)`, keeping the symbol keys.
@@ -95,14 +98,20 @@ impl super::NativeCop for InverseMethods {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let truthy = |key: &str| cop_config.get(key).is_none_or(|v| v.truthy());
         Ok(Box::new(Configured {
             methods: with_inverse(cop_config, "InverseMethods")?,
             blocks: with_inverse(cop_config, "InverseBlocks")?,
             correction_safe: truthy("Safe") && truthy("SafeAutoCorrect"),
+            static_interpolation: config.parser_engine() == "parser_whitequark"
+                && config.target_ruby_version() < 3.3,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -314,6 +323,17 @@ impl<'pr> Visit<'pr> for HasNext {
     }
 }
 
+/// Whether `call` is Parser's `match_with_lvasgn` rather than a send:
+/// `match_op` builds one for `recv =~ arg` with a static regexp literal
+/// receiver, named captures or not.
+fn is_match_op(call: &CallNode<'_>, static_interpolation: bool) -> bool {
+    call.name().as_slice() == b"=~"
+        && call.call_operator_loc().is_none()
+        && call.receiver().is_some_and(|r| {
+            super::mixins::method_complexity::static_regexp(&r, !static_interpolation)
+        })
+}
+
 enum Candidate {
     Plain,
     Block,
@@ -357,18 +377,8 @@ impl<'pr> Walker<'_> {
         let src = self.source;
         let line0 = super::util::line0(src, begin);
         let enabled = (self.enabled)(line0);
-        let edits = match correction {
-            Ok(c) => Some(
-                c.as_replacements()
-                    .into_iter()
-                    .map(|(b, e, t)| Edit {
-                        begin: b,
-                        end: e,
-                        replacement: t,
-                        replacement_json: None,
-                    })
-                    .collect(),
-            ),
+        let corrector = match correction {
+            Ok(c) => Some(c),
             Err(()) if enabled => {
                 self.errors.push(super::CopError {
                     cop: COP_NAME,
@@ -381,8 +391,10 @@ impl<'pr> Walker<'_> {
             }
             Err(()) => None,
         };
+        let edits = corrector.as_ref().map(|_| vec![]);
         let mut o =
             super::util::offense(COP_NAME, Severity::Convention, message, begin, end, edits);
+        o.corrector = corrector;
         o.correction_safe = self.cfg.correction_safe;
         self.offenses.push(o);
     }
@@ -392,7 +404,7 @@ impl<'pr> Walker<'_> {
             return;
         };
         let (method_call, kind) = if let Some(c) = recv.as_call_node() {
-            if c.receiver().is_none() {
+            if c.receiver().is_none() || is_match_op(&c, self.cfg.static_interpolation) {
                 return;
             }
             if super::util::literal_block(&c).is_some() {
@@ -410,7 +422,10 @@ impl<'pr> Walker<'_> {
             let Some(c) = only.as_call_node() else {
                 return;
             };
-            if c.receiver().is_none() || super::util::literal_block(&c).is_some() {
+            if c.receiver().is_none()
+                || super::util::literal_block(&c).is_some()
+                || is_match_op(&c, self.cfg.static_interpolation)
+            {
                 return;
             }
             (c, Candidate::Paren)
@@ -575,6 +590,19 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if is_match_op(node, self.cfg.static_interpolation) {
+            // `match_with_lvasgn`: not a send, so its operands are no
+            // receiver or argument of one.
+            if let Some(r) = node.receiver() {
+                self.visit(&r);
+            }
+            if let Some(args) = node.arguments() {
+                for a in &args.arguments() {
+                    self.visit(&a);
+                }
+            }
+            return;
+        }
         let ctx = self.ctx();
         let name = node.name().as_slice();
         let bang = name == b"!";
@@ -756,6 +784,7 @@ mod tests {
             ]),
             blocks: pairs(&[("select", "reject"), ("select!", "reject!")]),
             correction_safe: false,
+            static_interpolation: false,
         }
     }
 
@@ -774,15 +803,10 @@ mod tests {
                 (
                     src[o.begin..o.end].to_string(),
                     o.message,
-                    o.edits
+                    o.corrector
                         .iter()
-                        .map(|e| {
-                            (
-                                e.begin,
-                                e.end,
-                                String::from_utf8_lossy(&e.replacement).into_owned(),
-                            )
-                        })
+                        .flat_map(|c| c.as_replacements())
+                        .map(|(b, e, t)| (b, e, String::from_utf8_lossy(&t).into_owned()))
                         .collect(),
                 )
             })
@@ -833,6 +857,26 @@ mod tests {
         assert_eq!(
             offs[0].2,
             vec![(4, 10, "reject".into()), (18, 20, String::new())]
+        );
+    }
+
+    #[test]
+    fn regexp_literal_match_is_no_send() {
+        // `(match_with_lvasgn (regexp ...) x)` in Parser.
+        assert!(run("!(/re/ =~ x)\n").0.is_empty());
+        assert!(run("not /re/ =~ x\n").0.is_empty());
+        assert!(run("array.select { |x| !(/re/ =~ x) }\n").0.len() == 1);
+        assert_eq!(run("!(re =~ x)\n").0.len(), 1);
+        assert_eq!(run("!(/a#{b}/ =~ x)\n").0.len(), 1);
+        // Its operands are no argument of a binary operator.
+        let (offs, _) = run("/re/ =~ !(a == b)\n");
+        assert_eq!(
+            offs[0].2,
+            vec![
+                (8, 10, String::new()),
+                (12, 14, "!=".into()),
+                (16, 17, String::new())
+            ]
         );
     }
 

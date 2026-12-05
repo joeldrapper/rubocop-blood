@@ -27,9 +27,9 @@ const BRACES_MSG: &str = "Wrap multiline memoization blocks in `(` and `)`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MultilineMemoization),
-    notes: "zero diffs incl. edits: spec corpus (both styles, IndentationWidth) and real-world corpus",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, braces/IndentationWidth 1,4/Layout Width 3 variants, -a/-A acdiff, edge files (CRLF, BOM, multibyte, tabs, heredocs, &., nested)",
 };
 
 pub struct MultilineMemoization;

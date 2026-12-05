@@ -28,6 +28,7 @@
 //! * Replacements are the source as Parser's buffer holds it: re-encoded to
 //!   UTF-8 (raw bytes for a binary source), CRLF as LF.
 
+use crate::cops::style_while_until_modifier::statement_modifier;
 use crate::directives::{Comment, CommentConfig, before_comment};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -1311,7 +1312,7 @@ impl<'pr> Walker<'_, 'pr> {
         let br = range(body);
         if let Some(c) = body.as_call_node()
             && !c.block().is_some_and(|b| b.as_block_node().is_some())
-            && unparenthesized_call_with_omitted_value(&c)
+            && statement_modifier::unparenthesized_call_with_omitted_value(&c)
         {
             let end = if c.name().as_slice() == b"call" && c.message_loc().is_none() {
                 c.call_operator_loc().map_or(br.1, |l| l.end() as usize)
@@ -1652,31 +1653,6 @@ fn first_of_parens<'pr>(p: &ruby_prism::ParenthesesNode<'pr>) -> Option<Node<'pr
         Some(s) => s.body().iter().next(),
         None => Some(b),
     }
-}
-
-fn unparenthesized_call_with_omitted_value(c: &ruby_prism::CallNode<'_>) -> bool {
-    if c.name().as_slice() == b"[]=" || c.closing_loc().is_some_and(|l| l.as_slice() == b")") {
-        return false;
-    }
-    if c.block().is_some() {
-        // A block-pass is the last argument.
-        return false;
-    }
-    let Some(last) = c.arguments().and_then(|a| a.arguments().iter().last()) else {
-        return false;
-    };
-    let elements = if let Some(h) = last.as_keyword_hash_node() {
-        h.elements()
-    } else if let Some(h) = last.as_hash_node() {
-        h.elements()
-    } else {
-        return false;
-    };
-    elements
-        .iter()
-        .last()
-        .and_then(|p| p.as_assoc_node())
-        .is_some_and(|p| p.location().as_slice().ends_with(b":"))
 }
 
 /// `wrapped_value`.

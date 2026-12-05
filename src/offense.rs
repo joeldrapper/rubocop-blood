@@ -135,6 +135,19 @@ pub struct Offense {
     /// as a `ClobberingError` from the offense's correction, at the visited
     /// node: `ErrorWithAnalyzedFileLocation`).
     pub visited_at: Option<usize>,
+    /// What correcting this offense does besides editing the source, as
+    /// a corrector block with a side effect does upstream. The runner
+    /// performs it when the cop corrects and the offense is not disabled
+    /// by a directive; the offense's status is unchanged by it.
+    pub effect: Option<Effect>,
+}
+
+/// A side effect of an offense's correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// `FileUtils.chmod('+x', file)` (`Lint/ScriptPermission`): the
+    /// file's mode gains 0o111, following symlinks, ignoring the umask.
+    ChmodPlusX,
 }
 
 impl Default for Offense {
@@ -156,6 +169,7 @@ impl Default for Offense {
             global: false,
             source: None,
             visited_at: None,
+            effect: None,
         }
     }
 }
