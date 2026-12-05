@@ -2530,31 +2530,53 @@ mod reparse {
             .encoding_locked(true)
             .build();
         let parse = ruby_prism::parse_with_options(text, &opts);
-        let comments = comment_ranges(&parse);
+        let mut v = NonAsciiValue {
+            found: false,
+            whitequark: parser.whitequark,
+            delimiters: vec![],
+        };
+        v.visit(&parse.node());
+        if v.found {
+            return true;
+        }
+        // Comments and heredoc delimiters (`<<~'ID'` and its terminator
+        // line) are not values.
+        let mut skip = comment_ranges(&parse);
+        skip.extend(v.delimiters);
+        skip.sort_unstable();
         let mut cursor = 0;
-        for &(a, b) in &comments {
+        for &(a, b) in &skip {
             if text[cursor.min(a)..a].iter().any(|c| !c.is_ascii()) {
                 return true;
             }
             cursor = cursor.max(b);
         }
-        if text[cursor.min(text.len())..].iter().any(|c| !c.is_ascii()) {
-            return true;
-        }
-        let mut v = NonAsciiValue {
-            found: false,
-            whitequark: parser.whitequark,
-        };
-        v.visit(&parse.node());
-        v.found
+        text[cursor.min(text.len())..].iter().any(|c| !c.is_ascii())
     }
 
     struct NonAsciiValue {
         found: bool,
         whitequark: bool,
+        /// The opening and closing ranges of heredocs.
+        delimiters: Vec<(usize, usize)>,
     }
 
     impl NonAsciiValue {
+        fn heredoc(
+            &mut self,
+            open: Option<ruby_prism::Location<'_>>,
+            close: Option<ruby_prism::Location<'_>>,
+        ) {
+            if open
+                .as_ref()
+                .is_some_and(|o| o.as_slice().starts_with(b"<<"))
+            {
+                for l in [open, close].into_iter().flatten() {
+                    self.delimiters.push((l.start() as usize, l.end() as usize));
+                }
+            }
+        }
+
         fn check(&mut self, value: &[u8], forced_utf8: bool) {
             self.found |= !(self.whitequark && forced_utf8) && value.iter().any(|c| !c.is_ascii());
         }
@@ -2571,11 +2593,29 @@ mod reparse {
 
     impl<'pr> Visit<'pr> for NonAsciiValue {
         fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+            self.heredoc(node.opening_loc(), node.closing_loc());
             self.check(node.unescaped(), node.is_forced_utf8_encoding());
         }
 
         fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+            self.heredoc(Some(node.opening_loc()), Some(node.closing_loc()));
             self.check(node.unescaped(), node.is_forced_utf8_encoding());
+        }
+
+        fn visit_interpolated_string_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedStringNode<'pr>,
+        ) {
+            self.heredoc(node.opening_loc(), node.closing_loc());
+            ruby_prism::visit_interpolated_string_node(self, node);
+        }
+
+        fn visit_interpolated_x_string_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedXStringNode<'pr>,
+        ) {
+            self.heredoc(Some(node.opening_loc()), Some(node.closing_loc()));
+            ruby_prism::visit_interpolated_x_string_node(self, node);
         }
 
         fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
