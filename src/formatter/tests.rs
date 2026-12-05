@@ -587,6 +587,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                 global,
                 source,
                 visited_at: None,
+                effect: None,
             }
         })
         .collect()
