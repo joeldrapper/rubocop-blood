@@ -26,8 +26,12 @@
 //!   `iflipflop`/`eflipflop` in conditions are Prism's FlipFlopNode, which
 //!   is not visited.
 //! * `str` bound = StringNode (`'a'`, `"a"`, `?a`, `%q(a)`); its `value` is
-//!   Prism's `unescaped`. Its length counts bytes in a binary file or a
-//!   string forced to binary, UTF-8 characters otherwise (an invalid byte is
+//!   Parser's, which `gem_declaration::utf8_value` rebuilds from Prism's
+//!   `unescaped`: Parser transcodes a non-UTF-8 source (Shift_JIS, EUC-JP,
+//!   Latin-1, ...) to UTF-8 before lexing, so `'あ'` is one UTF-8 character
+//!   while the bytes an escape spells (`"\x82\xA0"`) stay as they are. Its
+//!   length counts bytes in a binary file or a string forced to binary,
+//!   UTF-8 characters otherwise (an invalid byte is
 //!   one character, as Ruby counts a broken string). Parenthesized bounds
 //!   (`begin`), `dstr` and `__FILE__` never make a one-letter value.
 //! * `regexp` = RegularExpressionNode, InterpolatedRegularExpressionNode and
@@ -40,6 +44,7 @@
 //! * Offenses at an already reported range are dropped
 //!   (`current_offense_locations`).
 
+use super::bundler_gem_comment::gem_declaration::utf8_value;
 use super::style_redundant_regexp_escape::{regexp_source, regexp_tree};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
@@ -54,8 +59,8 @@ pub const COP: super::Cop = super::Cop {
     notes: "0 diffs incl. -a/-A corrections: spec corpus (14), 5 repos src/default (24), rubocop spec \
             suite -A, edge set at TargetRubyVersion 2.7/3.4 (POSIX classes, \\p{}, escaped bounds, \
             nested sets, && intersections, #{}/#@var interpolation quirks, /x /i /e /s /n flags, \
-            unicode, CRLF, binary, string ranges with non-letters, flip-flops, patterns); uses the \
-            shared regexp_tree emulation",
+            unicode, CRLF, binary, Shift_JIS/EUC-JP/Windows-31J/ISO-8859-1/5/15 sources, string \
+            ranges with non-letters, flip-flops, patterns); uses the shared regexp_tree emulation",
 };
 
 const MSG: &str = "Ranges from upper to lower case ASCII letters may include unintended \
@@ -89,6 +94,7 @@ impl super::ConfiguredCop for Cfg {
         let buf = regexp_source::Buffer::new(file.source);
         let mut w = Walker {
             buf: &buf,
+            source: file.source,
             binary: file.source.encoding().is_binary(),
             offenses: vec![],
             seen: std::collections::HashSet::new(),
@@ -100,6 +106,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'b, 's> {
     buf: &'b regexp_source::Buffer<'s>,
+    source: &'s crate::source::SourceFile,
     binary: bool,
     offenses: Vec<Offense>,
     seen: std::collections::HashSet<(usize, usize)>,
@@ -145,14 +152,16 @@ fn bounds(r: u8) -> (u8, u8) {
 }
 
 impl Walker<'_, '_> {
-    /// `String#length` of a `str` value.
-    fn str_len(&self, node: &ruby_prism::StringNode<'_>) -> usize {
-        let v = node.unescaped();
-        if self.binary || node.is_forced_binary_encoding() {
+    /// A `str`'s `value` as Parser has it (UTF-8 even in a non-UTF-8
+    /// source), with its `String#length`.
+    fn str_value(&self, node: &ruby_prism::StringNode<'_>) -> (Vec<u8>, usize) {
+        let v = utf8_value(self.source, node);
+        let len = if self.binary || node.is_forced_binary_encoding() {
             v.len()
         } else {
-            regexp_tree::char_count(v)
-        }
+            regexp_tree::char_count(&v)
+        };
+        (v, len)
     }
 
     /// `unsafe_range?` on two strings.
@@ -170,12 +179,8 @@ impl Walker<'_, '_> {
         let (Some(l), Some(r)) = (l.as_string_node(), r.as_string_node()) else {
             return;
         };
-        if !Self::unsafe_range(
-            l.unescaped(),
-            self.str_len(&l),
-            r.unescaped(),
-            self.str_len(&r),
-        ) {
+        let ((lv, ll), (rv, rl)) = (self.str_value(&l), self.str_value(&r));
+        if !Self::unsafe_range(&lv, ll, &rv, rl) {
             return;
         }
         let loc = node.location();
