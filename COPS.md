@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 64 | 0 | 192 | 138 | 394 |
-| pending | 118 | 0 | 28 | 17 | 163 |
-| false | 31 | 0 | 14 | 11 | 56 |
+| pending | 117 | 0 | 29 | 17 | 163 |
+| false | 30 | 0 | 14 | 12 | 56 |
 
 ## All cops
 
@@ -711,7 +711,7 @@ Default-enabled first, then by cost.
 | Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world runs, scratch configs (AllowComments true/false/nil, -a/-A, CRLF, Latin-1, Shift_JIS); native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count) |
 | Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
-| Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | bridge |  |
@@ -763,7 +763,7 @@ Default-enabled first, then by cost.
 | Naming/InclusiveLanguage | false | safe | 0 | 0.00% | bridge |  |
 | Style/ArrayCoercion | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (`--only`), adversarial -a/-A |
 | Style/ArrayFirstLast | false | unsafe | 0 | 0.00% | bridge |  |
-| Style/AsciiComments | false |  | 0 | 0.00% | bridge |  |
+| Style/AsciiComments | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own and default config, full spec-suite difftest, AllowedChars variants (multi-char, nil, non-string), binary/EUC-JP/Shift_JIS/CRLF sources, =begin and __END__; no autocorrect |
 | Style/AutoResourceCleanup | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config and --only) |
 | Style/ClassMethodsDefinitions | false | safe | 0 | 0.00% | ported | both EnforcedStyles native; 0 diffs: spec corpus (15), 5 repos own + default config (542); edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives); not run: self_class on default repos, difftest -a/-A, cargo test |
 | Style/CollectionMethods | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (own and default config); 
