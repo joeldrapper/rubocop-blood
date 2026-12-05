@@ -71,7 +71,7 @@ fn raw_char(b: u8) -> char {
     char::from_u32(RAW_BYTE_BASE + b as u32).unwrap()
 }
 
-pub(crate) fn is_raw(c: char) -> bool {
+fn is_raw(c: char) -> bool {
     (RAW_BYTE_BASE..=RAW_BYTE_BASE + 0xFF).contains(&(c as u32))
 }
 
@@ -92,19 +92,30 @@ pub fn unspell(s: &str) -> Cow<'_, [u8]> {
 }
 
 /// A command-line argument or path as text: valid UTF-8 as is, otherwise
-/// [`spell`]ed (lossless on Unix, unlike `to_string_lossy`). Valid UTF-8
-/// holding a character in U+F700..U+F7FF is spelled too, so that
-/// [`os_path`] always gives the original back.
+/// with each byte that is not part of valid UTF-8 spelled as
+/// `RAW_BYTE_BASE + byte` (lossless on Unix, unlike `to_string_lossy`).
+///
+/// Unlike [`spell`], a valid character in U+F700..U+F7FF stays as it is,
+/// so a valid name reads exactly as the UTF-8 string upstream holds and
+/// meets configuration strings (`Exclude`, `inherit_from`, ...) as is.
+/// Only bytes 0x80..0xFF can be invalid, so a spelling uses U+F780..U+F7FF;
+/// [`os_path`] reads those back as bytes, and falls back to the text itself
+/// for the rare valid name that holds such a character.
 pub fn os_text(a: &std::ffi::OsStr) -> String {
-    if let Some(s) = a.to_str()
-        && !s.chars().any(is_raw)
-    {
+    if let Some(s) = a.to_str() {
         return s.to_owned();
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        spell(a.as_bytes())
+        let mut out = String::with_capacity(a.len());
+        for chunk in a.as_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            for &b in chunk.invalid() {
+                out.push(raw_char(b));
+            }
+        }
+        out
     }
     #[cfg(not(unix))]
     {
@@ -112,32 +123,66 @@ pub fn os_text(a: &std::ffi::OsStr) -> String {
     }
 }
 
+/// A character an [`os_text`] spelling may use for a raw byte.
+fn is_path_raw(c: char) -> bool {
+    (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&(c as u32))
+}
+
+/// The bytes an [`os_text`] spelling (or a substring of one) stands for.
+pub fn path_bytes(s: &str) -> Cow<'_, [u8]> {
+    if !s.chars().any(is_path_raw) {
+        return Cow::Borrowed(s.as_bytes());
+    }
+    let mut bytes = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if is_path_raw(c) {
+            bytes.push((c as u32 - RAW_BYTE_BASE) as u8);
+        } else {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Cow::Owned(bytes)
+}
+
+/// Whether the [`os_text`] spelling `s` stands for bytes that are not
+/// valid UTF-8.
+pub fn path_is_raw(s: &str) -> bool {
+    s.chars().any(is_path_raw) && std::str::from_utf8(&path_bytes(s)).is_err()
+}
+
 /// The path an [`os_text`] spelling (or a substring of one) stands for.
 pub fn os_path(s: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        PathBuf::from(std::ffi::OsString::from_vec(unspell(s).into_owned()))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(s)
-    }
+    fs_path(s).into_owned()
 }
 
 /// [`os_path`], borrowing when `s` spells no raw bytes (as for every
-/// valid UTF-8 path): for handing a spelled path to the filesystem.
+/// valid UTF-8 path): for handing a spelled path to the filesystem. A
+/// valid name may hold a character in U+F780..U+F7FF itself, so when the
+/// bytes it would stand for name nothing and the text does, it is the text.
 pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
-    if !s.chars().any(is_raw) {
+    if !s.chars().any(is_path_raw) {
         return Cow::Borrowed(std::path::Path::new(s));
     }
-    Cow::Owned(os_path(s))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = PathBuf::from(std::ffi::OsString::from_vec(path_bytes(s).into_owned()));
+        let text = std::path::Path::new(s);
+        if raw.symlink_metadata().is_err() && text.symlink_metadata().is_ok() {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(raw)
+    }
+    #[cfg(not(unix))]
+    {
+        Cow::Borrowed(std::path::Path::new(s))
+    }
 }
 
-/// Compares two [`spell`]ed texts by the bytes they stand for (Ruby's
+/// Compares two [`os_text`] spellings by the bytes they stand for (Ruby's
 /// bytewise `String#<=>`, as `Dir.glob` and `Array#sort` order paths).
 pub fn cmp_unspelled(a: &str, b: &str) -> std::cmp::Ordering {
-    unspell(a).cmp(&unspell(b))
+    path_bytes(a).cmp(&path_bytes(b))
 }
 
 /// A Ruby string encoding, of the two offense messages come in.
@@ -533,11 +578,34 @@ mod tests {
         }
         assert_eq!(os_text(std::ffi::OsStr::new("/a/b.rb")), "/a/b.rb");
         assert!(matches!(fs_path("/a/b.rb"), Cow::Borrowed(_)));
+        // Valid private-use names are their own text, as configs spell them.
+        assert_eq!(
+            os_text(std::ffi::OsStr::new("/a/icon\u{F729}\u{F7FF}.rb")),
+            "/a/icon\u{F729}\u{F7FF}.rb"
+        );
+        assert!(!path_is_raw("/a/icon\u{F729}.rb"));
+        assert!(path_is_raw(&os_text(&OsString::from_vec(
+            b"/a/\xff".to_vec()
+        ))));
+        assert!(!path_is_raw("/a/\u{F7EF}\u{F79F}\u{F7BF}"));
         // Bytewise, as Ruby sorts: 0xFF after any UTF-8 lead byte.
         let ff = os_text(&OsString::from_vec(b"a\xff".to_vec()));
         let emoji = "a\u{1F600}";
         assert!(ff.as_str() < emoji);
         assert_eq!(cmp_unspelled(&ff, emoji), std::cmp::Ordering::Greater);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_valid_name_with_a_raw_byte_character_is_found() {
+        let dir = std::env::temp_dir().join(format!("rstring-f7ff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.join("x\u{F7FF}.rb");
+        std::fs::write(&name, "").unwrap();
+        let text = os_text(name.as_os_str());
+        assert_eq!(fs_path(&text), name.as_path());
+        assert_eq!(os_path(&text), name);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn bin(b: &[u8]) -> RStr {

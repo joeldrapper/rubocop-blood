@@ -139,30 +139,57 @@ fn a_raw_directory_has_its_own_config() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A name holding a private-use character in U+F700..U+F7FF (valid UTF-8,
-/// which paths spell as raw bytes) still matches `Exclude` globs and
-/// regexps written with that character.
+/// Names holding private-use characters in U+F700..U+F7FF (valid UTF-8;
+/// raw bytes are spelled in that range) are read, and match `Exclude`
+/// globs and regexps written with those characters.
 #[test]
 fn private_use_names_match_config_patterns() {
-    let dir = scratch("private-use");
-    let name = "icon\u{F701}.rb";
-    std::fs::write(dir.join(name), "x  = 1\n").unwrap();
-    std::fs::write(dir.join("other.rb"), "y  = 1\n").unwrap();
-    let report = |config: &str| {
-        std::fs::write(dir.join(".rubocop.yml"), config).unwrap();
-        let (_, stdout, _) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
-        String::from_utf8(stdout).unwrap()
-    };
-    let unexcluded = report("AllCops: {NewCops: disable}\n");
-    assert!(unexcluded.contains(name), "{unexcluded}");
-    for exclude in [
-        format!("['**/{name}']"),
-        format!("[!ruby/regexp '/icon\u{F701}\\.rb$/']"),
-    ] {
-        let out = report(&format!(
-            "AllCops: {{NewCops: disable, Exclude: {exclude}}}\n"
-        ));
-        assert!(!out.contains(name), "{exclude}: {out}");
-        assert!(out.contains("other.rb"), "{exclude}: {out}");
+    for (tag, c) in [("f701", '\u{F701}'), ("f7ff", '\u{F7FF}')] {
+        let dir = scratch(&format!("private-use-{tag}"));
+        let name = format!("icon{c}.rb");
+        std::fs::write(dir.join(&name), "x  = 1\n").unwrap();
+        std::fs::write(dir.join("other.rb"), "y  = 1\n").unwrap();
+        let report = |config: &str| {
+            std::fs::write(dir.join(".rubocop.yml"), config).unwrap();
+            let (_, stdout, _) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
+            String::from_utf8(stdout).unwrap()
+        };
+        let unexcluded = report("AllCops: {NewCops: disable}\n");
+        assert!(unexcluded.contains(&format!("{name}:1:2:")), "{unexcluded}");
+        for exclude in [
+            format!("['**/{name}']"),
+            "['**/icon?.rb']".to_owned(),
+            format!("['**/icon[{c}].rb']"),
+            format!("[!ruby/regexp '/icon{c}\\.rb$/']"),
+        ] {
+            let out = report(&format!(
+                "AllCops: {{NewCops: disable, Exclude: {exclude}}}\n"
+            ));
+            assert!(!out.contains(&name), "{exclude}: {out}");
+            assert!(out.contains("other.rb"), "{exclude}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A project directory holding a private-use character: relative `Exclude`
+/// entries and `inherit_from` names with one still resolve.
+#[test]
+fn private_use_project_directory() {
+    let dir = scratch("private-use-project").join("w\u{F7FF}");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("base\u{F701}.yml"),
+        "AllCops: {NewCops: disable, Exclude: ['skip.rb']}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(".rubocop.yml"), "inherit_from: base\u{F701}.yml\n").unwrap();
+    std::fs::write(dir.join("skip.rb"), "x  = 1\n").unwrap();
+    std::fs::write(dir.join("keep.rb"), "y  = 1\n").unwrap();
+    let (status, stdout, stderr) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
+    let out = String::from_utf8(stdout).unwrap();
+    assert_eq!(status, 1, "{stderr}");
+    assert!(out.starts_with("keep.rb:1:2:"), "{out}");
+    assert!(!out.contains("skip.rb"), "{out}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }

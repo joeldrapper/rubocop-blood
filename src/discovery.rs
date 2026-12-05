@@ -9,7 +9,7 @@ use crate::config::fnmatch::{self, FNM_DOTMATCH, FNM_EXTGLOB, FNM_PATHNAME};
 use crate::config::pathutil::{self, Env};
 use crate::config::value::hget;
 use crate::config::{Config, ConfigError, ConfigStore, Value};
-use crate::rstring::{cmp_unspelled, fs_path, os_path, os_text, unspell};
+use crate::rstring::{cmp_unspelled, fs_path, os_path, os_text, path_bytes, path_is_raw};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,7 +106,7 @@ impl<'a> Finder<'a> {
                 let chomped = arg.strip_suffix('/').unwrap_or(&arg);
                 let base = self.env.expand(chomped);
                 // `ARGV` is binary outside a UTF-8 locale when not ASCII.
-                let utf8 = default_external() == External::Utf8 || unspell(&base).is_ascii();
+                let utf8 = default_external() == External::Utf8 || path_bytes(&base).is_ascii();
                 files.extend(self.target_files_in_dir(&base, utf8)?);
             } else {
                 files.extend(self.process_explicit_path(&arg)?);
@@ -455,7 +455,7 @@ fn wanted_dirs(
 ) -> Result<(), ConfigError> {
     // Upstream escapes glob characters in each directory with `gsub`,
     // which raises on a path that is not valid UTF-8.
-    if utf8 && std::str::from_utf8(&unspell(base_dir)).is_err() {
+    if utf8 && path_is_raw(base_dir) {
         return Err(ConfigError::other(
             "ArgumentError",
             "invalid byte sequence in UTF-8",

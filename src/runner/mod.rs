@@ -63,8 +63,8 @@ pub struct Fatal {
     /// Printed in red (`ConfigNotFoundError`, `RuboCop::Error`, ...);
     /// other exceptions print plainly.
     pub red: bool,
-    /// `message` is [`crate::rstring::spell`]ed (it names a path that is
-    /// not valid UTF-8), and prints as the bytes it stands for.
+    /// `message` is [`crate::rstring::os_text`]-spelled (it names a path
+    /// that is not valid UTF-8), and prints as the bytes it stands for.
     pub spelled: bool,
 }
 
@@ -125,7 +125,7 @@ impl Fatal {
     fn render_bytes(&self, color: bool) -> Vec<u8> {
         let text = self.render(color);
         if self.spelled {
-            crate::rstring::unspell(&text).into_owned()
+            crate::rstring::path_bytes(&text).into_owned()
         } else {
             text.into_bytes()
         }
@@ -519,14 +519,12 @@ fn execute_runner(
     // its boot overlaps discovery.
     let needs_bridge = !opts.list_target_files && q.error.is_none() && {
         let plan = ctx.plans.get(pwd_config, &ctx.sel);
-        plan.enabled
-            .iter()
-            .any(|c| {
-                c != REDUNDANT_DIRECTIVE_COP
+        plan.enabled.iter().any(|c| {
+            c != REDUNDANT_DIRECTIVE_COP
                     && plan.native(c).is_none()
                     // Checked natively at Prism targets (`inspect::pass`).
                     && !(c == selection::SYNTAX_COP && plan.prism_version.is_some())
-            })
+        })
     };
     if needs_bridge {
         pool.prewarm(1);
@@ -572,7 +570,7 @@ fn execute_runner(
             let rel = ctx
                 .env
                 .relative_path(&crate::rstring::os_text(f.as_os_str()), &ctx.env.cwd);
-            let _ = out.write_all(&crate::rstring::unspell(&rel));
+            let _ = out.write_all(&crate::rstring::path_bytes(&rel));
             let _ = out.write_all(b"\n");
         }
         let _ = out.flush();
@@ -665,8 +663,9 @@ fn execute_runner(
                         if i >= files.len() {
                             break;
                         }
-                        let rep =
-                            profile::time(profile::FILE_TOTAL, || inspect::inspect_file(ctx, &files[i]));
+                        let rep = profile::time(profile::FILE_TOTAL, || {
+                            inspect::inspect_file(ctx, &files[i])
+                        });
                         if tx.send((i, rep)).is_err() {
                             break;
                         }
