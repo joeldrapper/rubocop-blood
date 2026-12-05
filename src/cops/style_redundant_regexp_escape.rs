@@ -35,10 +35,10 @@ pub const COP_NAME: &str = "Style/RedundantRegexpEscape";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpEscape),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus and real-world corpus; regexp_parser 2.13.4 \
-            emulated (pub mod regexp_tree), Parser str splitting and #@var offset \
-            quirks reproduced.",
+    status: super::Status::Verified,
+    notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, \
+            spec suite, Ruby 2.7/3.4, Prism, CRLF/Shift_JIS/binary edge files; \
+            native autocorrect. regexp_parser 2.13.4 emulated (pub mod regexp_tree).",
 };
 
 const MSG: &str = "Redundant escape inside regexp literal";
@@ -48,6 +48,10 @@ pub struct RedundantRegexpEscape;
 impl super::NativeCop for RedundantRegexpEscape {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
