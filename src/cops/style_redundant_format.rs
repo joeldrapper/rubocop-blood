@@ -48,14 +48,14 @@ pub const COP_NAME: &str = "Style/RedundantFormat";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantFormat),
-    status: super::Status::Ported,
-    notes: "Reimplements the Kernel#format subset upstream evaluates (sprintf.c of \
-            Ruby 3.3: %s %d %i %u %f, names, N$, *), Integer()/Float()/String#to_r/\
-            Complex() of literal sources, fuzzed against Ruby; upstream crashes \
-            (KeyError, TypeError, ZeroDivisionError, ...) reproduced as cop errors. \
-            0 diffs incl. -a/-A on spec corpus, spec suite and repos. Open: a width of \
-            exactly 2**31-1 makes upstream die with NoMemoryError; native builds the \
-            2 GB string and reports an offense.",
+    status: super::Status::Verified,
+    notes: "Verified: copdiff spec dir + repos (also -c with the cop on at 2.7, 3.4 prism, 3.4 \
+            whitequark), difftest repos/spec suite, -a/-A on repos and minicorpus, 0 diffs; \
+            generic options (SafeAutoCorrect, AutoCorrect false/contextual, Safe, --safe) and \
+            edge files (flags, widths, N$, *, %%, Rational/Complex/Float, heredocs, CRLF, \
+            iso-8859-1, binary incl. \\u escapes and message encodings) match. A width of \
+            2**31-1 builds a 2 GB string on both sides (same output here; upstream can die with \
+            NoMemoryError on a smaller machine).",
 };
 
 pub struct RedundantFormat;
@@ -227,6 +227,16 @@ impl<'a> Checker<'a> {
             .into_owned()
     }
 
+    /// `node.source` as a value: the buffer's bytes (a binary source's
+    /// as they are).
+    fn source_bytes(&self, node: &Node<'_>) -> Vec<u8> {
+        let l = node.location();
+        let mut out = vec![];
+        self.source
+            .buffer_bytes(l.start() as usize, l.end() as usize, &mut out);
+        out
+    }
+
     fn on_send(&mut self, call: &CallNode<'_>) {
         if call.is_safe_navigation() {
             return;
@@ -262,7 +272,7 @@ impl<'a> Checker<'a> {
                     return;
                 }
                 let replacement = escape_control_chars(&self.text(value));
-                self.add(call, &method, replacement.into_bytes());
+                self.add(call, &method, replacement.into_bytes(), false);
                 return;
             }
         }
@@ -271,17 +281,37 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add(&mut self, call: &CallNode<'_>, method: &str, replacement: Vec<u8>) {
+    /// `add_offense` with `format(MSG, prefer: replacement, ...)`.
+    /// `escaped_binary`: the replacement is a binary source's formatted
+    /// string that `escape_control_chars` rewrote, so it is `ASCII-8BIT`
+    /// with its true coderange, and `format` gives an `ASCII-8BIT` message
+    /// flagged 7-bit. Otherwise the replacement is ASCII, UTF-8, or
+    /// `ASCII-8BIT` that Ruby still flags 7-bit (a formatted string
+    /// `gsub` left alone), and the message is UTF-8 holding its bytes:
+    /// broken when they are not valid UTF-8 (measured on Ruby 3.3.6).
+    fn add(
+        &mut self,
+        call: &CallNode<'_>,
+        method: &str,
+        replacement: Vec<u8>,
+        escaped_binary: bool,
+    ) {
         let (begin, end) = send_range(call);
-        // Upstream's message keeps a binary source's bytes as they are.
-        let message = format!(
-            "Use `{}` directly instead of `{method}`.",
-            String::from_utf8_lossy(&replacement)
-        );
-        self.offenses.push(offense(
+        let mut message = b"Use `".to_vec();
+        message.extend_from_slice(&replacement);
+        message.extend_from_slice(format!("` directly instead of `{method}`.").as_bytes());
+        let state = if escaped_binary {
+            crate::rstring::State::FORMATTED_BINARY
+        } else {
+            crate::rstring::State {
+                enc: crate::rstring::Enc::Utf8,
+                cr: None,
+            }
+        };
+        let mut o = offense(
             COP_NAME,
             Severity::Convention,
-            message,
+            String::new(),
             begin,
             end,
             Some(vec![Edit {
@@ -290,7 +320,9 @@ impl<'a> Checker<'a> {
                 replacement,
                 replacement_json: None,
             }]),
-        ));
+        );
+        o.set_message_rstr(crate::rstring::RStr::new(message, state));
+        self.offenses.push(o);
     }
 
     /// `string_with_format_sequence?`.
@@ -429,7 +461,8 @@ impl<'a> Checker<'a> {
             values.push(self.argument_value(a)?);
         }
         let binary = self.source.encoding().is_binary();
-        let formatted = match rb::format_in(string, &values, binary) {
+        let fmt_utf8 = first.is_some_and(|f| self.forced_utf8(&f.as_node())) && !string.is_ascii();
+        let (formatted, utf8) = match rb::format_in(string, &values, binary, binary && fmt_utf8) {
             Ok(s) => s,
             Err(FmtErr::Arg | FmtErr::Unsupported) => return Ok(()),
             Err(FmtErr::Raise(c)) => return Err(c),
@@ -437,8 +470,11 @@ impl<'a> Checker<'a> {
         // A binary source's literals are `ASCII-8BIT`: the result is never
         // broken, and `escape_control_chars` matches its UTF-8 regexp
         // against the bytes as they are.
-        let body = if binary {
-            escape_control_chars_binary(&formatted)
+        let mut escaped_binary = false;
+        let body = if !utf8 {
+            let body = escape_control_chars_binary(&formatted);
+            escaped_binary = body != formatted;
+            body
         } else {
             let Ok(formatted) = String::from_utf8(formatted) else {
                 return Err(Crash::new(
@@ -455,7 +491,7 @@ impl<'a> Checker<'a> {
             ));
         };
         let replacement = self.quote(&body, call, first);
-        self.add(call, method, replacement);
+        self.add(call, method, replacement, escaped_binary);
         Ok(())
     }
 
@@ -640,13 +676,43 @@ impl<'a> Checker<'a> {
         if self.kind(&node) == K::Nil {
             return Ok(Val::Nil);
         }
-        self.typed_argument_value(&node)
+        let v = self.typed_argument_value(&node)?;
+        if self.kind(&node) == K::Dsym {
+            return Ok(v);
+        }
+        // A binary source's literals are `ASCII-8BIT`, but one with a `\u`
+        // escape is UTF-8 (Parser forces it), which `format` keeps apart.
+        Ok(match v {
+            Val::Str(s) if self.forced_utf8(&node) && !s.is_ascii() => Val::UStr(s),
+            Val::Sym(s) if self.forced_utf8(&node) && !s.is_ascii() => Val::USym(s),
+            v => v,
+        })
+    }
+
+    /// In a binary source under `parser_whitequark`: a string or symbol
+    /// literal Parser makes UTF-8
+    /// (a `\u` escape), or a `dstr` with such a part.
+    fn forced_utf8(&self, node: &Node<'_>) -> bool {
+        // Prism's translation leaves such literals `ASCII-8BIT`.
+        if !self.whitequark || !self.source.encoding().is_binary() {
+            return false;
+        }
+        if let Some(s) = node.as_string_node() {
+            return s.is_forced_utf8_encoding();
+        }
+        if let Some(s) = node.as_symbol_node() {
+            return s.is_forced_utf8_encoding();
+        }
+        if let Some(d) = node.as_interpolated_string_node() {
+            return d.parts().iter().any(|p| self.forced_utf8(&p));
+        }
+        false
     }
 
     fn typed_argument_value(&self, node: &Node<'_>) -> Result<Val, Crash> {
         let k = self.kind(node);
         if k == K::Dsym {
-            return Ok(Val::Str(self.dsym_first_child_source(node).into_bytes()));
+            return Ok(Val::Str(self.dsym_first_child_source(node)));
         }
         if k == K::Hash {
             return self.hash_value(node);
@@ -680,7 +746,7 @@ impl<'a> Checker<'a> {
                 Val::Rational(n, d)
             }
             K::Complex => rb::kernel_complex(self.text(node).as_bytes())?,
-            _ => Val::Str(self.text(node).into_bytes()),
+            _ => Val::Str(self.source_bytes(node)),
         })
     }
 
@@ -704,7 +770,7 @@ impl<'a> Checker<'a> {
                 } else if part.as_interpolated_string_node().is_some() {
                     out.extend(self.dstr_value(&part));
                 } else {
-                    out.extend(self.text(&part).into_bytes());
+                    out.extend(self.source_bytes(&part));
                 }
             }
         }
@@ -746,18 +812,18 @@ impl<'a> Checker<'a> {
 
     /// `dsym_node.children.first.source`: Parser's first child is the first
     /// line of the first part.
-    fn dsym_first_child_source(&self, node: &Node<'_>) -> String {
+    fn dsym_first_child_source(&self, node: &Node<'_>) -> Vec<u8> {
         let (begin, end) = if let Some(s) = node.as_symbol_node() {
             let c = s.content_loc();
             (c.start() as usize, c.end() as usize)
         } else {
             let d = node.as_interpolated_symbol_node().unwrap();
             let Some(first) = d.parts().iter().next() else {
-                return String::new();
+                return vec![];
             };
             let l = first.location();
             if first.as_string_node().is_none() {
-                return self.text(&first);
+                return self.source_bytes(&first);
             }
             (l.start() as usize, l.end() as usize)
         };
@@ -767,7 +833,9 @@ impl<'a> Checker<'a> {
         {
             e = begin + p + 1;
         }
-        self.source.text(begin, e).into_owned()
+        let mut out = vec![];
+        self.source.buffer_bytes(begin, e, &mut out);
+        out
     }
 
     /// `hash_value`: `{pair.key.value => argument_value(pair.value)}`.
@@ -801,7 +869,7 @@ impl<'a> Checker<'a> {
             };
             let value = pair.value();
             let value = match value.as_implicit_node() {
-                Some(i) => Val::Str(self.text(&i.value()).into_bytes()),
+                Some(i) => Val::Str(self.source_bytes(&i.value())),
                 None => self.argument_value(&value)?,
             };
             if let Some(slot) = pairs.iter_mut().find(|(k, _)| rb::hash_key_eq(k, &key)) {
@@ -1272,6 +1340,10 @@ pub mod rb {
         False,
         Str(Vec<u8>),
         Sym(Vec<u8>),
+        /// A UTF-8 string or symbol of a binary source (one with a `\u`
+        /// escape), not ASCII; the others are in the source's encoding.
+        UStr(Vec<u8>),
+        USym(Vec<u8>),
         Int(I),
         Float(f64),
         /// Numerator and positive denominator, reduced.
@@ -2019,8 +2091,8 @@ pub mod rb {
     pub fn inspect(v: &Val) -> Result<Vec<u8>, FmtErr> {
         Ok(match v {
             Val::Nil => b"nil".to_vec(),
-            Val::Str(s) => inspect_str(s),
-            Val::Sym(s) => {
+            Val::Str(s) | Val::UStr(s) => inspect_str(s),
+            Val::Sym(s) | Val::USym(s) => {
                 let mut out = vec![b':'];
                 if plain_symbol(s) {
                     out.extend(s);
@@ -2054,7 +2126,7 @@ pub mod rb {
             Val::Nil => vec![],
             Val::True => b"true".to_vec(),
             Val::False => b"false".to_vec(),
-            Val::Str(s) | Val::Sym(s) => s.clone(),
+            Val::Str(s) | Val::Sym(s) | Val::UStr(s) | Val::USym(s) => s.clone(),
             Val::Int(i) => i.to_dec().into_bytes(),
             Val::Float(f) => float_to_s(*f).into_bytes(),
             Val::Rational(n, d) => format!("{}/{}", n.to_dec(), d.to_dec()).into_bytes(),
@@ -2069,8 +2141,8 @@ pub mod rb {
             Val::Nil => "nil",
             Val::True => "true",
             Val::False => "false",
-            Val::Str(_) => "String",
-            Val::Sym(_) => "Symbol",
+            Val::Str(_) | Val::UStr(_) => "String",
+            Val::Sym(_) | Val::USym(_) => "Symbol",
             Val::Int(_) => "Integer",
             Val::Float(_) => "Float",
             Val::Rational(..) => "Rational",
@@ -2101,7 +2173,7 @@ pub mod rb {
         match v {
             Val::Int(i) => Ok(i.clone()),
             Val::Float(f) => float_to_int(*f),
-            Val::Str(s) => parse_integer(s).ok_or(FmtErr::Arg),
+            Val::Str(s) | Val::UStr(s) => parse_integer(s).ok_or(FmtErr::Arg),
             Val::Rational(n, d) => Ok(rational_trunc(n, d)),
             Val::Complex(re, im) => {
                 if !is_exact_zero(im) {
@@ -2128,7 +2200,7 @@ pub mod rb {
         match v {
             Val::Float(f) => Ok(*f),
             Val::Int(i) => Ok(i.to_f64()),
-            Val::Str(s) => parse_float(s).ok_or(FmtErr::Arg),
+            Val::Str(s) | Val::UStr(s) => parse_float(s).ok_or(FmtErr::Arg),
             Val::Rational(n, d) => Ok(n.to_f64() / d.to_f64()),
             Val::Complex(re, im) => {
                 if !is_exact_zero(im) {
@@ -2274,17 +2346,66 @@ pub mod rb {
         static BINARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    thread_local! {
+        /// With [`BINARY`]: the result's encoding so far (UTF-8 or
+        /// `ASCII-8BIT`) and whether Ruby has it flagged 7-bit, which it
+        /// keeps for a binary format string (ASCII or not) and binary
+        /// arguments whatever their bytes.
+        static RESULT: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, true)) };
+    }
+
     fn binary() -> bool {
         BINARY.with(|b| b.get())
     }
 
     /// [`format`] with the strings in `ASCII-8BIT` (a binary source) when
-    /// `binary`, in UTF-8 otherwise.
-    pub fn format_in(f: &[u8], args: &[Val], binary: bool) -> Result<Vec<u8>, FmtErr> {
+    /// `binary`, in UTF-8 otherwise; `fmt_utf8`: the format string of a
+    /// binary source is UTF-8 (a `\u` escape) and not ASCII. Also returns
+    /// whether the result is UTF-8.
+    pub fn format_in(
+        f: &[u8],
+        args: &[Val],
+        binary: bool,
+        fmt_utf8: bool,
+    ) -> Result<(Vec<u8>, bool), FmtErr> {
         let old = BINARY.with(|b| b.replace(binary));
+        let old_result = RESULT.with(|r| r.replace((fmt_utf8, !fmt_utf8)));
         let r = format(f, args);
+        let (utf8, _) = RESULT.with(|r| r.replace(old_result));
         BINARY.with(|b| b.set(old));
-        r
+        r.map(|s| (s, !binary || utf8))
+    }
+
+    /// `rb_enc_check(result, str)` for a `%s` of a binary source: the
+    /// result takes a non-ASCII string's encoding while it is flagged
+    /// 7-bit, and two non-ASCII strings of different encodings raise.
+    /// Returns whether the result is UTF-8 from here (characters, not
+    /// bytes, for the width and precision).
+    fn enc_check(v: &Val, s: &[u8]) -> Result<bool, FmtErr> {
+        if !binary() {
+            return Ok(true);
+        }
+        let (mut utf8, mut seven) = RESULT.with(|r| r.get());
+        if s.is_ascii() {
+            return Ok(utf8);
+        }
+        let s_utf8 = matches!(v, Val::UStr(_) | Val::USym(_));
+        if seven {
+            utf8 = s_utf8;
+            seven = !s_utf8;
+        } else if utf8 != s_utf8 {
+            let name = |u: bool| if u { "UTF-8" } else { "ASCII-8BIT" };
+            return raise(
+                "Encoding::CompatibilityError",
+                format!(
+                    "incompatible character encodings: {} and {}",
+                    name(utf8),
+                    name(s_utf8)
+                ),
+            );
+        }
+        RESULT.with(|r| r.set((utf8, seven)));
+        Ok(utf8)
     }
 
     /// `Kernel#format(fmt, *args)`.
@@ -2511,9 +2632,10 @@ pub mod rb {
         prec: i64,
     ) -> Result<(), FmtErr> {
         let s = to_s(v)?;
+        let utf8 = enc_check(v, &s)?;
         let mut len = s.len();
         if flags & (FPREC | FWIDTH) != 0 {
-            let starts = if binary() {
+            let starts = if !utf8 {
                 (0..s.len()).collect()
             } else {
                 char_starts(&s)

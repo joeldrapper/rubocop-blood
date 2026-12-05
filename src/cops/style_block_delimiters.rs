@@ -804,6 +804,7 @@ impl<'a, 'pr> Walker<'a, 'pr> {
             file_path: None,
             fold_signed_numeric: false,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: self.transcoded,
         };

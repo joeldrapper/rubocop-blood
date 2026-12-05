@@ -19,9 +19,9 @@ pub const COP_NAME: &str = "Style/IfUnlessModifierOfIfUnless";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfUnlessModifierOfIfUnless),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "zero diffs: spec corpus and real-world corpus. Verified vs 1.92.3: no config options; native with worker disabled at TargetRubyVersion 2.7/3.3/3.4; copdiff spec+default+src 0 diffs; difftest spec and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments and heredocs in branch/condition, csend, numblock/itblock, nested modifiers, ternary/if-else/unless-else/elsif bodies, parenthesized body, pattern guard, endless def, rescue/while modifiers) 0 diffs at 2.7/3.3/3.4; -a/-A on repos and edge dir 0 diffs.",
 };
 
 pub struct IfUnlessModifierOfIfUnless;

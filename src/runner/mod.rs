@@ -505,7 +505,12 @@ fn execute_runner(
         let plan = ctx.plans.get(pwd_config, &ctx.sel);
         plan.enabled
             .iter()
-            .any(|c| c != REDUNDANT_DIRECTIVE_COP && plan.native(c).is_none())
+            .any(|c| {
+                c != REDUNDANT_DIRECTIVE_COP
+                    && plan.native(c).is_none()
+                    // Checked natively at Prism targets (`inspect::pass`).
+                    && !(c == selection::SYNTAX_COP && plan.prism_version.is_some())
+            })
     };
     if needs_bridge {
         pool.prewarm(1);

@@ -58,9 +58,9 @@ pub const COP_NAME: &str = "Style/ClassMethodsDefinitions";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ClassMethodsDefinitions),
-    notes: "both EnforcedStyles native; 0 diffs: spec corpus (15), 5 repos own + default config (542); edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives); not run: self_class on default repos, difftest -a/-A, cargo test",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; both EnforcedStyles on the default repos and spec corpus; edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives)",
 };
 
 const MSG_SCLASS: &str = "Do not define public methods within class << self.";
