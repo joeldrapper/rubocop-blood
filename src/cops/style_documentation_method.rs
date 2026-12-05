@@ -250,6 +250,8 @@ struct PNode<'pr> {
     parent: Option<usize>,
     /// A `sym`'s value.
     sym: Vec<u8>,
+    /// The `sym`'s value is UTF-8 whatever the source encoding (`\u`).
+    sym_utf8: bool,
     /// A send's or def's method name.
     name: &'pr [u8],
 }
@@ -308,6 +310,7 @@ impl<'pr> Builder<'pr> {
             slots,
             parent: None,
             sym: Vec::new(),
+            sym_utf8: false,
             name: b"",
         });
         self.nodes.len() - 1
@@ -996,7 +999,8 @@ impl<'pr> Builder<'pr> {
                 };
                 let kind = if multiline { K::Other } else { K::Sym };
                 let i = self.add(kind, r.0, r.1, vec![Slot::Atom]);
-                self.nodes[i].sym = node.as_symbol_node().unwrap().unescaped().to_vec();
+                self.nodes[i].sym = sym.unescaped().to_vec();
+                self.nodes[i].sym_utf8 = sym.is_forced_utf8_encoding();
                 Slot::N(i)
             }
             Node::InterpolatedSymbolNode { .. } => {
@@ -1852,7 +1856,7 @@ impl Ctx<'_, '_, '_> {
             Slot::N(i)
                 if self.bare_send(i, &VISIBILITY_SCOPES)
                     && self.node(i).slots[2..].iter().any(|a| match *a {
-                        Slot::N(a) => self.node(a).kind == K::Sym && self.node(a).sym == name,
+                        Slot::N(a) => self.node(a).kind == K::Sym && self.same_name(a, name),
                         _ => false,
                     }) =>
             {
@@ -1860,6 +1864,25 @@ impl Ctx<'_, '_, '_> {
             }
             _ => None,
         })
+    }
+
+    /// Whether the `sym` node `a` names the method `name`, both read as
+    /// Parser's UTF-8 buffer gives them (a source-encoded def name, a sym
+    /// that `\u` escapes made UTF-8).
+    fn same_name(&self, a: usize, name: &[u8]) -> bool {
+        let sym = &self.node(a).sym;
+        if sym.is_ascii() && name.is_ascii() {
+            return sym.as_slice() == name;
+        }
+        let Some(src) = self.source else {
+            return sym.as_slice() == name;
+        };
+        let sym = if self.node(a).sym_utf8 {
+            String::from_utf8_lossy(sym)
+        } else {
+            src.decode_bytes(sym)
+        };
+        sym == src.decode_bytes(name)
     }
 
     // `node_visibility_from_visibility_block`: the last bare
