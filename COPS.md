@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 39 | 0 | 188 | 167 | 394 |
-| pending | 51 | 0 | 59 | 53 | 163 |
+| true | 37 | 0 | 188 | 169 | 394 |
+| pending | 50 | 0 | 59 | 54 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -184,7 +184,8 @@ Default-enabled first, then by cost.
 | Style/SymbolArray | true | safe | 583 | 0.11% | ported | zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, brackets/percent x Ruby 2.7/3.4 x PreferredDelimiters variants on rails/mastodon/discourse, adversarial inputs (CRLF, Shift_JIS, Latin-1, binary, C and UTF-8 locales, Markdown); non-integer MinSize, unknown styles and bad PreferredDelimiters go to the bridge |
 | Style/SymbolProc | true | unsafe | 563 | 0.10% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g12, 41 offenses), 10 corpus variants (685 offenses), AllowMethodsWithArguments/AllowComments/AllowedMethods/AllowedPatterns/ActiveSupportExtensionsEnabled/TargetRubyVersion 3.4 variants on default repos, edge cases (numblock/itblock, lambdas in patterns and guards, super/zsuper, trailing commas, heredoc args, directives, CRLF, Shift_JIS, Ruby 2.6/2.7/3.4) |
 | Lint/RedundantWithIndex | true | safe | 559 | 0.10% | verified | 0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.6/3.3/3.4 and parser_prism, autocorrect -a/-A on rails, mastodon, discourse and specs. |
-| Layout/SpaceInsideStringInterpolation | true | safe | 557 | 0.10% | bridge |  |
+| Layout/SpaceInsideStringInterpolation | true | safe | 557 | 0.10% | verified | Uses `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins`); both styles and 
+            autocorrect (-a/-A) diffed. |
 | Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | verified | Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect. |
 | Layout/EmptyComment | true | safe | 551 | 0.10% | bridge |  |
 | Naming/MethodParameterName | true |  | 544 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, and AllowNamesEndingInNumbers false, MinNameLength 1/6/10, ForbiddenNames, AllowedNames as array and as string (substring include?). |
@@ -328,7 +329,7 @@ Default-enabled first, then by cost.
 | Style/RescueStandardError | true | safe | 145 | 0.03% | ported | zero diffs: spec corpus (both styles), real-world corpus, both styles and Preview on corpus copies and adversarial inputs |
 | Style/RedundantConditional | true | safe | 144 | 0.03% | ported | zero diffs: spec corpus, real-world corpus (default and own config), 
             IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses) |
-| Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | bridge |  |
+| Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | verified | 0 diffs incl. -a/-A corrections: spec corpus (28), 10 repo dirs (648), each Allow* option alone, all together and non-boolean truthy values on 2 repos + edge files; edge cases (shebangs and shebang continuations incl. after a disabled offense, config.ru #\, Gemfile vs Gemfile.rb/gems.rb/.gemspec, #: #[..] #| #$ #* #- #-- #++ #=, =begin, heredocs, __END__, CRLF, BOM, Latin-1, multibyte, tabs, \v/\f, it) |
 | Style/YodaCondition | true | unsafe | 143 | 0.03% | bridge |  |
 | Style/Sample | true | safe | 141 | 0.03% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (op-assign sends, block-pass, literal blocks, `- 1` under both parser engines, `__LINE__`, bignums, CRLF); autocorrect -a/-A 0 diffs |
 | Lint/HashCompareByIdentity | true |  | 141 | 0.03% | verified |  |
@@ -682,7 +683,7 @@ Default-enabled first, then by cost.
 | Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
-| Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.0/3.1/3.3 on 2 repos, edge files at 3.0-3.4 (it/numblock, CRLF, BOM, heredoc, rescue/ensure bodies); autocorrect a/A 0 diffs |
 | Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | bridge |  |
 | Lint/RequireRelativeSelfPath | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/SharedMutableDefault | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (8), 5 repos own + default config (4+4), edge-case probe (31); no config options, no autocorrect |
