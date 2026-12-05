@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 22 | 0 | 184 | 188 | 394 |
+| true | 22 | 0 | 182 | 190 | 394 |
 | pending | 27 | 0 | 63 | 73 | 163 |
 | false | 9 | 0 | 18 | 29 | 56 |
 
@@ -29,7 +29,7 @@ Default-enabled first, then by cost.
 | Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
 | Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
-| Style/RedundantSelf | true | safe | 6150 | 1.14% | ported | zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4 |
+| Style/RedundantSelf | true | safe | 6150 | 1.14% | verified | verified 2026-12-05: 0 diffs on spec corpus, 5 repos (default + src), full spec suite, -a/-A on repos + mini corpus, adversarial set (CRLF, Shift_JIS, binary, heredocs, &., numbered/it blocks) at Ruby 2.6/2.7/3.3/3.4 and parser_prism |
 | Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | ported | 0 diffs incl. edits: spec corpus (g01-g12) and all 10 corpus variants (1,091 offenses); also 5 repos x {with_fixed_indentation, + HashAlignment separator, + Width 4, tabs} (~139k offenses) |
 | Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | verified | 0 diffs: spec corpus, corpus (own/default config), 
             ContextCreatingMethods/MethodCreatingMethods (incl. `included`, 
@@ -85,7 +85,10 @@ Default-enabled first, then by cost.
 | Metrics/ClassLength | true |  | 2021 | 0.38% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | verified | Works on the buffer source (CRLF as LF). Quirk kept: any `__END__` anywhere in the source (string, comment) skips the file. |
-| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | ported | `AllowedReceivers` native; a non-array `AllowedReceivers` goes to the bridge |
+| Style/HashEachMethods | true | unsafe | 1883 | 0.35% | verified | 0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A 
+            (repos, mini corpus, edge files); AllowedReceivers as array/[]/non-strings; Ruby 2.7/3.3/3.4, 
+            parser_whitequark and parser_prism; Safe/SafeAutoCorrect; a non-array AllowedReceivers 
+            (string, hash, nil) goes to the bridge (0 diffs) |
 | Lint/UnreachableCode | true |  | 1878 | 0.35% | verified | 0 diffs: spec corpus, corpus (own/default config), edge cases 
             (redefined flow methods, instance_eval incl. the numblock/itblock 
             count leak at Ruby 2.6/2.7/3.3/3.4, if/unless/case/case-in branches); 
