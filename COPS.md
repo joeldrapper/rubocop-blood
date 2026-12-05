@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 7 | 0 | 29 | 358 | 394 |
+| true | 6 | 0 | 30 | 358 | 394 |
 | pending | 0 | 0 | 15 | 148 | 163 |
 | false | 0 | 0 | 2 | 54 | 56 |
 
@@ -279,7 +279,7 @@ Default-enabled first, then by cost.
 | Lint/BinaryOperatorWithIdenticalOperands | true |  | 100 | 0.02% | verified | 0 diffs: spec corpus, corpus (own/default config), edge fixtures (Ruby 2.7 parser_whitequark and 3.4 Prism: complex literal ==, static regexp =~, heredocs, &&/and/||/or); no config options, no autocorrect; Parser node == via util::ParserEq::equal |
 | Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | verified | 0 diffs: spec corpus, 5 repos own+default config, AllowComments: false, parser_prism/Ruby 3.4, edge cases (elsif chains, then/;, parens, &., numblock/itblock, heredocs, CRLF, multibyte, disable directives), autocorrect -a/-A on rails/mastodon/discourse and the rubocop specs; a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/Alias | true | safe | 95 | 0.02% | verified | 0 diffs: cargo test, clippy, spec corpus (both styles), src+default repos, prefer_alias_method on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on specs; `alias_method` corrects to `alias :new :old` (a second pass drops the colons), as upstream |
-| Style/RedundantRegexpCharacterClass | true | safe | 94 | 0.02% | bridge |  |
+| Style/RedundantRegexpCharacterClass | true | safe | 94 | 0.02% | ported | 0 diffs: spec corpus and real-world corpus; reuses style_redundant_regexp_escape::regexp_tree (regexp_parser 2.13.4) and its offset quirks. |
 | Style/ClassEqualityComparison | true | unsafe | 94 | 0.02% | verified | 0 diffs on the spec corpus, 10 real-world trees, AllowedMethods/AllowedPatterns/IgnoredMethods variants and adversarial inputs (Ruby 2.7 and 3.4, CRLF, heredocs, empty and multi-line literals, block-pass, literal blocks, csend); -a/-A autocorrect 0 diffs |
 | Style/OneLineConditional | true | safe | 93 | 0.02% | verified | zero diffs: spec corpus, real-world corpus (own and default config), AlwaysCorrectToMultiline and Layout/IndentationWidth Width variants, autocorrect -a/-A (corpus, specs, edge-case stress files) |
 | Lint/StructNewOverride | true |  | 93 | 0.02% | verified | 0 diffs: spec corpus, corpus (default config), edge cases |
