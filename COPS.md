@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 66 | 0 | 192 | 136 | 394 |
-| pending | 120 | 0 | 27 | 16 | 163 |
+| true | 66 | 0 | 190 | 138 | 394 |
+| pending | 120 | 0 | 26 | 17 | 163 |
 | false | 31 | 0 | 14 | 11 | 56 |
 
 ## All cops
@@ -475,7 +475,7 @@ Default-enabled first, then by cost.
 | Lint/SendWithMixinArgument | true | safe | 11 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A 
             (repos, specs), statement? edge cases; no options |
 | Style/ColonMethodDefinition | true | safe | 11 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), adversarial -a/-A |
-| Gemspec/DuplicatedAssignment | true |  | 11 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), harness spec suite, extra fixtures (separate/identical/nested spec blocks, masgn targets, `[]=`, heredoc/multi-line values, key literals, `_1`/`it` per target Ruby) |
+| Gemspec/DuplicatedAssignment | true |  | 11 | 0.00% | verified | 0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff), difftest --only; fixtures (default, TargetRubyVersion 2.6/3.4, parser_prism 3.3, Include override, Severity override) for duplicate attrs/`[]=`/masgn/csend, separate/identical/nested spec blocks, first-block variable name, non-spec `_1`/`it` blocks, every literal key kind (str/dstr/xstr/sym/dsym/%w/array/hash/range/regexp/rational/negative/float/nil/true/heredoc/__FILE__), squiggly heredoc keys/values, multi-line nodes (odd ranges), CRLF, ISO-8859-1, disable directives; no autocorrect upstream |
 | Style/GlobalVars | true |  | 10 | 0.00% | verified | 0 diffs: spec corpus, corpus (own and default config), AllowedVariables as strings, symbols and nil (bridged), edge cases (op/or/and-assign, mlhs, rescue/for targets, interpolation, pin, alias) |
 | Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | verified | 0 diffs: upstream spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), 
             CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
@@ -492,7 +492,7 @@ Default-enabled first, then by cost.
 | Style/StderrPuts | true | safe | 6 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default and own config), autocorrect -a/-A |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | ported | zero diffs: spec corpus and real-world corpus; path taken from the literal's source 
             minus its first and last character, as upstream |
-| Security/MarshalLoad | true |  | 5 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Security/MarshalLoad | true |  | 5 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; no config/autocorrect; fixtures (TargetRubyVersion 2.6/3.4) for ::Marshal, Marshal::load, csend, 0/1/2/3 args, splat/kwsplat/kwargs, &blk, anonymous/... forwarding, literal/_1/it blocks, Marshal.dump guard incl. ::/csend/parenthesized/block/numblock/itblock/extra args, Foo::Marshal, op-assign/masgn targets, heredoc/xstr/dstr/%w, disable directive, CRLF, iso-8859-1 |
 | Lint/UriEscapeUnescape | true |  | 4 | 0.00% | verified | 0 diffs: spec corpus (9), edge cases (op-asgn targets, ::URI, URI::, &., blocks, Foo::URI), 
             10 real-repo dirs own/default config (0 offenses); no config options, no autocorrect |
 | Style/ClassVars | true |  | 4 | 0.00% | verified | 0 diffs: spec corpus, corpus (own and default config), edge cases 
@@ -625,7 +625,7 @@ Default-enabled first, then by cost.
 | Metrics/CollectionLiteralLength | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 corpus variants, Max 0/1/1.5/2 stress (Ruby 2.7, 3.4); 
             rescue lists, implicit arrays, keyword hashes, Set[] in op-assign |
 | Naming/BlockForwarding | pending | safe | 0 | 0.00% | bridge |  |
-| Security/CompoundHash | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Security/CompoundHash | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 for def/defs/endless/`def hash()`/parameterized defs, define_method/define_singleton_method blocks (`||`, block-locals, params, `_1`/`it` per version, csend receiver, `&->` arg), every op-assign kind (lvar/ivar/cvar/gvar/const/cbase const/call/index/csend), nested and block-wrapped combinators, `&blk`/splat/multi-arg operator calls, monuple/redundant shapes (splat, kwargs, %w, vcall `hash`, parens, csend, `||=`/`&&=`/`+=` on `[..].hash`), heredocs, disable directives, CRLF, ISO-8859-1 magic encoding; no autocorrect upstream |
 | Security/IoMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match) |
 | Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | bridge |  |
