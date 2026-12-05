@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 143 | 232 | 394 |
+| true | 19 | 0 | 141 | 234 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -105,7 +105,7 @@ Default-enabled first, then by cost.
 | Naming/FileName | true |  | 1112 | 0.21% | verified | 0 diffs: spec corpus, corpus (own and default config), ExpectMatchingDefinition, CheckDefinitionPathHierarchy(+Roots, empty Roots), Regex (string and regexp), IgnoreExecutableScripts, AllowedAcronyms, AllCops/cop Include/Exclude; NoMethodError on odd namespaces reproduced |
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | ported | An `IndentationWidth` (or `Layout/IndentationWidth` `Width`) that upstream's corrector raises on (negative, or 0 with `EnforcedStyle: tabs`) or that is not an integer runs in the bridge. |
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
-| Style/HashTransformKeys | true | unsafe | 989 | 0.18% | ported | 0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
+| Style/HashTransformKeys | true | unsafe | 989 | 0.18% | verified | verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, 10 repo runs, rubocop spec suite (17), mini corpus, and scratch configs (Ruby 2.4-3.4, both parser engines, Safe/SafeAutoCorrect, AutoCorrect: false, ActiveSupportExtensionsEnabled; `&.`, numbered/it blocks, CRLF, Shift_JIS/binary, heredocs, comments); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
 | Layout/EndOfLine | true |  | 988 | 0.18% | ported | `native` is `lf`, as upstream on Linux. |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | verified | Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as `BlockNode#multiline?`). Native autocorrect. |
 | Style/RedundantParentheses | true | safe | 960 | 0.18% | ported | 0 diffs incl. edits: spec corpus (11 configs, 208 offenses), 10 real-world runs; ReparsedEquivalence emulated by reparsing with Prism and comparing normalized trees; `(Proc.new)` raises NoMethodError as upstream does |
@@ -126,7 +126,7 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | verified | 0 diffs: spec corpus, real repos (own and default config), EnforcedStyle only_before and Layout/EmptyLinesAroundBlockBody empty_lines / disabled variants, TargetRubyVersion 3.4, ISO-8859-1 and Shift_JIS fixtures (LF and CRLF), difftest -a/-A on repos and specs. Upstream's stale class/block line state, structural node comparison, one-character blank-line removal and `NoMethodError`s reproduced. |
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (both styles, escapes, interpolation, implicit concatenation, CRLF, Shift_JIS, binary, both parser engines, `#@1` before Ruby 2.7); an unknown EnforcedStyle goes to the bridge |
 | Style/MultilineBlockChain | true |  | 748 | 0.14% | verified | no options; zero diffs: spec corpus and full real-world corpus (default and own configs); reproduces the walk into the send's arguments |
-| Style/FormatStringToken | true | safe | 746 | 0.14% | ported | zero diffs (offenses + autocorrect a/A): spec corpus, src/default corpus, styles x modes x MaxUnannotatedPlaceholdersAllowed x AllowedMethods/Patterns, adversarial heredocs/multi-line/CRLF; `pub mod format_string` ports `Utils::FormatString` |
+| Style/FormatStringToken | true | safe | 746 | 0.14% | verified | verified 2026-12-05, 0 diffs: offenses + -a/-A on repos, spec suite (mini corpus for -a/-A), styles x Mode x MaxUnannotated 0/1/100 x AllowedMethods/Patterns, Ruby 2.7/3.4/Prism, heredocs/dstr/CRLF/Shift_JIS/binary/__END__; `pub mod format_string` ports `Utils::FormatString` |
 | Lint/SafeNavigationConsistency | true | unsafe | 727 | 0.14% | verified | 0 diffs: spec corpus, 5 repos src+default, AllowedMethods/IgnoredMethods/ExcludedMethods (incl. regexp) variants, -a/-A difftests; nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge |
 | Style/NumericLiterals | true | safe | 705 | 0.13% | verified | zero diffs: spec corpus, real-world corpus (own and default config), MinDigits/Strict/AllowedNumbers/AllowedPatterns variants, parser_whitequark and parser_prism sign shapes; autocorrect -a/-A on repos and specs |
 | Style/MethodDefParentheses | true | safe | 692 | 0.13% | verified | zero diffs: spec corpus, 5 repos (src + default), all three EnforcedStyle values; autocorrect -a/-A on rails/mastodon/discourse (every style) and the spec corpus |
