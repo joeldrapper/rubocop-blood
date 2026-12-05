@@ -279,6 +279,13 @@ fn childless(node: &Node<'_>) -> bool {
 impl Visitor<'_, '_> {
     /// `on_casgn`: `start..value_end` is the `casgn`, `name_end` the end of
     /// its `loc.name`.
+    /// Upstream compares the parent's source in the decoded (UTF-8) buffer
+    /// against the configured names, so decode before comparing.
+    fn allowed_parent(&self, loc: &ruby_prism::Location<'_>) -> bool {
+        let text = self.file.source.text(loc.start() as usize, loc.end() as usize);
+        self.cfg.allowed.includes(text.as_bytes())
+    }
+
     fn check_casgn(&mut self, start: usize, name_end: usize, value: &Node<'_>) {
         if self.cfg.style != Style::ClassKeyword {
             return;
@@ -287,8 +294,7 @@ impl Visitor<'_, '_> {
             return;
         };
         let parent_loc = arg.location();
-        let parent = parent_loc.as_slice();
-        if self.cfg.allowed.includes(parent) {
+        if self.allowed_parent(&parent_loc) {
             return;
         }
         let end = value.location().end() as usize;
@@ -340,7 +346,7 @@ impl Visitor<'_, '_> {
             }
         }
         let parent_loc = parent.location();
-        if self.cfg.allowed.includes(parent_loc.as_slice()) {
+        if self.allowed_parent(&parent_loc) {
             return;
         }
         let loc = node.location();
