@@ -6,7 +6,9 @@
 //! Parser shapes reproduced: a call with a literal block (or a `->`
 //! lambda, as `(send nil :lambda)`) is a `block`/`numblock`, opaque for
 //! `it` parameters, `rescue` bodies and destructuring with a splat; `if`,
-//! `unless`, ternaries and modifiers are `(if cond then else)`, `&blk` is a Parser argument, parentheses are `begin`, a
+//! `unless`, ternaries and modifiers are `(if cond then else)`; `a:` shorthand
+//! values are their variable or call; `yield`/`return`/`break`/`next`/
+//! `super`/`zsuper` and a plain `begin ... end` (`kwbegin`) are structural, `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
@@ -282,6 +284,64 @@ impl ParserEq<'_> {
                 Some(e) => self.stmts(out, e.statements()),
             }
             self.stmts(out, n.statements());
+        } else if let Some(n) = node.as_implicit_node() {
+            // `{a:}` / `foo(a:)`: the value is the variable read or call.
+            return self.sx(&n.value(), out);
+        } else if let Some(n) = node.as_yield_node() {
+            open(out, b"yield");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_return_node() {
+            open(out, b"return");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_break_node() {
+            open(out, b"break");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_next_node() {
+            open(out, b"next");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_super_node() {
+            let mut head = b"(super".to_vec();
+            for a in parser_args(n.arguments(), n.block()) {
+                self.opt(&mut head, Some(a));
+            }
+            head.push(b')');
+            match n.block().and_then(|b| b.as_block_node()) {
+                None => {
+                    out.extend_from_slice(&head);
+                    return;
+                }
+                Some(b) => {
+                    if self.block(head, b.parameters(), b.body(), out) {
+                        return;
+                    }
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                }
+            }
+        } else if let Some(n) = node.as_forwarding_super_node() {
+            match n.block() {
+                None => {
+                    out.extend_from_slice(b"(zsuper)");
+                    return;
+                }
+                Some(b) => {
+                    if self.block(b"(zsuper)".to_vec(), b.parameters(), b.body(), out) {
+                        return;
+                    }
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                }
+            }
+        } else if let Some(n) = node.as_begin_node().filter(|n| {
+            n.rescue_clause().is_none() && n.else_clause().is_none() && n.ensure_clause().is_none()
+        }) {
+            // `begin ... end` without rescue/ensure: `(kwbegin stmt...)`.
+            open(out, b"kwbegin");
+            if let Some(st) = n.statements() {
+                for c in &st.body() {
+                    self.opt(out, Some(c));
+                }
+            }
         } else if let Some(n) = node.as_lambda_node() {
             // RuboCop's builder: `->` is `(send nil :lambda)`.
             if !self.block(
@@ -519,6 +579,15 @@ impl ParserEq<'_> {
             true
         } else {
             false
+        }
+    }
+
+    /// Arguments as separate Parser children (`yield`, `return`, ...).
+    fn args(&self, out: &mut Vec<u8>, args: Option<ArgumentsNode<'_>>) {
+        if let Some(a) = args {
+            for a in &a.arguments() {
+                self.opt(out, Some(a));
+            }
         }
     }
 
