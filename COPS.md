@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 49 | 0 | 190 | 155 | 394 |
+| true | 49 | 0 | 189 | 156 | 394 |
 | pending | 81 | 0 | 44 | 38 | 163 |
 | false | 19 | 0 | 18 | 19 | 56 |
 
@@ -344,7 +344,10 @@ Default-enabled first, then by cost.
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | ported | zero diffs (offenses and correction edits): spec corpus, real-world corpus, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, CRLF/heredoc/comment inputs |
 | Style/RedundantCapitalW | true | safe | 124 | 0.02% | verified | zero offense and autocorrect diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/RedundantRegexpEscape | true | safe | 122 | 0.02% | bridge |  |
-| Migration/DepartmentName | true | safe | 121 | 0.02% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A |
+| Migration/DepartmentName | true | safe | 121 | 0.02% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), fixtures 
+            (plain/-a/-A, default/plugin configs) for disable/enable/todo, bare/wrongly-qualified/renamed/removed/unknown/
+            plugin names, departments, all, comma/space/tab lists, -- reasons, trailing and multiple directives, strings/
+            heredocs/=begin/__END__, CRLF, latin-1 and invalid bytes, disabled offense lines, AmbiguousCopName cop error |
 | Style/NumericPredicate | true | unsafe | 120 | 0.02% | verified | 0 diffs on the spec corpus, 10 real-world trees (own and default config), both EnforcedStyles, AllowedMethods/AllowedPatterns, Style/BitwisePredicate on/off, TargetRubyVersion 2.2/2.4, adversarial inputs (yoda, `- 0`, gvars, blocks, csend, super/lambda ancestors, op-assign, directives, CRLF); autocorrect -a/-A 0 diffs |
 | Style/ClassMethods | true | safe | 114 | 0.02% | verified | 0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes) |
 | Lint/PercentSymbolArray | true | safe | 113 | 0.02% | verified | zero diffs (offenses + edits, -a/-A) on the spec corpus, 5 repos x default/own config (no offenses there), and adversarial inputs (binary, ISO-8859-1, Shift_JIS, CRLF, escapes, dsym elements, non-ASCII alnum); no config options |
