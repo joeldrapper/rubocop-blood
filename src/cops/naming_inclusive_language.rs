@@ -90,7 +90,10 @@ pub const COP: super::Cop = super::Cop {
             `[\\W_]`, `\\w`, POSIX classes, fixed-encoding errors), non-ASCII paths, clobbering; Ruby 2.7 \
             and 3.4, plain/-a/-A); difftest -a/-A \
             (rails, mastodon, discourse; default and correctable terms, incl. in-cop \
-            ClobberingError) and rubocop specs -A.",
+            ClobberingError) and rubocop specs -A. Bridged: custom patterns whose case-insensitive \
+            matching config::regex can't reproduce (check_faithful: letter, negated, nested or \
+            POSIX bracket classes, word/hex/property escapes, {n,m}, (?:...) and other (? groups \
+            but lookarounds, back-references, \\x/\\u/octal escapes).",
 };
 
 pub struct InclusiveLanguage;
@@ -176,16 +179,23 @@ impl super::NativeCop for InclusiveLanguage {
                                 Value::Str(s) => s.clone(),
                                 _ => return Err("FlaggedTerms: unsupported Regex".into()),
                             };
+                            check_faithful(&s)?;
                             (s.clone(), s, None)
                         }
-                        _ if get("WholeWord").is_some_and(Value::truthy) => (
-                            format!(r"(?:\b|(?<=[\W_])){term}(?:\b|(?=[\W_]))"),
-                            format!(r"(?:\b|(?<=(?-i:[\W_]))){term}(?:\b|(?=(?-i:[\W_])))"),
-                            Some(format!(
-                                r"(?:\b|{FOLD_BEHIND}){term}(?:\b|(?={FOLD_AHEAD}))"
-                            )),
-                        ),
-                        _ => (term.clone(), term.clone(), None),
+                        _ if get("WholeWord").is_some_and(Value::truthy) => {
+                            check_faithful(term)?;
+                            (
+                                format!(r"(?:\b|(?<=[\W_])){term}(?:\b|(?=[\W_]))"),
+                                format!(r"(?:\b|(?<=(?-i:[\W_]))){term}(?:\b|(?=(?-i:[\W_])))"),
+                                Some(format!(
+                                    r"(?:\b|{FOLD_BEHIND}){term}(?:\b|(?={FOLD_AHEAD}))"
+                                )),
+                            )
+                        }
+                        _ => {
+                            check_faithful(term)?;
+                            (term.clone(), term.clone(), None)
+                        }
                     };
                     flagged_strings.push(pattern.clone());
                     whole_word |= pattern_u.is_some();
@@ -327,6 +337,111 @@ fn blank_str(s: &str) -> bool {
         .all(|c| matches!(c, '\0' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' '))
 }
 
+/// `Ok` when `config::regex` matches the user-supplied regexp source as
+/// Onigmo does under `i` (upstream compiles every pattern
+/// case-insensitive), as far as this cop can vouch; `Err` (the cop is
+/// bridged) otherwise. Two things differ:
+///
+/// * `config::regex` writes `\w`/`\W`/`\h`/`\H` as ASCII classes that
+///   Oniguruma then case-folds, so a bracketed `\W` matches `s` (via
+///   U+017F) and `\w` matches U+017F and U+212A, where Onigmo matches
+///   neither; and Onigmo folds negated, nested and POSIX classes its own way.
+/// * Onigmo matches a multi-character fold (`ß` ~ `ss`, `ﬆ` ~ `st`) against
+///   a pattern's literal string as it optimises it, which Oniguruma doesn't
+///   follow: `ma[s]ter` and `pas{2}` match `maﬆer` and `paß` in Onigmo only,
+///   `ma(?:s)ter`, `ma\x73ter` and `master` in Oniguruma only.
+///
+/// So outside a bracket class only literals, `.`, `|`, capture groups,
+/// lookarounds, `?`/`*`/`+` (and their lazy/possessive forms), anchors,
+/// `\b`, `\B`, `\s`, `\S`, `\d`, `\D`, control escapes and escaped
+/// punctuation are accepted: no `{n,m}`, `(?:`/`(?i)`/`(?<name>`/`(?>`,
+/// back-references, `\x`/`\u`/octal escapes or `\w`/`\h`/`\p`/`\X`. A
+/// bracket class must be positive and hold only ASCII non-letters
+/// (characters, ranges of them that skip the letters, escaped punctuation,
+/// control escapes, `\s`, `\d`): the defaults' `[-_\s]` qualifies.
+fn check_faithful(source: &str) -> Result<(), String> {
+    let refuse = || Err(format!("/{source}/i is not matched natively"));
+    let control = |c: char| matches!(c, 't' | 'n' | 'r' | 'f' | 'v' | 'a' | 'e');
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => match chars.get(i + 1) {
+                Some(&c) if control(c) || c.is_ascii_punctuation() => i += 2,
+                Some('s' | 'S' | 'd' | 'D' | 'b' | 'B' | 'A' | 'z' | 'Z' | 'G') => i += 2,
+                _ => return refuse(),
+            },
+            '{' => return refuse(),
+            '(' if chars.get(i + 1) == Some(&'?') => match (chars.get(i + 2), chars.get(i + 3)) {
+                (Some('=' | '!'), _) => i += 3,
+                (Some('<'), Some('=' | '!')) => i += 4,
+                _ => return refuse(),
+            },
+            '[' => {
+                let mut j = i + 1;
+                match chars.get(j) {
+                    Some('^') => return refuse(),
+                    // A leading `]` is a literal.
+                    Some(']') => j += 1,
+                    _ => {}
+                }
+                // The last plain character, which a `-` makes a range start.
+                let mut prev: Option<char> = None;
+                loop {
+                    match chars.get(j) {
+                        None | Some('[') => return refuse(),
+                        Some(']') => break,
+                        Some('&') if chars.get(j + 1) == Some(&'&') => return refuse(),
+                        Some('\\') => match chars.get(j + 1) {
+                            Some('s' | 'd') => {
+                                prev = None;
+                                j += 2;
+                            }
+                            Some(&c) if c.is_ascii_punctuation() => {
+                                prev = Some(c);
+                                j += 2;
+                            }
+                            Some(&c) if control(c) => {
+                                prev = None;
+                                j += 2;
+                            }
+                            _ => return refuse(),
+                        },
+                        Some('-') if prev.is_some() && chars.get(j + 1) != Some(&']') => {
+                            let (lo, hi) = (prev.unwrap(), chars.get(j + 1).copied());
+                            match hi {
+                                Some(hi)
+                                    if hi.is_ascii_punctuation()
+                                        || hi.is_ascii_digit()
+                                        || hi == ' ' =>
+                                {
+                                    if hi == '\\' || hi == '[' || hi < lo {
+                                        return refuse();
+                                    }
+                                    if (lo..=hi).any(|c| c.is_ascii_alphabetic()) {
+                                        return refuse();
+                                    }
+                                }
+                                _ => return refuse(),
+                            }
+                            prev = None;
+                            j += 2;
+                        }
+                        Some(&c) if !c.is_ascii() || c.is_ascii_alphabetic() => return refuse(),
+                        Some(&c) => {
+                            prev = Some(c);
+                            j += 1;
+                        }
+                    }
+                }
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 /// `process_allowed_regex`: `Array(allowed)`, each a regexp source; a blank
 /// string becomes `nil` (an empty alternative once joined).
 fn process_allowed(allowed: Option<&Value>, out: &mut Vec<String>) -> Result<(), String> {
@@ -337,6 +452,12 @@ fn process_allowed(allowed: Option<&Value>, out: &mut Vec<String>) -> Result<(),
         Some(v) => vec![v.clone()],
     };
     for item in items {
+        if let Value::Str(s) = &item {
+            check_faithful(s)?;
+        }
+        if let Value::Regexp(r) = &item {
+            check_faithful(&r.source)?;
+        }
         out.push(match item {
             Value::Str(s) if blank_str(&s) => String::new(),
             Value::Str(s) => s,
@@ -927,5 +1048,64 @@ mod tests {
         assert_eq!(text.chars().count(), 4);
         assert_eq!(raw_bytes(&text, Enc::Binary), b"a\xC3\xA9b");
         assert_eq!(raw_bytes("\u{E0A9}", Enc::Utf8), "\u{E0A9}".as_bytes());
+    }
+
+    /// Whether the cop configures natively for `terms` (YAML lines under
+    /// `FlaggedTerms:`).
+    fn configures_natively_with(terms: &str) -> bool {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-inclusive-language-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = format!(
+            "AllCops: {{NewCops: disable}}\nNaming/InclusiveLanguage:\n  FlaggedTerms:\n{terms}"
+        );
+        std::fs::write(dir.join(".rubocop.yml"), yaml).unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let ok = InclusiveLanguage.configure(&cop_config, &config).is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        ok
+    }
+
+    #[test]
+    fn configures_natively() {
+        // The defaults (`white[-_\s]?list`) and plain ASCII classes.
+        assert!(configures_natively_with("    x: ~\n"));
+        assert!(configures_natively_with(
+            "    user: {Regex: 'user[-_]', AllowedRegex: ['x[0-9_.]', 'a\\[b']}\n    \
+             id: {Regex: '(?<=_)id\\b\\s\\d[\\s\\d.]', AllowedRegex: 'ad(min)?s*'}\n    \
+             y: {WholeWord: true}\n    'é|ü': {Suggestions: [e]}\n"
+        ));
+        // Bridged: what `config::regex` matches differently under `i`.
+        for terms in [
+            "    user: {Regex: 'user[\\W_]'}\n",
+            "    user: {Regex: 'user\\w'}\n",
+            "    user: {Regex: '[^a-z]user'}\n",
+            "    user: {Regex: '[[:alpha:]]user'}\n",
+            "    user: {Regex: '[a-z&&[^u]]ser'}\n",
+            "    user: {Regex: '[ß]user'}\n",
+            "    user: {AllowedRegex: ['ok', '[\\W]user']}\n",
+            "    'user\\W': {WholeWord: true}\n",
+            "    user: {Regex: 'ma[s]ter'}\n",
+            "    user: {Regex: '[a-z]+_user'}\n",
+            "    user: {Regex: '[!-~]user'}\n",
+            "    user: {Regex: 'pas{2}'}\n",
+            "    user: {Regex: 'ma(?:s)ter'}\n",
+            "    user: {Regex: 'ma\\x73ter'}\n",
+            "    user: {Regex: '(?i)user'}\n",
+            "    user: {Regex: '(u)\\1'}\n",
+            "    'u[\\h]': ~\n",
+            "    'u[\\h]': {}\n",
+        ] {
+            let native = configures_natively_with(terms);
+            assert_eq!(native, terms.ends_with("~\n"), "{terms}");
+        }
     }
 }
