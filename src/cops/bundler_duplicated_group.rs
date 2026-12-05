@@ -271,7 +271,7 @@ impl Walker<'_, '_> {
         let mut segments = vec![];
         for (b, e) in continued_segments(raw, chunk.0, chunk.1) {
             let Some(v) = unescape_heredoc(&raw[b..e]) else {
-                return [&b"\0"[..], &raw[chunk.0..chunk.1]].concat();
+                return [&b"\0"[..], &crlf_to_lf(&raw[chunk.0..chunk.1])].concat();
             };
             segments.push(v);
         }
@@ -300,20 +300,15 @@ impl Walker<'_, '_> {
     ) -> Option<Vec<u8>> {
         let raw = &self.file.source.raw;
         let (s, e) = *line_chunks(raw, begin, end, true).first()?;
-        let chunk = &raw[s..e];
-        let v = if chunk.contains(&b'\\') {
-            let mut lit = open.to_vec();
-            lit.extend_from_slice(chunk);
-            lit.extend_from_slice(close);
-            let parsed = ruby_prism::parse(&lit);
-            if parsed.errors().count() > 0 {
-                return None;
-            }
-            let stmts = parsed.node().as_program_node()?.statements();
-            let first = stmts.body().iter().next()?;
-            first.as_x_string_node()?.unescaped().to_vec()
-        } else {
-            chunk.to_vec()
+        // Parsed even without escapes: the value has Parser's CRLF to LF.
+        let mut lit = open.to_vec();
+        lit.extend_from_slice(&raw[s..e]);
+        lit.extend_from_slice(close);
+        let v = match literal_value(&lit) {
+            Some(v) => v,
+            // Without escapes the line is its value (a lone `(` in `%x(`).
+            None if !raw[s..e].contains(&b'\\') => crlf_to_lf(&raw[s..e]),
+            None => return None,
         };
         Some(utf8_bytes(self.file.source, &v, forced_utf8))
     }
@@ -330,7 +325,7 @@ impl Walker<'_, '_> {
     ) -> Option<Vec<u8>> {
         let fallback = |b: usize, e: usize| {
             let mut k = b"\0".to_vec();
-            k.extend_from_slice(&self.file.source.raw[b..e]);
+            k.extend_from_slice(&crlf_to_lf(&self.file.source.raw[b..e]));
             Some(k)
         };
         let open = n.opening_loc().as_slice();
@@ -623,10 +618,29 @@ impl Walker<'_, '_> {
             // more make a `dstr`.
             let c = n.content_loc();
             let interp = interpolating(n.opening_loc().map(|o| o.as_slice()));
+            let forced = n.is_forced_utf8_encoding();
             if !self.one_line(c.start() as usize, c.end() as usize, interp) {
-                return None;
+                // A `dstr` of each line's value, read by parsing the line
+                // alone in the literal's delimiters.
+                let (open, close) = (n.opening_loc()?, n.closing_loc()?);
+                if open.as_slice().starts_with(b"<<") {
+                    return None;
+                }
+                let raw = &self.file.source.raw;
+                let mut items = vec![];
+                for (b, e) in line_chunks(raw, c.start() as usize, c.end() as usize, interp) {
+                    let lit = [open.as_slice(), &raw[b..e], close.as_slice()].concat();
+                    let v = match literal_value(&lit) {
+                        Some(v) => v,
+                        None if !raw[b..e].contains(&b'\\') => crlf_to_lf(&raw[b..e]),
+                        None => return None,
+                    };
+                    let v = utf8_bytes(self.file.source, &v, forced);
+                    items.push(Some(Ok(format!("{ind}  (str {})", str_inspect(&v)?))));
+                }
+                return with("dstr", items);
             }
-            let v = utf8_bytes(self.file.source, n.unescaped(), n.is_forced_utf8_encoding());
+            let v = utf8_bytes(self.file.source, n.unescaped(), forced);
             return atom("str", str_inspect(&v)?);
         }
         if let Some(n) = node.as_symbol_node() {
@@ -812,8 +826,42 @@ fn numeric(node: &Node<'_>, neg: bool) -> Option<String> {
     None
 }
 
-/// The pieces of `begin..end` between line continuations (a newline after
-/// an odd number of backslashes), without them.
+/// The value of a lone string or command literal's source; `None` if it
+/// does not parse as one.
+fn literal_value(lit: &[u8]) -> Option<Vec<u8>> {
+    let parsed = ruby_prism::parse(lit);
+    if parsed.errors().count() > 0 {
+        return None;
+    }
+    let stmts = parsed.node().as_program_node()?.statements();
+    let mut body = stmts.body().iter();
+    let first = body.next()?;
+    if body.next().is_some() {
+        return None;
+    }
+    if let Some(x) = first.as_x_string_node() {
+        return Some(x.unescaped().to_vec());
+    }
+    Some(first.as_string_node()?.unescaped().to_vec())
+}
+
+/// Source text as Parser's buffer holds it, with CRLF as LF.
+fn crlf_to_lf(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'\r' && text.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The pieces of `begin..end` between line continuations (a newline or
+/// CRLF after an odd number of backslashes), without them.
 fn continued_segments(src: &[u8], begin: usize, end: usize) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut start = begin;
@@ -821,13 +869,19 @@ fn continued_segments(src: &[u8], begin: usize, end: usize) -> Vec<(usize, usize
         if src[i] != b'\n' {
             continue;
         }
-        let slashes = src[start..i]
+        // Parser sees `\r\n` as `\n`.
+        let j = if i > start && src[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        let slashes = src[start..j]
             .iter()
             .rev()
             .take_while(|b| **b == b'\\')
             .count();
         if slashes % 2 == 1 {
-            out.push((start, i - 1));
+            out.push((start, j - 1));
             start = i + 1;
         }
     }
@@ -845,7 +899,8 @@ fn unescape_heredoc(text: &[u8]) -> Option<Vec<u8>> {
     lit.extend_from_slice(b"`\n");
     lit.extend_from_slice(text);
     if !newline {
-        lit.push(b'\n');
+        // A sentinel keeps a final `\r` from pairing with the newline.
+        lit.extend_from_slice(b"\x01\n");
     }
     lit.extend_from_slice(DELIM);
     lit.push(b'\n');
@@ -857,7 +912,7 @@ fn unescape_heredoc(text: &[u8]) -> Option<Vec<u8>> {
     let first = stmts.body().iter().next()?;
     let mut v = first.as_x_string_node()?.unescaped().to_vec();
     if !newline {
-        v.pop();
+        v.truncate(v.len().checked_sub(2)?);
     }
     Some(v)
 }
@@ -872,8 +927,13 @@ fn dedent_level(src: &[u8], begin: usize, end: usize) -> Option<usize> {
     for line in src[begin..end].split_inclusive(|b| *b == b'\n') {
         let measured = !continued;
         let mut text = line.strip_suffix(b"\n").unwrap_or(line);
-        continued = line.ends_with(b"\n")
-            && text.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
+        // Parser sees `\r\n` as `\n`.
+        let eol = match text.strip_suffix(b"\r") {
+            Some(t) if line.ends_with(b"\n") => t,
+            _ => text,
+        };
+        continued =
+            line.ends_with(b"\n") && eol.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
         while let Some(t) = text.strip_suffix(b"\r") {
             text = t;
         }
