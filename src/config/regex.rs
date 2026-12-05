@@ -124,38 +124,108 @@ fn control(v: u8) -> u8 {
     v & 0x9f
 }
 
-/// A binary (`/n`, ASCII-8BIT) regexp's source with each escaped byte above
-/// 0x7F written as the private-use character `RAW_BYTE_BASE + byte`.
-/// Upstream matches a binary regexp only against binary or ASCII-only text
-/// (anything else raises). On ASCII-only text neither form can match, and
-/// private-use characters have no case folds, so under `/i` no byte comes to
-/// match ASCII (U+00DF would match `ss`), while ranges keep their order.
-pub fn binary_source(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
+/// The byte offsets of the backslashes that start escapes outside the
+/// comments of a regexp with these options: `(?#...)`, and `#` to the end of
+/// the line where extended mode is on (the options, `(?x)` or `(?x:...)`).
+/// An escape in a character class counts; a `#` there is literal.
+pub fn escapes_outside_comments(source: &str, options: i64) -> Vec<usize> {
+    let b = source.as_bytes();
+    let mut out = vec![];
+    // Extended mode of each open group, innermost last.
+    let mut stack = vec![options & 2 != 0];
+    let mut class_depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        let extended = *stack.last().unwrap_or(&false);
+        match b[i] {
+            b'\\' if i + 1 < b.len() => {
+                out.push(i);
+                i += 2;
+                continue;
+            }
+            b'[' => class_depth += 1,
+            b']' if class_depth > 0 => class_depth -= 1,
+            _ if class_depth > 0 => {}
+            b'#' if extended => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' if b[i + 1..].starts_with(b"?#") => {
+                // Onigmo ends a comment group at the first unescaped `)`.
+                i += 3;
+                while i < b.len() && b[i] != b')' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => match option_flags(&b[i + 1..]) {
+                // `(?x-i)`: changes the rest of the enclosing group, and its
+                // `)` closes nothing.
+                Some((on, b')', len)) => {
+                    if let Some(last) = stack.last_mut() {
+                        *last = on.unwrap_or(*last);
+                    }
+                    i += 1 + len;
+                }
+                Some((on, _, _)) => stack.push(on.unwrap_or(extended)),
+                None => stack.push(extended),
+            },
+            b')' if stack.len() > 1 => {
+                stack.pop();
+            }
+            _ => {}
         }
-        match high_byte_escape(&source[i + 1..]) {
-            Some((v, n)) => {
-                out.push_str(&format!(
-                    "\\x{{{:X}}}",
-                    crate::rstring::RAW_BYTE_BASE + v as u32
-                ));
-                for _ in 0..n {
-                    chars.next();
-                }
-            }
-            None => {
-                out.push('\\');
-                if let Some((_, e)) = chars.next() {
-                    out.push(e);
-                }
-            }
+        i += 1;
+    }
+    out
+}
+
+/// The extended-mode change of an option group (the text after its `(`,
+/// such as `?x-i:` or `?-x)`), the byte that ends its flags (`:` or `)`) and
+/// that byte's offset in `rest`, or `None` when the group is not an option
+/// group.
+fn option_flags(rest: &[u8]) -> Option<(Option<bool>, u8, usize)> {
+    let flags = rest.strip_prefix(b"?")?;
+    let mut on = None;
+    let mut negative = false;
+    for (k, &c) in flags.iter().enumerate() {
+        match c {
+            b'-' => negative = true,
+            b'x' => on = Some(!negative),
+            b'i' | b'm' => {}
+            b':' | b')' => return Some((on, c, k + 1)),
+            _ => return None,
         }
     }
+    None
+}
+
+/// A binary (`/n`, ASCII-8BIT) regexp's source (with these options) with
+/// each escaped byte above 0x7F outside a comment written as the private-use
+/// character `RAW_BYTE_BASE + byte`. Upstream matches a binary regexp only
+/// against binary or ASCII-only text (anything else raises). On ASCII-only
+/// text neither form can match, and private-use characters have no case
+/// folds, so under `/i` no byte comes to match ASCII (U+00DF would match
+/// `ss`), while ranges keep their order. Comments are copied as they are.
+pub fn binary_source(source: &str, options: i64) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut copied = 0;
+    for i in escapes_outside_comments(source, options) {
+        if i < copied {
+            // Part of an escape already translated (`\M-\n`).
+            continue;
+        }
+        if let Some((v, n)) = high_byte_escape(&source[i + 1..]) {
+            out.push_str(&source[copied..i]);
+            out.push_str(&format!(
+                "\\x{{{:X}}}",
+                crate::rstring::RAW_BYTE_BASE + v as u32
+            ));
+            copied = i + 1 + n;
+        }
+    }
+    out.push_str(&source[copied..]);
     out
 }
 

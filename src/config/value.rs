@@ -69,61 +69,12 @@ impl Regexp {
             })
     }
 
-    /// Whether `pred` holds for an escape (given the ASCII text after its
+    /// Whether `pred` holds for an escape (given the text after its
     /// backslash) outside the comments of a regexp.
     fn escape_outside_comments(source: &str, options: i64, pred: impl Fn(&str) -> bool) -> bool {
-        let b = source.as_bytes();
-        // Extended mode of each open group, innermost last.
-        let mut stack = vec![options & Self::EXTENDED != 0];
-        let mut class_depth = 0usize;
-        let mut i = 0;
-        while i < b.len() {
-            let extended = *stack.last().unwrap_or(&false);
-            match b[i] {
-                b'\\' if i + 1 < b.len() => {
-                    if pred(&source[i + 1..]) {
-                        return true;
-                    }
-                    i += 2;
-                    continue;
-                }
-                b'[' => class_depth += 1,
-                b']' if class_depth > 0 => class_depth -= 1,
-                _ if class_depth > 0 => {}
-                b'#' if extended => {
-                    while i < b.len() && b[i] != b'\n' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                b'(' if b[i + 1..].starts_with(b"?#") => {
-                    // Onigmo ends a comment group at the first unescaped `)`.
-                    i += 3;
-                    while i < b.len() && b[i] != b')' {
-                        i += if b[i] == b'\\' { 2 } else { 1 };
-                    }
-                }
-                b'(' => {
-                    let flags = option_flags(&b[i + 1..]);
-                    match flags {
-                        // `(?x-i)`: changes the rest of the enclosing group.
-                        Some((on, b')')) => {
-                            if let Some(last) = stack.last_mut() {
-                                *last = on.unwrap_or(*last);
-                            }
-                        }
-                        Some((on, _)) => stack.push(on.unwrap_or(extended)),
-                        None => stack.push(extended),
-                    }
-                }
-                b')' if stack.len() > 1 => {
-                    stack.pop();
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        false
+        super::regex::escapes_outside_comments(source, options)
+            .into_iter()
+            .any(|i| pred(&source[i + 1..]))
     }
 
     pub fn new(source: String, options: i64) -> Regexp {
@@ -168,33 +119,17 @@ impl Regexp {
         self.compiled
             .get_or_init(|| {
                 if self.binary() {
-                    super::regex::compile(&super::regex::binary_source(&self.source), self.options)
-                        .ok()
+                    super::regex::compile(
+                        &super::regex::binary_source(&self.source, self.options),
+                        self.options,
+                    )
+                    .ok()
                 } else {
                     super::regex::compile(&self.source, self.options).ok()
                 }
             })
             .as_ref()
     }
-}
-
-/// The extended-mode change of an option group (the text after its `(`,
-/// such as `?x-i:` or `?-x)`) and the byte that ends its flags (`:` or `)`),
-/// or `None` when the group is not an option group.
-fn option_flags(rest: &[u8]) -> Option<(Option<bool>, u8)> {
-    let rest = rest.strip_prefix(b"?")?;
-    let mut on = None;
-    let mut negative = false;
-    for &c in rest {
-        match c {
-            b'-' => negative = true,
-            b'x' => on = Some(!negative),
-            b'i' | b'm' => {}
-            b':' | b')' => return Some((on, c)),
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// Whether a `\u` escape (the text after `\u`) names a code point above U+007F.

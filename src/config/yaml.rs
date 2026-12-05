@@ -416,7 +416,7 @@ fn deserialize(value: &str, quoted: bool, tag: Option<&str>) -> Result<Value, Ya
             }
             let binary = options & Regexp::NOENCODING != 0 && options & Regexp::FIXEDENCODING != 0;
             let check = if binary {
-                super::regex::binary_source(&source)
+                super::regex::binary_source(&source, options)
             } else {
                 source.clone()
             };
