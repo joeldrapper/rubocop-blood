@@ -61,7 +61,14 @@ impl super::NativeCop for HashFetchChain {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        let mut v = Checker {
+            src: &file.source.raw,
+            source: Some(file.source),
+            ignored: HashSet::new(),
+            offenses: vec![],
+        };
+        v.visit(&file.parse.node());
+        v.offenses
     }
 }
 
@@ -69,6 +76,7 @@ impl super::ConfiguredCop for Configured {
 pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,
+        source: None,
         ignored: HashSet::new(),
         offenses: vec![],
     };
@@ -78,6 +86,8 @@ pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
 
 struct Checker<'s> {
     src: &'s [u8],
+    /// The file, for `Node#source` as Parser's buffer holds it (UTF-8, LF).
+    source: Option<&'s crate::source::SourceFile>,
     /// Selector starts of the ignored `fetch` calls (`ignore_node`).
     ignored: HashSet<usize>,
     offenses: Vec<Offense>,
@@ -170,26 +180,32 @@ impl Checker<'_> {
             return;
         }
         arguments.reverse();
-        let values: Vec<String> = arguments
-            .iter()
-            .map(|a| {
-                let l = a.location();
-                String::from_utf8_lossy(&self.src[l.start() as usize..l.end() as usize])
-                    .into_owned()
-            })
-            .collect();
-        let replacement = format!("dig({})", values.join(", "));
+        // `Node#source`: the buffer text (transcoded to UTF-8, CRLF as LF),
+        // which is also what the corrected file is written in.
+        let mut replacement = b"dig(".to_vec();
+        for (i, a) in arguments.iter().enumerate() {
+            if i > 0 {
+                replacement.extend_from_slice(b", ");
+            }
+            let (b, e) = (a.location().start() as usize, a.location().end() as usize);
+            match self.source {
+                Some(src) => src.buffer_bytes(b, e, &mut replacement),
+                None => replacement.extend_from_slice(&self.src[b..e]),
+            }
+        }
+        replacement.push(b')');
+        let shown = String::from_utf8_lossy(&replacement).into_owned();
         let end = super::util::send_range(node).1;
         self.offenses.push(super::util::offense(
             COP_NAME,
             Severity::Convention,
-            format!("Use `{replacement}` instead."),
+            format!("Use `{shown}` instead."),
             begin,
             end,
             Some(vec![Edit {
                 begin,
                 end,
-                replacement: replacement.into_bytes(),
+                replacement,
                 replacement_json: None,
             }]),
         ));
