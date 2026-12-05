@@ -24,7 +24,12 @@
 //!   collection is a `begin` (parentheses or `begin ... end`) and an
 //!   `ensure` whose body is a `begin` (no `rescue`). Those compare the two
 //!   children with `parser_sexp` (`slot_sexp`) and pass the void context on
-//!   when they are equal.
+//!   when they are equal. Where `parser_sexp` compares by source text (a
+//!   call with a literal block, an `if`, ...), the Prism node kinds and string
+//!   contents inside are compared too (`opaque_fingerprint`), so `foo { x }`
+//!   with `x` a method call differs from one with `x` a local. Such parts
+//!   that differ only in layout (`foo { v }` vs `foo {  v  }`) still compare
+//!   unequal, unlike upstream.
 //! * `inside_each_block`: the nearest enclosing Parser `any_block`, i.e. a
 //!   call with a literal block (its receiver and arguments included), a
 //!   lambda, or `super`/`zsuper` with a block, is an `each` call.
@@ -59,9 +64,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/Void";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Verified,
+    status: super::Status::Ported,
     native: Some(&Void),
-    notes: "0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` reproduced (for collection, ensure body)",
+    notes: "0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` (for collection, ensure body) reproduced except for blocks/`if`s etc. that are equal but laid out differently (`foo { v }` vs `foo {  v  }`)",
 };
 
 const BINARY: &[&[u8]] = &[
@@ -272,7 +277,92 @@ fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
         let list: Vec<Node<'_>> = b.statements().map_or(vec![], |s| s.body().iter().collect());
         return children_sexp(src, b"(kwbegin", &list);
     }
-    parser_sexp(src, n)
+    let mut out = parser_sexp(src, n);
+    let fp = opaque_fingerprint(src, n);
+    out.extend_from_slice(format!("#{}:", fp.len()).as_bytes());
+    out.extend(fp);
+    out
+}
+
+/// What `parser_sexp` leaves out of the parts it compares by source text (a
+/// call with a literal block, a node kind it has no case for): the Prism node
+/// kinds in them, which tell an `lvar` from a method call of the same name
+/// (`foo { x }` before and after `x = 1`), and their string contents, which
+/// hold heredoc bodies lying outside the source text. Equal source text gives
+/// equal kinds and contents unless the Parser nodes differ.
+fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
+    struct Fp<'s> {
+        src: &'s [u8],
+        depth: usize,
+        opaque_at: Option<usize>,
+        out: Vec<u8>,
+    }
+    impl Fp<'_> {
+        fn enter(&mut self, node: &Node<'_>) {
+            self.depth += 1;
+            if self.opaque_at.is_none() && is_opaque(self.src, node) {
+                self.opaque_at = Some(self.depth);
+            }
+            if self.opaque_at.is_none() {
+                return;
+            }
+            let kind = format!("{:?};", std::mem::discriminant(node));
+            self.out.extend_from_slice(kind.as_bytes());
+            let content = if let Some(s) = node.as_string_node() {
+                Some(s.unescaped().to_vec())
+            } else {
+                node.as_x_string_node().map(|s| s.unescaped().to_vec())
+            };
+            if let Some(c) = content {
+                self.out
+                    .extend_from_slice(format!("{}:", c.len()).as_bytes());
+                self.out.extend(c);
+            }
+        }
+        fn leave(&mut self) {
+            if self.opaque_at == Some(self.depth) {
+                self.opaque_at = None;
+            }
+            self.depth -= 1;
+        }
+    }
+    impl<'pr> Visit<'pr> for Fp<'_> {
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            self.enter(&node);
+        }
+        fn visit_branch_node_leave(&mut self) {
+            self.leave();
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            self.enter(&node);
+        }
+        fn visit_leaf_node_leave(&mut self) {
+            self.leave();
+        }
+    }
+    let mut f = Fp {
+        src,
+        depth: 0,
+        opaque_at: None,
+        out: vec![],
+    };
+    f.visit(n);
+    f.out
+}
+
+/// Whether `parser_sexp` compares `n` by its source text.
+fn is_opaque(src: &[u8], n: &Node<'_>) -> bool {
+    if matches!(
+        n,
+        Node::StatementsNode { .. }
+            | Node::ArgumentsNode { .. }
+            | Node::EmbeddedStatementsNode { .. }
+            | Node::EmbeddedVariableNode { .. }
+    ) {
+        return false;
+    }
+    let s = parser_sexp(src, n);
+    s.starts_with(b"(?") || s.starts_with(b"(block?")
 }
 
 fn children_sexp(src: &[u8], tag: &[u8], list: &[Node<'_>]) -> Vec<u8> {
