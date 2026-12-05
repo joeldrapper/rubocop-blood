@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 12 | 0 | 97 | 285 | 394 |
-| pending | 11 | 0 | 43 | 109 | 163 |
+| true | 12 | 0 | 96 | 286 | 394 |
+| pending | 11 | 0 | 42 | 110 | 163 |
 | false | 4 | 0 | 9 | 43 | 56 |
 
 ## All cops
@@ -180,7 +180,7 @@ Default-enabled first, then by cost.
 | Style/AndOr | true | unsafe | 384 | 0.07% | verified | both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle always on default repos, edge cases under Parser and Prism engines; autocorrect native (-a/-A on rails/mastodon/discourse, -A on spec corpus) |
 | Style/BisectedAttrAccessor | true | safe | 381 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (default + src), adversarial body shapes; no options; corrects natively in `after_class` (tied to no offense) |
 | Style/EachWithObject | true | safe | 378 | 0.07% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses and -a/-A corrections) |
-| Style/Lambda | true | safe | 373 | 0.07% | ported | 0 diffs (offenses, -a, -A) on the repo corpus and the spec corpus |
+| Style/Lambda | true | safe | 373 | 0.07% | verified | 0 diffs (offenses, -a, -A) on repos, full spec suite and mini spec corpus; all 3 EnforcedStyles, SpaceInsideParens space/compact/no_space x SpaceInLambdaLiteral both styles (and disabled), Ruby 2.6/2.7/3.4, parser_prism/parser_whitequark, edge files; fixed `in -> {} if guard` and whitequark `- 1` default-value folding |
 | Style/Proc | true | safe | 373 | 0.07% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/OptionalArguments | true |  | 372 | 0.07% | verified | 0 diffs: spec corpus, 5 repos own + default config, edge files + sinatra/rails at TargetRubyVersion 2.7/3.2/3.3/3.4 (Parser and Prism engines: rest, mlhs, kwargs, `...`, endless and singleton defs, nested defs, blocks/lambdas, heredocs, CRLF, BOM, Latin-1, multibyte, tabs, __END__, directives); no options; no corrector upstream |
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (kwbegin nesting/rescue/ensure, lone paren body, private_class_method names and nil/true/false error, blocks, nested classes); no options, no autocorrect |
@@ -504,7 +504,7 @@ Default-enabled first, then by cost.
 | Style/EnvHome | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, full rubocop spec suite (4 offenses), Safe/SafeAutoCorrect true and TargetRubyVersion 2.7/3.4 variants, edge cases (`&.` skipped, `::ENV`/`Foo::ENV`, fetch with nil/default/block-pass/splat/kwargs/3 args, literal/numbered/`it` blocks, escaped and adjacent strings, heredoc, `Index*WriteNode` sends like `ENV['HOME'] ||= x`, CRLF, ISO-8859-1, Shift_JIS) |
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections (no config options): spec corpus, 11 corpus dirs (19 offenses), default repos, rubocop spec suite (17), mini corpus, edge cases (csend/`&.===`, numblock/itblock, heredocs, escaped delimiters, quotes/backslashes, quantified anchors, alternation, flags, interpolation, multiline, value-used vs condition contexts, parenthesized replacements, CRLF, ISO-8859-1, Shift_JIS, Ruby 2.7/3.4); regexp_parser's tokenization of `\A literal \z` reproduced |
 | Style/FetchEnvVar | pending | safe | 0 | 0.00% | ported |  |
-| Style/FileEmpty | pending | unsafe | 0 | 0.00% | ported |  |
+| Style/FileEmpty | pending | unsafe | 0 | 0.00% | verified | copdiff specs+default+src 17/17, difftest repos/specs (15) and -a/-A repos+minicorpus (30) 0 diffs; edge file (`&.`, blocks/numblock/itblock, `- 0`/`0x0`, `%()`/`\`-newline/`\u{}` empty strings, `...`/anonymous args, CRLF, multibyte, iso-8859-1 -A) at 2.3/2.7/3.3 prism/3.4 prism+whitequark, Safe/SafeAutoCorrect true; fixed: Prism translation makes `"\<nl>"` a dstr |
 | Style/FileNull | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A with native_autocorrect true (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.4, csend, ::File, %q/%Q/%w/%W/%i/%I, heredocs, dstr/dsym/regexp/xstr text, escapes, hash/array/rescue/pattern parents, `_1`/`it`, directives, CRLF, `# encoding: binary`/euc-jp, invalid-escape strings, root-only str, __FILE__ |
 | Style/FileOpen | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial (Parser parents for `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); no autocorrect upstream |
 | Style/FileRead | pending | safe | 0 | 0.00% | verified | no options; zero diffs: spec corpus, default + src copdiff, repos, rubocop spec suite; edge set (&., numblock/itblock, heredoc/escaped modes, op-assign, CRLF, ISO-8859-1/Shift_JIS); native autocorrect a/A 0 diffs (repos + mini corpus) |
