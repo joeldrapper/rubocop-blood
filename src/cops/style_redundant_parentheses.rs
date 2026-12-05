@@ -3105,6 +3105,7 @@ mod tests {
     const P34: Parser = Parser {
         version: ruby_prism::Version::CRuby3_4,
         whitequark: false,
+        target: 3.4,
     };
 
     fn same(a: &str, b: &str) -> bool {
