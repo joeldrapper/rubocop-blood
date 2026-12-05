@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 27 | 0 | 186 | 181 | 394 |
+| true | 26 | 0 | 187 | 181 | 394 |
 | pending | 27 | 0 | 65 | 71 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -332,7 +332,7 @@ Default-enabled first, then by cost.
             edge-case files; regexp_parser emulation fuzzed against regexp_parser 
             2.13.4 (3.4M generated regexps, all 6.5k corpus regexps). No options. |
 | Style/SpecialGlobalVars | true | unsafe | 150 | 0.03% | ported | zero diffs: spec corpus (all three styles, RequireEnglish on and off) and real-world corpus |
-| Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | bridge |  |
+| Layout/EmptyLinesAroundModuleBody | true | safe | 148 | 0.03% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/RescueStandardError | true | safe | 145 | 0.03% | ported | zero diffs: spec corpus (both styles), real-world corpus, both styles and Preview on corpus copies and adversarial inputs |
 | Style/RedundantConditional | true | safe | 144 | 0.03% | ported | zero diffs: spec corpus, real-world corpus (default and own config), 
             IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses) |
