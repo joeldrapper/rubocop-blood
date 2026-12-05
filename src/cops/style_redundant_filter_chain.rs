@@ -39,9 +39,9 @@ use ruby_prism::{CallNode, Visit};
 pub const COP_NAME: &str = "Style/RedundantFilterChain";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantFilterChain),
-    notes: "0 diffs incl. -a/-A corrections: spec corpus, default/src repos, ActiveSupportExtensionsEnabled, edge cases (block-pass, anonymous &, numblock/itblock, csend, parenthesized receiver, super). No options.",
+    notes: "Verified vs 1.92.3: 0 diffs copdiff (spec+default/src, 34 offenses), difftest repos+rubocop specs (32), -a/-A repos+minicorpus (64); ActiveSupportExtensionsEnabled false/true x Ruby 2.7/3.3/3.4 x parser_whitequark/parser_prism, Enabled-only .rubocop.yml w/o --only; edges: &., block-pass/anon &, numblock/itblock, heredoc, CRLF, multibyte, comments in chain. Upstream quirk kept: select(&b).any?() -> any?(&b)().",
 };
 
 pub struct RedundantFilterChain;
