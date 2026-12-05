@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 189 | 156 | 394 |
-| pending | 73 | 0 | 44 | 46 | 163 |
-| false | 17 | 0 | 18 | 21 | 56 |
+| pending | 72 | 0 | 45 | 46 | 163 |
+| false | 16 | 0 | 18 | 22 | 56 |
 
 ## All cops
 
@@ -802,7 +802,7 @@ Default-enabled first, then by cost.
 | Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | bridge |  |
 | Style/SelectByKind | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/SelectByRange | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/SendWithLiteralMethodName | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, real-world corpus, AllowSend true/false/absent; string reserved words are reported (upstream quirk). |
 | Style/SingleLineDoEndBlock | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 5 repos (default + src), InspectBlocks/LineLength/tab-width scratch configs and repos with InspectBlocks; autocorrect -a/-A (repos + rubocop spec mini corpus); single_line? is do/end on one line (a chained block spanning lines counts) |
 | Style/StringChars | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus, -a/-A. No options. |
@@ -880,7 +880,7 @@ Default-enabled first, then by cost.
 | Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | bridge |  |
 | Style/MissingElse | false | safe | 0 | 0.00% | ported | reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; 
             a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
-| Style/MultilineMethodSignature | false | safe | 0 | 0.00% | bridge |  |
+| Style/MultilineMethodSignature | false | safe | 0 | 0.00% | verified | Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending). |
 | Style/OptionHash | false |  | 0 | 0.00% | bridge |  |
 | Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`) |
 | Style/RequireOrder | false | unsafe | 0 | 0.00% | bridge |  |
