@@ -505,14 +505,21 @@ fn heredoc_children(src: &[u8], opening: &[u8], parts: &[Part<'_>]) -> (Vec<Chil
 }
 
 /// A `<<~` heredoc `str` value as the Parser gem's lexer builds it:
-/// escapes decoded, but a line continuation kept as `\\\n`.
+/// escapes decoded, but a line continuation kept as `\\\n`. The Parser
+/// gem's buffer turns CRLF into LF before lexing.
 fn parser_heredoc_value(raw: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(raw.len());
     let mut j = 0;
     while j < raw.len() {
-        if raw[j] == b'\\' && raw.get(j + 1) == Some(&b'\n') {
+        if raw[j..].starts_with(b"\r\n") {
+            v.push(b'\n');
+            j += 2;
+        } else if raw[j] == b'\\' && raw.get(j + 1) == Some(&b'\n') {
             v.extend_from_slice(b"\\\n");
             j += 2;
+        } else if raw[j..].starts_with(b"\\\r\n") {
+            v.extend_from_slice(b"\\\n");
+            j += 3;
         } else if raw[j] == b'\\' {
             j += decode_escape(raw, j, &mut v);
         } else {
@@ -678,9 +685,22 @@ fn parser_dedent(string: &[u8], level: usize, at_line_begin: bool) -> Vec<u8> {
     lines.concat()
 }
 
-/// Whether `content` is one or more line continuations and nothing else.
-fn only_continuations(content: &[u8]) -> bool {
-    !content.is_empty() && content.chunks(2).all(|c| c == b"\\\n")
+/// Whether `content` is one or more line continuations (`\\` LF, or
+/// `\\` CRLF, which the Parser gem's buffer reads as LF) and nothing else.
+fn only_continuations(mut content: &[u8]) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    while !content.is_empty() {
+        if content.starts_with(b"\\\n") {
+            content = &content[2..];
+        } else if content.starts_with(b"\\\r\n") {
+            content = &content[3..];
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_heredoc(opening: Option<&Location<'_>>) -> bool {
@@ -855,7 +875,11 @@ impl<'s> Collector<'s> {
                 }
             }
             if b == b'\\' {
-                i += 2;
+                i += if src[i + 1..].starts_with(b"\r\n") {
+                    3
+                } else {
+                    2
+                };
                 continue;
             }
             i += 1;

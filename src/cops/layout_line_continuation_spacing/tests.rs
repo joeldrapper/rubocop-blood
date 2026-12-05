@@ -165,6 +165,15 @@ fn parser_gem_dedents_decoded_escapes_in_squiggly_xstr() {
 }
 
 #[test]
+fn parser_gem_reads_crlf_continuations_as_lf() {
+    // The Parser gem's buffer turns CRLF into LF, so the regexp holds only
+    // continuations and has no `str` child.
+    let src = b"/\\\r\n\\\n/\n";
+    assert_eq!(run_with(src, "space", "2.7").0, [(2, 1, 1)]);
+    assert_eq!(run(src, "space").0, [(2, 1, 1)]);
+}
+
+#[test]
 fn stops_at_the_last_token_line() {
     let src = b"a = 1 +\\\n  2\n__END__\nfoo\\\n";
     assert_eq!(run(src, "space").0, [(1, 8, 1)]);
