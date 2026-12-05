@@ -292,9 +292,17 @@ fn inspection_loop(
             None => None,
         };
         if let Some(start) = start {
+            // Upstream's iteration lists its offenses cop by cop, in the
+            // Commissioner's (team) order, where a pass's are sorted by
+            // position; an opted-in standby cop comes after the team.
+            let team = |name: &str| plan.enabled.iter().position(|n| n == name);
             let cops: Vec<Vec<String>> = by_iteration
                 .iter()
-                .map(|it| it.iter().map(|o| o.cop_name.clone()).collect())
+                .map(|it| {
+                    let mut names: Vec<String> = it.iter().map(|o| o.cop_name.clone()).collect();
+                    names.sort_by_key(|n| team(n).unwrap_or(usize::MAX));
+                    names
+                })
                 .collect();
             let pstr = current.path.to_string_lossy();
             out.infinite = Some(correct::infinite_loop_message(&pstr, &cops, start));
@@ -842,6 +850,10 @@ fn run_native(
         .filter_map(|n| JOINING_COPS.iter().find(|j| **j == *n).copied())
         .filter(|n| runs(n) && plan.native(n).is_some())
         .collect();
+    // The errors each cop raised before its walk (whether in the force),
+    // and those of its walk, in team order.
+    let mut before_walk = vec![];
+    let mut walks = vec![];
     for &name in names {
         if !runs(name) {
             continue;
@@ -907,37 +919,25 @@ fn run_native(
                 clobbers.push(fctx.source.line_index().line_col(c.visited_at));
             }
         }
-        // Upstream's Commissioner reports a cop's errors as its visit meets
-        // them, so a `ClobberingError` and an error the cop raised come out
-        // in the order of their nodes. Both lists are in visit order; merge
-        // them by position (an error with no node, from the end of the
-        // investigation, goes last).
+        // A `ClobberingError` and an error the cop raised in its walk come
+        // out in the order of their nodes. Both lists are in visit order;
+        // merge them by position. An error with no node was raised before
+        // the walk (see `report_raised`).
         clobbers.sort();
-        let pstr = path_str(path);
         let mut clobbers = clobbers.into_iter().peekable();
+        let mut walk = vec![];
         for e in fctx.errors.take() {
-            let at = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize));
-            while let Some(&c) = clobbers.peek()
-                && at.is_none_or(|a| c < a)
-            {
-                clobbers.next();
-                clobbered(ctx, rep, name, &pstr, Some(c));
+            let Some(at) = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize)) else {
+                before_walk.push((JOINING_COPS.contains(&name), Raised::Error(e)));
+                continue;
+            };
+            while let Some(c) = clobbers.next_if(|&c| c < at) {
+                walk.push((c, Raised::Clobber(name)));
             }
-            report_cop_error(
-                ctx,
-                rep,
-                e.cop,
-                &pstr,
-                e.line,
-                e.column,
-                &e.class,
-                &e.message,
-                &[],
-            );
+            walk.push((at, Raised::Error(e)));
         }
-        for c in clobbers {
-            clobbered(ctx, rep, name, &pstr, Some(c));
-        }
+        walk.extend(clobbers.map(|c| (c, Raised::Clobber(name))));
+        walks.push(walk);
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
                 order: order.get(name).copied().unwrap_or(usize::MAX),
@@ -946,6 +946,65 @@ fn run_native(
                 incompatible: correct::incompatible_with(name),
             });
         }
+    }
+    report_raised(ctx, rep, &path_str(path), before_walk, walks);
+}
+
+/// An error a native cop's investigation raised.
+enum Raised<'a> {
+    Error(crate::cops::CopError),
+    /// A `ClobberingError` of this cop's corrections.
+    Clobber(&'a str),
+}
+
+/// Reports a group's errors in the order upstream's `Commissioner`
+/// collects them (`Team#process_errors` prints them after the
+/// investigation): first those of `on_new_investigation`, then the force's
+/// (`VariableForce` stops at its first, a joining cop's, so these are the
+/// errors without a node of the cops that join it), then the walk's, where
+/// cops take turns at each node, in team order. A node is placed by where
+/// it starts, which is where the error is reported: each cop's own errors
+/// stay in its visit order. (No native cop raises in
+/// `on_investigation_end`.)
+fn report_raised(
+    ctx: &RunCtx,
+    rep: &mut FileReport,
+    pstr: &str,
+    mut before_walk: Vec<(bool, Raised<'_>)>,
+    walks: Vec<Vec<((usize, usize), Raised<'_>)>>,
+) {
+    let report = |rep: &mut FileReport, r: Raised<'_>, at: Option<(usize, usize)>| match r {
+        Raised::Error(e) => report_cop_error(
+            ctx,
+            rep,
+            e.cop,
+            pstr,
+            e.line,
+            e.column,
+            &e.class,
+            &e.message,
+            &[],
+        ),
+        Raised::Clobber(cop) => clobbered(ctx, rep, cop, pstr, at),
+    };
+    before_walk.sort_by_key(|(force, _)| *force);
+    for (_, r) in before_walk {
+        report(rep, r, None);
+    }
+    let mut walks: Vec<_> = walks
+        .into_iter()
+        .map(|w| w.into_iter().peekable())
+        .collect();
+    loop {
+        // The earliest node; of cops at the same one, the first in the team.
+        let next = walks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, w)| w.peek().map(|(at, _)| (*at, i)))
+            .min();
+        let Some((at, i)) = next else { break };
+        let (_, r) = walks[i].next().unwrap();
+        report(rep, r, Some(at));
     }
 }
 
