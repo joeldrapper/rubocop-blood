@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 146 | 229 | 394 |
+| true | 19 | 0 | 144 | 231 | 394 |
 | pending | 21 | 0 | 65 | 77 | 163 |
-| false | 8 | 0 | 15 | 33 | 56 |
+| false | 8 | 0 | 14 | 34 | 56 |
 
 ## All cops
 
@@ -291,7 +291,7 @@ Default-enabled first, then by cost.
 | Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Ruby 2.7/3.4, parser_prism, CRLF, multibyte, comments, nested ternaries, every parent kind, disable directives, Safe: false) |
 | Style/NestedTernaryOperator | true | safe | 82 | 0.02% | verified | no options; 0 diffs: spec corpus (16), stress file (34), real repos src+default (656), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; only the first enabled offense per outer ternary corrects (`ignore_node` in the corrector block), as upstream |
 | Lint/ScriptPermission | true | safe | 82 | 0.02% | verified | Verified: spec corpus, 5 real repos (own and default config), CRLF/BOM/lone-CR shebangs, symlinks, owner/group/other bits as root and non-root. No options. Autocorrect (chmod +x) is native. |
-| Style/ModuleFunction | true | unsafe | 82 | 0.02% | ported | zero diffs: spec corpus, real-world corpus (all three styles), adversarial inputs, autocorrect -a/-A |
+| Style/ModuleFunction | true | unsafe | 82 | 0.02% | verified | verified 0 diffs: spec corpus, 5 default repos, all 3 EnforcedStyles + TargetRubyVersion 2.7/3.4 + Preview on 4 repos, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., _1/it); autocorrect -a/-A on spec+rails/mastodon/sinatra+edge in every style |
 | Style/MixinUsage | true |  | 77 | 0.01% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (scope through begin/kwbegin/if/unless/elsif/ternary/def, rescue/ensure, defs, param defaults, blocks, interpolation, block-pass, non-ASCII constants, CRLF, endless def); no options |
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | verified | AllowedMethods, InferNonNilReceiver on/off, AdditionalNilMethods, Ruby 3.4 `it`, -a/-A |
 | Style/BlockComments | true | safe | 71 | 0.01% | verified | zero diffs: spec corpus, 5 repos (default + src), -a/-A difftest; EOF/CR/CRLF/multibyte edge cases and their upstream errors under both parser engines |
@@ -336,7 +336,7 @@ Default-enabled first, then by cost.
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own+default config, edge cases (lambda/-> forms, &., def/defs, nested ensure, numblock/itblock, CRLF, heredoc, multibyte) at Ruby 2.7 and 3.4; no options, no autocorrect |
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser exception equality via util::ParserEq |
-| Style/MultilineMemoization | true | safe | 23 | 0.00% | ported | zero diffs incl. edits: spec corpus (both styles, IndentationWidth) and real-world corpus |
+| Style/MultilineMemoization | true | safe | 23 | 0.00% | verified | verified 0 diffs: spec corpus, 5 default repos, braces/IndentationWidth 1,4/Layout Width 3 variants, -a/-A acdiff, edge files (CRLF, BOM, multibyte, tabs, heredocs, &., nested) |
 | Lint/RescueException | true |  | 23 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs, default repos at Ruby 3.4 (parser_prism), resbody-range stress (`;`/`then`/empty bodies/CRLF, Ruby 2.7 and 3.4) |
 | Lint/SuppressedException | true |  | 22 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge |
 | Layout/SpaceAfterNot | true | safe | 21 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (5 offenses), 5 default repos (22), config variants (AutoCorrect/Severity), edge cases (42: not, foo.!, &., ~, newline/comment gap, CRLF, BOM, multibyte, heredoc) |
@@ -616,7 +616,7 @@ Default-enabled first, then by cost.
 | Style/IpAddresses | false |  | 0 | 0.00% | verified | zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
 | Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | verified | no options; zero diffs: spec corpus, real-world corpus (default and own configs) and edge cases (op-assign, masgn targets, lambdas, super, &.) |
-| Style/MissingElse | false | safe | 0 | 0.00% | ported | reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
+| Style/MissingElse | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos, EnforcedStyle if/case/both and Style/EmptyElse empty/nil, UnlessElse/GuardClause off/pending, Preview, Ruby 2.7/3.4 variants, -a/-A acdiff and edge files (CRLF, BOM, elsif `then`/`;`); other ParserEngines bridge |
 | Style/MultilineMethodSignature | false | safe | 0 | 0.00% | verified | Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending). |
 | Style/OptionHash | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos default config, SuspiciousParamNames/Allowlist variants (lists, strings, nil, non-string items, Ruby 2.7/3.3/3.4), edge files; no autocorrect |
 | Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`) |
