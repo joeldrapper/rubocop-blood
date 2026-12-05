@@ -287,7 +287,8 @@ fn inspection_loop(
         if let Some(last) = by_iteration.last_mut() {
             last.retain(Offense::is_corrected);
         }
-        let p = pass(ctx, plan, path, &current, rep, with_redundant)?;
+        let prior: Vec<&Offense> = by_iteration.iter().flatten().collect();
+        let p = pass(ctx, plan, path, &current, rep, with_redundant, &prior)?;
         by_iteration.push(p.offenses);
         match p.corrector {
             Some(c) => {
@@ -378,7 +379,17 @@ fn apply_effects(ctx: &RunCtx, path: &Path, offenses: &mut Vec<Offense>, rep: &m
         Some(Effect::ChmodPlusX) => match chmod_plus_x(path) {
             Ok(()) => true,
             Err((class, message)) => {
-                report_cop_error(ctx, rep, &o.cop_name, &pstr, None, None, &class, &message, &[]);
+                report_cop_error(
+                    ctx,
+                    rep,
+                    &o.cop_name,
+                    &pstr,
+                    None,
+                    None,
+                    &class,
+                    &message,
+                    &[],
+                );
                 false
             }
         },
@@ -400,7 +411,10 @@ fn chmod_plus_x(path: &Path) -> Result<(), (String, String)> {
         };
         let what = e.to_string();
         let what = what.split(" (os error").next().unwrap_or(&what).to_string();
-        (class.to_string(), format!("{what} @ apply2files - {}", path.display()))
+        (
+            class.to_string(),
+            format!("{what} @ apply2files - {}", path.display()),
+        )
     };
     let mode = std::fs::metadata(path).map_err(fail)?.permissions().mode() & 0o7777;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o111)).map_err(fail)
@@ -878,6 +892,7 @@ fn pass(
     src: &Arc<SourceFile>,
     rep: &mut FileReport,
     with_redundant: bool,
+    prior: &[&Offense],
 ) -> Option<PassOut> {
     let config = &plan.config;
     let ac = plan.autocorrect;
@@ -1250,20 +1265,26 @@ fn pass(
             ignore_disable_comments: ctx.ignore_disable_comments,
         };
         if directives::redundant_check_runs(cc, &dcfg, &ropts, valid) {
+            // `offenses_to_check`: `offenses_by_iteration.flatten.uniq`
+            // without the corrected ones. The earlier passes left only their
+            // corrected offenses, and `uniq` drops an offense of this pass
+            // equal to one of those (`Offense#==`: an offense a `# rubocop:todo`
+            // now disables, say), so this pass's are checked without them.
+            let prior_ids: HashSet<_> = prior.iter().map(|o| identity(o, src)).collect();
             let moved: Vec<Offense>;
-            let seen = match &line_map {
-                Some(_) => {
-                    moved = offenses
-                        .iter()
-                        .map(|o| {
-                            let mut o = o.clone();
-                            (o.begin, o.end) = (to_dir(o.begin), to_dir(o.end));
-                            o
-                        })
-                        .collect();
-                    &moved
-                }
-                None => &offenses,
+            let seen = if line_map.is_some() || !prior_ids.is_empty() {
+                moved = offenses
+                    .iter()
+                    .filter(|o| prior_ids.is_empty() || !prior_ids.contains(&identity(o, src)))
+                    .map(|o| {
+                        let mut o = o.clone();
+                        (o.begin, o.end) = (to_dir(o.begin), to_dir(o.end));
+                        o
+                    })
+                    .collect();
+                &moved
+            } else {
+                &offenses
             };
             let res =
                 directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
@@ -1271,8 +1292,22 @@ fn pass(
             let corrects =
                 ac.is_some_and(|m| correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode));
             let mut rc = Corrector::new(src.raw.len());
+            // `--disable-uncorrectable`: `Base#attempt_correction` without a
+            // correction, and `skipped_unsafe_correction_with_disable_uncorrectable?`.
+            let todo_for_uncorrectable = ac.is_some_and(|m| m.disable_uncorrectable) && corrects;
+            let todo_for_unsafe = ac.is_some_and(|m| m.disable_uncorrectable && m.safe)
+                && !corrects
+                && !correct::safe_autocorrect(&cop_config);
+            let mut todo_lines: HashSet<usize> = HashSet::new();
+            let mut todo_parse = None;
+            let mut raised = false;
             for d in res.offenses {
                 let mut o = d.offense;
+                let (dir_begin, dir_end) = (o.begin, o.end);
+                // Upstream reports the edits of a preprocessed file's offense
+                // where they are in its Ruby (`Offense#corrections` is not
+                // moved by `range_for_original`); they apply to the file itself.
+                let dir_edits = line_map.as_ref().map(|_| o.edits.clone());
                 if let Some(m) = &line_map {
                     (o.begin, o.end) = (m.to_raw(o.begin), m.to_raw(o.end));
                     for e in &mut o.edits {
@@ -1289,17 +1324,72 @@ fn pass(
                 if o.disabled {
                     o.edits.clear();
                 }
+                let mut todo = todo_for_unsafe && !o.disabled;
                 if corrects && !o.disabled {
                     o.correctable = false;
                     if let Some(oc) = offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
                     {
                         if rc.merge(&oc).is_err() {
-                            clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr, None);
-                            continue;
+                            // A `ClobberingError` from `add_offense` ends the
+                            // cop's `on_new_investigation`.
+                            raised = true;
+                            break;
                         }
                         o.correctable = true;
                         o.corrected = true;
+                    } else {
+                        todo = todo_for_uncorrectable;
                     }
+                }
+                if todo {
+                    // `disable_uncorrectable(range)`: one comment per line.
+                    let line = dir_src[..dir_begin].iter().filter(|&&c| c == b'\n').count();
+                    if todo_lines.insert(line) {
+                        let parse = todo_parse.get_or_insert_with(|| ruby_prism::parse(dir_src));
+                        let max = max_line_length(config);
+                        let Ok(t) = super::todo::disable_offense(
+                            dir_src,
+                            parse,
+                            dir_begin,
+                            dir_end,
+                            REDUNDANT_DIRECTIVE_COP,
+                            max,
+                        ) else {
+                            raised = true;
+                            break;
+                        };
+                        let to_raw = |p: usize| line_map.as_ref().map_or(p, |m| m.to_raw(p));
+                        let mut tc = Corrector::new(src.raw.len());
+                        let ok = match t {
+                            super::todo::Todo::Eol { at, text } => {
+                                tc.insert_after(to_raw(at), to_raw(at), text).is_ok()
+                            }
+                            super::todo::Todo::Wrap {
+                                begin,
+                                end,
+                                before,
+                                after,
+                            } => tc.wrap(to_raw(begin), to_raw(end), before, after).is_ok(),
+                        };
+                        if !ok {
+                            raised = true;
+                            break;
+                        }
+                        if rc.merge(&tc).is_err() {
+                            // A `ClobberingError` from `add_offense` ends the
+                            // cop's `on_new_investigation`.
+                            raised = true;
+                            break;
+                        }
+                    }
+                    o.correctable = true;
+                    o.corrected = true;
+                    o.corrected_with_todo = true;
+                }
+                if let Some(edits) = dir_edits
+                    && !o.edits.is_empty()
+                {
+                    o.edits = edits;
                 }
                 o.message = Annotator {
                     config,
@@ -1310,7 +1400,7 @@ fn pass(
                 .annotate(&o.message);
                 redundant.push(o);
             }
-            if res.error.is_some() {
+            if raised || res.error.is_some() {
                 let msg = format!(
                     "An error occurred while {REDUNDANT_DIRECTIVE_COP} cop was inspecting {pstr}."
                 );
@@ -1333,6 +1423,20 @@ fn pass(
         redundant,
         redundant_corrector,
     })
+}
+
+/// `AutocorrectLogic#max_line_length`: `Layout/LineLength`'s `Max` (120
+/// when unset), when the cop is enabled.
+fn max_line_length(config: &crate::config::Config) -> Option<f64> {
+    use crate::config::Value;
+    if !config.cop_enabled_in_config("Layout/LineLength") {
+        return None;
+    }
+    match config.for_cop_owned("Layout/LineLength").get("Max") {
+        Some(Value::Int(i)) => Some(*i as f64),
+        Some(Value::Float(f)) => Some(*f),
+        _ => Some(120.0),
+    }
 }
 
 /// `Offense#<=>`: line, column, cop name, message, severity.
