@@ -59,7 +59,7 @@ const REDEFINABLE_OPERATORS: [&str; 28] = [
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&SymbolArray),
-    notes: "zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, brackets/percent x Ruby 2.7/3.4 x PreferredDelimiters variants on rails/mastodon/discourse, adversarial inputs (CRLF, Shift_JIS, Latin-1, binary, C and UTF-8 locales, Markdown); non-integer MinSize, unknown styles and bad PreferredDelimiters go to the bridge",
+    notes: "0 diffs: spec corpus (copdiff), 10 corpus variants (copdiff + difftest), -a/-A difftests on 10 corpus variants and the spec mini corpus; fixtures (offenses + -a/-A) for EnforcedStyle percent/brackets x MinSize 0/2/3, Preview (brackets), TargetRubyVersion 2.6/3.4, PreferredDelimiters %i/%I, default and 1-char pairs, bad configs (MinSize x/2.5, unknown style, bad/nil PreferredDelimiters); shapes: ambiguous block contexts (send/csend/receiver array), comments, disable directives, multi-line, CRLF, heredocs, _1/it, dsym/%I interpolation and #@ivar, escaped spaces/brackets, operator and gvar symbols, quotes, Latin-1, Shift_JIS, binary. One runner-level diff: brackets style on an `encoding: binary` file with a non-ASCII %i element puts raw bytes in the message and every upstream formatter crashes (exit 2); native prints it with U+FFFD (Offense::message is a String). Corrected files match. Stays Ported until the binary-encoding message follow-up lands (decided 2026-12-05).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -412,12 +412,13 @@ impl Checker<'_> {
             return;
         }
         let bracketed = self.build_bracketed_array(node, elems);
-        let message = format!(
-            "Use {} for an array of symbols.",
-            percent_array::preferred_array_code(&bracketed)
-        );
+        let (prefer, state) = percent_array::preferred_array_code(&bracketed, self.enc);
+        let message = format!("Use {prefer} for an array of symbols.");
         let (begin, end) = range(&node.as_node());
         self.add(begin, end, message, bracketed);
+        if let Some(o) = self.offenses.last_mut() {
+            o.message_state = state;
+        }
     }
 
     /// `SymbolArray#build_bracketed_array`.
@@ -737,13 +738,21 @@ pub mod percent_array {
         comment_lines.get(i).is_some_and(|&l| l < last_line)
     }
 
-    /// The `%<prefer>s` of `build_message_for_bracketed_array`.
-    pub fn preferred_array_code(code: &[u8]) -> String {
+    /// The `%<prefer>s` of `build_message_for_bracketed_array`, and the
+    /// state of the message `format` makes with it: a binary source's
+    /// code is a binary string.
+    pub fn preferred_array_code(
+        code: &[u8],
+        enc: ValueEnc,
+    ) -> (String, Option<crate::rstring::State>) {
         if code.contains(&b'\n') {
-            "an array literal `[...]`".to_string()
-        } else {
-            format!("`{}`", String::from_utf8_lossy(code))
+            return ("an array literal `[...]`".to_string(), None);
         }
+        let q = crate::source::Quote::of_bytes(code, enc == ValueEnc::Binary);
+        (
+            format!("`{}`", q.text),
+            q.state(crate::rstring::State::FORMATTED_BINARY),
+        )
     }
 
     /// A `dstr`/`dsym` child.

@@ -36,11 +36,11 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/RedundantDoubleSplatHashBraces";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantDoubleSplatHashBraces),
-    notes: "0 diffs: spec corpus, src+default corpus (--only), adversarial inputs; \
-            autocorrect -a/-A 0 diffs on adversarial inputs (receiverless `merge` \
-            `NoMethodError` reproduced)",
+    notes: "0 diffs: spec corpus (15), 5 default repos + src (17), Enabled: true variant, \
+            edge files (merge/merge! chains, &., heredocs, comments, CRLF/BOM/tabs, Ruby 2.7/3.4); \
+            -a/-A 0 diffs incl. discourse; receiverless `merge` NoMethodError reproduced",
 };
 
 const MSG: &str = "Remove the redundant double splat and braces, use keyword arguments directly.";

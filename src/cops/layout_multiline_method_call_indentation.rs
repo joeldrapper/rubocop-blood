@@ -18,7 +18,8 @@ use super::mixins::multiline_expression_indentation::{
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::LineIndex;
+use crate::rstring::State;
+use crate::source::{LineIndex, Quote};
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, ParseResult,
     Visit,
@@ -107,7 +108,13 @@ impl super::NativeCop for MultilineMethodCallIndentation {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, file.source.line_index(), file.parse, self)
+        check(
+            &file.source.raw,
+            file.source.line_index(),
+            file.parse,
+            self,
+            file.source.encoding().is_binary(),
+        )
     }
 }
 
@@ -170,6 +177,8 @@ struct Cop<'a, 'pr> {
     column_delta: i64,
     /// `@hash_pair_base_column` (never reset within a file).
     hash_pair_base_column: Option<i64>,
+    /// The source is `# encoding: binary`.
+    binary: bool,
 }
 
 impl<'a, 'pr> std::ops::Deref for Cop<'a, 'pr> {
@@ -606,8 +615,11 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 
     // -- messages
 
-    fn message(&self, node: Id, lhs: Id, rhs: Rg) -> String {
-        let rhs_src = String::from_utf8_lossy(self.text(rhs));
+    /// The message, with its state when it quotes binary source (built by
+    /// interpolation, so an honest binary string).
+    fn message(&self, node: Id, lhs: Id, rhs: Rg) -> (String, Option<State>) {
+        let rhs_q = Quote::of_bytes(self.text(rhs), self.binary);
+        let rhs_src = &rhs_q.text;
         if let Some(base) = self.base {
             let src = self.text(base);
             // `@base.source[/[^\n]*/]`, in the CRLF-normalised buffer.
@@ -615,17 +627,21 @@ impl<'a, 'pr> Cop<'a, 'pr> {
                 Some(i) => src[..i].strip_suffix(b"\r").unwrap_or(&src[..i]),
                 None => src,
             };
-            let base_src = String::from_utf8_lossy(first);
+            let base_q = Quote::of_bytes(first, self.binary);
+            let base_src = &base_q.text;
             let line = self.line(base.0) + 1;
+            let state = Quote::state_of([&rhs_q, &base_q], State::BINARY);
             match self.cfg.style {
                 Style::IndentedRelativeToReceiver => {
-                    return format!(
+                    let m = format!(
                         "Indent `{rhs_src}` {} spaces more than `{base_src}` on line {line}.",
                         self.cfg.width
                     );
+                    return (m, state);
                 }
                 Style::Aligned => {
-                    return format!("Align `{rhs_src}` with `{base_src}` on line {line}.");
+                    let m = format!("Align `{rhs_src}` with `{base_src}` on line {line}.");
+                    return (m, state);
                 }
                 Style::Indented => {}
             }
@@ -638,7 +654,10 @@ impl<'a, 'pr> Cop<'a, 'pr> {
             ),
         };
         let what = self.operation_description(node, rhs);
-        format!("Use {expected} (not {used}) spaces for indenting {what} spanning multiple lines.")
+        let m = format!(
+            "Use {expected} (not {used}) spaces for indenting {what} spanning multiple lines."
+        );
+        (m, None)
     }
 
     // -- autocorrect
@@ -708,7 +727,13 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], idx: &LineIndex, parse: &ParseResult<'_>, cfg: &Settings) -> Vec<Offense> {
+pub fn check(
+    src: &[u8],
+    idx: &LineIndex,
+    parse: &ParseResult<'_>,
+    cfg: &Settings,
+    binary: bool,
+) -> Vec<Offense> {
     let root = parse.node();
     let mut pre = Precheck { src, found: false };
     pre.visit(&root);
@@ -728,6 +753,7 @@ pub fn check(src: &[u8], idx: &LineIndex, parse: &ParseResult<'_>, cfg: &Setting
         base: None,
         column_delta: 0,
         hash_pair_base_column: None,
+        binary,
     };
     let mut strings: Option<StringRanges> = None;
     let mut offenses = vec![];
@@ -746,13 +772,14 @@ pub fn check(src: &[u8], idx: &LineIndex, parse: &ParseResult<'_>, cfg: &Setting
         let Some(range) = cop.offending_range(n, lhs, rhs) else {
             continue;
         };
-        let message = cop.message(n, lhs, rhs);
+        let (message, message_state) = cop.message(n, lhs, rhs);
         let strings = strings.get_or_insert_with(|| StringRanges::new(src, parse));
         let (edits, corrector) = cop.autocorrect(n, range, strings);
         offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: range.0,
             end: range.1,
             correctable: !edits.is_empty(),
@@ -782,7 +809,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, usize, usize, Vec<Edit>)> {
         let idx = LineIndex::new(src.as_bytes());
         let result = ruby_prism::parse(src.as_bytes());
-        check(src.as_bytes(), &idx, &result, &settings(style))
+        check(src.as_bytes(), &idx, &result, &settings(style), false)
             .into_iter()
             .map(|o| (o.message, o.begin, o.end, o.edits))
             .collect()
@@ -816,7 +843,13 @@ mod tests {
         let src = "a.b\n    .c do\n      x\n    end\n";
         let idx = LineIndex::new(src.as_bytes());
         let result = ruby_prism::parse(src.as_bytes());
-        let offs = check(src.as_bytes(), &idx, &result, &settings(Style::Aligned));
+        let offs = check(
+            src.as_bytes(),
+            &idx,
+            &result,
+            &settings(Style::Aligned),
+            false,
+        );
         assert_eq!(offs.len(), 1);
         let c = offs[0].corrector.as_ref().unwrap();
         // `correct_selector_only` and `correct_block` remove from each line.
@@ -825,7 +858,13 @@ mod tests {
         // A positive shift inserts with `insert_before` on the empty range.
         let result = ruby_prism::parse(b"a.b\n.c\n");
         let idx = LineIndex::new(b"a.b\n.c\n");
-        let o = check(b"a.b\n.c\n", &idx, &result, &settings(Style::Aligned));
+        let o = check(
+            b"a.b\n.c\n",
+            &idx,
+            &result,
+            &settings(Style::Aligned),
+            false,
+        );
         let n = &o[0].corrector.as_ref().unwrap().nodes()[0];
         assert_eq!((n.begin, n.end, &n.insert_before[..]), (4, 4, &b" "[..]));
     }

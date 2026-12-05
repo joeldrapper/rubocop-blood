@@ -36,9 +36,9 @@ const MSG: &str = "Prefer ranges when generating random numbers instead of integ
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RandomWithOffset),
-    notes: "0 diffs: spec corpus, corpus; autocorrect native",
+    notes: "Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 variants, edge files (CRLF, BOM, multibyte, spaced signs at 2.7 and 3.4, __LINE__, &., blocks); -a/-A acdiff 0 diffs",
 };
 
 pub struct RandomWithOffset;

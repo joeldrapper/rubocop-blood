@@ -31,8 +31,8 @@ pub const COP_NAME: &str = "Style/SelectByRegexp";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SelectByRegexp),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec+default+src (295), difftest repos/specs, autocorrect -a/-A repos+minicorpus (474); default/* at Ruby 2.2 and 3.4 parser_prism; edge file (negations, block-arg shapes, numblock/itblock, hash/ENV receivers, heredoc, CRLF, multibyte) at Ruby 2.0-3.4, prism, SafeAutoCorrect true",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

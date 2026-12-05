@@ -44,11 +44,10 @@
 //!   (`node_parts[0]` for an `optarg`), which keeps upstream's `_ a` for
 //!   `* a`.
 //!
-//! Known gap (as in `Lint/UselessAssignment`): upstream's VariableForce cops
-//! share one force, so a hook error in one of them stops the others for the
-//! rest of the file. This cop raises none itself; only a
-//! `Lint/UselessAssignment` error, with both cops enabled, would cut this
-//! cop's offenses short upstream.
+//! Upstream's VariableForce cops share one force, so a hook error in one of
+//! them stops the others for the rest of the file. This cop raises none
+//! itself; a `Lint/UselessAssignment` error, with both cops in the team,
+//! cuts its offenses short (`VariableForce::run_joined`).
 
 use super::mixins::variable_force::{Hooks, NodeId, ScopeId, Tree, Type, VarId, VariableForce};
 use crate::config::{Config, CopConfig};
@@ -107,7 +106,7 @@ impl super::ConfiguredCop for Cfg {
             offenses: Vec::new(),
             locations: HashSet::new(),
         };
-        VariableForce::run(&tree, &mut checker);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

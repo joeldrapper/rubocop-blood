@@ -58,6 +58,8 @@ use super::util::{
 };
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
+use crate::source::Quote;
 use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Bundler/DuplicatedGroup";
@@ -112,7 +114,7 @@ struct Group {
     begin: usize,
     end: usize,
     line: usize,
-    name: String,
+    name: Quote,
 }
 
 impl super::ConfiguredCop for Cfg {
@@ -144,16 +146,11 @@ impl super::ConfiguredCop for Cfg {
                 let g = &w.groups[i];
                 let msg = format!(
                     "Gem group `{}` already defined on line {} of the Gemfile.",
-                    g.name, first
+                    g.name.text, first
                 );
-                offenses.push(offense(
-                    COP_NAME,
-                    Severity::Convention,
-                    msg,
-                    g.begin,
-                    g.end,
-                    None,
-                ));
+                let mut o = offense(COP_NAME, Severity::Convention, msg, g.begin, g.end, None);
+                o.message_state = g.name.state(State::FORMATTED_BINARY);
+                offenses.push(o);
             }
         }
         offenses
@@ -228,17 +225,22 @@ impl Walker<'_, '_> {
         for a in attrs {
             key.extend_from_slice(&a);
         }
-        let name = args
+        // `node.arguments.map(&:source).join(', ')`
+        let quotes: Vec<Quote> = args
             .iter()
             .map(|a| {
                 let l = a.location();
-                self.file
-                    .source
-                    .text(l.start() as usize, l.end() as usize)
-                    .into_owned()
+                self.file.source.quote(l.start() as usize, l.end() as usize)
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        let name = Quote {
+            text: quotes
+                .iter()
+                .map(|q| q.text.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            binary: quotes.iter().any(|q| q.binary),
+        };
 
         let src = self.file.source;
         let idx = src.line_index();
@@ -498,6 +500,7 @@ impl Walker<'_, '_> {
             file_path: Some(self.path),
             fold_signed_numeric: self.fold_signed,
             stale_heredoc_hash: false,
+            legacy_static_regexp: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
         };
         if let Some(v) = part.as_embedded_variable_node() {

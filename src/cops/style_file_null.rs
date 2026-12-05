@@ -43,8 +43,8 @@ pub const COP_NAME: &str = "Style/FileNull";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&FileNull),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, adversarial scratch dirs (multi-line / interpolated / regexp / xstr / dsym `str`s, rescue lists, hash patterns, CRLF, escapes)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A with native_autocorrect true (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.4, csend, ::File, %q/%Q/%w/%W/%i/%I, heredocs, dstr/dsym/regexp/xstr text, escapes, hash/array/rescue/pattern parents, `_1`/`it`, directives, CRLF, `# encoding: binary`/euc-jp, invalid-escape strings, root-only str, __FILE__",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -69,6 +69,10 @@ impl super::NativeCop for FileNull {
         Ok(Box::new(Configured {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

@@ -19,7 +19,10 @@
 //!    the worker's parser rejects keeps only the worker's offenses
 //!    (`Lint/Syntax`), as upstream runs no other cop on it. When upstream's
 //!    parser is Prism and every cop but `Lint/Syntax` is native, a file
-//!    Prism parses cleanly at the target version skips the bridge.
+//!    Prism parses cleanly at the target version skips the bridge; and when
+//!    every cop is a core one, a file Prism rejects at the target version
+//!    gets `Lint/Syntax`'s offenses from Prism's errors
+//!    (`cops::lint_syntax`) and skips the bridge too.
 //! 4. `Severity`/`AutoCorrect` overrides for Rust's offenses; annotation of
 //!    every message; directives mark disabled offenses. For a file a plugin
 //!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
@@ -35,6 +38,7 @@ use super::processed::LineMap;
 use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
+use crate::cops::mixins::variable_force::JOINING_COPS;
 use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
 use crate::offense::{Edit, Effect, Offense, Severity};
@@ -64,6 +68,25 @@ pub struct FileReport {
     /// `--stdin` with autocorrect: the source after correction, which
     /// upstream prints after the report.
     pub corrected_stdin: Option<Vec<u8>>,
+    /// Autocorrect changed the file: `source` is to be written back. The
+    /// runner writes it when it takes the report, in target order, so that
+    /// a run that stops early (`--fail-fast`, an exception) leaves the files
+    /// after it as upstream's serial run does.
+    pub write_back: bool,
+}
+
+impl FileReport {
+    /// `Runner#process_file` writing the corrected source; a failure is
+    /// fatal.
+    pub fn write_back(&mut self) {
+        if !std::mem::take(&mut self.write_back) {
+            return;
+        }
+        if let Err(e) = correct::replace_file_contents(&self.path, &self.source.raw) {
+            let msg = format!("{}: {e}", self.path.display());
+            self.fatal = Some(Fatal::error(msg));
+        }
+    }
 }
 
 impl FileReport {
@@ -79,6 +102,7 @@ impl FileReport {
             fatal: None,
             bridge_us: 0,
             corrected_stdin: None,
+            write_back: false,
         }
     }
 }
@@ -216,9 +240,8 @@ fn file_offenses(
     if plan.autocorrect.is_some() {
         if ctx.stdin.is_some() {
             rep.corrected_stdin = Some(source.raw.clone());
-        } else if changed && let Err(e) = correct::replace_file_contents(path, &source.raw) {
-            let msg = format!("{}: {e}", path.display());
-            rep.fatal = Some(Fatal::error(msg));
+        } else if changed {
+            rep.write_back = true;
         }
     }
 }
@@ -269,9 +292,17 @@ fn inspection_loop(
             None => None,
         };
         if let Some(start) = start {
+            // Upstream's iteration lists its offenses cop by cop, in the
+            // Commissioner's (team) order, where a pass's are sorted by
+            // position; an opted-in standby cop comes after the team.
+            let team = |name: &str| plan.enabled.iter().position(|n| n == name);
             let cops: Vec<Vec<String>> = by_iteration
                 .iter()
-                .map(|it| it.iter().map(|o| o.cop_name.clone()).collect())
+                .map(|it| {
+                    let mut names: Vec<String> = it.iter().map(|o| o.cop_name.clone()).collect();
+                    names.sort_by_key(|n| team(n).unwrap_or(usize::MAX));
+                    names
+                })
                 .collect();
             let pstr = current.path.to_string_lossy();
             out.infinite = Some(correct::infinite_loop_message(&pstr, &cops, start));
@@ -283,7 +314,8 @@ fn inspection_loop(
         if let Some(last) = by_iteration.last_mut() {
             last.retain(Offense::is_corrected);
         }
-        let p = pass(ctx, plan, path, &current, rep, with_redundant)?;
+        let prior: Vec<&Offense> = by_iteration.iter().flatten().collect();
+        let p = pass(ctx, plan, path, &current, rep, with_redundant, &prior)?;
         by_iteration.push(p.offenses);
         match p.corrector {
             Some(c) => {
@@ -305,6 +337,51 @@ fn inspection_loop(
     out.offenses = flat;
     out.source = current;
     Some(out)
+}
+
+/// `RuboCop::Markdown::MARKDOWN_EXTENSIONS` (rubocop-md 3.0.0).
+const MARKDOWN_EXTENSIONS: &[&str] = &[
+    "md", "livemd", "markdown", "mdown", "mdwn", "mkd", "mkdn", "mkdown", "ronn", "scd", "workbook",
+];
+
+/// Whether upstream reads `path` as a Markdown document: rubocop-md is
+/// loaded (it patches `ProcessedSource` for the whole process) and
+/// `Markdown.markdown_file?` (`File.extname`, case-sensitive).
+fn markdown_document(plan: &ConfigPlan, path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MARKDOWN_EXTENSIONS.contains(&e))
+        && plan.config.extension_loaded("rubocop-md")
+}
+
+/// The `NoMethodError` rubocop-md's `Document#corrected_source` raises on a
+/// replacement of class `class` (`Preprocess.restore!` calls `gsub!` on
+/// it), as `CLI#run` prints it: the message, then the backtrace from the
+/// raise up to `Runner#inspect_file` (rubocop-md 3.0.0, rubocop 1.92.3).
+fn markdown_object_crash(plan: &ConfigPlan, class: &str) -> Fatal {
+    let mut message = format!("undefined method `gsub!' for an instance of {class}");
+    if let (Some(md), Some(rc)) = (
+        plan.config.gem_dir("rubocop-md"),
+        plan.config.gem_dir("rubocop"),
+    ) {
+        for frame in [
+            format!("{md}/lib/rubocop/markdown/preprocess.rb:25:in `restore!'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:44:in `block in corrected_source'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:42:in `each'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:42:in `corrected_source'"),
+            format!("{md}/lib/rubocop/markdown/rubocop_ext.rb:100:in `rewrite'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:170:in `autocorrect'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:136:in `investigate_fragments'"),
+            format!("{rc}/lib/rubocop/runner.rb:579:in `inspect_file'"),
+        ] {
+            message.push('\n');
+            message.push_str(&frame);
+        }
+    }
+    Fatal {
+        message,
+        red: false,
+    }
 }
 
 /// `Offense#==` (`COMPARISON_ATTRIBUTES`): line, column, cop name, message,
@@ -355,7 +432,10 @@ fn offense_corrector(o: &Offense, len: usize) -> Option<Corrector> {
     }
     let mut c = Corrector::new(len);
     for e in &o.edits {
-        if e.replacement_json.is_some() {
+        if matches!(
+            e.replacement_json,
+            Some(crate::offense::ReplacementJson::Object(_))
+        ) {
             return None;
         }
         c.replace(e.begin, e.end, e.replacement.clone()).ok()?;
@@ -374,7 +454,17 @@ fn apply_effects(ctx: &RunCtx, path: &Path, offenses: &mut Vec<Offense>, rep: &m
         Some(Effect::ChmodPlusX) => match chmod_plus_x(path) {
             Ok(()) => true,
             Err((class, message)) => {
-                report_cop_error(ctx, rep, &o.cop_name, &pstr, None, None, &class, &message, &[]);
+                report_cop_error(
+                    ctx,
+                    rep,
+                    &o.cop_name,
+                    &pstr,
+                    None,
+                    None,
+                    &class,
+                    &message,
+                    &[],
+                );
                 false
             }
         },
@@ -396,7 +486,10 @@ fn chmod_plus_x(path: &Path) -> Result<(), (String, String)> {
         };
         let what = e.to_string();
         let what = what.split(" (os error").next().unwrap_or(&what).to_string();
-        (class.to_string(), format!("{what} @ apply2files - {}", path.display()))
+        (
+            class.to_string(),
+            format!("{what} @ apply2files - {}", path.display()),
+        )
     };
     let mode = std::fs::metadata(path).map_err(fail)?.permissions().mode() & 0o7777;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o111)).map_err(fail)
@@ -501,28 +594,47 @@ fn spaced_numbered_param_index(raw: &[u8]) -> bool {
     false
 }
 
-/// Whether upstream's parser (Prism, at the config's target version) finds
-/// no syntax errors in `raw`. Only for a plain Ruby file: with a plugin or
-/// required feature loaded, only `.rb` files count, since a plugin may turn
-/// other files into Ruby first (rubocop-md does).
-fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
+/// What upstream's parser (Prism, at the config's target version) makes of
+/// a file, when Rust can tell.
+enum SyntaxVerdict {
+    /// No syntax errors: upstream runs every cop.
+    Clean,
+    /// Prism's errors, as `Lint/Syntax` reports them (byte ranges into the
+    /// raw source): upstream runs no other cop.
+    Invalid(Vec<crate::cops::lint_syntax::SyntaxOffense>),
+    /// Upstream's parser decides (the bridge).
+    Unknown,
+}
+
+/// Parses the file as upstream's parser does when that is Prism. Only for
+/// a plain Ruby file: with a plugin or required feature loaded, only `.rb`
+/// files count, since a plugin may turn other files into Ruby first
+/// (rubocop-md does).
+fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdict {
     let Some(version) = plan.prism_version else {
-        return false;
+        return SyntaxVerdict::Unknown;
     };
     // Extensions are process-wide and load with each configuration, so a
     // plan made before discovery can't know them; read them now.
     if plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb") {
-        return false;
+        return SyntaxVerdict::Unknown;
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and
     // then Prism parses with that encoding; leave those to the bridge.
+    // `Parser::Source::Buffer.recognize_encoding` only reads a comment line
+    // (the first, or the second after a shebang), so code that merely
+    // mentions `Encoding::UTF_8` stays native.
+    let raw = &src.raw;
     let head = raw
         .split(|&b| b == b'\n')
         .take(2)
-        .any(|l| l.windows(6).any(|w| w == b"coding"));
-    if head {
-        return false;
+        .any(|l| l.first() == Some(&b'#') && l.windows(6).any(|w| w == b"coding"));
+    if head || src.encoding() != crate::source::encodings::Encoding::UTF_8 {
+        return SyntaxVerdict::Unknown;
     }
+    // Prism parses Parser's `Buffer#source`, with CRLF turned into LF.
+    let normalized = src.buffer_source();
+    let buffer: &[u8] = normalized.as_ref().map_or(raw, |(b, _)| b);
     // `Prism::Translation::Parser#prism_options` (and rubocop-ast's
     // `PrismParser`): UTF-8 source, `partial_script: true`.
     let opts = ruby_prism::Options::default()
@@ -531,13 +643,78 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
         .encoding_locked(true)
         .partial_script(true)
         .build();
-    let result = ruby_prism::parse_with_options(raw, &opts);
+    let result = ruby_prism::parse_with_options(buffer, &opts);
     if result.errors().next().is_some() {
-        return false;
+        let ruby_version = plan.config.target_ruby_version();
+        return match crate::cops::lint_syntax::prism_offenses(buffer, version, ruby_version) {
+            Some(mut offenses) if !offenses.is_empty() => {
+                if let Some((_, map)) = &normalized {
+                    for o in &mut offenses {
+                        (o.begin, o.end) = (map[o.begin] as usize, map[o.end] as usize);
+                    }
+                }
+                SyntaxVerdict::Invalid(offenses)
+            }
+            _ => SyntaxVerdict::Unknown,
+        };
     }
     let mut check = RegexpCheck { ok: true };
     ruby_prism::Visit::visit(&mut check, &result.node());
-    check.ok
+    if check.ok {
+        SyntaxVerdict::Clean
+    } else {
+        SyntaxVerdict::Unknown
+    }
+}
+
+/// `Lint/Syntax`'s offenses on a file Prism rejects, when the team runs it
+/// on the file (`Team#roundup_relevant_cops`): severity `fatal` whatever
+/// the config says (`Lint::Syntax#find_severity`), annotated as any
+/// offense.
+fn syntax_offenses_of(
+    ctx: &RunCtx,
+    plan: &ConfigPlan,
+    path: &Path,
+    cc: Option<&CommentConfig>,
+    order: &HashMap<&str, usize>,
+    errors: Vec<crate::cops::lint_syntax::SyntaxOffense>,
+) -> Vec<Offense> {
+    let config = &plan.config;
+    let opted_in = cc.is_some_and(|c| c.cop_opted_in(SYNTAX_COP));
+    let runs = order.contains_key(SYNTAX_COP)
+        && config.cop_relevant_file(SYNTAX_COP, path)
+        && (opted_in
+            || (config.cop_supports_target_ruby(SYNTAX_COP)
+                && config.cop_supports_target_rails(SYNTAX_COP)));
+    if !runs {
+        return vec![];
+    }
+    let cop_config = plan.badge_config(SYNTAX_COP);
+    let annotator = Annotator {
+        config,
+        cop_name: SYNTAX_COP,
+        cop_config: &cop_config,
+        opts: &ctx.annotate,
+    };
+    errors
+        .into_iter()
+        .map(|e| Offense {
+            cop_name: SYNTAX_COP.to_string(),
+            severity: Severity::Fatal,
+            message: annotator.annotate(&e.message),
+            begin: e.begin,
+            end: e.end,
+            ..Offense::default()
+        })
+        .collect()
+}
+
+/// Whether `name` is one of upstream's own cops, none of which but
+/// `Lint/Syntax` acts on a file its parser rejects (`on_other_file`).
+fn core_cop(name: &str) -> bool {
+    crate::cops::ALL
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .is_ok()
 }
 
 /// rubocop-ast's `PrismCompiler#check_regexp`: a regexp literal without
@@ -627,6 +804,17 @@ impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
         let other = node.is_ascii_8bit() || node.is_euc_jp() || node.is_windows_31j();
         self.check(node.content_loc().as_slice(), node.is_extended(), other);
     }
+
+    /// Not a regexp, but a doubt of the same kind: a symbol whose value is
+    /// not valid UTF-8 that Prism accepts (an element of `%I[\xe9]`) makes
+    /// the AST builder's `String#to_sym` raise `EncodingError`, which
+    /// upstream reports as `Lint/Syntax` ("Invalid symbol in encoding
+    /// utf-8 ..."). (Prism itself rejects `:"\xe9"`.)
+    fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+        if std::str::from_utf8(node.unescaped()).is_err() {
+            self.ok = false;
+        }
+    }
 }
 
 /// Native cops on one source. With `correcting`, each offense's correction
@@ -648,14 +836,26 @@ fn run_native(
     let config = &plan.config;
     let path = fctx.path;
     let len = fctx.source.raw.len();
-    for &name in names {
+    let runs = |name: &str| {
         let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
-        if !config.cop_relevant_file(name, path) {
-            continue;
-        }
-        if !opted_in
-            && !(config.cop_supports_target_ruby(name) && config.cop_supports_target_rails(name))
-        {
+        config.cop_relevant_file(name, path)
+            && (opted_in
+                || (config.cop_supports_target_ruby(name)
+                    && config.cop_supports_target_rails(name)))
+    };
+    // The cops sharing this group's `VariableForce` (upstream's one force
+    // per `Commissioner`), in team order.
+    *fctx.force_cops.borrow_mut() = names
+        .iter()
+        .filter_map(|n| JOINING_COPS.iter().find(|j| **j == *n).copied())
+        .filter(|n| runs(n) && plan.native(n).is_some())
+        .collect();
+    // The errors each cop raised before its walk (whether in the force),
+    // and those of its walk, in team order.
+    let mut before_walk = vec![];
+    let mut walks = vec![];
+    for &name in names {
+        if !runs(name) {
             continue;
         }
         let Some(cop) = plan.native(name) else {
@@ -677,13 +877,13 @@ fn run_native(
                 rep.stderr.push_str(&ctx.red(&w));
                 rep.stderr.push('\n');
             }
-            o.message = Annotator {
+            Annotator {
                 config,
                 cop_name: name,
                 cop_config: &cop_config,
                 opts: &ctx.annotate,
             }
-            .annotate(&o.message);
+            .annotate_offense(&mut o);
             if !correcting {
                 o.effect = None;
             }
@@ -719,37 +919,25 @@ fn run_native(
                 clobbers.push(fctx.source.line_index().line_col(c.visited_at));
             }
         }
-        // Upstream's Commissioner reports a cop's errors as its visit meets
-        // them, so a `ClobberingError` and an error the cop raised come out
-        // in the order of their nodes. Both lists are in visit order; merge
-        // them by position (an error with no node, from the end of the
-        // investigation, goes last).
+        // A `ClobberingError` and an error the cop raised in its walk come
+        // out in the order of their nodes. Both lists are in visit order;
+        // merge them by position. An error with no node was raised before
+        // the walk (see `report_raised`).
         clobbers.sort();
-        let pstr = path_str(path);
         let mut clobbers = clobbers.into_iter().peekable();
+        let mut walk = vec![];
         for e in fctx.errors.take() {
-            let at = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize));
-            while let Some(&c) = clobbers.peek()
-                && at.is_none_or(|a| c < a)
-            {
-                clobbers.next();
-                clobbered(ctx, rep, name, &pstr, Some(c));
+            let Some(at) = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize)) else {
+                before_walk.push((JOINING_COPS.contains(&name), Raised::Error(e)));
+                continue;
+            };
+            while let Some(c) = clobbers.next_if(|&c| c < at) {
+                walk.push((c, Raised::Clobber(name)));
             }
-            report_cop_error(
-                ctx,
-                rep,
-                e.cop,
-                &pstr,
-                e.line,
-                e.column,
-                &e.class,
-                &e.message,
-                &[],
-            );
+            walk.push((at, Raised::Error(e)));
         }
-        for c in clobbers {
-            clobbered(ctx, rep, name, &pstr, Some(c));
-        }
+        walk.extend(clobbers.map(|c| (c, Raised::Clobber(name))));
+        walks.push(walk);
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
                 order: order.get(name).copied().unwrap_or(usize::MAX),
@@ -758,6 +946,65 @@ fn run_native(
                 incompatible: correct::incompatible_with(name),
             });
         }
+    }
+    report_raised(ctx, rep, &path_str(path), before_walk, walks);
+}
+
+/// An error a native cop's investigation raised.
+enum Raised<'a> {
+    Error(crate::cops::CopError),
+    /// A `ClobberingError` of this cop's corrections.
+    Clobber(&'a str),
+}
+
+/// Reports a group's errors in the order upstream's `Commissioner`
+/// collects them (`Team#process_errors` prints them after the
+/// investigation): first those of `on_new_investigation`, then the force's
+/// (`VariableForce` stops at its first, a joining cop's, so these are the
+/// errors without a node of the cops that join it), then the walk's, where
+/// cops take turns at each node, in team order. A node is placed by where
+/// it starts, which is where the error is reported: each cop's own errors
+/// stay in its visit order. (No native cop raises in
+/// `on_investigation_end`.)
+fn report_raised(
+    ctx: &RunCtx,
+    rep: &mut FileReport,
+    pstr: &str,
+    mut before_walk: Vec<(bool, Raised<'_>)>,
+    walks: Vec<Vec<((usize, usize), Raised<'_>)>>,
+) {
+    let report = |rep: &mut FileReport, r: Raised<'_>, at: Option<(usize, usize)>| match r {
+        Raised::Error(e) => report_cop_error(
+            ctx,
+            rep,
+            e.cop,
+            pstr,
+            e.line,
+            e.column,
+            &e.class,
+            &e.message,
+            &[],
+        ),
+        Raised::Clobber(cop) => clobbered(ctx, rep, cop, pstr, at),
+    };
+    before_walk.sort_by_key(|(force, _)| *force);
+    for (_, r) in before_walk {
+        report(rep, r, None);
+    }
+    let mut walks: Vec<_> = walks
+        .into_iter()
+        .map(|w| w.into_iter().peekable())
+        .collect();
+    loop {
+        // The earliest node; of cops at the same one, the first in the team.
+        let next = walks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, w)| w.peek().map(|(at, _)| (*at, i)))
+            .min();
+        let Some((at, i)) = next else { break };
+        let (_, r) = walks[i].next().unwrap();
+        report(rep, r, Some(at));
     }
 }
 
@@ -771,6 +1018,7 @@ fn pass(
     src: &Arc<SourceFile>,
     rep: &mut FileReport,
     with_redundant: bool,
+    prior: &[&Offense],
 ) -> Option<PassOut> {
     let config = &plan.config;
     let ac = plan.autocorrect;
@@ -779,18 +1027,30 @@ fn pass(
     let parse = ruby_prism::parse(&src.raw);
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
-    let native_tree = prism_ok && !parser_reads_differently(plan, &src.raw);
+    // A plugin may turn a file that isn't `.rb` into Ruby first (rubocop-md
+    // comments out a Markdown file's prose), so native cops, which read the
+    // file itself, would lint the wrong source: such files run every cop
+    // in the bridge.
+    let preprocessed =
+        plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb");
+    let parser_differs = parser_reads_differently(plan, &src.raw);
+    let native_tree = prism_ok && !parser_differs && !preprocessed;
     if prism_ok
         && !native_tree
         && let Some(x) = super::selection::expect_native()
     {
-        // Not fatal: upstream's Parser tree differs for this file, so every
-        // cop has to run in the bridge here. Say so for the harnesses.
+        // Not fatal: every cop has to run in the bridge for this file. Say
+        // so for the harnesses.
+        let why = if preprocessed {
+            "a plugin may preprocess it"
+        } else {
+            "the Parser gem reads it differently from Prism"
+        };
         for name in plan.enabled.iter().filter(|n| plan.native(n).is_some()) {
             if super::selection::expects(x, name) {
                 rep.stderr.push_str(&format!(
                     "rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: {name} ran in the Ruby bridge \
-                     for {pstr}: the Parser gem reads it differently from Prism\n"
+                     for {pstr}: {why}\n"
                 ));
             }
         }
@@ -849,13 +1109,34 @@ fn pass(
     // `Lint/Syntax` alone would send every file to the bridge, for an
     // offense only a file with syntax errors gets. When upstream parses
     // with Prism, a file Prism parses cleanly at the target version has
-    // none, and upstream runs every cop on it.
-    if prism_ok
-        && bridged.len() == 1
-        && bridged[0] == SYNTAX_COP
-        && syntax_clean(plan, path, &src.raw)
-    {
-        bridged.clear();
+    // none, and upstream runs every cop on it; on a file Prism rejects,
+    // upstream runs `Lint/Syntax` alone (no other core cop has an
+    // `on_other_file`), whose offenses are Prism's errors.
+    let only_syntax_bridged = prism_ok && bridged.iter().all(|n| n == SYNTAX_COP);
+    let rejected_core_team = !prism_ok
+        && decodable
+        && !ctx.sel.bridge_only
+        && ac.is_none_or(|m| !m.disable_uncorrectable)
+        && team.iter().all(|n| core_cop(n));
+    let mut syntax_offenses: Option<Vec<Offense>> = None;
+    if only_syntax_bridged || rejected_core_team {
+        match prism_syntax(plan, path, src) {
+            SyntaxVerdict::Clean if prism_ok => bridged.clear(),
+            SyntaxVerdict::Invalid(errors) => {
+                bridged.clear();
+                native_correcting.clear();
+                native_others.clear();
+                syntax_offenses = Some(syntax_offenses_of(
+                    ctx,
+                    plan,
+                    path,
+                    cc.as_ref(),
+                    &order,
+                    errors,
+                ));
+            }
+            _ => {}
+        }
     }
     let mut fctx = FileContext::new(path, src, &parse, config);
     // Upstream's cops read `processed_source.comment_config` even under
@@ -903,6 +1184,10 @@ fn pass(
     let mut offenses: Vec<Offense> = vec![];
     let mut corrections: Vec<CopCorrection> = vec![];
     let mut valid = prism_ok;
+    if let Some(syntax) = syntax_offenses {
+        valid = false;
+        offenses = syntax;
+    }
     let mut processed = None;
     if !bridged.is_empty() {
         let set = plan.cop_set(bridged);
@@ -981,13 +1266,14 @@ fn pass(
                 _ => {}
             }
             let cop_config = plan.badge_config(&o.cop_name);
-            o.message = Annotator {
+            let cop_name = o.cop_name.clone();
+            Annotator {
                 config,
-                cop_name: &o.cop_name,
+                cop_name: &cop_name,
                 cop_config: &cop_config,
                 opts: &ctx.annotate,
             }
-            .annotate(&o.message);
+            .annotate_offense(&mut o);
             offenses.push(o);
         }
         for c in result.correctors {
@@ -1023,6 +1309,15 @@ fn pass(
     } else {
         None
     };
+    // `Team#autocorrect` rewrites a Markdown file through rubocop-md's
+    // `Document#corrected_source`, which calls `gsub!` on each replacement:
+    // one a cop gave as a Symbol raises, and nothing rescues that.
+    if let Some(class) = corrector.as_ref().and_then(Corrector::object_replacement)
+        && (processed.is_some() || markdown_document(plan, path))
+    {
+        rep.fatal = Some(markdown_object_crash(plan, &class));
+        return None;
+    }
     if native_ok && corrector.is_none() && !native_others.is_empty() {
         fctx.autocorrect = false;
         run_native(
@@ -1118,20 +1413,26 @@ fn pass(
             ignore_disable_comments: ctx.ignore_disable_comments,
         };
         if directives::redundant_check_runs(cc, &dcfg, &ropts, valid) {
+            // `offenses_to_check`: `offenses_by_iteration.flatten.uniq`
+            // without the corrected ones. The earlier passes left only their
+            // corrected offenses, and `uniq` drops an offense of this pass
+            // equal to one of those (`Offense#==`: an offense a `# rubocop:todo`
+            // now disables, say), so this pass's are checked without them.
+            let prior_ids: HashSet<_> = prior.iter().map(|o| identity(o, src)).collect();
             let moved: Vec<Offense>;
-            let seen = match &line_map {
-                Some(_) => {
-                    moved = offenses
-                        .iter()
-                        .map(|o| {
-                            let mut o = o.clone();
-                            (o.begin, o.end) = (to_dir(o.begin), to_dir(o.end));
-                            o
-                        })
-                        .collect();
-                    &moved
-                }
-                None => &offenses,
+            let seen = if line_map.is_some() || !prior_ids.is_empty() {
+                moved = offenses
+                    .iter()
+                    .filter(|o| prior_ids.is_empty() || !prior_ids.contains(&identity(o, src)))
+                    .map(|o| {
+                        let mut o = o.clone();
+                        (o.begin, o.end) = (to_dir(o.begin), to_dir(o.end));
+                        o
+                    })
+                    .collect();
+                &moved
+            } else {
+                &offenses
             };
             let res =
                 directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
@@ -1139,8 +1440,22 @@ fn pass(
             let corrects =
                 ac.is_some_and(|m| correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode));
             let mut rc = Corrector::new(src.raw.len());
+            // `--disable-uncorrectable`: `Base#attempt_correction` without a
+            // correction, and `skipped_unsafe_correction_with_disable_uncorrectable?`.
+            let todo_for_uncorrectable = ac.is_some_and(|m| m.disable_uncorrectable) && corrects;
+            let todo_for_unsafe = ac.is_some_and(|m| m.disable_uncorrectable && m.safe)
+                && !corrects
+                && !correct::safe_autocorrect(&cop_config);
+            let mut todo_lines: HashSet<usize> = HashSet::new();
+            let mut todo_parse = None;
+            let mut raised = false;
             for d in res.offenses {
                 let mut o = d.offense;
+                let (dir_begin, dir_end) = (o.begin, o.end);
+                // Upstream reports the edits of a preprocessed file's offense
+                // where they are in its Ruby (`Offense#corrections` is not
+                // moved by `range_for_original`); they apply to the file itself.
+                let dir_edits = line_map.as_ref().map(|_| o.edits.clone());
                 if let Some(m) = &line_map {
                     (o.begin, o.end) = (m.to_raw(o.begin), m.to_raw(o.end));
                     for e in &mut o.edits {
@@ -1157,28 +1472,83 @@ fn pass(
                 if o.disabled {
                     o.edits.clear();
                 }
+                let mut todo = todo_for_unsafe && !o.disabled;
                 if corrects && !o.disabled {
                     o.correctable = false;
                     if let Some(oc) = offense_corrector(&o, src.raw.len()).filter(|c| !c.is_empty())
                     {
                         if rc.merge(&oc).is_err() {
-                            clobbered(ctx, rep, REDUNDANT_DIRECTIVE_COP, &pstr, None);
-                            continue;
+                            // A `ClobberingError` from `add_offense` ends the
+                            // cop's `on_new_investigation`.
+                            raised = true;
+                            break;
                         }
                         o.correctable = true;
                         o.corrected = true;
+                    } else {
+                        todo = todo_for_uncorrectable;
                     }
                 }
-                o.message = Annotator {
+                if todo {
+                    // `disable_uncorrectable(range)`: one comment per line.
+                    let line = dir_src[..dir_begin].iter().filter(|&&c| c == b'\n').count();
+                    if todo_lines.insert(line) {
+                        let parse = todo_parse.get_or_insert_with(|| ruby_prism::parse(dir_src));
+                        let max = max_line_length(config);
+                        let Ok(t) = super::todo::disable_offense(
+                            dir_src,
+                            parse,
+                            dir_begin,
+                            dir_end,
+                            REDUNDANT_DIRECTIVE_COP,
+                            max,
+                        ) else {
+                            raised = true;
+                            break;
+                        };
+                        let to_raw = |p: usize| line_map.as_ref().map_or(p, |m| m.to_raw(p));
+                        let mut tc = Corrector::new(src.raw.len());
+                        let ok = match t {
+                            super::todo::Todo::Eol { at, text } => {
+                                tc.insert_after(to_raw(at), to_raw(at), text).is_ok()
+                            }
+                            super::todo::Todo::Wrap {
+                                begin,
+                                end,
+                                before,
+                                after,
+                            } => tc.wrap(to_raw(begin), to_raw(end), before, after).is_ok(),
+                        };
+                        if !ok {
+                            raised = true;
+                            break;
+                        }
+                        if rc.merge(&tc).is_err() {
+                            // A `ClobberingError` from `add_offense` ends the
+                            // cop's `on_new_investigation`.
+                            raised = true;
+                            break;
+                        }
+                    }
+                    o.correctable = true;
+                    o.corrected = true;
+                    o.corrected_with_todo = true;
+                }
+                if let Some(edits) = dir_edits
+                    && !o.edits.is_empty()
+                {
+                    o.edits = edits;
+                }
+                Annotator {
                     config,
                     cop_name: REDUNDANT_DIRECTIVE_COP,
                     cop_config: &cop_config,
                     opts: &ctx.annotate,
                 }
-                .annotate(&o.message);
+                .annotate_offense(&mut o);
                 redundant.push(o);
             }
-            if res.error.is_some() {
+            if raised || res.error.is_some() {
                 let msg = format!(
                     "An error occurred while {REDUNDANT_DIRECTIVE_COP} cop was inspecting {pstr}."
                 );
@@ -1203,6 +1573,20 @@ fn pass(
     })
 }
 
+/// `AutocorrectLogic#max_line_length`: `Layout/LineLength`'s `Max` (120
+/// when unset), when the cop is enabled.
+fn max_line_length(config: &crate::config::Config) -> Option<f64> {
+    use crate::config::Value;
+    if !config.cop_enabled_in_config("Layout/LineLength") {
+        return None;
+    }
+    match config.for_cop_owned("Layout/LineLength").get("Max") {
+        Some(Value::Int(i)) => Some(*i as f64),
+        Some(Value::Float(f)) => Some(*f),
+        _ => Some(120.0),
+    }
+}
+
 /// `Offense#<=>`: line, column, cop name, message, severity.
 /// Each offense is located in the source it was found in (autocorrect
 /// reports offenses of every pass).
@@ -1212,7 +1596,7 @@ fn sort(offenses: &mut [Offense], src: &SourceFile) {
         key(a)
             .cmp(&key(b))
             .then_with(|| a.cop_name.cmp(&b.cop_name))
-            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.message_bytes().cmp(&b.message_bytes()))
             .then_with(|| a.severity.cmp(&b.severity))
     });
 }
@@ -1251,5 +1635,29 @@ mod parser_shape_tests {
         assert!(!f(b"x { $_1 [0] }"));
         assert!(!f(b"x { _0 [0] }"));
         assert!(!f(b"x { _1 }\n[0]"));
+    }
+}
+
+#[cfg(test)]
+mod syntax_check_tests {
+    use super::RegexpCheck;
+
+    fn ok(src: &[u8]) -> bool {
+        let result = ruby_prism::parse(src);
+        assert!(result.errors().next().is_none());
+        let mut check = RegexpCheck { ok: true };
+        ruby_prism::Visit::visit(&mut check, &result.node());
+        check.ok
+    }
+
+    #[test]
+    fn doubts_symbols_that_are_not_utf8() {
+        assert!(!ok(br"%I[\xe9]"));
+        assert!(!ok(br"%I[a \xe9 b]"));
+        assert!(ok(br"%I[\xc3\xa9]"));
+        assert!(ok(br"%i[\xe9]"));
+        assert!(ok(br"%s(\xe9)"));
+        assert!(ok(br##"x = 1; :"#{x}\xe9""##));
+        assert!(ok(br#""\xe9""#));
     }
 }

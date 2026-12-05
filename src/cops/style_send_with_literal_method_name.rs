@@ -33,9 +33,9 @@ pub const COP_NAME: &str = "Style/SendWithLiteralMethodName";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SendWithLiteralMethodName),
-    notes: "0 diffs incl. edits: spec corpus, real-world corpus, AllowSend true/false/absent; string reserved words are reported (upstream quirk).",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus + fixtures); fixtures for AllowSend true/false/nil/0/\"false\"/absent, TargetRubyVersion 2.6/3.4, csend, cbase receiver, block-pass/anonymous &/.../splat/kwargs args, literal/_1/it blocks, sym/dsym/str/%s/%q/?a/escaped/continued/adjacent/heredoc/__FILE__ args, reserved words as sym vs str (str reported, upstream quirk), non-ASCII names, directives, CRLF, encoding binary/iso-8859-1.",
 };
 
 pub struct SendWithLiteralMethodName;
@@ -107,13 +107,14 @@ impl super::NativeCop for SendWithLiteralMethodName {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.allow_send)
+        check(&file.parse.node(), self.allow_send, file.source.raw.len())
     }
 }
 
-fn check(root: &Node<'_>, allow_send: bool) -> Vec<Offense> {
+fn check(root: &Node<'_>, allow_send: bool, len: usize) -> Vec<Offense> {
     let mut v = Checker {
         allow_send,
+        len,
         offenses: vec![],
     };
     v.visit(root);
@@ -122,6 +123,8 @@ fn check(root: &Node<'_>, allow_send: bool) -> Vec<Offense> {
 
 struct Checker {
     allow_send: bool,
+    /// The source's length, for correctors.
+    len: usize,
     offenses: Vec<Offense>,
 }
 
@@ -199,15 +202,22 @@ impl Checker {
                 },
             ]
         };
+        // `first_argument.value`: a `sym`'s is a Symbol, which upstream
+        // passes to `corrector.replace` as it is.
+        let corrector = is_sym
+            .then(|| super::util::symbol_corrector(self.len, &edits, |e| !e.replacement.is_empty()))
+            .flatten();
         let method_name = String::from_utf8(value).expect("ASCII method name");
-        self.offenses.push(offense(
+        let mut o = offense(
             COP_NAME,
             Severity::Convention,
             format!("Use `{method_name}` method call directly instead."),
             begin,
             end,
             Some(edits),
-        ));
+        );
+        o.corrector = corrector;
+        self.offenses.push(o);
     }
 }
 
@@ -224,7 +234,7 @@ mod tests {
 
     fn run(src: &str, allow_send: bool) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node(), allow_send)
+        check(&parse.node(), allow_send, src.len())
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()

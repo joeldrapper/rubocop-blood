@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&ExtraSpacing),
-    status: super::Status::Ported,
-    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`).",
+    status: super::Status::Verified,
+    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). 0 diffs incl. -a/-A: spec corpus (325), 5 repos src+default, rails+discourse x {AllowForAlignment: false, AllowBeforeTrailingComments, ForceEqualSignAlignment, all three, TargetRubyVersion 2.7 plain and forced}, -A with ForceEqualSignAlignment (rails+discourse), edge cases (patterns, multibyte, CRLF, tabs, directives, binary)",
     ..super::Cop::BRIDGE
 };
 
@@ -513,10 +513,10 @@ struct Pairs<'i> {
 }
 
 impl Pairs<'_> {
-    fn add(&mut self, parent: ruby_prism::Location<'_>, elements: &NodeList<'_>) {
-        let first = self.idx.line_of(parent.start() as usize);
-        let last = self.idx.line_of(parent.end() as usize);
-        if first == last {
+    /// Adds the pairs among `elements` when the parent's span
+    /// (`begin...end`, byte offsets) is not on one line.
+    fn add(&mut self, begin: usize, end: usize, elements: &NodeList<'_>) {
+        if self.idx.line_of(begin) == self.idx.line_of(end) {
             return;
         }
         for e in elements.iter() {
@@ -535,17 +535,35 @@ impl Pairs<'_> {
 
 impl<'pr> Visit<'pr> for Pairs<'_> {
     fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        self.add(node.location(), &node.elements());
+        let loc = node.location();
+        self.add(loc.start() as usize, loc.end() as usize, &node.elements());
         ruby_prism::visit_hash_node(self, node);
     }
 
     fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
-        self.add(node.location(), &node.elements());
+        let loc = node.location();
+        self.add(loc.start() as usize, loc.end() as usize, &node.elements());
         ruby_prism::visit_keyword_hash_node(self, node);
     }
 
     fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
-        self.add(node.location(), &node.elements());
+        let elements = node.elements();
+        if node.constant().is_some() {
+            // `Foo(a: 1)`: Parser's `hash_pattern` sits inside a
+            // `const_pattern` and spans only its elements (and `**rest`),
+            // not `Foo(...)`.
+            let first = elements.iter().next().map(|e| e.location().start());
+            let last = node
+                .rest()
+                .or_else(|| elements.iter().last())
+                .map(|e| e.location().end());
+            if let (Some(first), Some(last)) = (first, last) {
+                self.add(first as usize, last as usize, &elements);
+            }
+        } else {
+            let loc = node.location();
+            self.add(loc.start() as usize, loc.end() as usize, &elements);
+        }
         ruby_prism::visit_hash_pattern_node(self, node);
     }
 }

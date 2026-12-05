@@ -158,53 +158,7 @@ pub(crate) mod default_args {
     }
 }
 
-/// First of the 256 private-use characters that stand for the bytes of an
-/// argument that are not valid UTF-8.
-const RAW_BYTE_BASE: u32 = 0xF700;
-
-/// An argument as text: valid UTF-8 as is, each invalid byte as
-/// `RAW_BYTE_BASE + byte`. Lossless on Unix, unlike `to_string_lossy`.
-fn arg_text(a: &std::ffi::OsStr) -> String {
-    if let Some(s) = a.to_str() {
-        return s.to_owned();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let mut out = String::new();
-        for chunk in a.as_bytes().utf8_chunks() {
-            out.push_str(chunk.valid());
-            for &b in chunk.invalid() {
-                out.push(char::from_u32(RAW_BYTE_BASE + b as u32).unwrap());
-            }
-        }
-        out
-    }
-    #[cfg(not(unix))]
-    {
-        a.to_string_lossy().into_owned()
-    }
-}
-
-/// The path an `arg_text` spelling (or a substring of one) stands for.
-fn arg_path(s: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        let mut bytes = Vec::with_capacity(s.len());
-        for c in s.chars() {
-            match c as u32 {
-                n @ RAW_BYTE_BASE..=0xF7FF => bytes.push((n - RAW_BYTE_BASE) as u8),
-                _ => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-            }
-        }
-        PathBuf::from(OsString::from_vec(bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(s)
-    }
-}
+use crate::rstring::{os_path as arg_path, os_text as arg_text};
 
 /// Parses the command line (without the program name) with the process's
 /// environment.

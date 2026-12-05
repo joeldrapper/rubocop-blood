@@ -53,13 +53,19 @@
 //!   value; `block_pass` = BlockArgumentNode.
 //! * Sources (`receiver.source`, `sym_node.source`) are `SourceFile::text`
 //!   (CRLF as LF).
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1.to_s.to_i` is `(send (send (int -1)
+//!   :to_s) :to_i)`), where Prism has a `-@`/`+@` CallNode around
+//!   `1.to_s.to_i` (`util::signed_numeric_operand`). Every node on that
+//!   spine starts at the literal in Prism and at the sign in Parser.
 
 use super::mixins::allowed_methods::AllowedMethods;
-use super::util::{offense, send_range};
+use super::util::{offense, send_range, signed_numeric_operand};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
+use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/NumberConversion";
 
@@ -116,6 +122,7 @@ struct Cfg {
     /// The string entries of `AllowedClasses` (`include?(name.to_s)`).
     classes: Vec<String>,
     ruby34: bool,
+    whitequark: bool,
 }
 
 impl super::NativeCop for NumberConversion {
@@ -151,6 +158,7 @@ impl super::NativeCop for NumberConversion {
             allowed,
             classes,
             ruby34: config.target_ruby_version() >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -162,6 +170,7 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
             ignored: vec![],
+            signs: HashMap::new(),
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -174,6 +183,8 @@ struct Walker<'c, 'f, 'a> {
     offenses: Vec<Offense>,
     /// Ranges of the ignored nodes (`ignore_node`).
     ignored: Vec<(usize, usize)>,
+    /// A folded literal's start to its spaced sign's start (whitequark).
+    signs: HashMap<usize, usize>,
 }
 
 fn numeric(node: &Node<'_>) -> bool {
@@ -288,11 +299,17 @@ fn edit(begin: usize, end: usize, text: &str) -> Edit {
 }
 
 impl Walker<'_, '_, '_> {
+    /// Parser's start for a node starting at `start`: a spaced sign
+    /// folded into the literal there.
+    fn start(&self, start: usize) -> usize {
+        self.signs.get(&start).copied().unwrap_or(start)
+    }
+
     fn text(&self, node: &Node<'_>) -> String {
         let loc = node.location();
         self.file
             .source
-            .text(loc.start() as usize, loc.end() as usize)
+            .text(self.start(loc.start() as usize), loc.end() as usize)
             .into_owned()
     }
 
@@ -366,6 +383,7 @@ impl Walker<'_, '_, '_> {
             .map(|a| a.arguments().iter().collect())
             .unwrap_or_default();
         let (begin, end) = send_range(call);
+        let begin = self.start(begin);
 
         if let Some(receiver) = call.receiver()
             && METHODS.contains(&name)
@@ -436,7 +454,7 @@ macro_rules! call_op_write {
                         &receiver,
                         name,
                         node.is_safe_navigation(),
-                        node.location().start() as usize,
+                        self.start(node.location().start() as usize),
                         message.end() as usize,
                     );
                 }
@@ -448,7 +466,17 @@ macro_rules! call_op_write {
 
 impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
+        if self.cfg.whitequark
+            && let Some((_, lit)) = signed_numeric_operand(node)
+        {
+            // Parser has no `-@` send here: the sign is the literal's.
+            self.signs.insert(
+                lit.location().start() as usize,
+                node.location().start() as usize,
+            );
+        } else {
+            self.on_send(node);
+        }
         ruby_prism::visit_call_node(self, node);
     }
 
