@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 61 | 0 | 188 | 145 | 394 |
-| pending | 110 | 0 | 29 | 24 | 163 |
+| pending | 109 | 0 | 29 | 25 | 163 |
 | false | 26 | 0 | 13 | 17 | 56 |
 
 ## All cops
@@ -708,7 +708,7 @@ Default-enabled first, then by cost.
 | Style/NumberedParametersLimit | pending |  | 0 | 0.00% | bridge |  |
 | Style/ObjectThen | pending | safe | 0 | 0.00% | bridge |  |
 | Style/OneClassPerFile | pending |  | 0 | 0.00% | bridge |  |
-| Style/OpenStructUse | pending |  | 0 | 0.00% | bridge |  |
+| Style/OpenStructUse | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src+default repos, repo and spec-suite difftests; no options, no autocorrect |
 | Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
 | Style/PartitionInsteadOfDoubleSelect | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
