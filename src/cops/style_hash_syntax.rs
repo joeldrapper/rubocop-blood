@@ -123,9 +123,9 @@ impl Default for Config {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashSyntax),
-    notes: "all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge",
+    notes: "all EnforcedStyle/EnforcedShorthandSyntax values native (an EnforcedStyle outside SupportedStyles goes to the bridge); 0 diffs: spec corpus + default/src copdiff, repos, full spec suite, 96 option configs (4 styles x 5 shorthand, symbol-value/non-alnum flags, Ruby 2.7/3.0/3.1/3.4, Prism engine) on CRLF/Shift_JIS/binary/heredoc/&./numblock/itblock edge files; autocorrect native (-a/-A on repos, mini spec corpus, edge files)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
