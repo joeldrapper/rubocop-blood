@@ -1210,6 +1210,11 @@ fn pass(
     let mut native_others: Vec<&str> = vec![];
     let mut bridged: Vec<String> = vec![];
     for &name in &team {
+        if let Some(why) = plan.expected_bridged.get(name)
+            && plan.config.cop_relevant_file(name, path)
+        {
+            super::selection::expected_native_failed(name, why, &plan.config);
+        }
         if native_tree && plan.native(name).is_some_and(|c| !c.bridges_file(&src.raw)) {
             let correcting = ac.is_some_and(|m| {
                 correct::supports_autocorrect(name)
