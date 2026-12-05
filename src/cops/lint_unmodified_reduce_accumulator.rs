@@ -81,7 +81,11 @@ pub const COP: super::Cop = super::Cop {
 
 pub struct UnmodifiedReduceAccumulator;
 
-pub struct Cfg;
+/// Target Ruby >= 2.7: `_1` blocks are `numblock`s; below that `_1`/`_2`
+/// are plain method calls and the block has no arguments.
+pub struct Cfg {
+    numblock: bool,
+}
 
 impl super::NativeCop for UnmodifiedReduceAccumulator {
     fn name(&self) -> &'static str {
@@ -91,9 +95,11 @@ impl super::NativeCop for UnmodifiedReduceAccumulator {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        Ok(Box::new(Cfg {
+            numblock: config.target_ruby_version() >= 2.7,
+        }))
     }
 }
 
@@ -101,6 +107,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             file,
+            numblock: self.numblock,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -110,6 +117,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
+    numblock: bool,
     offenses: Vec<Offense>,
 }
 
@@ -156,6 +164,9 @@ impl Walker<'_, '_> {
             None => vec![],
             Some(p) => {
                 if let Some(n) = p.as_numbered_parameters_node() {
+                    if !self.numblock {
+                        return;
+                    }
                     (1..=n.maximum()).map(numbered_name).collect()
                 } else if p.as_it_parameters_node().is_some() {
                     return;

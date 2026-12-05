@@ -21,10 +21,11 @@
 //! * Before correcting, `verify_autocorrect_notice!` raises
 //!   `RuboCop::Warning` when `AutocorrectNotice` is empty or, with every
 //!   `^# *` removed, does not match the regexp. A native cop can't report a
-//!   warning, so [`Copyright::configure`] returns `Err` for such a
-//!   configuration (the cop then runs in the bridge), as it does for a
-//!   `Notice` or `AutocorrectNotice` that is not a string and for a `Notice`
-//!   Onigmo rejects (upstream raises on every file).
+//!   warning, and the default config's `AutocorrectNotice` is empty, so the
+//!   cop corrects in the bridge (`native_autocorrect` is false); without
+//!   autocorrect no warning is raised and the cop runs natively.
+//!   [`Copyright::configure`] returns `Err` for a `Notice` that is not a
+//!   string or that Onigmo rejects (upstream raises on every file).
 
 use crate::config::regex::{Lazy, compile};
 use crate::config::value::Value;
@@ -37,7 +38,7 @@ pub const COP_NAME: &str = "Style/Copyright";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&Copyright),
-    notes: "0 diffs: spec corpus, corpus (own/default config, --only), stress (Notice variants, AutocorrectNotice, TargetRubyVersion 2.7/3.4), autocorrect -a/-A. Configs whose AutocorrectNotice is empty or doesn't match Notice (upstream raises a Warning when correcting) run in the bridge.",
+    notes: "0 diffs: spec corpus, corpus (own/default config, --only), stress (Notice variants, AutocorrectNotice, TargetRubyVersion 2.7/3.4), autocorrect -a/-A (forced native). Corrects in the bridge: upstream raises a Warning when correcting with an AutocorrectNotice that is empty (the default) or doesn't match Notice, which the runner can't report natively.",
 };
 
 pub struct Copyright;
@@ -53,8 +54,9 @@ struct Cfg {
     notice: String,
     /// `notice_regexp`; `None` when `Notice` is empty (the cop does nothing).
     regexp: Option<onig::Regex>,
-    /// `normalized_autocorrect_notice` and its newline.
-    insertion: String,
+    /// `normalized_autocorrect_notice` and its newline; `None` when
+    /// `verify_autocorrect_notice!` would raise.
+    insertion: Option<String>,
 }
 
 impl super::NativeCop for Copyright {
@@ -74,7 +76,7 @@ impl super::NativeCop for Copyright {
             return Ok(Box::new(Cfg {
                 notice: String::new(),
                 regexp: None,
-                insertion: String::new(),
+                insertion: None,
             }));
         }
         let stripped = match NOTICE_PREFIX.get().find(notice) {
@@ -82,27 +84,26 @@ impl super::NativeCop for Copyright {
             None => notice.clone(),
         };
         let regexp = compile(&stripped, 0).map_err(|e| format!("Notice: {e}"))?;
-        // `verify_autocorrect_notice!`: a configuration that raises
-        // `RuboCop::Warning` when correcting goes to the bridge.
-        let autocorrect_notice = match cop_config.get("AutocorrectNotice") {
-            Some(Value::Str(s)) if !s.is_empty() => s,
-            _ => return Err("AutocorrectNotice is empty or not a string".into()),
+        // `verify_autocorrect_notice!`: `None` where it raises
+        // `RuboCop::Warning` (such runs correct in the bridge).
+        let insertion = match cop_config.get("AutocorrectNotice") {
+            Some(Value::Str(s)) if !s.is_empty() => {
+                let normalized = normalize(s);
+                let bare = COMMENT_PREFIX.get().replace_all(&normalized, "");
+                regexp
+                    .find(&bare)
+                    .is_some()
+                    .then(|| format!("{normalized}\n"))
+            }
+            _ => None,
         };
-        let normalized = normalize(autocorrect_notice);
-        let bare = COMMENT_PREFIX.get().replace_all(&normalized, "");
-        if regexp.find(&bare).is_none() {
-            return Err("AutocorrectNotice does not match Notice".into());
-        }
         Ok(Box::new(Cfg {
             notice: notice.clone(),
             regexp: Some(regexp),
-            insertion: format!("{normalized}\n"),
+            insertion,
         }))
     }
 
-    fn native_autocorrect(&self) -> bool {
-        true
-    }
 }
 
 /// `normalized_autocorrect_notice`.
@@ -172,7 +173,7 @@ impl super::ConfiguredCop for Cfg {
             end,
             ..Default::default()
         };
-        if file.autocorrect {
+        if let (true, Some(insertion)) = (file.autocorrect, &self.insertion) {
             // `insert_notice_before`.
             let toks = tokens.as_slice();
             let mut i = 0;
@@ -188,7 +189,7 @@ impl super::ConfiguredCop for Cfg {
             }
             let (b, e) = toks.get(i).map_or((0, 0), |t| (t.begin, t.end));
             let mut c = Corrector::new(raw.len());
-            if c.insert_before(b, e, self.insertion.as_bytes()).is_ok() {
+            if c.insert_before(b, e, insertion.as_bytes()).is_ok() {
                 offense.correctable = true;
                 offense.corrector = Some(c);
             }
