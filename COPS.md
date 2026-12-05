@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 12 | 0 | 104 | 278 | 394 |
+| true | 12 | 0 | 103 | 279 | 394 |
 | pending | 14 | 0 | 42 | 107 | 163 |
 | false | 5 | 0 | 9 | 42 | 56 |
 
@@ -166,7 +166,7 @@ Default-enabled first, then by cost.
 | Style/CommentAnnotation | true | safe | 437 | 0.08% | verified | zero diffs: spec corpus, 5 repos (src + default), RequireColon: false and custom/non-ASCII/empty Keywords on default repos and an adversarial set (=begin, CRLF, Latin-1); -a/-A autocorrect on rails/mastodon/discourse and specs; invalid Keywords go to the bridge |
 | Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options. |
 | Style/NumericLiteralPrefix | true | safe | 431 | 0.08% | verified | 0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs |
-| Style/AccessorGrouping | true | safe | 427 | 0.08% | ported | both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle separated on default repos; autocorrect native (-a/-A, both styles, 0 diffs). Parser sibling lists and comment association rebuilt on Prism; upstream's NoMethodError when an accessor's left sibling is a Symbol/Integer child (`x = attr_reader :a`, numblock/itblock bodies, csend args) reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction up to a trailing argument comment swallows a closing `)`/`]`/`end` between them, as upstream |
+| Style/AccessorGrouping | true | safe | 427 | 0.08% | verified | verified 12-05, both EnforcedStyles native, 0 diffs: spec corpus + default/* + src/* copdiff, 5-repo difftest, spec suite (37), autocorrect -a/-A on repos + mini corpus, separated on src/* (offenses and -a/-A), Ruby 2.7/3.4 + parser_prism, edge files (visibility, comments/YARD, `#:` annotations, sigs, sclass, Struct.new/Class.new blocks, splat/string args, modifier if, CRLF, Shift_JIS). Upstream NoMethodError when an accessor's left sibling is a Symbol/Integer child reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction to a trailing argument comment swallows a closing `)`/`]`/`end`, as upstream |
 | Layout/MultilineHashBraceLayout | true | safe | 422 | 0.08% | verified | 0 diffs incl. -a/-A corrections: spec corpus (22 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 3 repos (up to 24,972 offenses), edge cases (CRLF, BOM, tabs, heredocs, double splats, comments, nested, &., clobbering) |
 | Style/Next | true | safe | 419 | 0.08% | ported | 0 diffs: spec corpus, 10 real-world runs, autocorrect -a/-A (repos and spec mini corpus), scratch configs (always, AllowConsecutiveConditionals, CRLF, nested reindent, heredocs); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error |
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
