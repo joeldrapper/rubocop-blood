@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 60 | 0 | 188 | 146 | 394 |
-| pending | 101 | 0 | 34 | 28 | 163 |
+| pending | 100 | 0 | 34 | 29 | 163 |
 | false | 24 | 0 | 15 | 17 | 56 |
 
 ## All cops
@@ -677,7 +677,9 @@ Default-enabled first, then by cost.
 | Style/FileOpen | pending |  | 0 | 0.00% | bridge |  |
 | Style/FileRead | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus, src + default corpus (--only), adversarial set; autocorrect a/A by hand |
 | Style/FileTouch | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/FileWrite | pending | safe | 0 | 0.00% | bridge |  |
+| Style/FileWrite | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (48), 5 repos default + src (68), adversarial set at Ruby 2.7/3.3/3.4 
+            (block params, splats, anonymous `*`, heredoc restoration), ISO-8859-1/Shift_JIS LF/CRLF; 
+            -a/-A byte-identical on rails/mastodon/discourse, spec corpus and fixtures |
 | Style/HashConversion | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/HashExcept | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/HashFetchChain | pending | unsafe | 0 | 0.00% | bridge |  |
