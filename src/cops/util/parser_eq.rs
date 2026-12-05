@@ -954,34 +954,66 @@ impl ParserEq<'_> {
             }
             return cuts.len() + 1;
         }
-        // With escapes: each raw line yields its own line end plus the
-        // `\n` escapes in it.
-        let mut start = 0;
-        let mut raw_start = 0;
-        for &c in &cuts {
-            let mut newlines = 1;
-            if kind == Lit::Interp {
-                let line = &content[raw_start..c];
-                let mut bs = 0;
-                for &b in line {
-                    if b == b'n' && bs % 2 == 1 {
-                        newlines += 1;
-                    }
-                    bs = if b == b'\\' { bs + 1 } else { 0 };
+        // With escapes: each raw line yields the unescaped lines it decodes
+        // to. The Parser gem decodes the line (`\x0a`, `\012`, `\u{a}`, `\cj`
+        // and `\n` all give a line end); Prism's translation instead counts
+        // only `\n` escapes, and drops whatever unescaped lines that count
+        // leaves after the last raw line.
+        let whitequark = self.fold_signed_numeric;
+        let newlines_in = |line: &[u8], last: bool| -> usize {
+            if kind != Lit::Interp {
+                return usize::from(!last);
+            }
+            if whitequark {
+                let decoded = crate::tokens::unescape_string(line, b"\"");
+                return decoded.iter().filter(|&&b| b == b'\n').count();
+            }
+            let mut n = 0;
+            let mut bs = 0;
+            for &b in line {
+                if b == b'n' && bs % 2 == 1 {
+                    n += 1;
+                }
+                bs = if b == b'\\' { bs + 1 } else { 0 };
+            }
+            // `count -= 1 if line.match?(/(?:\A|[^\\])(?:\\\\)*\\n\z/)`
+            if last && n > 0 && line.ends_with(b"\\n") {
+                let run = line[..line.len() - 1]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                if run % 2 == 1 {
+                    n -= 1;
                 }
             }
+            n + usize::from(!last)
+        };
+        let take = |start: usize, mut lines: usize| -> usize {
             let mut end = start;
-            while newlines > 0 && end < unescaped.len() {
+            while lines > 0 && end < unescaped.len() {
                 if unescaped[end] == b'\n' {
-                    newlines -= 1;
+                    lines -= 1;
                 }
                 end += 1;
             }
+            end
+        };
+        let mut start = 0;
+        let mut raw_start = 0;
+        for &c in &cuts {
+            let end = take(start, newlines_in(&content[raw_start..c], false));
             piece(out, &unescaped[start..end]);
             start = end;
             raw_start = c;
         }
-        piece(out, &unescaped[start..]);
+        let rest = if whitequark || kind != Lit::Interp {
+            unescaped.len()
+        } else {
+            // Prism keeps `count + 1` more unescaped lines.
+            take(start, newlines_in(&content[raw_start..], true) + 1)
+        };
+        piece(out, &unescaped[start..rest]);
         cuts.len() + 1
     }
 
@@ -1502,5 +1534,64 @@ mod tests {
         assert_eq!(sexp(":\"a\nb\""), sexp("%s(a\nb)"));
         assert_eq!(sexp(":\"a\nb\""), sexp("{\"a\nb\": 1}"));
         assert_ne!(sexp(":\"a\nb\""), sexp(":\"a\\nb\""));
+    }
+
+    /// A raw line's line-end escapes: the Parser gem decodes every escape,
+    /// Prism's translation counts only `\n` (and drops the unescaped lines
+    /// its count leaves over). Upstream under each engine:
+    /// `"\x0a⏎b"` is `(dstr (str "\n\n") (str "b"))` / `(dstr (str "\n") (str "\n"))`.
+    #[test]
+    fn line_end_escapes_split_by_engine() {
+        let sexp = |src: &str, whitequark: bool| {
+            let parse = ruby_prism::parse(src.as_bytes());
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let node = program.statements().body().iter().next().unwrap();
+            let eq = super::ParserEq {
+                src: src.as_bytes(),
+                file_path: None,
+                fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                stale_heredoc_hash: false,
+                transcoded: false,
+            };
+            String::from_utf8(eq.sexp(&node)).unwrap()
+        };
+        let cases = [
+            (
+                "\"\\x0a\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\u{a}\\012\nb\"",
+                "(dstr (str 3:\n\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\cj\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\n\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 2:\n\n) (str 1:b))",
+            ),
+            (
+                ":\"\\x0a\nb\"",
+                "(dsym (str 2:\n\n) (str 1:b))",
+                "(dsym (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"a\\\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+        ];
+        for (src, wq, prism) in cases {
+            assert_eq!(sexp(src, true), wq, "{src:?} parser_whitequark");
+            assert_eq!(sexp(src, false), prism, "{src:?} parser_prism");
+        }
     }
 }
