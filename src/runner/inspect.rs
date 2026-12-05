@@ -531,11 +531,14 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and
     // then Prism parses with that encoding; leave those to the bridge.
+    // `Parser::Source::Buffer.recognize_encoding` only reads a comment line
+    // (the first, or the second after a shebang), so code that merely
+    // mentions `Encoding::UTF_8` stays native.
     let raw = &src.raw;
     let head = raw
         .split(|&b| b == b'\n')
         .take(2)
-        .any(|l| l.windows(6).any(|w| w == b"coding"));
+        .any(|l| l.first() == Some(&b'#') && l.windows(6).any(|w| w == b"coding"));
     if head || src.encoding() != crate::source::encodings::Encoding::UTF_8 {
         return SyntaxVerdict::Unknown;
     }
