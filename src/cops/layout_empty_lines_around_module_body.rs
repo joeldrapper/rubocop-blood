@@ -54,6 +54,10 @@ impl super::NativeCop for EmptyLinesAroundModuleBody {
         )?;
         Ok(Box::new(Settings { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {
