@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 32 | 0 | 187 | 175 | 394 |
-| pending | 37 | 0 | 64 | 62 | 163 |
+| pending | 34 | 0 | 67 | 62 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -784,7 +784,7 @@ Default-enabled first, then by cost.
 | Style/FileWrite | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (48), 5 repos default + src (68), adversarial set at Ruby 2.7/3.3/3.4 
             (block params, splats, anonymous `*`, heredoc restoration), ISO-8859-1/Shift_JIS LF/CRLF; 
             -a/-A byte-identical on rails/mastodon/discourse, spec corpus and fixtures |
-| Style/HashConversion | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/HashConversion | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A corrections: spec corpus (94 offenses), 5 repos src/default (rails 41, discourse 17, sinatra 1), edge cases (AllowSplatArgument true/false/nil, Ruby 2.7/3.3/3.4, CRLF, Latin-1, Shift_JIS, binary, op-assign `Hash[x] += 1`, super/yield/setter/operator parents, block-pass, anonymous `*`/`**`/`&`); `a.+Hash[x, y]` raises ClobberingError upstream: same cop error |
 | Style/HashExcept | pending | unsafe | 0 | 0.00% | verified | 0 diffs (offenses, -a, -A); `hash_subset` (the `HashSubset` mixin) is reusable by Style/HashSlice; reproduces upstream's NoMethodError on a receiverless or `()` receiver |
 | Style/HashFetchChain | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/HashSlice | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (43 offenses), --only corpus src+default (36), adversarial inputs with ActiveSupportExtensionsEnabled/TargetRubyVersion 2.4/3.4 (csend, `not`, parens, %w/%i/%W/%I keys, heredocs, multi-line strings, CRLF) incl. -a/-A by hand; `nil.begin_type?` NoMethodError reproduced |
@@ -806,7 +806,7 @@ Default-enabled first, then by cost.
 | Style/MagicCommentFormat | pending | safe | 0 | 0.00% | bridge |  |
 | Style/MapCompactWithConditionalBlock | pending | unsafe | 0 | 0.00% | ported | first-match pattern semantics, `ignore_node` early return (drops nested and `filter_map { ... }.compact` duplicates) and the NoMethodError on `if c; else; next; end` guards reproduced |
 | Style/MapIntoArray | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, tap/asgn paths, return value use, CRLF, multibyte, numbered/it blocks, PreferredMethods), -a/-A by hand |
-| Style/MapJoin | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/MapJoin | pending | unsafe | 0 | 0.00% | ported | 0 diffs (offenses, -a, -A): spec corpus, real-world corpus (`--only`, pending, unsafe), ~100 adversarial inputs at Ruby 2.6/3.3/3.4/4.0 and both parser engines (numblock by target Ruby; itblock only on parser_prism >= 3.4; `|x,|`; op-assign `join`; multiline receivers). Quirk kept: a receiver ending on an earlier line is cut from its end, so a comment between it and `.map` is removed too |
 | Style/MapToHash | pending | unsafe | 0 | 0.00% | verified | 0 diffs: copdiff, repo and spec-suite difftests, -a/-A on repos and mini corpus; edge cases (mlhs unwrap, op-assign, ::, CRLF, line breaks) checked. |
 | Style/MapToSet | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (default and enabled config), edge cases (&., numbered/it blocks, block-pass, op-assign, multiline, CRLF, comments); -a/-A autocorrect. No options. |
 | Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | verified | no own options; 0 diffs: spec corpus (14), 5 repos default (13), src repos with 
@@ -861,7 +861,11 @@ Default-enabled first, then by cost.
 | Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus (3), edge cases (Max 1/2/3/nil/false; Max 0, 2.5, '2' go to the bridge; Ruby 2.7, 3.4, parser_prism), 
             5 repos src+default copdiff and difftest, spec-suite difftest; cargo test passes; no autocorrect upstream |
 | Style/SelectByKind | pending | unsafe | 0 | 0.00% | ported |  |
-| Style/SelectByRange | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/SelectByRange | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), 
+            edge cases (block/numblock/itblock, csend, hash receivers, negations, CRLF, UTF-8, heredocs, nested clobbering) 
+            under Ruby 2.6/2.7/3.3/3.4 targets; `between?` accepts any two Parser arguments (splats, block passes, 
+            keyword hashes), whose sources build the corrected range, as upstream; `it` blocks are itblocks only for 
+            Ruby >= 3.4 under parser_prism (Parser reads `it` as a call); the correction keeps a binary file's bytes |
 | Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/SendWithLiteralMethodName | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, real-world corpus, AllowSend true/false/absent; string reserved words are reported (upstream quirk). |
 | Style/SingleLineDoEndBlock | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 5 repos (default + src), InspectBlocks/LineLength/tab-width scratch configs and repos with InspectBlocks; autocorrect -a/-A (repos + rubocop spec mini corpus); single_line? is do/end on one line (a chained block spanning lines counts) |
