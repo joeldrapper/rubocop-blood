@@ -45,7 +45,9 @@
 //!   Ruby and Rails versions as recorded in `vendor/rubocop/registry.json`.
 //! - Syntax: a cop never sees a file Prism rejects, or one the worker's
 //!   parser rejects for the target Ruby (upstream runs no cop but
-//!   `Lint/Syntax` on those); such files go to the bridge whole.
+//!   `Lint/Syntax` on those). At a Prism target, when every cop in the
+//!   team is a core cop, the runner reports `Lint/Syntax` for them natively
+//!   (`lint_syntax::prism_offenses`); otherwise they go to the bridge whole.
 //! - Disable comments, `Lint/RedundantCopDisableDirective`, sorting.
 //! - Autocorrect: whether the cop corrects in this run (`-a`/`-A`,
 //!   `AutoCorrect`, `Safe`/`SafeAutoCorrect`, from the cop's
