@@ -114,8 +114,8 @@ Default-enabled first, then by cost.
             Parser shapes) at TargetRubyVersion 2.7/3.3/4.0. Known divergence: in a binary-encoded file a 
             forbidden name holding a non-UTF-8 byte is shown with U+FFFD (upstream writes the raw byte). |
 | Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | verified | Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). 
-            Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
-            (rails src), where no native correction is applied yet (runner gap, any cop). |
+            Native autocorrect: difftest `-a`/`-A` clean on the spec suites and the full corpus 
+            (rubocop-md Markdown files in rails src included). |
 | Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | verified | Built on `SurroundingSpace` (`src/cops/mixins`). Native autocorrect. Every style and empty-braces style checked on the corpus and edge cases. |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); native autocorrect. |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
