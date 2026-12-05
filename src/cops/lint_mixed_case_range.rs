@@ -30,8 +30,11 @@
 //!   `unescaped`: Parser transcodes a non-UTF-8 source (Shift_JIS, EUC-JP,
 //!   Latin-1, ...) to UTF-8 before lexing, so `'あ'` is one UTF-8 character
 //!   while the bytes an escape spells (`"\x82\xA0"`) stay as they are. Its
-//!   length counts bytes in a binary file or a string forced to binary,
-//!   UTF-8 characters otherwise (an invalid byte is
+//!   length counts bytes in a binary file (unless a `\u` escape made the
+//!   value UTF-8, Prism's forced-UTF-8 flag, which only the Parser gem
+//!   honours: under `parser_prism`, the default from Ruby 3.3, the value
+//!   stays binary), UTF-8 characters otherwise,
+//!   also where Prism flags it forced-binary (an invalid byte is
 //!   one character, as Ruby counts a broken string). Parenthesized bounds
 //!   (`begin`), `dstr` and `__FILE__` never make a one-letter value.
 //! * `regexp` = RegularExpressionNode, InterpolatedRegularExpressionNode and
@@ -96,6 +99,7 @@ impl super::ConfiguredCop for Cfg {
             buf: &buf,
             source: file.source,
             binary: file.source.encoding().is_binary(),
+            whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
             seen: std::collections::HashSet::new(),
         };
@@ -108,6 +112,8 @@ struct Walker<'b, 's> {
     buf: &'b regexp_source::Buffer<'s>,
     source: &'s crate::source::SourceFile,
     binary: bool,
+    /// `ParserEngine` is the Parser gem (Prism's translation otherwise).
+    whitequark: bool,
     offenses: Vec<Offense>,
     seen: std::collections::HashSet<(usize, usize)>,
 }
@@ -156,7 +162,11 @@ impl Walker<'_, '_> {
     /// source), with its `String#length`.
     fn str_value(&self, node: &ruby_prism::StringNode<'_>) -> (Vec<u8>, usize) {
         let v = utf8_value(self.source, node);
-        let len = if self.binary || node.is_forced_binary_encoding() {
+        // Only a binary source gives `ASCII-8BIT` values; there the Parser
+        // gem (not Prism's translation) makes a `\u` escape's value UTF-8.
+        // Elsewhere the value is UTF-8 even when an escape spells a byte
+        // (Prism's forced-binary flag).
+        let len = if self.binary && !(self.whitequark && node.is_forced_utf8_encoding()) {
             v.len()
         } else {
             regexp_tree::char_count(&v)
