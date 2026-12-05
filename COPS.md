@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 17 | 0 | 129 | 248 | 394 |
-| pending | 20 | 0 | 54 | 89 | 163 |
+| true | 17 | 0 | 128 | 249 | 394 |
+| pending | 20 | 0 | 53 | 90 | 163 |
 | false | 8 | 0 | 11 | 37 | 56 |
 
 ## All cops
@@ -323,7 +323,7 @@ Default-enabled first, then by cost.
 | Layout/LeadingEmptyLines | true | safe | 35 | 0.01% | ported | 0 diffs: spec corpus, real-world runs, autocorrect `-a`/`-A`; scratch cases (comment-only, `=begin`, `__END__`, empty/blank, CRLF, BOM, leading `\` continuation, Ruby 2.7/3.4) except the Parser-gem token gap for `=begin`/`=end` at the very end of a file (target < 3.3: range ends 2 chars early) |
 | Layout/BeginEndAlignment | true | safe | 35 | 0.01% | bridge |  |
 | Lint/AmbiguousRegexpLiteral | true | safe | 34 | 0.01% | bridge |  |
-| Style/RandomWithOffset | true | safe | 34 | 0.01% | ported | 0 diffs: spec corpus, corpus; autocorrect native |
+| Style/RandomWithOffset | true | safe | 34 | 0.01% | verified | Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 variants, edge files (CRLF, BOM, multibyte, spaced signs at 2.7 and 3.4, __LINE__, &., blocks); -a/-A acdiff 0 diffs |
 | Lint/NonLocalExitFromIterator | true |  | 33 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own + default config (cop has no options), edge cases (numblock/itblock by target Ruby 3.3/3.4, lambda/define_method, shadow args, **nil, blocks in receivers) |
 | Style/StabbyLambdaParentheses | true | safe | 32 | 0.01% | verified | 0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures for EnforcedStyle require_parentheses/require_no_parentheses/invalid at TargetRubyVersion 2.6/2.7/3.4 incl. -a/-A: anonymous */**/&/**nil params, comment/backslash/tab padding, braced vs brace-less hashes, blocks/numblock/itblock/lambdas in defaults, mlhs first vs later, block locals, heredoc/dstr/xstr/%w defaults, multiline, nested lambdas, `_1`/`it` lambdas, directives, CRLF, Shift_JIS |
 | Lint/NonDeterministicRequireOrder | true | unsafe | 32 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, default repos at TargetRubyVersion 2.7 and 2.6 (max_ruby 2.7), block/numblock/itblock and &method(:require) fixtures at 2.0/2.6/2.7/3.0/3.4; -a/-A difftest on repos and specs; upstream NoMethodError for Dir.glob(&method(:require)) reproduced. |
@@ -539,7 +539,7 @@ Default-enabled first, then by cost.
 | Style/OpenStructUse | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src+default repos, repo and spec-suite difftests; no options, no autocorrect |
 | Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
 | Style/PartitionInsteadOfDoubleSelect | pending | unsafe | 0 | 0.00% | verified | verified 0 diffs: spec corpus, 5 repos, -a/-A (spec corpus, rails, mastodon, sinatra, discourse), edge/adversarial set at Ruby 2.6/3.3/3.4/parser_prism; the -A cop-error vs ClobberingError order matches since the runner fix (#294); no options |
-| Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
+| Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | verified | verified 0 diffs: spec corpus, 5 default repos, TargetRuby 2.6/2.7/3.3/3.4 + Safe/SafeAutoCorrect variants, -a/-A acdiff (specs, rails/mastodon/sinatra/discourse, variants), edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it) |
 | Style/QuotedSymbols | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos default config, 3 EnforcedStyles x 3 StringLiterals settings (single/double/disabled) + Preview on 3 repos, -a/-A on spec corpus + 3 repos + 3 variants, edge cases (CRLF, BOM, binary, Shift_JIS, multibyte, labels, patterns, dsym-shaped multi-line, `{a: :"a"}` hash_key? quirk) |
 | Style/ReduceToHash | pending | unsafe | 0 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), TargetRubyVersion 2.5/2.6/2.7/3.3/3.4, adversarial set incl. CRLF, BOM, ISO-8859-1, tabs, heredocs, numblocks, `&.`; no cop options |
 | Style/RedundantArgument | pending | unsafe | 0 | 0.00% | ported |  |
