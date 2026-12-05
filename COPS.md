@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 22 | 0 | 184 | 188 | 394 |
-| pending | 27 | 0 | 65 | 71 | 163 |
-| false | 9 | 0 | 19 | 28 | 56 |
+| pending | 27 | 0 | 63 | 73 | 163 |
+| false | 9 | 0 | 18 | 29 | 56 |
 
 ## All cops
 
@@ -784,7 +784,7 @@ Default-enabled first, then by cost.
 | Style/CollectionCompact | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (43 offenses; -a/-A on a 9-dir mini corpus), AllowedReceivers variants (plain, dotted, const-qualified, ivar, self., non-array/nil to the bridge), TargetRubyVersion 2.3/2.5/2.6/2.7/3.0/3.1/3.3/3.4, Safe/SafeAutoCorrect, edge cases (&., numblock/itblock, block-arg shapes, to_enum/lazy, grep_v(::NilClass), heredocs, CRLF, ISO-8859-1, Shift_JIS); upstream's NoMethodError on a bare `grep_v(nil)` and an argument-less block reproduced as cop errors |
 | Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF) |
 | Style/CombinableDefined | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (`--only`), `-a`/`-A`; quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error) |
-| Style/ComparableBetween | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
+| Style/ComparableBetween | pending | unsafe | 0 | 0.00% | verified | Verified: 0 diffs (offenses, -a, -A) on spec corpus, 5 repos x src/default, full rubocop spec suite (mini corpus for -a/-A); scratch configs Safe/SafeAutoCorrect/AutoCorrect true/false, Ruby 2.7/3.4 (parser_prism), CRLF, ISO-8859-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, anonymous forwarding, block pass; `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
 | Style/ComparableClamp | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ConcatArrayLiterals | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DataInheritance | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (9 offenses), real repos src+default (6, in discourse), 
@@ -801,7 +801,7 @@ Default-enabled first, then by cost.
             AllowedParentClasses, specs -A; ~85 hand-written edge cases 
             incl. -A under every style |
 | Style/EmptyHeredoc | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (21 offenses) and its mini corpus, Style/StringLiterals variants (single, double_quotes, disabled double_quotes) on edge cases (quoted/backtick/dotted/nested/interpolated heredocs, several per line, &., numblock/itblock, `;` on the opener line, no final newline, CRLF, ISO-8859-1, Shift_JIS); the cop has no options of its own |
-| Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, --only real corpus (src + default) in both styles, adversarial set (elsif outcomes, heredocs, CRLF, multibyte, command calls, nested interpolation); autocorrect a/A by hand |
+| Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g02, both styles), src + default repos, rubocop spec suite (35 offenses), EnforcedStyle ternary and trailing_conditional on the default repos, edge cases (elsif/unless outcomes, nil/empty heredoc and %q() outcomes, multi-statement bodies, command calls with &./super/yield/&blk/block, setter/operator branches, nested interpolation in dsym/regexp/xstr, numblock/itblock, CRLF, ISO-8859-1, Shift_JIS, Ruby 2.7/3.4); unknown EnforcedStyle goes to the bridge |
 | Style/EndlessMethod | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (29 groups), 5 repos src + default, every EnforcedStyle at 
             TargetRubyVersion 3.4 and 4.0, IndentationWidth/LineLength/IndentationStyle/
             SpaceInsideParens variants, ISO-8859-1/Shift_JIS/CRLF fixtures; -a/-A on 
@@ -969,7 +969,7 @@ Default-enabled first, then by cost.
             (mixins/variable_force.rs) |
 | Lint/UnusedPrivateMethod | false |  | 0 | 0.00% | bridge |  |
 | Naming/InclusiveLanguage | false | safe | 0 | 0.00% | bridge |  |
-| Style/ArrayCoercion | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (`--only`), adversarial -a/-A |
+| Style/ArrayCoercion | false | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default (63 offenses), rubocop spec suite, no options beyond Enabled/Safe; edge cases (`&.`, `::Array`, block/block-pass, ternary, elsif, empty else, unless/else, pattern guards, `%w[]`, `[*]`, heredoc operands, numblock/itblock, CRLF, Latin-1, Shift_JIS, Ruby 2.7/3.4, --only and config-enabled) |
 | Style/ArrayFirstLast | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own + default config, ~100 edge cases (CRLF, 
             csend chains, blocks, index assignments, signed/large ints) under both parser 
             engines; autocorrect native (-a/-A on rails/mastodon/discourse, -A on spec 
