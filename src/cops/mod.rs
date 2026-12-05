@@ -188,6 +188,10 @@ pub struct FileContext<'a> {
     /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
     /// process (`Lint/ShadowedException` resolves constants in it).
     pub parallel: bool,
+    /// The run's registry options (`--only`, `--safe`, pending and preview
+    /// flags), for cops that ask `processed_source.registry.enabled?` about
+    /// another cop. `None` outside a run: default options.
+    pub registry: Option<&'a crate::config::RegistryOptions>,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -224,6 +228,7 @@ impl<'a> FileContext<'a> {
             autocorrect: false,
             stdin: false,
             parallel: false,
+            registry: None,
         }
     }
 
