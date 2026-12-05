@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 61 | 0 | 188 | 145 | 394 |
-| pending | 109 | 0 | 29 | 25 | 163 |
+| true | 60 | 0 | 188 | 146 | 394 |
+| pending | 107 | 0 | 30 | 26 | 163 |
 | false | 26 | 0 | 13 | 17 | 56 |
 
 ## All cops
@@ -540,7 +540,7 @@ Default-enabled first, then by cost.
 | Bundler/InsecureProtocolSource | true | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A, AllowHttpProtocol fixtures |
 | Lint/UriRegexp | true | safe | 0 | 0.00% | verified | spec corpus, 5 repos (own and default config), TargetRubyVersion 3.3/3.4, -a/-A autocorrect |
 | Lint/FlipFlop | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo dirs (no offenses), 16-case edge file (if/unless/while/until/ternary/!/not/&&/||/and/when, nested, beginless/endless, integer literals); no options, no autocorrect |
-| Lint/RegexpAsCondition | true | safe | 0 | 0.00% | bridge |  |
+| Lint/RegexpAsCondition | true | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own + default config), edge files at Ruby 2.7 and 3.4 (CRLF, Shift_JIS, binary, UTF-8; offenses and -a/-A output), autocorrect a/A on rails/mastodon/discourse and A on specs. No config options. |
 | Lint/ShadowedArgument | true |  | 0 | 0.00% | bridge |  |
 | Lint/Syntax | true |  | 0 | 0.00% | bridge |  |
 | Lint/UnderscorePrefixedVariableName | true |  | 0 | 0.00% | bridge |  |
@@ -608,7 +608,7 @@ Default-enabled first, then by cost.
 | Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/NameTypo | pending |  | 0 | 0.00% | bridge |  |
-| Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | bridge |  |
+| Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect |
 | Lint/NonAtomicFileOperation | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/NumberedParameterAssignment | pending |  | 0 | 0.00% | bridge |  |
 | Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | bridge |  |
@@ -730,7 +730,7 @@ Default-enabled first, then by cost.
 | Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | ported |  |
-| Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | ported | 0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\M-\xHH` masking quirk), \xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\M-\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages) |
 | Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantStringEscape | pending | safe | 0 | 0.00% | ported | 0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs. |
