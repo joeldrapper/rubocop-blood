@@ -42,9 +42,13 @@ use ruby_prism::{AssocNode, CallNode, Node, Visit};
 pub const COP_NAME: &str = "Security/JSONLoad";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&JsonLoad),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests \
+            (corpus + spec mini corpus), fixtures at TargetRubyVersion 2.6/3.4 with -a/-A and \
+            SafeAutoCorrect true/Enabled false: ::JSON/JSON::load/Foo::JSON, csend, &blk, splats, \
+            **opts, forwarding, shorthand/string/quoted/%s/dsym keys, nested pairs, hash patterns \
+            (key:, \"key\":), lambdas/blocks, dstr/xstr/heredoc args, directives, CRLF, ISO-8859-1",
 };
 
 pub struct JsonLoad;

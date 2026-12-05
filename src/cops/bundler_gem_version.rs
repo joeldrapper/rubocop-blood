@@ -20,11 +20,15 @@
 //!   `branch`/`ref`/`tag` and whose value is a Parser `str`.
 //!
 //! A `&blk` argument is a Parser argument but matches neither.
+//!
+//! `match?` raises `ArgumentError` (`invalid byte sequence in UTF-8`) on a
+//! `str` value broken in its encoding ([`broken`]) that it reaches before a
+//! match; that is reported as a cop error on the `send`.
 
 use super::bundler_gem_comment::gem_declaration::{
-    StrCtx, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+    StrCtx, broken, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
 };
-use super::util::{offense, send_range};
+use super::util::{column, offense, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -35,10 +39,16 @@ const REQUIRED_MSG: &str = "Gem version specification is required.";
 const FORBIDDEN_MSG: &str = "Gem version specification is forbidden.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&GemVersion),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures \
-            (both styles, AllowedGems, str/dstr shapes, commit-reference keys)",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures \
+            (emacs output incl. cop errors) for required/forbidden, invalid \
+            EnforcedStyle, AllowedGems (list, scalar, nil, non-str), Include \
+            (*.gemfile/Gemfile/gems.rb vs others), str/dstr/heredoc/%-literal/ \
+            ?c/__FILE__/xstr/sym shapes, multiline values, commit-reference key \
+            and value shapes, csend/receivers, _1/it at 2.6/3.4, directives, CRLF, \
+            broken \\x escapes raising ArgumentError in UTF-8, ISO-8859-1, \
+            Shift_JIS and binary sources; no autocorrect upstream",
 };
 
 pub struct GemVersion;
@@ -100,10 +110,25 @@ fn version_specification(value: &[u8]) -> bool {
         })
 }
 
-fn includes_version_specification(args: &[Node<'_>], path: StrCtx<'_>) -> bool {
-    args.iter().any(|a| {
-        is_parser_str(a) && parser_str_value(a, path).is_some_and(|v| version_specification(&v))
-    })
+/// `includes_version_specification?`: the first `str` argument whose value
+/// matches decides; `Err` when a value tried first is broken in its encoding
+/// (`match?` raises `ArgumentError`).
+fn includes_version_specification(args: &[Node<'_>], path: StrCtx<'_>) -> Result<bool, ()> {
+    for a in args {
+        if !is_parser_str(a) {
+            continue;
+        }
+        let Some(v) = parser_str_value(a, path) else {
+            continue;
+        };
+        if broken(a, &v, path) {
+            return Err(());
+        }
+        if version_specification(&v) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn includes_commit_reference(args: &[Node<'_>]) -> bool {
@@ -127,28 +152,45 @@ fn includes_commit_reference(args: &[Node<'_>]) -> bool {
 }
 
 impl Cfg {
-    fn offense(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> bool {
+    /// `Err` when upstream's `on_send` raises.
+    fn offense(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> Result<bool, ()> {
         let args = parser_arguments(call);
         let name = parser_str_value(&args[0], path).expect("str");
         if self.allowed.contains(&name) {
-            return false;
+            return Ok(false);
         }
         let specified =
-            includes_version_specification(&args, path) || includes_commit_reference(&args);
-        specified != self.required
+            includes_version_specification(&args, path)? || includes_commit_reference(&args);
+        Ok(specified != self.required)
     }
 }
 
-struct Walk<'c> {
+struct Walk<'c, 'f> {
     cfg: &'c Cfg,
+    file: &'c super::FileContext<'f>,
     /// The file, for string values (`__FILE__`, encoding).
     path: StrCtx<'c>,
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walk<'_> {
+impl<'pr> Visit<'pr> for Walk<'_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if is_gem_declaration(node) && self.cfg.offense(node, self.path) {
+        let result = if is_gem_declaration(node) {
+            self.cfg.offense(node, self.path)
+        } else {
+            Ok(false)
+        };
+        if result.is_err() {
+            let begin = node.location().start() as usize;
+            self.file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(self.file.source.line_index().line_of(begin) as u64 + 1),
+                column: Some(column(self.file.source, begin) as u64),
+                class: "ArgumentError".into(),
+                message: "invalid byte sequence in UTF-8".into(),
+            });
+        }
+        if result == Ok(true) {
             let (begin, end) = send_range(node);
             let msg = if self.cfg.required {
                 REQUIRED_MSG
@@ -172,6 +214,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walk {
             cfg: self,
+            file,
             path: StrCtx {
                 path: file.path.as_os_str().as_encoded_bytes(),
                 source: file.source,

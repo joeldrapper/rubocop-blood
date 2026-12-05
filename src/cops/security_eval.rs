@@ -36,9 +36,14 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Security/Eval";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Eval),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures (recursive_literal? shapes)",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), fixtures at \
+            TargetRubyVersion 2.6/default/3.4 and ParserEngine parser_prism (recursive_literal? \
+            shapes: operators, csend, !/not on regexp and ranges, flip-flops, xstr, dsym, \
+            %-literals, heredocs, __FILE__/__LINE__/__ENCODING__, splat/kwsplat/block-pass, \
+            binding(&b)/binding(), cbase/scoped Kernel, _1/it, directives), CRLF, magic \
+            encoding, invalid UTF-8; no autocorrect",
 };
 
 const MSG: &str = "The use of `eval` is a serious security risk.";

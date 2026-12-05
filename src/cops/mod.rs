@@ -192,6 +192,20 @@ pub struct FileContext<'a> {
     /// flags), for cops that ask `processed_source.registry.enabled?` about
     /// another cop. `None` outside a run: default options.
     pub registry: Option<&'a crate::config::RegistryOptions>,
+    /// Corrections tied to no offense ([`Self::correct`]), drained by the
+    /// runner after each cop.
+    pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
+}
+
+/// A correction a cop makes with upstream's `Base#correct(range)` outside
+/// `add_offense` (`Style/BisectedAttrAccessor` corrects in `after_class`).
+#[derive(Debug, Clone)]
+pub struct CorrectionOnly {
+    /// Where the node the cop was visiting starts: a `ClobberingError` is
+    /// reported there, and drops the corrections the same visit makes
+    /// after it.
+    pub visited_at: usize,
+    pub corrector: crate::corrector::Corrector,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -229,6 +243,22 @@ impl<'a> FileContext<'a> {
             stdin: false,
             parallel: false,
             registry: None,
+            corrections: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Upstream's `Base#correct(range) { |corrector| ... }` outside
+    /// `add_offense`: when the cop autocorrects ([`Self::autocorrect`]),
+    /// `corrector` joins the cop's corrections in the order given, with no
+    /// directive check and no offense. Otherwise it is dropped. An empty
+    /// corrector is dropped too (upstream's `corrector.empty?`).
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn correct(&self, visited_at: usize, corrector: crate::corrector::Corrector) {
+        if self.autocorrect && !corrector.is_empty() {
+            self.corrections.borrow_mut().push(CorrectionOnly {
+                visited_at,
+                corrector,
+            });
         }
     }
 
@@ -2492,7 +2522,10 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Style/ZeroLengthPredicate").is_none());
+        // Any cop still on the bridge has no native implementation.
+        if let Some((name, _)) = ALL.iter().find(|(_, c)| c.native.is_none()) {
+            assert!(find(name).is_none(), "{name}");
+        }
         assert!(find("Custom/NotACop").is_none());
     }
 }
