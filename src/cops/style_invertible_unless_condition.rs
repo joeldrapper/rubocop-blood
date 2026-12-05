@@ -92,9 +92,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
         // Parser gem, or Prism below Ruby 3.4), an `:it` entry would make it
         // invertible; that shape is not modelled natively, so the bridge
         // runs such a configuration.
-        if inverse.contains_key(&b"it"[..])
-            && (config.parser_engine() == "parser_whitequark" || config.target_ruby_version() < 3.4)
-        {
+        if inverse.contains_key(&b"it"[..]) && !config.it_block() {
             return Err("InverseMethods with :it (implicit it as a send)".into());
         }
         let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());

@@ -69,7 +69,7 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let it_lvar = file.config.target_ruby_version() >= 3.4;
+        let it_lvar = file.config.it_block();
         check(file.source, &file.parse.node(), it_lvar)
     }
 }

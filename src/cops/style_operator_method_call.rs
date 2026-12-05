@@ -84,8 +84,7 @@ impl super::NativeCop for OperatorMethodCall {
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
-            it_lvar: config.parser_engine() != "parser_whitequark"
-                && config.target_ruby_version() >= 3.4,
+            it_lvar: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

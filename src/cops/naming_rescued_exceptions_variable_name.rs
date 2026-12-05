@@ -85,8 +85,7 @@ impl super::NativeCop for RescuedExceptionsVariableName {
                 .ok_or("PreferredName is not a string")?
                 .to_string(),
         };
-        let it_lvar =
-            config.parser_engine() != "parser_whitequark" && config.target_ruby_version() >= 3.4;
+        let it_lvar = config.it_block();
         Ok(Box::new(Cfg { preferred, it_lvar }))
     }
 }

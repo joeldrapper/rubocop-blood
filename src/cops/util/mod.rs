@@ -131,6 +131,10 @@ pub fn allowed_patterns(
     }
     all.into_iter()
         .map(|v| match v {
+            // A binary (`/n`) regexp raises on non-ASCII text upstream.
+            Value::Regexp(r) if r.compiled().is_none() => {
+                Err(format!("pattern {} can't match natively", r.source))
+            }
             Value::Regexp(r) => Ok(r),
             Value::Str(s) => {
                 let r = Arc::new(Regexp::new(s.clone(), 0));
