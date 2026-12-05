@@ -70,6 +70,10 @@ impl super::NativeCop for EmptyConditionalBody {
             allow_comments: cop_config.get("AllowComments").is_some_and(Value::truthy),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

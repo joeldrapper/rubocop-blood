@@ -47,11 +47,16 @@ const METHODS: [&[u8]; 3] = [
 ];
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DependencyVersion),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures \
-            (both styles, AllowedGems incl. `~`, multi-line strings/heredocs, \
-            `__FILE__`, commit-reference shapes, no-argument `NoMethodError`)",
+    notes: "0 diffs: spec corpus g01-g04, 10 corpus variants (copdiff + difftest), \
+            fixtures (emacs output incl. cop errors) for EnforcedStyle required/forbidden, \
+            AllowedGems [] / string scalar / [~] / ~ / mixed [1, true, strs, non-ASCII], \
+            Include override (*.rb, Gemfile), TargetRubyVersion 2.6/3.4 (`_1`/`it` receivers), \
+            csend, `::Const`, dstr/sym/splat/block-pass/`**opts` args, %q/%w/xstr/?1/adjacent \
+            strs, heredocs, `__FILE__`, commit refs (branch/ref/tag, braced, str/sym/dstr values), \
+            second Gem::Specification block, directives, CRLF, ISO-8859-1, \
+            no-argument/`||=` NoMethodError; not correctable",
 };
 
 pub struct DependencyVersion;
