@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 11 | 0 | 62 | 321 | 394 |
+| true | 11 | 0 | 61 | 322 | 394 |
 | pending | 2 | 0 | 38 | 123 | 163 |
 | false | 2 | 0 | 7 | 47 | 56 |
 
@@ -72,7 +72,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineMethodCallBraceLayout | true | safe | 2220 | 0.41% | verified | 0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default (210), new_line/same_line/HeredocMethodCallPosition on 3 repos (up to 47,196), edge cases (CRLF, BOM, tabs, heredocs incl. upstream's heredoc-chain errors, comments, &., blocks, numbered/it, block-pass, forwarding) |
 | Lint/AmbiguousBlockAssociation | true | safe | 2152 | 0.40% | verified | 0 diffs: spec corpus, corpus (own/default config), AllowedMethods, AllowedPatterns (strings, regexps), deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns, edge cases (Ruby 2.6/2.7/3.4); autocorrect -a/-A on rails/mastodon/discourse (own/default config) and the spec corpus |
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | verified | Token-based (`sorted_tokens`). 0 diffs: spec corpus (81), 5 repos x {src, default}, rails+discourse x {space, compact} and x {no_space, space, compact} at TargetRubyVersion 2.7 (Parser-gem tokens), edge cases x 3 styles x {3.4, 2.7}; -a/-A 0 diffs (spec, rails, mastodon, discourse; space/compact/compact@2.7 on rails+mastodon; edge cases) |
-| Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
+| Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | verified | 0 diffs: spec corpus, 9 default/src trees, AllowedMethods (custom/empty) and deprecated IgnoredMethods/ExcludedMethods (incl. regexp) scratch dirs, each at default and TargetRubyVersion 3.4, with adversarial inputs (CRLF, multibyte, continuations, heredocs, &., block-pass, numbered/it blocks); native autocorrect -a/-A on specs, full corpus and scratch dirs |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | verified | 0 diffs: spec corpus (g01-g10, 51 offenses), edge cases (CRLF, BOM, multibyte, tabs, heredocs, =begin, guards, numblock/itblock), all 5 default repos (1,399) and 6 option variants; -a/-A acdiff 0 diffs incl. variants |
 | Metrics/ClassLength | true |  | 2021 | 0.38% | verified | 0 diffs: spec corpus 24, 5 repos own+default 3,778, 15 stress configs on default/ repos (Max 0/5/-1, CountComments, CountAsOne each/all, Ruby 2.7/3.4, parser_prism), edge files x 10 configs; negative Max goes to the bridge (empty assigned Class.new/sclass). |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
