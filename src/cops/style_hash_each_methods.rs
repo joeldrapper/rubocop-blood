@@ -73,7 +73,7 @@ impl super::NativeCop for HashEachMethods {
         Ok(Box::new(Config {
             allowed,
             correction_safe: truthy("Safe") && truthy("SafeAutoCorrect"),
-            it_is_lvar: config.target_ruby_version() >= 3.4,
+            it_is_lvar: config.it_block(),
         }))
     }
 

@@ -40,6 +40,8 @@ pub struct RefinementImportMethods;
 
 pub struct Cfg {
     ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool,
 }
 
 impl super::NativeCop for RefinementImportMethods {
@@ -58,6 +60,7 @@ impl super::NativeCop for RefinementImportMethods {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
         }))
     }
 }
@@ -88,7 +91,7 @@ impl Walker<'_> {
         };
         match block.parameters() {
             Some(Node::NumberedParametersNode { .. }) => return,
-            Some(Node::ItParametersNode { .. }) if self.cfg.ruby >= 3.4 => return,
+            Some(Node::ItParametersNode { .. }) if self.cfg.itblock => return,
             _ => {}
         }
         let Some(stmts) = block.body().and_then(|b| b.as_statements_node()) else {

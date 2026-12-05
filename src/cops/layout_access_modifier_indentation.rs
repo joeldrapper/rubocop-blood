@@ -96,7 +96,7 @@ impl super::NativeCop for AccessModifierIndentation {
             width,
             indentation: super::layout_indentation_consistency::indentation(config)?,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

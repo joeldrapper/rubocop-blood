@@ -482,7 +482,7 @@ pub mod parser_eq {
                 Engine::Whitequark(version)
             } else {
                 Engine::Translation {
-                    it_blocks: version >= 3.4,
+                    it_blocks: config.it_block(),
                 }
             }
         }

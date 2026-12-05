@@ -375,25 +375,22 @@ fn prism_children<'pr>(node: &Node<'pr>) -> Vec<Node<'pr>> {
 }
 
 impl<'pr> Tree<'pr> {
-    /// The Parser-shaped tree of the file: `itblock`s from target Ruby 3.4,
+    /// The Parser-shaped tree of the file: `itblock`s per `Config#it_block`,
     /// literal values compared as Parser's for the file's `ParserEngine`
     /// (parser_whitequark folds `- 1` into `(int -1)`) and encoding.
     pub fn for_file(file: &crate::cops::FileContext<'pr>) -> Self {
         use std::os::unix::ffi::OsStrExt;
         let enc = file.source.encoding();
-        let mut t = Tree::new(
-            file.parse,
-            &file.source.raw,
-            file.config.target_ruby_version() >= 3.4,
-        );
+        let mut t = Tree::new(file.parse, &file.source.raw, file.config.it_block());
         t.fold_signed_numeric = file.config.parser_engine() == "parser_whitequark";
         t.transcoded = !enc.is_binary() && enc.name != "UTF-8";
         t.file_path = Some(file.path.as_os_str().as_bytes());
         t
     }
 
-    /// Builds the Parser-shaped tree of `parse` (`ruby34`: the target Ruby
-    /// is 3.4 or later, where `it` blocks are `itblock`s). Literals compare
+    /// Builds the Parser-shaped tree of `parse` (`ruby34`: `Config#it_block`,
+    /// target Ruby 3.4+ under a Prism engine, where `it` blocks are
+    /// `itblock`s). Literals compare
     /// as under parser_prism, in a UTF-8 file, with `__FILE__` by its source
     /// text; [`Tree::for_file`] sets those from the file.
     pub fn new(parse: &'pr ruby_prism::ParseResult<'pr>, src: &'pr [u8], ruby34: bool) -> Self {

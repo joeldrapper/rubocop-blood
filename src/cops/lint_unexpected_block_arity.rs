@@ -79,7 +79,7 @@ impl super::NativeCop for UnexpectedBlockArity {
         Ok(Box::new(Cfg {
             methods,
             numblock: version >= 2.7,
-            itblock: version >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

@@ -98,7 +98,7 @@ impl super::NativeCop for MultilineMethodCallIndentation {
             base_width,
             tabs,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

@@ -157,7 +157,8 @@ fn capturing(name: &[u8]) -> bool {
 /// What the scorers need to know about the file.
 pub struct Ctx<'a> {
     pub src: &'a [u8],
-    /// Target Ruby 3.4 or later: `it` is a local variable of an `itblock`.
+    /// `Config#it_block` (target Ruby 3.4+ under a Prism engine): `it` is a
+    /// local variable of an `itblock`.
     pub ruby34: bool,
     /// Parsed with `parser_prism` (Prism's Parser translation) rather than
     /// the Parser gem.
@@ -1673,7 +1674,7 @@ impl crate::cops::ConfiguredCop for Configured {
     fn investigate(&self, file: &crate::cops::FileContext<'_>) -> Vec<Offense> {
         let ctx = Ctx {
             src: &file.source.raw,
-            ruby34: file.config.target_ruby_version() >= 3.4,
+            ruby34: file.config.it_block(),
             prism: file.config.parser_engine() == "parser_prism",
             path: file.path.as_os_str().as_encoded_bytes(),
             binary: file.source.encoding().is_binary(),
