@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 41 | 0 | 187 | 166 | 394 |
-| pending | 52 | 0 | 58 | 53 | 163 |
+| true | 39 | 0 | 189 | 166 | 394 |
+| pending | 51 | 0 | 59 | 53 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -414,7 +414,7 @@ Default-enabled first, then by cost.
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | verified | 0 diffs: spec corpus, edge cases (Ruby 2.7 and 3.4, CRLF, EUC-JP and Latin-1 method names), rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config); no options |
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | bridge |  |
 | Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (blocks, lambdas, super, `return ()`); autocorrect a/A on rails/mastodon/discourse and the rubocop spec corpus. |
-| Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | bridge |  |
+| Style/ZeroLengthPredicate | true | unsafe | 44 | 0.01% | ported |  |
 | Lint/RaiseException | true | unsafe | 42 | 0.01% | verified | Verified: spec corpus, 5 repos own + default config, 
             AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
@@ -578,7 +578,7 @@ Default-enabled first, then by cost.
             bridges that file whole; 0 diffs: spec corpus (target 2.5), corpus (own and default 
             config) |
 | Style/BeginBlock | true |  | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus |
-| Style/EndBlock | true | safe | 0 | 0.00% | bridge |  |
+| Style/EndBlock | true | safe | 0 | 0.00% | ported |  |
 | Naming/PredicateMethod | pending |  | 4 | 0.00% | verified | 0 diffs: spec corpus (508), 5 repos with own and default config (2512), default repos with 
             Mode aggressive, AllowedMethods [] and a custom list, AllowedPatterns strings, AllowBangMethods true; an edge-case 
             file (returns, elsif/unless/case/in branches, while_post, super/zsuper, not(), literals) 
@@ -750,7 +750,7 @@ Default-enabled first, then by cost.
             flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's 
             tokenization of `\A literal \z` reproduced |
 | Style/FetchEnvVar | pending | safe | 0 | 0.00% | ported |  |
-| Style/FileEmpty | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/FileEmpty | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/FileNull | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/FileOpen | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial (Parser parents for 
             `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); 
