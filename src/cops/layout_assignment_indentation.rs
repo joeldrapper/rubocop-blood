@@ -39,7 +39,7 @@ pub struct AssignmentIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&AssignmentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match",
+    notes: "0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses) plain and native -a/-A; edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars) match at default target and Ruby 3.4",
 };
 
 #[derive(Debug)]
@@ -54,6 +54,10 @@ struct Config {
 impl super::NativeCop for AssignmentIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
