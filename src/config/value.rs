@@ -547,6 +547,8 @@ mod tests {
             // Charset flags ride along with `x`.
             ("(?ax)a # \\xE9", n, false),
             ("(?u-x:a) # \\p{L}", x, false),
+            ("\\M-#|\\xE9", x | n, true),
+            ("\\c#\\p{L}", x, true),
         ] {
             assert_eq!(
                 Regexp::fixed_encoding(source, options),
@@ -581,6 +583,9 @@ mod tests {
         let xn = |s: &str| Regexp::new(s.into(), both | Regexp::EXTENDED);
         assert!(!xn("# \\M-\n a|\\xE9").is_match("foo.rb"));
         assert!(xn("# \\M-\n a|\\xE9").is_match("a"));
+        // A meta escape's operand is not a comment: `\M-#` is a byte.
+        assert!(!xn("\\M-#|\\xE9").is_match("foo.rb"));
+        assert!(xn("\\M-#|\\xE9|a").is_match("a"));
     }
 
     #[test]

@@ -140,7 +140,7 @@ pub fn escapes_outside_comments(source: &str, options: i64) -> Vec<usize> {
         match b[i] {
             b'\\' if i + 1 < b.len() => {
                 out.push(i);
-                i += 2;
+                i += 1 + escape_len(&b[i + 1..]);
                 continue;
             }
             b'[' => class_depth += 1,
@@ -179,6 +179,18 @@ pub fn escapes_outside_comments(source: &str, options: i64) -> Vec<usize> {
         i += 1;
     }
     out
+}
+
+/// The length of an escape's text after its backslash: a meta or control
+/// escape with its whole operand (`\M-#` is one byte, not a comment), else
+/// one character's first byte.
+fn escape_len(b: &[u8]) -> usize {
+    let operand = |at: usize| meta_operand(&b[at..]).map_or(0, |(_, n)| n);
+    match b {
+        [b'M' | b'C', b'-', ..] => 2 + operand(2),
+        [b'c', ..] => 1 + operand(1),
+        _ => 1,
+    }
 }
 
 /// The extended-mode change of an option group (the text after its `(`,
