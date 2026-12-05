@@ -12,10 +12,9 @@
 //!   reproduced with `util::ParserEq`, with the options `Lint/DuplicateHashKey`
 //!   uses (`__FILE__` is the file path, `- 1` folds and a `<<~` heredoc's
 //!   stale cached `hash` under parser_whitequark, transcoded sources).
-//!   Known gap: `ParserEq` compares a call with a literal block and a `->`
-//!   lambda by source text, where Parser compares them structurally, so
-//!   `when foo { 1 }, foo {  1 }` (or `foo do 1 end`, `-> (a) {a}`) is not
-//!   reported natively.
+//!   Blocks and `->` lambdas compare structurally (`when foo { 1 }, foo do
+//!   1 end`); only `it` blocks, rescue bodies and splat destructuring in
+//!   block parameters still compare by source text.
 //! * The offense is the condition's range.
 
 use super::util::{ParserEq, offense};
@@ -30,7 +29,7 @@ const MSG: &str = "Duplicate `when` condition detected.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&DuplicateCaseCondition),
-    notes: "0 diffs: spec corpus (7 offenses), 10 real-repo runs own/default config (0 offenses); no options, no autocorrect; Set (eql?/hash) via ParserEq::sexp. Gap: block/lambda conditions compared by source text (ParserEq), so whitespace-only variants are missed",
+    notes: "0 diffs: spec corpus (7 offenses), 10 real-repo runs own/default config (0 offenses); no options, no autocorrect; Set (eql?/hash) via ParserEq::sexp. edge cases (14, incl. blocks/lambdas differing only in layout)",
 };
 
 pub struct DuplicateCaseCondition;
