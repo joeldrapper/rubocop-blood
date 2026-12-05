@@ -33,8 +33,8 @@ pub const COP_NAME: &str = "Style/SelectByRange";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SelectByRange),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), \
+    status: super::Status::Verified,
+    notes: "0 diffs (re-verified 2026-12-05): spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), \
             edge cases (block/numblock/itblock, csend, hash receivers, negations, CRLF, UTF-8, heredocs, nested clobbering) \
             under Ruby 2.6/2.7/3.3/3.4 targets; `between?` accepts any two Parser arguments (splats, block passes, \
             keyword hashes), whose sources build the corrected range, as upstream; `it` blocks are itblocks only for \

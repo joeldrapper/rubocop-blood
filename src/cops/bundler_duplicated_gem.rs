@@ -21,6 +21,14 @@
 //!   line (`RangeHelp#source_range`): a multi-line declaration's range ends
 //!   at its last line's end column counted from the first line (possibly
 //!   running past that line, or empty). No configuration, no autocorrect.
+//! * The message is `format(MSG, gem_name: node.first_argument.to_a.first,
+//!   ...)`: the `str`'s value keeps its encoding, so in a binary source a
+//!   non-ASCII name makes a binary message flagged 7-bit, and a name with
+//!   bytes that are invalid UTF-8 (escapes in any other source, which Parser
+//!   transcodes to UTF-8) a broken UTF-8 one, which upstream's formatters
+//!   raise on (`Offense::message_state`). parser_whitequark keeps a literal
+//!   with a `\u` escape in a binary source UTF-8, so it is not `==` to a
+//!   binary literal of the same bytes; Prism's translation makes both binary.
 //!
 //! Parser shapes over Prism:
 //!
@@ -45,8 +53,9 @@
 use super::util::{ParserEq, literal_block, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::{Enc, State};
 use crate::source::LineIndex;
-use ruby_prism::{CallNode, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Node, StatementsNode, StringNode, SymbolNode, Visit};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Bundler/DuplicatedGem";
@@ -54,7 +63,7 @@ pub const COP_NAME: &str = "Bundler/DuplicatedGem";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&DuplicatedGem),
-    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment, plus invalid escape bytes (offenses match; upstream's formatter then crashes on the invalid-UTF-8 message, native prints it lossily); no autocorrect upstream",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment; messages byte for byte (progress, json, -P, at Ruby 2.7 and 3.4): the gem name keeps its Ruby encoding through `format` (binary non-ASCII: a binary string flagged 7-bit, printed raw; invalid UTF-8 from escapes in UTF-8, US-ASCII, ISO-8859-1, Windows-1252 or Shift_JIS sources: upstream's formatters raise, reproduced), and parser_whitequark's UTF-8 `\\u` literals in a binary source are not `==` to the same bytes (grouping and the conditional check; Prism's translation makes them binary); no autocorrect upstream",
 };
 
 pub struct DuplicatedGem;
@@ -140,6 +149,7 @@ impl super::ConfiguredCop for Cfg {
             eq: &hash_eq,
             source: file.source,
             utf8: transcoded,
+            utf8_escapes: whitequark && enc.is_binary(),
             stack: vec![],
             decls: vec![],
             keys: HashMap::new(),
@@ -149,7 +159,7 @@ impl super::ConfiguredCop for Cfg {
 
         let mut offenses: Vec<Offense> = vec![];
         for (name, group) in &w.groups {
-            if group.len() < 2 || conditional_declaration(&eq, &w.decls, group) {
+            if group.len() < 2 || conditional_declaration(&eq, w.utf8_escapes, &w.decls, group) {
                 continue;
             }
             let first = &w.decls[group[0]];
@@ -159,19 +169,31 @@ impl super::ConfiguredCop for Cfg {
                 if offenses.iter().any(|o| o.begin == begin && o.end == end) {
                     continue;
                 }
+                // `format(MSG, gem_name: value, ...)`: a binary value with
+                // non-ASCII bytes makes a binary string flagged 7-bit, an
+                // invalid UTF-8 one a UTF-8 string with an unknown (broken)
+                // coderange; what the formatters print or raise then
+                // follows from that state.
+                let (bytes, value_enc) = name;
+                let state = match value_enc {
+                    Enc::Binary if !bytes.is_ascii() => Some(State::FORMATTED_BINARY),
+                    Enc::Utf8 if std::str::from_utf8(bytes).is_err() => Some(State {
+                        enc: Enc::Utf8,
+                        cr: None,
+                    }),
+                    _ => None,
+                };
+                let quoted = match state {
+                    Some(_) => crate::rstring::spell(bytes),
+                    None => String::from_utf8_lossy(bytes).into_owned(),
+                };
                 let msg = format!(
-                    "Gem `{}` requirements already given on line {} of the Gemfile.",
-                    String::from_utf8_lossy(name),
-                    first_line
+                    "Gem `{quoted}` requirements already given on line {first_line} of the Gemfile."
                 );
-                offenses.push(offense(
-                    COP_NAME,
-                    Severity::Convention,
-                    msg,
-                    begin,
-                    end,
-                    None,
-                ));
+                offenses.push(
+                    offense(COP_NAME, Severity::Convention, msg, begin, end, None)
+                        .with_message_state(state),
+                );
             }
         }
         offenses
@@ -205,12 +227,17 @@ struct Walker<'a, 'pr> {
     /// The walked parse is of the file transcoded to UTF-8, so values are
     /// already as Parser has them.
     utf8: bool,
+    /// parser_whitequark on a binary source: a literal with a `\u` escape
+    /// is a UTF-8 string, which is not `==` to the binary string of the same
+    /// bytes (Prism's translation makes both binary). See [`enc_sig`].
+    utf8_escapes: bool,
     stack: Vec<Node<'pr>>,
     decls: Vec<Decl<'pr>>,
     /// Grouping key -> index into `groups`.
     keys: HashMap<Vec<u8>, usize>,
-    /// (gem name, declaration indices), in first-seen order.
-    groups: Vec<(Vec<u8>, Vec<usize>)>,
+    /// (gem name's value and its encoding, declaration indices), in
+    /// first-seen order.
+    groups: Vec<((Vec<u8>, Enc), Vec<usize>)>,
 }
 
 impl<'pr> Walker<'_, 'pr> {
@@ -268,18 +295,27 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                 .into_iter()
                 .next()
         {
-            let key = self.eq.sexp(&first);
+            let mut key = self.eq.sexp(&first);
             if key.starts_with(b"(str ") || key.starts_with(b"(str?") {
-                let name: Vec<u8> = if let Some(s) = first.as_string_node() {
-                    if self.utf8 {
+                let name = if let Some(s) = first.as_string_node() {
+                    let enc = if self.source.encoding().is_binary()
+                        && !(self.utf8_escapes && s.is_forced_utf8_encoding())
+                    {
+                        Enc::Binary
+                    } else {
+                        Enc::Utf8
+                    };
+                    let value = if self.utf8 {
                         s.unescaped().to_vec()
                     } else {
                         super::bundler_gem_comment::gem_declaration::utf8_value(self.source, &s)
-                    }
+                    };
+                    (value, enc)
                 } else {
-                    // `__FILE__`
-                    self.eq.file_path.unwrap_or_default().to_vec()
+                    // `__FILE__`: the buffer name.
+                    (self.eq.file_path.unwrap_or_default().to_vec(), Enc::Utf8)
                 };
+                key.extend(enc_sig(self.utf8_escapes, [first]));
                 let i = self.decls.len();
                 self.decls.push(Decl {
                     call: node.as_node().as_call_node().expect("call"),
@@ -349,28 +385,77 @@ fn branches<'pr>(root: &Node<'pr>, out: &mut Vec<Branch<'pr>>) {
 }
 
 /// `conditional_declaration?(nodes)`.
-fn conditional_declaration(eq: &ParserEq<'_>, decls: &[Decl<'_>], group: &[usize]) -> bool {
+fn conditional_declaration(
+    eq: &ParserEq<'_>,
+    utf8_escapes: bool,
+    decls: &[Decl<'_>],
+    group: &[usize],
+) -> bool {
     let Some(root) = &decls[group[0]].root else {
         return false;
     };
     let mut bs = vec![];
     branches(root, &mut bs);
+    let send_sexp = |c: &CallNode<'_>| send_sexp(eq, utf8_escapes, c);
+    let as_send = |n: &Node<'_>| {
+        n.as_call_node()
+            .filter(|c| literal_block(c).is_none())
+            .map(|c| send_sexp(&c))
+    };
     group.iter().all(|&i| {
-        let target = send_sexp(eq, &decls[i].call);
+        let target = send_sexp(&decls[i].call);
         bs.iter().any(|b| match b {
             Branch::Single(s) => {
-                as_send(eq, s).is_some_and(|x| x == target)
-                    || child_sends(s).iter().any(|c| send_sexp(eq, c) == target)
+                as_send(s).is_some_and(|x| x == target)
+                    || child_sends(s).iter().any(|c| send_sexp(c) == target)
             }
             Branch::Begin(stmts) => stmts
                 .iter()
-                .any(|s| as_send(eq, s).is_some_and(|x| x == target)),
+                .any(|s| as_send(s).is_some_and(|x| x == target)),
         })
     })
 }
 
-/// The Parser `send`/`csend` rendering of a call, without its literal block.
-fn send_sexp(eq: &ParserEq<'_>, call: &CallNode<'_>) -> Vec<u8> {
+/// What tells apart, when `utf8_escapes`, nodes that `ParserEq` renders
+/// alike but Parser does not find `==`: for each string or symbol literal
+/// (or part of one) in `nodes` with non-ASCII bytes, in order, whether its
+/// value is UTF-8 (a `\u` escape) or binary. Structurally equal nodes have
+/// their literals in the same order, so equal signatures mean equal
+/// encodings.
+fn enc_sig<'pr>(utf8_escapes: bool, nodes: impl IntoIterator<Item = Node<'pr>>) -> Vec<u8> {
+    struct Sig(Vec<u8>);
+    impl<'pr> Visit<'pr> for Sig {
+        fn visit_string_node(&mut self, n: &StringNode<'pr>) {
+            if !n.unescaped().is_ascii() {
+                self.0.push(if n.is_forced_utf8_encoding() {
+                    b'u'
+                } else {
+                    b'b'
+                });
+            }
+        }
+        fn visit_symbol_node(&mut self, n: &SymbolNode<'pr>) {
+            if !n.unescaped().is_ascii() {
+                self.0.push(if n.is_forced_utf8_encoding() {
+                    b'u'
+                } else {
+                    b'b'
+                });
+            }
+        }
+    }
+    let mut sig = Sig(vec![]);
+    if utf8_escapes {
+        for n in nodes {
+            sig.visit(&n);
+        }
+    }
+    sig.0
+}
+
+/// The Parser `send`/`csend` rendering of a call, without its literal block
+/// (and its [`enc_sig`]).
+fn send_sexp(eq: &ParserEq<'_>, utf8_escapes: bool, call: &CallNode<'_>) -> Vec<u8> {
     let mut out: Vec<u8> = if call.is_safe_navigation() {
         b"(csend".to_vec()
     } else {
@@ -387,19 +472,17 @@ fn send_sexp(eq: &ParserEq<'_>, call: &CallNode<'_>) -> Vec<u8> {
     out.push(b' ');
     out.extend_from_slice(format!("{}:", name.len()).as_bytes());
     out.extend_from_slice(name);
-    for a in parser_args(call.arguments(), call.block()) {
+    let args = parser_args(call.arguments(), call.block());
+    for a in &args {
         out.push(b' ');
-        out.extend(eq.sexp(&a));
+        out.extend(eq.sexp(a));
     }
     out.push(b')');
+    out.extend(enc_sig(
+        utf8_escapes,
+        call.receiver().into_iter().chain(args),
+    ));
     out
-}
-
-/// The node as a Parser `send`: a call without a literal block.
-fn as_send(eq: &ParserEq<'_>, node: &Node<'_>) -> Option<Vec<u8>> {
-    node.as_call_node()
-        .filter(|c| literal_block(c).is_none())
-        .map(|c| send_sexp(eq, &c))
 }
 
 /// The Parser `send` children (`child_nodes`) of a single-node body.
