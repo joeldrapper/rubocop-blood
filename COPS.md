@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 47 | 0 | 191 | 156 | 394 |
+| true | 46 | 0 | 191 | 157 | 394 |
 | pending | 72 | 0 | 45 | 46 | 163 |
 | false | 16 | 0 | 18 | 22 | 56 |
 
@@ -491,7 +491,10 @@ Default-enabled first, then by cost.
 | Style/EvalWithLocation | true | safe | 7 | 0.00% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted) |
 | Style/EmptyCaseCondition | true | safe | 7 | 0.00% | ported |  |
 | Style/ArrayJoin | true | safe | 6 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A) |
-| Style/WhileUntilModifier | true | safe | 6 | 0.00% | bridge |  |
+| Style/WhileUntilModifier | true | safe | 6 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
+            Layout/LineLength Max/disabled, IndentationStyle/IndentationWidth and 
+            SpaceInsideParens variants, ISO-8859-1/Shift_JIS LF/CRLF fixtures; 
+            autocorrect -a/-A on rails, mastodon, discourse and the spec corpus |
 | Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with -a/-A for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false x TargetRubyVersion 2.6/3.4 (leading/trailing/inline/=begin comments, multiline args, literal blocks, mixed methods, same-line calls, punctuation and Unicode names, dstr/%q/heredoc/__FILE__/symbol args, csend, ivar/cbase/receiverless calls, _1/it receivers, if/else and begin/rescue, CRLF, iso-8859-1, invalid UTF-8, disable directives, non-gemspec Include) |
 | Lint/EmptyWhen | true |  | 6 | 0.00% | ported |  |
 | Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
