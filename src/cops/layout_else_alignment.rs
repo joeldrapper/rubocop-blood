@@ -568,7 +568,9 @@ impl Walker<'_, '_> {
         let strings = self
             .strings
             .get_or_init(|| StringRanges::new(self.src, self.file.parse));
-        let edits = alignment_corrector::correct(
+        // Upstream corrects `else_range`, a Range, so every string in the
+        // file is taboo (`source_string_ranges`), not just the node's own.
+        let edits = alignment_corrector::correct_range(
             self.src,
             strings,
             else_range.0,
@@ -578,7 +580,7 @@ impl Walker<'_, '_> {
             self.cfg.indentation,
         );
         let corrector = alignment_corrector::corrector(self.src, |c| {
-            alignment_corrector::correct_into(
+            alignment_corrector::correct_range_into(
                 c,
                 self.src,
                 strings,
