@@ -53,7 +53,7 @@ pub struct Settings {
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&EndAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g07, all 3 styles) and all 10 corpus variants (251 offenses)",
+    notes: "0 diffs incl. -a/-A: spec corpus (128), 10 corpus variants (286), EnforcedStyleAlignWith keyword/variable/start_of_line, Preview + Severity, IndentationStyle tabs + AutoCorrect false, Prism 3.4; adversarial (CRLF, BOM incl. upstream's infinite loop under variable, multibyte, Latin-1, heredocs, csend, _1/it, directives, Ruby 2.7/3.3/3.4). Remaining diff: a binary-encoded file with invalid UTF-8 in the message's quoted source (variable/start_of_line) gets U+FFFD where upstream emits raw bytes, until byte-capable messages (#181). No config goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
