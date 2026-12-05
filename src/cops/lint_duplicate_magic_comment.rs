@@ -31,10 +31,12 @@ use std::borrow::Cow;
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&DuplicateMagicComment),
-    status: super::Status::Ported,
-    notes: "0 diffs: copdiff (spec corpus, default/src repos, edge-case files: Emacs/Vim/simple, \
-            =begin, __END__, CRLF, CR CR LF, BOM, binary, EUC-JP, ^D, targets 2.7 and 3.4), \
-            difftest repos, full spec suite; autocorrect -a/-A native, 0 diffs (repos, mini spec corpus)",
+    status: super::Status::Verified,
+    notes: "No config options. Native-confirmed (worker disabled). 0 diffs: copdiff spec corpus (6), \
+            src/default repos (0 offenses), edge files (Emacs/Vim/simple, =begin, __END__, CRLF, \
+            CR CR LF, BOM, binary, EUC-JP, ^D/^Z/NUL; targets 2.7, 3.4, 3.4 and 3.3 parser_prism; 169); \
+            difftest repos src/default and --specs rubocop (9); autocorrect -a/-A native, 0 diffs \
+            (rails/mastodon/discourse, --specs rubocop, edge files byte for byte)",
 };
 
 pub const COP_NAME: &str = "Lint/DuplicateMagicComment";
@@ -222,6 +224,47 @@ fn line_offense(src: &SourceFile, line0: usize) -> Offense {
 #[cfg(test)]
 mod tests {
     use super::super::util::magic_comment::MagicComment;
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+
+    /// The messages for `src` under the default config (which must configure
+    /// natively, or the runner would bridge the cop).
+    fn messages(src: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-duplicate-magic-comment-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".rubocop.yml"), "AllCops:\n  NewCops: disable\n").unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = DuplicateMagicComment
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .expect("configures natively");
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let out = cop
+            .investigate(&file)
+            .into_iter()
+            .map(|o| o.message)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn configures_natively_with_default_config() {
+        let src = "# encoding: ascii\n# frozen_string_literal: true\n\
+                   # encoding: ascii\n# frozen_string_literal: true\nx = 1\n";
+        assert_eq!(messages(src), [MSG, MSG]);
+        assert!(messages("# frozen_string_literal: true\nx = 1\n").is_empty());
+    }
 
     fn kind(line: &str) -> &'static str {
         let c = MagicComment::parse(line);
