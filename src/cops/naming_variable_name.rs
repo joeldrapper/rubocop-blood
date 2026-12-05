@@ -89,7 +89,7 @@ impl super::NativeCop for VariableName {
             allowed_patterns: super::util::allowed_patterns(cop_config)?,
             forbidden_identifiers: Identifiers::from_config(cop_config, "ForbiddenIdentifiers")?,
             forbidden_patterns: ForbiddenPatterns::from_config(cop_config)?,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

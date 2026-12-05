@@ -59,7 +59,7 @@ impl super::NativeCop for PredicateWithKind {
         Ok(Box::new(Configured {
             correction_safe: not_false("Safe") && not_false("SafeAutoCorrect"),
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 
@@ -333,5 +333,9 @@ mod tests {
         assert_eq!(count("a.any? { it.is_a?(A) }", "3.4"), 1);
         assert_eq!(count("a.any? { it.is_a?(A) }", "3.3"), 0);
         assert_eq!(count("a.any? { |it| it.is_a?(A) }", "3.3"), 1);
+        // Parser's Ruby34 grammar (parser_whitequark) has no `itblock`.
+        let whitequark = "3.4\n  ParserEngine: parser_whitequark";
+        assert_eq!(count("a.any? { it.is_a?(A) }", whitequark), 0);
+        assert_eq!(count("a.any? { |it| it.is_a?(A) }", whitequark), 1);
     }
 }

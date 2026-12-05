@@ -106,8 +106,7 @@ impl super::NativeCop for RedundantParentheses {
             ternary_required,
             multiline_ok,
             ruby: config.target_ruby_version(),
-            it_lvar: config.target_ruby_version() >= 3.4
-                && config.parser_engine() != "parser_whitequark",
+            it_lvar: config.it_block() && config.parser_engine() != "parser_whitequark",
             parser: Parser::for_config(config),
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))

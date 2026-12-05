@@ -164,7 +164,7 @@ printf("TOTAL %d dirs: upstream %d offenses, native %d, diffs %d (%.1fs / %.1fs)
        results.size, total[:up], total[:native], total[:diffs], total[:up_secs], total[:native_secs])
 # A file the runner bridges whole on purpose (a plugin may preprocess it, or
 # the Parser gem reads it differently) is only a note, not a failure.
-bridged = results.flat_map { |_, _, nat| nat[:err].lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/) }
+bridged = results.flat_map { |_, _, nat| nat[:err].b.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/) }
                  .grep_v(/ ran in the Ruby bridge for /).uniq
 unless bridged.empty?
   puts "\nNOT NATIVE: these runs stopped because a cop under test would run in the Ruby bridge"

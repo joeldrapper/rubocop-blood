@@ -145,7 +145,7 @@ impl super::NativeCop for RedundantSafeNavigation {
             allowed,
             infer,
             additional_nil_methods,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
             prism_engine: config.parser_engine() == "parser_prism",
             whitequark: config.parser_engine() == "parser_whitequark",
         }))

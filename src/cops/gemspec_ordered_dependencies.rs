@@ -65,7 +65,7 @@ impl super::NativeCop for OrderedDependencies {
         Ok(Box::new(Cfg {
             opts: ordered_gem_node::Options::from_config(cop_config),
             ruby27: config.target_ruby_version() >= 2.7,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
         }))
     }
 

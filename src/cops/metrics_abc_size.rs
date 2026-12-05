@@ -8,7 +8,7 @@ pub const COP_NAME: &str = "Metrics/AbcSize";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&AbcSize),
-    notes: "0 diffs, native confirmed per config with the Ruby worker disabled: spec corpus, 5 repos own+default config, Max:0 stress at Ruby 2.7/3.4/parser_prism 3.3+3.4 with and without CountRepeatedAttributes, AllowedMethods/AllowedPatterns/Ignored*/ExcludedMethods, float Max 2.5/4.12/17.5, Max 12345, hand-written edge files incl. define_method(__FILE__) and op-assign RHS cases; negative Max/-0.0 bridged (shared %.4g formatter drops the sign)",
+    notes: "0 diffs, native confirmed per config with the Ruby worker disabled: spec corpus, 5 repos own+default config, Max:0 stress at Ruby 2.7/3.4/parser_prism 3.3+3.4 with and without CountRepeatedAttributes, AllowedMethods/AllowedPatterns/Ignored*/ExcludedMethods, float Max 2.5/4.12/17.5, Max 12345, hand-written edge files incl. define_method(__FILE__) and op-assign RHS cases; negative Max -1/-0.5/-0.0 and 0.0 native at default and 3.4 targets; Latin-1/Shift_JIS/binary method names at Max 0",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -24,16 +24,6 @@ impl super::NativeCop for AbcSize {
         cop_config: &crate::config::CopConfig,
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        use crate::config::value::Value;
-        // The shared `%.4g` formatter drops the sign of a negative `Max`
-        // (upstream prints `1.73/-1`, `1.73/-0` for `-0.0`): bridge those.
-        match cop_config.get("Max") {
-            Some(Value::Int(i)) if *i < 0 => return Err(format!("negative Max {i}")),
-            Some(Value::Float(f)) if f.is_sign_negative() => {
-                return Err(format!("negative Max {f}"));
-            }
-            _ => {}
-        }
         mc::configure(Kind::AbcSize, COP_NAME, cop_config, config)
     }
 }
@@ -77,7 +67,10 @@ mod tests {
         assert!(native(
             "Metrics/AbcSize:\n  Max: 0\n  AllowedPatterns: ['^e\\d']\n"
         ));
-        assert!(!native("Metrics/AbcSize:\n  Max: -1\n"));
-        assert!(!native("Metrics/AbcSize:\n  Max: -0.0\n"));
+        // A negative `Max` keeps its sign in the message (`1.73/-1`).
+        assert!(native("Metrics/AbcSize:\n  Max: -1\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: -0.5\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: -0.0\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: 0.0\n"));
     }
 }

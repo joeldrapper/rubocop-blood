@@ -79,7 +79,7 @@ impl super::NativeCop for PartitionInsteadOfDoubleSelect {
         let target = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

@@ -159,6 +159,13 @@ def gem_fingerprint
                                          .map(&:full_name).sort.join(',')
 end
 
+# Command output as UTF-8 with invalid bytes replaced, for matching and
+# printing: under a US-ASCII locale a non-ASCII message (a cop message about
+# a non-ASCII name, say) makes `grep` raise ArgumentError.
+def utf8(text)
+  text.dup.force_encoding(Encoding::UTF_8).scrub
+end
+
 def run_cmd(env, cmd, dir)
   t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   out, err, st = Open3.capture3(env, *cmd, chdir: dir)
@@ -276,7 +283,7 @@ def native(opts, repo, variant, mode, dir, env)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
-  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
+  utf8(err).lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
     warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
   end
   File.write(File.join(ndir, 'progress.txt'), out)
@@ -393,7 +400,7 @@ def compare(up, nat)
 end
 
 def stderr_lines(dir)
-  File.read(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
+  File.binread(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
       .reject { _1.start_with?('rubocop-native stats:') || BRIDGED_FILE.match?(_1) }.uniq.sort
 rescue Errno::ENOENT
   []

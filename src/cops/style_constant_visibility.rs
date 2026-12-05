@@ -29,19 +29,23 @@
 //!   `StringNode` (incl. `?X` and line continuations; strings with real
 //!   newlines are `dstr` in Parser but cannot name a constant anyway).
 //!   Their `value` is Prism's unescaped content.
-//! * The offense is the whole casgn.
+//! * The offense is the whole casgn. The message quotes the name as
+//!   Parser's symbol holds it: re-encoded to UTF-8 from the magic
+//!   comment's encoding, but the raw bytes of a `# encoding: binary`
+//!   source (a binary message, as `format` builds it).
 
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{ClassNode, ModuleNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/ConstantVisibility";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&ConstantVisibility),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (--only), IgnoreModules true/false scratch dirs; Parser casgn parents (begin chains, superclass) mapped on Prism",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec corpus+default+src, difftest corpus and --specs rubocop; IgnoreModules true/false/nil/'false' via -c on default repos and an edge file (splat/str/sym args, Struct/Class.new blocks, sclass, ::X, masgn, CRLF, latin-1/binary names) at 2.7 and 3.4 prism/whitequark; no autocorrect upstream",
 };
 
 pub struct ConstantVisibility;
@@ -70,16 +74,42 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             ignore_modules: self.ignore_modules,
-            offenses: vec![],
+            hits: vec![],
         };
         w.visit(&file.parse.node());
-        w.offenses
+        w.hits
+            .into_iter()
+            .map(|h| {
+                let name = file.source.quote(h.name.0, h.name.1);
+                let message = format!(
+                    "Explicitly make `{}` public or private using either \
+                     `#public_constant` or `#private_constant`.",
+                    name.text
+                );
+                offense(
+                    COP_NAME,
+                    Severity::Convention,
+                    message,
+                    h.begin,
+                    h.end,
+                    None,
+                )
+                .with_message_state(name.state(State::FORMATTED_BINARY))
+            })
+            .collect()
     }
 }
 
 struct Walker {
     ignore_modules: bool,
-    offenses: Vec<Offense>,
+    hits: Vec<Hit>,
+}
+
+/// An offending casgn: its range and its name's.
+struct Hit {
+    begin: usize,
+    end: usize,
+    name: (usize, usize),
 }
 
 /// The children of a class/module body as Parser sees them: a body of one
@@ -153,14 +183,14 @@ impl Walker {
         if let Some(w) = node.as_shareable_constant_node() {
             return self.check(&w.write(), siblings);
         }
-        let (name, value) = if let Some(w) = node.as_constant_write_node() {
-            (w.name().as_slice().to_vec(), w.value())
+        let (name, name_loc, value) = if let Some(w) = node.as_constant_write_node() {
+            (w.name().as_slice().to_vec(), w.name_loc(), w.value())
         } else if let Some(w) = node.as_constant_path_write_node() {
             let name = match w.target().name() {
                 Some(n) => n.as_slice().to_vec(),
                 None => return,
             };
-            (name, w.value())
+            (name, w.target().name_loc(), w.value())
         } else {
             return;
         };
@@ -171,17 +201,11 @@ impl Walker {
             return;
         }
         let l = node.location();
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            format!(
-                "Explicitly make `{}` public or private using either `#public_constant` or `#private_constant`.",
-                String::from_utf8_lossy(&name)
-            ),
-            l.start() as usize,
-            l.end() as usize,
-            None,
-        ));
+        self.hits.push(Hit {
+            begin: l.start() as usize,
+            end: l.end() as usize,
+            name: (name_loc.start() as usize, name_loc.end() as usize),
+        });
     }
 }
 
@@ -277,12 +301,12 @@ mod tests {
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let mut w = Walker {
             ignore_modules,
-            offenses: vec![],
+            hits: vec![],
         };
         w.visit(&result.node());
-        w.offenses
+        w.hits
             .into_iter()
-            .map(|o| src[o.begin..o.end].to_string())
+            .map(|h| src[h.begin..h.end].to_string())
             .collect()
     }
 
