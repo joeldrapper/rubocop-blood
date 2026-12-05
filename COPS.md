@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 192 | 136 | 394 |
-| pending | 121 | 0 | 27 | 15 | 163 |
+| pending | 120 | 0 | 27 | 16 | 163 |
 | false | 31 | 0 | 14 | 11 | 56 |
 
 ## All cops
@@ -605,7 +605,9 @@ Default-enabled first, then by cost.
 | Lint/SuperArgumentMismatch | pending |  | 0 | 0.00% | verified | native no-op: upstream returns unless `project_index`, which needs rubydex (no 
             native index); 0 diffs: spec corpus, 5 repos (own and default config), 
             UseProjectIndex: true |
-| Lint/SuppressedExceptionInNumberConversion | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/SuppressedExceptionInNumberConversion | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), edge cases at 
+            TargetRubyVersion 2.5/2.6/3.3; autocorrect a/A on rails, mastodon, 
+            discourse and the spec corpus |
 | Lint/SymbolConversion | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), EnforcedStyle consistent, edge cases (encodings, CRLF, heredocs, percent literals), autocorrect -a/-A |
 | Lint/ToEnumArguments | pending |  | 0 | 0.00% | verified | Spec corpus and rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config) with 0 diffs; no options. |
 | Lint/TripleQuotes | pending | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus. |
