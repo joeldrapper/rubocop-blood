@@ -340,7 +340,23 @@ impl<'a> Tokens<'a> {
         };
         // `encoding: false` (upstream's Prism option for every non-binary
         // buffer): the magic comment does not change the encoding.
-        let ptoks = lex::prism_lex(&lexed, !file.encoding().is_binary());
+        let mut ptoks = lex::prism_lex(&lexed, !file.encoding().is_binary());
+        // A raw `__END__\r\r\n` line is `__END__\r\n` in the buffer source.
+        // Prism ends the program there; the Parser gem's lexer only takes
+        // `__END__` before LF, so it reads an identifier and lexes on.
+        // Blanking that CR (same length, inside no token) gives Prism the
+        // same reading.
+        let mut lexed = lexed;
+        if whitequark.is_some()
+            && let Some(end) = ptoks.iter().find(|p| p.t == prism_types::__END__)
+        {
+            let cr = end.start as usize + "__END__".len();
+            if lexed.get(cr..cr + 2) == Some(b"\r\n") {
+                lexed.to_mut()[cr] = b' ';
+                ptoks = lex::prism_lex(&lexed, !file.encoding().is_binary());
+            }
+        }
+        let lexed = lexed;
         let to_lexed = |r: usize| match &map {
             Some(m) => m.partition_point(|&x| (x as usize) < r),
             None => r,
@@ -366,6 +382,14 @@ impl<'a> Tokens<'a> {
                 if t.kind == Kind::tFID && names.binary_search(&t.begin).is_ok() {
                     t.kind = Kind::tIDENTIFIER;
                 }
+                // Parser's lexer starts a constant only at an ASCII capital:
+                // `Été` is a tIDENTIFIER there, a CONSTANT in Prism.
+                if t.kind == Kind::tCONSTANT && file.raw.get(t.begin).is_some_and(|&b| b >= 0x80) {
+                    t.kind = Kind::tIDENTIFIER;
+                }
+            }
+            if let Some(i) = indented_end_marker(&tokens, file.raw.as_ref()) {
+                tokens.truncate(i);
             }
         }
         let sorted = tokens.windows(2).all(|w| w[0].begin <= w[1].begin);
@@ -471,6 +495,44 @@ impl<'a> Tokens<'a> {
         let pos = t.begin.saturating_sub(1);
         self.raw.get(pos).is_some_and(|&b| values::is_space(b))
     }
+}
+
+/// Parser's lexer (target Ruby below 3.3) skips blanks (space, tab, CR,
+/// VT, FF) at the start of a
+/// line before it looks for `__END__`, so `  __END__` alone on a line ends
+/// the file where Ruby and Prism read an identifier. This holds only where
+/// the lexer is at a line start: at the top of the file (after comments)
+/// or after an emitted newline. A BOM before it counts as nothing either.
+/// Returns the index of that token.
+fn indented_end_marker(tokens: &[Token], raw: &[u8]) -> Option<usize> {
+    let mut prev: Option<Kind> = None;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::tIDENTIFIER
+            && matches!(prev, None | Some(Kind::tNL))
+            && raw.get(t.begin..t.end) == Some(b"__END__".as_slice())
+        {
+            let line = raw[..t.begin]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            let mut blanks = &raw[line..t.begin];
+            if line == 0 {
+                blanks = blanks.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(blanks);
+            }
+            let rest = &raw[t.end..];
+            if blanks
+                .iter()
+                .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
+                && (rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+            {
+                return Some(i);
+            }
+        }
+        if t.kind != Kind::tCOMMENT {
+            prev = Some(t.kind);
+        }
+    }
+    None
 }
 
 /// The first `i` in `0..n` for which `pred(i)` is false (`pred` must be true

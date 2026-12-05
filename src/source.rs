@@ -289,6 +289,23 @@ impl SourceFile {
         self.decode_bytes(&self.raw[begin..end])
     }
 
+    /// Byte length of the source-encoding character starting at `bytes[i]`
+    /// (1 for an ASCII byte or an invalid/incomplete sequence), so scans
+    /// for ASCII delimiters can skip multibyte trail bytes such as
+    /// Shift_JIS `0x5C`.
+    pub fn char_len_at(&self, bytes: &[u8], i: usize) -> usize {
+        if bytes[i] < 0x80 {
+            return 1;
+        }
+        match self.encoding.kind {
+            Kind::SingleByte(_) | Kind::MultiByte(_) => match self.encoding.char_at(bytes, i) {
+                Char::Ok { len, .. } => len.max(1),
+                Char::Invalid { .. } | Char::Incomplete => 1,
+            },
+            _ => 1,
+        }
+    }
+
     /// Bytes in the file's source encoding (a string literal's value, say)
     /// as UTF-8, as Parser's buffer re-encodes them: lossy where Ruby could
     /// not convert, and as they are (lossily) for UTF-8 and binary sources.
