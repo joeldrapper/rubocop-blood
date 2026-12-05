@@ -34,9 +34,9 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Security/MarshalLoad";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MarshalLoad),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; no config/autocorrect; fixtures (TargetRubyVersion 2.6/3.4) for ::Marshal, Marshal::load, csend, 0/1/2/3 args, splat/kwsplat/kwargs, &blk, anonymous/... forwarding, literal/_1/it blocks, Marshal.dump guard incl. ::/csend/parenthesized/block/numblock/itblock/extra args, Foo::Marshal, op-assign/masgn targets, heredoc/xstr/dstr/%w, disable directive, CRLF, iso-8859-1",
 };
 
 pub struct MarshalLoad;
