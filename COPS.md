@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 190 | 155 | 394 |
-| pending | 86 | 0 | 44 | 33 | 163 |
+| pending | 85 | 0 | 44 | 34 | 163 |
 | false | 19 | 0 | 18 | 19 | 56 |
 
 ## All cops
@@ -732,7 +732,7 @@ Default-enabled first, then by cost.
 | Style/MapToSet | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | bridge |  |
-| Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | bridge |  |
+| Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus src+default (cop forced on, Enabled: true, TargetRubyVersion 3.4; no real-corpus offenses), edge fixtures (guards, endless ranges in array/hash/paren/pin/alternation patterns, heredoc bodies, ISO-8859-1/Shift_JIS LF+CRLF); autocorrect -a/-A and spec -A |
 | Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, rubocop spec suite, scratch cases (unless/ternary/then/`;`, begin unwrapping, block-pass, CRLF, directives, nested corrections); upstream's NoMethodError (`a.!=` without args) and ClobberingError (`if !x then else b end`) reproduced as cop errors |
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (with --only) |
 | Style/NestedFileDirname | pending | safe | 0 | 0.00% | bridge |  |
