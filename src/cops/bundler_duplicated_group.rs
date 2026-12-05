@@ -38,7 +38,9 @@
 //!   Parser; their joined value equals Prism's unescaped content.
 //!
 //! An `xstr`'s value is its first child's `to_s` (Parser's s-expression):
-//! the `str` of its first line (escapes read by parsing that line alone),
+//! the `str` of its first line (escapes read by parsing that line alone;
+//! in a `<<~` heredoc dedented as Parser's `Dedenter` does, and dropped
+//! when that empties it before an interpolation),
 //! an interpolated variable, or the `begin` of an interpolation (an
 //! interpolated back reference, `#$&`, is a `gvar` below target Ruby 3.3).
 //! `Walker::sexp` renders the common node kinds exactly. Not reproduced
@@ -69,7 +71,7 @@ pub const COP: super::Cop = super::Cop {
             disable directive, CRLF, magic encoding, hash/kwargs/kwsplat/&blk args, numerics \
             (signed, rational, complex, under parser_whitequark and parser_prism), \
             __FILE__/__LINE__, heredocs, dstr, and xstr first-child s-expressions \
-            (multi-line, escapes, interpolated variables, back-refs below/at 3.3, sends, \
+            (multi-line, escapes, <<~ dedent with tabs/blank lines/continuations/interpolation, interpolated variables, back-refs below/at 3.3, sends, \
             blocks, if/unless, literals). No autocorrect upstream.",
 };
 
@@ -251,6 +253,39 @@ impl Walker<'_, '_> {
         self.value(node).unwrap_or_else(|| self.src(node).to_vec())
     }
 
+    /// The `to_s` key of a heredoc `xstr`'s first `str` child, the line
+    /// `chunk` of its `body`: the chunk's segments (split at line
+    /// continuations) are unescaped one by one as a plain heredoc, and a
+    /// `<<~` heredoc's are then dedented the way Parser's `Dedenter` does
+    /// it, on the value with the continuations (`\\\n`) still in it. A
+    /// segment that does not parse alone keys the chunk by its source.
+    fn heredoc_first_str(
+        &self,
+        open: &[u8],
+        body: (usize, usize),
+        chunk: (usize, usize),
+        forced_utf8: bool,
+    ) -> Vec<u8> {
+        let raw = &self.file.source.raw[..];
+        let squiggly = open.starts_with(b"<<~");
+        let mut segments = vec![];
+        for (b, e) in continued_segments(raw, chunk.0, chunk.1) {
+            let Some(v) = unescape_heredoc(&raw[b..e]) else {
+                return [&b"\0"[..], &raw[chunk.0..chunk.1]].concat();
+            };
+            segments.push(v);
+        }
+        let v = match squiggly
+            .then(|| dedent_level(raw, body.0, body.1))
+            .flatten()
+        {
+            Some(level) => dedent(&segments.join(&b"\\\n"[..]), level),
+            None => segments.concat(),
+        };
+        let v = utf8_bytes(self.file.source, &v, forced_utf8);
+        format!("(str {})", ruby_inspect(&v)).into_bytes()
+    }
+
     /// The value of the first line of a literal's content `begin..end` (the
     /// first `str` child Parser makes of it), in a literal delimited by
     /// `open`/`close`. Escapes are read by parsing that line alone as such a
@@ -293,12 +328,46 @@ impl Walker<'_, '_> {
         &self,
         n: &ruby_prism::InterpolatedXStringNode<'_>,
     ) -> Option<Vec<u8>> {
-        let part = n.parts().iter().next()?;
         let fallback = |b: usize, e: usize| {
             let mut k = b"\0".to_vec();
             k.extend_from_slice(&self.file.source.raw[b..e]);
             Some(k)
         };
+        let open = n.opening_loc().as_slice();
+        let mut parts = n.parts().iter().peekable();
+        if open.starts_with(b"<<") {
+            let parts_list: Vec<Node<'_>> = n.parts().iter().collect();
+            let body = (
+                parts_list.first()?.location().start() as usize,
+                parts_list.last()?.location().end() as usize,
+            );
+            // Parser's first `str` is the first line (with its
+            // continuations) of the string parts before the first
+            // interpolation, which Prism may split further.
+            let strings: Vec<_> = parts_list
+                .iter()
+                .map_while(|p| p.as_string_node())
+                .collect();
+            if let Some(s) = strings.first() {
+                // Up to the interpolation: Prism's string parts can leave
+                // out the indentation before it.
+                let e = match parts_list.get(strings.len()) {
+                    Some(p) => p.location().start() as usize,
+                    None => body.1,
+                };
+                let (cb, ce) = *line_chunks(&self.file.source.raw, body.0, e, true).first()?;
+                let key = self.heredoc_first_str(open, body, (cb, ce), s.is_forced_utf8_encoding());
+                // `<<~`: a string before an interpolation that dedents to
+                // nothing is dropped, and the interpolation comes first.
+                if key != b"(str \"\")" || ce < e || strings.len() == parts_list.len() {
+                    return Some(key);
+                }
+                for _ in 0..strings.len() {
+                    parts.next();
+                }
+            }
+        }
+        let part = parts.next()?;
         if let Some(s) = part.as_string_node() {
             let l = s.location();
             let (b, e) = (l.start() as usize, l.end() as usize);
@@ -652,6 +721,21 @@ impl Walker<'_, '_> {
             return Some(out);
         }
         if let Some(n) = node.as_x_string_node() {
+            let open = n.opening_loc();
+            if open.as_slice().starts_with(b"<<") {
+                let c = n.content_loc();
+                let (b, e) = (c.start() as usize, c.end() as usize);
+                if b == e {
+                    return Some(vec![]);
+                }
+                let (cb, ce) = *line_chunks(&self.file.source.raw, b, e, true).first()?;
+                return Some(self.heredoc_first_str(
+                    open.as_slice(),
+                    (b, e),
+                    (cb, ce),
+                    n.is_forced_utf8_encoding(),
+                ));
+            }
             let v = &utf8_bytes(self.file.source, n.unescaped(), n.is_forced_utf8_encoding())[..];
             let single_line = !n.location().as_slice().contains(&b'\n');
             if v.is_empty() {
@@ -726,6 +810,135 @@ fn numeric(node: &Node<'_>, neg: bool) -> Option<String> {
         return Some(format!("0{sign}{abs}{star}i"));
     }
     None
+}
+
+/// The pieces of `begin..end` between line continuations (a newline after
+/// an odd number of backslashes), without them.
+fn continued_segments(src: &[u8], begin: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut start = begin;
+    for i in begin..end {
+        if src[i] != b'\n' {
+            continue;
+        }
+        let slashes = src[start..i]
+            .iter()
+            .rev()
+            .take_while(|b| **b == b'\\')
+            .count();
+        if slashes % 2 == 1 {
+            out.push((start, i - 1));
+            start = i + 1;
+        }
+    }
+    out.push((start, end));
+    out
+}
+
+/// The value of raw heredoc body text, read as a plain backtick heredoc's
+/// (escapes, no dedent); `None` if it does not parse.
+fn unescape_heredoc(text: &[u8]) -> Option<Vec<u8>> {
+    const DELIM: &[u8] = b"RN_DUPLICATED_GROUP_EOS";
+    let newline = text.ends_with(b"\n");
+    let mut lit = b"<<`".to_vec();
+    lit.extend_from_slice(DELIM);
+    lit.extend_from_slice(b"`\n");
+    lit.extend_from_slice(text);
+    if !newline {
+        lit.push(b'\n');
+    }
+    lit.extend_from_slice(DELIM);
+    lit.push(b'\n');
+    let parsed = ruby_prism::parse(&lit);
+    if parsed.errors().count() > 0 {
+        return None;
+    }
+    let stmts = parsed.node().as_program_node()?.statements();
+    let first = stmts.body().iter().next()?;
+    let mut v = first.as_x_string_node()?.unescaped().to_vec();
+    if !newline {
+        v.pop();
+    }
+    Some(v)
+}
+
+/// Parser's `<<~` indentation level of a heredoc body (`infer_indent_level`
+/// on each line): the least indentation (a tab to the next multiple of 8)
+/// of a line with a non-blank character; a line after a line continuation
+/// is not measured. `None` without such a line.
+fn dedent_level(src: &[u8], begin: usize, end: usize) -> Option<usize> {
+    let mut level: Option<usize> = None;
+    let mut continued = false;
+    for line in src[begin..end].split_inclusive(|b| *b == b'\n') {
+        let measured = !continued;
+        let mut text = line.strip_suffix(b"\n").unwrap_or(line);
+        continued = line.ends_with(b"\n")
+            && text.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
+        while let Some(t) = text.strip_suffix(b"\r") {
+            text = t;
+        }
+        if !measured {
+            continue;
+        }
+        let mut indent = 0;
+        for &c in text {
+            match c {
+                b' ' => indent += 1,
+                b'\t' => indent += 8 - indent % 8,
+                _ => {
+                    level = Some(level.map_or(indent, |l| l.min(indent)));
+                    break;
+                }
+            }
+        }
+    }
+    level
+}
+
+/// `Parser::Lexer::Dedenter#dedent` of a value at a line's beginning: each
+/// piece between `\\\n`s (as Ruby's `split` gives them) loses up to
+/// `level` columns of leading spaces and tabs, and the pieces are joined.
+fn dedent(v: &[u8], level: usize) -> Vec<u8> {
+    let sep = b"\\\n";
+    let mut pieces: Vec<&[u8]> = vec![];
+    let mut rest = v;
+    while let Some(i) = rest.windows(2).position(|w| w == sep) {
+        pieces.push(&rest[..i]);
+        rest = &rest[i + 2..];
+    }
+    pieces.push(rest);
+    while pieces.last().is_some_and(|p| p.is_empty()) {
+        pieces.pop();
+    }
+    if pieces.len() == 1 {
+        pieces = vec![v];
+    }
+    let mut out = vec![];
+    for p in pieces {
+        let mut left = level as isize;
+        let mut remove = 0;
+        for &c in p {
+            if left <= 0 {
+                break;
+            }
+            match c {
+                b' ' => {
+                    remove += 1;
+                    left -= 1;
+                }
+                b'\t' => {
+                    if 8 * (remove / 8 + 1) > level {
+                        break;
+                    }
+                    remove += 1;
+                    left -= 8;
+                }
+                _ => break,
+            }
+        }
+        out.extend_from_slice(&p[remove..]);
+    }
+    out
 }
 
 /// Whether a string literal with this opening interpolates (reads
