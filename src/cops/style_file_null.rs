@@ -233,6 +233,11 @@ fn unescape(s: &[u8], kind: Kind) -> Option<Vec<u8>> {
             continue;
         }
         let n = s[i + 1];
+        if !matches!(kind, Kind::Single { .. }) && n == b'\r' && s.get(i + 2) == Some(&b'\n') {
+            // A `\`-CRLF line continuation.
+            i += 3;
+            continue;
+        }
         match kind {
             Kind::Single { open, close } => {
                 if n == b'\\' || (n != 0 && (n == open || n == close)) {
@@ -388,7 +393,9 @@ impl Collector<'_> {
         for &(b, e) in segs {
             let value = match parts.iter().find(|p| (p.0, p.1) == (b, e)) {
                 Some(p) => Some(p.2.clone()),
-                None if self.src[e - 1] == b'\n' => None,
+                // A line ending in an unescaped newline keeps it in its
+                // value (and cannot match); a `\`-newline continuation at
+                // the end of the last line is no newline.
                 None => unescape(&self.src[b..e], kind),
             };
             self.strs.push(Str {
@@ -668,5 +675,24 @@ mod tests {
             b"/dev/null"
         );
         assert_eq!(unescape(b"\\cA", Kind::Double), None);
+        assert_eq!(
+            unescape(b"/dev/null\\\n", Kind::Double).unwrap(),
+            b"/dev/null"
+        );
+        assert_eq!(
+            unescape(b"/dev/null\\\r\n", Kind::Double).unwrap(),
+            b"/dev/null"
+        );
+        assert_eq!(
+            unescape(
+                b"/dev/null\\\n",
+                Kind::Single {
+                    open: 39,
+                    close: 39
+                }
+            )
+            .unwrap(),
+            b"/dev/null\\\n"
+        );
     }
 }
