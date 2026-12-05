@@ -84,7 +84,8 @@ impl super::ConfiguredCop for Cfg {
                 continue;
             };
             let name = call.name().as_slice();
-            if name != b"require" && name != b"require_relative" {
+            // Upstream defines only `on_send`, so `&.require` is never checked.
+            if call.is_safe_navigation() || (name != b"require" && name != b"require_relative") {
                 continue;
             }
             let Some(older) = self.find_previous_older_sibling(file, &tree, i, &call, path) else {
