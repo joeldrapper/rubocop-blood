@@ -27,11 +27,15 @@ const CLASS_MSG: &str = "Empty class detected.";
 const METACLASS_MSG: &str = "Empty metaclass detected.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyClass),
-    notes: "0 diffs: spec corpus (AllowComments false/true), corpus default/* + src/* \
-            (own config), src/* with AllowComments: true, difftest repos and rubocop spec suite, \
-            scratch cases (AllowComments true/false/~/\"false\", CRLF, `=begin`, `__END__`)",
+    notes: "0 diffs, native-confirmed (RUBOCOP_NATIVE_WORKER=/nonexistent.rb) for default and \
+            AllowComments false/true/~/\"false\": spec corpus (g01 default, g02 AllowComments \
+            true); corpus src/* + default/* (own config); src/* with AllowComments true; default/* \
+            with each AllowComments value; difftest rails/mastodon/discourse src+default and \
+            rubocop spec suite (default and AllowComments true); edge files (CRLF, BOM, \
+            iso-8859-1 magic encoding, `=begin`, `__END__`, heredocs, one-line classes) for each \
+            AllowComments value at TargetRubyVersion 2.7, 3.4 and 3.4 + parser_prism. No autocorrect.",
 };
 
 pub struct EmptyClass;
@@ -201,5 +205,47 @@ mod tests {
         assert!(run("class Foo\n=begin\nc\n=end\nend\n", true).is_empty());
         // `=begin` before the class counts only by its first line.
         assert_eq!(run("=begin\nc\n=end\nclass Foo\nend\n", true).len(), 1);
+    }
+
+    /// `configure` must succeed natively (no bridge) under the default config
+    /// and every verified `AllowComments` value, with upstream's truthiness.
+    #[test]
+    fn configures_natively() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::{FileContext, NativeCop};
+        use crate::source::SourceFile;
+
+        let variants = [
+            ("", 2),
+            ("Lint/EmptyClass: {AllowComments: false}\n", 2),
+            ("Lint/EmptyClass: {AllowComments: ~}\n", 2),
+            ("Lint/EmptyClass: {AllowComments: true}\n", 1),
+            ("Lint/EmptyClass: {AllowComments: 'false'}\n", 1),
+        ];
+        for (i, (extra, expected)) in variants.iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-empty-class-{}-{i}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let yml = format!("AllCops: {{NewCops: disable}}\n{extra}");
+            std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            let cop = EmptyClass
+                .configure(&config.for_badge_owned(COP_NAME), &config)
+                .unwrap_or_else(|e| panic!("variant {i} bridged: {e}"));
+            let src = "class Foo\nend\nclass << self\n  # c\nend\n";
+            let path = dir.join("t.rb");
+            let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+            let parse = ruby_prism::parse(&source.raw);
+            let file = FileContext::new(&path, &source, &parse, &config);
+            let offenses = cop.investigate(&file);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(offenses.len(), *expected, "variant {i}");
+        }
     }
 }
