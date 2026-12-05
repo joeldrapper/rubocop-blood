@@ -1794,6 +1794,7 @@ mod tests {
                 src: src.as_bytes(),
                 file_path: None,
                 fold_signed_numeric: whitequark,
+                it_blocks: false,
                 legacy_static_regexp: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
