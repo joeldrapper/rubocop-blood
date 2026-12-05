@@ -42,9 +42,9 @@ const APPEND_FILE_MODES: [&[u8]; 6] = [b"a", b"a+", b"ab", b"a+b", b"at", b"a+t"
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FileTouch),
-    notes: "0 diffs: spec corpus, real-world corpus (--only), adversarial inputs (CRLF, multibyte, heredocs, `::File`, `&.`, numbered/`it` blocks), -a/-A by hand. No options.",
+    notes: "Verified 0 diffs: spec corpus, default/src corpora, repos and rubocop spec suite (--only); hand-written edge cases (CRLF, ISO-8859-1/Shift_JIS, heredoc arg/mode, `::File`, `File::open`, `&.`, numbered/`it` blocks, `do rescue end`, splat, `__FILE__`, `?a`/`%q`) at TargetRubyVersion 2.7/3.4; -a/-A difftests on repos and mini corpus. No options.",
 };
 
 pub struct FileTouch;
