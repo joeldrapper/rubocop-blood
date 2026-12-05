@@ -296,8 +296,25 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
         depth: usize,
         opaque_at: Option<usize>,
         out: Vec<u8>,
+        // For each node entered in the opaque region: (cursor, start, end).
+        // The source a node covers outside its children (call names,
+        // operators, identifiers, literals) is recorded without whitespace,
+        // so nodes Parser tells apart by a name or value are told apart here.
+        gaps: Vec<(usize, usize, usize)>,
     }
     impl Fp<'_> {
+        fn emit_gap(&mut self, from: usize, to: usize) {
+            if from >= to {
+                return;
+            }
+            self.out.push(b'[');
+            self.out.extend(
+                self.src[from..to]
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace()),
+            );
+            self.out.push(b']');
+        }
         fn enter(&mut self, node: &Node<'_>) {
             self.depth += 1;
             if self.opaque_at.is_none() && is_opaque(self.src, node) {
@@ -306,6 +323,20 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
             if self.opaque_at.is_none() {
                 return;
             }
+            let (start, end) = {
+                let l = node.location();
+                (l.start() as usize, l.end() as usize)
+            };
+            if let Some(&(cursor, pstart, pend)) = self.gaps.last() {
+                // Heredoc bodies lie outside the parent's range; their nodes
+                // record their own gaps.
+                if start >= cursor && end <= pend {
+                    self.emit_gap(cursor, start);
+                    self.gaps.last_mut().unwrap().0 = end;
+                }
+                let _ = pstart;
+            }
+            self.gaps.push((start, start, end));
             let kind = format!("{:?};", std::mem::discriminant(node));
             self.out.extend_from_slice(kind.as_bytes());
             let content = if let Some(s) = node.as_string_node() {
@@ -327,6 +358,11 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
             }
         }
         fn leave(&mut self) {
+            if self.opaque_at.is_some() {
+                if let Some((cursor, _, end)) = self.gaps.pop() {
+                    self.emit_gap(cursor, end);
+                }
+            }
             if self.opaque_at == Some(self.depth) {
                 self.opaque_at = None;
             }
@@ -352,6 +388,7 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
         depth: 0,
         opaque_at: None,
         out: vec![],
+        gaps: vec![],
     };
     f.visit(n);
     f.out
