@@ -130,6 +130,11 @@ pub struct Offense {
     /// reports the offenses of every iteration, each located in the source
     /// that iteration inspected, and formatters show lines of that source.
     pub source: Option<Arc<SourceFile>>,
+    /// Where the node the cop was visiting when it added this offense
+    /// starts, when that is not `begin` (upstream reports a cop error, such
+    /// as a `ClobberingError` from the offense's correction, at the visited
+    /// node: `ErrorWithAnalyzedFileLocation`).
+    pub visited_at: Option<usize>,
 }
 
 impl Default for Offense {
@@ -150,6 +155,7 @@ impl Default for Offense {
             correction_safe: true,
             global: false,
             source: None,
+            visited_at: None,
         }
     }
 }

@@ -38,6 +38,10 @@ impl super::NativeCop for HashTransformValues {
             config,
         )))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
