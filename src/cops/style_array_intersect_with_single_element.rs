@@ -233,7 +233,7 @@ impl Checker<'_, '_> {
                 sym.unescaped(),
                 sym.is_forced_utf8_encoding(),
                 sym.content_loc(),
-                array,
+                (array, element, 0),
             );
             return Replacement::Text(self.symbol_inspect(&name).into_bytes());
         }
@@ -242,7 +242,7 @@ impl Checker<'_, '_> {
                 s.unescaped(),
                 s.is_forced_utf8_encoding(),
                 s.content_loc(),
-                array,
+                (array, element, 0),
             );
             return Replacement::Text(inspect(&value).into_bytes());
         }
@@ -250,13 +250,15 @@ impl Checker<'_, '_> {
             // `DstrNode#value`: each child's `value` if it has one (`str`),
             // else its source (in the buffer's encoding), `join`ed.
             let mut value: Option<Value> = None;
+            let mut index = 0;
             for part in d.parts().iter() {
                 let v = if let Some(s) = part.as_string_node() {
+                    index += 1;
                     self.value(
                         s.unescaped(),
                         s.is_forced_utf8_encoding(),
                         s.content_loc(),
-                        array,
+                        (array, element, index - 1),
                     )
                 } else {
                     // Parser's child is the variable itself (`@x`, not `#@x`).
@@ -300,14 +302,15 @@ impl Checker<'_, '_> {
         out
     }
 
-    /// A `str`/`sym` value (Prism's `unescaped`, from `content` of a word
-    /// of `array`) as upstream's Ruby string holds it.
+    /// A `str`/`sym` value (Prism's `unescaped`, from `content`) as
+    /// upstream's Ruby string holds it. `word` is the array, its element
+    /// and which of the element's `str` parts this is (0 for a plain word).
     fn value(
         &self,
         unescaped: &[u8],
         forced_utf8: bool,
         content: ruby_prism::Location<'_>,
-        array: &ArrayNode<'_>,
+        word: (&ArrayNode<'_>, &Node<'_>, usize),
     ) -> Value {
         let bytes = unescaped.to_vec();
         if unescaped.is_ascii() {
@@ -339,7 +342,8 @@ impl Checker<'_, '_> {
             // escape only beside ASCII characters here).
             bytes
         } else {
-            self.reparse(array, &source.text(cb, ce))
+            let (array, element, index) = word;
+            self.reparse(source, array, element, index)
                 .unwrap_or_else(|| source.decode_bytes(unescaped).into_owned().into_bytes())
         };
         Value {
@@ -348,15 +352,41 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The value of a word with both literal non-ASCII characters and
-    /// byte escapes (`%W[é\xE9]` in ISO-8859-1): Parser unescapes the
-    /// word's UTF-8 buffer text, as Prism does that text in the array's
-    /// delimiters, parsed as UTF-8.
-    fn reparse(&self, array: &ArrayNode<'_>, text: &str) -> Option<Vec<u8>> {
+    /// The value of a word's `index`th `str` part with both literal
+    /// non-ASCII characters and byte escapes (`%W[é\xE9]` in ISO-8859-1):
+    /// Parser unescapes the word's UTF-8 buffer text, as Prism does when it
+    /// parses (as UTF-8) the whole word, each interpolation emptied to
+    /// `#{}`, in the array's delimiters. A part alone would not do: nested
+    /// delimiters pair up across the word (`%W[[#{x}]é\xE9]`).
+    fn reparse(
+        &self,
+        source: &SourceFile,
+        array: &ArrayNode<'_>,
+        element: &Node<'_>,
+        index: usize,
+    ) -> Option<Vec<u8>> {
+        let text = |loc: ruby_prism::Location<'_>| {
+            let (b, e) = range(&loc);
+            source.text(b, e).into_owned().into_bytes()
+        };
         let mut src = array.opening_loc()?.as_slice().to_vec();
-        src.extend_from_slice(text.as_bytes());
+        if let Some(d) = element.as_interpolated_string_node() {
+            for part in d.parts().iter() {
+                match part.as_string_node() {
+                    Some(s) => src.extend(text(s.content_loc())),
+                    None => src.extend_from_slice(b"#{}"),
+                }
+            }
+        } else if let Some(s) = element.as_string_node() {
+            src.extend(text(s.content_loc()));
+        } else {
+            src.extend(text(element.as_symbol_node()?.content_loc()));
+        }
         src.extend_from_slice(array.closing_loc()?.as_slice());
         let result = ruby_prism::parse(&src);
+        if result.errors().next().is_some() {
+            return None;
+        }
         let program = result.node();
         let statements = program.as_program_node()?.statements();
         let node = statements.body().iter().next()?;
@@ -364,11 +394,18 @@ impl Checker<'_, '_> {
         if elements.len() != 1 {
             return None;
         }
-        let element = elements.iter().next()?;
-        if let Some(s) = element.as_string_node() {
+        let reparsed = elements.iter().next()?;
+        if let Some(d) = reparsed.as_interpolated_string_node() {
+            let mut strs = d.parts().iter().filter_map(|p| p.as_string_node());
+            return strs.nth(index).map(|s| s.unescaped().to_vec());
+        }
+        if index != 0 {
+            return None;
+        }
+        if let Some(s) = reparsed.as_string_node() {
             return Some(s.unescaped().to_vec());
         }
-        element.as_symbol_node().map(|s| s.unescaped().to_vec())
+        reparsed.as_symbol_node().map(|s| s.unescaped().to_vec())
     }
 
     /// `Symbol#inspect`.
