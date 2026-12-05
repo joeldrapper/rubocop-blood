@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 190 | 155 | 394 |
-| pending | 84 | 0 | 43 | 36 | 163 |
+| pending | 81 | 0 | 44 | 38 | 163 |
 | false | 19 | 0 | 18 | 19 | 56 |
 
 ## All cops
@@ -638,8 +638,14 @@ Default-enabled first, then by cost.
 | Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/NameTypo | pending |  | 0 | 0.00% | bridge |  |
 | Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect |
-| Lint/NonAtomicFileOperation | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/NumberedParameterAssignment | pending |  | 0 | 0.00% | bridge |  |
+| Lint/NonAtomicFileOperation | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), extra fixtures at Ruby 2.7 and 3.4 
+            (modifier/elsif/unless-else/heredoc/comment/disable cases, ClobberingError, CRLF, 
+            ISO-8859-1 and Shift_JIS), difftest -a/-A on rails/mastodon/discourse and -A on 
+            the spec corpus; argument equality via util::ParserEq |
+| Lint/NumberedParameterAssignment | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own+default config, edge files 
+            (op/or/and-asgn, masgn/splat/nested mlhs, for, rescue =>, patterns, 
+            named captures, args, `_01`/`_0`/bignum, CRLF, EUC-JP, binary, 
+            invalid UTF-8, `_1 = x`) at TargetRubyVersion 2.7, 3.3, 3.4, 4.0 |
 | Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | bridge |  |
@@ -789,7 +795,7 @@ Default-enabled first, then by cost.
 | Style/SwapValues | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/TallyMethod | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/TimeNow | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS) |
-| Style/YAMLFileRead | pending | safe | 0 | 0.00% | bridge |  |
+| Style/YAMLFileRead | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus and autocorrect (`a`/`A`); target Ruby 2.7/3.0 and Shift_JIS/ISO-8859-1 fixtures checked |
 | Bundler/GemComment | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
             (OnlyFor, AllowedGems, comment association); Parser comment 
             association replayed over Prism |
