@@ -371,6 +371,8 @@ fn deserialize(value: &str, quoted: bool, tag: Option<&str>) -> Result<Value, Ya
         "tag:yaml.org,2002:float" | "!float" => match tokenize(value)? {
             Value::Float(f) => Ok(Value::Float(f)),
             Value::Int(i) => Ok(Value::Float(i as f64)),
+            // `Float(Integer)`: the nearest double.
+            Value::BigInt(d) => Ok(Value::Float(d.parse().unwrap_or(f64::NAN))),
             Value::Str(s) => ruby_float(&s).map(Value::Float).ok_or_else(|| {
                 YamlError::Other(format!(
                     "invalid value for Float(): {}",
@@ -722,6 +724,10 @@ mod tests {
         );
         assert_eq!(t("0x10000000000000000"), Value::BigInt("18446744073709551616".into()));
         assert_eq!(t("9223372036854775807"), Value::Int(i64::MAX));
+        assert_eq!(
+            deserialize("9223372036854775808", false, Some("tag:yaml.org,2002:float")).unwrap(),
+            Value::Float(9223372036854775808.0)
+        );
     }
 
     fn t(s: &str) -> Value {
