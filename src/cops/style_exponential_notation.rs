@@ -35,9 +35,11 @@ use std::collections::HashMap;
 pub const COP_NAME: &str = "Style/ExponentialNotation";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ExponentialNotation),
-    notes: "0 diffs: spec corpus, corpus (own/default config), all styles, spaced/commented unary signs",
+    notes: "0 diffs: spec corpus, src+default repos, all three styles, parser_whitequark/parser_prism, \
+            spaced/commented unary signs, CRLF/multibyte/heredoc scratch dirs; no correction upstream, \
+            -a/-A spec and full corpus 0 diffs",
 };
 
 pub struct ExponentialNotation;
@@ -102,6 +104,11 @@ impl super::NativeCop for ExponentialNotation {
             other => return Err(format!("unsupported ParserEngine {other}")),
         };
         Ok(Box::new(Cfg { style, parser_gem }))
+    }
+
+    /// Upstream has no correction, so there is nothing to keep in the bridge.
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

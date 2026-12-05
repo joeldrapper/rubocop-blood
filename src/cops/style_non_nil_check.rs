@@ -38,12 +38,12 @@ const OPERATOR_METHODS: &[&[u8]] = &[
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&NonNilCheck),
     notes: "zero diffs: spec corpus, real-world corpus (own and default config), \
             IncludeSemanticChanges true, NilComparison comparison (enabled/disabled, with and \
-            without IncludeSemanticChanges), repo autocorrect -a/-A; spec-corpus -A, cargo \
-            test and clippy not yet run; reproduces the `unless a.nil?; b.nil?; end` quirk",
+            without IncludeSemanticChanges), repo autocorrect -a/-A, spec-corpus -A, cargo \
+            test, clippy; reproduces the `unless a.nil?; b.nil?; end` quirk",
 };
 
 pub struct NonNilCheck;

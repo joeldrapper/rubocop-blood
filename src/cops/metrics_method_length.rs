@@ -6,9 +6,9 @@ use super::mixins::code_length::{self as cl, Kind};
 pub const COP_NAME: &str = "Metrics/MethodLength";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MethodLength),
-    notes: "0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error.",
+    notes: "0 diffs: spec corpus (14), 5 repos own and default config (28,290), edge file x 15 option sets x {2.7, 3.4, parser_prism} plus define_method(__FILE__) with AllowedMethods/AllowedPatterns on the path, 29 stress variants on the 5 default/ repos (Max: 0/5; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7, 3.4, parser_prism). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

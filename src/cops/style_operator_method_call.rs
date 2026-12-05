@@ -16,6 +16,12 @@
 //! * the argument is a splat, forwarded argument or block pass, or a hash
 //!   (braced or not) whose first element is a double splat.
 //!
+//! Under parser_whitequark a spaced sign folds into the numeric literal
+//! below any postfix calls (`- 1.+(2)` is `(send (int -1) :+ (int 2))`),
+//! where Prism has a `-@`/`+@` call around `1.+(2)`
+//! (`util::signed_numeric_operand`): that operand takes the sign call's
+//! Parser parent, and it starts at the sign.
+//!
 //! The correction: when the call is "chained" (its Parser parent is a
 //! `send`/`csend` and the call is not that parent's first argument, or is the
 //! first argument of a binary operator other than `[]`), the parenthesized
@@ -28,6 +34,7 @@
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, Visit};
+use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/OperatorMethodCall";
 
@@ -47,9 +54,13 @@ const OPERATOR_METHODS: &[&[u8]] = &[
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&OperatorMethodCall),
-    notes: "no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus",
+    notes: "no options; 0 diffs: spec corpus (offenses, autocorrect -a/-A), 10 corpus variants (offenses, -a/-A), \
+            edge fixtures at TargetRubyVersion 2.7 (whitequark) and 3.4 (Prism), offenses and -a/-A; \
+            quirk reproduced: `foo.+(arg).baz` is accepted when the argument's first Parser child is truthy \
+            (`@bar`, `x.y`, `::Bar`) and flagged when it is nil/absent (`bar`, `Bar`, `nil`, `[]`, `:\"\"`, \
+            `%s()`, empty heredoc, and, under Prism only, `\"\\<newline>\"`); `it` depends on the engine",
 };
 
 pub struct OperatorMethodCall;
@@ -58,6 +69,8 @@ struct Configured {
     /// `it` is `(lvar :it)` (Prism translation, target 3.4+), not
     /// `(send nil :it)`.
     it_lvar: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for OperatorMethodCall {
@@ -73,6 +86,7 @@ impl super::NativeCop for OperatorMethodCall {
         Ok(Box::new(Configured {
             it_lvar: config.parser_engine() != "parser_whitequark"
                 && config.target_ruby_version() >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -87,6 +101,8 @@ impl super::ConfiguredCop for Configured {
         let mut w = Walker {
             buf: &buf,
             it_lvar: self.it_lvar,
+            whitequark: self.whitequark,
+            signs: HashMap::new(),
             ctx: None,
             offenses: vec![],
         };
@@ -109,6 +125,9 @@ struct Parent {
 struct Walker<'b, 'a> {
     buf: &'b parentheses_corrector::Buffer<'a>,
     it_lvar: bool,
+    whitequark: bool,
+    /// A folded literal's start to its spaced sign's start (whitequark).
+    signs: HashMap<usize, usize>,
     /// The range of the child about to be visited, with its Parser parent.
     ctx: Option<(usize, usize, Parent)>,
     offenses: Vec<Offense>,
@@ -203,6 +222,7 @@ impl Walker<'_, '_> {
         let sel = call.message_loc().expect("operator call has a selector");
         let (sb, se) = (sel.start() as usize, sel.end() as usize);
         let (nb, ne) = range(&call.as_node());
+        let nb = self.signs.get(&nb).copied().unwrap_or(nb);
         // `chained?`
         let chained = parent.is_some_and(|p| !p.first_arg || p.binop_not_index);
         let rhs_begin = rhs.location().start() as usize;
@@ -257,12 +277,34 @@ impl Walker<'_, '_> {
             Node::ItLocalVariableReadNode { .. } => self.it_lvar,
             Node::StringNode { .. } => {
                 // An empty heredoc or percent string (`%q()`, `%Q()`,
-                // `%()`) is a childless `(dstr)`; `''` is `(str "")`.
+                // `%()`) is a childless `(dstr)`; `''` is `(str "")`. Under
+                // Prism's translator (not whitequark, where it is
+                // `(str "")`), a multi-line `"..."`, split per line, that
+                // unescapes to nothing (`"\<newline>"`) is `(dstr)` too.
                 let s = node.as_string_node().unwrap();
-                !(s.opening_loc().is_some_and(|o| {
-                    let o = o.as_slice();
-                    o.starts_with(b"<<") || o.starts_with(b"%")
-                }) && s.unescaped().is_empty())
+                !(s.unescaped().is_empty()
+                    && s.opening_loc().is_some_and(|o| {
+                        let o = o.as_slice();
+                        o.starts_with(b"<<")
+                            || o.starts_with(b"%")
+                            || (!self.whitequark
+                                && o == b"\""
+                                && s.content_loc().as_slice().contains(&b'\n'))
+                    }))
+            }
+            Node::SymbolNode { .. } => {
+                // A quoted symbol with no content (`:""`, `:''`, `%s()`) is
+                // a childless `(dsym)`, as is a multi-line interpolating one
+                // that unescapes to nothing (`:"\<newline>"`).
+                let s = node.as_symbol_node().unwrap();
+                let (Some(open), Some(_)) = (s.opening_loc(), s.closing_loc()) else {
+                    return true;
+                };
+                let content = s.content_loc().as_slice();
+                let interpolating = !(open.as_slice().ends_with(b"'")
+                    || open.as_slice().starts_with(b"%s"));
+                !(content.is_empty()
+                    || (interpolating && content.contains(&b'\n') && s.unescaped().is_empty()))
             }
             Node::XStringNode { .. } => !node.as_x_string_node().unwrap().unescaped().is_empty(),
             Node::ArrayNode { .. } => !node.as_array_node().unwrap().elements().is_empty(),
@@ -319,6 +361,14 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
         let ctx = self.ctx.take();
         let me = range(&node.as_node());
         let parent = ctx.and_then(|(b, e, p)| ((b, e) == me).then_some(p));
+        if self.whitequark
+            && let Some((operand, lit)) = super::util::signed_numeric_operand(node)
+        {
+            // No `-@` send in Parser: the operand is the sign call's node.
+            self.signs.insert(lit.location().start() as usize, me.0);
+            self.with_ctx(&operand, parent);
+            return;
+        }
         self.check(node, parent);
         let start = node.location().start() as usize;
         let name = node.name();
@@ -806,12 +856,18 @@ mod tests {
 
     /// (offense begin, corrected source) per offense, each corrected alone.
     fn run(src: &str, it_lvar: bool) -> Vec<(usize, String)> {
+        run_engine(src, it_lvar, false)
+    }
+
+    fn run_engine(src: &str, it_lvar: bool, whitequark: bool) -> Vec<(usize, String)> {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         let buf = parentheses_corrector::Buffer::new(&source);
         let mut w = Walker {
             buf: &buf,
             it_lvar,
+            whitequark,
+            signs: HashMap::new(),
             ctx: None,
             offenses: vec![],
         };
@@ -846,6 +902,20 @@ mod tests {
     }
 
     #[test]
+    fn spaced_sign_folds_under_whitequark() {
+        let wq = |src: &str| -> Vec<String> {
+            run_engine(src, false, true)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect()
+        };
+        // `(send (int -1) :+ (int 2))` has no `send` parent.
+        assert_eq!(wq("- 1.+(2)"), ["- 1 + (2)"]);
+        assert_eq!(wq("x = - 1.+(2)"), ["x = - 1 + (2)"]);
+        assert_eq!(fixed("- 1.+(2)"), Vec::<String>::new());
+    }
+
+    #[test]
     fn parenthesized_argument_quirk() {
         // `children.first` of the argument decides.
         assert_eq!(fixed("foo.+(bar).baz"), ["(foo + bar).baz"]);
@@ -863,9 +933,25 @@ mod tests {
             "a[foo.+(@x)] += 1",
             "a.b = foo.+(@x)",
             "foo.+(\"\").baz",
+            "foo.+(:a).baz",
+            "foo.+(:\"a\").baz",
+            "foo.+(:'\\\n').baz",
+            "foo.+(%s(\\\n)).baz",
         ] {
             assert_eq!(fixed(src), Vec::<String>::new(), "{src}");
         }
+        for src in [
+            "foo.+(:\"\").baz",
+            "foo.+(:'').baz",
+            "foo.+(%s()).baz",
+            "foo.+(:\"\\\n\").baz",
+            "foo.+(\"\\\n\").baz",
+        ] {
+            assert_eq!(fixed(src).len(), 1, "{src}");
+        }
+        // whitequark: `"\<newline>"` is `(str "")`.
+        assert_eq!(run_engine("foo.+(\"\\\n\").baz", false, true).len(), 0);
+        assert_eq!(run_engine("foo.+(:\"\\\n\").baz", false, true).len(), 1);
         assert_eq!(fixed("foo.+(@x)&.b"), ["(foo + @x)&.b"]);
         let it = "[1].map { foo.+(it).bar }";
         assert_eq!(run(it, false).len(), 1);

@@ -36,9 +36,13 @@ use ruby_prism::{
 pub const COP_NAME: &str = "Lint/DeprecatedClassMethods";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DeprecatedClassMethods),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), \
+            edge cases (::const, &., block-pass, splat, ::-call, Kernel/self \
+            receivers, attr booleans, Socket, op-assign, CRLF), \
+            difftest -a/-A (rails, mastodon, discourse) and -A specs; \
+            no options",
 };
 
 pub struct DeprecatedClassMethods;

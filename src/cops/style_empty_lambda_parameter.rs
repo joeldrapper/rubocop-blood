@@ -12,6 +12,8 @@
 //!
 //! The offense is the parentheses (the `BlockParametersNode`); the
 //! correction removes everything from the end of `->` to the closing `)`.
+//! Upstream quirk kept: that removal also drops any comment inside the
+//! parentheses (`-> (# c\n) {}` becomes `-> {}`).
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{LambdaNode, Node, Visit};
@@ -20,9 +22,11 @@ pub const COP_NAME: &str = "Style/EmptyLambdaParameter";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyLambdaParameter),
-    notes: "0 diffs: spec corpus, real-world corpus, autocorrect -a/-A",
+    notes: "0 diffs: spec corpus, 5 repos (src + default), TargetRubyVersion 3.4 variant, \
+            ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), \
+            difftest -a/-A on rails/mastodon/discourse and -A on specs; no config options",
 };
 
 const MSG: &str = "Omit parentheses for the empty lambda parameters.";

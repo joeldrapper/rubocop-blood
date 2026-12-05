@@ -29,9 +29,14 @@ const MESSAGE_SAFE_LEVEL: &str = "Passing safe_level with the 2nd argument of `E
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ErbNewArguments),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "0 diffs: spec corpus (15), 10 real-repo dirs own/default config (no offenses), \
+            edge files (ERB/::ERB/ERB::new, &., Foo::ERB, 1-6 args, hash/keyword-hash in \
+            each position, label/quoted-label/rocket keys, shorthand values, kwsplat, splats, \
+            block pass, anonymous */**/&/..., literal blocks, heredocs, CRLF, ISO-8859-1, \
+            TargetRubyVersion 2.5/2.6/2.7/3.4); autocorrect -a/-A on rails/mastodon/discourse, \
+            the spec corpus (7 files corrected) and the edge files; no options",
 };
 
 pub struct ErbNewArguments;
@@ -92,8 +97,11 @@ fn range(node: &Node<'_>) -> (usize, usize) {
 }
 
 impl Checker<'_, '_> {
-    fn raw(&self, (b, e): (usize, usize)) -> &[u8] {
-        &self.file.source.raw[b..e]
+    /// Parser's `Range#source` bytes (UTF-8, CRLF as LF).
+    fn raw(&self, (b, e): (usize, usize)) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.file.source.buffer_bytes(b, e, &mut out);
+        out
     }
 
     fn check(&mut self, node: &CallNode<'_>) {
@@ -174,19 +182,19 @@ impl Checker<'_, '_> {
             } else {
                 self.raw(range(&value))
             };
-            let slot = match self.raw(key_range) {
+            let slot = match self.raw(key_range).as_slice() {
                 b"trim_mode" => 0,
                 b"eoutvar" => 1,
                 _ => continue,
             };
-            kwargs[slot] = Some(kw(slot, value_src));
+            kwargs[slot] = Some(kw(slot, &value_src));
         }
         for (slot, idx) in [(0, 2), (1, 3)] {
             if let Some(arg) = args.get(idx).filter(|a| !is_hash(a)) {
-                kwargs[slot] = Some(kw(slot, self.raw(range(arg))));
+                kwargs[slot] = Some(kw(slot, &self.raw(range(arg))));
             }
         }
-        let mut replacement = self.raw(range(&args[0])).to_vec();
+        let mut replacement = self.raw(range(&args[0]));
         for k in kwargs.into_iter().flatten() {
             replacement.extend_from_slice(b", ");
             replacement.extend_from_slice(&k);

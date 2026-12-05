@@ -35,9 +35,12 @@ const ARRAY_CONVERTER_METHODS: &[&[u8]] = &[
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashEachMethods),
-    notes: "`AllowedReceivers` native; a non-array `AllowedReceivers` goes to the bridge",
+    notes: "0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A \
+            (repos, mini corpus, edge files); AllowedReceivers as array/[]/non-strings; Ruby 2.7/3.3/3.4, \
+            parser_whitequark and parser_prism; Safe/SafeAutoCorrect; a non-array AllowedReceivers \
+            (string, hash, nil) goes to the bridge (0 diffs)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

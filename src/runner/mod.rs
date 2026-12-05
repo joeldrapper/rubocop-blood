@@ -22,14 +22,17 @@
 //! Environment: `RUBOCOP_NATIVE_BRIDGE_ONLY=1` sends every cop to the
 //! bridge; `RUBOCOP_NATIVE_WORKERS=N` caps the Ruby workers (default: the
 //! number of cores); `RUBOCOP_NATIVE_STATS=1` prints the bridge's share of
-//! wall time and worker boot time on stderr.
+//! wall time and worker boot time on stderr (`=cops` adds the costliest
+//! native cops).
 
 pub mod annotate;
 pub mod commands;
 pub mod correct;
 pub mod inspect;
 mod processed;
+mod profile;
 pub mod selection;
+mod todo;
 
 use crate::bridge::pool::{Pool, PoolOptions};
 use crate::cli::status::{self, OffenseFacts, RunOutcome};
@@ -41,6 +44,7 @@ use crate::config::{
 use crate::discovery::{self, DiscoveryOptions};
 use crate::formatter::{self, Formatter, FormatterOptions, FormatterSet, StdStream};
 use crate::offense::Severity;
+use crate::rstring::RubyError;
 use annotate::AnnotateOptions;
 use selection::{Plans, REDUNDANT_DIRECTIVE_COP, Selection};
 use std::collections::HashMap;
@@ -501,7 +505,12 @@ fn execute_runner(
         let plan = ctx.plans.get(pwd_config, &ctx.sel);
         plan.enabled
             .iter()
-            .any(|c| c != REDUNDANT_DIRECTIVE_COP && plan.native(c).is_none())
+            .any(|c| {
+                c != REDUNDANT_DIRECTIVE_COP
+                    && plan.native(c).is_none()
+                    // Checked natively at Prism targets (`inspect::pass`).
+                    && !(c == selection::SYNTAX_COP && plan.prism_version.is_some())
+            })
     };
     if needs_bridge {
         pool.prewarm(1);
@@ -572,7 +581,14 @@ fn execute_runner(
         pwd: env.cwd.clone(),
         metadata: formatter::JsonMetadata::default(),
         minimum_severity_to_fail: min_fail,
-        cop_autocorrect: None,
+        // `OffenseCountFormatter#cop_information`: a fresh cop on the
+        // default configuration (`correctable?`, `safe_autocorrect?`).
+        cop_autocorrect: Some({
+            let default = Arc::new(ctx.store.default_config().ok());
+            Arc::new(move |cop: &str| {
+                correct::supports_autocorrect(cop).then(|| safe_in((*default).as_ref(), cop))
+            })
+        }),
     };
     let mut fmt = match FormatterSet::from_specs(specs, &fopts, stream.clone()) {
         Ok(f) => f,
@@ -601,6 +617,14 @@ fn execute_runner(
     }
 
     let mut corrected_stdin: Option<Vec<u8>> = None;
+    let mut formatter_crash: Option<RubyError> = None;
+    // `run_in_parallel?`: the offenses reach the formatters through
+    // `Marshal` from `Parallel`'s worker processes (none with
+    // `PARALLEL_PROCESSOR_COUNT=0`, which inspects in the parent), which
+    // matters for messages Ruby has a wrong coderange cached for.
+    let marshaled = opts.parallel == Some(true)
+        && files.len() > 1
+        && std::env::var("PARALLEL_PROCESSOR_COUNT").as_deref() != Ok("0");
     let mut limit = opts
         .max_offenses_per_cop
         .map(|m| (m, HashMap::<String, i64>::new()));
@@ -622,7 +646,8 @@ fn execute_runner(
                         if i >= files.len() {
                             break;
                         }
-                        let rep = inspect::inspect_file(ctx, &files[i]);
+                        let rep =
+                            profile::time(profile::FILE_TOTAL, || inspect::inspect_file(ctx, &files[i]));
                         if tx.send((i, rep)).is_err() {
                             break;
                         }
@@ -636,10 +661,16 @@ fn execute_runner(
                 pending.insert(i, rep);
                 while let Some(mut rep) = pending.remove(&next_out) {
                     next_out += 1;
+                    rep.write_back();
+                    if marshaled {
+                        for o in &mut rep.offenses {
+                            o.forget_message_coderange();
+                        }
+                    }
                     if !rep.stdout.is_empty() {
                         let _ = out.write_all(rep.stdout.as_bytes());
                     }
-                    if let Some(f) = rep.fatal {
+                    if let Some(f) = rep.fatal.take() {
                         fatal = Some(f);
                         abort.store(true, Ordering::Relaxed);
                         break 'recv;
@@ -688,7 +719,15 @@ fn execute_runner(
                         });
                     }
                     inspected.push(rep.path.clone());
-                    let _ = fmt.file_finished(&rep.path, &rep.source, &shown);
+                    if let Err(e) = fmt.file_finished(&rep.path, &rep.source, &shown)
+                        && let Some(r) = RubyError::from_io(&e)
+                    {
+                        // A formatter raised (a message that is not
+                        // UTF-8): upstream's file loop ends here.
+                        formatter_crash = Some(r.clone());
+                        abort.store(true, Ordering::Relaxed);
+                        break 'recv;
+                    }
                     if opts.fail_fast && !passed {
                         abort.store(true, Ordering::Relaxed);
                         break 'recv;
@@ -698,8 +737,21 @@ fn execute_runner(
             abort.store(true, Ordering::Relaxed);
         });
     }
-    let _ = fmt.finished(&inspected);
+    // `Runner#inspect_files` calls `finished` in an `ensure`, so after a
+    // formatter raised too; an exception there replaces the first one and
+    // skips the rest of the `ensure` (closing `-o` files, which Ruby then
+    // does at exit, and the elided offenses warning).
+    let mut finished_raised = false;
+    if let Err(e) = fmt.finished(&inspected)
+        && let Some(r) = RubyError::from_io(&e)
+    {
+        formatter_crash = Some(r.clone());
+        finished_raised = true;
+    }
     let _ = fmt.close();
+    if finished_raised {
+        limit = None;
+    }
     if let Some((max, offered)) = &limit {
         let mut elided: Vec<(&String, i64)> = offered
             .iter()
@@ -724,7 +776,7 @@ fn execute_runner(
     }
     let wall = t_start.elapsed();
     pool.shutdown();
-    if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1") {
+    if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1" || v == "cops") {
         print_stats(
             &pool,
             wall,
@@ -733,6 +785,14 @@ fn execute_runner(
             files.len(),
             (startup_s, discovery_s),
         );
+    }
+    profile::print(40);
+    // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the
+    // backtrace is not reproduced).
+    if let Some(e) = formatter_crash.filter(|_| finished_raised || fatal.is_none()) {
+        let _ = out.flush();
+        eprint_str(&format!("{}\n", e.message));
+        return status::STATUS_ERROR;
     }
     if let Some(f) = fatal {
         let _ = out.flush();
@@ -831,7 +891,15 @@ fn formatter_pluralize(n: usize, thing: &str) -> String {
 /// `Runner#mark_as_safe_by_config?` on the default configuration.
 fn default_safe(store: &ConfigStore, cop: &str) -> bool {
     static DEFAULT: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
-    let Some(d) = DEFAULT.get_or_init(|| store.default_config().ok()) else {
+    safe_in(
+        DEFAULT.get_or_init(|| store.default_config().ok()).as_ref(),
+        cop,
+    )
+}
+
+/// `Safe` and `SafeAutoCorrect` of `cop` in `config` (default `true`).
+fn safe_in(config: Option<&Config>, cop: &str) -> bool {
+    let Some(d) = config else {
         return true;
     };
     match d.get(cop) {

@@ -39,9 +39,9 @@ const SEPARATOR_ALIGNMENT_STYLES: [&str; 2] = ["EnforcedColonStyle", "EnforcedHa
 pub struct ArgumentAlignment;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArgumentAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g12) and all 10 corpus variants (1,091 offenses); also 5 repos x {with_fixed_indentation, + HashAlignment separator, + Width 4, tabs} (~139k offenses)",
+    notes: "Verified, 0 diffs: spec corpus (48), 10 corpus repos own config (2,189), 5 repos x {with_fixed_indentation, + IndentationWidth 4, + Layout/IndentationWidth 3, with_first_argument + HashAlignment separator (cop off), fixed + separator, tabs, disabled HashAlignment, Prism 3.4 both styles} (up to 122k); edge cases (CRLF, binary, multibyte/emoji, tabs, heredocs, &., _1/it, directives, index op-assign, l.()) at 2.7/3.1/3.3/3.4; -a/-A 0 diffs on spec, edge cases and sinatra/rubocop-rspec; non-integer widths and non-string/array HashAlignment styles go to the bridge",
 };
 
 #[derive(Debug)]

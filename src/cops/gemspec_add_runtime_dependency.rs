@@ -26,9 +26,13 @@ use ruby_prism::{CallNode, Visit};
 pub const COP_NAME: &str = "Gemspec/AddRuntimeDependency";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AddRuntimeDependency),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A (specs and corpus)",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus difftest + spec mini corpus), \
+            fixtures (offenses and -a/-A): receiver forms (self, ::, cbase const, chained, nested), csend, \
+            no receiver/no args, splat/kwsplat/&blk args, blocks, heredoc, xstr, op-assign/setter/masgn, \
+            _1/it at TargetRubyVersion 2.6 and 3.4, disable directives, CRLF, ISO-8859-1 magic encoding, \
+            Include override and non-gemspec files",
 };
 
 const MSG: &str = "Use `add_dependency` instead of `add_runtime_dependency`.";

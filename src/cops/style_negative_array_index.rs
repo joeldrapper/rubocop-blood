@@ -37,9 +37,9 @@ const PRESERVING_METHODS: [&[u8]; 4] = [b"sort", b"reverse", b"shuffle", b"rotat
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&NegativeArrayIndex),
-    notes: "zero diffs: spec corpus and real-world corpus (with --only)",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 and Safe variants on 3 repos, -a/-A autocorrect, edge files (spaced signs, CRLF, BOM, heredocs, &., cop error)",
 };
 
 pub struct NegativeArrayIndex;

@@ -34,9 +34,9 @@ use ruby_prism::{LocalVariableWriteNode, Node, Visit};
 pub const COP_NAME: &str = "Style/AutoResourceCleanup";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AutoResourceCleanup),
-    notes: "0 diffs: spec corpus, corpus (own/default config and --only)",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture",
 };
 
 pub struct AutoResourceCleanup;
