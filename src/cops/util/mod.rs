@@ -144,6 +144,134 @@ pub fn allowed_patterns(
         .collect()
 }
 
+/// `Regexp.new(source).fixed_encoding?` for a UTF-8 source (`extended`
+/// for the `x` option): whether it holds a non-ASCII character, or, outside
+/// comments (`(?#...)`, and `#` to the end of the line in extended mode), a
+/// `\u` or `\x` escape of a non-ASCII character or a `\p{...}` property.
+pub fn fixed_utf8(source: &str, extended: bool) -> bool {
+    if !source.is_ascii() {
+        return true;
+    }
+    let b = source.as_bytes();
+    let hex =
+        |s: &[u8]| -> Option<u32> { u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok() };
+    // The extended flag of each open group, innermost last.
+    let mut groups = vec![extended];
+    let mut class_depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        let x = *groups.last().expect("outermost group");
+        match b[i] {
+            b'\\' => {
+                match b.get(i + 1) {
+                    Some(b'p' | b'P') if b.get(i + 2) == Some(&b'{') => return true,
+                    Some(b'u') if b.get(i + 2) == Some(&b'{') => {
+                        let end = b[i..]
+                            .iter()
+                            .position(|&c| c == b'}')
+                            .map_or(b.len(), |e| i + e);
+                        let body = std::str::from_utf8(&b[i + 3..end]).unwrap_or("");
+                        if body
+                            .split_ascii_whitespace()
+                            .any(|h| hex(h.as_bytes()).is_some_and(|v| v >= 0x80))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(b'u') => {
+                        if b.get(i + 2..i + 6).and_then(hex).is_some_and(|v| v >= 0x80) {
+                            return true;
+                        }
+                    }
+                    Some(b'x') => {
+                        let n = b[i + 2..]
+                            .iter()
+                            .take(2)
+                            .take_while(|c| c.is_ascii_hexdigit())
+                            .count();
+                        if n > 0 && hex(&b[i + 2..i + 2 + n]).is_some_and(|v| v >= 0x80) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            b'[' => {
+                class_depth += 1;
+                i += 1;
+            }
+            b']' if class_depth > 0 => {
+                class_depth -= 1;
+                i += 1;
+            }
+            _ if class_depth > 0 => i += 1,
+            b'(' if b[i..].starts_with(b"(?#") => {
+                // A comment, to the first unescaped `)`.
+                i += 3;
+                while i < b.len() && b[i] != b')' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'(' => {
+                // `(?imx-imx)` sets the flags for the rest of the group,
+                // `(?imx-imx:...)` for a new group; any other group inherits.
+                let mut new_x = x;
+                let mut j = i + 1;
+                if b.get(j) == Some(&b'?') {
+                    j += 1;
+                    let mut on = true;
+                    while let Some(&c) = b.get(j) {
+                        match c {
+                            b'-' => on = false,
+                            b'x' => new_x = on,
+                            b'i' | b'm' => {}
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    if j > i + 2 && b.get(j) == Some(&b')') {
+                        *groups.last_mut().expect("outermost group") = new_x;
+                        i = j + 1;
+                        continue;
+                    }
+                    if b.get(j) != Some(&b':') {
+                        new_x = x;
+                    }
+                }
+                groups.push(new_x);
+                i += 1;
+            }
+            b')' => {
+                if groups.len() > 1 {
+                    groups.pop();
+                }
+                i += 1;
+            }
+            b'#' if x => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// A binary source's bytes as text to measure and match: one character
+/// per byte. A non-ASCII byte becomes U+0378, an unassigned code point: like
+/// a high byte in Ruby's binary matching it is in no character class
+/// (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, ...), but matches `.`, negated
+/// classes and `\W`/`\S`. (U+0080 would be a control character.)
+pub fn bytes_as_chars(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { '\u{378}' })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +297,75 @@ mod tests {
         for c in 0..7 {
             let b = byte_at_char(&src, c);
             assert_eq!(src.line_index().char_offset(b), c);
+        }
+    }
+
+    #[test]
+    fn fixed_encoding_patterns() {
+        // As Ruby 3.3's `Regexp.new(s, x ? Regexp::EXTENDED : 0).fixed_encoding?`.
+        let cases: &[(&str, bool, bool)] = &[
+            ("\u{e9}", false, true),
+            ("\\p{L}", false, true),
+            ("\\P{L}", false, true),
+            ("\\u00e9", false, true),
+            ("\\u{e9}", false, true),
+            ("\\xC3\\xA9", false, true),
+            ("[\\p{L}]", false, true),
+            ("x # \\p{L}", false, true),
+            ("(?#[)\\p{L}", false, true),
+            ("(?x)[#]\\p{L}", false, true),
+            ("(?x)x \\# \\p{L}", false, true),
+            ("(?x)x(?-x) # \\p{L}\n", false, true),
+            ("(?x)(?#a)\\p{L}", false, true),
+            ("(?x) x # c\n \\p{L}", false, true),
+            ("(?x)[a # \\p{L}]", false, true),
+            ("(?-x)x # \\p{L}\n", true, true),
+            ("(?#\u{e9})x", false, true),
+            ("a", false, false),
+            ("\\u0041", false, false),
+            ("\\u{41}", false, false),
+            ("\\x41", false, false),
+            ("\\\\p{L}", false, false),
+            ("[[:alpha:]]", false, false),
+            ("\\h", false, false),
+            ("(?#\\p{L})x", false, false),
+            ("(?#\\)\\p{L})x", false, false),
+            ("x # \\p{L}\n", true, false),
+            ("x # \\xC3\\xA9\n", true, false),
+            ("(?x)x # \\p{L}\n", false, false),
+            ("(?x:x # \\p{L}\n)", false, false),
+            ("(?x)x # \\u00e9", false, false),
+            ("(?ix)x # \\p{L}\n", false, false),
+            ("(?x-i)x # \\p{L}\n", false, false),
+        ];
+        for &(s, x, fixed) in cases {
+            assert_eq!(fixed_utf8(s, x), fixed, "{s:?} x={x}");
+        }
+    }
+
+    #[test]
+    fn binary_high_bytes_match_no_class() {
+        let t = bytes_as_chars(b"\xe9\xff");
+        for re in [
+            "[[:cntrl:]]",
+            "[[:print:]]",
+            "[[:graph:]]",
+            "[[:alpha:]]",
+            "(?u)\\w",
+            "\\s",
+        ] {
+            let re = crate::config::regex::compile(re, 0).unwrap();
+            assert!(re.find(&t).is_none(), "{re:?}");
+        }
+        for re in [
+            "^..$",
+            "^\\W\\W$",
+            "^\\S\\S$",
+            "^[^a]{2}$",
+            "^[[:^cntrl:]]{2}$",
+        ] {
+            let re = crate::config::regex::compile(re, 0).unwrap();
+            assert!(re.find(&t).is_some(), "{re:?}");
         }
     }
 }
