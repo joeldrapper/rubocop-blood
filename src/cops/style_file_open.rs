@@ -33,11 +33,9 @@ pub const COP_NAME: &str = "Style/FileOpen";
 const MSG: &str = "`File.open` without a block may leak a file descriptor; use the block form.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FileOpen),
-    notes: "0 diffs: spec corpus, corpus (--only), adversarial (Parser parents for \
-            `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); \
-            no autocorrect upstream",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; adversarial cases (Parser parents for `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); no autocorrect upstream",
 };
 
 pub struct FileOpen;
