@@ -45,6 +45,11 @@
 //!   `new` call's end is the same, since that call's `)` can only follow the
 //!   terminator line). Prism gives a heredoc the location of its opening,
 //!   as Parser's expression range.
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!   (int -1) :abs)`), where Prism has a `-@`/`+@` call around the operand
+//!   (`util::signed_numeric_operand`): `require_parentheses?` looks at the
+//!   operand, so `raise RuntimeError, - 1` becomes `raise - 1.to_s`.
 
 use super::util::{has_parser_args, is_global_const, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
@@ -74,7 +79,10 @@ const OPERATOR_METHODS: &[&[u8]] = &[
 
 pub struct RedundantException;
 
-pub struct Cfg;
+pub struct Cfg {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
+}
 
 impl super::NativeCop for RedundantException {
     fn name(&self) -> &'static str {
@@ -84,9 +92,11 @@ impl super::NativeCop for RedundantException {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        Ok(Box::new(Cfg {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -98,6 +108,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             file,
+            whitequark: self.whitequark,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -107,6 +118,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'f, 'a> {
     file: &'f super::FileContext<'a>,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -147,7 +159,14 @@ fn string_message(node: &Node<'_>) -> bool {
         || node.as_source_file_node().is_some()
 }
 
-fn require_parentheses(node: &Node<'_>) -> bool {
+fn require_parentheses(node: &Node<'_>, whitequark: bool) -> bool {
+    if whitequark
+        && let Some((operand, _)) = node
+            .as_call_node()
+            .and_then(|c| super::util::signed_numeric_operand(&c))
+    {
+        return require_parentheses(&operand, whitequark);
+    }
     // `call_type?` is `send` or `csend`; a call with a literal block is a
     // Parser `block`.
     if let Some(call) = node.as_call_node().filter(|c| literal_block(c).is_none()) {
@@ -222,7 +241,7 @@ impl Walker<'_, '_> {
         let src = self.file.source.text(start(&loc), end(&loc));
         if string_message(message) {
             src.into_owned()
-        } else if require_parentheses(message) {
+        } else if require_parentheses(message, self.whitequark) {
             format!("({src}).to_s")
         } else {
             format!("{src}.to_s")

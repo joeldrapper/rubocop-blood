@@ -25,6 +25,11 @@
 //!   `(rescue a (resbody nil nil b) nil)`; `x.y += z` is an `op_asgn` around
 //!   a bare `send`.
 //! * `it` is an `lvar` from Ruby 3.4 and a `send` before it.
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!   (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
+//!   operand (`util::signed_numeric_operand`): `(- 1)` holds a literal and
+//!   `(- 1.abs)` a method call, not a unary operation.
 //!
 //! The reparse is emulated with Prism: the corrected scope (the innermost
 //! `def`/`class`/`module`/`sclass` containing the parentheses, else the
@@ -1304,7 +1309,11 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         if self.keyword_with_redundant_parentheses(node) {
             return Ok(Some(MSG_KEYWORD));
         }
-        if is_literal(node) && self.disallowed_literal(x, node) {
+        let signed_literal = self.cfg.parser.whitequark
+            && node
+                .as_call_node()
+                .is_some_and(|c| super::util::signed_numeric(&c).is_some());
+        if (signed_literal || is_literal(node)) && self.disallowed_literal(x, node) {
             return Ok(Some("a literal"));
         }
         if self.is_variable(node) {
@@ -1669,7 +1678,16 @@ impl<'a, 'pr> Finder<'a, 'pr> {
 
     fn check_send(&mut self, x: &BeginX<'pr>, node: &Node<'pr>) {
         // `node = node.send_node if node.any_block_type?`
-        let s = Send::of(node, true, self.cfg.ruby);
+        let mut s = Send::of(node, true, self.cfg.ruby);
+        // A spaced sign folded into the literal under a postfix call: Parser's
+        // node is the call (`(send (int -1) :abs)`).
+        if self.cfg.parser.whitequark
+            && let Some((operand, _)) = node
+                .as_call_node()
+                .and_then(|c| super::util::signed_numeric_operand(&c))
+        {
+            s = Send::of(&operand, true, self.cfg.ruby);
+        }
         if s.unary() {
             return self.check_unary(x, &s);
         }

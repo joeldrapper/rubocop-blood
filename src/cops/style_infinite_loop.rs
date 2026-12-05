@@ -69,6 +69,10 @@ struct Configured {
     width: usize,
     /// `safe_autocorrect?` (`Offense#correction_safe`).
     safe: bool,
+    /// parser_whitequark: a spaced sign folds into a numeric literal (`while
+    /// - 1` loops on `(int -1)`; Prism has a `-@` CallNode,
+    /// `util::signed_numeric`).
+    whitequark: bool,
 }
 
 impl super::NativeCop for InfiniteLoop {
@@ -85,6 +89,7 @@ impl super::NativeCop for InfiniteLoop {
         Ok(Box::new(Configured {
             width: configured_indentation_width(cop_config, config)?,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -313,7 +318,12 @@ impl LoopFinder<'_> {
 
 impl<'pr> Visit<'pr> for LoopFinder<'_> {
     fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        if truthy_literal(&node.predicate()) {
+        let predicate = node.predicate();
+        let signed = self.cfg.whitequark
+            && predicate
+                .as_call_node()
+                .is_some_and(|c| super::util::signed_numeric(&c).is_some());
+        if signed || truthy_literal(&predicate) {
             self.found(LoopParts {
                 node: range(&node.location()),
                 kw: range(&node.while_keyword_loc()),
@@ -796,12 +806,17 @@ mod tests {
     use super::*;
 
     fn run(src: &str) -> Vec<Offense> {
+        run_engine(src, false)
+    }
+
+    fn run_engine(src: &str, whitequark: bool) -> Vec<Offense> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let cfg = Configured {
             width: 2,
             safe: false,
+            whitequark,
         };
         let mut offs = check(&file, &result.node(), &cfg);
         crate::offense::sort(&mut offs);
@@ -828,6 +843,15 @@ mod tests {
         assert_eq!(run("while 1..2; x; end\n").len(), 0);
         assert_eq!(run("while /a/; x; end\n").len(), 0);
         assert_eq!(run("until true; x; end\n").len(), 0);
+    }
+
+    #[test]
+    fn spaced_signed_literals_under_whitequark() {
+        assert_eq!(run_engine("while - 1; x; end\n", true).len(), 1);
+        assert_eq!(run_engine("while + 1.5; x; end\n", true).len(), 1);
+        assert_eq!(run_engine("while - 1; x; end\n", false).len(), 0);
+        assert_eq!(run_engine("while - -1; x; end\n", true).len(), 0);
+        assert_eq!(run_engine("while - 1.abs; x; end\n", true).len(), 0);
     }
 
     #[test]

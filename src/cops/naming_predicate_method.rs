@@ -81,6 +81,11 @@ pub struct Cfg {
     conservative: bool,
     allow_bang_methods: bool,
     wayward_predicates: Vec<String>,
+    /// parser_whitequark: a spaced sign folds into the numeric literal
+    /// below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+    /// (int -1) :abs)`), where Prism has a `-@`/`+@` call around the operand
+    /// (`util::signed_numeric_operand`).
+    whitequark: bool,
 }
 
 impl super::NativeCop for PredicateMethod {
@@ -91,7 +96,7 @@ impl super::NativeCop for PredicateMethod {
     fn configure(
         &self,
         cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let allowed = AllowedMethods::from_config(cop_config)?;
         // `cop_config.fetch('Mode', :conservative).to_sym`: anything but a
@@ -120,6 +125,7 @@ impl super::NativeCop for PredicateMethod {
             conservative,
             allow_bang_methods,
             wayward_predicates,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -309,7 +315,7 @@ impl Cfg {
         let mut values = returns.values;
         values.push(last_value(p));
         let mut out = vec![];
-        process_return_values(values, &mut out);
+        process_return_values(values, self.whitequark, &mut out);
         out
     }
 
@@ -358,7 +364,7 @@ impl Cfg {
 }
 
 /// `process_return_values`, flattened into the kinds the cop asks about.
-fn process_return_values(values: Vec<PNode<'_>>, out: &mut Vec<Kind>) {
+fn process_return_values(values: Vec<PNode<'_>>, whitequark: bool, out: &mut Vec<Kind>) {
     for value in values {
         let node = match value {
             PNode::Nil | PNode::Array => {
@@ -372,13 +378,13 @@ fn process_return_values(values: Vec<PNode<'_>>, out: &mut Vec<Kind>) {
             PNode::Node(n) => n,
         };
         if let Some(branches) = conditional_branches(&node) {
-            process_return_values(branches, out);
+            process_return_values(branches, whitequark, out);
         } else if node.as_and_node().is_some() || node.as_or_node().is_some() {
             let mut clauses = vec![];
             and_or_clauses(node, &mut clauses);
-            process_return_values(clauses, out);
+            process_return_values(clauses, whitequark, out);
         } else {
-            out.push(classify(&node));
+            out.push(classify(&node, whitequark));
         }
     }
 }
@@ -469,7 +475,14 @@ fn and_or_clauses<'pr>(node: Node<'pr>, out: &mut Vec<PNode<'pr>>) {
     }
 }
 
-fn classify(node: &Node<'_>) -> Kind {
+fn classify(node: &Node<'_>, whitequark: bool) -> Kind {
+    if whitequark
+        && let Some((operand, _)) = node
+            .as_call_node()
+            .and_then(|c| super::util::signed_numeric_operand(&c))
+    {
+        return classify(&operand, whitequark);
+    }
     match node {
         Node::TrueNode { .. } | Node::FalseNode { .. } => Kind::Boolean,
         Node::NilNode { .. }
