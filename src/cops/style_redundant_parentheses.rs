@@ -3105,6 +3105,7 @@ mod tests {
     const P34: Parser = Parser {
         version: ruby_prism::Version::CRuby3_4,
         whitequark: false,
+        target: 3.4,
     };
 
     fn same(a: &str, b: &str) -> bool {
@@ -3144,6 +3145,7 @@ mod tests {
         let wq = Parser {
             version: ruby_prism::Version::CRuby3_3,
             whitequark: true,
+            target: 3.3,
         };
         let t = |s: &str, p: Parser| tree(s.as_bytes(), p, false, false);
         assert_eq!(t("(- 1).abs\n", wq), t("- 1.abs\n", wq));
