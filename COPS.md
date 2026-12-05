@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 11 | 0 | 81 | 302 | 394 |
-| pending | 10 | 0 | 34 | 119 | 163 |
+| pending | 9 | 0 | 35 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
 ## All cops
@@ -550,7 +550,7 @@ Default-enabled first, then by cost.
 | Style/RedundantDoubleSplatHashBraces | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (15), 5 default repos + src (17), Enabled: true variant, edge files (merge/merge! chains, &., heredocs, comments, CRLF/BOM/tabs, Ruby 2.7/3.4); -a/-A 0 diffs incl. discourse; receiverless `merge` NoMethodError reproduced |
 | Style/RedundantEach | pending | unsafe | 0 | 0.00% | verified | 0 diffs: copdiff/difftest spec suite + real repos, -a/-A (repos + minicorpus); no options; edge file (&., numblock/itblock, heredoc, CRLF, multibyte, op-asgn/masgn, dot-less each NoMethodError) at 2.7/3.3/3.4, prism vs whitequark, Enabled-only config. |
 | Style/RedundantFilterChain | pending | unsafe | 0 | 0.00% | verified | Verified vs 1.92.3: 0 diffs copdiff (spec+default/src, 34 offenses), difftest repos+rubocop specs (32), -a/-A repos+minicorpus (64); ActiveSupportExtensionsEnabled false/true x Ruby 2.7/3.3/3.4 x parser_whitequark/parser_prism, Enabled-only .rubocop.yml w/o --only; edges: &., block-pass/anon &, numblock/itblock, heredoc, CRLF, multibyte, comments in chain. Upstream quirk kept: select(&b).any?() -> any?(&b)(). |
-| Style/RedundantFormat | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/RedundantFormat | pending | unsafe | 0 | 0.00% | ported | Reimplements the Kernel#format subset upstream evaluates (sprintf.c of Ruby 3.3: %s %d %i %u %f, names, N$, *), Integer()/Float()/String#to_r/Complex() of literal sources, fuzzed against Ruby; upstream crashes (KeyError, TypeError, ZeroDivisionError, ...) reproduced as cop errors. 0 diffs incl. -a/-A on spec corpus, spec suite and repos. Open: a width of exactly 2**31-1 makes upstream die with NoMemoryError; native builds the 2 GB string and reports an offense. |
 | Style/RedundantHeredocDelimiterQuotes | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, copdiff default/src repos (90 offenses), repo difftest, full spec suite (67), autocorrect -a/-A on repos and mini spec corpus; edge cases (CRLF, Shift_JIS, binary, nested, adjacent heredocs) |
 | Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, default/src repos, rubocop spec suite, -a/-A on repos and mini corpus; scratch configs AllowComments true/false/nil, Safe/SafeAutoCorrect/AutoCorrect false, TargetRubyVersion 2.7/3.4, CRLF, Latin-1, Shift_JIS, directives inside/around the def, endless defs, `super` argument shapes (`:a`, `a = 1`, `def a`, `&b`, splats), defs as call/array/hash/ternary/`and` operands; native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count) |
 | Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | verified | 0 diffs vs 1.92.3: copdiff 304 offenses (spec dirs + default/src repos), difftest 10 repo configs and the 31k-file spec suite (14), autocorrect -a/-A on repos and minicorpus (28); edge file (heredocs, CRLF, multibyte, &., numblock/itblock, op-asgn dup, comments) at TRV 2.7/3.0/3.3/3.4 with parser_whitequark and parser_prism, plus enabled-without---only; `#$&` counts only under whitequark. |
