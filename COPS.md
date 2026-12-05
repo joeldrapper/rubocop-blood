@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 189 | 156 | 394 |
-| pending | 81 | 0 | 44 | 38 | 163 |
+| pending | 75 | 0 | 44 | 44 | 163 |
 | false | 19 | 0 | 18 | 19 | 56 |
 
 ## All cops
@@ -671,12 +671,23 @@ Default-enabled first, then by cost.
 | Lint/UnexpectedBlockArity | pending |  | 0 | 0.00% | bridge |  |
 | Lint/UnmodifiedReduceAccumulator | pending |  | 0 | 0.00% | bridge |  |
 | Lint/UnreachablePatternBranch | pending |  | 0 | 0.00% | bridge |  |
-| Lint/UselessConstantScoping | pending |  | 0 | 0.00% | bridge |  |
-| Lint/UselessDefaultValueArgument | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/UselessDefined | pending |  | 0 | 0.00% | bridge |  |
-| Lint/UselessNumericOperation | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/UselessOr | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/UselessRescue | pending |  | 0 | 0.00% | bridge |  |
+| Lint/UselessConstantScoping | pending |  | 0 | 0.00% | verified | Spec corpus (8) and real repos, own and default config (454), at 0 diffs; 
+            no options, no autocorrect; reproduces the NoMethodError on numeric/xstr 
+            `private_constant` arguments and the structural `if` condition quirk. |
+| Lint/UselessDefaultValueArgument | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowedReceivers as array 
+            and as string, edge cases (nested body sends, receiver names, CRLF), 
+            autocorrect -a/-A |
+| Lint/UselessDefined | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (4), 5 repos own + default config (0 offenses), edge-case file (12; parens, heredocs, __FILE__, xstr, dsym) at TargetRubyVersion 2.7 and 3.4; no options, no autocorrect |
+| Lint/UselessNumericOperation | pending | safe | 0 | 0.00% | verified | Verified: spec corpus (20), 5 real repos own and default config (3), 
+            autocorrect -a/-A difftest on rails/mastodon/discourse, -a/-A on the spec 
+            corpus plus edge cases (37 corrections). No config options. Reproduces 
+            Parser's `__LINE__` as `int` (`x * __LINE__` on line 1). |
+| Lint/UselessOr | pending | unsafe | 0 | 0.00% | verified | spec corpus (70), 5 repos own/default config and with the cop 
+            enabled (46/23 offenses), -a/-A autocorrect on rails, mastodon, 
+            discourse all 0 diffs |
+| Lint/UselessRescue | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (5), 5 real repos own and default config (2), and 
+            ensure/modifier/block-pass/`{e:}`/`it` edge cases on Ruby 2.7 and 3.4. 
+            No config options; upstream does not autocorrect. |
 | Lint/UselessRuby2Keywords | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and with the cop enabled), and stress files for the ancestor search (rescue/ensure/else, unless, blocks, super, define_method, numbered/it params). No options; no autocorrect. |
 | Metrics/CollectionLiteralLength | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 corpus variants, Max 0/1/1.5/2 stress (Ruby 2.7, 3.4); 
             rescue lists, implicit arrays, keyword hashes, Set[] in op-assign |
