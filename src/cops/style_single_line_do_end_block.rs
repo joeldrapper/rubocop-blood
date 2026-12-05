@@ -332,7 +332,9 @@ impl<'pr> Finder<'_> {
             let body = b.body.as_ref().map(body_range);
             c.remove(b.do_line.1, b.closing.1).ok()?;
             if let Some((s, e)) = body {
-                let text = format!("\n{}", self.source.text(s, e));
+                // `body.source`: the buffer's bytes (raw in a binary file).
+                let mut text = vec![b'\n'];
+                self.source.buffer_bytes(s, e, &mut text);
                 c.insert_after(heredoc.end_pos, heredoc.end_pos, text)
                     .ok()?;
             }
