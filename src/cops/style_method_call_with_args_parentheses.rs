@@ -580,7 +580,7 @@ impl<'pr> Finder<'_, '_, 'pr> {
                 break;
             }
             if let Some(s) = p.as_statements_node() {
-                let body: Vec<Node<'pr>> = s.body().iter().collect();
+                let body = s.body();
                 let holder = parent.is_some_and(|g| {
                     g.as_parentheses_node().is_some()
                         || g.as_embedded_statements_node().is_some()
@@ -592,7 +592,7 @@ impl<'pr> Finder<'_, '_, 'pr> {
                 });
                 if body.len() >= 2 && !holder {
                     let mut e = self.loc_p(T::Begin, p);
-                    e.next_sib = !body.last().is_some_and(|l| same(l, c));
+                    e.next_sib = !body.last().is_some_and(|l| same(&l, c));
                     out.push(e);
                 }
                 continue;
@@ -770,11 +770,18 @@ impl<'pr> Finder<'_, '_, 'pr> {
                 out.push(e);
                 continue;
             }
+            // `c` is an element of `list` followed by another. `c` (a child
+            // of a sibling of the statements, or of the statements itself)
+            // lies within the list's span only when it is one of its
+            // elements, so this needs no scan of the list.
             let later = |list: ruby_prism::NodeList<'pr>, c: &Node<'pr>| -> bool {
-                let v: Vec<Node<'pr>> = list.iter().collect();
-                v.iter()
-                    .position(|e| same(e, c))
-                    .is_some_and(|i| i + 1 < v.len())
+                let (Some(first), Some(last)) = (list.first(), list.last()) else {
+                    return false;
+                };
+                let l = c.location();
+                !same(&last, c)
+                    && l.start() >= first.location().start()
+                    && l.end() <= last.location().end()
             };
             let stmt_later = |s: Option<ruby_prism::StatementsNode<'pr>>| -> bool {
                 match (s, gc) {
