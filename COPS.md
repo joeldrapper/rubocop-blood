@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 35 | 0 | 185 | 174 | 394 |
-| pending | 39 | 0 | 64 | 60 | 163 |
+| true | 34 | 0 | 186 | 174 | 394 |
+| pending | 38 | 0 | 64 | 61 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -348,7 +348,9 @@ Default-enabled first, then by cost.
 | Style/MultilineIfThen | true | safe | 125 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | ported | zero diffs (offenses and correction edits): spec corpus, real-world corpus, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, CRLF/heredoc/comment inputs |
 | Style/RedundantCapitalW | true | safe | 124 | 0.02% | verified | zero offense and autocorrect diffs: spec corpus, real-world corpus (default and own config); no options |
-| Style/RedundantRegexpEscape | true | safe | 122 | 0.02% | bridge |  |
+| Style/RedundantRegexpEscape | true | safe | 122 | 0.02% | ported | 0 diffs: spec corpus and real-world corpus; regexp_parser 2.13.4 
+            emulated (pub mod regexp_tree), Parser str splitting and #@var offset 
+            quirks reproduced. |
 | Migration/DepartmentName | true | safe | 121 | 0.02% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), fixtures 
             (plain/-a/-A, default/plugin configs) for disable/enable/todo, bare/wrongly-qualified/renamed/removed/unknown/
             plugin names, departments, all, comma/space/tab lists, -- reasons, trailing and multiple directives, strings/
@@ -686,7 +688,7 @@ Default-enabled first, then by cost.
             invalid UTF-8, `_1 = x`) at TargetRubyVersion 2.7, 3.3, 3.4, 4.0 |
 | Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.7/3.0/3.2/3.3/3.4, edge files; autocorrect a/A |
 | Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
 | Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.0/3.1/3.3 on 2 repos, edge files at 3.0-3.4 (it/numblock, CRLF, BOM, heredoc, rescue/ensure bodies); autocorrect a/A 0 diffs |
