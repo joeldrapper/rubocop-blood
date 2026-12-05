@@ -28,7 +28,10 @@
 //! * Literals: StringNode/InterpolatedStringNode (`str`/`dstr`, heredocs
 //!   included), IntegerNode/FloatNode, SourceFileNode (`__FILE__` is a
 //!   `str`) and SourceLineNode (`__LINE__` is an `int`); rational and
-//!   imaginary numbers and xstrings are other Parser types.
+//!   imaginary numbers and xstrings are other Parser types. Under
+//!   parser_whitequark a spaced sign (`- 1`, `+ 1.5`) is part of the
+//!   `int`/`float` literal, while Prism has a `-@`/`+@` CallNode on it
+//!   (`util::signed_numeric`); parser_prism keeps the call, as Prism does.
 //! * `Array.new` = a non-`&.` CallNode `new` on `Array`/`::Array`; with a
 //!   literal block it is a Parser `block` only for an ordinary block
 //!   (`numblock`/`itblock`, from target Ruby 2.7/3.4, match neither
@@ -39,7 +42,7 @@
 //! upstream does). Source copied into them goes through `buffer_bytes`
 //! (Parser's buffer: transcoded, CRLF as LF).
 
-use super::util::{BlockKind, block_kind, is_global_const, literal_block, offense};
+use super::util::{BlockKind, block_kind, is_global_const, literal_block, offense, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Node, SplatNode, Visit};
@@ -61,6 +64,8 @@ pub struct Cfg {
     allow_percent_literal: bool,
     numblock: bool,
     itblock: bool,
+    /// parser_whitequark folds `- 1`/`+ 1.5` into one numeric literal.
+    whitequark: bool,
 }
 
 impl super::NativeCop for RedundantSplatExpansion {
@@ -85,6 +90,7 @@ impl super::NativeCop for RedundantSplatExpansion {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             allow_percent_literal,
+            whitequark: config.parser_engine() != "parser_prism",
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
         }))
@@ -274,6 +280,16 @@ impl<'pr> Walker<'_, 'pr> {
             Node::ArrayNode { .. } => Some(Expanded::Array(child.as_array_node().unwrap())),
             Node::CallNode { .. } => {
                 let call = child.as_call_node().unwrap();
+                // `*- 1`: Parser (not Prism's translation) lexes the spaced
+                // sign into the `int`/`float`; a folded `rational` or
+                // `complex` matches no alternative.
+                if self.cfg.whitequark
+                    && signed_numeric(&call).is_some_and(|r| {
+                        r.as_integer_node().is_some() || r.as_float_node().is_some()
+                    })
+                {
+                    return Some(Expanded::Literal);
+                }
                 if call.is_safe_navigation()
                     || call.name().as_slice() != b"new"
                     || !call
