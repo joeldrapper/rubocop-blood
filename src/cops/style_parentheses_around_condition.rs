@@ -46,9 +46,9 @@ use std::cell::OnceCell;
 pub const COP_NAME: &str = "Style/ParenthesesAroundCondition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ParenthesesAroundCondition),
-    notes: "zero diffs (offenses and correction edits): spec corpus, real-world corpus, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, CRLF/heredoc/comment inputs",
+    notes: "verified 0 diffs (offenses, -a/-A): spec corpus, 5 default repos, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, TargetRubyVersion 2.7/3.4, CRLF/BOM/multibyte/tabs/heredoc/comment/rescue-modifier/elsif/masgn/do-block edge files",
 };
 
 pub struct ParenthesesAroundCondition;
