@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 14 | 0 | 120 | 260 | 394 |
+| true | 14 | 0 | 119 | 261 | 394 |
 | pending | 20 | 0 | 52 | 91 | 163 |
 | false | 8 | 0 | 11 | 37 | 56 |
 
@@ -197,7 +197,7 @@ Default-enabled first, then by cost.
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | verified | 0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (3 offenses), corpus default + Ruby 2.7/3.3/3.4/AutoCorrect-off variants, edge cases (operators, setters, defs, endless, multiline args, CRLF, BOM, multibyte; 52 offenses) |
-| Style/TernaryParentheses | true | safe | 329 | 0.06% | ported | 0 diffs incl. -a/-A: spec corpus (86 offenses, 6 groups), default+src corpus, all 3 styles and AllowSafeAssignment false on rails/discourse/mastodon; ReparsedEquivalence gate via Prism reparse (CRLF fragment truncation reproduced) |
+| Style/TernaryParentheses | true | safe | 329 | 0.06% | verified | 0 diffs: spec corpus (6 groups, 86 offenses), 10 corpus variants, difftest --only, -a/-A (corpus + spec mini corpus); fixtures for all 3 EnforcedStyles x AllowSafeAssignment true/false x TargetRubyVersion 2.6/2.7/3.4, Preview (require_parentheses_when_complex), Exclude, one-line pattern matching, safe assignment kinds, modifier if/unless, and/or/not, csend, ::Const, _1/it, heredocs, comments, def/defs/class/sclass/endless-def scopes, CRLF, BOM, ISO-8859-1/Shift_JIS/binary magic encodings (with CRLF); ReparsedEquivalence emulated on the buffer source incl. CRLF fragment truncation and the non-UTF-8 double decode at top level |
 | Layout/ParameterAlignment | true | safe | 329 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses) |
 | Style/HashAsLastArrayItem | true | safe | 327 | 0.06% | verified | 0 diffs: spec corpus; src+default corpus; EnforcedStyle no_braces; TargetRubyVersion 3.4 (parser_prism) both styles; parser_whitequark 3.3; adversarial + ISO-8859-1/Shift_JIS LF/CRLF fixtures (offenses and -a/-A output byte-identical); difftest -a/-A repos and -A specs 0 diffs |
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowedMethods/IgnoredMethods/ExcludedMethods variants; no autocorrect |
