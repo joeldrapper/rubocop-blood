@@ -852,6 +852,22 @@ impl<'a, 'pr> Walker<'a, 'pr> {
                     } else {
                         out.push(b' ');
                         out.extend(text);
+                        // Whitespace is stripped from the parameter source, so
+                        // default values (`|x = "a b"|`) are added structurally
+                        // too, or literals differing only in spaces would match.
+                        if let Some(ps) = p.as_block_parameters_node().and_then(|b| b.parameters())
+                        {
+                            for o in ps.optionals().iter() {
+                                if let Some(o) = o.as_optional_parameter_node() {
+                                    sx(&mut out, Some(o.value()));
+                                }
+                            }
+                            for k in ps.keywords().iter() {
+                                if let Some(k) = k.as_optional_keyword_parameter_node() {
+                                    sx(&mut out, Some(k.value()));
+                                }
+                            }
+                        }
                     }
                 }
             }
