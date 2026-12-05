@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 46 | 0 | 189 | 159 | 394 |
-| pending | 72 | 0 | 45 | 46 | 163 |
+| pending | 70 | 0 | 47 | 46 | 163 |
 | false | 16 | 0 | 17 | 23 | 56 |
 
 ## All cops
@@ -712,7 +712,7 @@ Default-enabled first, then by cost.
 | Style/BitwisePredicate | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
 | Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF) |
-| Style/CombinableDefined | pending | safe | 0 | 0.00% | bridge |  |
+| Style/CombinableDefined | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (`--only`), `-a`/`-A`; quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error) |
 | Style/ComparableBetween | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
 | Style/ComparableClamp | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ConcatArrayLiterals | pending | unsafe | 0 | 0.00% | bridge |  |
@@ -779,7 +779,7 @@ Default-enabled first, then by cost.
             blocks) at TargetRubyVersion 2.6, 2.7, 3.3, 3.4. No autocorrect. |
 | Style/NumberedParametersLimit | pending |  | 0 | 0.00% | bridge |  |
 | Style/ObjectThen | pending | safe | 0 | 0.00% | bridge |  |
-| Style/OneClassPerFile | pending |  | 0 | 0.00% | bridge |  |
+| Style/OneClassPerFile | pending |  | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, `AllowedClasses` exercised |
 | Style/OpenStructUse | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src+default repos, repo and spec-suite difftests; no options, no autocorrect |
 | Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
 | Style/PartitionInsteadOfDoubleSelect | pending | unsafe | 0 | 0.00% | bridge |  |
