@@ -33,6 +33,13 @@
 //! indented with `Alignment#indentation` otherwise (`IndentationWidth` of
 //! the cop, else `Layout/IndentationWidth`'s `Width`, else 2); otherwise the
 //! keyword through `do` or the condition becomes `loop do`.
+//!
+//! Upstream's joined cops share one VariableForce, so
+//! `Lint/UselessAssignment`'s hook error (`for (a, b), c in x`) stops it
+//! for this cop too (`VariableForce::run_joined`): the variables are those
+//! of the scopes left before it, and when none was, `@variables` is nil and
+//! every loop `while_or_until` runs for raises `NoMethodError`, reproduced
+//! as a cop error at the loop.
 
 use super::mixins::variable_force::{Hooks, ScopeId, Tree, VarId, VariableForce};
 use crate::offense::{Edit, Offense, Severity};
@@ -46,7 +53,7 @@ const MSG: &str = "Use `Kernel#loop` for infinite loops.";
 pub const COP: super::Cop = super::Cop {
     native: Some(&InfiniteLoop),
     status: super::Status::Verified,
-    notes: "Joins the shared VariableForce (after_leaving_scope). 0 diffs: spec corpus, real-world corpus (src + default, and with the cop's IndentationWidth), 66 gem/stdlib files with infinite loops at Ruby 2.7 and 3.4, adversarial files (scopes, branches, nested loops/blocks/defs, binding, zsuper, op-assign, masgn, rescue, for, named captures, pattern matching, numbered/it blocks, spaced signed numerics, CRLF, Shift_JIS) at 2.7 and 3.4; -a/-A difftests, -A with Layout/IndentationWidth 4 and IndentationWidth 3, -a with SafeAutoCorrect",
+    notes: "Joins the shared VariableForce (after_leaving_scope), stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left). 0 diffs: spec corpus, real-world corpus (src + default, and with the cop's IndentationWidth), 66 gem/stdlib files with infinite loops at Ruby 2.7 and 3.4, adversarial files (scopes, branches, nested loops/blocks/defs, binding, zsuper, op-assign, masgn, rescue, for, named captures, pattern matching, numbered/it blocks, spaced signed numerics, CRLF, Shift_JIS) at 2.7 and 3.4; -a/-A difftests, -A with Layout/IndentationWidth 4 and IndentationWidth 3, -a with SafeAutoCorrect",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -115,6 +122,7 @@ impl super::ConfiguredCop for Configured {
             || Tree::for_file(file),
             self,
             fold,
+            Some(file),
         );
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -131,6 +139,7 @@ fn check<'pr>(
     tree: impl FnOnce() -> Tree<'pr>,
     cfg: &Configured,
     fold_signed_numeric: bool,
+    file: Option<&super::FileContext<'_>>,
 ) -> Vec<Offense> {
     let mut finder = LoopFinder {
         source,
@@ -145,8 +154,29 @@ fn check<'pr>(
     let tree = tree();
     let mut collector = Collector {
         variables: Vec::new(),
+        leaves: 0,
     };
-    let vf = VariableForce::run(&tree, &mut collector);
+    let vf = match file {
+        Some(file) => VariableForce::run_joined(&tree, &mut collector, COP_NAME, file),
+        None => VariableForce::run(&tree, &mut collector),
+    };
+    if collector.leaves == 0
+        && let Some(file) = file
+    {
+        // The shared force stopped (`Lint/UselessAssignment`'s HookError)
+        // before this cop left any scope: `@variables` is still nil, and
+        // `while_or_until` raises at every loop it is called for.
+        for lp in finder.loops {
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(super::util::line0(source, lp.begin) as u64 + 1),
+                column: Some(super::util::column(source, lp.begin) as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `any?' for nil".into(),
+            });
+        }
+        return Vec::new();
+    }
     let asgn = |a: &usize| tree.range(vf.assignments[*a].node);
     finder
         .loops
@@ -362,10 +392,13 @@ impl<'pr> Visit<'pr> for LoopFinder<'_> {
 /// `after_leaving_scope`: `@variables.concat(scope.variables.values)`.
 struct Collector {
     variables: Vec<VarId>,
+    /// `after_leaving_scope` calls (none: `@variables` is nil).
+    leaves: usize,
 }
 
 impl<'pr> Hooks<'pr> for Collector {
     fn after_leaving_scope(&mut self, vf: &VariableForce<'_, 'pr>, scope: ScopeId) {
+        self.leaves += 1;
         self.variables
             .extend(vf.scopes[scope].variables.iter().copied());
     }
@@ -393,6 +426,7 @@ mod tests {
             || Tree::new(&result, src.as_bytes(), false),
             &cfg,
             fold_signed_numeric,
+            None,
         );
         crate::offense::sort(&mut offs);
         offs

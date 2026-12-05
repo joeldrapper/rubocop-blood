@@ -195,6 +195,15 @@ pub struct FileContext<'a> {
     /// Corrections tied to no offense ([`Self::correct`]), drained by the
     /// runner after each cop.
     pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
+    /// The cops of [`mixins::variable_force::JOINING_COPS`] that share
+    /// upstream's one `VariableForce` with the cop being run on this file
+    /// (the native cops of its `Commissioner`: correcting or not), in team
+    /// order; set by the runner. See `VariableForce::run_joined`.
+    pub force_cops: std::cell::RefCell<Vec<&'static str>>,
+    /// Where `Lint/UselessAssignment`'s hook raises on this file (the
+    /// ordinal of the `after_leaving_scope` call), computed once by
+    /// `VariableForce::run_joined`.
+    pub vf_abort: std::cell::OnceCell<Option<usize>>,
 }
 
 /// A correction a cop makes with upstream's `Base#correct(range)` outside
@@ -244,6 +253,8 @@ impl<'a> FileContext<'a> {
             parallel: false,
             registry: None,
             corrections: std::cell::RefCell::new(Vec::new()),
+            force_cops: std::cell::RefCell::new(Vec::new()),
+            vf_abort: std::cell::OnceCell::new(),
         }
     }
 

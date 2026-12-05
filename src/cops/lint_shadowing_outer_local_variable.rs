@@ -82,7 +82,7 @@ impl super::ConfiguredCop for Cfg {
             tree: &tree,
             offenses: Vec::new(),
         };
-        VariableForce::run(&tree, &mut checker);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }
