@@ -30,6 +30,7 @@
 use super::FileContext;
 use super::mixins::preceding_following_alignment::{Alignment, EqualsAlignment, Rng};
 use crate::config::{Config, CopConfig, Value};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Location, Node, NodeList, Visit};
 use std::cell::OnceCell;
@@ -66,6 +67,10 @@ pub struct Cfg {
 impl super::NativeCop for SpaceAroundOperators {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -257,7 +262,7 @@ impl<'a, 'c> Checker<'a, 'c> {
         if !self.seen.insert((op.begin, op.end)) {
             return;
         }
-        let edits = self.autocorrect(op, ws, &right);
+        let (edits, corrector) = self.autocorrect(op, ws, &right);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -266,6 +271,7 @@ impl<'a, 'c> Checker<'a, 'c> {
             end: op.end,
             correctable: true,
             edits,
+            corrector,
             ..Default::default()
         });
     }
@@ -350,16 +356,22 @@ impl<'a, 'c> Checker<'a, 'c> {
         }
     }
 
-    fn autocorrect(&self, op: Rng, ws: Rng, right: &Right) -> Vec<Edit> {
+    /// Upstream's `autocorrect`: a `replace` of the operator with its
+    /// surrounding space (flat `edits`), except `enclose_operator_with_space`'s
+    /// `insert_after(range, ' ')`, which is a [`Corrector`] insertion.
+    fn autocorrect(&self, op: Rng, ws: Rng, right: &Right) -> (Vec<Edit>, Option<Corrector>) {
         let op_src = &self.src[op.begin..op.end];
         let ws_src = &self.src[ws.begin..ws.end];
-        let replace = |text: Vec<u8>| Edit {
-            begin: ws.begin,
-            end: ws.end,
-            replacement: text,
-            replacement_json: None,
+        let replace = |text: Vec<u8>| {
+            let edit = Edit {
+                begin: ws.begin,
+                end: ws.end,
+                replacement: text,
+                replacement_json: None,
+            };
+            (vec![edit], None)
         };
-        let edit = if op_src == b"**" && !self.cfg.exponent_space {
+        if op_src == b"**" && !self.cfg.exponent_space {
             replace(b"**".to_vec())
         } else if op_src == b"/" && !self.space_around_slash_operator(right) {
             replace(b"/".to_vec())
@@ -367,16 +379,13 @@ impl<'a, 'c> Checker<'a, 'c> {
             replace([b" ", op_src, b"\n"].concat())
         } else if self.cfg.force_equal_sign_alignment && !ws_src.ends_with(b" ") {
             // `enclose_operator_with_space`: `insert_after(range, ' ')`.
-            Edit {
-                begin: ws.end,
-                end: ws.end,
-                replacement: b" ".to_vec(),
-                replacement_json: None,
-            }
+            let mut c = Corrector::new(self.src.len());
+            c.insert_after(ws.begin, ws.end, b" ".to_vec())
+                .expect("the range is in the source");
+            (Vec::new(), Some(c))
         } else {
             replace([b" ", op_src, b" "].concat())
-        };
-        vec![edit]
+        }
     }
 
     /// `on_pair` for the pairs of one hash.

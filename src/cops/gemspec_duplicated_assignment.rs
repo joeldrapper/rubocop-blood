@@ -55,9 +55,9 @@ use std::collections::{HashMap, HashSet};
 pub const COP_NAME: &str = "Gemspec/DuplicatedAssignment";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicatedAssignment),
-    notes: "0 diffs: spec corpus, corpus (own/default config), harness spec suite, extra fixtures (separate/identical/nested spec blocks, masgn targets, `[]=`, heredoc/multi-line values, key literals, `_1`/`it` per target Ruby)",
+    notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff), difftest --only; fixtures (default, TargetRubyVersion 2.6/3.4, parser_prism 3.3, Include override, Severity override) for duplicate attrs/`[]=`/masgn/csend, separate/identical/nested spec blocks, first-block variable name, non-spec `_1`/`it` blocks, every literal key kind (str/dstr/xstr/sym/dsym/%w/array/hash/range/regexp/rational/negative/float/nil/true/heredoc/__FILE__), squiggly heredoc keys/values, multi-line nodes (odd ranges), CRLF, ISO-8859-1, disable directives; no autocorrect upstream",
 };
 
 pub struct DuplicatedAssignment;

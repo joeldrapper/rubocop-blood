@@ -23,7 +23,7 @@ const MSG: &str = "Favor `Array#join` over `Array#*`.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&ArrayJoin),
-    notes: "zero diffs: spec corpus and real-world corpus; corrections run in the bridge",
+    notes: "zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A)",
 };
 
 pub struct ArrayJoin;
@@ -43,10 +43,9 @@ impl super::NativeCop for ArrayJoin {
         Ok(Box::new(Configured))
     }
 
-    // Corrections stay in the bridge: a nested join (`[[1] * ",", 2] *
-    // "-"`) clobbers the outer correction under `-a`, and upstream reports
-    // that `ClobberingError` at the inner `send` (`node.loc`), where the
-    // runner's merge reports it at the offense (the selector).
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
@@ -108,7 +107,7 @@ impl Checker<'_> {
         self.source
             .buffer_bytes(s.start() as usize, s.end() as usize, &mut replacement);
         replacement.push(b')');
-        self.offenses.push(super::util::offense(
+        let mut offense = super::util::offense(
             COP_NAME,
             Severity::Convention,
             MSG.to_string(),
@@ -120,7 +119,11 @@ impl Checker<'_> {
                 replacement,
                 replacement_json: None,
             }]),
-        ));
+        );
+        // Upstream reports a `ClobberingError` from this correction (a
+        // nested join under `-a`) at the visited `send`, not the selector.
+        offense.visited_at = Some(begin);
+        self.offenses.push(offense);
     }
 }
 

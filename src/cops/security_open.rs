@@ -53,9 +53,9 @@ use ruby_prism::{CallNode, InterpolatedStringNode, Node, StringNode, Visit};
 pub const COP_NAME: &str = "Security/Open";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Open),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures (string shapes, childless-dstr NoMethodError)",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; no config options, no autocorrect; fixtures for str/dstr/xstr/%-literals/heredocs (squiggly, dedent, `\\`-continuation, empty), `+` receivers, adjacent literals, escapes (\\x7C, \\174, \\u), __FILE__, block-pass, csend, ::URI/Foo::URI, numblock/itblock at Ruby 2.6/3.4, CRLF, directives, Enabled false/Exclude, ISO-8859-1/Shift_JIS/Windows-1252 literals with non-ASCII bytes and escapes, childless-dstr NoMethodError",
 };
 
 pub struct Open;
