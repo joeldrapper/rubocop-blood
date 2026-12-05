@@ -26,7 +26,13 @@
 //! makes upstream's `corrector.replace(selector, :sym)` a Symbol replacement
 //! ([`Corrector::replace_symbol`]): under rubocop-md,
 //! `Markdown::Document#corrected_source` calls `gsub!` on it, and the runner
-//! ends the run (exit 2) at the first such Markdown file, as upstream does.
+//! ends the run (exit 2) at the first such Markdown file, as upstream does
+//! (with `--no-parallel`; in parallel, upstream's workers may already have
+//! corrected other files when the run ends).
+//!
+//! Verified: offenses and corrections (`-a`/`-A`) match upstream on the spec
+//! corpus, the repos, the rubocop spec suite, every `InverseMethods` shape
+//! and adversarial inputs (see `notes`).
 
 use crate::config::value::Value;
 use crate::corrector::Corrector;
@@ -38,8 +44,8 @@ pub const COP_NAME: &str = "Style/InvertibleUnlessCondition";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&InvertibleUnlessCondition),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the whole run (`gsub!` on a Symbol), as upstream",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, rubocop spec suite, Markdown (rubocop-md); InverseMethods with symbol/string keys and values, `:it` key (Ruby 3.3/3.4), parser_whitequark, Safe/SafeAutoCorrect, Ruby 2.7/3.3/3.4, adversarial inputs (CRLF, Latin-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, `in ... unless` guards). `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the run (`gsub!` on a Symbol), as upstream. Non-symbol/string values and `:it` where `it` is a send go to the bridge",
 };
 
 /// `MethodIdentifierPredicates::OPERATOR_METHODS`.
