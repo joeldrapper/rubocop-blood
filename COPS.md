@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 43 | 0 | 185 | 166 | 394 |
-| pending | 60 | 0 | 53 | 50 | 163 |
+| pending | 59 | 0 | 54 | 50 | 163 |
 | false | 13 | 0 | 20 | 23 | 56 |
 
 ## All cops
@@ -797,7 +797,7 @@ Default-enabled first, then by cost.
 | Style/RedundantArgument | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, autocorrect included |
 | Style/RedundantArrayFlatten | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/RedundantConstantBase | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantConstantBase | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantCurrentDirectoryInPath | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantDoubleSplatHashBraces | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, src+default corpus (--only), adversarial inputs; 
             autocorrect -a/-A 0 diffs on adversarial inputs (receiverless `merge` 
