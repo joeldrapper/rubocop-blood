@@ -41,9 +41,13 @@ use std::collections::{HashMap, HashSet};
 pub const COP_NAME: &str = "Lint/EmptyConditionalBody";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyConditionalBody),
-    notes: "a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge",
+    notes: "0 diffs: spec corpus, 5 repos own+default config, AllowComments: false, \
+            parser_prism/Ruby 3.4, edge cases (elsif chains, then/;, parens, &., numblock/itblock, \
+            heredocs, CRLF, multibyte, disable directives), autocorrect -a/-A on rails/mastodon/\
+            discourse and the rubocop specs; a `ParserEngine` other than \
+            `parser_whitequark`/`parser_prism` goes to the bridge",
 };
 
 pub struct EmptyConditionalBody;

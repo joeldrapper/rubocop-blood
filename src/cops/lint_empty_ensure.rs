@@ -21,9 +21,12 @@ use ruby_prism::{EnsureNode, Visit};
 pub const COP_NAME: &str = "Lint/EmptyEnsure";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyEnsure),
-    notes: "",
+    notes: "0 diffs: spec corpus, 10 real-repo runs (own+default config), edge files \
+            (def/defs/begin/rescue+ensure, do/numblock/itblock/lambda/&. blocks, class/module/sclass, \
+            one-line, nested, comment-only, `;`, nil/() bodies, heredoc, CRLF, multibyte, TRV 2.7/3.4); \
+            autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs. No options.",
 };
 
 const MSG: &str = "Empty `ensure` block detected.";
