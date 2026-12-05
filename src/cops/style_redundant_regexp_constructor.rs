@@ -61,7 +61,7 @@ impl super::NativeCop for RedundantRegexpConstructor {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
-            src: &file.source.raw,
+            source: file.source,
             command_first_args: vec![],
             offenses: vec![],
         };
@@ -71,7 +71,7 @@ impl super::ConfiguredCop for Cfg {
 }
 
 struct Walker<'s> {
-    src: &'s [u8],
+    source: &'s crate::source::SourceFile,
     /// Start offsets of the first Parser argument of each enclosing call
     /// that is a command (`command?` upstream).
     command_first_args: Vec<usize>,
@@ -196,7 +196,13 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 vec![Edit {
                     begin,
                     end,
-                    replacement: self.src[loc.start() as usize..loc.end() as usize].to_vec(),
+                    // Parser-buffer text (UTF-8, CRLF as LF), like the
+                    // unchanged parts of the corrected source.
+                    replacement: self
+                        .source
+                        .text(loc.start() as usize, loc.end() as usize)
+                        .into_owned()
+                        .into_bytes(),
                     replacement_json: None,
                 }]
             });
