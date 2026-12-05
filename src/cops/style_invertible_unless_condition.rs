@@ -60,7 +60,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let Some(hash) = cop_config.get("InverseMethods").and_then(Value::as_hash) else {
             return Err("unsupported InverseMethods".into());
@@ -81,6 +81,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
         Ok(Box::new(Configured {
             inverse,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
+            pre33: config.target_ruby_version() < 3.3,
         }))
     }
 
@@ -93,6 +94,8 @@ struct Configured {
     /// `cop_config['InverseMethods']`, by symbol key, values as `to_s`.
     inverse: HashMap<Vec<u8>, String>,
     safe: bool,
+    /// Parser `@parser.version < 33` (static-regexp rule).
+    pre33: bool,
 }
 
 impl super::ConfiguredCop for Configured {
@@ -126,7 +129,7 @@ fn range(node: &Node<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-fn classify<'pr>(node: &Node<'pr>) -> Cond<'pr> {
+fn classify<'pr>(node: &Node<'pr>, pre33: bool) -> Cond<'pr> {
     if let Some(p) = node.as_parentheses_node() {
         return match p.body() {
             None => Cond::OtherBegin,
@@ -145,6 +148,15 @@ fn classify<'pr>(node: &Node<'pr>) -> Cond<'pr> {
     }
     if let Some(c) = node.as_call_node() {
         if c.is_safe_navigation() || super::util::literal_block(&c).is_some() {
+            return Cond::Other;
+        }
+        // `=~` with a static regexp receiver is Parser's `match_with_lvasgn`,
+        // not a `send`, whether or not it has named captures.
+        if c.name().as_slice() == b"=~"
+            && c.call_operator_loc().is_none()
+            && c.receiver()
+                .is_some_and(|r| super::style_string_methods::static_regexp(&r, pre33))
+        {
             return Cond::Other;
         }
         return Cond::Send(c);
@@ -224,7 +236,7 @@ impl Checker<'_, '_> {
     }
 
     fn invertible(&self, node: &Node<'_>) -> Result<bool, Raise> {
-        Ok(match classify(node) {
+        Ok(match classify(node, self.cfg.pre33) {
             Cond::Begin(child) => self.invertible(&child)?,
             Cond::OtherBegin | Cond::Other => false,
             Cond::Send(call) => {
@@ -256,7 +268,7 @@ impl Checker<'_, '_> {
     }
 
     fn preferred(&self, node: &Node<'_>) -> String {
-        match classify(node) {
+        match classify(node, self.cfg.pre33) {
             Cond::Begin(child) => format!("({})", self.preferred(&child)),
             Cond::Send(call) => self.preferred_send(&call),
             Cond::Logical(is_or, lhs, rhs, op) => {
@@ -316,7 +328,7 @@ impl Checker<'_, '_> {
     /// Upstream's `autocorrect`; `Err` where `corrector.replace(nil, ...)`
     /// raises.
     fn autocorrect(&self, c: &mut Corrector, node: &Node<'_>) -> Result<(), ()> {
-        match classify(node) {
+        match classify(node, self.cfg.pre33) {
             Cond::Begin(child) => self.autocorrect(c, &child),
             Cond::Send(call) => {
                 let Some(sel) = call.message_loc() else {

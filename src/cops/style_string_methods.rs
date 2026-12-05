@@ -167,7 +167,7 @@ impl super::ConfiguredCop for Configured {
 /// before Ruby 3.3 (`@parser.version < 33`) also one whose interpolations
 /// hold only string literals (`static_string`). `Regexp.new` raising on the
 /// static source is not reproduced.
-fn static_regexp(node: &ruby_prism::Node<'_>, pre33: bool) -> bool {
+pub fn static_regexp(node: &ruby_prism::Node<'_>, pre33: bool) -> bool {
     if node.as_regular_expression_node().is_some() {
         return true;
     }
