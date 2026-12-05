@@ -351,17 +351,24 @@ fn has_descendant_block(part: &Node<'_>) -> bool {
     counter.0 > usize::from(own)
 }
 
-/// `collect_parts`: `false` where upstream returns nil.
+/// `collect_parts` from the topmost send: `false` where upstream returns
+/// nil. The topmost send is a `send` even when it has a literal block (the
+/// block is its parent), so its receiver and argument are always split;
+/// below it, a call with a literal block is a `block` node, an opaque part.
+fn collect_top_parts<'pr>(top: &CallNode<'pr>, parts: &mut Vec<Node<'pr>>) -> bool {
+    if let Some(r) = top.receiver() {
+        collect_parts(r, parts);
+    }
+    match first_argument(top) {
+        Some(a) => collect_parts(a, parts),
+        None => false,
+    }
+}
+
+/// `collect_parts` below the topmost send.
 fn collect_parts<'pr>(node: Node<'pr>, parts: &mut Vec<Node<'pr>>) -> bool {
     if is_chained_plus(&node) {
-        let call = node.as_call_node().expect("a call");
-        if let Some(r) = call.receiver() {
-            collect_parts(r, parts);
-        }
-        match first_argument(&call) {
-            Some(a) => collect_parts(a, parts),
-            None => false,
-        }
+        collect_top_parts(&node.as_call_node().expect("a call"), parts)
     } else {
         parts.push(node);
         true
@@ -556,7 +563,7 @@ impl Checker<'_, '_> {
             return info;
         }
         let mut parts = vec![];
-        if !collect_parts(top.as_node(), &mut parts) {
+        if !collect_top_parts(top, &mut parts) {
             info.parts_nil = true;
             return info;
         }
