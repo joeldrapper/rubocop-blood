@@ -1406,7 +1406,7 @@ impl Finder<'_, '_> {
     fn define_method(&mut self, call: &CallNode<'_>) {
         let first = call.arguments().and_then(|a| a.arguments().iter().next());
         if let Some(arg) = first {
-            match basic_literal_value(&arg, self.calc.src) {
+            match basic_literal_value(&arg, self.calc.src, &self.file.path.to_string_lossy()) {
                 Literal::Name(name) if self.cop.allowed.allowed(&name) => return,
                 // `nil`, `true` and `false` are basic literals without a
                 // `value` method.
@@ -1523,7 +1523,7 @@ enum Literal {
 }
 
 /// `basic_literal?` and `value`, as `allowed?` sees it.
-fn basic_literal_value(arg: &Node<'_>, src: &[u8]) -> Literal {
+fn basic_literal_value(arg: &Node<'_>, src: &[u8], path: &str) -> Literal {
     let (loc, opening, unescaped) = match arg {
         Node::SymbolNode { .. } => {
             let s = arg.as_symbol_node().unwrap();
@@ -1540,6 +1540,8 @@ fn basic_literal_value(arg: &Node<'_>, src: &[u8]) -> Literal {
             return Literal::Number("Integer");
         }
         Node::FloatNode { .. } => return Literal::Number("Float"),
+        // `__FILE__` is a `str` of the buffer name: the absolute path.
+        Node::SourceFileNode { .. } => return Literal::Name(path.to_owned()),
         Node::RationalNode { .. } => return Literal::Number("Rational"),
         Node::ImaginaryNode { .. } => return Literal::Number("Complex"),
         _ => return Literal::Other,
