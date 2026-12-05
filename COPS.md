@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 153 | 222 | 394 |
+| true | 19 | 0 | 152 | 223 | 394 |
 | pending | 24 | 0 | 63 | 76 | 163 |
-| false | 8 | 0 | 18 | 30 | 56 |
+| false | 8 | 0 | 17 | 31 | 56 |
 
 ## All cops
 
@@ -352,7 +352,7 @@ Default-enabled first, then by cost.
 | Lint/DuplicateCaseCondition | true |  | 16 | 0.00% | bridge |  |
 | Style/MultilineWhenThen | true | safe | 16 | 0.00% | ported | 0 diffs: spec corpus, corpus (offenses, -a, -A); endless-range conditions (`when 1.. then`) found anywhere at the condition's end, as `each_node(:range)` does |
 | Bundler/OrderedGems | true | safe | 15 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures (offenses, emacs output, errors, -a/-A corrected files) for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false, Include (Gemfile, gems.rb, *.gemfile, overridden), Preview without --only, leading/trailing/inline/indented comments, shebang+magic+encoding comments, =begin docs, blank lines, multi-line gem calls, heredoc first/later arguments, literal and &blk blocks, modifier if/unless, gems nested in calls/blocks/_1/it (TargetRubyVersion 2.6/3.4)/begin-rescue/def, dstr/xstr/%-literals/symbols/__FILE__, CRLF + ISO-8859-1, non-ASCII and invalid UTF-8 names (ArgumentError), no final newline |
-| Style/HashLikeCase | true |  | 13 | 0.00% | ported |  |
+| Style/HashLikeCase | true |  | 13 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (src + default), MinBranchesCount 1/2/3/4/10/nil/false/0x2/1_0 and invalid values (0, -1, 2.0, true, '3': bridge, as upstream raises) on edge files + 2 repos, TargetRubyVersion 2.7/3.3/3.4 (Parser vs Prism translation: signed numerics `- 1`, `+3.0`, `- 2i`), str/dstr/sym/dsym conditions and bodies (multi-line, adjacent, heredocs, `__FILE__`, `?a`, `%s`, line continuations), composite and operator bodies (`!`/`not`, `==`/`<=>`/`*`, `&.`, literal blocks, `and`/`or`, ranges, regexp/xstr/dsym interpolation, splats, `**`, shorthand hash), empty/comment-only/`nil` else, numbered params/`it`/safe navigation, disable directives, CRLF, BOM, tabs, multibyte, `__END__`, Shift_JIS/ISO-8859-1/binary; no autocorrect upstream |
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | ported | zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine |
 | Style/ExponentialNotation | true |  | 12 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), all styles, spaced/commented unary signs |
 | Style/Not | true | safe | 11 | 0.00% | ported |  |
@@ -611,7 +611,7 @@ Default-enabled first, then by cost.
 | Style/DocumentationMethod | false |  | 0 | 0.00% | bridge |  |
 | Style/HashLookupMethod | false | unsafe | 0 | 0.00% | ported | both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs |
 | Style/ImplicitRuntimeError | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus with `--only` (incl. `__FILE__`, heredocs, adjacent literals, blocks, block-pass). No options, no autocorrect. |
-| Style/InlineComment | false |  | 0 | 0.00% | ported |  |
+| Style/InlineComment | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants; edge fixtures under default config, TargetRubyVersion 2.7 (parser_whitequark) and 3.4 (parser_prism) on edge + 2 repos: directives (disable/enable/todo, `#rubocop:`, `# rubocop: `, Rubocop), =begin/=end incl. at EOF without newline, CRLF, lone CR, BOM, tabs, \v/\f, heredocs and interpolation lines, multi-line strings, __END__ in =begin and data, multibyte, ISO-8859-1, invalid UTF-8, shebang/magic comments, csend, numbered/it params, endless def; no autocorrect upstream |
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
 | Style/IpAddresses | false |  | 0 | 0.00% | verified | zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
