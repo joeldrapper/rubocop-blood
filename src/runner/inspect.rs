@@ -531,10 +531,82 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
         .encoding_locked(true)
         .partial_script(true)
         .build();
-    ruby_prism::parse_with_options(raw, &opts)
-        .errors()
-        .next()
-        .is_none()
+    let result = ruby_prism::parse_with_options(raw, &opts);
+    if result.errors().next().is_some() {
+        return false;
+    }
+    let mut check = RegexpCheck { ok: true };
+    ruby_prism::Visit::visit(&mut check, &result.node());
+    check.ok
+}
+
+/// rubocop-ast's `PrismCompiler#check_regexp`: a regexp literal without
+/// interpolation that `Regexp.new` rejects is a syntax error (`Lint/Syntax`)
+/// although Prism accepts it. Only a doubt is needed here, since the file
+/// then goes to the bridge and upstream's parser decides: escapes Ruby
+/// preprocesses before Onigmo sees the source (`\M-`, `\C-`, `\c`, bytes
+/// over 0x7F, an escaped multibyte character) and non-ASCII under the
+/// `n`, `e` or `s` flags count as doubts.
+struct RegexpCheck {
+    ok: bool,
+}
+
+impl RegexpCheck {
+    fn check(&mut self, content: &[u8], extended: bool, other_encoding: bool) {
+        if !self.ok {
+            return;
+        }
+        self.ok = regexp_compiles(content, extended, other_encoding);
+    }
+}
+
+fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool {
+    if other_encoding && !content.is_ascii() {
+        return false;
+    }
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == b'\\' {
+            match content.get(i + 1) {
+                Some(b'M' | b'C' | b'c') => return false,
+                Some(&b) if !b.is_ascii() => return false,
+                Some(b'x')
+                    if content
+                        .get(i + 2)
+                        .is_some_and(|d| matches!(d, b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F')) =>
+                {
+                    return false;
+                }
+                Some(b'2'..=b'3')
+                    if content.get(i + 2).is_some_and(|d| matches!(d, b'0'..=b'7'))
+                        && content.get(i + 3).is_some_and(|d| matches!(d, b'0'..=b'7')) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return false;
+    };
+    !crate::cops::lint_interpolation_check::inverted_interval(content)
+        && crate::config::regex::compile(text, if extended { 2 } else { 0 }).is_ok()
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
+    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
+        let other = node.is_ascii_8bit() || node.is_euc_jp() || node.is_windows_31j();
+        self.check(node.content_loc().as_slice(), node.is_extended(), other);
+    }
+
+    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
+        let other = node.is_ascii_8bit() || node.is_euc_jp() || node.is_windows_31j();
+        self.check(node.content_loc().as_slice(), node.is_extended(), other);
+    }
 }
 
 /// Native cops on one source. With `correcting`, each offense's correction
