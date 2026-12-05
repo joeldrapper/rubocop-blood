@@ -25,9 +25,9 @@ use ruby_prism::{BlockNode, CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantSortBy";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Verified,
+    status: super::Status::Ported,
     native: Some(&RedundantSortBy),
-    notes: "0 diffs: spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism) incl. autocorrect a/A; src + default corpus, --only, --only autocorrect a/A (corpus has no offenses); adversarial set at Ruby 2.6/2.7/3.3/3.4/unset (&., ::, receiverless, do..end, multi-line, |x,| |(x)| |x, *| |*x| |x; y| |x = 1|, _1/_2, it vs outer `it` local, |it|, nested, comments inside the block (dropped by the correction as upstream does), disable directive, CRLF, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8) incl. -a/-A file contents. Known gap: a non-ASCII parameter name in a binary-encoded file gives upstream a raw invalid-UTF-8 byte in the message; native prints U+FFFD (upstream's text formatters crash on it)",
+    notes: "Stays Ported for the binary-encoding message gap (follow-up issue). Otherwise 0 diffs: spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism) incl. autocorrect a/A; src + default corpus, --only, --only autocorrect a/A (corpus has no offenses); adversarial set at Ruby 2.6/2.7/3.3/3.4/unset (&., ::, receiverless, do..end, multi-line, |x,| |(x)| |x, *| |*x| |x; y| |x = 1|, _1/_2, it vs outer `it` local, |it|, nested, comments inside the block (dropped by the correction as upstream does), disable directive, CRLF, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8) incl. -a/-A file contents. Known gap: a non-ASCII parameter name in a binary-encoded file gives upstream a raw invalid-UTF-8 byte in the message; native prints U+FFFD (upstream's text formatters crash on it)",
 };
 
 pub struct RedundantSortBy;
