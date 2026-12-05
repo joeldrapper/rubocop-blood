@@ -548,7 +548,7 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
 /// over 0x7F, octal escapes from `\200` up, which include the invalid
 /// `\400`-`\777`, an escaped multibyte character), `\p{...}` properties
 /// and look-behinds (Onigmo's rules and tables differ from Oniguruma's),
-/// and non-ASCII under the `n`, `e` or `s` flags count as doubts.
+/// and any regexp with the `n`, `e` or `s` flag count as doubts.
 struct RegexpCheck {
     ok: bool,
 }
@@ -563,7 +563,10 @@ impl RegexpCheck {
 }
 
 fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool {
-    if other_encoding && !content.is_ascii() {
+    // The `n`, `e` and `s` flags change the encoding Ruby compiles in
+    // (`/\u00e9/n` is an error); Oniguruma is never told, so any such
+    // regexp is a doubt.
+    if other_encoding {
         return false;
     }
     // Onigmo's look-behind rules differ from Oniguruma's (`(?<=a*)b` is
