@@ -208,8 +208,8 @@ impl Checker<'_> {
         }
         .or_else(|| {
             (name == b"==" && in_begin && args.len() == 1 && {
-                let flags = self.eq.sexp(&args[0]);
-                self.eq.sexp(&rhs) == flags || self.eq.sexp(&lhs) == flags
+                let flags = self.eq.sexp_structural(&args[0]);
+                self.eq.sexp_structural(&rhs) == flags || self.eq.sexp_structural(&lhs) == flags
             })
             .then_some("allbits?")
         })

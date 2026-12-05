@@ -4,7 +4,7 @@
 //! are equal.
 //!
 //! Parser shapes reproduced: a call with a literal block is a `block` (kept
-//! opaque), `&blk` is a Parser argument, parentheses are `begin`, a
+//! opaque unless serialized by `sexp_structural`), `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
@@ -20,7 +20,7 @@
 //! both before and after the dedent.
 
 use super::literal_block;
-use ruby_prism::{ArgumentsNode, Node, StringNode};
+use ruby_prism::{ArgumentsNode, BlockNode, CallNode, Node, StringNode};
 
 /// How to serialize: the source, the file path `__FILE__` stands for
 /// (`None` compares `__FILE__` by its source text) and the heredoc quirk.
@@ -38,6 +38,11 @@ pub struct ParserEq<'a> {
     /// source text instead. (This misses `"\u00e9" == "é"`-style equalities
     /// in such files.)
     pub transcoded: bool,
+}
+
+thread_local! {
+    /// Set while [`ParserEq::sexp_structural`] runs.
+    static STRUCTURAL_BLOCKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
@@ -93,6 +98,20 @@ impl ParserEq<'_> {
         let mut out = vec![];
         self.sx(node, &mut out);
         out
+    }
+
+    /// [`Self::sexp`], but a call with a literal block is serialized as
+    /// Parser's `block`/`numblock`/`itblock` (call, parameters, body)
+    /// instead of by its source text.
+    pub fn sexp_structural(&self, node: &Node<'_>) -> Vec<u8> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STRUCTURAL_BLOCKS.with(|s| s.set(self.0));
+            }
+        }
+        let _reset = Reset(STRUCTURAL_BLOCKS.with(|s| s.replace(true)));
+        self.sexp(node)
     }
 
     fn opt(&self, out: &mut Vec<u8>, n: Option<Node<'_>>) {
@@ -224,23 +243,16 @@ impl ParserEq<'_> {
             }
             bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
         } else if let Some(n) = node.as_call_node() {
-            if literal_block(&n).is_some() {
-                open(out, b"block?");
-                bytes(out, node.location().as_slice());
-            } else {
-                open(
-                    out,
-                    if n.is_safe_navigation() {
-                        b"csend"
-                    } else {
-                        b"send"
-                    },
-                );
-                self.opt(out, n.receiver());
-                bytes(out, n.name().as_slice());
-                for a in parser_args(n.arguments(), n.block()) {
-                    self.opt(out, Some(a));
+            match literal_block(&n) {
+                Some(b) if STRUCTURAL_BLOCKS.with(std::cell::Cell::get) => {
+                    self.block(&n, &b, out);
+                    return;
                 }
+                Some(_) => {
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                }
+                None => self.call(&n, out),
             }
         } else if let Some(n) = node.as_block_argument_node() {
             open(out, b"block_pass");
@@ -307,6 +319,149 @@ impl ParserEq<'_> {
         } else {
             open(out, b"?");
             bytes(out, node.location().as_slice());
+        }
+        out.push(b')');
+    }
+
+    /// The `send`/`csend` children of a call (its block aside).
+    fn call(&self, n: &CallNode<'_>, out: &mut Vec<u8>) {
+        open(
+            out,
+            if n.is_safe_navigation() {
+                b"csend"
+            } else {
+                b"send"
+            },
+        );
+        self.opt(out, n.receiver());
+        bytes(out, n.name().as_slice());
+        for a in parser_args(n.arguments(), n.block()) {
+            self.opt(out, Some(a));
+        }
+    }
+
+    /// A call with a literal block: `(block send args body)`,
+    /// `(numblock send max body)` or `(itblock send :it body)`.
+    fn block(&self, n: &CallNode<'_>, b: &BlockNode<'_>, out: &mut Vec<u8>) {
+        let params = b.parameters();
+        if let Some(np) = params
+            .as_ref()
+            .and_then(|p| p.as_numbered_parameters_node())
+        {
+            open(out, b"numblock ");
+            self.call(n, out);
+            out.push(b')');
+            bytes(out, np.maximum().to_string().as_bytes());
+        } else if params
+            .as_ref()
+            .is_some_and(|p| p.as_it_parameters_node().is_some())
+        {
+            open(out, b"itblock ");
+            self.call(n, out);
+            out.push(b')');
+            bytes(out, b"it");
+        } else {
+            open(out, b"block ");
+            self.call(n, out);
+            out.push(b')');
+            out.extend_from_slice(b" (args");
+            if let Some(bp) = params.as_ref().and_then(|p| p.as_block_parameters_node()) {
+                if let Some(ps) = bp.parameters() {
+                    let rest = ps.rest().into_iter();
+                    let (kwrest, blk) = (ps.keyword_rest().into_iter(), ps.block().into_iter());
+                    for p in ps
+                        .requireds()
+                        .iter()
+                        .chain(&ps.optionals())
+                        .chain(rest)
+                        .chain(&ps.posts())
+                        .chain(&ps.keywords())
+                        .chain(kwrest)
+                        .chain(blk)
+                    {
+                        self.param(&p, out);
+                    }
+                }
+                for l in &bp.locals() {
+                    self.param(&l, out);
+                }
+            } else if let Some(p) = params {
+                self.opt(out, Some(p));
+            }
+            out.push(b')');
+        }
+        match b.body() {
+            None => out.extend_from_slice(b" nil"),
+            Some(body) => match body.as_statements_node() {
+                Some(s) => {
+                    let stmts: Vec<_> = s.body().iter().collect();
+                    match stmts.len() {
+                        0 => out.extend_from_slice(b" nil"),
+                        1 => self.opt(out, stmts.into_iter().next()),
+                        _ => {
+                            out.extend_from_slice(b" (begin");
+                            for c in stmts {
+                                self.opt(out, Some(c));
+                            }
+                            out.push(b')');
+                        }
+                    }
+                }
+                None => self.opt(out, Some(body)),
+            },
+        }
+        out.push(b')');
+    }
+
+    /// A block parameter as Parser's ` (arg ...)`-style child (nothing for
+    /// the implicit rest of `|a,|`, which Parser drops).
+    fn param(&self, p: &Node<'_>, out: &mut Vec<u8>) {
+        let named = |out: &mut Vec<u8>, tag: &[u8], name: Option<&[u8]>| {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(tag);
+            if let Some(name) = name {
+                bytes(out, name);
+            }
+        };
+        if p.as_implicit_rest_node().is_some() {
+            return;
+        } else if let Some(n) = p.as_required_parameter_node() {
+            named(out, b"arg", Some(n.name().as_slice()));
+        } else if let Some(n) = p.as_optional_parameter_node() {
+            named(out, b"optarg", Some(n.name().as_slice()));
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = p.as_rest_parameter_node() {
+            named(out, b"restarg", n.name().map(|c| c.as_slice()));
+        } else if let Some(n) = p.as_splat_node() {
+            // `*c` inside `(b, *c)`.
+            let name = n.expression().and_then(|e| e.as_required_parameter_node());
+            named(out, b"restarg", name.as_ref().map(|r| r.name().as_slice()));
+        } else if let Some(n) = p.as_required_keyword_parameter_node() {
+            named(out, b"kwarg", Some(n.name().as_slice()));
+        } else if let Some(n) = p.as_optional_keyword_parameter_node() {
+            named(out, b"kwoptarg", Some(n.name().as_slice()));
+            self.opt(out, Some(n.value()));
+        } else if let Some(n) = p.as_keyword_rest_parameter_node() {
+            named(out, b"kwrestarg", n.name().map(|c| c.as_slice()));
+        } else if p.as_no_keywords_parameter_node().is_some() {
+            named(out, b"kwnilarg", None);
+        } else if let Some(n) = p.as_block_parameter_node() {
+            named(
+                out,
+                b"blockarg",
+                Some(n.name().map_or(&b"nil"[..], |c| c.as_slice())),
+            );
+        } else if let Some(n) = p.as_block_local_variable_node() {
+            named(out, b"shadowarg", Some(n.name().as_slice()));
+        } else if let Some(n) = p.as_multi_target_node() {
+            named(out, b"mlhs", None);
+            for c in n.lefts().iter().chain(n.rest()).chain(&n.rights()) {
+                self.param(&c, out);
+            }
+        } else {
+            out.push(b' ');
+            self.sx(p, out);
+            return;
         }
         out.push(b')');
     }
