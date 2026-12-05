@@ -16,7 +16,8 @@
 //! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
 //! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
 //! them), simple variable and constant assignments are `*asgn` nodes. Node
-//! kinds without a dedicated case fall back to their source text.
+//! kinds without a dedicated case compare by Prism kind, children and the
+//! layout-free text between them (`generic`).
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -25,7 +26,7 @@
 //! both before and after the dedent.
 
 use super::literal_block;
-use ruby_prism::{ArgumentsNode, Node, StringNode};
+use ruby_prism::{ArgumentsNode, Node, StringNode, Visit};
 
 /// How to serialize: the source, the file path `__FILE__` stands for
 /// (`None` compares `__FILE__` by its source text) and the heredoc quirk.
@@ -433,8 +434,91 @@ impl ParserEq<'_> {
             open(out, b"defined?");
             self.opt(out, Some(n.value()));
         } else {
-            open(out, b"?");
-            bytes(out, node.location().as_slice());
+            return self.generic(node, out);
+        }
+        out.push(b')');
+    }
+
+    /// Any other node kind: its Prism kind, then its source with each direct
+    /// child replaced by the child's serialization and the text between
+    /// children kept without whitespace, `;` and line continuations (so
+    /// layout-only differences compare equal; text holding a comment is kept
+    /// as is). Children that overlap or run out of order fall back to the
+    /// node's raw source text. This can miss an equality Parser sees (when
+    /// Prism kinds or keywords differ) but never reports a false one.
+    fn generic(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        struct Kids<'pr> {
+            depth: usize,
+            kids: Vec<Node<'pr>>,
+        }
+        impl<'pr> Visit<'pr> for Kids<'pr> {
+            fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+                if self.depth == 1 {
+                    self.kids.push(node);
+                }
+                self.depth += 1;
+            }
+            fn visit_branch_node_leave(&mut self) {
+                self.depth -= 1;
+            }
+            fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+                if self.depth == 1 {
+                    self.kids.push(node);
+                }
+            }
+        }
+        // `then` (and `do` after a loop condition) is optional syntax.
+        fn gap(text: &[u8], drop_do: bool, body: &mut Vec<u8>) {
+            let kept: Vec<u8> = if text.contains(&b'#') {
+                text.to_vec()
+            } else {
+                text.split(|b| {
+                    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'\\' | 0x0b | 0x0c)
+                })
+                .filter(|w| *w != b"then" && !(drop_do && *w == b"do"))
+                .flatten()
+                .copied()
+                .collect()
+            };
+            if !kept.is_empty() {
+                bytes(body, &kept);
+            }
+        }
+        let loc = node.location();
+        let (start, end) = (loc.start() as usize, loc.end() as usize);
+        let mut k = Kids {
+            depth: 0,
+            kids: vec![],
+        };
+        k.visit(node);
+        k.kids.sort_by_key(|c| c.location().start());
+        let drop_do = node.as_while_node().is_some()
+            || node.as_until_node().is_some()
+            || node.as_for_node().is_some();
+        let mut body = vec![];
+        let mut cursor = start;
+        let mut ok = true;
+        for c in &k.kids {
+            let (cs, ce) = (c.location().start() as usize, c.location().end() as usize);
+            if cs < cursor || ce > end {
+                ok = false;
+                break;
+            }
+            gap(&self.src[cursor..cs], drop_do, &mut body);
+            body.push(b' ');
+            self.sx(c, &mut body);
+            cursor = ce;
+        }
+        open(
+            out,
+            format!("{:?}", std::mem::discriminant(node)).as_bytes(),
+        );
+        if ok {
+            gap(&self.src[cursor..end], drop_do, &mut body);
+            out.extend_from_slice(&body);
+        } else {
+            out.extend_from_slice(b" ?");
+            bytes(out, loc.as_slice());
         }
         out.push(b')');
     }
