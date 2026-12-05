@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 43 | 0 | 185 | 166 | 394 |
+| true | 41 | 0 | 187 | 166 | 394 |
 | pending | 54 | 0 | 58 | 51 | 163 |
 | false | 12 | 0 | 20 | 24 | 56 |
 
@@ -351,7 +351,7 @@ Default-enabled first, then by cost.
 | Style/NumericPredicate | true | unsafe | 120 | 0.02% | verified | 0 diffs on the spec corpus, 10 real-world trees (own and default config), both EnforcedStyles, AllowedMethods/AllowedPatterns, Style/BitwisePredicate on/off, TargetRubyVersion 2.2/2.4, adversarial inputs (yoda, `- 0`, gvars, blocks, csend, super/lambda ancestors, op-assign, directives, CRLF); autocorrect -a/-A 0 diffs |
 | Style/ClassMethods | true | safe | 114 | 0.02% | verified | 0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes) |
 | Lint/PercentSymbolArray | true | safe | 113 | 0.02% | verified | zero diffs (offenses + edits, -a/-A) on the spec corpus, 5 repos x default/own config (no offenses there), and adversarial inputs (binary, ISO-8859-1, Shift_JIS, CRLF, escapes, dsym elements, non-ASCII alnum); no config options |
-| Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | bridge |  |
+| Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | ported | zero diffs (offenses + corrections): spec corpus, corpus src/default, IndentationWidth options and adversarial inputs (sclass, rescue/ensure bodies per engine, CRLF, comments, `;`, empty parens cop error) |
 | Style/StringConcatenation | true | unsafe | 107 | 0.02% | ported |  |
 | Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/ErbNewArguments | true | safe | 105 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
@@ -410,7 +410,7 @@ Default-enabled first, then by cost.
             table, base and rails/rspec/performance plugins: 0 offense and cop-error diffs except 
             autoload side effects carried across files (not modelled). No options. |
 | Style/NilComparison | true | safe | 56 | 0.01% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and EnforcedStyle: comparison (3434 offenses); -a/-A autocorrect 0 diffs on rails/mastodon/discourse (both styles) and the spec corpus; adversarial parent shapes and CRLF checked against upstream; ISO-8859-1 and Shift_JIS fixtures (LF, CRLF) 0 diffs and -A byte-identical in both styles |
-| Style/TrailingBodyOnModule | true | safe | 53 | 0.01% | bridge |  |
+| Style/TrailingBodyOnModule | true | safe | 53 | 0.01% | ported | zero diffs (offenses + corrections): spec corpus, corpus src/default, IndentationWidth options and adversarial inputs (rescue/ensure bodies per engine, CRLF, comments, `;`, empty parens cop error) |
 | Lint/ReturnInVoidContext | true |  | 51 | 0.01% | verified | 0 diffs: spec corpus, edge cases (Ruby 2.7 and 3.4, CRLF, EUC-JP and Latin-1 method names), rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config); no options |
 | Naming/RescuedExceptionsVariableName | true | safe | 51 | 0.01% | bridge |  |
 | Lint/TopLevelReturnWithArgument | true | safe | 47 | 0.01% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (blocks, lambdas, super, `return ()`); autocorrect a/A on rails/mastodon/discourse and the rubocop spec corpus. |
