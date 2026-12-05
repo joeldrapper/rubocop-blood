@@ -943,7 +943,9 @@ impl ParserEq<'_> {
             piece(out, unescaped);
             return 1;
         }
-        if !content.contains(&b'\\') || kind == Lit::Regexp {
+        // A regexp keeps its raw source. (Other literals split by counting
+        // line ends below, since `unescaped` reads CRLF as LF.)
+        if kind == Lit::Regexp {
             let mut start = 0;
             for &c in cuts.iter().chain([&content.len()]) {
                 piece(
@@ -1595,6 +1597,16 @@ mod tests {
                 "\"a\\\nb\nc\"",
                 "(dstr (str 3:ab\n) (str 1:c))",
                 "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+            (
+                ":\"a\r\nb\"",
+                "(dsym (str 2:a\n) (str 1:b))",
+                "(dsym (str 2:a\n) (str 1:b))",
+            ),
+            (
+                "'a\r\nb\r\nc'",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
             ),
             (
                 "\"a\\\r\nb\nc\"",
