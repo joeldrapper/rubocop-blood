@@ -45,6 +45,10 @@ impl super::NativeCop for EmptyLinesAroundBeginBody {
         // `def style; :no_empty_lines; end`: `EnforcedStyle` is not read.
         Ok(Box::new(Settings))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

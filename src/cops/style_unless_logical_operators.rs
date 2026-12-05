@@ -38,10 +38,11 @@ const FORBID_LOGICAL_OPERATORS: &str = "Do not use any logical operator in an `u
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&UnlessLogicalOperators),
-    notes: "both EnforcedStyles native; zero diffs: spec corpus, real-world corpus; \
-            reproduces upstream missing a parenthesized whole condition in the and/or-type checks",
+    notes: "0 diffs (no autocorrect upstream): copdiff spec+default+src, difftest real-world+spec, \
+            both EnforcedStyles on default repos and edge file (CRLF, heredoc, multibyte, &., \
+            numblock/itblock, guards) at 2.7 and 3.4 parser_prism; parenthesized whole condition missed as upstream",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

@@ -33,9 +33,14 @@ enum Style {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DotPosition),
-    notes: "0 diffs incl. edits: spec corpus (g01-g02, both styles, 37 offenses) and all 10 corpus variants (85 offenses)",
+    notes: "Verified, 0 diffs: spec corpus (37 offenses), corpus own config (158), stress \
+            EnforcedStyle leading (85) and trailing (20071), Prism 3.4 (85); adversarial \
+            (CRLF, binary encoding, heredoc receivers, comments, &., op-assign/multi-assign/ \
+            rescue/for targets, l.(), lone-dot lines, directives; Ruby 2.0-3.4, both parsers). \
+            -a/-A identical on spec corpus, adversarial, sinatra and rubocop-rspec under both \
+            styles. Bridge: EnforcedStyle missing/unknown or not in SupportedStyles.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

@@ -101,6 +101,8 @@ impl super::ConfiguredCop for Cfg {
                 file_path: Some(path),
                 fold_signed_numeric: true,
                 stale_heredoc_hash: true,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             }),
             reported: HashSet::new(),

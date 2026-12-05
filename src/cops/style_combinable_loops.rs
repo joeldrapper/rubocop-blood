@@ -79,7 +79,7 @@ impl super::NativeCop for CombinableLoops {
         let target = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }
@@ -105,6 +105,8 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: None,
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },

@@ -26,9 +26,9 @@ pub const COP_NAME: &str = "Style/PredicateWithKind";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&PredicateWithKind),
-    notes: "zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRuby 2.6/2.7/3.3/3.4 + Safe/SafeAutoCorrect variants, -a/-A acdiff (specs, rails/mastodon/sinatra/discourse, variants), edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it)",
 };
 
 pub struct PredicateWithKind;
@@ -59,7 +59,7 @@ impl super::NativeCop for PredicateWithKind {
         Ok(Box::new(Configured {
             correction_safe: not_false("Safe") && not_false("SafeAutoCorrect"),
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 
@@ -333,5 +333,9 @@ mod tests {
         assert_eq!(count("a.any? { it.is_a?(A) }", "3.4"), 1);
         assert_eq!(count("a.any? { it.is_a?(A) }", "3.3"), 0);
         assert_eq!(count("a.any? { |it| it.is_a?(A) }", "3.3"), 1);
+        // Parser's Ruby34 grammar (parser_whitequark) has no `itblock`.
+        let whitequark = "3.4\n  ParserEngine: parser_whitequark";
+        assert_eq!(count("a.any? { it.is_a?(A) }", whitequark), 0);
+        assert_eq!(count("a.any? { |it| it.is_a?(A) }", whitequark), 1);
     }
 }

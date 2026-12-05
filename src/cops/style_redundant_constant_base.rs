@@ -24,9 +24,9 @@ use ruby_prism::{Location, Visit};
 pub const COP_NAME: &str = "Style/RedundantConstantBase";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantConstantBase),
-    notes: "",
+    notes: "0 diffs: copdiff (spec+default+src, 1146 offenses), difftest repos+specs, -a/-A on repos and minicorpus; scratch configs: Enabled: true without --only, TargetRubyVersion 2.7/3.3/3.4, parser_prism vs parser_whitequark, Lint/ConstantResolution true/pending/false, UseProjectIndex (no rubydex: no-op), AutoCorrect: false; edge file with heredoc, CRLF, multibyte, &., numblock/itblock, pattern pins, casgn/masgn/for/rescue targets, superclass and sclass nesting.",
 };
 
 const MSG: &str = "Remove redundant `::`.";

@@ -40,9 +40,12 @@ use ruby_prism::{CallNode, LambdaNode, Node, Visit};
 pub const COP_NAME: &str = "Style/Lambda";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Lambda),
-    notes: "0 diffs (offenses, -a, -A) on the repo corpus and the spec corpus",
+    notes: "0 diffs (offenses, -a, -A) on repos, full spec suite and mini spec corpus; all 3 EnforcedStyles, \
+            SpaceInsideParens space/compact/no_space x SpaceInLambdaLiteral both styles (and disabled), \
+            Ruby 2.6/2.7/3.4, parser_prism/parser_whitequark, edge files; fixed `in -> {} if guard` \
+            and whitequark `- 1` default-value folding",
 };
 
 const LITERAL_MESSAGE: &str = "Use the `-> { ... }` lambda literal syntax for %s lambdas.";
@@ -67,6 +70,9 @@ struct Configured {
     /// Parser emits `numblock` (target Ruby 2.7+) and `itblock` (3.4+).
     numblock: bool,
     itblock: bool,
+    /// `ParserEngine` is parser_whitequark (sign folding, see
+    /// [`operator_expression`]).
+    whitequark: bool,
 }
 
 impl super::NativeCop for Lambda {
@@ -106,7 +112,8 @@ impl super::NativeCop for Lambda {
             space_inside_parens,
             space_in_lambda_literal,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -504,7 +511,7 @@ impl<'pr> Finder<'_, 'pr> {
         } else {
             return self.text(node_range(arg));
         };
-        if !operator_expression(&value) {
+        if !operator_expression(&value, self.cfg.whitequark) {
             return self.text(node_range(arg));
         }
         let (a0, _) = node_range(arg);
@@ -526,7 +533,18 @@ impl<'pr> Finder<'_, 'pr> {
 }
 
 /// `operator_expression?` of `LambdaLiteralToMethodCorrector`.
-fn operator_expression(node: &Node<'_>) -> bool {
+/// `whitequark`: parser_whitequark folds a sign, whitespace and an unsigned
+/// numeric literal into one literal (`- 1`, and `- 1.abs` is
+/// `(send (int -1) :abs)`), while Prism keeps the `-@`/`+@` call.
+fn operator_expression(node: &Node<'_>, whitequark: bool) -> bool {
+    if whitequark && let Some(operand) = folded_operand(node) {
+        // `- 1 ** 2` is the unary `-@` in both parsers.
+        return match operand.as_call_node() {
+            Some(c) if c.name().as_slice() == b"**" => true,
+            Some(_) => operator_expression(&operand, true),
+            None => false,
+        };
+    }
     if node.as_range_node().is_some()
         || node.as_if_node().is_some()
         || node.as_unless_node().is_some()
@@ -547,6 +565,29 @@ fn operator_expression(node: &Node<'_>) -> bool {
     super::util::operator_method(name) && name != b"[]"
 }
 
+/// The operand of a Prism sign call `-@`/`+@` (`- 1`, `- 1.abs`) that
+/// starts with an unsigned numeric literal: Parser's node under
+/// parser_whitequark, the sign folded into that literal.
+fn folded_operand<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    let call = node.as_call_node()?;
+    if !matches!(call.name().as_slice(), b"-@" | b"+@")
+        || call.call_operator_loc().is_some()
+        || call.arguments().is_some()
+        || call.block().is_some()
+    {
+        return None;
+    }
+    let operand = call.receiver()?;
+    let start = operand.location().start();
+    (start > call.location().start()
+        && operand
+            .location()
+            .as_slice()
+            .first()
+            .is_some_and(u8::is_ascii_digit))
+    .then_some(operand)
+}
+
 /// `rescue_or_ensure_clause?(node.body)`.
 fn rescue_or_ensure_clause(body: Option<&Node<'_>>) -> bool {
     let Some(b) = body.and_then(|b| b.as_begin_node()) else {
@@ -558,8 +599,27 @@ fn rescue_or_ensure_clause(body: Option<&Node<'_>>) -> bool {
 /// `PatternMatchingHelp#in_pattern?` for a `->` block.
 fn in_pattern(blk: &Blk<'_>, ancestors: &[Node<'_>]) -> bool {
     let mut child = blk.range;
-    for anc in ancestors.iter().rev() {
+    for (i, anc) in ancestors.iter().enumerate().rev() {
         let pattern = match anc {
+            // `in pattern if guard`: Prism's `InNode` pattern is the guard's
+            // `IfNode`/`UnlessNode` with the pattern as its statements;
+            // Parser's `in_pattern` holds the pattern itself.
+            Node::IfNode { .. } | Node::UnlessNode { .. } => {
+                let statements = match anc {
+                    Node::IfNode { .. } => anc.as_if_node().unwrap().statements(),
+                    _ => anc.as_unless_node().unwrap().statements(),
+                };
+                let guarded = i > 0
+                    && ancestors[i - 1]
+                        .as_in_node()
+                        .is_some_and(|n| node_range(&n.pattern()) == node_range(anc))
+                    && statements.is_some_and(|s| node_range(&s.as_node()) == child);
+                if !guarded {
+                    return false;
+                }
+                child = node_range(anc);
+                continue;
+            }
             Node::InNode { .. } => anc.as_in_node().unwrap().pattern(),
             Node::MatchRequiredNode { .. } => anc.as_match_required_node().unwrap().pattern(),
             Node::MatchPredicateNode { .. } => anc.as_match_predicate_node().unwrap().pattern(),
@@ -675,6 +735,7 @@ mod tests {
             space_in_lambda_literal: false,
             numblock: true,
             itblock: false,
+            whitequark: false,
         }
     }
 
@@ -738,5 +799,9 @@ mod tests {
     fn pattern_lambdas_are_skipped() {
         let src = "case x\nin -> do\n  1\nend\n  2\nend\n";
         assert!(run(Style::Lambda, src).0.is_empty());
+        let src = "case x\nin -> { 1 } if y\n  2\nin -> { 1 } unless y\n  2\nend\n";
+        assert!(run(Style::Lambda, src).0.is_empty());
+        let src = "case x\nin 1 if -> { 1 }\n  2\nend\n";
+        assert_eq!(run(Style::Lambda, src).0.len(), 1);
     }
 }

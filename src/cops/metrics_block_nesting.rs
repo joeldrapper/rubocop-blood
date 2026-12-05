@@ -22,6 +22,9 @@
 //!   (as the Parser gem or Prism's Parser translation sees it), else at the
 //!   variable, the exceptions or the keyword. `a rescue b` has a `resbody`
 //!   around `b`, from the keyword.
+//! * Prism's `elsif` runs to the shared `end`; Parser's has no `end` of its
+//!   own and ends at its `else` part, else its body, else its `then`/`;`
+//!   (found as for a `resbody`), else its condition.
 //! * A pattern guard (`in x if y`) is Prism's `IfNode` but Parser's
 //!   `if_guard`, which does not count.
 
@@ -32,9 +35,9 @@ use ruby_prism::*;
 pub const COP_NAME: &str = "Metrics/BlockNesting";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BlockNesting),
-    notes: "0 diffs: spec corpus, 10 corpus variants, Max 0/1 stress (CountBlocks, CountModifierForms, Ruby 2.7, 3.4)",
+    notes: "0 diffs: spec corpus 20, edge files x 60 configs (Max 0/1/2/3/5 x CountBlocks x CountModifierForms x Ruby 2.7/3.4/parser_prism), 5 repos own+default 338, 21 stress variants on default repos (1.16M offenses)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -154,57 +157,109 @@ impl Walker<'_, '_> {
             })
             .unwrap_or_else(|| r.keyword_loc().end() as usize);
         if self.prism {
-            // `srange_semicolon(find_start_offset, find_end_offset)`: only a
-            // `;` after any whitespace, newlines included; never `then`.
+            // `srange_semicolon(find_start_offset, find_end_offset)`: never
+            // `then`.
             let stop = r
                 .subsequent()
                 .map(|s| s.location().start() as usize)
                 .or(tail)
-                .unwrap_or(head + 1)
-                .min(self.src.len());
-            let mut i = head;
-            while i < stop
-                && matches!(
-                    self.src[i],
-                    b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'
-                )
-            {
-                i += 1;
-            }
-            if i < stop && self.src[i] == b';' {
-                return i + 1;
+                .unwrap_or(head + 1);
+            if let Some(end) = self.prism_semicolon(head, stop) {
+                return end;
             }
         } else {
             if let Some(t) = r.then_keyword_loc() {
                 return t.end() as usize;
             }
-            // The Parser gem's `then` rule takes a `;` term (not a newline).
-            let mut i = head;
-            while i < self.src.len() {
-                match self.src[i] {
-                    b' ' | b'\t' | b'\x0b' | b'\x0c' => i += 1,
-                    b'\\' if self.src.get(i + 1) == Some(&b'\n') => i += 2,
-                    b'\\' if self.src[i + 1..].starts_with(b"\r\n") => i += 3,
-                    _ => break,
-                }
-            }
-            if self.src.get(i) == Some(&b';') {
-                return i + 1;
+            if let Some(end) = self.parser_semicolon(head) {
+                return end;
             }
         }
         head
+    }
+
+    /// Where Parser's `if` for an `elsif` ends. It has no `end` of its own
+    /// (Prism's `elsif` runs to the shared `end`), so `condition_map` ends
+    /// it at the `else` part (the nested `elsif`, else the `else` body,
+    /// else the `else` keyword), else at the body, else at its `then`
+    /// token, else at the condition.
+    fn elsif_end(&self, node: &IfNode<'_>) -> usize {
+        if let Some(sub) = node.subsequent() {
+            if let Some(elsif) = sub.as_if_node() {
+                return self.elsif_end(&elsif);
+            }
+            if let Some(e) = sub.as_else_node() {
+                return match e.statements() {
+                    Some(st) => st.location().end() as usize,
+                    None => e.else_keyword_loc().end() as usize,
+                };
+            }
+        }
+        if let Some(st) = node.statements() {
+            return st.location().end() as usize;
+        }
+        if let Some(t) = node.then_keyword_loc() {
+            return t.end() as usize;
+        }
+        let head = node.predicate().location().end() as usize;
+        let semicolon = if self.prism {
+            // Up to the `end` (there is no body or `else` part here).
+            let stop = node
+                .end_keyword_loc()
+                .map_or(self.src.len(), |l| l.start() as usize);
+            self.prism_semicolon(head, stop)
+        } else {
+            self.parser_semicolon(head)
+        };
+        semicolon.unwrap_or(head)
+    }
+
+    /// Prism's translation's `srange_semicolon(head, stop)`: the end of a
+    /// `;` that follows `head` after any whitespace, newlines included.
+    fn prism_semicolon(&self, head: usize, stop: usize) -> Option<usize> {
+        let stop = stop.min(self.src.len());
+        let mut i = head;
+        while i < stop
+            && matches!(
+                self.src[i],
+                b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'
+            )
+        {
+            i += 1;
+        }
+        (i < stop && self.src[i] == b';').then_some(i + 1)
+    }
+
+    /// The Parser gem's `then` rule taking a `;` term (not a newline) right
+    /// after `head`: the end of that `;`.
+    fn parser_semicolon(&self, head: usize) -> Option<usize> {
+        let mut i = head;
+        while i < self.src.len() {
+            match self.src[i] {
+                b' ' | b'\t' | b'\x0b' | b'\x0c' => i += 1,
+                b'\\' if self.src.get(i + 1) == Some(&b'\n') => i += 2,
+                b'\\' if self.src[i + 1..].starts_with(b"\r\n") => i += 3,
+                _ => break,
+            }
+        }
+        (self.src.get(i) == Some(&b';')).then_some(i + 1)
     }
 }
 
 impl<'pr> Visit<'pr> for Walker<'_, '_> {
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        let counts = match node.if_keyword_loc() {
-            None => true, // ternary
-            Some(kw) if kw.as_slice() == b"elsif" => false,
-            Some(_) if node.end_keyword_loc().is_none() => self.cop.count_modifier_forms,
-            Some(_) => true,
+        let begin = node.location().start() as usize;
+        let saved = match node.if_keyword_loc() {
+            None => self.consider_node(&node.location(), true), // ternary
+            Some(kw) if kw.as_slice() == b"elsif" => {
+                let end = self.elsif_end(node);
+                self.consider(begin, end, false)
+            }
+            Some(_) if node.end_keyword_loc().is_none() => {
+                self.consider_node(&node.location(), self.cop.count_modifier_forms)
+            }
+            Some(_) => self.consider_node(&node.location(), true),
         };
-        let saved = self.consider_node(&node.location(), counts);
         ruby_prism::visit_if_node(self, node);
         self.level = saved;
     }

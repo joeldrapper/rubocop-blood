@@ -14,8 +14,8 @@ pub const COP_NAME: &str = "Style/TrailingBodyOnModule";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&TrailingBodyOnModule),
-    status: super::Status::Ported,
-    notes: "zero diffs (offenses + corrections): spec corpus, corpus src/default, IndentationWidth options and adversarial inputs (rescue/ensure bodies per engine, CRLF, comments, `;`, empty parens cop error)",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec corpus + corpus src/default, difftest --only (corpus + specs), -a/-A difftests (corpus + spec mini corpus); edge fixtures with none/-a/-A for TargetRubyVersion 2.7/3.4, parser_prism 3.4, Layout/IndentationWidth Width 4/0/nil, cop IndentationWidth 3/false/\"4\" (string: bridge fallback, upstream TypeError), AutoCorrect false, CRLF, BOM, tabs, multibyte, heredocs, rescue/ensure, comments, `;;`, backslash continuation, nested module/class/sclass, _1/it, &. (upstream infinite loops reproduced)",
 };
 
 const MSG: &str = "Place the first line of module body on its own line.";
@@ -42,6 +42,10 @@ impl super::NativeCop for TrailingBodyOnModule {
             width: trailing_body::configured_indentation_width(cop_config, config)?,
             prism: trailing_body::prism_engine(config)?,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

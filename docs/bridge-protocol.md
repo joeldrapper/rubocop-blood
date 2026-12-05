@@ -1,6 +1,6 @@
 # Ruby bridge protocol
 
-Status: **v5, not frozen.** Any change to anything on this page bumps the
+Status: **v7, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
@@ -10,6 +10,10 @@ options, see [Config document](#config-document)).
 v3 added the `cops` request's `stdin`.
 v4 added the `inspect` response's `crash` (see [Errors](#errors)).
 v5 added the `config` request's `evict`.
+v6 added the `cops` response's `crash` (a `RuboCop::Error` from config
+validation ends the run).
+v7 sends a corrector replacement that is not a String with its class
+(see [Autocorrect](#autocorrect)).
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -226,7 +230,13 @@ Response:
   prefix, no `Details`, no style guide URLs. The client annotates every
   message (native cops' too) with the run's options (`-D`, `-E`, `-S`, the
   JSON formatter rule) and the config (`DisplayCopNames`, `ExtraDetails`,
-  `DisplayStyleGuide`).
+  `DisplayStyleGuide`). A string when the message is plain UTF-8 text;
+  otherwise (protocol 7) `{"b64": bytes, "enc": "ASCII-8BIT"|"UTF-8"|...,
+  "cr": "7bit"|"valid"|"broken"}`: the exact bytes, the Ruby encoding and
+  the coderange Ruby has cached for the string (`format` of a binary string
+  flags the result 7-bit). A cop that quotes a `# encoding: binary` source
+  gives such messages, and upstream's formatters print them or raise
+  depending on all three (see `src/rstring.rs`).
 - `global`: present (`true`) for an `add_global_offense` offense, which has
   no location (`b` = `e` = 0); formatters print no source line for it.
 - `sev` already reflects the cop's `Severity` override.
@@ -246,6 +256,10 @@ Response:
   json]`, where `json` is the object's `to_json`: upstream's JSON formatter
   prints the object, so the client prints that text verbatim. Such an edit
   cannot be applied (upstream raises when it tries).
+  A String replacement that is not plain UTF-8 text (protocol 7) carries a
+  sixth element, `{"enc": ..., "cr": ...}` as for `msg` (the fourth and
+  fifth are `null` when they don't apply): `--format json` copies or
+  rejects the replacement's bytes depending on that state.
 - Offenses are not sorted. Offenses on lines `disabled` covers come back like
   the others, without edits (`Offense#status` `:disabled`); marking them
   disabled, and their justification, is the client's job.
@@ -303,9 +317,14 @@ tree decides it (two insertions at one position combine, two different
 replacements of one range clobber). `nodes` are the root's children, each
 `[begin, end, insert_before, replacement, insert_after, children]` in
 payload byte offsets; `replacement` is `null` for none and `children` is
-left out when empty. Text that is not valid UTF-8 is `{"b64": "..."}`; a
-replacement that is not a String (a cop bug) is sent as Parser writes it
-(`[replacement].join`).
+left out when empty. Text that is not valid UTF-8 is `{"b64": "..."}`. A
+replacement that is not a String (a cop bug: `corrector.replace(range,
+:sym)`) is `{"class": "Symbol", "text": "..."}` (or `"b64"` for the text),
+the text as Parser writes it (`[replacement].join`): the client applies it
+to a Ruby file as that text, never takes it for an equal String
+replacement when merging, and ends the run on a Markdown file, where
+rubocop-md's `Document#corrected_source` raises `NoMethodError` on it. For
+a Markdown file the text is left as the cop gave it (not mapped).
 
 The client merges the cops' correctors (its native cops' and these) in team
 order, skipping a cop incompatible with one already applied and dropping one

@@ -46,9 +46,13 @@ pub struct Config {
 pub struct AccessModifierIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AccessModifierIndentation),
-    notes: "0 diffs: spec corpus and all 10 real-world variants (edits included).",
+    notes: "Verified 0 diffs: spec corpus (20), src+default own config (123), stress \
+            configs outdent / IndentationWidth 4 / outdent+3 / IndentationWidth.Width 4 / \
+            tabs+width 1 (5352-5413 each), Prism 3.4 (62), adversarial (CRLF, BOM, \
+            multibyte, binary, tabs, heredocs, directives, numblock/itblock at Ruby \
+            2.6-3.4); -a/-A identical. Bridge: unknown EnforcedStyle, non-integer width.",
 };
 
 impl super::NativeCop for AccessModifierIndentation {
@@ -92,7 +96,7 @@ impl super::NativeCop for AccessModifierIndentation {
             width,
             indentation: super::layout_indentation_consistency::indentation(config)?,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

@@ -25,13 +25,9 @@ const COMPACT_MSG: &str = "Use compact module/class definition instead of nested
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ClassAndModuleChildren),
-    notes: "zero diffs: spec corpus (50), real-world corpus own and default config (3582), \
-            EnforcedStyle compact, EnforcedStyleForClasses compact, EnforcedStyleForModules \
-            compact (alone and with EnforcedStyle compact). Not yet run: the \
-            EnforcedStyle compact + EnforcedStyleForModules nested and both-nested variants, \
-            the -a/-A difftest runs, cargo test and clippy. `UseProjectIndex` goes to the bridge",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; every EnforcedStyle / EnforcedStyleForClasses / EnforcedStyleForModules combination on the default repos and spec corpus; `UseProjectIndex` goes to the bridge",
 };
 
 pub struct ClassAndModuleChildren;

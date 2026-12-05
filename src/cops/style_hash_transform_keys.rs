@@ -11,9 +11,9 @@ use hash_transform_method::Side;
 pub const COP_NAME: &str = "Style/HashTransformKeys";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashTransformKeys),
-    notes: "0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`)",
+    notes: "verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, 10 repo runs, rubocop spec suite (17), mini corpus, and scratch configs (Ruby 2.4-3.4, both parser engines, Safe/SafeAutoCorrect, AutoCorrect: false, ActiveSupportExtensionsEnabled; `&.`, numbered/it blocks, CRLF, Shift_JIS/binary, heredocs, comments); `.to_h` in a block body kept by Parser `==` (`parser_eq`)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -165,12 +165,17 @@ pub mod hash_transform_method {
             // `safe_autocorrect?` is `cop_config.fetch('Safe') &&
             // cop_config.fetch('SafeAutoCorrect')`.
             let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
+            let ruby = config.target_ruby_version();
             Configured {
                 engine: parser_eq::Engine::from_config(config),
+                flavor: Flavor {
+                    numblock: ruby >= 2.7,
+                    itblock: config.it_block(),
+                },
                 ..Configured::with(
                     cop_name,
                     side,
-                    config.target_ruby_version(),
+                    ruby,
                     fetch("Safe") && fetch("SafeAutoCorrect"),
                 )
             }

@@ -78,6 +78,10 @@ impl super::NativeCop for LineContinuationLeadingSpace {
             leading: cop_config.str("EnforcedStyle") == Some("leading"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

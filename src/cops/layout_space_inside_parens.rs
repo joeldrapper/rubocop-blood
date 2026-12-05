@@ -22,8 +22,8 @@ use std::collections::HashSet;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceInsideParens),
-    status: super::Status::Ported,
-    notes: "Token-based (`sorted_tokens`).",
+    status: super::Status::Verified,
+    notes: "Token-based (`sorted_tokens`). 0 diffs: spec corpus (81), 5 repos x {src, default}, rails+discourse x {space, compact} and x {no_space, space, compact} at TargetRubyVersion 2.7 (Parser-gem tokens), edge cases x 3 styles x {3.4, 2.7}; -a/-A 0 diffs (spec, rails, mastodon, discourse; space/compact/compact@2.7 on rails+mastodon; edge cases)",
     ..super::Cop::BRIDGE
 };
 
@@ -76,6 +76,10 @@ impl super::NativeCop for SpaceInsideParens {
             return Err(format!("EnforcedStyle {name} not in SupportedStyles"));
         }
         Ok(Box::new(Cfg { style }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

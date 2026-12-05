@@ -29,9 +29,11 @@ pub const COP_NAME: &str = "Style/NestedParenthesizedCalls";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&NestedParenthesizedCalls),
-    notes: "0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs)",
+    notes: "0 diffs: spec corpus, 9 default/src trees, AllowedMethods (custom/empty) and deprecated IgnoredMethods/ExcludedMethods \
+            (incl. regexp) scratch dirs, each at default and TargetRubyVersion 3.4, with adversarial inputs (CRLF, multibyte, continuations, heredocs, &., block-pass, \
+            numbered/it blocks); native autocorrect -a/-A on specs, full corpus and scratch dirs",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

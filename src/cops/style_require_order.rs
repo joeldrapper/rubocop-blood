@@ -33,9 +33,9 @@ use std::sync::OnceLock;
 pub const COP_NAME: &str = "Style/RequireOrder";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RequireOrder),
-    notes: "0 diffs: spec corpus, corpus (src/default), -a/-A; Parser tree and comment association rebuilt over Prism",
+    notes: "Verified 0 diffs vs 1.92.3: copdiff (spec+src+default, 5882), difftest native/specs, -a/-A on corpus+mini; no options; edge file (CRLF, multibyte, heredoc, &., numblock/itblock, modifier if/unless, rescue) at Ruby 2.7/3.3/3.4, parser_prism and parser_whitequark, and Enabled-only config without --only",
 };
 
 pub struct RequireOrder;
@@ -55,7 +55,7 @@ impl super::NativeCop for RequireOrder {
         config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
         }))
     }
 

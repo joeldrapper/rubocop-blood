@@ -48,45 +48,33 @@ impl Regexp {
     pub const FIXEDENCODING: i64 = 16;
     pub const NOENCODING: i64 = 32;
 
-    /// Whether Ruby would give a regexp with this (UTF-8) source a fixed
-    /// encoding (`Regexp::FIXEDENCODING`): a non-ASCII character, a `\u`
-    /// escape above U+007F, or a Unicode property (`\p`, `\P`).
-    pub fn fixed_encoding(source: &str) -> bool {
-        let b = source.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] >= 0x80 {
-                return true;
-            }
-            if b[i] == b'\\' && i + 1 < b.len() {
-                match b[i + 1] {
-                    b'p' | b'P' => return true,
-                    b'u' => {
-                        let rest = &source[i + 2..];
-                        let codes: Vec<&str> = if let Some(body) = rest.strip_prefix('{') {
-                            body.split('}')
-                                .next()
-                                .unwrap_or("")
-                                .split_whitespace()
-                                .collect()
-                        } else {
-                            vec![rest.get(..4).unwrap_or("")]
-                        };
-                        if codes
-                            .iter()
-                            .any(|c| u32::from_str_radix(c, 16).is_ok_and(|v| v >= 0x80))
-                        {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
+    /// Whether Ruby would give a regexp with this (UTF-8) source and these
+    /// options a fixed encoding (`Regexp::FIXEDENCODING`). Without `/n`:
+    /// a non-ASCII character anywhere, or a `\u` escape above U+007F or a
+    /// Unicode property (`\p`, `\P`) outside a comment (`(?#...)`, or `#` to
+    /// the end of the line in extended mode). With `/n`: an escaped byte above
+    /// 0x7F outside a comment, which makes the regexp binary (ASCII-8BIT).
+    pub fn fixed_encoding(source: &str, options: i64) -> bool {
+        if options & Self::NOENCODING != 0 {
+            return source.is_ascii()
+                && Self::escape_outside_comments(source, options, |rest| {
+                    super::regex::high_byte_escape(rest).is_some()
+                });
         }
-        false
+        !source.is_ascii()
+            || Self::escape_outside_comments(source, options, |rest| match rest.as_bytes()[0] {
+                b'p' | b'P' => true,
+                b'u' => unicode_escape_above_ascii(&rest[1..]),
+                _ => false,
+            })
+    }
+
+    /// Whether `pred` holds for an escape (given the text after its
+    /// backslash) outside the comments of a regexp.
+    fn escape_outside_comments(source: &str, options: i64, pred: impl Fn(&str) -> bool) -> bool {
+        super::regex::escapes_outside_comments(source, options)
+            .into_iter()
+            .any(|i| pred(&source[i + 1..]))
     }
 
     pub fn new(source: String, options: i64) -> Regexp {
@@ -97,20 +85,67 @@ impl Regexp {
         }
     }
 
+    /// Whether this is a binary (ASCII-8BIT) regexp: `/n` with an escaped
+    /// byte above 0x7F.
+    pub fn binary(&self) -> bool {
+        let both = Self::NOENCODING | Self::FIXEDENCODING;
+        self.options & both == both
+    }
+
     /// `Regexp#match?`. A regexp Onigmo would reject (and so would never
-    /// have been loaded upstream) matches nothing.
+    /// have been loaded upstream) matches nothing, and so does a binary one
+    /// on non-ASCII text, which raises upstream.
     pub fn is_match(&self, text: &str) -> bool {
-        match self.compiled() {
+        if self.binary() && !text.is_ascii() {
+            return false;
+        }
+        match self.regex() {
             Some(re) => re.find(text).is_some(),
             None => false,
         }
     }
 
+    /// The compiled regexp for a cop to match with, or `None` when it can't
+    /// match like Ruby's, so the cop runs in the bridge: Onigmo rejects it,
+    /// or it is binary (matching it against non-ASCII text raises upstream).
     pub fn compiled(&self) -> Option<&onig::Regex> {
+        if self.binary() {
+            return None;
+        }
+        self.regex()
+    }
+
+    fn regex(&self) -> Option<&onig::Regex> {
         self.compiled
-            .get_or_init(|| super::regex::compile(&self.source, self.options).ok())
+            .get_or_init(|| {
+                if self.binary() {
+                    super::regex::compile(
+                        &super::regex::binary_source(&self.source, self.options),
+                        self.options,
+                    )
+                    .ok()
+                } else {
+                    super::regex::compile(&self.source, self.options).ok()
+                }
+            })
             .as_ref()
     }
+}
+
+/// Whether a `\u` escape (the text after `\u`) names a code point above U+007F.
+fn unicode_escape_above_ascii(rest: &str) -> bool {
+    let codes: Vec<&str> = if let Some(body) = rest.strip_prefix('{') {
+        body.split('}')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect()
+    } else {
+        vec![rest.get(..4).unwrap_or("")]
+    };
+    codes
+        .iter()
+        .any(|c| u32::from_str_radix(c, 16).is_ok_and(|v| v >= 0x80))
 }
 
 impl PartialEq for Regexp {
@@ -472,6 +507,86 @@ pub fn ruby_float_to_s(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_encoding_matches_ruby() {
+        // Each checked against `Regexp.new(source, options).fixed_encoding?`
+        // (Ruby 3.3.6).
+        let (x, n) = (Regexp::EXTENDED, Regexp::NOENCODING);
+        for (source, options, fixed) in [
+            ("never # \\p{L}", x, false),
+            ("a # \u{e9}", x, true),
+            ("a # \\u00e9", x, false),
+            ("[#] \\p{L}", x, true),
+            ("[[#]] \\p{L}", x, true),
+            ("\\# \\p{L}", x, true),
+            ("a # \\p{L}\nb", x, false),
+            ("a # x\n\\p{L}", x, true),
+            ("(?x) a # \\p{L}\n", 0, false),
+            ("(?x: a # \\p{L}\n)", 0, false),
+            ("(?x:a)# \\p{L}", 0, true),
+            ("(?-x) # \\p{L}", x, true),
+            ("(?-x: # \\p{L})", x, true),
+            ("(?x)[a#] # \\p{L}", 0, false),
+            ("(?#\\p{L})", 0, false),
+            ("a(?#\u{e9})", 0, true),
+            ("\\p{L}", 0, true),
+            ("\\u00e9", 0, true),
+            ("\\u007f", 0, false),
+            ("\\xE9", n, true),
+            ("\\351", n, true),
+            ("\\M-a", n, true),
+            ("[\\xE9-\\xFF]", n, true),
+            ("a # \\xE9", x | n, false),
+            ("(?#\\xE9)", n, false),
+            ("\\x7F", n, false),
+            ("a", n, false),
+            // An option-only group's `)` closes nothing.
+            ("(?-x:(?i)# \\xE9)", x | n, true),
+            ("(?x:(?i)) # \\p{L}", 0, true),
+            // Charset flags ride along with `x`.
+            ("(?ax)a # \\xE9", n, false),
+            ("(?u-x:a) # \\p{L}", x, false),
+            ("\\M-#|\\xE9", x | n, true),
+            ("\\c#\\p{L}", x, true),
+        ] {
+            assert_eq!(
+                Regexp::fixed_encoding(source, options),
+                fixed,
+                "{source:?} {options}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_regexps_match_only_ascii_text() {
+        let both = Regexp::NOENCODING | Regexp::FIXEDENCODING;
+        let re = Regexp::new("a|\\xE9|[\\xC0-\\xFF]|\\M-b".into(), both);
+        assert!(re.binary());
+        assert!(re.compiled().is_none());
+        assert!(re.is_match("xa"));
+        assert!(!re.is_match("xyz"));
+        assert!(!re.is_match("\u{e9}"));
+        assert!(!re.is_match("a\u{e9}"));
+        // Bytes have no multi-character folds: `/\xDF/in` doesn't match `ss`.
+        let ci = |s: &str| Regexp::new(s.into(), both | Regexp::IGNORECASE);
+        assert!(!ci("\\xDF").is_match("ss.rb"));
+        assert!(!ci("[\\x80-\\xFF]").is_match("ss"));
+        assert!(ci("[\\x80-\\xFF]|A").is_match("a"));
+        // A meta escape's operand is decoded whole: `[\M-\n-\M-\r]` is
+        // 0x8A-0x8D, not a range from `\n`.
+        let re = |s: &str| Regexp::new(s.into(), both);
+        assert!(!re("[\\M-\\n-\\M-\\r]").is_match("foo.rb"));
+        assert!(!re("[\\C-\\M-a-\\M-\\x41]").is_match("foo.rb"));
+        assert!(re("\\M-\\C-a|b").is_match("b"));
+        // Comments are left alone: `\M-` there doesn't swallow the newline.
+        let xn = |s: &str| Regexp::new(s.into(), both | Regexp::EXTENDED);
+        assert!(!xn("# \\M-\n a|\\xE9").is_match("foo.rb"));
+        assert!(xn("# \\M-\n a|\\xE9").is_match("a"));
+        // A meta escape's operand is not a comment: `\M-#` is a byte.
+        assert!(!xn("\\M-#|\\xE9").is_match("foo.rb"));
+        assert!(xn("\\M-#|\\xE9|a").is_match("a"));
+    }
 
     #[test]
     fn float_to_s_matches_ruby() {

@@ -39,8 +39,8 @@ const PREFER_FOR: &str = "Prefer `for` over `each`.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&For),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus (5 configs), 9 real-world runs, for-style copies of rails/mastodon/sinatra (Ruby 2.6/3.4, 3.5k offenses), each-style on upstream-generated `for` loops, scratch configs (each/for, Ruby 2.6/2.7/3.3/3.4, parser engines, CRLF, Latin-1, multibyte, heredocs, numbered/it blocks, leaked-variable scopes)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 src + 5 default repos; EnforcedStyle for (Ruby 2.6/2.7/3.3 parser_whitequark/3.4, SafeAutoCorrect) and each (2.7/3.4) on default repos, spec corpus and a scratch edge dir (multiple/splat/nested targets, ranges/operators needing parens, do/one-line, csend, unparenthesized calls, comments, heredocs, CRLF, Latin-1, disable comments, numbered/it blocks, non-lvar targets, leaked variables); -a/-A output identical under each variant",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -107,8 +107,7 @@ impl super::NativeCop for For {
             style,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             ruby27: v >= 2.7,
-            // The Parser gem builds no `itblock` at any target.
-            ruby34: v >= 3.4 && config.parser_engine() != "parser_whitequark",
+            ruby34: config.it_block(),
         }))
     }
 

@@ -16,9 +16,9 @@ pub const COP_NAME: &str = "Style/TrailingCommaInHashLiteral";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TrailingCommaInHashLiteral),
-    notes: "zero diffs: spec corpus (all four styles) and real-world corpus",
+    notes: "0 diffs: spec corpus (g01-g04), 10 corpus variants, -a/-A (corpus + spec mini corpus); fixtures for all four EnforcedStyleForMultiline values at TargetRubyVersion 2.6 and 3.4 (offenses and -a/-A), invalid/unsupported/non-string style errors, Include/Exclude, heredoc items (call chains, args, block-pass, csend, nested hashes, xstr/dstr), comments/=begin, directives, kwsplat, shorthand pairs, hash patterns, CRLF, ISO-8859-1, UTF-8, no final newline, tabs, line continuation",
 };
 
 pub struct TrailingCommaInHashLiteral;

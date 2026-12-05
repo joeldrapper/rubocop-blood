@@ -29,6 +29,17 @@
 //!   KeywordRest/Block ParameterNode (also inside a MultiTargetNode); a
 //!   keyword's Prism `name_loc` includes the colon, Parser's `loc.name`
 //!   does not.
+//! * Under `ParserEngine: parser_whitequark` (the default below Ruby 3.3)
+//!   the Parser gem lexes a name starting with a non-ASCII letter as an
+//!   identifier, where Prism makes `Ωa`/`É` a constant. So a Prism
+//!   Constant{Write,OperatorWrite,OrWrite,AndWrite,Target}Node with such a
+//!   name is an `lvasgn` there, and a ConstantReadNode with one is an `lvar`
+//!   when Parser's static environment has the name declared: by an earlier
+//!   (in source order) such assignment, or a static regexp's named capture
+//!   (`match_with_lvasgn`), in the same scope or an enclosing block's (a
+//!   `def`, `class`, `module` or `class <<` body starts a new one).
+//!   "Earlier" is in lexing order: a heredoc body is lexed when its opener
+//!   is reached, before the rest of the opener's line.
 
 use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::configurable_naming::NamingStyle;
@@ -44,9 +55,9 @@ use std::sync::Arc;
 pub const COP_NAME: &str = "Naming/VariableName";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&VariableName),
-    notes: "0 diffs on specs, corpus and option stress (both styles, allowed/forbidden identifiers and patterns, Ruby 2.7/3.4).",
+    notes: "0 diffs (2026-12-05): spec corpus, default/* and src/* copdiff, repo difftest, spec-suite difftest; option stress (snake_case/camelCase, Allowed/Forbidden Identifiers/Patterns, Ruby 2.7/3.4); edge cases (pattern captures, numbered/it params, for, op-assign, masgn, block-locals, kwargs, forwarding, CRLF, non-ASCII). Non-ASCII \"constants\" (`Ω = 1`) are lvasgn/lvar under parser_whitequark, with Parser scopes and named captures. No autocorrect upstream.",
 };
 
 pub struct VariableName;
@@ -58,6 +69,8 @@ pub struct Cfg {
     forbidden_identifiers: Identifiers,
     forbidden_patterns: ForbiddenPatterns,
     ruby34: bool,
+    /// `ParserEngine: parser_whitequark` (non-ASCII "constants" are locals).
+    whitequark: bool,
 }
 
 impl super::NativeCop for VariableName {
@@ -76,7 +89,8 @@ impl super::NativeCop for VariableName {
             allowed_patterns: super::util::allowed_patterns(cop_config)?,
             forbidden_identifiers: Identifiers::from_config(cop_config, "ForbiddenIdentifiers")?,
             forbidden_patterns: ForbiddenPatterns::from_config(cop_config)?,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -87,8 +101,17 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
             seen: HashSet::new(),
+            scopes: vec![Scope::default()],
+            stack: vec![0],
+            reads: vec![],
+            heredocs: vec![],
         };
         w.visit(&file.parse.node());
+        for (scope, name, begin, end) in std::mem::take(&mut w.reads) {
+            if w.declared(scope, &name, begin) {
+                w.check(&name, begin, end);
+            }
+        }
         w.offenses
     }
 }
@@ -98,9 +121,129 @@ struct Walker<'c> {
     offenses: Vec<Offense>,
     /// Ranges already reported (`Base#add_offense` drops repeats).
     seen: HashSet<(usize, usize)>,
+    /// Parser static environments, for non-ASCII names under whitequark.
+    scopes: Vec<Scope>,
+    /// The scope being walked, innermost last.
+    stack: Vec<usize>,
+    /// Non-ASCII constant reads: `(scope, name, begin, end)`, resolved once
+    /// every declaration is known.
+    reads: Vec<(usize, Vec<u8>, usize, usize)>,
+    /// Heredocs: `(opener start, body start, body end)`.
+    heredocs: Vec<(usize, usize, usize)>,
+}
+
+/// A Parser static environment (only the non-ASCII names it declares).
+#[derive(Default)]
+struct Scope {
+    /// The enclosing scope a block sees (`None` for a `def`/`class` body).
+    parent: Option<usize>,
+    /// Declared names, with the source offset of each declaration.
+    decls: Vec<(Vec<u8>, usize)>,
+}
+
+/// Whether Parser lexes the Prism constant `name` as an identifier.
+fn non_ascii(name: &[u8]) -> bool {
+    name.first().is_some_and(|b| !b.is_ascii())
+}
+
+/// `Regexp.new(source, x ? EXTENDED : nil).names`, as Parser's
+/// `static_regexp` computes them (Oniguruma with Ruby syntax, so `x`-mode
+/// comments, `(?#...)`, escapes and inline `(?x)` are honoured). A source
+/// that does not compile here, or is not UTF-8, declares nothing.
+fn regexp_names(src: &[u8], extended: bool) -> Vec<Vec<u8>> {
+    let Ok(src) = std::str::from_utf8(src) else {
+        return vec![];
+    };
+    let Ok(re) = crate::config::regex::compile(src, if extended { 2 } else { 0 }) else {
+        return vec![];
+    };
+    let mut names = vec![];
+    re.foreach_name(|name, _| {
+        names.push(name.as_bytes().to_vec());
+        true
+    });
+    names
 }
 
 impl Walker<'_> {
+    /// Walks `f` in a new scope (`soft`: a block's, seeing the current one).
+    fn scoped(&mut self, soft: bool, f: impl FnOnce(&mut Self)) {
+        let parent = soft.then(|| *self.stack.last().unwrap());
+        self.scopes.push(Scope {
+            parent,
+            decls: vec![],
+        });
+        self.stack.push(self.scopes.len() - 1);
+        f(self);
+        self.stack.pop();
+    }
+
+    fn declare(&mut self, name: &[u8], at: usize) {
+        let scope = *self.stack.last().unwrap();
+        self.scopes[scope].decls.push((name.to_vec(), at));
+    }
+
+    /// Whether `name` is declared before `at` in `scope` or a scope it sees.
+    fn declared(&self, scope: usize, name: &[u8], at: usize) -> bool {
+        let mut cur = Some(scope);
+        while let Some(s) = cur {
+            let s = &self.scopes[s];
+            if s.decls
+                .iter()
+                .any(|(n, off)| n == name && self.lex_key(*off) < self.lex_key(at))
+            {
+                return true;
+            }
+            cur = s.parent;
+        }
+        false
+    }
+
+    /// Where Parser's lexer reaches offset `p`, as a key ordered like its
+    /// tokens: a heredoc body is lexed when its opener is, before the rest
+    /// of the opener's line, so a body position sorts right after the
+    /// opener's own key.
+    fn lex_key(&self, p: usize) -> Vec<usize> {
+        let body = self
+            .heredocs
+            .iter()
+            .filter(|&&(_, b, e)| b <= p && p < e)
+            .min_by_key(|&&(_, b, e)| e - b);
+        match body {
+            Some(&(opener, _, _)) => {
+                let mut key = self.lex_key(opener);
+                key.push(p);
+                key
+            }
+            None => vec![p],
+        }
+    }
+
+    /// Records a heredoc whose body starts at `body` (`None`: empty).
+    fn heredoc(
+        &mut self,
+        opening: &Location<'_>,
+        body: Option<usize>,
+        closing: Option<Location<'_>>,
+    ) {
+        if !self.cfg.whitequark || !opening.as_slice().starts_with(b"<<") {
+            return;
+        }
+        if let Some(c) = closing {
+            let end = c.end() as usize;
+            let start = body.unwrap_or(c.start() as usize);
+            self.heredocs.push((opening.start() as usize, start, end));
+        }
+    }
+
+    /// A Prism constant assignment that Parser reads as an `lvasgn`.
+    fn constant_asgn(&mut self, name: &[u8], loc: &Location<'_>) {
+        if self.cfg.whitequark && non_ascii(name) {
+            self.declare(name, loc.start() as usize);
+            self.check_loc(name, loc);
+        }
+    }
+
     fn forbidden(&self, name: &str) -> bool {
         self.cfg.forbidden_identifiers.include(name) || self.cfg.forbidden_patterns.matches(name)
     }
@@ -510,5 +653,160 @@ impl<'pr> Visit<'pr> for Walker<'_> {
 
     fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
         self.visit_call_node(&node.call());
+    }
+
+    // Non-ASCII "constants" under the Parser gem.
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        self.constant_asgn(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_operator_write_node(
+        &mut self,
+        node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
+    ) {
+        self.constant_asgn(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_constant_operator_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+        self.constant_asgn(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+        self.constant_asgn(node.name().as_slice(), &node.name_loc());
+        ruby_prism::visit_constant_and_write_node(self, node);
+    }
+
+    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+        self.constant_asgn(node.name().as_slice(), &node.location());
+    }
+
+    fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+        let name = node.name().as_slice();
+        if self.cfg.whitequark && non_ascii(name) {
+            let loc = node.location();
+            let scope = *self.stack.last().unwrap();
+            let (begin, end) = (loc.start() as usize, loc.end() as usize);
+            self.reads.push((scope, name.to_vec(), begin, end));
+        }
+    }
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        ruby_prism::visit_call_node(self, node);
+        // `match_with_lvasgn` (Parser's `match_op`): only the infix
+        // `/re/ =~ x` (not `.=~`, `&.=~` or a parenthesised regexp) with a
+        // regexp literal without interpolation declares its group names.
+        if !self.cfg.whitequark
+            || node.name().as_slice() != b"=~"
+            || node.call_operator_loc().is_some()
+        {
+            return;
+        }
+        if let Some(re) = node.receiver().and_then(|r| r.as_regular_expression_node()) {
+            // `n`/`e`/`s` re-encode the source (`String#encode`); not
+            // modelled, so nothing is declared.
+            if re.is_ascii_8bit() || re.is_euc_jp() || re.is_windows_31j() {
+                return;
+            }
+            let at = node.location().end() as usize;
+            for name in regexp_names(re.content_loc().as_slice(), re.is_extended()) {
+                if non_ascii(&name) {
+                    self.declare(&name, at);
+                }
+            }
+        }
+    }
+
+    // Heredoc bodies (lexing order).
+    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            let body = node.content_loc().start() as usize;
+            self.heredoc(&o, Some(body), node.closing_loc());
+        }
+    }
+
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        let body = node.content_loc().start() as usize;
+        self.heredoc(&node.opening_loc(), Some(body), Some(node.closing_loc()));
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            let body = node
+                .parts()
+                .iter()
+                .next()
+                .map(|n| n.location().start() as usize);
+            self.heredoc(&o, body, node.closing_loc());
+        }
+        ruby_prism::visit_interpolated_string_node(self, node);
+    }
+
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        let body = node
+            .parts()
+            .iter()
+            .next()
+            .map(|n| n.location().start() as usize);
+        self.heredoc(&node.opening_loc(), body, Some(node.closing_loc()));
+        ruby_prism::visit_interpolated_x_string_node(self, node);
+    }
+
+    // Parser static environments.
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        if let Some(r) = node.receiver() {
+            self.visit(&r);
+        }
+        self.scoped(false, |w| {
+            if let Some(p) = node.parameters() {
+                w.visit_parameters_node(&p);
+            }
+            if let Some(b) = node.body() {
+                w.visit(&b);
+            }
+        });
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.visit(&node.constant_path());
+        if let Some(s) = node.superclass() {
+            self.visit(&s);
+        }
+        self.scoped(false, |w| {
+            if let Some(b) = node.body() {
+                w.visit(&b);
+            }
+        });
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.visit(&node.constant_path());
+        self.scoped(false, |w| {
+            if let Some(b) = node.body() {
+                w.visit(&b);
+            }
+        });
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.visit(&node.expression());
+        self.scoped(false, |w| {
+            if let Some(b) = node.body() {
+                w.visit(&b);
+            }
+        });
+    }
+
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.scoped(true, |w| ruby_prism::visit_block_node(w, node));
+    }
+
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.scoped(true, |w| ruby_prism::visit_lambda_node(w, node));
     }
 }

@@ -16,8 +16,10 @@
 //!   Prism ancestors: `StatementsNode`, `ArgumentsNode`, `ElseNode` and the
 //!   like are not Parser nodes, a multi-statement body is a Parser `begin`
 //!   (except directly in a `kwbegin`), parentheses and `#{}` are `begin`s.
-//!   `parent.children.last == node` is structural in Parser; it is
-//!   approximated by identity or equal source text.
+//!   `parent.children.last == node` is structural in Parser: a block
+//!   compares by its send (`parser_sexp` of receiver and arguments), its
+//!   parameters (source without whitespace) and its body (`parser_sexp`), so
+//!   `foo { x }` equals `foo do x end`; other nodes by identity or source.
 //! * `ignore_node(node)` after an offense runs inside the corrector block,
 //!   which upstream only yields when the offense's lines are not disabled by
 //!   a directive; hence `FileContext::enabled_lines`.
@@ -38,9 +40,9 @@ use std::collections::HashMap;
 pub const COP_NAME: &str = "Style/BlockDelimiters";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BlockDelimiters),
-    notes: "all four styles native; `parent.children.last == node` (semantic) approximated by identity or equal source",
+    notes: "0 diffs: spec corpus, 5 repos src+default, difftest -a/-A; all four EnforcedStyles, ProceduralMethods/FunctionalMethods, AllowedMethods/AllowedPatterns, AllowBracesOnProceduralOneLiners, BracesRequiredMethods and combinations on default repos + spec corpus; Preview (cop off, or on when Enabled: true); edge dir (comments, heredocs, CRLF, directives, rescue/ensure, csend, numblock/itblock, iso-8859-1) at Ruby 2.7 and 3.4 incl. -a/-A output; `parent.children.last == node` is structural for blocks",
 };
 
 const ALWAYS_BRACES_MESSAGE: &str = "Prefer `{...}` over `do...end` for blocks.";
@@ -177,7 +179,11 @@ impl super::ConfiguredCop for Configured {
             self,
             &|b, e| file.enabled_lines(COP_NAME, b, e),
             &|b, e, out| file.source.buffer_bytes(b, e, out),
-            file.config.target_ruby_version() >= 3.4,
+            file.config.it_block(),
+            {
+                let enc = file.source.encoding();
+                !enc.is_binary() && enc.name != "UTF-8"
+            },
         )
     }
 }
@@ -192,6 +198,7 @@ pub fn check(
     enabled: &dyn Fn(usize, usize) -> bool,
     buffer: &dyn Fn(usize, usize, &mut Vec<u8>),
     itblocks: bool,
+    transcoded: bool,
 ) -> Vec<Offense> {
     let mut by_line = HashMap::new();
     for c in comments {
@@ -205,6 +212,7 @@ pub fn check(
         buffer,
         comments: by_line,
         itblocks,
+        transcoded,
         stack: vec![],
         ignored: vec![],
         offenses: vec![],
@@ -311,6 +319,8 @@ struct Walker<'a, 'pr> {
     buffer: &'a dyn Fn(usize, usize, &mut Vec<u8>),
     comments: HashMap<usize, Comment>,
     itblocks: bool,
+    /// The source is neither UTF-8 nor binary (Parser sees it transcoded).
+    transcoded: bool,
     stack: Vec<Node<'pr>>,
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -763,14 +773,145 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         self.slot_parent(i)
     }
 
+    /// `a == b` on Parser nodes: structural (type and children, not
+    /// locations). A block compares by its send, its parameters and its body
+    /// (`foo { x }` equals `foo do x end`); anything else by its source.
     fn same_or_equal(&self, a: &Node<'_>, b: &Node<'_>) -> bool {
         if same(a, b) {
             return true;
         }
-        let (ab, ae) = range(a);
-        let (bb, be) = range(b);
-        std::mem::discriminant(a) == std::mem::discriminant(b)
-            && self.src[ab..ae] == self.src[bb..be]
+        if std::mem::discriminant(a) != std::mem::discriminant(b) {
+            return false;
+        }
+        match (self.block_sexp(a), self.block_sexp(b)) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => {
+                let (ab, ae) = range(a);
+                let (bb, be) = range(b);
+                self.src[ab..ae] == self.src[bb..be]
+            }
+            _ => false,
+        }
+    }
+
+    /// A Parser `block`/`numblock`/`itblock` serialized for `==`, or `None`
+    /// when the node is no block. Parameters compare by their source without
+    /// whitespace; a `rescue`/`ensure` body by its source.
+    fn block_sexp(&self, n: &Node<'_>) -> Option<Vec<u8>> {
+        use crate::cops::util::parser_args;
+        let eq = crate::cops::util::ParserEq {
+            src: self.src,
+            file_path: None,
+            fold_signed_numeric: false,
+            legacy_static_regexp: false,
+            it_blocks: false,
+            stale_heredoc_hash: false,
+            transcoded: self.transcoded,
+        };
+        let mut out: Vec<u8> = vec![];
+        let sx = |out: &mut Vec<u8>, n: Option<Node<'_>>| match n {
+            Some(n) => {
+                out.push(b' ');
+                out.extend(eq.sexp(&n));
+            }
+            None => out.extend_from_slice(b" nil"),
+        };
+        let (params, body) = if let Some(c) = n.as_call_node() {
+            let b = c.block()?.as_block_node()?;
+            out.extend_from_slice(if c.is_safe_navigation() {
+                b"(csend"
+            } else {
+                b"(send"
+            });
+            sx(&mut out, c.receiver());
+            out.push(b' ');
+            out.extend_from_slice(c.name().as_slice());
+            for a in parser_args(c.arguments(), None) {
+                sx(&mut out, Some(a));
+            }
+            (b.parameters(), b.body())
+        } else if let Some(l) = n.as_lambda_node() {
+            out.extend_from_slice(b"(lambda");
+            (l.parameters(), l.body())
+        } else if let Some(s) = n.as_super_node() {
+            let b = s.block()?.as_block_node()?;
+            out.extend_from_slice(b"(super");
+            for a in parser_args(s.arguments(), None) {
+                sx(&mut out, Some(a));
+            }
+            (b.parameters(), b.body())
+        } else {
+            let b = n.as_forwarding_super_node()?.block()?;
+            out.extend_from_slice(b"(zsuper");
+            (b.parameters(), b.body())
+        };
+        out.push(b')');
+        match params {
+            None => out.extend_from_slice(b" (args)"),
+            Some(p) => {
+                if let Some(np) = p.as_numbered_parameters_node() {
+                    out.extend_from_slice(format!(" numblock {}", np.maximum()).as_bytes());
+                } else if p.as_it_parameters_node().is_some() {
+                    out.extend_from_slice(if self.itblocks {
+                        b" itblock"
+                    } else {
+                        b" (args)"
+                    });
+                } else {
+                    let (pb, pe) = range(&p);
+                    let text: Vec<u8> = self.src[pb..pe]
+                        .iter()
+                        .copied()
+                        .filter(|&c| !is_ws(c))
+                        .collect();
+                    if text == b"||" {
+                        out.extend_from_slice(b" (args)");
+                    } else {
+                        out.push(b' ');
+                        out.extend(text);
+                        // Whitespace is stripped from the parameter source, so
+                        // default values (`|x = "a b"|`) are added structurally
+                        // too, or literals differing only in spaces would match.
+                        if let Some(ps) = p.as_block_parameters_node().and_then(|b| b.parameters())
+                        {
+                            for o in ps.optionals().iter() {
+                                if let Some(o) = o.as_optional_parameter_node() {
+                                    sx(&mut out, Some(o.value()));
+                                }
+                            }
+                            for k in ps.keywords().iter() {
+                                if let Some(k) = k.as_optional_keyword_parameter_node() {
+                                    sx(&mut out, Some(k.value()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match body {
+            None => out.extend_from_slice(b" nil"),
+            Some(body) => match body.as_statements_node() {
+                Some(s) => {
+                    let stmts: Vec<Node> = s.body().iter().collect();
+                    if stmts.len() == 1 {
+                        sx(&mut out, stmts.into_iter().next());
+                    } else {
+                        out.extend_from_slice(b" (begin");
+                        for st in stmts {
+                            sx(&mut out, Some(st));
+                        }
+                        out.push(b')');
+                    }
+                }
+                None => {
+                    let (bb, be) = range(&body);
+                    out.push(b' ');
+                    out.extend_from_slice(&self.src[bb..be]);
+                }
+            },
+        }
+        Some(out)
     }
 
     /// The Parser parent of the value in the slot `stack[k]` of `stack[k-1]`.
@@ -1447,6 +1588,7 @@ mod tests {
             &|_, _| true,
             &|b, e, out| out.extend_from_slice(&src.as_bytes()[b..e]),
             false,
+            false,
         )
         .into_iter()
         .map(|o| {
@@ -1514,6 +1656,11 @@ mod tests {
         assert!(run("foo do |a| a end\n", Style::Semantic).is_empty());
         assert_eq!(run("foo { |a| a }\nbar\n", Style::Semantic).len(), 1);
         assert!(run("def x\n  foo { |a| a }\nend\n", Style::Semantic).is_empty());
+        // `parent.children.last == node` is structural: a block equal to the
+        // last statement counts as the scope's return value.
+        assert!(run("bar { y }\nbar do y end\n", Style::Semantic).is_empty());
+        assert!(run("baz { |q| q }\nbaz { | q | q }\n", Style::Semantic).is_empty());
+        assert_eq!(run("v { (1) }\nv { 1 }\n", Style::Semantic).len(), 1);
     }
 
     #[test]

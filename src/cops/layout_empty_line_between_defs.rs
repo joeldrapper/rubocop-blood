@@ -40,9 +40,9 @@ pub const COP_NAME: &str = "Layout/EmptyLineBetweenDefs";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyLineBetweenDefs),
-    notes: "0 diffs incl. edits: spec corpus (g01-g11) and all 10 corpus variants (236 offenses)",
+    notes: "Verified 0 diffs: spec corpus, 5 src + 5 default repos, src repos under stress configs (each of the Method/Class/ModuleDefs flags off, AllowAdjacentOneLineDefs both ways, NumberOfEmptyLines 0/2/[1]/[0,1]/[1,2]/[2,1], a 60-name DefLikeMacros) and under Ruby 3.4 + parser_prism; adversarial files (CRLF, binary encoding, heredocs, no final newline, __END__, directives, numbered/it blocks, lambdas, super blocks, class constructors, multiline-call one-line blocks) at Ruby 2.7/3.3/3.4; -a/-A identical on all of those plus 2 repos. Fixed: a block's single_line? is its braces/do-end on one line. Non-integer NumberOfEmptyLines and non-string DefLikeMacros go to the bridge.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -191,6 +191,33 @@ struct Candidate<'pr> {
     end: usize,
     /// `def_location`.
     loc: (usize, usize),
+    /// `single_line?`: for a block (`BlockNode#single_line?`) its opening
+    /// and closing (`{`/`}`, `do`/`end`) are on one line, whatever the
+    /// call's arguments span; for anything else its range is on one line.
+    single: bool,
+}
+
+/// The opening and closing of a block candidate's block (`loc.begin`,
+/// `loc.end`).
+fn block_delims(node: &Node<'_>) -> Option<(usize, usize)> {
+    let pair = |o: ruby_prism::Location<'_>, c: ruby_prism::Location<'_>| {
+        Some((o.start() as usize, c.start() as usize))
+    };
+    if let Some(l) = node.as_lambda_node() {
+        return pair(l.opening_loc(), l.closing_loc());
+    }
+    let block = if let Some(c) = node.as_call_node() {
+        c.block()
+    } else if let Some(s) = node.as_super_node() {
+        s.block()
+    } else {
+        return node
+            .as_forwarding_super_node()?
+            .block()
+            .and_then(|b| pair(b.opening_loc(), b.closing_loc()));
+    };
+    let b = block?.as_block_node()?;
+    pair(b.opening_loc(), b.closing_loc())
 }
 
 struct Checker<'a> {
@@ -311,12 +338,18 @@ impl<'a> Checker<'a> {
     fn candidate<'pr>(&self, node: Node<'pr>, scope: bool) -> Option<Candidate<'pr>> {
         let (start, end) = range(&node);
         let (kind, loc) = self.classify(&node, scope, start, end)?;
+        let (first, last) = match kind {
+            Kind::Block => block_delims(&node).unwrap_or((start, end)),
+            _ => (start, end),
+        };
+        let single = self.idx.line_of(first) == self.idx.line_of(last);
         Some(Candidate {
             kind,
             node,
             start,
             end,
             loc,
+            single,
         })
     }
 
@@ -462,8 +495,7 @@ impl<'a> Checker<'a> {
         {
             return true;
         }
-        let single = |c: &Candidate<'_>| self.idx.line_of(c.start) == self.idx.line_of(c.end);
-        if single(prev) && single(node) && self.cfg.allow_adjacent_one_line {
+        if prev.single && node.single && self.cfg.allow_adjacent_one_line {
             return true;
         }
 

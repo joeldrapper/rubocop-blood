@@ -15,11 +15,16 @@
 //! * Attribute writes and op-assigns (`a.split = x`, `a.split ||= x`) are not
 //!   `split` sends with one argument.
 //!
+//! * The message quotes `range.source` through `format`: in a binary
+//!   source it keeps the bytes and is a formatted binary string
+//!   (`SourceFile::exact_text` and `formatted_state`).
+//!
 //! No options. Autocorrect only replaces, so it is an `edits` correction.
 
 use super::util::send_range;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/StringChars";
@@ -28,9 +33,9 @@ const BAD_ARGUMENTS: [&[u8]; 3] = [b"//", b"''", b"\"\""];
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StringChars),
-    notes: "0 diffs: spec corpus and real-world corpus, -a/-A. No options.",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A (corpus and spec mini corpus), fixtures (-a/-A too) for split(//, '', \"\") with/without parens, csend, `::` call, receiverless/self, trailing comma, multiline with comment, blocks/_1/it at Ruby 2.6 and 3.4, block-pass, splat, kwargs, %q, dstr, xstr, heredoc, regexp flags, extra args, directives, CRLF. Encodings, byte for byte in the default and JSON formatters and -a/-A, at Ruby 2.7 (Parser) and 3.4 (Prism): ISO-8859-1, Shift_JIS, UTF-8, and `# encoding: binary`/ascii-8bit files whose range holds invalid UTF-8 bytes (the message is a `format`ted binary string with its exact bytes: upstream's text formatter raises `invalid byte sequence in UTF-8` and exits 2, `--format json` prints the raw bytes). No options.",
 };
 
 pub struct StringChars;
@@ -57,13 +62,14 @@ impl super::NativeCop for StringChars {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(file.source, &file.parse.node())
     }
 }
 
-fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
     let mut v = Checker {
-        src,
+        source,
+        src: &source.raw,
         offenses: vec![],
     };
     v.visit(root);
@@ -71,6 +77,7 @@ fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
 }
 
 struct Checker<'s> {
+    source: &'s SourceFile,
     src: &'s [u8],
     offenses: Vec<Offense>,
 }
@@ -103,11 +110,16 @@ impl Checker<'_> {
         };
         let begin = selector.start() as usize;
         let (_, end) = send_range(node);
-        let current = String::from_utf8_lossy(&self.src[begin..end]);
+        // `format(MSG, current: range.source)`: the source re-encoded to
+        // UTF-8 (a binary source's bytes kept), CRLF as LF.
+        let current = self.source.exact_text(begin, end);
+        let message = format!("Use `chars` instead of `{current}`.");
+        let message_state = self.source.formatted_state(&message);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message: format!("Use `chars` instead of `{current}`."),
+            message,
+            message_state,
             begin,
             end,
             correctable: true,
@@ -136,7 +148,8 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
         assert!(parse.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &parse.node())
+        let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        check(&source, &parse.node())
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()
@@ -155,6 +168,27 @@ mod tests {
         assert_eq!(
             run("split(\"\") { }"),
             vec![(0, 9, "Use `chars` instead of `split(\"\")`.".into())]
+        );
+        assert_eq!(
+            run("s.split(\r\n'')"),
+            vec![(2, 13, "Use `chars` instead of `split(\n'')`.".into())]
+        );
+    }
+
+    #[test]
+    fn binary_source_keeps_its_bytes() {
+        let src = b"# encoding: binary\ns.split( # \xFF\n'')\n";
+        let parse = ruby_prism::parse(src);
+        let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
+        let offenses = check(&source, &parse.node());
+        assert_eq!(offenses.len(), 1);
+        assert_eq!(
+            &offenses[0].message_bytes()[..],
+            b"Use `chars` instead of `split( # \xFF\n'')`."
+        );
+        assert_eq!(
+            offenses[0].message_state,
+            Some(crate::rstring::State::FORMATTED_BINARY)
         );
     }
 

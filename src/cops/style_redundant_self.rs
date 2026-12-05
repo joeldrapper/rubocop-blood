@@ -187,9 +187,9 @@ impl Default for Config {
 }
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantSelf),
-    notes: "zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4",
+    notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos (default + src), full spec suite, -a/-A on repos + mini corpus, adversarial set (CRLF, Shift_JIS, binary, heredocs, &., numbered/it blocks) at Ruby 2.6/2.7/3.3/3.4 and parser_prism",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -210,7 +210,7 @@ impl super::NativeCop for RedundantSelf {
         let target = config.target_ruby_version();
         Ok(Box::new(Config {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

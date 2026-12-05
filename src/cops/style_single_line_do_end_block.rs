@@ -35,8 +35,8 @@ const MSG: &str = "Prefer multiline `do`...`end` block.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SingleLineDoEndBlock),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 5 repos (default + src), InspectBlocks/LineLength/tab-width scratch configs and repos with InspectBlocks; autocorrect -a/-A (repos + rubocop spec mini corpus); single_line? is do/end on one line (a chained block spanning lines counts)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), autocorrect -a/-A (corpus + rubocop spec mini corpus); fixtures with -a/-A under 13 configs: default, Layout/RedundantLineBreak InspectBlocks on/off/department disabled, LineLength Max 20/200/nil/disabled, IndentationStyle IndentationWidth, IndentationWidth Width, cop IndentationWidth, cop disabled, TargetRubyVersion 2.6/3.3/3.4; shapes: heredocs (before do, in body, receiver, x-heredoc, trailing code/comment after end, preceding argument), numblock/itblock, csend, ::Const, super/zsuper, lambdas, block params/locals, rescue/ensure bodies, dstr/xstr/%w/dsym/regexp, string continuations, tab indentation, directives, CRLF, binary/latin-1/invalid UTF-8; single_line? is do/end on one line (a chained block spanning lines counts)",
 };
 
 pub struct SingleLineDoEndBlock;

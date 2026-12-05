@@ -94,7 +94,7 @@ impl super::NativeCop for DuplicateMethods {
             active_support,
             delegating,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }
@@ -171,8 +171,10 @@ struct Walker<'pr, 'a> {
     offenses: Vec<Offense>,
 }
 
+/// A name's bytes as text: [`crate::rstring::spell`]ed, so distinct
+/// names stay distinct and the message can quote the bytes exactly.
 fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+    crate::rstring::spell(b)
 }
 
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -244,7 +246,14 @@ fn qualified_name(enclosing: Option<&str>, namespace: Option<&Ns<'_>>, mod_name:
 pub fn humanize_scope(scope: &str) -> String {
     let s = scope.as_bytes();
     let mut out: Option<String> = None;
-    'start: for p in 0..=s.len() {
+    // Both alternatives need a literal `#<Class:`, so most scopes (plain
+    // class and module names) skip the quadratic search below.
+    let start = if scope.contains("#<Class:") {
+        0
+    } else {
+        s.len() + 1
+    };
+    'start: for p in start..=s.len() {
         if !scope.is_char_boundary(p) {
             continue;
         }
@@ -257,11 +266,12 @@ pub fn humanize_scope(scope: &str) -> String {
         for e in (p..=line_end).rev() {
             let name = &s[p..e];
             let rest = &s[e..];
-            let mut want = b"::#<Class:".to_vec();
-            want.extend_from_slice(name);
-            want.push(b'>');
-            if rest.starts_with(&want) {
-                let end = e + want.len();
+            let matched = rest
+                .strip_prefix(b"::#<Class:")
+                .and_then(|r| r.strip_prefix(name))
+                .is_some_and(|r| r.first() == Some(&b'>'));
+            if matched {
+                let end = e + 10 + name.len() + 1;
                 out = Some(format!("{}{}.{}", &scope[..p], &scope[p..e], &scope[end..]));
                 break 'start;
             }
@@ -738,21 +748,20 @@ impl<'pr> Walker<'pr, '_> {
                 if !self.reported.insert(at) {
                     return;
                 }
+                // The names' bytes, as upstream's `format` quotes them.
+                let method = self.src.quote_bytes(&crate::rstring::unspell(&method_name));
                 let message = format!(
-                    "Method `{method_name}` is defined at both {}:{} and {}:{}.",
+                    "Method `{}` is defined at both {}:{} and {}:{}.",
+                    method.text,
                     self.path,
                     self.line(first),
                     self.path,
                     self.line(start)
                 );
-                self.offenses.push(offense(
-                    COP_NAME,
-                    Severity::Warning,
-                    message,
-                    at.0,
-                    at.1,
-                    None,
-                ));
+                self.offenses.push(
+                    offense(COP_NAME, Severity::Warning, message, at.0, at.1, None)
+                        .with_message_state(method.state(crate::rstring::State::FORMATTED_BINARY)),
+                );
             }
         }
     }

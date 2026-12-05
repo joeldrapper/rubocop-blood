@@ -32,6 +32,7 @@ use super::util::{BlockKind, block_kind, is_global_const, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, ClassNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/StructInheritance";
@@ -39,9 +40,14 @@ const MSG: &str =
     "Don't extend an instance initialized by `Struct.new`. Use a block to customize the struct.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StructInheritance),
-    notes: "0 diffs (offenses + edits): spec corpus, real-world corpus",
+    notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), \
+            fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.3/3.4 (_1/it \
+            blocks), csend, ::Struct, Struct::new, brace/do/empty/one-line bodies, constant \
+            definitions (casgn, op-asgn, masgn, rescue/for targets, nested class/module), \
+            unparenthesized args (splat, kwargs, &blk, heredoc, xstr, dstr, %-literals), \
+            directives, CRLF, no final newline, ISO-8859-1 and Shift_JIS sources",
 };
 
 pub struct StructInheritance;
@@ -69,7 +75,7 @@ impl super::NativeCop for StructInheritance {
         let truthy = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             safe: truthy("Safe") && truthy("SafeAutoCorrect"),
         }))
     }
@@ -81,7 +87,7 @@ impl super::NativeCop for StructInheritance {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(&file.source.raw, &file.parse.node(), self);
+        let mut offenses = check(file.source, &file.parse.node(), self);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -89,9 +95,10 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-fn check(src: &[u8], root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
+fn check(source: &SourceFile, root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
     let mut v = Visitor {
-        src,
+        src: &source.raw,
+        source,
         cfg,
         offenses: vec![],
     };
@@ -101,6 +108,7 @@ fn check(src: &[u8], root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
 
 struct Visitor<'a> {
     src: &'a [u8],
+    source: &'a SourceFile,
     cfg: &'a Cfg,
     offenses: Vec<Offense>,
 }
@@ -199,15 +207,16 @@ impl Visitor<'_> {
                 c.remove(b, e).ok()?;
             }
         } else if let Some(args) = unparenthesized_args(call) {
-            let sources: Vec<&[u8]> = args
-                .iter()
-                .map(|a| {
-                    let l = a.location();
-                    &src[l.start() as usize..l.end() as usize]
-                })
-                .collect();
+            // `source` of each argument: re-encoded to UTF-8, CRLF as LF.
             let mut text = b"(".to_vec();
-            text.extend_from_slice(&sources.join(&b", "[..]));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    text.extend_from_slice(b", ");
+                }
+                let l = a.location();
+                self.source
+                    .buffer_bytes(l.start() as usize, l.end() as usize, &mut text);
+            }
             text.extend_from_slice(b") do");
             let selector_end = call.message_loc()?.end() as usize;
             let (_, send_end) = send_range(call);
@@ -339,7 +348,8 @@ mod tests {
             itblock: ruby >= 3.4,
             safe: false,
         };
-        check(src.as_bytes(), &result.node(), &cfg)
+        let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        check(&source, &result.node(), &cfg)
             .into_iter()
             .map(|o| {
                 let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());

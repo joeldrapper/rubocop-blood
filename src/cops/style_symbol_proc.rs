@@ -97,7 +97,7 @@ impl super::NativeCop for SymbolProc {
                 .all_cops("ActiveSupportExtensionsEnabled")
                 .is_some_and(Value::truthy),
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 
@@ -341,7 +341,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         }
         let dispatch_text = match &b.dispatch {
             Dispatch::Call(c) => name_text(self.file.source, dispatch_name, c.message_loc()),
-            _ => String::from_utf8_lossy(dispatch_name).into_owned(),
+            _ => self.file.source.quote_bytes(dispatch_name).text,
         };
         if self.cfg.allowed.allowed(&dispatch_text) {
             return;
@@ -447,7 +447,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             let idx = src.line_index();
             let original =
                 if idx.line_of(b.open.start() as usize) == idx.line_of(b.close.start() as usize) {
-                    format!("`{}`", src.text(b.range.0, b.range.1))
+                    format!("`{}`", src.exact_text(b.range.0, b.range.1))
                 } else {
                     "a lambda literal with a block".to_string()
                 };
@@ -455,17 +455,20 @@ impl<'pr> Walker<'_, '_, 'pr> {
         } else {
             format!("Pass `&:{method}` as an argument to `{block_method}` instead of a block.")
         };
-        let mut o = offense(COP_NAME, Severity::Convention, message, begin, end, None);
+        let message_state = src.formatted_state(&message);
+        let mut o = offense(COP_NAME, Severity::Convention, message, begin, end, None)
+            .with_message_state(message_state);
         o.correctable = true;
         if let Some(args) = b.dispatch.arguments() {
             if let Some(c) = self.autocorrect_with_args(b, &args, method) {
                 o.corrector = Some(c);
             }
         } else if lambda {
-            o.edits = vec![edit(b.range.0, b.range.1, format!("lambda(&:{method})"))];
+            let text = src.text_bytes(&format!("lambda(&:{method})"));
+            o.edits = vec![edit(b.range.0, b.range.1, text)];
         } else {
             let (s, e) = self.block_range_with_space(b);
-            o.edits = vec![edit(s, e, format!("(&:{method})"))];
+            o.edits = vec![edit(s, e, src.text_bytes(&format!("(&:{method})")))];
         }
         self.offenses.push(o);
     }
@@ -488,7 +491,8 @@ impl<'pr> Walker<'_, '_, 'pr> {
             replacement.insert(0, ',');
         }
         let mut c = Corrector::new(raw.len());
-        c.insert_after(s, e, replacement.into_bytes()).ok()?;
+        c.insert_after(s, e, self.file.source.text_bytes(&replacement))
+            .ok()?;
         let (rs, re) = self.block_range_with_space(b);
         c.remove(rs, re).ok()?;
         Some(c)
@@ -518,13 +522,13 @@ impl<'pr> Walker<'_, '_, 'pr> {
 
 /// A method name as upstream's `Symbol#to_s` gives it in a message (UTF-8):
 /// the selector's text when it spells the name (decoded from the source's
-/// encoding), otherwise the name itself (operators such as `-@`).
+/// encoding; a binary source's bytes spelled, see
+/// `SourceFile::exact_text`), otherwise the name itself (operators such
+/// as `-@`).
 fn name_text(src: &crate::source::SourceFile, name: &[u8], loc: Option<Location<'_>>) -> String {
     match loc {
-        Some(l) if l.as_slice() == name => {
-            src.text(l.start() as usize, l.end() as usize).into_owned()
-        }
-        _ => String::from_utf8_lossy(name).into_owned(),
+        Some(l) if l.as_slice() == name => src.exact_text(l.start() as usize, l.end() as usize),
+        _ => src.quote_bytes(name).text,
     }
 }
 
@@ -537,11 +541,11 @@ fn proc_node(c: &ruby_prism::CallNode<'_>) -> bool {
             .is_some_and(|r| is_global_const(&r, &[b"Proc"]))
 }
 
-fn edit(begin: usize, end: usize, text: String) -> Edit {
+fn edit(begin: usize, end: usize, replacement: Vec<u8>) -> Edit {
     Edit {
         begin,
         end,
-        replacement: text.into_bytes(),
+        replacement,
         replacement_json: None,
     }
 }

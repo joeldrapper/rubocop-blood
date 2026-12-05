@@ -27,9 +27,13 @@
 //! * the `send` is a `CallNode` named `[]`; the inner `send` of an
 //!   op-assignment (`a[1..-1] += 1`, `||=`, `&&=`) is an
 //!   `Index{Operator,Or,And}WriteNode`, whose selector is `[`..`]`;
-//! * `(int n)` is an `IntegerNode` (`-1`, `+0`, `-0b1`, `-01`): a sign
-//!   followed by whitespace (`- 1`) is a `send` of `-@` in Parser in these
-//!   positions, as it is a call in Prism;
+//! * `(int n)` is an `IntegerNode` (`-1`, `+0`, `-0b1`, `-01`). A sign,
+//!   whitespace, then an unsigned integer (`- 1`, `+ 0`) is a `-@`/`+@`
+//!   `CallNode` in Prism; the Parser gem (`parser_whitequark`, the engine
+//!   below Ruby 3.3) lexes it as one `(int -1)`/`(int 0)` spanning `- 1`,
+//!   while Prism's translation (Ruby 3.3+) keeps the `send`, so
+//!   `a[1..- 1]` is an offense only on the Parser engine
+//!   (`util::signed_numeric`); `- -1` stays a `send` on both;
 //! * a range is a `RangeNode` (`is_exclude_end` for `erange`), never a
 //!   flip-flop inside a call's arguments.
 //!
@@ -44,9 +48,9 @@ pub const COP_NAME: &str = "Style/SlicingWithRange";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SlicingWithRange),
-    notes: "0 diffs (offenses, -a, -A) on the spec corpus and 5 real-world trees (src/default), plus scratch inputs (Ruby 2.5/2.6/3.3, CRLF, op-assign, method form with `.`/`&.`/`::`, blocks); `nil` in the patterns is a `nil` literal, `- 1` is not `(int -1)`",
+    notes: "0 diffs vs 1.92.3: spec corpus (16 offenses), 5 repos src+default (308), TargetRubyVersion 2.5/2.6/3.3/3.4 and 3.4 with parser_whitequark on the default repos, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A (rails, mastodon, discourse) and -A on the spec corpus; `- 1` is `(int -1)` on the Parser engine only",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -56,6 +60,8 @@ pub struct SlicingWithRange;
 pub struct Config {
     /// `target_ruby_version >= 2.7`: beginless ranges are suggested.
     pub ruby27: bool,
+    /// The Parser gem's AST (`parser_whitequark`): `- 1` is `(int -1)`.
+    pub whitequark: bool,
 }
 
 impl super::NativeCop for SlicingWithRange {
@@ -72,6 +78,7 @@ impl super::NativeCop for SlicingWithRange {
         // by the runner.
         Ok(Box::new(Config {
             ruby27: config.target_ruby_version() >= 2.7,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -201,19 +208,30 @@ enum Side {
     Other,
 }
 
-/// Classifies a range side.
-fn side(node: Option<Node<'_>>) -> Side {
+/// Classifies a range side; `whitequark` folds `- 1` into `(int -1)`.
+fn side(node: Option<Node<'_>>, whitequark: bool) -> Side {
     let Some(node) = node else {
         return Side::Absent;
     };
     if node.as_nil_node().is_some() {
         return Side::NilLit;
     }
-    let Some(int) = node.as_integer_node() else {
-        return Side::Other;
+    let (int, negate) = match node.as_integer_node() {
+        Some(int) => (int, false),
+        None => {
+            let folded = node.as_call_node().filter(|_| whitequark).and_then(|call| {
+                let int = util::signed_numeric(&call)?.as_integer_node()?;
+                Some((int, call.name().as_slice() == b"-@"))
+            });
+            let Some(folded) = folded else {
+                return Side::Other;
+            };
+            folded
+        }
     };
     let value = int.value();
     let (neg, digits) = value.to_u32_digits();
+    let neg = neg != negate;
     let len = digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
     match (&digits[..len], neg) {
         ([], _) => Side::Zero,
@@ -308,7 +326,8 @@ impl Checker<'_> {
     /// `offense_message_with_removal_range`'s choice of pattern.
     fn kind(&self, range: &RangeNode<'_>) -> Option<Kind> {
         let excl = range.is_exclude_end();
-        let (b, e) = (side(range.left()), side(range.right()));
+        let wq = self.cfg.whitequark;
+        let (b, e) = (side(range.left(), wq), side(range.right(), wq));
         let till_end = if excl {
             side_is_nil(e)
         } else {
@@ -342,11 +361,11 @@ mod tests {
     use super::*;
 
     /// (offense source, message, corrected source) for each offense.
-    fn run(src: &str, ruby27: bool) -> Vec<(String, String, String)> {
+    fn run(src: &str, ruby27: bool, whitequark: bool) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), &Config { ruby27 });
+        let mut offs = check(&file, &result.node(), &Config { ruby27, whitequark });
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
@@ -364,7 +383,7 @@ mod tests {
     }
 
     fn one(src: &str) -> (String, String, String) {
-        let mut v = run(src, true);
+        let mut v = run(src, true, false);
         assert_eq!(v.len(), 1, "{src}");
         v.pop().unwrap()
     }
@@ -393,7 +412,7 @@ mod tests {
         assert_eq!(one("ary[nil..3] &&= 1").2, "ary[..3] &&= 1");
         assert_eq!(one("ary[0x0..-0b1]").1, "Remove the useless `[0x0..-0b1]`.");
         assert_eq!(one("ary[- 0..-1]").1, "Prefer `[- 0..]` over `[- 0..-1]`.");
-        assert_eq!(run("b = a[0..-1][1..-1]", true).len(), 2);
+        assert_eq!(run("b = a[0..-1][1..-1]", true, false).len(), 2);
     }
 
     #[test]
@@ -417,9 +436,29 @@ mod tests {
             "a[0..42]",
             "a[0..-1.0]",
         ] {
-            assert!(run(src, true).is_empty(), "{src}");
+            assert!(run(src, true, false).is_empty(), "{src}");
         }
-        assert!(run("a[nil..42]", false).is_empty());
-        assert_eq!(run("a[1..-1]", false).len(), 1);
+        assert!(run("a[nil..42]", false, false).is_empty());
+        assert_eq!(run("a[1..-1]", false, false).len(), 1);
+    }
+
+    #[test]
+    fn parser_engine_folds_spaced_signs() {
+        let wq = |src: &str| run(src, true, true);
+        assert_eq!(wq("a[1..- 1]")[0].1, "Prefer `[1..]` over `[1..- 1]`.");
+        assert_eq!(wq("a[1..- 1]")[0].2, "a[1..]");
+        assert_eq!(wq("a[- 0..-1]")[0].1, "Remove the useless `[- 0..-1]`.");
+        assert_eq!(wq("a[+ 0..- 0x1]")[0].2, "a");
+        for src in [
+            "a[1..- -1]",
+            "a[- +0..-1]",
+            "a[1..-(1)]",
+            "a[1..- 1.0]",
+            "a[0..- 2]",
+        ] {
+            let v = wq(src);
+            assert!(v.is_empty() || !v[0].1.contains("useless"), "{src}");
+        }
+        assert!(wq("a[1..- -1]").is_empty());
     }
 }

@@ -12,6 +12,12 @@
 //! be neither of those nor a hash without braces, a splat, a block pass or
 //! a forwarded `...`/`*`/`**`.
 //!
+//! parser_whitequark (the default below Ruby 3.3) lexes a sign, whitespace
+//! and an unsigned numeric literal as one literal: `- 1 + x` is
+//! `(send (int -1) :+ ...)` there, an offense, while Prism (and
+//! parser_prism) reads `-@(1)`, a `send`, and so no offense. `- 1.abs`
+//! stays a `send` in both. See [`super::util::signed_numeric`].
+//!
 //! A send with an already offended `send` ancestor is skipped; upstream
 //! walks the tree parent first, so this is "inside the receiver or the
 //! arguments of an offended call". A literal block is not part of its
@@ -21,6 +27,7 @@
 //! quotes the first argument's source; the correction is
 //! `corrector.swap(lhs, rhs)`, with the buffer's text (UTF-8, CRLF as LF).
 
+use super::util::signed_numeric;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
@@ -28,8 +35,12 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/YodaExpression";
 pub const COP: super::Cop = super::Cop {
     native: Some(&YodaExpression),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 repos (src + default), SupportedOperators variants \
+            (['+'], ['*','&','|'], [], '^', nil, ['-','/','+',':*']), Enabled: true at Ruby 2.7 \
+            and 3.4, edge files (parser_whitequark `- 1`/`+ 1`/rationals/imaginaries vs Prism, \
+            forwarded args, blocks, nested offenses, __ENCODING__/__LINE__) at Ruby 2.7/3.2/3.3/3.4, \
+            ISO-8859-1/Shift_JIS LF/CRLF; autocorrect -a/-A on rails/mastodon/discourse, specs -A",
 };
 
 /// `RESTRICT_ON_SEND`.
@@ -92,6 +103,7 @@ impl super::ConfiguredCop for Configured {
         let mut v = Checker {
             source: file.source,
             operators: &self.operators,
+            whitequark: file.config.parser_engine() == "parser_whitequark",
             offended_depth: 0,
             offenses: vec![],
         };
@@ -106,13 +118,24 @@ impl super::ConfiguredCop for Configured {
 struct Checker<'a> {
     source: &'a crate::source::SourceFile,
     operators: &'a [Vec<u8>],
+    /// `- 1` is Parser's `(int -1)` (parser_whitequark, below Ruby 3.3).
+    whitequark: bool,
     /// How many offended sends the current node is inside of.
     offended_depth: usize,
     offenses: Vec<Offense>,
 }
 
-/// `node.type?(:numeric, :const)`.
-fn constant_portion(node: &Node<'_>) -> bool {
+/// `node.type?(:numeric, :const)`. Under parser_whitequark, a sign,
+/// whitespace and an unsigned numeric literal (`- 1`, Prism's `-@` call) is
+/// one numeric literal.
+fn constant_portion(node: &Node<'_>, whitequark: bool) -> bool {
+    if whitequark
+        && node
+            .as_call_node()
+            .is_some_and(|c| signed_numeric(&c).is_some())
+    {
+        return true;
+    }
     matches!(
         node,
         Node::IntegerNode { .. }
@@ -165,7 +188,10 @@ impl Checker<'_> {
         let Some(lhs) = call.receiver() else {
             return false;
         };
-        if !(constant_portion(&lhs) && !constant_portion(&rhs) && operand(&rhs)) {
+        if !(constant_portion(&lhs, self.whitequark)
+            && !constant_portion(&rhs, self.whitequark)
+            && operand(&rhs))
+        {
             return false;
         }
         if self.offended_depth > 0 {
@@ -262,6 +288,17 @@ mod tests {
         let stmts = r.node().as_program_node().unwrap().statements();
         let call = stmts.body().iter().next().unwrap();
         let recv = call.as_call_node().unwrap().receiver().unwrap();
-        assert!(constant_portion(&recv));
+        assert!(constant_portion(&recv, false));
+    }
+
+    #[test]
+    fn style_yoda_expression_whitequark_signed_literal() {
+        // `- 1` is `(int -1)` under parser_whitequark, a `send` otherwise.
+        let r = ruby_prism::parse(b"- 1 + x");
+        let stmts = r.node().as_program_node().unwrap().statements();
+        let call = stmts.body().iter().next().unwrap();
+        let recv = call.as_call_node().unwrap().receiver().unwrap();
+        assert!(constant_portion(&recv, true));
+        assert!(!constant_portion(&recv, false));
     }
 }

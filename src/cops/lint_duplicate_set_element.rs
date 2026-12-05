@@ -79,7 +79,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         use std::os::unix::ffi::OsStrExt;
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        let it_lvar = file.config.target_ruby_version() >= 3.4;
+        let it_lvar = file.config.it_block();
         let enc = file.source.encoding();
         let mut w = Walker {
             eq: ParserEq {
@@ -87,6 +87,8 @@ impl super::ConfiguredCop for Cfg {
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: whitequark,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             it_lvar,

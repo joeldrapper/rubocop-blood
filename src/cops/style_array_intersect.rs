@@ -92,7 +92,7 @@ impl super::NativeCop for ArrayIntersect {
             active_support: config
                 .all_cops("ActiveSupportExtensionsEnabled")
                 .is_some_and(Value::truthy),
-            itblock: config.target_ruby_version() >= 3.4,
+            itblock: config.it_block(),
             fold_signed: config.parser_engine() == "parser_whitequark",
         }))
     }

@@ -50,9 +50,19 @@ use super::style_redundant_self_assignment::parser_eq;
 use super::util::operator_method;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SafeNavigation),
-    notes: "0 diffs: spec corpus (10 configs), --only corpus src+default, stress configs (Convert/MaxChainLength/AllowedMethods/IgnoredMethods, Lint/SafeNavigationChain off, Ruby 2.6/3.3/3.4), adversarial + fuzzed `and` nests, CRLF, Latin-1, multibyte; -a/-A corrections identical by hand. Quirks: mixed `and` clause lists, root-wide ancestor walks, comment moves. Not reproduced: Ruby sort_by tie order (input order kept).",
+    notes: "0 diffs: spec corpus (10 configs, plus -a/-A), full corpus src+default and --only, \
+            difftest --only -a/-A on the corpus; copdiff variants on the corpus \
+            (ConvertCodeThatCanStartToReturnNil true, AllowedMethods [] and extended, \
+            MaxChainLength 0/1/5, Convert+Max 3+Lint/SafeNavigationChain off, Ruby 3.4); \
+            adversarial fixtures (JSON edits and -a/-A output) at Ruby 2.2/2.7/3.4 and every \
+            option variant at both 2.7 (Parser) and 3.4 (Prism):`&&`/`and`/ternary/if/unless/!nil?/!= nil forms, comments \
+            between operands, existing `&.`, setters and op-assigns, `[]`, negations, \
+            block/numblock/itblock, heredoc args, `in` guards, nested `and`s, CRLF, \
+            ISO-8859-1, Shift_JIS, invalid UTF-8. Quirks: mixed `and` clause lists, root-wide \
+            ancestor walks, comment moves. Not reproduced: Ruby sort_by tie order (input \
+            order kept).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -97,7 +107,7 @@ impl super::NativeCop for SafeNavigation {
             nil_methods,
             chain_cop: config.cop_enabled_in_config("Lint/SafeNavigationChain"),
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
             engine: parser_eq::Engine::from_config(config),
         }))
     }

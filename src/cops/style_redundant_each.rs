@@ -39,9 +39,9 @@ use ruby_prism::{
 pub const COP_NAME: &str = "Style/RedundantEach";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantEach),
-    notes: "0 diffs: spec corpus, real repos; -a/-A autocorrect. No options.",
+    notes: "0 diffs: copdiff/difftest spec suite + real repos, -a/-A (repos + minicorpus); no options; edge file (&., numblock/itblock, heredoc, CRLF, multibyte, op-asgn/masgn, dot-less each NoMethodError) at 2.7/3.3/3.4, prism vs whitequark, Enabled-only config.",
 };
 
 pub struct RedundantEach;
@@ -78,6 +78,8 @@ impl super::ConfiguredCop for Cfg {
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: false,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             stack: vec![],

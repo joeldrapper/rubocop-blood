@@ -30,7 +30,9 @@
 //! * `(...)` as the `unpack` receiver requires one: a receiverless
 //!   `unpack(y).first` does not match.
 //! * `(int 0)`: a Prism `IntegerNode` with value 0 (`-0`, `0x0` and `00` are
-//!   `(int 0)` in Parser too).
+//!   `(int 0)` in Parser too). Under parser_whitequark a spaced sign folds
+//!   into the literal (`[+ 0]`, `.at(- 0)` hold `(int 0)`), where Prism
+//!   has a `-@`/`+@` CallNode (`util::signed_numeric`).
 //! * The lhs of `x.unpack(y).first ||= 1`, `&&=` and `+=` (Prism's
 //!   `Call{Or,And,Operator}WriteNode`) and of `x.unpack(y)[0] ||= 1`
 //!   (`Index*WriteNode`) is a plain `send` inside Parser's
@@ -66,11 +68,13 @@ impl super::NativeCop for UnpackFirst {
     fn configure(
         &self,
         _cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // No options of its own; `Severity` and `AutoCorrect` are applied by
         // the runner.
-        Ok(Box::new(Configured))
+        Ok(Box::new(Configured {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -78,18 +82,22 @@ impl super::NativeCop for UnpackFirst {
     }
 }
 
-struct Configured;
+struct Configured {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
+}
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, &file.parse.node(), self.whitequark)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
+        whitequark,
         offenses: vec![],
     };
     v.visit(root);
@@ -98,6 +106,7 @@ pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
 
 struct Checker<'a> {
     source: &'a SourceFile,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -113,9 +122,16 @@ fn parser_args<'pr>(
     args
 }
 
-/// `(int 0)`.
-fn is_int_zero(node: &Node<'_>) -> bool {
-    node.as_integer_node()
+/// `(int 0)`; `whitequark` folds a spaced sign into the literal.
+fn is_int_zero(node: &Node<'_>, whitequark: bool) -> bool {
+    let folded = node
+        .as_call_node()
+        .filter(|_| whitequark)
+        .and_then(|sign| super::util::signed_numeric(&sign));
+    folded
+        .as_ref()
+        .unwrap_or(node)
+        .as_integer_node()
         .is_some_and(|n| n.value().to_u32_digits().1.iter().all(|&d| d == 0))
 }
 
@@ -191,7 +207,7 @@ impl Checker<'_> {
     fn on_send(&mut self, receiver: Option<Node<'_>>, name: &[u8], args: &[Node<'_>], end: usize) {
         let first_element = match name {
             b"first" => args.is_empty(),
-            b"[]" | b"slice" | b"at" => args.len() == 1 && is_int_zero(&args[0]),
+            b"[]" | b"slice" | b"at" => args.len() == 1 && is_int_zero(&args[0], self.whitequark),
             _ => false,
         };
         if !first_element {
@@ -254,10 +270,14 @@ mod tests {
 
     /// (offense source, message, corrected source) for each offense.
     fn run(src: &str) -> Vec<(String, String, String)> {
+        run_engine(src, false)
+    }
+
+    fn run_engine(src: &str, whitequark: bool) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node());
+        let mut offs = check(&file, &result.node(), whitequark);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
@@ -274,6 +294,22 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        let got = run_engine("x.unpack('h*')[+ 0]", true);
+        assert_eq!(
+            got,
+            vec![(
+                "unpack('h*')[+ 0]".into(),
+                "Use `unpack1('h*')` instead of `unpack('h*')[+ 0]`.".into(),
+                "x.unpack1('h*')".into()
+            )]
+        );
+        assert_eq!(run_engine("x.unpack('h*').at(- 0)", true).len(), 1);
+        assert!(run("x.unpack('h*').at(- 0)").is_empty());
+        assert!(run_engine("x.unpack('h*').at(- -0)", true).is_empty());
     }
 
     #[test]

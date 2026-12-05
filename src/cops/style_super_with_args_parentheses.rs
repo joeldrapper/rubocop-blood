@@ -25,8 +25,8 @@ const MSG: &str = "Use parentheses for `super` with arguments.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SuperWithArgsParentheses),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff (96 offenses), difftest repos+specs, -a/-A autocorrect (repos+minicorpus); no options; edge file (`super (x)`, `&blk`-only, do/brace blocks, numblock/itblock, heredoc, CRLF, multibyte, `\\` continuation, `super(...)`) at 2.7/3.4/parser_prism.",
 };
 
 pub struct SuperWithArgsParentheses;

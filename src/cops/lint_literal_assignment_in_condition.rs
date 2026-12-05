@@ -38,6 +38,7 @@
 use super::util::{ParserEq, offense, parser_args, parser_sexp, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{
     BlockNode, CallNode, DefNode, InNode, LambdaNode, Location, Node, SuperNode, UnlessNode,
     UntilNode, Visit, WhileNode,
@@ -84,6 +85,8 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
@@ -123,19 +126,16 @@ impl Walker<'_, '_> {
             return;
         }
         let r = rhs.location();
-        let literal = self.file.source.text(r.start() as usize, r.end() as usize);
+        let literal = self.file.source.quote(r.start() as usize, r.end() as usize);
         let message = format!(
-            "Don't use literal assignment `= {literal}` in conditional, \
-             should be `==` or non-literal operand."
+            "Don't use literal assignment `= {}` in conditional, \
+             should be `==` or non-literal operand.",
+            literal.text
         );
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            begin,
-            end,
-            None,
-        ));
+        self.offenses.push(
+            offense(COP_NAME, Severity::Warning, message, begin, end, None)
+                .with_message_state(literal.state(State::FORMATTED_BINARY)),
+        );
     }
 
     fn all_literals(&self, node: &Node<'_>) -> bool {
