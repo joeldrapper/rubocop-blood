@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 148 | 227 | 394 |
+| true | 19 | 0 | 147 | 228 | 394 |
 | pending | 24 | 0 | 62 | 77 | 163 |
 | false | 8 | 0 | 16 | 32 | 56 |
 
@@ -299,7 +299,7 @@ Default-enabled first, then by cost.
 | Style/MultipleComparison | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, corpus (src/default), AllowMethodComparison false, ComparisonsThreshold 3; autocorrect a/A native. |
 | Style/UnlessElse | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, real-world corpus, -a/-A; `;` after the condition is Parser's `loc.begin` |
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | verified | 0 diffs: specs, 5 repos (own/default), LeadingUnderscores required/optional, edge files (Ruby 2.6/2.7/3.4, all styles, invalid style); -a/-A on rails/mastodon/discourse and specs -A with native autocorrect |
-| Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
+| Style/StructInheritance | true | unsafe | 67 | 0.01% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.3/3.4 (_1/it blocks), csend, ::Struct, Struct::new, brace/do/empty/one-line bodies, constant definitions (casgn, op-asgn, masgn, rescue/for targets, nested class/module), unparenthesized args (splat, kwargs, &blk, heredoc, xstr, dstr, %-literals), directives, CRLF, no final newline, ISO-8859-1 and Shift_JIS sources |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
 | Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite; `__FILE__` (a Parser `str` of the file path) and escaped extensions (`"a.r\u0062"`) are reported on the last three characters before the node's end, as upstream does |
 | Lint/EmptyFile | true |  | 64 | 0.01% | verified | Verified 0 diffs: spec corpus, 5 src + 5 default repos, AllowComments: false on the 5 default repos, 28 edge files (empty, blank, BOM, CRLF, lone CR, NUL, VT/FF, multibyte, NBSP, =begin, __END__ variants, invalid UTF-8) under both AllowComments values. No corrector upstream. |
