@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 26 | 0 | 187 | 181 | 394 |
+| true | 26 | 0 | 185 | 183 | 394 |
 | pending | 27 | 0 | 65 | 71 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -70,7 +70,7 @@ Default-enabled first, then by cost.
 | Lint/SelfAssignment | true |  | 2412 | 0.45% | verified | 0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
-| Style/HashSyntax | true | safe | 2348 | 0.44% | ported | all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge |
+| Style/HashSyntax | true | safe | 2348 | 0.44% | verified | all EnforcedStyle/EnforcedShorthandSyntax values native (an EnforcedStyle outside SupportedStyles goes to the bridge); 0 diffs: spec corpus + default/src copdiff, repos, full spec suite, 96 option configs (4 styles x 5 shorthand, symbol-value/non-alnum flags, Ruby 2.7/3.0/3.1/3.4, Prism engine) on CRLF/Shift_JIS/binary/heredoc/&./numblock/itblock edge files; autocorrect native (-a/-A on repos, mini spec corpus, edge files) |
 | Metrics/MethodLength | true |  | 2336 | 0.43% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). define_method(nil/true/false, or a number with AllowedPatterns) reproduces the upstream cop error. |
 | Lint/ParenthesesAsGroupedExpression | true | safe | 2321 | 0.43% | ported | semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop |
 | Layout/AssignmentIndentation | true | safe | 2278 | 0.42% | ported | 0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses); edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars, Ruby 3.4) match |
@@ -118,7 +118,7 @@ Default-enabled first, then by cost.
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/BarePercentLiterals | true | safe | 1195 | 0.22% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
 | Lint/RedundantCopDisableDirective | true | safe | 1176 | 0.22% | bridge |  |
-| Style/GuardClause | true | safe | 1165 | 0.22% | ported | 0 diffs: spec corpus (7 configs), 9 real-world runs, scratch configs (MinBodyLength, AllowConsecutiveConditionals with Parser `==` siblings, Layout/LineLength Max/disabled, Safe/SafeAutoCorrect, Ruby 2.7-3.4, CRLF, multibyte, heredocs); corrector `ClobberingError`s reproduced as cop errors |
+| Style/GuardClause | true | safe | 1165 | 0.22% | verified | Verified 2026-12-05: 0 diffs on spec corpus (7 configs), default/* + src/* (3411 offenses), repo + spec-suite difftests, -a/-A on repos and mini corpus, scratch stress (MinBodyLength 1/2/3/5/nil, 0/-1/'2' raise via bridge, AllowConsecutiveConditionals, Layout/LineLength Max 20/40/80/nil/disabled, Ruby 2.7/3.4, Prism, CRLF, Shift_JIS, heredocs, comments); corrector `ClobberingError`s reproduced as cop errors |
 | Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | ported | 0 diffs: spec corpus, corpus (own/default config); the re-parse 
             emulates Parser below Ruby 3.3 on Prism |
 | Metrics/ParameterLists | true |  | 1121 | 0.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max/MaxOptionalParameters 0 stress (CountKeywordArgs true/false, Ruby 2.7, 3.4) |
