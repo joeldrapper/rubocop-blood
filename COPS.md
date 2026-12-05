@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 43 | 0 | 185 | 166 | 394 |
-| pending | 62 | 0 | 51 | 50 | 163 |
+| pending | 60 | 0 | 53 | 50 | 163 |
 | false | 13 | 0 | 20 | 23 | 56 |
 
 ## All cops
@@ -617,8 +617,8 @@ Default-enabled first, then by cost.
             on specs + rails/mastodon/sinatra (also with the option) and the edge files |
 | Lint/ArgumentMismatch | pending |  | 0 | 0.00% | bridge |  |
 | Lint/ArrayLiteralInRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/ConstantOverwrittenInRescue | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/ConstantReassignment | pending |  | 0 | 0.00% | bridge |  |
+| Lint/ConstantOverwrittenInRescue | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config and --only) |
+| Lint/ConstantReassignment | pending |  | 0 | 0.00% | ported | Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge |
 | Lint/DataDefineOverride | pending |  | 0 | 0.00% | bridge |  |
 | Lint/DeprecatedConstants | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/DeprecatedReference | pending |  | 0 | 0.00% | bridge |  |
