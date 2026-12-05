@@ -80,6 +80,13 @@ fn targets_exception(node: &Node<'_>) -> bool {
     if let Some(p) = node.as_constant_path_node() {
         return p.parent().is_none() && p.name().is_some_and(|n| n.as_slice() == b"Exception");
     }
+    // `const_name` also names a `casgn`: `rescue Exception = x`, `::Exception = x`.
+    if let Some(c) = node.as_constant_write_node() {
+        return c.name().as_slice() == b"Exception";
+    }
+    if let Some(w) = node.as_constant_path_write_node() {
+        return targets_exception(&w.target().as_node());
+    }
     false
 }
 
