@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 21 | 0 | 168 | 205 | 394 |
+| true | 21 | 0 | 167 | 206 | 394 |
 | pending | 26 | 0 | 62 | 75 | 163 |
 | false | 8 | 0 | 19 | 29 | 56 |
 
@@ -164,7 +164,7 @@ Default-enabled first, then by cost.
 | Naming/AsciiIdentifiers | true |  | 797 | 0.15% | verified | Token-based. 0 diffs: spec corpus, 5 repos (own and default config), 
             AsciiConstants: false. |
 | Layout/SpaceAfterColon | true | safe | 779 | 0.14% | verified | 0 diffs incl. -a/-A: spec corpus (2 offenses), edge cases (40: string/interpolated keys, kwargs, patterns, kwoptargs in defs/lambdas/blocks, ternaries, CRLF, BOM, Shift_JIS), 5 default repos, 2 config variants |
-| Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | ported | Upstream's stale class/block line state, structural node comparison and `NoMethodError`s reproduced. Not checked natively: a bare modifier used as a superclass or `class << private` expression. |
+| Layout/EmptyLinesAroundAccessModifier | true | safe | 766 | 0.14% | verified | 0 diffs: spec corpus, real repos (own and default config), EnforcedStyle only_before and Layout/EmptyLinesAroundBlockBody empty_lines / disabled variants, TargetRubyVersion 3.4, ISO-8859-1 and Shift_JIS fixtures (LF and CRLF), difftest -a/-A on repos and specs. Upstream's stale class/block line state, structural node comparison, one-character blank-line removal and `NoMethodError`s reproduced. |
 | Style/PercentQLiterals | true | safe | 754 | 0.14% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (both styles, escapes, interpolation, implicit concatenation, CRLF, Shift_JIS, binary, both parser engines, `#@1` before Ruby 2.7); an unknown EnforcedStyle goes to the bridge |
 | Style/MultilineBlockChain | true |  | 748 | 0.14% | verified | no options; zero diffs: spec corpus and full real-world corpus (default and 
             own configs); reproduces the walk into the send's arguments |
