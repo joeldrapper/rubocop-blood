@@ -28,9 +28,9 @@ pub const COP_NAME: &str = "Gemspec/AttributeAssignment";
 const MSG: &str = "Use consistent style for Gemspec attributes assignment.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AttributeAssignment),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures (masgn/op-assign targets, `_1`/`it` per target Ruby, literal keys); exports the `GemspecHelp` mixin as `gemspec_help`",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 (every Parser literal? key kind incl. dstr/xstr/dsym/%w/regexp/ranges/rational/imaginary/__FILE__/__ENCODING__/spaced `- 1`, keyword-hash and &blk index args, csend, masgn/for/rescue/splat targets, op-assign reads, comparison methods, disable directives, heredoc key/value, `_1`/`it` blocks and a local named `it`, first-gemspec-block variable only, non-matching block params, `|s,|`), custom Include, CRLF, magic-encoding and invalid UTF-8 (emacs output incl. errors), blank file; no autocorrect upstream; exports the `GemspecHelp` mixin as `gemspec_help`",
 };
 
 pub struct AttributeAssignment;
