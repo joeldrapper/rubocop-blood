@@ -31,8 +31,8 @@ use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    EmbeddedStatementsNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
-    Location, Node, NodeList, StringNode, SymbolNode, Visit,
+    ArrayNode, EmbeddedStatementsNode, InterpolatedMatchLastLineNode,
+    InterpolatedRegularExpressionNode, Location, Node, NodeList, StringNode, SymbolNode, Visit,
 };
 
 pub const COP_NAME: &str = "Lint/ArrayLiteralInRegexp";
@@ -121,7 +121,7 @@ impl Checker<'_, '_> {
         let values: Option<Vec<Vec<u8>>> = array
             .elements()
             .iter()
-            .map(|e| self.literal_value(&e))
+            .map(|e| self.literal_value(&e, &array))
             .collect();
         let Some(values) = values else {
             // `register_array_of_nonliteral_values`
@@ -175,12 +175,12 @@ impl Checker<'_, '_> {
     /// `value.to_s` of an element whose type is in `LITERAL_TYPES` (`value`
     /// for `str`/`sym`/`int`/`float`, the source for `true`/`false`/`nil`),
     /// `None` for any other element.
-    fn literal_value(&self, node: &Node<'_>) -> Option<Vec<u8>> {
+    fn literal_value(&self, node: &Node<'_>, array: &ArrayNode<'_>) -> Option<Vec<u8>> {
         match node {
             Node::StringNode { .. } => {
                 let s = node.as_string_node().unwrap();
                 self.string_is_str(&s)
-                    .then(|| self.value(s.unescaped(), &s.content_loc()))
+                    .then(|| self.value(node, s.unescaped(), array))
             }
             Node::SourceFileNode { .. } => {
                 Some(self.file.path.to_string_lossy().into_owned().into_bytes())
@@ -190,7 +190,7 @@ impl Checker<'_, '_> {
                 if !self.symbol_is_sym(&s) {
                     return None;
                 }
-                Some(self.value(s.unescaped(), &s.content_loc()))
+                Some(self.value(node, s.unescaped(), array))
             }
             Node::IntegerNode { .. } => {
                 let value = node.as_integer_node().unwrap().value();
@@ -251,19 +251,87 @@ impl Checker<'_, '_> {
         line_chunks(self.src, vb, ve, interpolating).len() == 1
     }
 
-    /// A `str`/`sym` value as upstream's Ruby string holds it: UTF-8 (the
-    /// decoded text in a transcoded source), raw bytes in a binary one.
-    fn value(&self, value: &[u8], content: &Location<'_>) -> Vec<u8> {
-        if let ValueEncoding::Transcoded(source) = self.enc
-            && !value.is_ascii()
-        {
-            let (cb, ce) = range(content);
-            if &self.src[cb..ce] == value {
-                return source.text(cb, ce).into_owned().into_bytes();
-            }
-            return String::from_utf8_lossy(value).into_owned().into_bytes();
+    /// A `str`/`sym` value as upstream's Ruby string holds it: Prism's
+    /// value, except in a transcoded source, where Parser lexes the source
+    /// re-encoded to UTF-8: literal characters arrive as UTF-8 while escapes
+    /// (`\xE9`, `\u00e9`, `\n`) keep the bytes they denote (a string with
+    /// an escaped non-ASCII byte is broken UTF-8). The literal's transcoded
+    /// source is parsed again to get that value.
+    fn value(&self, node: &Node<'_>, value: &[u8], array: &ArrayNode<'_>) -> Vec<u8> {
+        let ValueEncoding::Transcoded(source) = self.enc else {
+            return value.to_vec();
+        };
+        if value.is_ascii() {
+            return value.to_vec();
         }
-        value.to_vec()
+        self.transcoded_value(source, node, array)
+            .unwrap_or_else(|| String::from_utf8_lossy(value).into_owned().into_bytes())
+    }
+
+    /// The value of `node` (a `StringNode` or `SymbolNode` element of
+    /// `array`) parsed from its transcoded source: alone, inside its
+    /// `%w`/`%i` array's delimiters, or as a heredoc with its body.
+    fn transcoded_value(
+        &self,
+        source: &crate::source::SourceFile,
+        node: &Node<'_>,
+        array: &ArrayNode<'_>,
+    ) -> Option<Vec<u8>> {
+        let text = |loc: &Location<'_>| {
+            let (b, e) = range(loc);
+            source.text(b, e).into_owned()
+        };
+        let (opening, closing) = match node {
+            Node::StringNode { .. } => {
+                let s = node.as_string_node().unwrap();
+                (s.opening_loc(), s.closing_loc())
+            }
+            _ => {
+                let s = node.as_symbol_node().unwrap();
+                (s.opening_loc(), s.closing_loc())
+            }
+        };
+        let literal = match opening {
+            // A `%w`/`%W`/`%i`/`%I` element.
+            None => format!(
+                "{}{}{}",
+                text(&array.opening_loc()?),
+                text(&node.location()),
+                text(&array.closing_loc()?)
+            ),
+            Some(open) if open.as_slice().starts_with(b"<<") => {
+                let s = node.as_string_node()?;
+                format!(
+                    "{}\n{}{}",
+                    text(&open),
+                    text(&s.content_loc()),
+                    text(&closing?)
+                )
+            }
+            Some(_) => text(&node.location()),
+        };
+        let result = ruby_prism::parse(literal.as_bytes());
+        let mut body = result.node().as_program_node()?.statements().body().iter();
+        let first = body.next()?;
+        if body.next().is_some() {
+            return None;
+        }
+        let element = match first.as_array_node() {
+            Some(a) => {
+                let mut elements = a.elements().iter();
+                let e = elements.next()?;
+                if elements.next().is_some() {
+                    return None;
+                }
+                e
+            }
+            None => first,
+        };
+        if let Some(s) = element.as_string_node() {
+            Some(s.unescaped().to_vec())
+        } else {
+            element.as_symbol_node().map(|s| s.unescaped().to_vec())
+        }
     }
 
     /// `String#length`: characters, each invalid byte counting as one; bytes
