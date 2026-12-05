@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 12 | 0 | 84 | 298 | 394 |
+| true | 12 | 0 | 83 | 299 | 394 |
 | pending | 11 | 0 | 33 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
@@ -192,7 +192,7 @@ Default-enabled first, then by cost.
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
 | Style/MixinGrouping | true | safe | 352 | 0.07% | ported | 0 diffs (offenses) on the spec corpus and 10 corpus runs, plus grouped style on the 5 default corpus variants (1885 offenses), CRLF, adversarial inputs; 0 diffs with -a/-A on the spec corpus (both styles), the 10 corpus runs and grouped on the 5 default variants (603 files corrected); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream) |
-| Style/RegexpLiteral | true | safe | 347 | 0.06% | ported |  |
+| Style/RegexpLiteral | true | safe | 347 | 0.06% | verified | 0 diffs vs 1.92.3 (offenses, -a, -A) on the repo and spec corpora; all 3 styles x AllowInnerSlashes x %r delimiters {} () [] <> || !! //, omit_parentheses, Ruby 2.7/3.4, parser_prism, CRLF, multibyte, &., match_current_line, escaped delimiters on a 48-config edge file and 3 option sets on the real-world repos |
 | Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | verified | zero diffs: spec corpus, src+default repos, SafeForConstants/Safe/StringLiteralsFrozenByDefault/TargetRubyVersion 3.4 variants, magic-comment, `- 1` (2.7 vs 3.4) and ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A and specs -A |
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | verified | 0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A |
