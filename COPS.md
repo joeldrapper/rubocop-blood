@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 61 | 0 | 190 | 143 | 394 |
-| pending | 117 | 0 | 28 | 18 | 163 |
-| false | 30 | 0 | 14 | 12 | 56 |
+| pending | 115 | 0 | 28 | 20 | 163 |
+| false | 29 | 0 | 14 | 13 | 56 |
 
 ## All cops
 
@@ -546,10 +546,10 @@ Default-enabled first, then by cost.
 | Gemspec/DeprecatedAttributeAssignment | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives |
 | Gemspec/DevelopmentDependencies | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures for all styles and AllowedGems shapes |
 | Gemspec/RequireMFA | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives |
-| Layout/EmptyLinesAfterModuleInclusion | pending | safe | 0 | 0.00% | bridge |  |
+| Layout/EmptyLinesAfterModuleInclusion | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 41 edge-case files (83; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's `NoMethodError`s) |
 | Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | ported | Checks the juxtaposed-literal `dstr`s (Prism `InterpolatedStringNode` parts as Parser's children). Keeps upstream's CRLF position drift and its `NoMethodError` when the other line does not match. |
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
-| Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | bridge |  |
+| Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g08, 31 offenses), 5 default repos (479), aligned/indented x IndentationWidth 4/Width 3/tabs on 3 repos (~2.5k), edge cases (parents, numblock/itblock, CRLF, BOM, tabs, heredocs, multibyte) |
 | Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) and numbered-param shapes on Ruby 2.7/3.0/3.1/3.3/3.4 |
 | Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | bridge |  |
 | Lint/AmbiguousOperatorPrecedence | pending | safe | 0 | 0.00% | bridge |  |
@@ -739,7 +739,7 @@ Default-enabled first, then by cost.
 | Gemspec/DependencyVersion | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
             (both styles, AllowedGems incl. `~`, multi-line strings/heredocs, 
             `__FILE__`, commit-reference shapes, no-argument `NoMethodError`) |
-| Layout/ClassStructure | false | unsafe | 0 | 0.00% | bridge |  |
+| Layout/ClassStructure | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (61), 5 default repos x {default, ExpectedOrder, Categories} (1,125/1,196/1,773) + node-type config (1,785), edge cases; -a/-A 0 diffs (spec, rails, mastodon, sinatra, edge x 5 configs) incl. upstream IndexError/ClobberingError cop errors; configs naming other Parser node types go to the bridge |
 | Layout/EmptyLineAfterMultilineCondition | false | safe | 0 | 0.00% | bridge |  |
 | Layout/FirstArrayElementLineBreak | false | safe | 0 | 0.00% | bridge |  |
 | Layout/FirstHashElementLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos (105; 77 with AllowMultilineFinalElement true), edge cases (braceless kwargs, double splats incl. anonymous **, heredocs, comments, nested hashes, hash patterns, CRLF, BOM, multibyte, tabs) |
