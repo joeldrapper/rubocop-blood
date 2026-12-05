@@ -46,7 +46,7 @@ pub const COP_NAME: &str = "Style/PartitionInsteadOfDoubleSelect";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&PartitionInsteadOfDoubleSelect),
-    notes: "verified 0 diffs: spec corpus, 5 repos, -a/-A (spec corpus, rails, mastodon, sinatra, discourse), edge/adversarial set at Ruby 2.6/3.3/3.4/parser_prism; the -A cop-error vs ClobberingError order matches since the runner fix (#294); no options",
+    notes: "verified 0 diffs: spec corpus, 5 repos, rubocop spec suite, -a/-A (repos + mini corpus), edge/adversarial set at Ruby 2.6/2.7/3.3/3.4/parser_prism incl. ISO-8859-1/Shift_JIS/CRLF corrections (copied from the buffer text); the -A cop-error vs ClobberingError order matches since the runner fix (#294); no options",
 };
 
 /// `SELECT_METHODS`.
@@ -444,8 +444,19 @@ impl<'pr> Checker<'_, '_> {
         container: &LocalVariableWriteNode<'pr>,
         sibling_container: &LocalVariableWriteNode<'pr>,
     ) -> Vec<Edit> {
-        let var = container.name().as_slice();
-        let sibling_var = sibling_container.name().as_slice();
+        // Names and the call are copied as upstream's buffer has them
+        // (UTF-8, `\r\n` as `\n`).
+        let text = |b: usize, e: usize| {
+            let mut out = vec![];
+            self.file.source.buffer_bytes(b, e, &mut out);
+            out
+        };
+        let name_loc = |n: &LocalVariableWriteNode<'pr>| {
+            let l = n.name_loc();
+            text(l.start() as usize, l.end() as usize)
+        };
+        let (var, sibling_var) = (name_loc(container), name_loc(sibling_container));
+        let (var, sibling_var) = (var.as_slice(), sibling_var.as_slice());
         let (select_var, reject_var, partition_node) = if complementary_pair(node, sibling) {
             // `complementary_variable_order` and `select_node_for`.
             if sibling.is_select() {
@@ -468,7 +479,7 @@ impl<'pr> Checker<'_, '_> {
             }
         };
         let mut replacement = [select_var, b", ", reject_var, b" = "].concat();
-        replacement.extend(build_partition_call(self.src, &partition_node.call));
+        replacement.extend(build_partition_call(&partition_node.call, text));
         let (sb, se) = range(&sibling_container.as_node());
         let (begin, end) = range(&container.as_node());
         vec![
@@ -904,15 +915,13 @@ fn single_statement(body: Node<'_>) -> Option<Node<'_>> {
 
 /// `build_partition_call(node)`: the node's source with its selector
 /// replaced by `partition`.
-fn build_partition_call(src: &[u8], call: &CallNode<'_>) -> Vec<u8> {
+fn build_partition_call(call: &CallNode<'_>, text: impl Fn(usize, usize) -> Vec<u8>) -> Vec<u8> {
     let loc = call.location();
     let sel = call.message_loc().expect("selector");
-    [
-        &src[loc.start() as usize..sel.start() as usize],
-        b"partition",
-        &src[sel.end() as usize..loc.end() as usize],
-    ]
-    .concat()
+    let mut out = text(loc.start() as usize, sel.start() as usize);
+    out.extend_from_slice(b"partition");
+    out.extend(text(sel.end() as usize, loc.end() as usize));
+    out
 }
 
 impl<'pr> Visit<'pr> for Checker<'_, '_> {
