@@ -162,7 +162,6 @@ impl super::ConfiguredCop for Cfg {
         let mut v = Visitor {
             cfg: self,
             file,
-            src: &file.source.raw,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -173,7 +172,6 @@ impl super::ConfiguredCop for Cfg {
 struct Visitor<'a, 'f> {
     cfg: &'a Cfg,
     file: &'a super::FileContext<'f>,
-    src: &'a [u8],
     offenses: Vec<Offense>,
 }
 
@@ -288,16 +286,25 @@ impl Visitor<'_, '_> {
         let Some(arg) = class_new_const_arg(value) else {
             return;
         };
-        let parent = arg.location().as_slice();
+        let parent_loc = arg.location();
+        let parent = parent_loc.as_slice();
         if self.cfg.allowed.includes(parent) {
             return;
         }
         let end = value.location().end() as usize;
         let indent = " ".repeat(column(self.file.source, start));
         let mut replacement = b"class ".to_vec();
-        replacement.extend_from_slice(&self.src[start..name_end]);
+        // Copied source goes through `buffer_bytes` so a non-UTF-8 file's
+        // replacement is in the same (UTF-8, LF) form as the rewritten buffer.
+        self.file
+            .source
+            .buffer_bytes(start, name_end, &mut replacement);
         replacement.extend_from_slice(b" < ");
-        replacement.extend_from_slice(parent);
+        self.file.source.buffer_bytes(
+            parent_loc.start() as usize,
+            parent_loc.end() as usize,
+            &mut replacement,
+        );
         replacement.push(b'\n');
         replacement.extend_from_slice(indent.as_bytes());
         replacement.extend_from_slice(b"end");
@@ -332,14 +339,22 @@ impl Visitor<'_, '_> {
                 return;
             }
         }
-        let parent = parent.location().as_slice();
-        if self.cfg.allowed.includes(parent) {
+        let parent_loc = parent.location();
+        if self.cfg.allowed.includes(parent_loc.as_slice()) {
             return;
         }
         let loc = node.location();
-        let mut replacement = node.constant_path().location().as_slice().to_vec();
+        let name = node.constant_path().location();
+        let mut replacement = Vec::new();
+        self.file
+            .source
+            .buffer_bytes(name.start() as usize, name.end() as usize, &mut replacement);
         replacement.extend_from_slice(b" = Class.new(");
-        replacement.extend_from_slice(parent);
+        self.file.source.buffer_bytes(
+            parent_loc.start() as usize,
+            parent_loc.end() as usize,
+            &mut replacement,
+        );
         replacement.push(b')');
         self.add(
             "Use `Class.new` instead of the `class` keyword to define an empty class.",
