@@ -1849,6 +1849,7 @@ mod tests {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
+                it_blocks: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
             };
