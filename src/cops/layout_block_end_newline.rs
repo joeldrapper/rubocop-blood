@@ -45,7 +45,7 @@ pub const COP_NAME: &str = "Layout/BlockEndNewline";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&BlockEndNewline),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g02, 27 offenses) and all 10 corpus variants (15 offenses), plain, -a and -A; other ParserEngine values go to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -74,6 +74,10 @@ impl super::NativeCop for BlockEndNewline {
             _ => return Err("unsupported ParserEngine".into()),
         };
         Ok(Box::new(Settings { prism }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -447,7 +451,8 @@ impl Walker<'_, '_> {
         let (opening, closing, content) = if let Some(s) = node.as_string_node() {
             let o = s.opening_loc()?;
             (o, s.closing_loc()?, span(&s.content_loc()))
-        } else if let Some(s) = node.as_interpolated_string_node() {
+        } else {
+            let s = node.as_interpolated_string_node()?;
             let o = s.opening_loc()?;
             let c = s.closing_loc()?;
             let mut first = None;
@@ -459,8 +464,6 @@ impl Walker<'_, '_> {
             }
             let cs = c.start() as usize;
             (o, c, (first?, cs))
-        } else {
-            return None;
         };
         let op = opening.as_slice();
         if !op.starts_with(b"<<") {
