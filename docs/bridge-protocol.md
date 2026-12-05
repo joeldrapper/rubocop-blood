@@ -226,7 +226,13 @@ Response:
   prefix, no `Details`, no style guide URLs. The client annotates every
   message (native cops' too) with the run's options (`-D`, `-E`, `-S`, the
   JSON formatter rule) and the config (`DisplayCopNames`, `ExtraDetails`,
-  `DisplayStyleGuide`).
+  `DisplayStyleGuide`). A string when the message is plain UTF-8 text;
+  otherwise (protocol 7) `{"b64": bytes, "enc": "ASCII-8BIT"|"UTF-8"|...,
+  "cr": "7bit"|"valid"|"broken"}`: the exact bytes, the Ruby encoding and
+  the coderange Ruby has cached for the string (`format` of a binary string
+  flags the result 7-bit). A cop that quotes a `# encoding: binary` source
+  gives such messages, and upstream's formatters print them or raise
+  depending on all three (see `src/rstring.rs`).
 - `global`: present (`true`) for an `add_global_offense` offense, which has
   no location (`b` = `e` = 0); formatters print no source line for it.
 - `sev` already reflects the cop's `Severity` override.
@@ -246,6 +252,10 @@ Response:
   json]`, where `json` is the object's `to_json`: upstream's JSON formatter
   prints the object, so the client prints that text verbatim. Such an edit
   cannot be applied (upstream raises when it tries).
+  A String replacement that is not plain UTF-8 text (protocol 7) carries a
+  sixth element, `{"enc": ..., "cr": ...}` as for `msg` (the fourth and
+  fifth are `null` when they don't apply): `--format json` copies or
+  rejects the replacement's bytes depending on that state.
 - Offenses are not sorted. Offenses on lines `disabled` covers come back like
   the others, without edits (`Offense#status` `:disabled`); marking them
   disabled, and their justification, is the client's job.

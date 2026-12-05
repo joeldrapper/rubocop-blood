@@ -264,9 +264,10 @@ impl Checker<'_> {
         let (rb, re) = (receiver.begin, receiver.end);
         let message = format!(
             "Use `{}.minmax` instead of `{}`.",
-            self.source.text(rb, re),
-            self.source.text(begin, end)
+            self.source.exact_text(rb, re),
+            self.source.exact_text(begin, end)
         );
+        let message_state = self.source.formatted_state(&message);
         let mut replacement = vec![];
         self.source.buffer_bytes(rb, re, &mut replacement);
         replacement.extend_from_slice(b".minmax");
@@ -274,6 +275,7 @@ impl Checker<'_> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin,
             end,
             correctable: true,

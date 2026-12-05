@@ -171,8 +171,10 @@ struct Walker<'pr, 'a> {
     offenses: Vec<Offense>,
 }
 
+/// A name's bytes as text: [`crate::rstring::spell`]ed, so distinct
+/// names stay distinct and the message can quote the bytes exactly.
 fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+    crate::rstring::spell(b)
 }
 
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -738,21 +740,20 @@ impl<'pr> Walker<'pr, '_> {
                 if !self.reported.insert(at) {
                     return;
                 }
+                // The names' bytes, as upstream's `format` quotes them.
+                let method = self.src.quote_bytes(&crate::rstring::unspell(&method_name));
                 let message = format!(
-                    "Method `{method_name}` is defined at both {}:{} and {}:{}.",
+                    "Method `{}` is defined at both {}:{} and {}:{}.",
+                    method.text,
                     self.path,
                     self.line(first),
                     self.path,
                     self.line(start)
                 );
-                self.offenses.push(offense(
-                    COP_NAME,
-                    Severity::Warning,
-                    message,
-                    at.0,
-                    at.1,
-                    None,
-                ));
+                self.offenses.push(
+                    offense(COP_NAME, Severity::Warning, message, at.0, at.1, None)
+                        .with_message_state(method.state(crate::rstring::State::FORMATTED_BINARY)),
+                );
             }
         }
     }

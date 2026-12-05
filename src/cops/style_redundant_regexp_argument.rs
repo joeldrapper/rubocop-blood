@@ -32,7 +32,7 @@ pub const COP_NAME: &str = "Style/RedundantRegexpArgument";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpArgument),
     status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\\M-\\xHH` masking quirk), \\xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages)",
+    notes: "0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\\M-\\xHH` masking quirk), \\xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge (their non-UTF-8 messages match upstream since issue #181)",
 };
 
 pub struct RedundantRegexpArgument;

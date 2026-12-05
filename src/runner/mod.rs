@@ -42,6 +42,7 @@ use crate::config::{
 use crate::discovery::{self, DiscoveryOptions};
 use crate::formatter::{self, Formatter, FormatterOptions, FormatterSet, StdStream};
 use crate::offense::Severity;
+use crate::rstring::RubyError;
 use annotate::AnnotateOptions;
 use selection::{Plans, REDUNDANT_DIRECTIVE_COP, Selection};
 use std::collections::HashMap;
@@ -602,6 +603,14 @@ fn execute_runner(
     }
 
     let mut corrected_stdin: Option<Vec<u8>> = None;
+    let mut formatter_crash: Option<RubyError> = None;
+    // `run_in_parallel?`: the offenses reach the formatters through
+    // `Marshal` from `Parallel`'s worker processes (none with
+    // `PARALLEL_PROCESSOR_COUNT=0`, which inspects in the parent), which
+    // matters for messages Ruby has a wrong coderange cached for.
+    let marshaled = opts.parallel == Some(true)
+        && files.len() > 1
+        && std::env::var("PARALLEL_PROCESSOR_COUNT").as_deref() != Ok("0");
     let mut limit = opts
         .max_offenses_per_cop
         .map(|m| (m, HashMap::<String, i64>::new()));
@@ -637,6 +646,12 @@ fn execute_runner(
                 pending.insert(i, rep);
                 while let Some(mut rep) = pending.remove(&next_out) {
                     next_out += 1;
+                    rep.write_back();
+                    if marshaled {
+                        for o in &mut rep.offenses {
+                            o.forget_message_coderange();
+                        }
+                    }
                     if !rep.stdout.is_empty() {
                         let _ = out.write_all(rep.stdout.as_bytes());
                     }
@@ -689,7 +704,15 @@ fn execute_runner(
                         });
                     }
                     inspected.push(rep.path.clone());
-                    let _ = fmt.file_finished(&rep.path, &rep.source, &shown);
+                    if let Err(e) = fmt.file_finished(&rep.path, &rep.source, &shown)
+                        && let Some(r) = RubyError::from_io(&e)
+                    {
+                        // A formatter raised (a message that is not
+                        // UTF-8): upstream's file loop ends here.
+                        formatter_crash = Some(r.clone());
+                        abort.store(true, Ordering::Relaxed);
+                        break 'recv;
+                    }
                     if opts.fail_fast && !passed {
                         abort.store(true, Ordering::Relaxed);
                         break 'recv;
@@ -699,8 +722,21 @@ fn execute_runner(
             abort.store(true, Ordering::Relaxed);
         });
     }
-    let _ = fmt.finished(&inspected);
+    // `Runner#inspect_files` calls `finished` in an `ensure`, so after a
+    // formatter raised too; an exception there replaces the first one and
+    // skips the rest of the `ensure` (closing `-o` files, which Ruby then
+    // does at exit, and the elided offenses warning).
+    let mut finished_raised = false;
+    if let Err(e) = fmt.finished(&inspected)
+        && let Some(r) = RubyError::from_io(&e)
+    {
+        formatter_crash = Some(r.clone());
+        finished_raised = true;
+    }
     let _ = fmt.close();
+    if finished_raised {
+        limit = None;
+    }
     if let Some((max, offered)) = &limit {
         let mut elided: Vec<(&String, i64)> = offered
             .iter()
@@ -734,6 +770,13 @@ fn execute_runner(
             files.len(),
             (startup_s, discovery_s),
         );
+    }
+    // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the
+    // backtrace is not reproduced).
+    if let Some(e) = formatter_crash.filter(|_| finished_raised || fatal.is_none()) {
+        let _ = out.flush();
+        eprint_str(&format!("{}\n", e.message));
+        return status::STATUS_ERROR;
     }
     if let Some(f) = fatal {
         let _ = out.flush();

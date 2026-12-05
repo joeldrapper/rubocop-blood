@@ -329,7 +329,7 @@ impl<'a, 'f> Walker<'a, 'f> {
                 begin,
                 end,
                 replacement: name.into_bytes(),
-                replacement_json: Some(json),
+                replacement_json: Some(crate::offense::ReplacementJson::Object(json)),
             });
         }
         if let Some(b) = plain_block {

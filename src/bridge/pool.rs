@@ -537,11 +537,12 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
                     begin: u(&e[0]),
                     end: u(&e[1]),
                     replacement: edit_bytes(e),
-                    replacement_json: e[4].as_str().map(String::from),
+                    replacement_json: edit_json(e),
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let (message, message_state) = message(&o["msg"]);
     BridgeOffense {
         safe: o["safe"].as_bool(),
         status: o["st"].as_str().map(String::from),
@@ -551,7 +552,8 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
                 .as_str()
                 .and_then(Severity::parse)
                 .unwrap_or(Severity::Warning),
-            message: o["msg"].as_str().unwrap_or("").to_string(),
+            message,
+            message_state,
             begin: u(&o["b"]),
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
@@ -598,6 +600,49 @@ pub fn edit_bytes(e: &Value) -> Vec<u8> {
         return bytes;
     }
     e[2].as_str().unwrap_or("").as_bytes().to_vec()
+}
+
+/// An edit's `[begin, end, text, b64, json, state]` beyond its bytes: the
+/// JSON text of a replacement that is not a string, or the Ruby state of
+/// one that is not plain text.
+pub fn edit_json(e: &Value) -> Option<crate::offense::ReplacementJson> {
+    use crate::offense::ReplacementJson;
+    if let Some(json) = e[4].as_str() {
+        return Some(ReplacementJson::Object(json.to_string()));
+    }
+    e[5].is_object()
+        .then(|| ReplacementJson::String(ruby_state(&e[5])))
+}
+
+/// The `enc` and `cr` of a string the worker sends with its state.
+fn ruby_state(v: &Value) -> crate::rstring::State {
+    use crate::rstring::{Cr, Enc, State};
+    let enc = match v["enc"].as_str() {
+        Some("ASCII-8BIT" | "BINARY") => Enc::Binary,
+        _ => Enc::Utf8,
+    };
+    let cr = match v["cr"].as_str() {
+        Some("7bit") => Some(Cr::SevenBit),
+        Some("valid") => Some(Cr::Valid),
+        Some("broken") => Some(Cr::Broken),
+        _ => None,
+    };
+    State { enc, cr }
+}
+
+/// An offense's `msg` (a string, or the bytes, encoding and coderange of a
+/// message that is not plain text) as `(message, message_state)`.
+pub fn message(v: &Value) -> (String, Option<crate::rstring::State>) {
+    use crate::rstring::RStr;
+    if let Some(s) = v.as_str() {
+        return (s.to_string(), None);
+    }
+    let Some(bytes) = v["b64"].as_str().and_then(base64_decode) else {
+        return (String::new(), None);
+    };
+    let mut o = Offense::default();
+    o.set_message_rstr(RStr::new(bytes, ruby_state(v)));
+    (o.message, o.message_state)
 }
 
 /// Standard base64 (RFC 4648, padded), as Ruby's `strict_encode64` writes it.

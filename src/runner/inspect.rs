@@ -68,6 +68,25 @@ pub struct FileReport {
     /// `--stdin` with autocorrect: the source after correction, which
     /// upstream prints after the report.
     pub corrected_stdin: Option<Vec<u8>>,
+    /// Autocorrect changed the file: `source` is to be written back. The
+    /// runner writes it when it takes the report, in target order, so that
+    /// a run that stops early (`--fail-fast`, an exception) leaves the files
+    /// after it as upstream's serial run does.
+    pub write_back: bool,
+}
+
+impl FileReport {
+    /// `Runner#process_file` writing the corrected source; a failure is
+    /// fatal.
+    pub fn write_back(&mut self) {
+        if !std::mem::take(&mut self.write_back) {
+            return;
+        }
+        if let Err(e) = correct::replace_file_contents(&self.path, &self.source.raw) {
+            let msg = format!("{}: {e}", self.path.display());
+            self.fatal = Some(Fatal::error(msg));
+        }
+    }
 }
 
 impl FileReport {
@@ -83,6 +102,7 @@ impl FileReport {
             fatal: None,
             bridge_us: 0,
             corrected_stdin: None,
+            write_back: false,
         }
     }
 }
@@ -220,9 +240,8 @@ fn file_offenses(
     if plan.autocorrect.is_some() {
         if ctx.stdin.is_some() {
             rep.corrected_stdin = Some(source.raw.clone());
-        } else if changed && let Err(e) = correct::replace_file_contents(path, &source.raw) {
-            let msg = format!("{}: {e}", path.display());
-            rep.fatal = Some(Fatal::error(msg));
+        } else if changed {
+            rep.write_back = true;
         }
     }
 }
@@ -360,7 +379,10 @@ fn offense_corrector(o: &Offense, len: usize) -> Option<Corrector> {
     }
     let mut c = Corrector::new(len);
     for e in &o.edits {
-        if e.replacement_json.is_some() {
+        if matches!(
+            e.replacement_json,
+            Some(crate::offense::ReplacementJson::Object(_))
+        ) {
             return None;
         }
         c.replace(e.begin, e.end, e.replacement.clone()).ok()?;
@@ -798,13 +820,13 @@ fn run_native(
                 rep.stderr.push_str(&ctx.red(&w));
                 rep.stderr.push('\n');
             }
-            o.message = Annotator {
+            Annotator {
                 config,
                 cop_name: name,
                 cop_config: &cop_config,
                 opts: &ctx.annotate,
             }
-            .annotate(&o.message);
+            .annotate_offense(&mut o);
             if !correcting {
                 o.effect = None;
             }
@@ -1128,13 +1150,14 @@ fn pass(
                 _ => {}
             }
             let cop_config = plan.badge_config(&o.cop_name);
-            o.message = Annotator {
+            let cop_name = o.cop_name.clone();
+            Annotator {
                 config,
-                cop_name: &o.cop_name,
+                cop_name: &cop_name,
                 cop_config: &cop_config,
                 opts: &ctx.annotate,
             }
-            .annotate(&o.message);
+            .annotate_offense(&mut o);
             offenses.push(o);
         }
         for c in result.correctors {
@@ -1391,13 +1414,13 @@ fn pass(
                 {
                     o.edits = edits;
                 }
-                o.message = Annotator {
+                Annotator {
                     config,
                     cop_name: REDUNDANT_DIRECTIVE_COP,
                     cop_config: &cop_config,
                     opts: &ctx.annotate,
                 }
-                .annotate(&o.message);
+                .annotate_offense(&mut o);
                 redundant.push(o);
             }
             if raised || res.error.is_some() {
@@ -1448,7 +1471,7 @@ fn sort(offenses: &mut [Offense], src: &SourceFile) {
         key(a)
             .cmp(&key(b))
             .then_with(|| a.cop_name.cmp(&b.cop_name))
-            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.message_bytes().cmp(&b.message_bytes()))
             .then_with(|| a.severity.cmp(&b.severity))
     });
 }

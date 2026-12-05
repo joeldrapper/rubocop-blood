@@ -107,7 +107,8 @@ struct Configured;
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let source = file.autocorrect.then_some(file.source);
-        let (offenses, corrections) = run(&file.parse.node(), &file.source.raw, source);
+        let binary = file.source.encoding().is_binary();
+        let (offenses, corrections) = run(&file.parse.node(), &file.source.raw, source, binary);
         for (visited_at, c) in corrections {
             file.correct(visited_at, c);
         }
@@ -117,8 +118,8 @@ impl super::ConfiguredCop for Configured {
 
 /// Runs the cop over one parsed file (offenses only).
 #[cfg(test)]
-fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
-    run(root, src, None).0
+fn check(root: &Node<'_>, src: &[u8], binary: bool) -> Vec<Offense> {
+    run(root, src, None, binary).0
 }
 
 /// The offenses, and with `source` the corrections `after_class` makes
@@ -127,10 +128,12 @@ fn run(
     root: &Node<'_>,
     src: &[u8],
     source: Option<&SourceFile>,
+    binary: bool,
 ) -> (Vec<Offense>, Vec<(usize, Corrector)>) {
     let mut v = Checker {
         src,
         source,
+        binary,
         offenses: vec![],
         seen: HashSet::new(),
         corrections: vec![],
@@ -143,6 +146,8 @@ struct Checker<'s> {
     src: &'s [u8],
     /// Set when correcting.
     source: Option<&'s SourceFile>,
+    /// The source is `# encoding: binary`.
+    binary: bool,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
     corrections: Vec<(usize, Corrector)>,
@@ -333,18 +338,13 @@ impl<'s> Checker<'s> {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        let message = format!(
-            "Combine both accessors into `attr_accessor {}`.",
-            String::from_utf8_lossy(name)
+        // `attr.source`
+        let name = crate::source::Quote::of_bytes(name, self.binary);
+        let message = format!("Combine both accessors into `attr_accessor {}`.", name.text);
+        self.offenses.push(
+            super::util::offense(COP_NAME, Severity::Convention, message, begin, end, None)
+                .with_message_state(name.state(crate::rstring::State::FORMATTED_BINARY)),
         );
-        self.offenses.push(super::util::offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            begin,
-            end,
-            None,
-        ));
     }
 }
 
@@ -798,7 +798,7 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&result.node(), src.as_bytes());
+        let mut offs = check(&result.node(), src.as_bytes(), false);
         crate::offense::sort(&mut offs);
         offs.into_iter()
             .map(|o| {
@@ -842,7 +842,7 @@ mod tests {
     fn correct(src: &str) -> String {
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
-        let (_, corrections) = super::run(&result.node(), src.as_bytes(), Some(&file));
+        let (_, corrections) = super::run(&result.node(), src.as_bytes(), Some(&file), false);
         let mut all = Corrector::new(src.len());
         let mut clobbered = None;
         for (at, c) in corrections {

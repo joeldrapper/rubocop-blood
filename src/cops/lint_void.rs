@@ -55,7 +55,8 @@ use super::util::{
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::SourceFile;
+use crate::rstring::State;
+use crate::source::{Quote, SourceFile};
 use ruby_prism::{
     BeginNode, CallNode, DefNode, EmbeddedStatementsNode, EnsureNode, ForNode, ForwardingSuperNode,
     LambdaNode, Node, ParenthesesNode, StatementsNode, SuperNode, Visit,
@@ -535,20 +536,28 @@ fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
 }
 
 impl<'a> Walker<'a> {
-    fn text(&self, (b, e): (usize, usize)) -> String {
-        String::from_utf8_lossy(&self.src[b..e]).replace("\r\n", "\n")
+    /// `node.source` for a message (`format(MSG, x: node.source)`).
+    fn text(&self, (b, e): (usize, usize)) -> Quote {
+        self.source.quote(b, e)
     }
 
     fn add(&mut self, r: (usize, usize), message: String, edits: Option<Vec<Edit>>) {
+        self.add_quoting(r, message, None, edits);
+    }
+
+    /// [`Self::add`] with the message's Ruby string state, for a message
+    /// that `format` built from a quote of a binary source.
+    fn add_quoting(
+        &mut self,
+        r: (usize, usize),
+        message: String,
+        quote: Option<&Quote>,
+        edits: Option<Vec<Edit>>,
+    ) {
         if self.seen.insert(r) {
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                message,
-                r.0,
-                r.1,
-                edits,
-            ));
+            let mut o = offense(COP_NAME, Severity::Warning, message, r.0, r.1, edits);
+            o.message_state = quote.and_then(|q| q.state(State::FORMATTED_BINARY));
+            self.offenses.push(o);
         }
     }
 
@@ -764,8 +773,9 @@ impl<'a> Walker<'a> {
             } else {
                 self.void_removal(node, parent)
             };
-            let msg = format!("Literal `{}` used in void context.", self.text(r));
-            return self.add(r, msg, edits);
+            let q = self.text(r);
+            let msg = format!("Literal `{}` used in void context.", q.text);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         // check_var
         let var = match node {
@@ -778,16 +788,18 @@ impl<'a> Walker<'a> {
             _ => false,
         };
         if var {
-            let msg = format!("Variable `{}` used in void context.", self.text(r));
+            let q = self.text(r);
+            let msg = format!("Variable `{}` used in void context.", q.text);
             let edits = self.void_removal(node, parent);
-            return self.add(r, msg, edits);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         if matches!(
             node,
             Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. }
         ) {
-            let msg = format!("Constant `{}` used in void context.", self.text(r));
-            return self.add(r, msg, None);
+            let q = self.text(r);
+            let msg = format!("Constant `{}` used in void context.", q.text);
+            return self.add_quoting(r, msg, Some(&q), None);
         }
         // check_self
         if node.as_self_node().is_some() {
@@ -796,9 +808,10 @@ impl<'a> Walker<'a> {
         }
         // check_void_expression
         if node.as_defined_node().is_some() || self.lambda_or_proc(node) {
-            let msg = format!("`{}` used in void context.", self.text(r));
+            let q = self.text(r);
+            let msg = format!("`{}` used in void context.", q.text);
             let edits = self.void_removal(node, parent);
-            return self.add(r, msg, edits);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         // check_nonmutating
         if self.cfg.nonmutating

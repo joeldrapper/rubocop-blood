@@ -319,7 +319,7 @@ impl<'pr> Checker<'_, 'pr> {
 
     fn text(&self, node: &Node<'_>) -> String {
         let (b, e) = id(node);
-        self.source.text(b, e).into_owned()
+        self.source.exact_text(b, e)
     }
 
     fn replacement(&self, call: &CallNode<'_>, rel: Rel, numeric: &Node<'_>, op: &[u8]) -> String {
@@ -388,8 +388,9 @@ impl<'pr> Checker<'_, 'pr> {
             return;
         }
         let replacement = self.replacement(call, rel, &numeric, op);
-        let current = self.source.text(begin, end);
+        let current = self.source.exact_text(begin, end);
         let message = format!("Use `{replacement}` instead of `{current}`.");
+        let message_state = self.source.formatted_state(&message);
         let enabled = self.enabled.is_none_or(|f| f(begin, end));
         let mut edits = None;
         if enabled {
@@ -401,7 +402,7 @@ impl<'pr> Checker<'_, 'pr> {
                 edits = Some(vec![Edit {
                     begin,
                     end,
-                    replacement: replacement.into_bytes(),
+                    replacement: self.source.text_bytes(&replacement),
                     replacement_json: None,
                 }]);
                 self.ignored.insert(id(&call.as_node()));
@@ -411,6 +412,7 @@ impl<'pr> Checker<'_, 'pr> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin,
             end,
             correctable: edits.is_some(),
