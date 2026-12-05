@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 34 | 0 | 186 | 174 | 394 |
-| pending | 38 | 0 | 64 | 61 | 163 |
+| true | 34 | 0 | 185 | 175 | 394 |
+| pending | 37 | 0 | 64 | 62 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -295,7 +295,7 @@ Default-enabled first, then by cost.
 | Style/MissingRespondToMissing | true |  | 220 | 0.04% | verified | file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge |
 | Style/SlicingWithRange | true | unsafe | 217 | 0.04% | ported | 0 diffs (offenses, -a, -A) on the spec corpus and 5 real-world trees (src/default), plus scratch inputs (Ruby 2.5/2.6/3.3, CRLF, op-assign, method form with `.`/`&.`/`::`, blocks); `nil` in the patterns is a `nil` literal, `- 1` is not `(int -1)` |
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | verified | spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect |
-| Style/EmptyElse | true | safe | 199 | 0.04% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 10 real-world runs, scratch configs (EnforcedStyle x AllowComments x Style/MissingElse off/if/case/both/pending/department-disabled, unless/elsif/case-in/ternary, =begin comments, CRLF) |
+| Style/EmptyElse | true | safe | 199 | 0.04% | verified | 0 diffs: spec corpus (89), 10 real-world runs (148), default repos x EnforcedStyle empty/nil, AllowComments, nil+AllowComments, Style/MissingElse both/if/case, SafeAutoCorrect false; scratch edge cases (unless/elsif/case-in/ternary/modifier, =begin, comment lines, MissingElse pending/department-disabled), ISO-8859-1/Shift_JIS LF/CRLF; difftest -a/-A rails/mastodon/discourse and spec corpus -A |
 | Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | verified | 0 diffs incl. -a/-A: spec corpus (64 offenses), 5 default repos + 2 config variants (25), edge cases (281: %w %W %i %I x 15 delimiters, multi-line, escaped spaces, interpolation, heredoc, tabs, CRLF, BOM, Latin-1) |
@@ -676,7 +676,7 @@ Default-enabled first, then by cost.
             no autocorrect. |
 | Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (15 offenses), 30 edge-case files (BOM, CRLF, binary, shebang, Emacs/Vim, `=begin`, `__END__`; 41 offenses) at Ruby 2.7 and 3.4, src+default rails/mastodon/discourse/sinatra/rubocop-rspec (0 offenses); autocorrect -a/-A on rails/mastodon/discourse, specs -A (18 files corrected) and the edge files -A (35 corrected). No config options. |
 | Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/NameTypo | pending |  | 0 | 0.00% | bridge |  |
+| Lint/NameTypo | pending |  | 0 | 0.00% | verified | index-only upstream: without a project index it never reports, so natively it reports nothing; zero diffs on the spec corpus, 10 real-world runs and CheckConstants/CheckMethods/AllowedNames variants; UseProjectIndex goes to the bridge |
 | Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect |
 | Lint/NonAtomicFileOperation | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), extra fixtures at Ruby 2.7 and 3.4 
             (modifier/elsif/unless-else/heredoc/comment/disable cases, ClobberingError, CRLF, 
