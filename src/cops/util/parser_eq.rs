@@ -443,8 +443,8 @@ impl ParserEq<'_> {
     /// child replaced by the child's serialization and the text between
     /// children kept without whitespace, `;` and line continuations (so
     /// layout-only differences compare equal; text holding a comment is kept
-    /// as is). A node without children, or with children that overlap or run
-    /// out of order, falls back to its raw source text. This can miss an equality Parser sees (when
+    /// as is). A bare regexp condition, or children that overlap or run out
+    /// of order, fall back to the node's raw source text. This can miss an equality Parser sees (when
     /// Prism kinds or keywords differ) but never reports a false one.
     fn generic(&self, node: &Node<'_>, out: &mut Vec<u8>) {
         struct Kids<'pr> {
@@ -497,9 +497,9 @@ impl ParserEq<'_> {
             || node.as_for_node().is_some();
         let mut body = vec![];
         let mut cursor = start;
-        // A node without children keeps its raw text: it can be a literal
-        // (`if /a b/`, a `MatchLastLineNode`) whose whitespace is content.
-        let mut ok = !k.kids.is_empty();
+        // `if /a b/` (a `MatchLastLineNode`) keeps its raw text: its
+        // whitespace is regexp content.
+        let mut ok = node.as_match_last_line_node().is_none();
         for c in &k.kids {
             let (cs, ce) = (c.location().start() as usize, c.location().end() as usize);
             if cs < cursor || ce > end {
