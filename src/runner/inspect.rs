@@ -643,7 +643,9 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
         .encoding_locked(true)
         .partial_script(true)
         .build();
-    let result = ruby_prism::parse_with_options(buffer, &opts);
+    let result = super::profile::time("(Prism parse for Lint/Syntax)", || {
+        ruby_prism::parse_with_options(buffer, &opts)
+    });
     if result.errors().next().is_some() {
         let ruby_version = plan.config.target_ruby_version();
         return match crate::cops::lint_syntax::prism_offenses(buffer, version, ruby_version) {
@@ -855,17 +857,17 @@ fn run_native(
     let mut before_walk = vec![];
     let mut walks = vec![];
     for &name in names {
-        if !runs(name) {
+        if !super::profile::time("(cop selection)", || runs(name)) {
             continue;
         }
         let Some(cop) = plan.native(name) else {
             continue;
         };
-        let cop_config = plan.badge_config(name);
+        let cop_config = super::profile::time("(cop config)", || plan.badge_config(name));
         let mut cop_corrector = Corrector::new(len);
         // Where each `ClobberingError` was raised (the visited node).
         let mut clobbers: Vec<(usize, usize)> = vec![];
-        for mut o in cop.investigate(fctx) {
+        for mut o in super::profile::time(name, || cop.investigate(fctx)) {
             if o.edits.is_empty()
                 && let Some(c) = &o.corrector
             {
@@ -1024,7 +1026,7 @@ fn pass(
     let ac = plan.autocorrect;
     let pstr = path_str(path);
     let decodable = src.encoding_error().is_none();
-    let parse = ruby_prism::parse(&src.raw);
+    let parse = super::profile::time("(Prism parse)", || ruby_prism::parse(&src.raw));
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
     // A plugin may turn a file that isn't `.rb` into Ruby first (rubocop-md

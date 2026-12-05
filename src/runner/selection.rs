@@ -282,6 +282,9 @@ impl ConfigPlan {
     }
 
     pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
+        if let Some(c) = self.config.cached_badge(cop) {
+            return c;
+        }
         let mut m = self.badge_configs.lock().unwrap();
         m.entry(cop.to_string())
             .or_insert_with(|| self.config.for_badge_arc(cop))

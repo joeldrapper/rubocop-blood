@@ -109,7 +109,7 @@ impl super::NativeCop for MapIntoArray {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         check(file.source, &tree, self, Some(file))
     }
 }

@@ -246,7 +246,14 @@ fn qualified_name(enclosing: Option<&str>, namespace: Option<&Ns<'_>>, mod_name:
 pub fn humanize_scope(scope: &str) -> String {
     let s = scope.as_bytes();
     let mut out: Option<String> = None;
-    'start: for p in 0..=s.len() {
+    // Both alternatives need a literal `#<Class:`, so most scopes (plain
+    // class and module names) skip the quadratic search below.
+    let start = if scope.contains("#<Class:") {
+        0
+    } else {
+        s.len() + 1
+    };
+    'start: for p in start..=s.len() {
         if !scope.is_char_boundary(p) {
             continue;
         }
@@ -259,11 +266,12 @@ pub fn humanize_scope(scope: &str) -> String {
         for e in (p..=line_end).rev() {
             let name = &s[p..e];
             let rest = &s[e..];
-            let mut want = b"::#<Class:".to_vec();
-            want.extend_from_slice(name);
-            want.push(b'>');
-            if rest.starts_with(&want) {
-                let end = e + want.len();
+            let matched = rest
+                .strip_prefix(b"::#<Class:")
+                .and_then(|r| r.strip_prefix(name))
+                .is_some_and(|r| r.first() == Some(&b'>'));
+            if matched {
+                let end = e + 10 + name.len() + 1;
                 out = Some(format!("{}{}.{}", &scope[..p], &scope[p..e], &scope[end..]));
                 break 'start;
             }

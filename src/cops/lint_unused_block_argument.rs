@@ -98,7 +98,7 @@ impl super::NativeCop for UnusedBlockArgument {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         let mut checker = Checker {
             cfg: self,
             file,
