@@ -1,6 +1,393 @@
-//! `Style/DirectiveScope`: not native yet, so it runs in the Ruby bridge.
+//! `Style/DirectiveScope`: a `disable`/`enable` pair, an `enable`/`disable`
+//! pair or a signed `push`/`pop` that wraps exactly one statement, which the
+//! next-statement forms (`disable-next`, `enable-next`, `next`) say tighter.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! There is no AST work: upstream reads `processed_source.comment_config`
+//! (the disabled line ranges, `comment_only_line?`, `statement_scope_after`),
+//! which is the runner's [`CommentConfig`] here ([`FileContext::comment_config`]).
+//! Ranges remember the directive that opened them, standing in for
+//! upstream's `range.directive.comment.equal?(...)` identity checks.
+//!
+//! Upstream quirks reproduced:
+//! - `processed_source.comment_at_line` is keyed by a comment's first line,
+//!   and the closing directive is whatever comment starts on the closing
+//!   line; an `enable-next` there counts as the `enable` of a pair.
+//! - An `enable` whose names expand to no cop (`enable Lint/Syntax`) passes
+//!   `closed_open_disables?` (`all?` of nothing).
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use crate::config::{Config, CopConfig};
+use crate::cops::{ConfiguredCop, FileContext, NativeCop, util};
+use crate::directives::{self, CommentConfig, CopIndex, DirRef, DirectiveComment, Mode, POS_INF};
+use crate::offense::{Edit, Offense, Severity};
+use regex::bytes::Regex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+pub const COP_NAME: &str = "Style/DirectiveScope";
+
+pub const COP: super::Cop = super::Cop {
+    native: Some(&DirectiveScope),
+    status: super::Status::Ported,
+    notes: "Reads the runner's CommentConfig. Not reproduced: the stderr \
+            'no department given' warning upstream's `qualified_name` prints \
+            again for a bare cop name in an `enable`/`disable` pair",
+};
+
+const MSG_ENABLE_PAIR: &str =
+    "Use `enable-next` instead of an `enable`/`disable` pair around a single statement.";
+
+static DISABLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bdisable\b").expect("disable regex"));
+static TODO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\btodo\b").expect("todo regex"));
+static ENABLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\benable\b").expect("enable regex"));
+
+/// The native-cop hook ([`super::NativeCop`]).
+pub struct DirectiveScope;
+
+pub struct Cfg {
+    index: CopIndex,
+}
+
+impl NativeCop for DirectiveScope {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        config: &Config,
+    ) -> Result<Box<dyn ConfiguredCop>, String> {
+        Ok(Box::new(Cfg {
+            index: CopIndex::new(config.registry_names()),
+        }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+}
+
+/// One file's investigation.
+struct Run<'a> {
+    cfg: &'a Cfg,
+    /// `processed_source.file_path`
+    path: String,
+    cc: &'a CommentConfig,
+    src: &'a [u8],
+    /// `processed_source.comment_index`: first line -> comment (last wins).
+    comment_index: HashMap<i64, directives::Comment>,
+    /// `statement_scope_after(line)` of each candidate directive's line.
+    scopes: HashMap<i64, Option<(i64, i64)>>,
+}
+
+impl ConfiguredCop for Cfg {
+    fn investigate(&self, file: &FileContext<'_>) -> Vec<Offense> {
+        let Some(cc) = file.comment_config else {
+            return vec![];
+        };
+        let dirs = cc.directives();
+        let comment_only =
+            |d: &DirectiveComment| d.line >= 1 && cc.comment_only_line0((d.line - 1) as usize);
+        // `on_new_investigation`: the directives on comment-only lines that
+        // one of the three checks looks at.
+        let candidates: Vec<usize> = (0..dirs.len())
+            .filter(|&i| {
+                let d = &dirs[i];
+                comment_only(d) && (plain_disable(d) || signed_push(d) || plain_enable(d))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return vec![];
+        }
+        let src = &file.source.raw[..];
+        let lines = file.source.line_index();
+        let mut comment_index = HashMap::new();
+        for c in directives::comments(file.parse) {
+            comment_index.insert(lines.line_of(c.begin) as i64 + 1, c);
+        }
+        let scope_lines: Vec<i64> = candidates.iter().map(|&i| dirs[i].line).collect();
+        let scopes = scope_lines
+            .iter()
+            .copied()
+            .zip(cc.statement_scopes_after(file.parse, &scope_lines))
+            .collect();
+        let run = Run {
+            cfg: self,
+            path: file.path.to_string_lossy().into_owned(),
+            cc,
+            src,
+            comment_index,
+            scopes,
+        };
+        let mut out = vec![];
+        for i in candidates {
+            let d = &dirs[i];
+            let found = if plain_disable(d) {
+                run.check_pair(i, d)
+            } else if signed_push(d) {
+                run.check_push_pop(d)
+            } else {
+                run.check_enable_pair(d)
+            };
+            out.extend(found);
+        }
+        out
+    }
+}
+
+/// `plain_disable?`
+fn plain_disable(d: &DirectiveComment) -> bool {
+    d.disabled() && !d.disable_next()
+}
+
+/// `plain_enable?`
+fn plain_enable(d: &DirectiveComment) -> bool {
+    d.enabled() && !d.enable_next() && !d.all_cops()
+}
+
+/// `signed_push?`
+fn signed_push(d: &DirectiveComment) -> bool {
+    d.push() && !d.signed_args().is_empty()
+}
+
+fn sorted_raw_names(d: &DirectiveComment) -> Vec<String> {
+    let mut names = d.raw_cop_names();
+    names.sort();
+    names
+}
+
+impl Run<'_> {
+    fn comment_only_line(&self, line: i64) -> bool {
+        line < 1 || self.cc.comment_only_line0((line - 1) as usize)
+    }
+
+    /// `processed_source.comment_at_line(line)` as a `DirectiveComment`.
+    fn directive_at_line(&self, line: i64) -> Option<DirectiveComment> {
+        let c = *self.comment_index.get(&line)?;
+        Some(DirectiveComment::new(
+            Some(c),
+            c.text(self.src).to_vec(),
+            line,
+        ))
+    }
+
+    /// The index of `d`'s comment among the config's directives.
+    fn dir_ref(&self, d: &DirectiveComment) -> Option<DirRef> {
+        self.cc
+            .directives()
+            .iter()
+            .position(|x| x.comment == d.comment)
+            .map(DirRef::Comment)
+    }
+
+    fn offense(&self, d: &DirectiveComment, message: String, edits: Vec<Edit>) -> Offense {
+        let c = d.comment.expect("a source directive");
+        util::offense(
+            COP_NAME,
+            Severity::Convention,
+            message,
+            c.begin,
+            c.end,
+            Some(edits),
+        )
+    }
+
+    /// `corrector.replace(directive.comment, text.sub(re, with))`.
+    fn sub_edit(&self, d: &DirectiveComment, re: &Regex, with: &[u8]) -> Edit {
+        let c = d.comment.expect("a source directive");
+        let mut text = d.text.clone();
+        if let Some(m) = re.find(&d.text) {
+            text.splice(m.start()..m.end(), with.iter().copied());
+        }
+        replace_edit(c, text)
+    }
+
+    /// `remove_line`
+    fn remove_line(&self, d: &DirectiveComment) -> Edit {
+        let c = d.comment.expect("a source directive");
+        util::whole_lines_removal(self.src, c.begin, c.end)
+    }
+
+    /// `wraps_single_statement?`
+    fn wraps_single_statement(&self, d: &DirectiveComment, closing_line: i64) -> bool {
+        matches!(
+            self.scopes.get(&d.line).copied().flatten(),
+            Some((begin, end)) if begin == d.line + 1 && end + 1 == closing_line
+        )
+    }
+
+    /// `check_pair`
+    fn check_pair(&self, i: usize, d: &DirectiveComment) -> Option<Offense> {
+        let enable = self.single_statement_closing_directive(i, d)?;
+        if !enable.enabled() || sorted_raw_names(&enable) != sorted_raw_names(d) {
+            return None;
+        }
+        let (mode, re): (&str, &Regex) = match d.mode {
+            Some(Mode::Todo) => ("todo", &TODO_RE),
+            _ => ("disable", &DISABLE_RE),
+        };
+        let message = format!(
+            "Use `{mode}-next` instead of a `{mode}`/`enable` pair around a single statement."
+        );
+        let edits = vec![
+            self.sub_edit(d, re, format!("{mode}-next").as_bytes()),
+            self.remove_line(&enable),
+        ];
+        Some(self.offense(d, message, edits))
+    }
+
+    /// `single_statement_closing_directive`
+    fn single_statement_closing_directive(
+        &self,
+        i: usize,
+        d: &DirectiveComment,
+    ) -> Option<DirectiveComment> {
+        let closing_line = self.single_closing_line(i)?;
+        let closing = self.directive_at_line(closing_line)?;
+        self.wraps_single_statement(d, closing_line)
+            .then_some(closing)
+    }
+
+    /// `single_closing_line`: the one finite line every range opened by
+    /// directive `i` ends on.
+    fn single_closing_line(&self, i: usize) -> Option<i64> {
+        let mut ends: Vec<i64> = vec![];
+        for (_, ranges) in self.cc.cop_disabled_line_ranges() {
+            for r in ranges {
+                if r.directive == DirRef::Comment(i) && !ends.contains(&r.end) {
+                    ends.push(r.end);
+                }
+            }
+        }
+        match ends[..] {
+            [end] if end != POS_INF => Some(end),
+            _ => None,
+        }
+    }
+
+    /// `check_push_pop`
+    fn check_push_pop(&self, d: &DirectiveComment) -> Option<Offense> {
+        let pop_line = self.balancing_pop_line(d)?;
+        if !self.comment_only_line(pop_line) || !self.wraps_single_statement(d, pop_line) {
+            return None;
+        }
+        let pop = self.directive_at_line(pop_line)?;
+        let mode = replacement_mode(d);
+        let mut text = match mode {
+            "disable-next" => format!("# rubocop:disable-next {}", signed(d, '-').join(", ")),
+            "enable-next" => format!("# rubocop:enable-next {}", signed(d, '+').join(", ")),
+            _ => format!("# rubocop:next {}", d.cops.as_deref().unwrap_or("")),
+        };
+        if let Some(reason) = d.reason() {
+            text.push_str(" -- ");
+            text.push_str(&reason);
+        }
+        let message = format!("Use `{mode}` instead of `push`/`pop` around a single statement.");
+        let c = d.comment.expect("a source directive");
+        let edits = vec![replace_edit(c, text.into_bytes()), self.remove_line(&pop)];
+        Some(self.offense(d, message, edits))
+    }
+
+    /// `balancing_pop_line`
+    fn balancing_pop_line(&self, push: &DirectiveComment) -> Option<i64> {
+        let mut depth = 0;
+        for d in self.cc.directives() {
+            if d.line <= push.line {
+                continue;
+            }
+            if d.push() {
+                depth += 1;
+            } else if d.pop() {
+                if depth == 0 {
+                    return Some(d.line);
+                }
+                depth -= 1;
+            }
+        }
+        None
+    }
+
+    /// `check_enable_pair`
+    fn check_enable_pair(&self, d: &DirectiveComment) -> Option<Offense> {
+        let closing = self.enable_pair_closing(d)?;
+        let edits = vec![
+            self.sub_edit(d, &ENABLE_RE, b"enable-next"),
+            self.remove_line(&closing),
+        ];
+        Some(self.offense(d, MSG_ENABLE_PAIR.to_string(), edits))
+    }
+
+    /// `enable_pair_closing`
+    fn enable_pair_closing(&self, d: &DirectiveComment) -> Option<DirectiveComment> {
+        let (begin, end) = self.scopes.get(&d.line).copied().flatten()?;
+        if begin != d.line + 1 {
+            return None;
+        }
+        let closing = self.re_disable_below(d, end + 1)?;
+        self.closed_open_disables(d, &closing).then_some(closing)
+    }
+
+    /// `re_disable_below`
+    fn re_disable_below(&self, d: &DirectiveComment, line: i64) -> Option<DirectiveComment> {
+        if !self.comment_only_line(line) {
+            return None;
+        }
+        let closing = self.directive_at_line(line)?;
+        if !closing.disabled() || closing.disable_next() {
+            return None;
+        }
+        (sorted_raw_names(&closing) == sorted_raw_names(d)).then_some(closing)
+    }
+
+    /// `closed_open_disables?`
+    fn closed_open_disables(&self, d: &DirectiveComment, closing: &DirectiveComment) -> bool {
+        let closing_ref = self.dir_ref(closing);
+        d.cop_names(&self.cfg.index).iter().all(|cop| {
+            let mut warnings = vec![];
+            let Ok(name) = directives::qualified_cop_name(
+                &self.cfg.index,
+                cop.trim(),
+                &self.path,
+                &mut warnings,
+            ) else {
+                return false;
+            };
+            let Some(ranges) = self.cc.disabled_ranges_for(&name) else {
+                return false;
+            };
+            ranges.iter().any(|r| r.end == d.line)
+                && ranges.iter().any(|r| Some(r.directive) == closing_ref)
+        })
+    }
+}
+
+/// `replacement_mode`
+fn replacement_mode(d: &DirectiveComment) -> &'static str {
+    let mut ops: Vec<char> = d.signed_args().into_iter().map(|(op, _)| op).collect();
+    ops.sort();
+    match ops[..] {
+        ['-'] => "disable-next",
+        ['+'] => "enable-next",
+        _ => "next",
+    }
+}
+
+/// `directive.signed_args[op]`
+fn signed(d: &DirectiveComment, op: char) -> Vec<String> {
+    d.signed_args()
+        .into_iter()
+        .find(|(o, _)| *o == op)
+        .map(|(_, names)| names)
+        .unwrap_or_default()
+}
+
+fn replace_edit(c: directives::Comment, replacement: Vec<u8>) -> Edit {
+    Edit {
+        begin: c.begin,
+        end: c.end,
+        replacement,
+        replacement_json: None,
+    }
+}

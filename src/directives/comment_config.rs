@@ -533,6 +533,28 @@ impl CommentConfig {
         }
     }
 
+    /// `statement_scope_after(line)` for each of `lines` (1-based), in
+    /// order, for cops that ask it (`Style/DirectiveScope`). The statement
+    /// index is built at most once per call.
+    pub fn statement_scopes_after(
+        &self,
+        parse: &ParseResult<'_>,
+        lines: &[i64],
+    ) -> Vec<Option<(i64, i64)>> {
+        let reg = super::registry::CopIndex::new(Vec::<String>::new());
+        let mut an = Analyzer {
+            reg: &reg,
+            parse: Some(parse),
+            statements: None,
+            bounds_memo: HashMap::new(),
+            stack: Vec::new(),
+        };
+        lines
+            .iter()
+            .map(|&line| self.statement_scope_after(&mut an, line))
+            .collect()
+    }
+
     /// `statement_scope_after(line)` (1-based), for differential tests.
     #[cfg(test)]
     pub(crate) fn statement_scope_for_test(
