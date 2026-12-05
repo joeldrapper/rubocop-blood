@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 35 | 0 | 190 | 169 | 394 |
-| pending | 42 | 0 | 64 | 57 | 163 |
+| pending | 39 | 0 | 64 | 60 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -732,7 +732,10 @@ Default-enabled first, then by cost.
 | Security/CompoundHash | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 for def/defs/endless/`def hash()`/parameterized defs, define_method/define_singleton_method blocks (`||`, block-locals, params, `_1`/`it` per version, csend receiver, `&->` arg), every op-assign kind (lvar/ivar/cvar/gvar/const/cbase const/call/index/csend), nested and block-wrapped combinators, `&blk`/splat/multi-arg operator calls, monuple/redundant shapes (splat, kwargs, %w, vcall `hash`, parens, csend, `||=`/`&&=`/`+=` on `[..].hash`), heredocs, disable directives, CRLF, ISO-8859-1 magic encoding; no autocorrect upstream |
 | Security/IoMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match) |
 | Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | bridge |  |
-| Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | bridge |  |
+| Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | verified | native; 0 diffs: spec corpus (385), 5 repos own+default config (4879), default repos + edge files 
+            at TargetRubyVersion 2.7/3.0/3.1/3.2/3.3/3.4, UseAnonymousForwarding false, AllowOnlyRestArgument 
+            false (2.7, 3.1), custom and empty Redundant*ArgumentNames, Naming/BlockForwarding explicit; 
+            difftest -a/-A (rails, mastodon, discourse) and specs -A; edge-file -a/-A per variant |
 | Style/ArrayIntersect | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), ActiveSupportExtensionsEnabled, 
             TargetRubyVersion 3.0/3.4, parser_prism/parser_whitequark, -a/-A, 
             ISO-8859-1/Shift_JIS LF/CRLF fixtures |
@@ -747,11 +750,16 @@ Default-enabled first, then by cost.
 | Style/DataInheritance | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (9 offenses), real repos src+default (6, in discourse), 
             TargetRubyVersion 3.4/3.3+SafeAutoCorrect/3.1 variants, 43 adversarial cases 
             (3.4 and 3.3, incl. -a/-A output); difftest -a, -A and specs -A (9 corrected) |
-| Style/DigChain | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/DigChain | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop specs, and comment-relocation fixtures for ~100 parent shapes under -a/-A (no options) |
 | Style/DirEmpty | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos (default + src), Enabled: true at TargetRubyVersion 2.7/3.4/2.3, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), autocorrect -a/-A on rails/mastodon/discourse and spec corpus |
 | Style/DirectiveScope | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DocumentDynamicEvalDefinition | pending |  | 0 | 0.00% | bridge |  |
-| Style/EmptyClassDefinition | pending | safe | 0 | 0.00% | bridge |  |
+| Style/EmptyClassDefinition | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (16), 5 repos own+default (163), default repos with class_new 
+            (1041; also TargetRubyVersion 3.4), class_definition (82), AllowedParentClasses array 
+            (30) and with class_new (568), string AllowedParentClasses with class_new (602); 
+            difftest -a/-A (rails, mastodon, discourse), -A also under class_new and class_new + string 
+            AllowedParentClasses, specs -A; ~85 hand-written edge cases 
+            incl. -A under every style |
 | Style/EmptyHeredoc | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial -a/-A |
 | Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, --only real corpus (src + default) in both styles, adversarial set (elsif outcomes, heredocs, CRLF, multibyte, command calls, nested interpolation); autocorrect a/A by hand |
 | Style/EndlessMethod | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (29 groups), 5 repos src + default, every EnforcedStyle at 
