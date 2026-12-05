@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 18 | 0 | 129 | 247 | 394 |
+| true | 17 | 0 | 129 | 248 | 394 |
 | pending | 20 | 0 | 56 | 87 | 163 |
 | false | 8 | 0 | 13 | 35 | 56 |
 
@@ -188,7 +188,7 @@ Default-enabled first, then by cost.
 | Style/SelfAssignment | true | safe | 362 | 0.07% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite |
 | Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | verified | 0 diffs: spec corpus (19,288), 5 repos x {src, default}, NumberOfEmptyLines 2 and TargetRubyVersion 2.7 on rails/discourse, 102 edge files (BOM, CRLF, `\r\r\n`, shebang, encodings, `=begin`, `__END__`) at Ruby 2.7/3.4 x N 1-3; -a/-A 0 diffs (rails, mastodon, discourse, spec, edge files). A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`. |
 | Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
-| Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
+| Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | verified | 0 diffs incl. edits: spec corpus (g01-g09, 7 offenses), 5 edge configs (both styles, IndentationWidth, ParameterAlignment fixed on/off, tabs, CRLF; 46 offenses, -a/-A identical) and all 10 corpus variants plain/-a/-A (no offenses there); cargo test and clippy clean |
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
 | Style/MixinGrouping | true | safe | 352 | 0.07% | ported | 0 diffs (offenses) on the spec corpus and 10 corpus runs, plus grouped style on the 5 default corpus variants (1885 offenses), CRLF, adversarial inputs; 0 diffs with -a/-A on the spec corpus (both styles), the 10 corpus runs and grouped on the 5 default variants (603 files corrected); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream) |
