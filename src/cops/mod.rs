@@ -176,6 +176,9 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// The Parser-shaped tree the `VariableForce` cops share, built on
+    /// first use by [`Self::variable_force_tree`].
+    pub variable_force_tree: std::cell::OnceCell<mixins::variable_force::Tree<'a>>,
     /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
     /// drained by the runner after each cop.
     pub errors: std::cell::RefCell<Vec<CopError>>,
@@ -255,6 +258,7 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            variable_force_tree: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
@@ -336,6 +340,12 @@ impl<'a> FileContext<'a> {
         self.tokens.get_or_init(|| {
             crate::tokens::Tokens::for_file(self.source, &self.parse.node(), self.config)
         })
+    }
+
+    /// [`mixins::variable_force::Tree::for_file`], built once per file.
+    pub fn variable_force_tree(&self) -> &mixins::variable_force::Tree<'a> {
+        self.variable_force_tree
+            .get_or_init(|| mixins::variable_force::Tree::for_file(self))
     }
 }
 
