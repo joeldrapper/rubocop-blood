@@ -88,7 +88,12 @@ impl Checker {
         if !super::util::is_global_const(node, &[b"OpenStruct"]) {
             return;
         }
-        let r = range(&node.location());
+        let mut r = range(&node.location());
+        // A shorthand hash value (`{OpenStruct:}`) is a ConstantReadNode
+        // whose location includes the label's colon; Parser's `const` doesn't.
+        if node.location().as_slice().ends_with(b":") {
+            r.1 -= 1;
+        }
         if let Some(i) = self.skip.iter().position(|s| *s == r) {
             self.skip.swap_remove(i);
             return;
