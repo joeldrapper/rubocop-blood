@@ -36,6 +36,11 @@
 //!     interpolating literal joins lines. When escapes add line breaks to
 //!     such content the per-line split is not reconstructed and the string
 //!     only equals one with the same source;
+//!   - under parser_whitequark a spaced sign folds into the numeric literal
+//!     below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!     (int -1) :abs)`), where Prism has a `-@`/`+@` call around the
+//!     operand (`util::signed_numeric_operand`): the operand is
+//!     fingerprinted with the literal negated;
 //!   - any other node compares its type, its children and the source
 //!     between them (child positions kept; whitespace, `;` and comments
 //!     dropped).
@@ -46,6 +51,7 @@ use crate::offense::{Offense, Severity};
 use ruby_prism::{
     ArgumentsNode, IfNode, Location, Node, NodeList, StatementsNode, StringNode, Visit,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -65,6 +71,8 @@ pub struct Cfg {
     /// Target Ruby >= 3.4: `it` is a local variable, `it` blocks are
     /// `itblock`s.
     ruby34: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for DuplicateElsifCondition {
@@ -79,24 +87,32 @@ impl super::NativeCop for DuplicateElsifCondition {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
             ruby34: config.target_ruby_version() >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, file.parse, self.ruby34)
+        check(&file.source.raw, file.parse, self.ruby34, self.whitequark)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], parse: &ruby_prism::ParseResult<'_>, ruby34: bool) -> Vec<Offense> {
+pub fn check(
+    src: &[u8],
+    parse: &ruby_prism::ParseResult<'_>,
+    ruby34: bool,
+    whitequark: bool,
+) -> Vec<Offense> {
     let comments = parse.comments().map(|c| span(&c.location())).collect();
     let mut w = Walker {
         fp: Fingerprint {
             src,
             comments,
             ruby34,
+            whitequark,
+            negated: RefCell::new(HashSet::new()),
         },
         offenses: vec![],
         seen: HashSet::new(),
@@ -176,6 +192,9 @@ struct Fingerprint<'a> {
     src: &'a [u8],
     comments: Vec<(usize, usize)>,
     ruby34: bool,
+    whitequark: bool,
+    /// Starts of the literals a folded `-` sign negates (whitequark).
+    negated: RefCell<HashSet<usize>>,
 }
 
 fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -302,6 +321,17 @@ impl Fingerprint<'_> {
     }
 
     fn node(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        if self.whitequark
+            && let Some(c) = node.as_call_node()
+            && let Some((operand, lit)) = super::util::signed_numeric_operand(&c)
+        {
+            if c.name().as_slice() == b"-@" {
+                self.negated
+                    .borrow_mut()
+                    .insert(lit.location().start() as usize);
+            }
+            return self.node(&operand, out);
+        }
         if let Some(c) = node.as_call_node() {
             let tag: &[u8] = if c.is_safe_navigation() {
                 b"csend("
@@ -461,19 +491,23 @@ impl Fingerprint<'_> {
             out.push(b')');
             return;
         }
+        let negate = self
+            .negated
+            .borrow()
+            .contains(&(node.location().start() as usize));
         if let Some(n) = node.as_integer_node() {
             out.extend_from_slice(b"int");
-            int_bytes(&n.value(), out);
+            int_bytes_signed(&n.value(), negate, out);
             return;
         }
         if let Some(n) = node.as_float_node() {
             out.extend_from_slice(b"float");
-            f64_bytes(n.value(), out);
+            f64_bytes(if negate { -n.value() } else { n.value() }, out);
             return;
         }
         if let Some(n) = node.as_rational_node() {
             out.extend_from_slice(b"rational");
-            int_bytes(&n.numerator(), out);
+            int_bytes_signed(&n.numerator(), negate, out);
             int_bytes(&n.denominator(), out);
             return;
         }
@@ -491,7 +525,7 @@ impl Fingerprint<'_> {
                 return;
             };
             out.extend_from_slice(b"complex");
-            f64_bytes(value, out);
+            f64_bytes(if negate { -value } else { value }, out);
             return;
         }
         if let Some(n) = node.as_source_line_node() {
@@ -790,7 +824,13 @@ fn interpolates(opening: &[u8]) -> bool {
 }
 
 fn int_bytes(value: &ruby_prism::Integer<'_>, out: &mut Vec<u8>) {
+    int_bytes_signed(value, false, out);
+}
+
+/// [`int_bytes`] of the value, negated when `negate`.
+fn int_bytes_signed(value: &ruby_prism::Integer<'_>, negate: bool, out: &mut Vec<u8>) {
     let (neg, digits) = value.to_u32_digits();
+    let neg = neg != negate;
     let mut digits = digits.to_vec();
     while digits.len() > 1 && digits.last() == Some(&0) {
         digits.pop();
@@ -823,8 +863,12 @@ mod tests {
     use super::*;
 
     fn offsets(code: &str) -> Vec<(usize, usize)> {
+        offsets_engine(code, false)
+    }
+
+    fn offsets_engine(code: &str, whitequark: bool) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(code.as_bytes());
-        let mut v: Vec<_> = check(code.as_bytes(), &parse, true)
+        let mut v: Vec<_> = check(code.as_bytes(), &parse, true, whitequark)
             .iter()
             .map(|o| (o.begin, o.end))
             .collect();
@@ -834,6 +878,21 @@ mod tests {
 
     fn dup(a: &str, b: &str) -> bool {
         !offsets(&format!("if {a}\nelsif {b}\nend\n")).is_empty()
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        let wq = |a: &str, b: &str| {
+            !offsets_engine(&format!("if {a}\nelsif {b}\nend\n"), true).is_empty()
+        };
+        assert!(wq("x == - 1", "x == -1"));
+        assert!(wq("x == + 1.5", "x == 1.5"));
+        assert!(wq("x == - 1r", "x == -1r"));
+        assert!(wq("x == - 1.abs", "x == -1.abs"));
+        assert!(!wq("x == - 1", "x == 1"));
+        assert!(!wq("x == - -1", "x == 1"));
+        assert!(!dup("x == - 1", "x == -1"));
+        assert!(!dup("x == - 1.abs", "x == -1.abs"));
     }
 
     #[test]

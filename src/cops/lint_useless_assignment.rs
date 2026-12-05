@@ -36,10 +36,10 @@
 //!   transcoded to UTF-8 (`decode_bytes`, `buffer_bytes`), as Parser's
 //!   symbols and buffer are for a Shift_JIS or other non-UTF-8 source.
 //!
-//! Known gap: upstream's cops share one VariableForce, so the
-//! `NoMethodError` below (a `HookError`) also stops the other joined cops
-//! (`Lint/UnusedBlockArgument`, ...) for the rest of the file; here only
-//! this cop stops.
+//! Upstream's cops share one VariableForce, so the `NoMethodError` below
+//! (a `HookError`) also stops the other joined cops
+//! (`Lint/UnusedBlockArgument`, ...) for the rest of the file: they find
+//! where with [`abort_event`] (`VariableForce::run_joined`).
 
 use super::mixins::variable_force::{
     AsgnId, Child, Hooks, NodeId, ScopeId, Tree, Type, VarId, VariableForce,
@@ -59,9 +59,9 @@ pub const COP: super::Cop = super::Cop {
             files (2.7/3.4, CRLF, Shift_JIS, loop-assignment literal equality \
             incl. parser_whitequark's `- 1` fold), autocorrect -a/-A on rails/mastodon/\
             discourse and the spec corpus; on the shared VariableForce \
-            (mixins/variable_force.rs). Gap: upstream's HookError (a `for` \
-            with a nested mlhs) also stops the other VariableForce cops; \
-            here only this cop",
+            (mixins/variable_force.rs); its HookError (a `for` with a \
+            nested mlhs) stops the other VariableForce cops too, as \
+            upstream's shared force does",
 };
 
 pub struct UselessAssignment;
@@ -88,25 +88,32 @@ impl super::NativeCop for UselessAssignment {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
-        let mut checker = Checker {
-            file,
-            aborted: false,
-            tree: &tree,
-            offenses: Vec::new(),
-            ignored: Vec::new(),
-            locations: HashSet::new(),
-            names: HashMap::new(),
-        };
-        VariableForce::run(&tree, &mut checker);
+        let tree = file.variable_force_tree();
+        let mut checker = Checker::new(file, &tree, false);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
+}
+
+/// Where this cop's hook raises on `file` (the ordinal of the
+/// `after_leaving_scope` call), for the other cops sharing the force
+/// (`VariableForce::run_joined`). Reports nothing.
+pub fn abort_event(tree: &Tree<'_>, file: &super::FileContext<'_>) -> Option<usize> {
+    let mut checker = Checker::new(file, tree, true);
+    VariableForce::run(tree, &mut checker);
+    checker.abort_event
 }
 
 struct Checker<'t, 'f, 'pr> {
     file: &'t super::FileContext<'f>,
     /// Upstream's hook raised: the force stopped.
     aborted: bool,
+    /// Only finding where the hook raises ([`abort_event`]): no error.
+    probe: bool,
+    /// `after_leaving_scope` calls so far.
+    leaves: usize,
+    /// The `after_leaving_scope` call that raised.
+    abort_event: Option<usize>,
     tree: &'t Tree<'pr>,
     offenses: Vec<Offense>,
     /// `ignored_nodes` (ranges).
@@ -119,8 +126,26 @@ struct Checker<'t, 'f, 'pr> {
 
 const MSG: &str = "Useless assignment to variable - `%s`.";
 
+impl<'t, 'f, 'pr> Checker<'t, 'f, 'pr> {
+    fn new(file: &'t super::FileContext<'f>, tree: &'t Tree<'pr>, probe: bool) -> Self {
+        Checker {
+            file,
+            aborted: false,
+            probe,
+            leaves: 0,
+            abort_event: None,
+            tree,
+            offenses: Vec::new(),
+            ignored: Vec::new(),
+            locations: HashSet::new(),
+            names: HashMap::new(),
+        }
+    }
+}
+
 impl<'pr> Hooks<'pr> for Checker<'_, '_, 'pr> {
     fn after_leaving_scope(&mut self, vf: &VariableForce<'_, 'pr>, scope: ScopeId) {
+        self.leaves += 1;
         for &v in &vf.scopes[scope].variables {
             if self.aborted {
                 return;
@@ -167,14 +192,17 @@ impl<'pr> Checker<'_, '_, 'pr> {
                 // enabled line. The force stops (`Force::HookError`).
                 let line0 = crate::cops::util::line0(self.file.source, range.0);
                 if self.file.enabled_line(COP_NAME, line0) {
-                    self.file.cop_error(super::CopError {
-                        cop: COP_NAME,
-                        line: None,
-                        column: None,
-                        class: "NoMethodError".into(),
-                        message: "undefined method `source_range' for nil".into(),
-                    });
+                    if !self.probe {
+                        self.file.cop_error(super::CopError {
+                            cop: COP_NAME,
+                            line: None,
+                            column: None,
+                            class: "NoMethodError".into(),
+                            message: "undefined method `source_range' for nil".into(),
+                        });
+                    }
                     self.aborted = true;
+                    self.abort_event = Some(self.leaves);
                     return;
                 }
             }

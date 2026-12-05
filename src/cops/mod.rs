@@ -45,7 +45,9 @@
 //!   Ruby and Rails versions as recorded in `vendor/rubocop/registry.json`.
 //! - Syntax: a cop never sees a file Prism rejects, or one the worker's
 //!   parser rejects for the target Ruby (upstream runs no cop but
-//!   `Lint/Syntax` on those); such files go to the bridge whole.
+//!   `Lint/Syntax` on those). At a Prism target, when every cop in the
+//!   team is a core cop, the runner reports `Lint/Syntax` for them natively
+//!   (`lint_syntax::prism_offenses`); otherwise they go to the bridge whole.
 //! - Disable comments, `Lint/RedundantCopDisableDirective`, sorting.
 //! - Autocorrect: whether the cop corrects in this run (`-a`/`-A`,
 //!   `AutoCorrect`, `Safe`/`SafeAutoCorrect`, from the cop's
@@ -72,6 +74,14 @@
 //!   `Lint` and `Security` warning, `Metrics` refactor, everything else
 //!   convention) unless the cop passes `severity:` itself;
 //! - `message`: the bare message (no `Cop/Name: ` prefix, no details);
+//! - `message_state`: `None` for a plain UTF-8 message. A message that
+//!   quotes non-ASCII bytes of a `# encoding: binary` source is a binary
+//!   Ruby string upstream, written out byte for byte (or making a formatter
+//!   raise): quote such text with `SourceFile::quote` (or `exact_text` when
+//!   the correction uses it too, turned back into bytes with `text_bytes`),
+//!   and set the state of the string upstream's cop builds
+//!   (`State::FORMATTED_BINARY` for `format`, `State::BINARY` for
+//!   interpolation); see `src/rstring.rs`;
 //! - `begin`/`end`: the offense range as byte offsets into
 //!   `SourceFile::raw` (upstream's character offsets are converted at the
 //!   reporting boundary; CRLF and non-UTF-8 encodings are handled there);
@@ -166,6 +176,9 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// The Parser-shaped tree the `VariableForce` cops share, built on
+    /// first use by [`Self::variable_force_tree`].
+    pub variable_force_tree: std::cell::OnceCell<mixins::variable_force::Tree<'a>>,
     /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
     /// drained by the runner after each cop.
     pub errors: std::cell::RefCell<Vec<CopError>>,
@@ -195,6 +208,15 @@ pub struct FileContext<'a> {
     /// Corrections tied to no offense ([`Self::correct`]), drained by the
     /// runner after each cop.
     pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
+    /// The cops of [`mixins::variable_force::JOINING_COPS`] that share
+    /// upstream's one `VariableForce` with the cop being run on this file
+    /// (the native cops of its `Commissioner`: correcting or not), in team
+    /// order; set by the runner. See `VariableForce::run_joined`.
+    pub force_cops: std::cell::RefCell<Vec<&'static str>>,
+    /// Where `Lint/UselessAssignment`'s hook raises on this file (the
+    /// ordinal of the `after_leaving_scope` call), computed once by
+    /// `VariableForce::run_joined`.
+    pub vf_abort: std::cell::OnceCell<Option<usize>>,
 }
 
 /// A correction a cop makes with upstream's `Base#correct(range)` outside
@@ -236,6 +258,7 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            variable_force_tree: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
@@ -244,6 +267,8 @@ impl<'a> FileContext<'a> {
             parallel: false,
             registry: None,
             corrections: std::cell::RefCell::new(Vec::new()),
+            force_cops: std::cell::RefCell::new(Vec::new()),
+            vf_abort: std::cell::OnceCell::new(),
         }
     }
 
@@ -315,6 +340,12 @@ impl<'a> FileContext<'a> {
         self.tokens.get_or_init(|| {
             crate::tokens::Tokens::for_file(self.source, &self.parse.node(), self.config)
         })
+    }
+
+    /// [`mixins::variable_force::Tree::for_file`], built once per file.
+    pub fn variable_force_tree(&self) -> &mixins::variable_force::Tree<'a> {
+        self.variable_force_tree
+            .get_or_init(|| mixins::variable_force::Tree::for_file(self))
     }
 }
 

@@ -8,6 +8,7 @@ use crate::config::bridge::BridgeRegistry;
 use crate::config::value::hget;
 use crate::config::{Config, CopConfig, RegistryOptions, Value};
 use crate::cops::ConfiguredCop;
+use crate::cops::mixins::variable_force::JOINING_COPS;
 use crate::directives::{CopIndex, DirectiveConfig};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -215,6 +216,26 @@ impl ConfigPlan {
                     expected_native_failed(n, &why, &config);
                 }
             }
+            // Upstream's VariableForce cops share one force, whose hook
+            // errors stop all of them: keep them on one side, all in the
+            // bridge when one of them can't be native.
+            if JOINING_COPS
+                .iter()
+                .any(|j| names.iter().any(|n| n == j) && !native.contains_key(*j))
+            {
+                for j in JOINING_COPS {
+                    if native.remove(j).is_some()
+                        && expect.is_some_and(|x| expects(x, j))
+                        && enabled.iter().any(|n| n == j)
+                    {
+                        expected_native_failed(
+                            j,
+                            "another VariableForce cop runs in the bridge, and the cops sharing upstream's force go there together",
+                            &config,
+                        );
+                    }
+                }
+            }
         } else if let Some(x) = expect {
             if let Some(n) = enabled.iter().find(|n| expects(x, n)) {
                 let why = if sel.bridge_only {
@@ -261,6 +282,9 @@ impl ConfigPlan {
     }
 
     pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
+        if let Some(c) = self.config.cached_badge(cop) {
+            return c;
+        }
         let mut m = self.badge_configs.lock().unwrap();
         m.entry(cop.to_string())
             .or_insert_with(|| self.config.for_badge_arc(cop))

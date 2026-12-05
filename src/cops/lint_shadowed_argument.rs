@@ -38,9 +38,10 @@
 //! * argument names reach the message transcoded to UTF-8 (`decode_bytes`),
 //!   as Parser's symbols are for a Shift_JIS or other non-UTF-8 source.
 //!
-//! Known gap: upstream's cops share one VariableForce, so a `HookError`
-//! raised by another joined cop (`Lint/UselessAssignment` on a `for` with a
-//! nested `mlhs`) also stops this cop for the rest of the file.
+//! Upstream's cops share one VariableForce, so a `HookError` raised by
+//! another joined cop (`Lint/UselessAssignment` on a `for` with a nested
+//! `mlhs`) also stops this cop for the rest of the file:
+//! `VariableForce::run_joined` stops the walk at the same hook.
 
 use super::mixins::variable_force::{
     Hooks, NodeId, Reference, ScopeId, Tree, Type, VarId, VariableForce,
@@ -58,8 +59,8 @@ pub const COP: super::Cop = super::Cop {
             IgnoreImplicitReferences: true on the default repos, all 30k \
             rubocop spec snippets at Ruby 2.7 and 3.4 (both option values \
             at 3.4), edge files (2.7/3.4, CRLF, Shift_JIS); on the shared \
-            VariableForce (mixins/variable_force.rs). Gap: a HookError from \
-            another VariableForce cop does not stop this one",
+            VariableForce (mixins/variable_force.rs), stopping with it on \
+            Lint/UselessAssignment's HookError",
 };
 
 const MSG: &str = "Argument `%s` was shadowed by a local variable before it was used.";
@@ -90,7 +91,7 @@ impl super::NativeCop for ShadowedArgument {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         let mut checker = Checker {
             file,
             cfg: self,
@@ -98,7 +99,7 @@ impl super::ConfiguredCop for Cfg {
             offenses: Vec::new(),
             locations: HashSet::new(),
         };
-        VariableForce::run(&tree, &mut checker);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

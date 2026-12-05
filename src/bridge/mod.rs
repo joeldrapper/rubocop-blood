@@ -402,7 +402,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                 .as_str()
                 .and_then(Severity::parse)
                 .unwrap_or(Severity::Warning),
-            message: o["msg"].as_str().unwrap_or("").to_string(),
+            message: pool::message(&o["msg"]).0,
             begin: u(&o["b"]),
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
@@ -414,7 +414,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                             begin: u(&e[0]),
                             end: u(&e[1]),
                             replacement: pool::edit_bytes(e),
-                            replacement_json: e[4].as_str().map(String::from),
+                            replacement_json: pool::edit_json(e),
                         })
                         .collect()
                 })

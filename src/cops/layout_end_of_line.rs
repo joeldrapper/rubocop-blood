@@ -29,7 +29,7 @@ use crate::source::SourceFile;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&EndOfLine),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     notes: "`native` is `lf`, as upstream on Linux.",
     ..super::Cop::BRIDGE
 };

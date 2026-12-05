@@ -819,6 +819,16 @@ impl ParserEq<'_> {
     /// spans source lines.
     fn string(&self, n: &StringNode<'_>, out: &mut Vec<u8>) {
         let opening = n.opening_loc().map(|l| l.as_slice());
+        // Parser builds an empty `%q()`/`%()`/`%Q()` (also `%Q(\` newline `)`)
+        // or heredoc as `(dstr)`. (A `"\` newline `"` is `(str "")` under
+        // parser_whitequark but `(dstr)` under Prism's translation; this
+        // keeps the former.)
+        if n.unescaped().is_empty()
+            && opening.is_some_and(|o| o.starts_with(b"%") || o.starts_with(b"<<"))
+        {
+            out.extend_from_slice(b"(dstr)");
+            return;
+        }
         let kind = match heredoc_kind(opening) {
             Some(b'~') => Lit::Squiggly,
             Some(_) if opening.is_some_and(|o| o.contains(&b'\'')) => Lit::Plain,
@@ -1004,6 +1014,54 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
         // `(send (int -1) :-@)`.
         && r.location().as_slice().first().is_some_and(u8::is_ascii_digit))
     .then_some(r)
+}
+
+/// [`signed_numeric`] extended to postfix chains: Parser folds a spaced sign
+/// into an unsigned numeric literal before any postfix call on it, so
+/// `- 1.abs` is `(send (int -1) :abs)` where Prism has `-@` around
+/// `1.abs`. A binary `**` right above the literal stays under the sign in
+/// both (`- 2 ** 2`). Returns the operand, Parser's node for the whole sign
+/// call (its range starts at the sign), and the literal the sign folds into.
+/// Only meaningful under parser_whitequark.
+pub fn signed_numeric_operand<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+) -> Option<(Node<'pr>, Node<'pr>)> {
+    let operand = call.receiver()?;
+    if !matches!(call.name().as_slice(), b"-@" | b"+@")
+        || call.call_operator_loc().is_some()
+        || call.arguments().is_some()
+        || call.block().is_some()
+        || call.location().start() >= operand.location().start()
+    {
+        return None;
+    }
+    let mut node = operand;
+    let mut above: Option<ruby_prism::CallNode<'pr>> = None;
+    loop {
+        if node.as_integer_node().is_some()
+            || node.as_float_node().is_some()
+            || node.as_rational_node().is_some()
+            || node.as_imaginary_node().is_some()
+        {
+            break;
+        }
+        let c = node.as_call_node()?;
+        let r = c.receiver()?;
+        if r.location().start() != c.location().start() {
+            return None;
+        }
+        above = Some(c);
+        node = r;
+    }
+    let pow = above
+        .as_ref()
+        .is_some_and(|c| c.call_operator_loc().is_none() && c.name().as_slice() == b"**");
+    let unsigned = node
+        .location()
+        .as_slice()
+        .first()
+        .is_some_and(u8::is_ascii_digit);
+    (!pow && unsigned).then(|| (call.receiver().expect("checked above"), node))
 }
 
 /// Whether two sexps that differ bytewise are equal under Parser node `==`:
@@ -1209,5 +1267,159 @@ mod tests {
         assert!(!folds("- -1.0"));
         assert!(!folds("+ -1"));
         assert!(!folds("-(1)"));
+    }
+
+    /// The operand and literal sources when the first statement of `src`, a
+    /// call, folds as a signed literal under a postfix chain.
+    fn operand(src: &str) -> Option<(String, String)> {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        let text = |n: &ruby_prism::Node<'_>| {
+            String::from_utf8_lossy(n.location().as_slice()).into_owned()
+        };
+        super::signed_numeric_operand(&stmt.as_call_node()?).map(|(o, l)| (text(&o), text(&l)))
+    }
+
+    #[test]
+    fn folds_a_sign_through_a_postfix_chain() {
+        let pair = |o: &str, l: &str| Some((o.to_string(), l.to_string()));
+        assert_eq!(operand("- 1"), pair("1", "1"));
+        assert_eq!(operand("- 1.times { }"), pair("1.times { }", "1"));
+        assert_eq!(operand("+ 1.5.abs.to_s"), pair("1.5.abs.to_s", "1.5"));
+        assert_eq!(operand("- 1[0]"), pair("1[0]", "1"));
+        assert_eq!(operand("- 1.**(2)"), pair("1.**(2)", "1"));
+        assert_eq!(operand("- 2 ** 2"), None);
+        assert_eq!(operand("- -1.abs"), None);
+        assert_eq!(operand("-(1).abs"), None);
+        assert_eq!(operand("-1.abs"), None);
+        assert_eq!(operand("- x.abs"), None);
+    }
+
+    /// Whether the last two statements of `a` and `b` (one per line, in a
+    /// method, where `yield` is valid) serialize alike.
+    fn same(a: &str, b: &str) -> bool {
+        let src = format!("def m\n{a}\n{b}\nend\n");
+        let parse = ruby_prism::parse(src.as_bytes());
+        assert!(parse.errors().next().is_none(), "{src}");
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let def = program.statements().body().iter().next().unwrap();
+        let def = def.as_def_node().unwrap();
+        let stmts = def.body().unwrap();
+        let body: Vec<_> = stmts.as_statements_node().unwrap().body().iter().collect();
+        let [.., x, y] = &body[..] else {
+            panic!("{src}");
+        };
+        super::parser_sexp(src.as_bytes(), x) == super::parser_sexp(src.as_bytes(), y)
+    }
+
+    /// Expectations from upstream (`==` of the Parser nodes, alike for
+    /// parser_whitequark and parser_prism). Equal in upstream but not yet
+    /// here (this serialization only misses equalities): `|(a, *b)|`
+    /// destructuring, `it` blocks, `case` with an empty `else`, and `while`/
+    /// `until` modifiers against the keyword form.
+    #[test]
+    fn structural_equality_matches_parser() {
+        let equal = [
+            ("foo { 1 }", "foo do 1 end"),
+            ("foo { 1 }", "foo {  1  }"),
+            ("foo { |x| x }", "foo do |x| x end"),
+            ("foo { |x| }", "foo { |x,| }"),
+            ("foo { || }", "foo { }"),
+            ("foo { |a; b| }", "foo { |a;b| }"),
+            (
+                "foo { |a = 1, *r, k:, o: 2, **kw, &blk| }",
+                "foo {|a=1,*r,k:,o:2,**kw,&blk|}",
+            ),
+            ("foo { _1 + _2 }", "foo {  _1 + _2 }"),
+            ("foo { _1 }", "foo { _1; }"),
+            ("foo { |a| }", "foo { |a,| }"),
+            ("foo do |x|\n  x.bar(1)\nend", "foo { |x| x.bar 1 }"),
+            ("foo { |x| [x, 1] }", "foo {|x|[x,1]}"),
+            // A heredoc body follows the block; `<<~` compares dedented.
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n    a\nT"),
+            ("foo { <<~T }\n  a\nT", "foo do <<~T end\n  a\nT"),
+            ("a.b { |x| x }.c", "a.b do |x| x end.c"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("-> do 1 end", "-> { 1 }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("super { 1 }", "super do 1 end"),
+            ("super(1) { }", "super(1) do end"),
+            ("a ? b : c", "if a then b else c end"),
+            ("b if a", "if a; b; end"),
+            ("b unless a", "if a; else b; end"),
+            ("unless a; b; else c; end", "if a; c; else b; end"),
+            (
+                "if a; b; elsif c; d; end",
+                "if a; b; else; if c; d; end; end",
+            ),
+            ("x if /x/", "if /x/ then x end"),
+            ("!a", "not a"),
+            ("a && b", "a and b"),
+            ("case x; when 1 then a; b; end", "case x; when 1; a; b; end"),
+            ("begin; a; b; end", "begin a; b end"),
+            ("yield(1)", "yield 1"),
+            ("loop { break 1, 2 }", "loop do break 1, 2 end"),
+            ("return if a", "if a then return end"),
+            ("x = 1; x += 1", "x  +=  1"),
+            ("@x ||= 1", "@x  ||=  1"),
+        ];
+        let mut bad = vec![];
+        for (a, b) in equal {
+            if !same(a, b) {
+                bad.push(format!("{a:?} == {b:?}"));
+            }
+        }
+        let different = [
+            ("foo { |x| x }", "foo { |y| y }"),
+            ("foo { |x| }", "foo { |x; y| }"),
+            ("foo { |(a)| }", "foo { |a| }"),
+            ("foo { |a = 1| }", "foo { |a = 2| }"),
+            ("foo { |&| }", "foo { |&b| }"),
+            ("foo { |**nil| }", "foo { |**| }"),
+            ("foo { _1 }", "foo { _2 }"),
+            ("foo { _2 }", "foo { |a, b| }"),
+            ("foo { it }", "foo { |it| it }"),
+            ("foo { it.a }", "foo { it.b }"),
+            ("foo { |a| }", "foo { |(a)| }"),
+            ("foo { |a,| }", "foo { |(a)| }"),
+            ("foo { |a| }", "foo { |a, b| }"),
+            ("foo { |a,| }", "foo { |a, b| }"),
+            ("foo { _1 }", "foo { |a| a }"),
+            ("foo { it }", "foo { |a| a }"),
+            ("foo { _1 }", "foo { it }"),
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n  b\nT"),
+            (
+                "foo { bar(<<~T) }\n  a\n  #{x}\nT",
+                "foo { bar(<<~T) }\n  a\n  #{y}\nT",
+            ),
+            ("a&.b { }", "a.b { }"),
+            ("foo { begin; a; end }", "foo { a }"),
+            ("super { }", "super() { }"),
+            ("if a; b; elsif c; d; end", "a ? b : (c ? d : nil)"),
+            ("if a then end", "a ? nil : nil"),
+            ("if a; nil; end", "if a; end"),
+            ("if a...b then end", "if a..b then end"),
+            ("begin; a; b; end", "(a; b)"),
+            ("begin; a; end", "a"),
+            ("begin; b; end while a", "b while a"),
+            ("return 1, 2", "return [1, 2]"),
+            ("return nil", "return"),
+            ("loop { next }", "loop { next() }"),
+            ("yield [1]", "yield 1"),
+            ("super", "super()"),
+            ("x = 1; x += 1", "x -= 1"),
+            ("x = 1; x += 1", "x = x + 1"),
+            ("@x ||= 1", "@x &&= 1"),
+        ];
+        for (a, b) in different {
+            if same(a, b) {
+                bad.push(format!("{a:?} != {b:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

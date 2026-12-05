@@ -43,13 +43,35 @@ impl From<Clobbering> for CorrectorError {
     }
 }
 
+/// An action's replacement: the text, and for an object a cop passed that
+/// is not a String (`corrector.replace(range, :sym)`, an upstream bug) that
+/// object's class. Parser keeps the object as it is: two replacements are
+/// equal only when both are (a Symbol never equals a String), `process`
+/// joins it into the source as its text, and rubocop-md's
+/// `Document#corrected_source` calls `gsub!` on it, which raises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Replacement {
+    text: Vec<u8>,
+    class: Option<Arc<str>>,
+}
+
+impl Replacement {
+    fn string(text: Vec<u8>) -> Replacement {
+        Replacement { text, class: None }
+    }
+}
+
+/// One of `ordered_replacements`: `(begin, end, text, class)`, the class
+/// of a replacement that is not a String.
+type Ordered = (i64, i64, Vec<u8>, Option<Arc<str>>);
+
 /// `TreeRewriter::Action`: immutable, shared between trees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
     begin: i64,
     end: i64,
     insert_before: Vec<u8>,
-    replacement: Option<Vec<u8>>,
+    replacement: Option<Replacement>,
     insert_after: Vec<u8>,
     children: Vec<Arc<Action>>,
 }
@@ -81,6 +103,9 @@ pub struct Node {
     pub end: usize,
     pub insert_before: Vec<u8>,
     pub replacement: Option<Vec<u8>>,
+    /// The class of a replacement that is not a String (`"Symbol"`); see
+    /// [`Corrector::replace_object`].
+    pub replacement_class: Option<Arc<str>>,
     pub insert_after: Vec<u8>,
     pub children: Vec<Node>,
 }
@@ -118,14 +143,17 @@ impl Action {
             && self
                 .replacement
                 .as_ref()
-                .is_none_or(|r| r.is_empty() && self.range_empty())
+                .is_none_or(|r| r.text.is_empty() && self.range_empty())
     }
 
     /// `Action#insertion?`
     fn is_insertion(&self) -> bool {
         !self.insert_before.is_empty()
             || !self.insert_after.is_empty()
-            || self.replacement.as_ref().is_some_and(|r| !r.is_empty())
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|r| !r.text.is_empty())
     }
 
     /// `Action#combine`
@@ -151,7 +179,7 @@ impl Action {
         range: Option<(i64, i64)>,
         children: Option<Vec<Arc<Action>>>,
         insert_before: Option<Vec<u8>>,
-        replacement: Option<Option<Vec<u8>>>,
+        replacement: Option<Option<Replacement>>,
         insert_after: Option<Vec<u8>>,
     ) -> Result<Action, Clobbering> {
         let (begin, end) = range.unwrap_or((self.begin, self.end));
@@ -293,19 +321,20 @@ impl Action {
             .combine_children(&action.children)
     }
 
-    /// `Action#ordered_replacements`
-    fn ordered_replacements(&self, out: &mut Vec<(i64, i64, Vec<u8>)>) {
+    /// `Action#ordered_replacements`, with the class of each replacement
+    /// that is not a String (insertions always are: `wrap` calls `to_s`).
+    fn ordered_replacements(&self, out: &mut Vec<Ordered>) {
         if !self.insert_before.is_empty() {
-            out.push((self.begin, self.begin, self.insert_before.clone()));
+            out.push((self.begin, self.begin, self.insert_before.clone(), None));
         }
         if let Some(r) = &self.replacement {
-            out.push((self.begin, self.end, r.clone()));
+            out.push((self.begin, self.end, r.text.clone(), r.class.clone()));
         }
         for c in &self.children {
             c.ordered_replacements(out);
         }
         if !self.insert_after.is_empty() {
-            out.push((self.end, self.end, self.insert_after.clone()));
+            out.push((self.end, self.end, self.insert_after.clone(), None));
         }
     }
 
@@ -314,7 +343,8 @@ impl Action {
             begin: self.begin as usize,
             end: self.end as usize,
             insert_before: self.insert_before.clone(),
-            replacement: self.replacement.clone(),
+            replacement: self.replacement.as_ref().map(|r| r.text.clone()),
+            replacement_class: self.replacement.as_ref().and_then(|r| r.class.clone()),
             insert_after: self.insert_after.clone(),
             children: self.children.iter().map(|c| c.to_node()).collect(),
         }
@@ -325,7 +355,10 @@ impl Action {
             begin: n.begin as i64,
             end: n.end as i64,
             insert_before: n.insert_before.clone(),
-            replacement: n.replacement.clone(),
+            replacement: n.replacement.as_ref().map(|t| Replacement {
+                text: t.clone(),
+                class: n.replacement_class.clone(),
+            }),
             insert_after: n.insert_after.clone(),
             children: n.children.iter().map(Action::from_node).collect(),
         })
@@ -406,7 +439,7 @@ impl Corrector {
         begin: usize,
         end: usize,
         insert_before: Vec<u8>,
-        replacement: Option<Vec<u8>>,
+        replacement: Option<Replacement>,
         insert_after: Vec<u8>,
     ) -> Result<(), CorrectorError> {
         if begin > end || end > self.len {
@@ -430,7 +463,38 @@ impl Corrector {
         end: usize,
         content: impl Into<Vec<u8>>,
     ) -> Result<(), CorrectorError> {
-        self.combine(begin, end, vec![], Some(content.into()), vec![])
+        let r = Replacement::string(content.into());
+        self.combine(begin, end, vec![], Some(r), vec![])
+    }
+
+    /// `replace` with an object that is not a String, of class `class`
+    /// (`"Symbol"`, `"Array"`) and written as `text` (`[object].join`):
+    /// what an upstream cop does with `corrector.replace(range, :sym)`.
+    /// It rewrites a Ruby file like the String `text`, but never equals a
+    /// String replacement, and a Markdown file can't be rewritten with it
+    /// ([`Corrector::object_replacement`]).
+    pub fn replace_object(
+        &mut self,
+        begin: usize,
+        end: usize,
+        content: impl Into<Vec<u8>>,
+        class: &str,
+    ) -> Result<(), CorrectorError> {
+        let r = Replacement {
+            text: content.into(),
+            class: Some(Arc::from(class)),
+        };
+        self.combine(begin, end, vec![], Some(r), vec![])
+    }
+
+    /// `replace(range, content.to_sym)`.
+    pub fn replace_symbol(
+        &mut self,
+        begin: usize,
+        end: usize,
+        content: impl Into<Vec<u8>>,
+    ) -> Result<(), CorrectorError> {
+        self.replace_object(begin, end, content, "Symbol")
     }
 
     pub fn wrap(
@@ -501,8 +565,18 @@ impl Corrector {
         let mut out = vec![];
         self.root.ordered_replacements(&mut out);
         out.into_iter()
-            .map(|(b, e, t)| (b.max(0) as usize, e.max(0) as usize, t))
+            .map(|(b, e, t, _)| (b.max(0) as usize, e.max(0) as usize, t))
             .collect()
+    }
+
+    /// The class of the first of `as_replacements` that is not a String,
+    /// if any: rubocop-md's `Document#corrected_source` raises
+    /// `NoMethodError` on it (``undefined method `gsub!' for an instance of
+    /// Symbol``).
+    pub fn object_replacement(&self) -> Option<Arc<str>> {
+        let mut out = vec![];
+        self.root.ordered_replacements(&mut out);
+        out.into_iter().find_map(|(_, _, _, class)| class)
     }
 
     /// `TreeRewriter#process` on `source` as is (the bytes the positions
@@ -617,6 +691,53 @@ mod tests {
         assert_eq!(a.merge(&b), Err(Clobbering));
         assert_eq!(a.rewrite(b"abc"), b"xbc");
         assert_eq!(Corrector::from_nodes(3, &a.nodes()), a);
+    }
+
+    #[test]
+    fn symbol_replacements() {
+        // Rewritten as their text, and reported for rubocop-md.
+        let mut c = Corrector::new(6);
+        c.replace_symbol(0, 6, "$stdout").unwrap();
+        assert_eq!(c.rewrite(b"STDOUT"), b"$stdout");
+        assert_eq!(c.object_replacement().as_deref(), Some("Symbol"));
+        let mut s = Corrector::new(6);
+        s.replace(0, 6, "$stdout").unwrap();
+        assert_eq!(s.object_replacement(), None);
+        // A Symbol never equals a String (`@replacement != action.replacement`).
+        assert_eq!(s.clone().merge(&c), Err(Clobbering));
+        assert_eq!(c.clone().merge(&s), Err(Clobbering));
+        let mut c2 = Corrector::new(6);
+        c2.replace_symbol(0, 6, "$stdout").unwrap();
+        assert!(c2.merge(&c).is_ok());
+        assert_eq!(c2.object_replacement().as_deref(), Some("Symbol"));
+        // Insertions on the same range keep it (`action.replacement ||
+        // @replacement`), whichever comes first.
+        let mut w = Corrector::new(6);
+        w.wrap(0, 6, "(", ")").unwrap();
+        let mut m = w.clone();
+        m.merge(&c).unwrap();
+        assert_eq!(m.rewrite(b"STDOUT"), b"($stdout)");
+        assert_eq!(m.object_replacement().as_deref(), Some("Symbol"));
+        let mut m = c.clone();
+        m.merge(&w).unwrap();
+        assert_eq!(m.object_replacement().as_deref(), Some("Symbol"));
+        // A String replacement of the same text after it on a wider range
+        // swallows it: an insertion, so that clobbers.
+        let mut wide = Corrector::new(8);
+        wide.replace_symbol(0, 6, "$stdout").unwrap();
+        assert_eq!(wide.replace(0, 8, "x"), Err(CorrectorError::Clobbering));
+        // An empty Symbol inside a wider replacement is swallowed silently.
+        let mut e = Corrector::new(8);
+        e.replace_symbol(2, 2, "").unwrap();
+        assert!(e.is_empty());
+        let mut e = Corrector::new(8);
+        e.replace_symbol(2, 4, "").unwrap();
+        e.replace(0, 8, "x").unwrap();
+        assert_eq!(e.object_replacement(), None);
+        // The class survives the bridge's node form.
+        let back = Corrector::from_nodes(6, &m.nodes());
+        assert_eq!(back, m);
+        assert_eq!(back.nodes()[0].replacement_class.as_deref(), Some("Symbol"));
     }
 
     #[test]

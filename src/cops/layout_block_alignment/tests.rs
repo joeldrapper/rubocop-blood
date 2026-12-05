@@ -45,11 +45,21 @@ fn run(src: &str, options: &str) -> (Summary, String) {
             (l, c, o.message.clone(), o.correctable)
         })
         .collect();
-    let mut edits: Vec<&Edit> = offenses.iter().flat_map(|o| &o.edits).collect();
-    edits.sort_by_key(|e| std::cmp::Reverse(e.begin));
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = offenses
+        .iter()
+        .flat_map(|o| match &o.corrector {
+            Some(c) => c.as_replacements(),
+            None => o
+                .edits
+                .iter()
+                .map(|e| (e.begin, e.end, e.replacement.clone()))
+                .collect(),
+        })
+        .collect();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
     let mut out = src.as_bytes().to_vec();
-    for e in edits {
-        out.splice(e.begin..e.end, e.replacement.iter().copied());
+    for (b, e, r) in edits {
+        out.splice(b..e, r);
     }
     let _ = std::fs::remove_dir_all(&dir);
     (summary, String::from_utf8(out).unwrap())

@@ -76,13 +76,13 @@ impl super::NativeCop for ShadowingOuterLocalVariable {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         let mut checker = Checker {
             file,
             tree: &tree,
             offenses: Vec::new(),
         };
-        VariableForce::run(&tree, &mut checker);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

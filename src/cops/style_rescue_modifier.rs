@@ -40,8 +40,8 @@ const MSG: &str = "Avoid using `rescue` in its modifier form.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RescueModifier),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect -a/-A: spec corpus, 10 repo runs (379 offenses), scratch cases (parens, ternary, heredocs, orphaned comma, CRLF, Width 4); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there)",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff 4 spec groups + 10 repo dirs (379 offenses), difftest repos (379) and full spec suite (123), autocorrect -a/-A on repos (67+2+1 files) and minicorpus (144 offenses, 136 files); IndentationWidth 0/3/false/'4', Layout/IndentationWidth Width 4/nil, targets 2.7/3.3/3.4, parser_prism and parser_whitequark on scratch edge cases (parens incl. heredoc/comment before `)`, ternary `?`, orphaned comma, CRLF, multibyte, tabs, &., numblock/itblock, endless def, nested rescues); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

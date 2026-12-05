@@ -44,10 +44,9 @@
 //! `* _ a`, as upstream does). Names reach messages and replacements
 //! transcoded to UTF-8, as Parser's symbols and buffer are.
 //!
-//! Known gap (shared with the other VariableForce cops): upstream's joined
-//! cops share one force, so `Lint/UselessAssignment`'s `HookError` (a
-//! `for` with a nested `mlhs`) also stops this cop for the rest of the
-//! file; here it does not.
+//! Upstream's joined cops share one force, so `Lint/UselessAssignment`'s
+//! `HookError` (a `for` with a nested `mlhs`) also stops this cop for the
+//! rest of the file (`VariableForce::run_joined`).
 
 use super::mixins::variable_force::{Hooks, NodeId, ScopeId, Tree, Type, VarId, VariableForce};
 use crate::config::value::Value;
@@ -66,8 +65,8 @@ pub const COP: super::Cop = super::Cop {
             IgnoreNotImplementedMethods, NotImplementedExceptions), edge files \
             (2.7/3.4, CRLF, Shift_JIS), autocorrect -a/-A on rails/mastodon/\
             discourse and the spec corpus; on the shared VariableForce \
-            (mixins/variable_force.rs). Gap: Lint/UselessAssignment's \
-            HookError does not stop this cop",
+            (mixins/variable_force.rs), stopping with it on \
+            Lint/UselessAssignment's HookError",
 };
 
 pub struct UnusedMethodArgument;
@@ -119,7 +118,7 @@ impl super::NativeCop for UnusedMethodArgument {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         let mut checker = Checker {
             cfg: self,
             file,
@@ -127,7 +126,7 @@ impl super::ConfiguredCop for Cfg {
             offenses: Vec::new(),
             locations: HashSet::new(),
         };
-        VariableForce::run(&tree, &mut checker);
+        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

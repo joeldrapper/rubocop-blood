@@ -47,8 +47,8 @@ const MSG: &str = "Prefer string interpolation to string concatenation.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&StringConcatenation),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff/difftest (repos + full spec suite), -a/-A on repos and mini spec corpus; Mode aggressive/conservative on repos and an edge file (CRLF, Latin-1, binary, multibyte, &., blocks/numblock/itblock, heredocs, __FILE__, #{/#@ escaping, no-arg + NoMethodError) at 2.7, 3.4, parser_prism and parser_whitequark 3.4.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
