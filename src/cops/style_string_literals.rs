@@ -142,13 +142,49 @@ impl super::NativeCop for StringLiterals {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let masked = mask_multibyte(file.source);
         check_with(
-            &file.source.raw,
+            masked.as_deref().unwrap_or(&file.source.raw),
             &file.parse.node(),
             self,
             ValueEncoding::of(file.source),
         )
     }
+}
+
+/// Upstream matches its regexps (`double_quotes_required?`, the `\`-newline
+/// split, ...) on the source re-encoded to UTF-8, where no byte of a
+/// non-ASCII character is ASCII. In Shift_JIS, Windows-31J, Big5 or GBK a
+/// trail byte can be `\`, `{`, `@` or `` ` `` (`"\x83\x5c"` is `"ソ"`), so
+/// every byte of a multibyte character becomes 0x80 here and the byte-wise
+/// scans see only the ASCII characters upstream sees. Positions are kept.
+/// `None` when nothing changes (UTF-8, binary or ASCII-only sources).
+fn mask_multibyte(source: &crate::source::SourceFile) -> Option<Vec<u8>> {
+    let enc = source.encoding();
+    let raw = &source.raw;
+    if enc.is_binary() || enc.name == "UTF-8" || raw.is_ascii() {
+        return None;
+    }
+    let mut out = raw.clone();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        // Encodings native code does not transcode (Big5, GBK, ...) are
+        // approximated as two bytes per non-ASCII character, as in
+        // `crate::source::encodings`.
+        let len = if enc.transcodes() {
+            source.char_len_at(raw, i)
+        } else {
+            2
+        };
+        let end = (i + len).min(raw.len());
+        out[i..end].fill(0x80);
+        i = end;
+    }
+    Some(out)
 }
 
 /// Runs the cop over one parsed file.
@@ -851,6 +887,40 @@ mod tests {
 
     fn sources(src: &str, cfg: &Config) -> Vec<String> {
         offenses(src, cfg).into_iter().map(|o| o.2).collect()
+    }
+
+    /// Offense sources for a file in a magic-comment encoding, scanned as
+    /// `investigate` does.
+    fn encoded_offenses(raw: &[u8], cfg: &Config) -> Vec<Vec<u8>> {
+        let source = crate::source::SourceFile::from_bytes("t.rb".into(), raw.to_vec());
+        let result = ruby_prism::parse(raw);
+        let masked = mask_multibyte(&source);
+        let src = masked.as_deref().unwrap_or(raw);
+        check_with(src, &result.node(), cfg, ValueEncoding::of(&source))
+            .into_iter()
+            .map(|o| raw[o.begin..o.end].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn multibyte_trail_bytes_are_not_ascii() {
+        // "ソソ", "ソa", "ソ\t" and 'ソa' in Shift_JIS: each ソ ends in 0x5c.
+        let raw = b"# encoding: Shift_JIS\na = \"\x83\x5c\x83\x5c\"\nb = \"\x83\x5ca\"\nc = \"\x83\x5c\\t\"\nd = '\x83\x5ca'\n";
+        assert_eq!(
+            encoded_offenses(raw, &cfg(SQ, false)),
+            vec![b"\"\x83\x5c\x83\x5c\"".to_vec(), b"\"\x83\x5ca\"".to_vec()]
+        );
+        assert_eq!(
+            encoded_offenses(raw, &cfg(DQ, false)),
+            vec![b"'\x83\x5ca'".to_vec()]
+        );
+        // Not a line continuation: two Parser `str`s, so no `on_str`.
+        let raw = b"# encoding: Shift_JIS\na = \"\x83\x5c\nb\"\n";
+        assert_eq!(
+            encoded_offenses(raw, &cfg(SQ, false)),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(encoded_offenses(raw, &cfg(SQ, true)).len(), 1);
     }
 
     // configured with single quotes preferred
