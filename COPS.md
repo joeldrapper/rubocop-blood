@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 46 | 0 | 189 | 159 | 394 |
-| pending | 70 | 0 | 47 | 46 | 163 |
+| pending | 69 | 0 | 47 | 47 | 163 |
 | false | 16 | 0 | 17 | 23 | 56 |
 
 ## All cops
@@ -707,7 +707,9 @@ Default-enabled first, then by cost.
 | Security/IoMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match) |
 | Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | bridge |  |
-| Style/ArrayIntersect | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/ArrayIntersect | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), ActiveSupportExtensionsEnabled, 
+            TargetRubyVersion 3.0/3.4, parser_prism/parser_whitequark, -a/-A, 
+            ISO-8859-1/Shift_JIS LF/CRLF fixtures |
 | Style/ArrayIntersectWithSingleElement | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/BitwisePredicate | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
