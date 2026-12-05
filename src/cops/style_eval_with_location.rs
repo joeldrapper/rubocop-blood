@@ -46,9 +46,9 @@ pub const COP_NAME: &str = "Style/EvalWithLocation";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EvalWithLocation),
-    notes: "0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted)",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
