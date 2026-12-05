@@ -30,9 +30,9 @@ use ruby_prism::{ArrayNode, Node, Visit};
 pub const COP_NAME: &str = "Style/HashAsLastArrayItem";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashAsLastArrayItem),
-    notes: "0 diffs: spec corpus, src+default corpus, both styles, adversarial inputs; autocorrect -a/-A 0 diffs",
+    notes: "0 diffs: spec corpus; src+default corpus; EnforcedStyle no_braces; TargetRubyVersion 3.4 (parser_prism) both styles; parser_whitequark 3.3; adversarial + ISO-8859-1/Shift_JIS LF/CRLF fixtures (offenses and -a/-A output byte-identical); difftest -a/-A repos and -A specs 0 diffs",
 };
 
 const MSG_BRACES: &str = "Wrap hash in `{` and `}`.";

@@ -26,6 +26,14 @@
 #                       directory private to the run), and the
 #                       files it changed are compared byte for byte
 #   --show N            diffs to print per run (default 10)
+#   --allow-bridged     with `--only COPS` in --args, don't stop when one of
+#                       COPS runs in the Ruby bridge in native mode
+#
+# In native mode with `--only COPS` in --args, rubocop-native runs with
+# RUBOCOP_NATIVE_EXPECT_NATIVE=COPS: if one would run in the bridge (no native
+# implementation, `configure` failing for the repo's config, or
+# `native_autocorrect` false under --autocorrect), it exits 2 and says why,
+# instead of comparing upstream with upstream.
 #
 # For every repo variant, upstream runs as
 #   rubocop _1.92.3_ --format progress --format json --out J -P --cache-root <fresh dir>
@@ -79,9 +87,20 @@ OptionParser.new do |o|
   o.on('--args ARGS') { |v| opts[:args] = Shellwords.split(v) }
   o.on('--autocorrect MODE', %w[a A]) { |v| opts[:autocorrect] = v }
   o.on('--show N', Integer) { |v| opts[:show] = v }
+  o.on('--allow-bridged') { opts[:allow_bridged] = true }
 end.parse!
 opts[:cache] ||= File.join(opts[:corpus], 'upstream-cache')
 opts[:args] = ["-#{opts[:autocorrect]}", *opts[:args]] if opts[:autocorrect]
+
+# The cops named by `--only` in --args (`--only A,B` or `--only=A,B`).
+def only_cops(args)
+  args.each_with_index.filter_map do |a, i|
+    if a == '--only' then args[i + 1]
+    elsif a.start_with?('--only=') then a.delete_prefix('--only=')
+    end
+  end.join(',')
+end
+EXPECT_NATIVE = opts[:allow_bridged] ? '' : only_cops(opts[:args])
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
   next if l.start_with?('#') || l.strip.empty?
@@ -243,13 +262,18 @@ def native(opts, repo, variant, mode, dir, env)
   cmd = [opts[:native], '--format', 'progress',
          '--format', 'json', '--out', File.join(ndir, 'out.json'), '-P', *opts[:args]]
   menv = BASE_ENV.merge(env).merge('RUBOCOP_NATIVE_STATS' => '1',
-                                   'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil)
+                                   'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil,
+                                   'RUBOCOP_NATIVE_EXPECT_NATIVE' =>
+                                     mode == 'native' && !EXPECT_NATIVE.empty? ? EXPECT_NATIVE : nil)
   run_dir = dir
   if opts[:autocorrect]
     run_dir = work_dir(repo, variant)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
+  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).each do |l|
+    warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
+  end
   File.write(File.join(ndir, 'progress.txt'), out)
   File.write(File.join(ndir, 'stderr.txt'), err)
   if opts[:autocorrect]

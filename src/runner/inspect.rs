@@ -663,6 +663,8 @@ fn run_native(
         };
         let cop_config = plan.badge_config(name);
         let mut cop_corrector = Corrector::new(len);
+        // Where each `ClobberingError` was raised (the visited node).
+        let mut clobbers: Vec<(usize, usize)> = vec![];
         for mut o in cop.investigate(fctx) {
             if o.edits.is_empty()
                 && let Some(c) = &o.corrector
@@ -696,7 +698,7 @@ fn run_native(
                             .source
                             .line_index()
                             .line_col(o.visited_at.unwrap_or(o.begin));
-                        clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
+                        clobbers.push(at);
                         continue;
                     }
                     o.correctable = true;
@@ -714,12 +716,25 @@ fn run_native(
             }
             if cop_corrector.merge(&c.corrector).is_err() {
                 clobbered_visit = Some(c.visited_at);
-                let at = fctx.source.line_index().line_col(c.visited_at);
-                clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
+                clobbers.push(fctx.source.line_index().line_col(c.visited_at));
             }
         }
+        // Upstream's Commissioner reports a cop's errors as its visit meets
+        // them, so a `ClobberingError` and an error the cop raised come out
+        // in the order of their nodes. Both lists are in visit order; merge
+        // them by position (an error with no node, from the end of the
+        // investigation, goes last).
+        clobbers.sort();
         let pstr = path_str(path);
+        let mut clobbers = clobbers.into_iter().peekable();
         for e in fctx.errors.take() {
+            let at = e.line.zip(e.column).map(|(l, c)| (l as usize, c as usize));
+            while let Some(&c) = clobbers.peek()
+                && at.is_none_or(|a| c < a)
+            {
+                clobbers.next();
+                clobbered(ctx, rep, name, &pstr, Some(c));
+            }
             report_cop_error(
                 ctx,
                 rep,
@@ -731,6 +746,9 @@ fn run_native(
                 &e.message,
                 &[],
             );
+        }
+        for c in clobbers {
+            clobbered(ctx, rep, name, &pstr, Some(c));
         }
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
@@ -762,6 +780,21 @@ fn pass(
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
     let native_tree = prism_ok && !parser_reads_differently(plan, &src.raw);
+    if prism_ok
+        && !native_tree
+        && let Some(x) = super::selection::expect_native()
+    {
+        // Not fatal: upstream's Parser tree differs for this file, so every
+        // cop has to run in the bridge here. Say so for the harnesses.
+        for name in plan.enabled.iter().filter(|n| plan.native(n).is_some()) {
+            if super::selection::expects(x, name) {
+                rep.stderr.push_str(&format!(
+                    "rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: {name} ran in the Ruby bridge \
+                     for {pstr}: the Parser gem reads it differently from Prism\n"
+                ));
+            }
+        }
+    }
     let dcfg = FileDirectiveConfig {
         plan,
         sel: &ctx.sel,
@@ -831,6 +864,7 @@ fn pass(
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
     fctx.stdin = ctx.stdin.is_some();
     fctx.parallel = ctx.parallel;
+    fctx.registry = Some(&ctx.sel.registry);
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
