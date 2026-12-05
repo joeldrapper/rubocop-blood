@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 43 | 0 | 185 | 166 | 394 |
-| pending | 59 | 0 | 54 | 50 | 163 |
-| false | 13 | 0 | 20 | 23 | 56 |
+| pending | 58 | 0 | 54 | 51 | 163 |
+| false | 12 | 0 | 20 | 24 | 56 |
 
 ## All cops
 
@@ -615,7 +615,9 @@ Default-enabled first, then by cost.
             true/false on rails/mastodon/discourse, edge files (whitequark sign folding, 
             dstr/dsym receivers, CRLF, BOM, heredocs, patterns, _1/it); autocorrect -a/-A 
             on specs + rails/mastodon/sinatra (also with the option) and the edge files |
-| Lint/ArgumentMismatch | pending |  | 0 | 0.00% | bridge |  |
+| Lint/ArgumentMismatch | pending |  | 0 | 0.00% | verified | native no-op: upstream returns unless `project_index`, which needs rubydex (no 
+            native index); 0 diffs: spec corpus, 5 repos (default and own-enabled config); 
+            UseProjectIndex goes to the bridge |
 | Lint/ArrayLiteralInRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/ConstantOverwrittenInRescue | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config and --only) |
 | Lint/ConstantReassignment | pending |  | 0 | 0.00% | ported | Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge |
@@ -900,7 +902,8 @@ Default-enabled first, then by cost.
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
 | Style/IpAddresses | false |  | 0 | 0.00% | verified | zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
-| Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | bridge |  |
+| Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | verified | no options; zero diffs: spec corpus, real-world corpus (default and own 
+            configs) and edge cases (op-assign, masgn targets, lambdas, super, &.) |
 | Style/MissingElse | false | safe | 0 | 0.00% | ported | reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; 
             a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/MultilineMethodSignature | false | safe | 0 | 0.00% | verified | Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending). |
