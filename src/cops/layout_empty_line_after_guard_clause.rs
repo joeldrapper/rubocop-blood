@@ -36,7 +36,7 @@
 //! Indexing past the lines is `nil.blank?`, a `NoMethodError` reported as a
 //! cop error. `blank?` is `empty? || lstrip.empty?` (NUL counts as space).
 
-use super::util::{column, line_end_of, line0, line_start_of, literal_block, parser_args};
+use super::util::{column, line_end_of, line_start_of, line0, literal_block, parser_args};
 use crate::corrector::Corrector;
 use crate::directives::{Comment, DirectiveComment};
 use crate::offense::{Offense, Severity};
@@ -52,7 +52,7 @@ const MSG: &str = "Add empty line after guard clause.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&EmptyLineAfterGuardClause),
-    notes: "0 diffs incl. edits: spec corpus (g01-g02, 21 offenses) and all 10 corpus variants (3274 offenses); -a/-A native autocorrect 0 diffs",
+    notes: "0 diffs incl. edits: spec corpus (g01-g02, 21 offenses) and all 10 corpus variants (3274 offenses); -a/-A native autocorrect 0 diffs; cargo test and clippy clean",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -220,10 +220,8 @@ fn is_heredoc(n: &Node<'_>) -> bool {
         s.opening_loc()
     } else if let Some(s) = n.as_x_string_node() {
         Some(s.opening_loc())
-    } else if let Some(s) = n.as_interpolated_x_string_node() {
-        Some(s.opening_loc())
     } else {
-        None
+        n.as_interpolated_x_string_node().map(|s| s.opening_loc())
     };
     opening.is_some_and(|o| o.as_slice().starts_with(b"<<"))
 }
@@ -323,10 +321,8 @@ fn parser_arguments<'pr>(n: &Node<'pr>) -> Option<Vec<PVal<'pr>>> {
         r.arguments()
     } else if let Some(b) = n.as_break_node() {
         b.arguments()
-    } else if let Some(x) = n.as_next_node() {
-        x.arguments()
     } else {
-        return None;
+        n.as_next_node()?.arguments()
     };
     // `WrappedArguments#arguments`.
     let children = parser_args(wrapped, None);
@@ -531,7 +527,10 @@ impl Checker<'_> {
             if self.next_line_empty_or_allowed_directive_comment(line)? {
                 return Ok(());
             }
-            let (b, e) = (line_start_of(self.src, body_begin), self.line_end(end_begin));
+            let (b, e) = (
+                line_start_of(self.src, body_begin),
+                self.line_end(end_begin),
+            );
             let c = self.correction(b, e);
             self.add_offense(end_begin, end_end, c);
             return Ok(());
@@ -544,7 +543,10 @@ impl Checker<'_> {
             None => (loc.start() as usize, loc.end() as usize),
         };
         let start = loc.start() as usize;
-        let c = self.correction(line_start_of(self.src, start), self.line_end(loc.end() as usize));
+        let c = self.correction(
+            line_start_of(self.src, start),
+            self.line_end(loc.end() as usize),
+        );
         self.add_offense(ob, oe, c);
         Ok(())
     }
@@ -562,8 +564,7 @@ impl Checker<'_> {
             dup(n)
         };
         let l = t.location();
-        guard_match(&t)
-            && line0(self.src, l.start() as usize) == line0(self.src, l.end() as usize)
+        guard_match(&t) && line0(self.src, l.start() as usize) == line0(self.src, l.end() as usize)
     }
 
     fn contains_guard_clause(&self, node: &Node<'_>) -> bool {
@@ -625,9 +626,7 @@ impl Checker<'_> {
         let branch = if_branch(node);
         match &branch {
             PVal::Nil => {
-                return Err(Raised(
-                    "undefined method `and_type?' for nil".to_string(),
-                ));
+                return Err(Raised("undefined method `and_type?' for nil".to_string()));
             }
             PVal::Node(b) if b.as_and_node().is_some() => {
                 return Ok(PVal::Node(b.as_and_node().unwrap().left()));
@@ -671,7 +670,8 @@ impl Checker<'_> {
     fn allowed_directive_comment(&self, line: usize) -> Option<Comment> {
         let c = *self.comments.get(&(line.checked_sub(1)?))?;
         let text = self.src.text(c.begin, c.end);
-        let enabled = DirectiveComment::new(Some(c), text.as_bytes().to_vec(), line as i64).enabled();
+        let enabled =
+            DirectiveComment::new(Some(c), text.as_bytes().to_vec(), line as i64).enabled();
         (enabled || simplecov_directive(&text)).then_some(c)
     }
 
@@ -713,7 +713,8 @@ impl Checker<'_> {
 /// `SIMPLECOV_COMMENT_PATTERN`:
 /// `/\A#\s*(?::nocov:|simplecov\s*:\s*(?:disable|enable)\b)/`.
 fn simplecov_directive(text: &str) -> bool {
-    let skip_space = |s: &str| -> usize { s.bytes().take_while(|&b| super::util::is_space(b)).count() };
+    let skip_space =
+        |s: &str| -> usize { s.bytes().take_while(|&b| super::util::is_space(b)).count() };
     let Some(rest) = text.strip_prefix('#') else {
         return false;
     };
@@ -730,8 +731,12 @@ fn simplecov_directive(text: &str) -> bool {
     };
     let rest = &rest[skip_space(rest)..];
     ["disable", "enable"].iter().any(|w| {
-        rest.strip_prefix(w)
-            .is_some_and(|tail| !tail.chars().next().is_some_and(crate::unicode::is_boundary_word))
+        rest.strip_prefix(w).is_some_and(|tail| {
+            !tail
+                .chars()
+                .next()
+                .is_some_and(crate::unicode::is_boundary_word)
+        })
     })
 }
 
