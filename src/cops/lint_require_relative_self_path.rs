@@ -28,7 +28,9 @@
 //!   value's encoding: UTF-8 under a UTF-8 locale, else ASCII-8BIT (a
 //!   target found from the working directory or named as a file; a
 //!   directory argument gives UTF-8 there, which is not modelled), and the
-//!   value is ASCII-8BIT in a binary source, UTF-8 otherwise;
+//!   value is ASCII-8BIT in a binary source, UTF-8 otherwise (and under
+//!   parser_whitequark also a binary source's `str` that a non-ASCII `\u`
+//!   escape forces to UTF-8; Prism's translation keeps it ASCII-8BIT);
 //! * symbols, numbers and `xstr` (whose value is a node) never match, nor
 //!   does `__FILE__` (a `str` of the absolute path, which has a `/`);
 //! * a `<<~` heredoc is the one literal not re-unescaped in that case (its
@@ -93,6 +95,7 @@ impl super::ConfiguredCop for Cfg {
             source: file.source,
             binary: enc.is_binary(),
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            whitequark: file.config.parser_engine() == "parser_whitequark",
             stem,
             name,
             offenses: vec![],
@@ -124,6 +127,9 @@ struct Visitor<'a> {
     /// comment's encoding, so literal characters (not escapes) of a value
     /// are re-encoded too.
     transcoded: bool,
+    /// Parser (not Prism's translation) keeps the UTF-8 encoding a `\u`
+    /// escape forces on a binary source's string value.
+    whitequark: bool,
     /// `File.basename(file_path, '.rb')`.
     stem: &'a [u8],
     /// The basename with `.rb`.
@@ -206,7 +212,12 @@ impl Visitor<'_> {
         }
         // `String#==` with a non-ASCII value: false unless the path and the
         // value have the same encoding.
-        if !value.is_ascii() && utf8_path() == self.binary {
+        let binary_value = self.binary
+            && !(self.whitequark
+                && first
+                    .as_string_node()
+                    .is_some_and(|s| s.is_forced_utf8_encoding()));
+        if !value.is_ascii() && utf8_path() == binary_value {
             return;
         }
         let src = &self.source.raw;
