@@ -9,6 +9,12 @@
 //! still a `const`). The offense covers the const's source: for the
 //! hash shorthand `{STDOUT:}` Prism's node includes the colon, Parser's
 //! does not.
+//!
+//! The replacement is a Symbol (`corrector.replace(node, gvar_name.to_sym)`),
+//! so the correction is a corrector with a Symbol replacement: it rewrites
+//! Ruby like the String, but clobbers an equal String replacement of the
+//! same range, and ends the run on a Markdown file (rubocop-md calls `gsub!`
+//! on it).
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
@@ -21,9 +27,13 @@ pub const COP_NAME: &str = "Style/GlobalStdStream";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&GlobalStdStream),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, spec suite, 5 repos src/default, \
+            Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, \
+            Shift_JIS, binary, heredocs, `{STDOUT:}`). Upstream's Symbol replacement \
+            (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) under \
+            -A on a Markdown file, aborting the run (exit 2, rails src); reproduced via #375.",
 };
 
 pub struct GlobalStdStream;
@@ -57,8 +67,10 @@ impl super::NativeCop for GlobalStdStream {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut offenses = check(&file.parse.node());
+        let len = file.source.raw.len();
         for o in &mut offenses {
             o.correction_safe = self.safe;
+            o.corrector = super::util::symbol_corrector(len, &o.edits, |_| true);
         }
         offenses
     }

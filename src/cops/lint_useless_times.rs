@@ -51,11 +51,11 @@
 //!   line is shorter than the block's column; upstream's callback then
 //!   records the error and adds no offense, reproduced with `cop_error`.
 
-use super::util::{begins_its_line, block_kind, column, offense, whole_lines_removal, BlockKind};
+use super::util::{BlockKind, begins_its_line, block_kind, column, offense, whole_lines_removal};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{BeginNode, BlockNode, CallNode, Location, Node, Visit};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Lint/UselessTimes";
 
@@ -93,6 +93,8 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
             send_children: HashSet::new(),
+            whitequark: file.config.parser_engine() == "parser_whitequark",
+            signs: HashMap::new(),
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -104,17 +106,28 @@ struct Walker<'a, 'f> {
     offenses: Vec<Offense>,
     /// Ranges of the Parser nodes whose parent is a `send`.
     send_children: HashSet<(usize, usize)>,
+    /// Under parser_whitequark.
+    whitequark: bool,
+    /// The literals a spaced sign folds into (`- 1.times`): literal start to
+    /// the sign's start and whether it negates.
+    signs: HashMap<usize, (usize, bool)>,
 }
 
 fn range(loc: &Location<'_>) -> (usize, usize) {
     (loc.start() as usize, loc.end() as usize)
 }
 
-/// The integer's decimal text and whether it is at most 1.
-fn int_count(node: &Node<'_>, src: &crate::source::SourceFile) -> Option<(String, bool)> {
+/// The integer's decimal text and whether it is at most 1, negated when a
+/// spaced sign folds into it (`negate`).
+fn int_count(
+    node: &Node<'_>,
+    src: &crate::source::SourceFile,
+    negate: bool,
+) -> Option<(String, bool)> {
     if let Some(i) = node.as_integer_node() {
         let value = i.value();
         let (negative, digits) = value.to_u32_digits();
+        let negative = negative != negate;
         let zero = digits.iter().all(|&d| d == 0);
         let small =
             digits.iter().skip(1).all(|&d| d == 0) && digits.first().is_none_or(|&d| d <= 1);
@@ -172,6 +185,11 @@ impl<'a, 'f> Walker<'a, 'f> {
         self.file.source
     }
 
+    /// The folded sign (start, negates) of a literal receiver.
+    fn sign(&self, recv: &Node<'_>) -> Option<(usize, bool)> {
+        self.signs.get(&(recv.location().start() as usize)).copied()
+    }
+
     fn register(&mut self, node: &Node<'_>) {
         self.send_children.insert(range(&node.location()));
     }
@@ -198,7 +216,8 @@ impl<'a, 'f> Walker<'a, 'f> {
         let Some(recv) = call.receiver() else {
             return;
         };
-        let Some((count, small)) = int_count(&recv, self.src()) else {
+        let sign = self.sign(&recv);
+        let Some((count, small)) = int_count(&recv, self.src(), sign.is_some_and(|s| s.1)) else {
             return;
         };
         let mut block = None;
@@ -223,6 +242,8 @@ impl<'a, 'f> Walker<'a, 'f> {
         }
         let negative_or_zero = count.starts_with('-') || count == "0";
         let (begin, end) = range(&call.location());
+        // Parser's send starts at a folded sign.
+        let begin = sign.map_or(begin, |s| s.0);
         let correction =
             if !begins_its_line(self.src(), begin) || self.send_children.contains(&(begin, end)) {
                 Correction::None
@@ -237,10 +258,11 @@ impl<'a, 'f> Walker<'a, 'f> {
             Correction::Edit(e) => {
                 // An array replacement (`proc_name`): `--format json` prints
                 // the array, while Parser's rewriter joins it when applying,
-                // so the correction itself goes in a corrector.
+                // so the correction itself goes in a corrector (where it is
+                // still an Array: rubocop-md can't rewrite Markdown with it).
                 let applied = e.replacement_json.as_ref().map(|_| {
                     let mut c = crate::corrector::Corrector::new(self.src().raw.len());
-                    c.replace(e.begin, e.end, e.replacement.clone())
+                    c.replace_object(e.begin, e.end, e.replacement.clone(), "Array")
                         .expect("one replacement");
                     c
                 });
@@ -290,13 +312,14 @@ impl<'a, 'f> Walker<'a, 'f> {
         let (Some(recv), Some(msg_loc)) = (recv, message_loc) else {
             return;
         };
-        let Some((count, small)) = int_count(&recv, self.src()) else {
+        let sign = self.sign(&recv);
+        let Some((count, small)) = int_count(&recv, self.src(), sign.is_some_and(|s| s.1)) else {
             return;
         };
         if !small {
             return;
         }
-        let begin = recv.location().start() as usize;
+        let begin = sign.map_or(recv.location().start() as usize, |s| s.0);
         let end = msg_loc.end() as usize;
         self.push(offense(
             COP_NAME,
@@ -329,7 +352,7 @@ impl<'a, 'f> Walker<'a, 'f> {
                 begin,
                 end,
                 replacement: name.into_bytes(),
-                replacement_json: Some(json),
+                replacement_json: Some(crate::offense::ReplacementJson::Object(json)),
             });
         }
         if let Some(b) = plain_block {
@@ -642,7 +665,21 @@ impl<'pr> Visit<'pr> for ReassignFinder<'_> {
 
 impl<'pr> Visit<'pr> for Walker<'_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
+        // Parser folds a spaced sign into the literal under a postfix chain
+        // (`- 1.times` is `(send (int -1) :times)`): the sign call is Parser's
+        // operand, whose range starts at the sign, so the operand is not a
+        // `send` child.
+        let fold = self
+            .whitequark
+            .then(|| super::util::signed_numeric_operand(node))
+            .flatten();
+        if let Some((_, lit)) = &fold {
+            let neg = node.name().as_slice() == b"-@";
+            self.signs.insert(
+                lit.location().start() as usize,
+                (node.location().start() as usize, neg),
+            );
+        } else if !node.is_safe_navigation() {
             if let Some(r) = node.receiver() {
                 self.register(&r);
             }

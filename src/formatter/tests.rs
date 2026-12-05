@@ -574,6 +574,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                 cop_name: o["cop"].as_str().unwrap().into(),
                 severity: Severity::parse(o["severity"].as_str().unwrap()).unwrap(),
                 message: o["message"].as_str().unwrap().into(),
+                message_state: None,
                 begin,
                 end,
                 correctable: o["correctable"].as_bool().unwrap(),
@@ -587,6 +588,7 @@ fn offenses_from_dump(f: &serde_json::Value, original: &SourceFile) -> Vec<Offen
                 global,
                 source,
                 visited_at: None,
+                effect: None,
             }
         })
         .collect()
@@ -670,4 +672,127 @@ fn from_specs_writes_files() {
     assert!(matches!(err, Err(FormatterError::NotFound { .. })));
     assert!(!dir.join("x").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs one formatter as the runner does after a formatter raises: no more
+/// files, then `finished`. Returns the output and the exception, if any.
+fn run_raising(
+    key: &str,
+    opts: &FormatterOptions,
+    files: &[(&str, &SourceFile, Vec<Offense>)],
+) -> (Vec<u8>, Option<String>) {
+    let buf = SharedBuffer::default();
+    let mut f = create(key, Output::buffer(buf.clone()), opts).unwrap();
+    let paths: Vec<PathBuf> = files.iter().map(|(p, _, _)| PathBuf::from(p)).collect();
+    f.started(&paths).unwrap();
+    let mut error = None;
+    for (p, s, o) in files {
+        f.file_started(Path::new(p)).unwrap();
+        if let Err(e) = f.file_finished(Path::new(p), s, o) {
+            error = crate::rstring::RubyError::from_io(&e).map(|r| r.message.clone());
+            break;
+        }
+    }
+    if let Err(e) = f.finished(&paths) {
+        error = crate::rstring::RubyError::from_io(&e).map(|r| r.message.clone());
+    }
+    (buf.take(), error)
+}
+
+/// An offense of `Style/RedundantStringEscape` in a binary source, whose
+/// message `format` built from the byte 0xE9, annotated or not.
+fn binary_offense(annotated: bool) -> Offense {
+    use crate::rstring::{RStr, State};
+    let mut o = offense(
+        "Style/RedundantStringEscape",
+        Severity::Convention,
+        "",
+        25,
+        27,
+    );
+    let m = RStr::new(
+        b"Redundant escape of \xE9 inside string literal.".to_vec(),
+        State::FORMATTED_BINARY,
+    );
+    let m = if annotated {
+        RStr::interp(&[
+            &RStr::utf8("Style/RedundantStringEscape"),
+            &RStr::utf8(": "),
+            &m,
+        ])
+        .unwrap()
+    } else {
+        m
+    };
+    o.set_message_rstr(m);
+    o
+}
+
+// The outputs and exceptions below are upstream's (1.92.3, Ruby 3.3.6).
+#[test]
+fn messages_with_raw_bytes() {
+    let o = opts("/p");
+    let s = SourceFile::from_bytes(
+        PathBuf::from("/p/a.rb"),
+        b"# encoding: binary\nx = \"\xE9\\\xE9\"\n".to_vec(),
+    );
+    let files = |off: Offense| vec![("/p/a.rb", &s, vec![off])];
+
+    // Annotated: a broken UTF-8 string, which `gsub` and `tr` raise on.
+    for key in ["progress", "clang", "simple", "emacs", "github"] {
+        let (_, e) = run_raising(key, &o, &files(binary_offense(true)));
+        assert_eq!(
+            e.as_deref(),
+            Some("invalid byte sequence in UTF-8"),
+            "{key}"
+        );
+    }
+    let (out, e) = run_raising("clang", &o, &files(binary_offense(true)));
+    assert_eq!(e.as_deref(), Some("invalid byte sequence in UTF-8"));
+    assert_eq!(
+        out,
+        b"\n1 file inspected, 1 offense detected, 1 offense autocorrectable\n"
+    );
+    let (out, _) = run_raising("progress", &o, &files(binary_offense(true)));
+    assert_eq!(out, b"Inspecting 1 file\nC\n\nOffenses:\n\n");
+    let (_, e) = run_raising("json", &o, &files(binary_offense(true)));
+    assert_eq!(
+        e.as_deref(),
+        Some("source sequence is illegal/malformed utf-8")
+    );
+
+    // Bare (`-f json`, `DisplayCopNames: false`): the byte is written.
+    let (out, e) = run_raising("json", &o, &files(binary_offense(false)));
+    assert_eq!(e, None);
+    assert!(
+        out.windows(27)
+            .any(|w| w == b"\"Redundant escape of \xE9 insi"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    let (out, e) = run_raising("clang", &o, &files(binary_offense(false)));
+    assert_eq!(e, None);
+    assert_eq!(
+        out,
+        b"a.rb:2:7: C: [Correctable] Redundant escape of \xE9 inside string literal.\nx = \"\xE9\\\xE9\"\n      ^^\n\n1 file inspected, 1 offense detected, 1 offense autocorrectable\n"
+    );
+    // `emacs` interpolates the status into a UTF-8 literal first.
+    let (_, e) = run_raising("emacs", &o, &files(binary_offense(false)));
+    assert_eq!(e.as_deref(), Some("invalid byte sequence in UTF-8"));
+
+    // After a `Marshal` round trip (a parallel run) the coderange is right:
+    // `json` raises, `emacs` writes the byte.
+    let mut m = binary_offense(false);
+    m.forget_message_coderange();
+    let (_, e) = run_raising("json", &o, &files(m.clone()));
+    assert_eq!(
+        e.as_deref(),
+        Some("source sequence is illegal/malformed utf-8")
+    );
+    let (out, e) = run_raising("emacs", &o, &files(m));
+    assert_eq!(e, None);
+    assert_eq!(
+        out,
+        b"/p/a.rb:2:7: C: [Correctable] Redundant escape of \xE9 inside string literal.\n"
+    );
 }

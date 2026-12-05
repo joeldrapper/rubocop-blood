@@ -35,8 +35,8 @@ const MSG: &str = "Redundant `else`-clause.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyElse),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect -a/-A: spec corpus, 10 real-world runs, scratch configs (EnforcedStyle x AllowComments x Style/MissingElse off/if/case/both/pending/department-disabled, unless/elsif/case-in/ternary, =begin comments, CRLF)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus (89), 10 real-world runs (148), default repos x EnforcedStyle empty/nil, AllowComments, nil+AllowComments, Style/MissingElse both/if/case, SafeAutoCorrect false; scratch edge cases (unless/elsif/case-in/ternary/modifier, =begin, comment lines, MissingElse pending/department-disabled), ISO-8859-1/Shift_JIS LF/CRLF; difftest -a/-A rails/mastodon/discourse and spec corpus -A",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -66,7 +66,7 @@ impl super::NativeCop for EmptyElse {
             v => return Err(format!("unsupported EnforcedStyle {v:?}")),
         };
         let supported = cop_config.strings("SupportedStyles");
-        if !supported.iter().any(|s| *s == name) {
+        if !supported.contains(&name) {
             return Err(format!("EnforcedStyle {name} is not supported"));
         }
         let style = match name.as_str() {
@@ -306,10 +306,10 @@ impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
         // Ternaries have no keyword; `elsif` nodes are checked with their
         // chain's root; modifiers have no `end`.
-        if let Some(kw) = node.if_keyword_loc() {
-            if kw.as_slice() == b"if" {
-                self.check_if_chain(node);
-            }
+        if let Some(kw) = node.if_keyword_loc()
+            && kw.as_slice() == b"if"
+        {
+            self.check_if_chain(node);
         }
         ruby_prism::visit_if_node(self, node);
     }

@@ -17,7 +17,8 @@
 //!   spawn -> ready; with `:COPS`, also time to the first file's result.
 //! - `@framing`: echo large payloads, raw bytes vs JSON-escaped strings.
 //!
-//! `RUBOCOP_NATIVE_RUBY_FLAGS` adds `ruby` flags (e.g. `--yjit`);
+//! `RUBOCOP_NATIVE_RUBY` picks the `ruby` binary (`/bin/false` proves a run
+//! needs no bridge); `RUBOCOP_NATIVE_RUBY_FLAGS` adds `ruby` flags (e.g. `--yjit`);
 //! `RUBOCOP_NATIVE_SOURCE_FRAMING=json` sends sources as JSON strings.
 //!
 //! Output: RuboCop `--format json`-shaped results on stdout (inspect mode),
@@ -130,7 +131,7 @@ impl Config {
             None => {
                 let cwd = std::env::current_dir().expect("cwd");
                 let script = format!("{}/ruby/dump_config.rb", env!("CARGO_MANIFEST_DIR"));
-                let out = std::process::Command::new("ruby")
+                let out = std::process::Command::new(worker::ruby_bin())
                     .arg(&script)
                     .arg(&cwd)
                     .stderr(std::process::Stdio::inherit())
@@ -222,6 +223,9 @@ fn start_worker(
     }
     if let Mode::Inspect(cops) = mode {
         let r = w.register_cops(CONFIG_ID, COP_SET_ID, cops, None, false)?;
+        if r["ok"] != true {
+            return Err(std::io::Error::other(format!("cops failed: {}", r["error"])));
+        }
         rep.setup_worker_us += r["t"]["total_us"].as_u64().unwrap_or(0);
         if let Some(unknown) = r["unknown"].as_array().filter(|u| !u.is_empty())
             && rep.respawns == 0
@@ -398,7 +402,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                 .as_str()
                 .and_then(Severity::parse)
                 .unwrap_or(Severity::Warning),
-            message: o["msg"].as_str().unwrap_or("").to_string(),
+            message: pool::message(&o["msg"]).0,
             begin: u(&o["b"]),
             end: u(&o["e"]),
             correctable: o["correctable"] == true,
@@ -410,7 +414,7 @@ fn to_offenses(list: &[Value], src: &[u8]) -> Vec<Value> {
                             begin: u(&e[0]),
                             end: u(&e[1]),
                             replacement: pool::edit_bytes(e),
-                            replacement_json: e[4].as_str().map(String::from),
+                            replacement_json: pool::edit_json(e),
                         })
                         .collect()
                 })
@@ -580,8 +584,12 @@ fn boot_bench(args: &Args, config: &Config, cops: Option<Vec<String>>, framing: 
             let ts = Instant::now();
             w.register_config(CONFIG_ID, &config.bytes, &[])
                 .unwrap_or_else(|e| die(e));
-            w.register_cops(CONFIG_ID, COP_SET_ID, cops, None, false)
+            let r = w
+                .register_cops(CONFIG_ID, COP_SET_ID, cops, None, false)
                 .unwrap_or_else(|e| die(e));
+            if r["ok"] != true {
+                die(format!("cops failed: {}", r["error"]));
+            }
             setup.push(ts.elapsed());
             let tf = Instant::now();
             let mode = Mode::Inspect(cops.clone());

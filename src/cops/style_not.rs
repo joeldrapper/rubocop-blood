@@ -35,8 +35,8 @@ const MSG: &str = "Use `!` instead of `not`.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&Not),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 repos src/default, -a/-A on both; scratch edge cases under Ruby 2.7 (Parser) and 3.4 (Prism translation): explicit setter calls (`a.b=(1)`), index/attr/const/op assignments, `a.!`/`a.~`/`a.[](1)` (binary by selector position), csend and literal-block receivers, `match_with_lvasgn`, `not(x)` vs `not (x)`, `not not a`, CRLF, comment or `\\` after `not`",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

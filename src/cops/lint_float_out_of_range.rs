@@ -21,11 +21,16 @@
 //!   that keeps only 60 mantissa characters. [`ruby_float`] reproduces
 //!   both (Ruby 3.3's `object.c` and `dtoa.c`); what is left is exact
 //!   decimal-to-double rounding, which Rust's `str::parse::<f64>` does.
+//! * Under `parser_whitequark` a spaced sign is folded into the literal
+//!   (`- 1e999` and `- 1e999.abs` hold `(float -Infinity)` with source
+//!   `- 1e999`) where Prism keeps a `-@`/`+@` CallNode
+//!   (`util::signed_numeric_operand`): the offense starts at the sign.
 
-use super::util::offense;
+use super::util::{offense, signed_numeric_operand};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{FloatNode, ImaginaryNode, Visit};
+use ruby_prism::{CallNode, FloatNode, ImaginaryNode, Visit};
+use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/FloatOutOfRange";
 
@@ -62,6 +67,8 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             src: &file.source.raw,
             prism: file.config.parser_engine() == "parser_prism",
+            whitequark: file.config.parser_engine() == "parser_whitequark",
+            signs: HashMap::new(),
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -72,18 +79,35 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'s> {
     src: &'s [u8],
     prism: bool,
+    whitequark: bool,
+    /// Literal start to the start of the spaced sign Parser folds into it.
+    signs: HashMap<usize, usize>,
     offenses: Vec<Offense>,
 }
 
 impl<'pr> Visit<'pr> for Walker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if self.whitequark
+            && let Some((_, lit)) = signed_numeric_operand(node)
+        {
+            self.signs.insert(
+                lit.location().start() as usize,
+                node.location().start() as usize,
+            );
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
     fn visit_float_node(&mut self, node: &FloatNode<'pr>) {
         let loc = node.location();
-        let (begin, end) = (loc.start() as usize, loc.end() as usize);
+        let (literal, end) = (loc.start() as usize, loc.end() as usize);
+        let begin = self.signs.get(&literal).copied().unwrap_or(literal);
         let source = &self.src[begin..end];
         let value = if self.prism {
             node.value()
         } else {
-            let digits = source.strip_prefix(b"-").unwrap_or(source);
+            let digits = &self.src[literal..end];
+            let digits = digits.strip_prefix(b"-").unwrap_or(digits);
             ruby_float(digits.strip_prefix(b"+").unwrap_or(digits))
         };
         let nonzero_digit = source.iter().any(|b| (b'1'..=b'9').contains(b));

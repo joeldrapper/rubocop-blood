@@ -58,9 +58,9 @@ pub const COP_NAME: &str = "Style/ClassMethodsDefinitions";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ClassMethodsDefinitions),
-    notes: "both EnforcedStyles native; 0 diffs: spec corpus (15), 5 repos own + default config (542); edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives); not run: self_class on default repos, difftest -a/-A, cargo test",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; both EnforcedStyles on the default repos and spec corpus; edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives)",
 };
 
 const MSG_SCLASS: &str = "Do not define public methods within class << self.";
@@ -109,6 +109,10 @@ impl super::NativeCop for ClassMethodsDefinitions {
             return Err("EnforcedStyle not in SupportedStyles".into());
         }
         Ok(Box::new(Configured { style }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -267,7 +271,7 @@ impl<'pr> Checker<'_, '_> {
         only_methods: bool,
     ) -> crate::corrector::Corrector {
         let mut corrector = crate::corrector::Corrector::new(self.src.raw.len());
-        let mut rewritten: Vec<String> = vec![];
+        let mut rewritten: Vec<Vec<u8>> = vec![];
         let sclass_col = crate::cops::util::column(self.src, begin) as i64;
         for d in defs {
             if !d.public {
@@ -280,12 +284,12 @@ impl<'pr> Checker<'_, '_> {
         if only_methods {
             let _ = corrector.remove(begin, end);
             if let Some(first) = rewritten.first_mut() {
-                *first = ruby_strip(first).to_string();
+                *first = ruby_strip_bytes(first).to_vec();
             }
         } else {
             let _ = corrector.insert_after(begin, end, b"\n".to_vec());
         }
-        let _ = corrector.insert_after(begin, end, rewritten.join("\n").into_bytes());
+        let _ = corrector.insert_after(begin, end, rewritten.join(&b'\n'));
         corrector
     }
 
@@ -294,7 +298,7 @@ impl<'pr> Checker<'_, '_> {
         &mut self,
         d: &SDef<'pr>,
         sclass_col: i64,
-    ) -> (usize, usize, String) {
+    ) -> (usize, usize, Vec<u8>) {
         let def = &d.def;
         let loc = def.location();
         let (db, de) = (loc.start() as usize, loc.end() as usize);
@@ -309,18 +313,19 @@ impl<'pr> Checker<'_, '_> {
         }
         let rb = self.start_line_position(first_line);
         let re = crate::cops::util::line_end_of(&self.src.raw, de);
-        // `prefix_def_with_self`.
+        // `prefix_def_with_self`, on the buffer's bytes (`Range#source`).
         let kw = def.def_keyword_loc().start() as usize;
-        let name_end = def.name_loc().end() as usize;
-        let mut source = String::new();
-        source.push_str(&self.src.text(rb, kw));
-        source.push_str("def self.");
-        source.push_str(&self.src.decode_bytes(def.name().as_slice()));
-        source.push_str(&self.src.text(name_end, re));
+        let name_loc = def.name_loc();
+        let (name_begin, name_end) = (name_loc.start() as usize, name_loc.end() as usize);
+        let mut source = Vec::new();
+        self.src.buffer_bytes(rb, kw, &mut source);
+        source.extend_from_slice(b"def self.");
+        self.src.buffer_bytes(name_begin, name_end, &mut source);
+        self.src.buffer_bytes(name_end, re, &mut source);
         // `gsub(/^ {n}/, '')`.
         let diff = crate::cops::util::column(self.src, db) as i64 - sclass_col;
         let source = remove_indentation(&source, diff);
-        (rb, re, chomp(&source).to_string())
+        (rb, re, chomp(&source).to_vec())
     }
 
     /// `start_line_position`: the buffer offset before the line's start (the
@@ -522,13 +527,25 @@ fn ruby_strip(s: &str) -> &str {
         .trim_end_matches(|c| is_space_char(c) || c == '\0')
 }
 
+/// `String#strip` on bytes.
+fn ruby_strip_bytes(s: &[u8]) -> &[u8] {
+    let is_space = |c: &u8| matches!(*c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
+    let start = s.iter().position(|c| !is_space(c)).unwrap_or(s.len());
+    let s = &s[start..];
+    let end = s
+        .iter()
+        .rposition(|c| !is_space(c) && *c != 0)
+        .map_or(0, |i| i + 1);
+    &s[..end]
+}
+
 /// `String#chomp` without arguments.
-fn chomp(s: &str) -> &str {
-    if let Some(t) = s.strip_suffix("\r\n") {
+fn chomp(s: &[u8]) -> &[u8] {
+    if let Some(t) = s.strip_suffix(b"\r\n") {
         t
-    } else if let Some(t) = s.strip_suffix('\n') {
+    } else if let Some(t) = s.strip_suffix(b"\n") {
         t
-    } else if let Some(t) = s.strip_suffix('\r') {
+    } else if let Some(t) = s.strip_suffix(b"\r") {
         t
     } else {
         s
@@ -538,29 +555,30 @@ fn chomp(s: &str) -> &str {
 /// `gsub(/^ {n}/, '')`: drops `n` spaces at the start of every line. A
 /// negative `n` is no interval in Onigmo, so the pattern is the literal
 /// text ` {n}`; `n == 0` matches nothing.
-fn remove_indentation(s: &str, n: i64) -> String {
+fn remove_indentation(s: &[u8], n: i64) -> Vec<u8> {
     if n == 0 {
-        return s.to_string();
+        return s.to_vec();
     }
     let pat = if n > 0 {
         " ".repeat(n as usize)
     } else {
         format!(" {{{n}}}")
     };
-    let mut out = String::with_capacity(s.len());
+    let pat = pat.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
     loop {
         // At a line start.
-        if let Some(r) = rest.strip_prefix(pat.as_str()) {
+        if let Some(r) = rest.strip_prefix(pat) {
             rest = r;
         }
-        match rest.find('\n') {
+        match rest.iter().position(|&c| c == b'\n') {
             Some(i) => {
-                out.push_str(&rest[..=i]);
+                out.extend_from_slice(&rest[..=i]);
                 rest = &rest[i + 1..];
             }
             None => {
-                out.push_str(rest);
+                out.extend_from_slice(rest);
                 break;
             }
         }

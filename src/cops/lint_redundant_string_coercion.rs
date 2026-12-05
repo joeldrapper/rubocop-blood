@@ -31,6 +31,11 @@
 //! * `each_child_node(:call)` of a receiverless send = the CallNodes among
 //!   Prism's `arguments` (keyword arguments are a `hash`, splats a `splat`,
 //!   `&blk` a `block_pass`: none of them a call).
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1.to_s` is `(send (int -1) :to_s)`), where
+//!   Prism has a `-@`/`+@` call around `1.to_s`
+//!   (`util::signed_numeric_operand`): that operand is the `to_s` call, and
+//!   it and its receiver start at the sign.
 
 use super::util::offense;
 use crate::config::{Config, CopConfig};
@@ -50,7 +55,10 @@ const MSG_SELF: &str = "Use `self` instead of `Object#to_s` in ";
 
 pub struct RedundantStringCoercion;
 
-pub struct Cfg;
+pub struct Cfg {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
+}
 
 impl super::NativeCop for RedundantStringCoercion {
     fn name(&self) -> &'static str {
@@ -60,9 +68,11 @@ impl super::NativeCop for RedundantStringCoercion {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        Ok(Box::new(Cfg {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -74,6 +84,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             source: file.source,
+            whitequark: self.whitequark,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -83,6 +94,7 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'a> {
     source: &'a crate::source::SourceFile,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -93,7 +105,26 @@ fn to_s_without_args(call: &CallNode<'_>) -> bool {
 }
 
 impl Walker<'_> {
-    fn register_offense(&mut self, call: &CallNode<'_>, context: &str) {
+    /// `(call _ :to_s)` for the Parser node of `node`, and the start of a
+    /// spaced sign folded into its leftmost literal (whitequark).
+    fn to_s_call<'pr>(
+        &self,
+        node: &ruby_prism::Node<'pr>,
+    ) -> Option<(CallNode<'pr>, Option<usize>)> {
+        let call = node.as_call_node()?;
+        if self.whitequark
+            && let Some((operand, _)) = super::util::signed_numeric_operand(&call)
+        {
+            let start = call.location().start() as usize;
+            return operand
+                .as_call_node()
+                .filter(to_s_without_args)
+                .map(|c| (c, Some(start)));
+        }
+        to_s_without_args(&call).then_some((call, None))
+    }
+
+    fn register_offense(&mut self, call: &CallNode<'_>, sign: Option<usize>, context: &str) {
         let Some(selector) = call.message_loc() else {
             return;
         };
@@ -117,15 +148,15 @@ impl Walker<'_> {
             Some(r) => {
                 let l = r.location();
                 let mut out = Vec::new();
-                self.source
-                    .buffer_bytes(l.start() as usize, l.end() as usize, &mut out);
+                let start = sign.unwrap_or(l.start() as usize);
+                self.source.buffer_bytes(start, l.end() as usize, &mut out);
                 out
             }
             None => b"self".to_vec(),
         };
         let loc = call.location();
         let edit = Edit {
-            begin: loc.start() as usize,
+            begin: sign.unwrap_or(loc.start() as usize),
             end: loc.end() as usize,
             replacement,
             replacement_json: None,
@@ -144,8 +175,8 @@ impl Walker<'_> {
         let Some(last) = node.statements().and_then(|s| s.body().iter().last()) else {
             return;
         };
-        if let Some(call) = last.as_call_node().filter(to_s_without_args) {
-            self.register_offense(&call, "interpolation");
+        if let Some((call, sign)) = self.to_s_call(&last) {
+            self.register_offense(&call, sign, "interpolation");
         }
     }
 
@@ -163,8 +194,8 @@ impl Walker<'_> {
         };
         let context = format!("`{}`", String::from_utf8_lossy(name));
         for arg in args.arguments().iter() {
-            if let Some(child) = arg.as_call_node().filter(to_s_without_args) {
-                self.register_offense(&child, &context);
+            if let Some((child, sign)) = self.to_s_call(&arg) {
+                self.register_offense(&child, sign, &context);
             }
         }
     }

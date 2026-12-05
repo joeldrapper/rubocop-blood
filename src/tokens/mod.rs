@@ -47,6 +47,7 @@ mod fname;
 mod lex;
 mod prism_types;
 mod values;
+pub(crate) use values::unescape_string;
 
 use crate::source::{LineIndex, SourceFile};
 use std::borrow::Cow;
@@ -369,9 +370,13 @@ impl<'a> Tokens<'a> {
         });
         let mut tokens = lex::translate(&lexed, &ptoks, wq.as_ref());
         if let Some(m) = &map {
+            // An offset past the end (Parser's range for an `=begin`
+            // comment at the end of the file) stays that far past it.
+            let last = m.len() - 1;
+            let to_raw = |o: usize| m[o.min(last)] as usize + o.saturating_sub(last);
             for t in &mut tokens {
-                t.begin = m[t.begin.min(m.len() - 1)] as usize;
-                t.end = m[t.end.min(m.len() - 1)] as usize;
+                t.begin = to_raw(t.begin);
+                t.end = to_raw(t.end);
             }
         }
         if let Some(root) = whitequark {

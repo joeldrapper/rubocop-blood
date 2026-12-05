@@ -30,9 +30,9 @@ const MSG_ALIGN: &str = "Align `)` with `(`.";
 pub struct ClosingParenthesisIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ClosingParenthesisIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g05, 17 offenses) and all 10 corpus variants (3 offenses); edge cases (interpolation, pins, patterns, not(), tabs, Width, CRLF, BOM, Ruby 3.4) match",
+    notes: "Verified 0 diffs vs 1.92.3: spec corpus (17), corpus own config (3), stress IndentationWidth 4/1/0, Layout/IndentationWidth Width 3/5/8, IndentationStyle tabs (~48.4k offenses each on src), Prism 3.4, mutated-indent repos (~2k), adversarial (CRLF, BOM, binary, heredocs, interpolation, pins, &., _1/it, directives, Ruby 2.7-3.4); -a/-A identical; non-integer IndentationWidth goes to the bridge",
 };
 
 #[derive(Debug)]

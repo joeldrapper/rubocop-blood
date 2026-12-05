@@ -45,15 +45,16 @@
 use super::util::{ParserEq, literal_block, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::source::LineIndex;
 use ruby_prism::{CallNode, Node, StatementsNode, Visit};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Bundler/DuplicatedGem";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicatedGem),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures (conditionals, multi-line ranges, CRLF); Parser equality via util::ParserEq",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment, plus invalid escape bytes (offenses match; upstream's formatter then crashes on the invalid-UTF-8 message, native prints it lossily); no autocorrect upstream",
 };
 
 pub struct DuplicatedGem;
@@ -88,16 +89,49 @@ impl super::ConfiguredCop for Cfg {
         let whitequark = file.config.parser_engine() == "parser_whitequark";
         let enc = file.source.encoding();
         let path = file.path.as_os_str().as_bytes();
-        let transcoded = !enc.is_binary() && enc.name != "UTF-8";
-        let src = &file.source.raw[..];
+        // Parser transcodes a source that is neither UTF-8 nor binary to
+        // UTF-8 before lexing: a literal character changes bytes, while the
+        // bytes of an escape (`"\xC3\xA9"`) do not, so `"\xC3\xA9"` and a
+        // literal `é` are the same `str`. Walk Prism's parse of that UTF-8
+        // text (the encoding locked, as Parser's buffer is), mapping
+        // positions back by line and character column.
+        let transcoded = !enc.is_binary() && !enc.name.eq_ignore_ascii_case("UTF-8");
+        let utf8_text: Vec<u8>;
+        let opts;
+        let reparse;
+        let (src, root, idx) = if transcoded {
+            utf8_text = file
+                .source
+                .decode_bytes(&file.source.raw)
+                .into_owned()
+                .into_bytes();
+            opts = ruby_prism::Options::default()
+                .encoding("UTF-8")
+                .encoding_locked(true)
+                .build();
+            reparse = ruby_prism::parse_with_options(&utf8_text, &opts);
+            (
+                &utf8_text[..],
+                reparse.node(),
+                std::borrow::Cow::Owned(LineIndex::new(&utf8_text)),
+            )
+        } else {
+            (
+                &file.source.raw[..],
+                file.parse.node(),
+                std::borrow::Cow::Borrowed(file.source.line_index()),
+            )
+        };
         // `group_by` (`hash`/`eql?`) and `==`: they differ only in the
         // stale `<<~` hash.
         let hash_eq = ParserEq {
             src,
             file_path: Some(path),
             fold_signed_numeric: whitequark,
+            legacy_static_regexp: false,
+            it_blocks: crate::cops::util::parser_it_blocks(file.config),
             stale_heredoc_hash: whitequark,
-            transcoded,
+            transcoded: false,
         };
         let eq = ParserEq {
             stale_heredoc_hash: false,
@@ -106,12 +140,13 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             eq: &hash_eq,
             source: file.source,
+            utf8: transcoded,
             stack: vec![],
             decls: vec![],
             keys: HashMap::new(),
             groups: vec![],
         };
-        w.visit(&file.parse.node());
+        w.visit(&root);
 
         let mut offenses: Vec<Offense> = vec![];
         for (name, group) in &w.groups {
@@ -119,10 +154,9 @@ impl super::ConfiguredCop for Cfg {
                 continue;
             }
             let first = &w.decls[group[0]];
-            let first_line =
-                super::util::line0(file.source, first.call.location().start() as usize) + 1;
+            let first_line = idx.line_of(first.call.location().start() as usize) + 1;
             for &i in &group[1..] {
-                let (begin, end) = offense_range(file, &w.decls[i].call);
+                let (begin, end) = offense_range(file, &idx, &w.decls[i].call);
                 if offenses.iter().any(|o| o.begin == begin && o.end == end) {
                     continue;
                 }
@@ -145,21 +179,33 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-/// `source_range(buffer, first_line, column...last_column)` for the `send`.
-fn offense_range(file: &super::FileContext<'_>, call: &CallNode<'_>) -> (usize, usize) {
-    let idx = file.source.line_index();
+/// `source_range(buffer, first_line, column...last_column)` for the `send`,
+/// whose offsets index the walked text (`idx`): its line and character
+/// columns carry over to the file.
+fn offense_range(
+    file: &super::FileContext<'_>,
+    idx: &LineIndex,
+    call: &CallNode<'_>,
+) -> (usize, usize) {
     let (begin, end) = send_range(call);
-    let column = idx.line_col(begin).1;
+    let (line, column) = idx.line_col(begin);
     let last_column = idx.line_col(end).1;
     let len = last_column.saturating_sub(column);
-    let end = super::util::byte_at_char(file.source, idx.char_offset(begin) + len);
-    (begin, end)
+    let file_idx = file.source.line_index();
+    let start = file_idx.char_offset(file_idx.line_start(line - 1)) + column;
+    (
+        super::util::byte_at_char(file.source, start),
+        super::util::byte_at_char(file.source, start + len),
+    )
 }
 
 struct Walker<'a, 'pr> {
     eq: &'a ParserEq<'a>,
     /// For string values as Parser's UTF-8 buffer has them.
     source: &'a crate::source::SourceFile,
+    /// The walked parse is of the file transcoded to UTF-8, so values are
+    /// already as Parser has them.
+    utf8: bool,
     stack: Vec<Node<'pr>>,
     decls: Vec<Decl<'pr>>,
     /// Grouping key -> index into `groups`.
@@ -226,7 +272,11 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             let key = self.eq.sexp(&first);
             if key.starts_with(b"(str ") || key.starts_with(b"(str?") {
                 let name: Vec<u8> = if let Some(s) = first.as_string_node() {
-                    super::bundler_gem_comment::gem_declaration::utf8_value(self.source, &s)
+                    if self.utf8 {
+                        s.unescaped().to_vec()
+                    } else {
+                        super::bundler_gem_comment::gem_declaration::utf8_value(self.source, &s)
+                    }
                 } else {
                     // `__FILE__`
                     self.eq.file_path.unwrap_or_default().to_vec()

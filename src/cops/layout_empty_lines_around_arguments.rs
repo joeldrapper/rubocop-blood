@@ -32,9 +32,9 @@ const MSG: &str = "Empty line detected around arguments.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyLinesAroundArguments),
-    notes: "0 diffs incl. edits: spec corpus (22 files, 13 offenses), 14 extra edge-case files (29 offenses) and all 10 corpus variants (4 offenses)",
+    notes: "Verified, 0 diffs: spec corpus (13 offenses, also at 3.4/Prism), corpus src+default with own configs (8), src under stress (Severity: warning), Ruby 2.7 and 3.4/Prism configs (4 each), adversarial set (62: CRLF, multibyte, binary encoding, heredocs, comments, &., numbered/it blocks, index writes, directives, odd whitespace) at default/2.7/3.0/3.3/3.4-Prism; -a/-A identical on specs, adversarial and two repos. No options; nothing goes to the bridge.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

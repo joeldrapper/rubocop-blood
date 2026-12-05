@@ -51,12 +51,12 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/FormatStringToken";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FormatStringToken),
-    notes: "zero diffs (offenses + autocorrect a/A): spec corpus, src/default corpus, \
-            styles x modes x MaxUnannotatedPlaceholdersAllowed x AllowedMethods/Patterns, \
-            adversarial heredocs/multi-line/CRLF; `pub mod format_string` ports \
-            `Utils::FormatString`",
+    notes: "verified 2026-12-05, 0 diffs: offenses + -a/-A on repos, spec suite (mini corpus \
+            for -a/-A), styles x Mode x MaxUnannotated 0/1/100 x AllowedMethods/Patterns, \
+            Ruby 2.7/3.4/Prism, heredocs/dstr/CRLF/Shift_JIS/binary/__END__; \
+            `pub mod format_string` ports `Utils::FormatString`",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

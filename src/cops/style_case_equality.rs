@@ -5,11 +5,15 @@
 //! receiver is not a constant under `AllowOnConstant` nor `self.class` under
 //! `AllowOnSelfClass`. Regexp receivers and constants without a lowercase
 //! letter in their short name (`FOO`, `Foo::BAR`, `__ENCODING__`, which
-//! Parser builds as `Encoding::UTF_8`) are skipped. The offense is on the
-//! selector; the correction replaces the Parser `send` (without a literal
-//! block) for a parenthesized range (`include?`/`cover?`), a constant or
-//! `self.class` (`is_a?`), parenthesizing the argument when
-//! `requires_parentheses?` says so.
+//! Parser builds as `Encoding::UTF_8`) are skipped; the short name is read
+//! from Parser's UTF-8 buffer, so `FOé` in an ISO-8859-1 file has one. Under
+//! parser_whitequark a constant whose short name starts with a non-ASCII
+//! letter (`Ñandú`, `Foo::ÑA`) is a `send` (Prism and parser_prism: a
+//! `const`), so it is flagged even under `AllowOnConstant`, without a
+//! correction. The offense is on the selector; the correction replaces the
+//! Parser `send` (without a literal block) for a parenthesized range
+//! (`include?`/`cover?`), a constant or `self.class` (`is_a?`),
+//! parenthesizing the argument when `requires_parentheses?` says so.
 
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -21,9 +25,13 @@ const MSG: &str = "Avoid the use of the case equality operator `===`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CaseEquality),
-    notes: "zero diffs: spec corpus (all options) and real-world corpus",
+    notes: "zero diffs: spec corpus and 5 repos (src + default config) under default, \
+            AllowOnConstant, AllowOnSelfClass, both, truthy non-boolean values and \
+            TargetRubyVersion 2.6; edge cases (comments, heredocs, CRLF, directives, nested \
+            ===, ISO-8859-1, non-ASCII constants under parser_whitequark and parser_prism) \
+            offenses and -a/-A output, incl. ClobberingError reports",
 };
 
 pub struct CaseEquality;
@@ -34,6 +42,9 @@ struct Configured {
     allow_on_self_class: bool,
     /// `target_ruby_version >= 2.7` (`cover_semantics?`).
     ruby27: bool,
+    /// parser_whitequark lexes a constant whose name starts with a
+    /// non-ASCII letter (`Ñandú`, `Foo::ÑA`) as a method call.
+    whitequark: bool,
 }
 
 impl super::NativeCop for CaseEquality {
@@ -52,6 +63,7 @@ impl super::NativeCop for CaseEquality {
             allow_on_constant: flag("AllowOnConstant"),
             allow_on_self_class: flag("AllowOnSelfClass"),
             ruby27: config.target_ruby_version() >= 2.7,
+            whitequark: config.parser_engine() != "parser_prism",
         }))
     }
 
@@ -82,29 +94,13 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
 }
 
-/// A Parser `const` node.
-fn is_const(node: &Node<'_>) -> bool {
-    node.as_constant_read_node().is_some()
-        || node.as_constant_path_node().is_some()
-        || node.as_source_encoding_node().is_some()
-}
-
-/// `ConstantNode#module_name?`: the short name has a `[[:lower:]]`.
-fn module_name(node: &Node<'_>) -> bool {
-    let name = if let Some(c) = node.as_constant_read_node() {
-        c.name()
-    } else if let Some(p) = node.as_constant_path_node() {
-        match p.name() {
-            Some(n) => n,
-            None => return false,
-        }
+/// The short name of a Prism constant read or path, as a location.
+fn const_name_loc<'pr>(node: &Node<'pr>) -> Option<ruby_prism::Location<'pr>> {
+    if let Some(c) = node.as_constant_read_node() {
+        Some(c.location())
     } else {
-        // `__ENCODING__` is `Encoding::UTF_8`.
-        return false;
-    };
-    String::from_utf8_lossy(name.as_slice())
-        .chars()
-        .any(crate::unicode::is_lower)
+        node.as_constant_path_node().map(|p| p.name_loc())
+    }
 }
 
 /// A Parser `send` node: a call without a literal block, not `&.`.
@@ -211,6 +207,33 @@ fn requires_parentheses(node: &Node<'_>) -> bool {
 }
 
 impl Checker<'_> {
+    /// A Parser `const` node. `__ENCODING__` is `Encoding::UTF_8`; under
+    /// parser_whitequark a short name starting with a non-ASCII byte is a
+    /// `send` (or `lvar`) instead.
+    fn is_const(&self, node: &Node<'_>) -> bool {
+        if node.as_source_encoding_node().is_some() {
+            return true;
+        }
+        let Some(loc) = const_name_loc(node) else {
+            return false;
+        };
+        !(self.cfg.whitequark && loc.as_slice().first().is_some_and(|b| !b.is_ascii()))
+    }
+
+    /// `ConstantNode#module_name?`: the short name (in Parser's UTF-8
+    /// buffer) has a `[[:lower:]]`. `__ENCODING__` (`UTF_8`) has none.
+    fn module_name(&self, node: &Node<'_>) -> bool {
+        let Some(loc) = const_name_loc(node) else {
+            return false;
+        };
+        let mut name = vec![];
+        self.source
+            .buffer_bytes(loc.start() as usize, loc.end() as usize, &mut name);
+        String::from_utf8_lossy(&name)
+            .chars()
+            .any(crate::unicode::is_lower)
+    }
+
     fn source_of(&self, node: &Node<'_>) -> Vec<u8> {
         let loc = node.location();
         let mut out = vec![];
@@ -220,7 +243,7 @@ impl Checker<'_> {
     }
 
     fn offending_receiver(&self, node: &Node<'_>) -> bool {
-        !(is_const(node) && self.cfg.allow_on_constant
+        !(self.is_const(node) && self.cfg.allow_on_constant
             || self_class(node) && self.cfg.allow_on_self_class)
     }
 
@@ -239,7 +262,7 @@ impl Checker<'_> {
         }
         let regexp = lhs.as_regular_expression_node().is_some()
             || lhs.as_interpolated_regular_expression_node().is_some();
-        if regexp || is_const(&lhs) && !module_name(&lhs) {
+        if regexp || self.is_const(&lhs) && !self.module_name(&lhs) {
             return;
         }
         let Some(selector) = node.message_loc() else {
@@ -254,21 +277,25 @@ impl Checker<'_> {
                 replacement_json: None,
             }]
         });
-        self.offenses.push(super::util::offense(
+        let mut offense = super::util::offense(
             COP_NAME,
             Severity::Convention,
             MSG.to_string(),
             selector.start() as usize,
             selector.end() as usize,
             edits,
-        ));
+        );
+        // A `ClobberingError` (nested `===` corrections) is reported at the
+        // visited `send`, not at the selector.
+        offense.visited_at = Some(node.location().start() as usize);
+        self.offenses.push(offense);
     }
 
     fn replacement(&self, lhs: &Node<'_>, rhs: &Node<'_>) -> Option<Vec<u8>> {
         if let Some(paren) = lhs.as_parentheses_node() {
             return self.begin_replacement(lhs, paren.body(), rhs);
         }
-        if is_const(lhs) || self_class(lhs) {
+        if self.is_const(lhs) || self_class(lhs) {
             let mut out = self.parenthesize_if_needed(rhs);
             out.extend_from_slice(b".is_a?(");
             out.extend(self.source_of(lhs));
@@ -354,6 +381,7 @@ mod tests {
         allow_on_constant: false,
         allow_on_self_class: false,
         ruby27: true,
+        whitequark: true,
     };
 
     fn fix(src: &str) -> Option<String> {
@@ -425,6 +453,19 @@ mod tests {
             ..DEFAULT
         };
         assert!(run_with("Array === x", on_const).is_empty());
+        // parser_whitequark lexes these as method calls.
+        assert_eq!(fix("ÑANDÚ === x"), None);
+        assert_eq!(fix("Foo::Ñandú === x"), None);
+        assert_eq!(run_with("Foo::Ñandú === x", on_const).len(), 1);
+        let prism = Configured {
+            whitequark: false,
+            ..DEFAULT
+        };
+        assert!(run_with("ÑANDÚ === x", prism).is_empty());
+        assert_eq!(
+            run_with("Foo::Ñandú === x", prism)[0].1.as_deref(),
+            Some("x.is_a?(Foo::Ñandú)")
+        );
     }
 
     #[test]

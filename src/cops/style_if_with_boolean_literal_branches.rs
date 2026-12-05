@@ -37,11 +37,9 @@ const MSG_FOR_ELSIF: &str =
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfWithBooleanLiteralBranches),
-    notes: "zero diffs: spec corpus, real-world corpus (--only), AllowedMethods variants, \
-            adversarial -a/-A; quirks kept: `(a; b)` checks only `a`, `&&` checks only its \
-            rhs, an `if` that is a direct child of an `elsif` is skipped",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (70 offenses), AllowedMethods variants (default, [], operators/predicates/`!`) on the default repos, -a/-A on the repos and the spec mini corpus, edge cases (elsif single/multiple/nested, unless, ternaries, `&.`, blocks/numblock/itblock/`&blk`, `!!`/`not not`, and/or/parens, heredoc conditions, comments, CRLF, ISO-8859-1, Shift_JIS); quirks kept: `(a; b)` checks only `a`, `&&` checks only its rhs, an `if` that is a direct child of an `elsif` is skipped",
 };
 
 pub struct IfWithBooleanLiteralBranches;

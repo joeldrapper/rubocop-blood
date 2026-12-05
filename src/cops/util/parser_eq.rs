@@ -3,15 +3,31 @@
 //! serialize alike exactly when the Parser nodes upstream builds for them
 //! are equal.
 //!
-//! Parser shapes reproduced: a call with a literal block is a `block` (kept
-//! opaque), `&blk` is a Parser argument, parentheses are `begin`, a
+//! Parser shapes reproduced: a call with a literal block (or a `->`
+//! lambda, as `(send nil :lambda)`) is a `block`/`numblock`, opaque (by
+//! source text) for `rescue` bodies and parameter kinds not reproduced; `if`,
+//! `unless`, ternaries and modifiers are `(if cond then else)`; `a:` shorthand
+//! values are their variable or call; `yield`/`return`/`break`/`next`/
+//! `super`/`zsuper` and a plain `begin ... end` (`kwbegin`) are structural; infix
+//! `=~` on a static regexp is `match_with_lvasgn`, `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
 //! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
 //! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
 //! them), simple variable and constant assignments are `*asgn` nodes. Node
-//! kinds without a dedicated case fall back to their source text.
+//! kinds without a dedicated case compare by Prism kind, children and the
+//! layout-free text between them (`generic`). A source-text fallback
+//! (an opaque block, a `generic` node whose children it cannot place) also
+//! holds what its text leaves out: the line of each `__LINE__` (Parser's
+//! `int`) and each heredoc's body, so it never merges nodes Parser tells
+//! apart that way.
+//!
+//! An `it` block is an `itblock` with `(lvar :it)` under Prism's
+//! translation for Ruby 3.4+ (`it_blocks`), else the `block` with `(args)`
+//! and `(send nil :it)` that parser_whitequark and the Parser33 translation
+//! build (equal to `proc { it() }` there). `_1` is a `numblock` whatever
+//! the target version.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -20,7 +36,7 @@
 //! both before and after the dedent.
 
 use super::literal_block;
-use ruby_prism::{ArgumentsNode, Node, StringNode};
+use ruby_prism::{ArgumentsNode, Node, StringNode, Visit};
 
 /// How to serialize: the source, the file path `__FILE__` stands for
 /// (`None` compares `__FILE__` by its source text) and the heredoc quirk.
@@ -30,6 +46,15 @@ pub struct ParserEq<'a> {
     /// parser_whitequark lexes `- 1` as one literal (Prism's translation
     /// keeps the `-@` send).
     pub fold_signed_numeric: bool,
+    /// The Parser gem below Ruby 3.3 folds an interpolation of plain strings
+    /// (`/#{"a"}/`) into a static regexp, so infix `=~` on it is a
+    /// `match_with_lvasgn` (parser_whitequark and target < 3.3).
+    pub legacy_static_regexp: bool,
+    /// Prism's translation for Ruby 3.4+ ([`parser_it_blocks`]): a block
+    /// reading `it` is an `itblock` and `it` an `lvar`. Otherwise (the
+    /// Parser gem, or the translation below 3.4) it is a `block` with
+    /// `(args)` and `(send nil :it)`, like an explicit `it()`.
+    pub it_blocks: bool,
     pub stale_heredoc_hash: bool,
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
@@ -40,12 +65,35 @@ pub struct ParserEq<'a> {
     pub transcoded: bool,
 }
 
+/// Whether upstream builds `itblock`s for `config`: `parser_prism` (Prism's
+/// translation) with target Ruby 3.4 or later.
+pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
+    config.parser_engine() != "parser_whitequark" && config.target_ruby_version() >= 3.4
+}
+
+/// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
+/// [`ParserEq::equal`].
+pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
+    ParserEq {
+        src,
+        file_path: None,
+        fold_signed_numeric: false,
+        legacy_static_regexp: false,
+        it_blocks: false,
+        stale_heredoc_hash: false,
+        transcoded: false,
+    }
+    .equal(a, b)
+}
+
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
 pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
     ParserEq {
         src,
         file_path: None,
         fold_signed_numeric: false,
+        legacy_static_regexp: false,
+        it_blocks: false,
         stale_heredoc_hash: false,
         transcoded: false,
     }
@@ -95,6 +143,17 @@ impl ParserEq<'_> {
         out
     }
 
+    /// Parser node `==` (`children == other.children`) of `a` and `b`, where
+    /// [`Self::sexp`] gives `eql?`/`hash` grouping. The two differ only for
+    /// `complex` literals: `Complex#==` compares imaginary parts as doubles
+    /// when either is a Float (`1i == 1.0i`, `0.1ri == 0.1i`), else exactly
+    /// (`1ri == 1i`). That `==` is not transitive, so no serialization
+    /// reproduces it: the sexps are compared pairwise instead.
+    pub fn equal(&self, a: &Node<'_>, b: &Node<'_>) -> bool {
+        let (a, b) = (self.sexp(a), self.sexp(b));
+        a == b || complex_eq_sexps(&a, &b)
+    }
+
     fn opt(&self, out: &mut Vec<u8>, n: Option<Node<'_>>) {
         match n {
             Some(n) => {
@@ -103,6 +162,26 @@ impl ParserEq<'_> {
             }
             None => out.extend_from_slice(b" nil"),
         }
+    }
+
+    /// A branch body: `nil` when empty, the statement when single, else a
+    /// `begin` of them.
+    fn body(&self, out: &mut Vec<u8>, stmts: Option<ruby_prism::StatementsNode<'_>>) {
+        let Some(s) = stmts.filter(|s| !s.body().is_empty()) else {
+            out.extend_from_slice(b" nil");
+            return;
+        };
+        let body = s.body();
+        if body.len() == 1 {
+            self.opt(out, body.iter().next());
+            return;
+        }
+        out.push(b' ');
+        open(out, b"begin");
+        for c in &body {
+            self.opt(out, Some(c));
+        }
+        out.push(b')');
     }
 
     fn sx(&self, node: &Node<'_>, out: &mut Vec<u8>) {
@@ -148,12 +227,16 @@ impl ParserEq<'_> {
             self.numeric(node, false, out);
             return;
         } else if node.as_source_line_node().is_some() {
-            let line = 1 + self.src[..node.location().start() as usize]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
             open(out, b"int +");
-            bytes(out, line.to_string().as_bytes());
+            bytes(out, self.line(node).to_string().as_bytes());
+        } else if node.as_it_local_variable_read_node().is_some() {
+            // `it` in a parameterless block (see `it_blocks`).
+            if self.it_blocks {
+                open(out, b"lvar");
+            } else {
+                out.extend_from_slice(b"(send nil");
+            }
+            bytes(out, b"it");
         } else if let (Some(_), Some(path)) = (node.as_source_file_node(), self.file_path) {
             open(out, b"str");
             bytes(out, path);
@@ -171,8 +254,8 @@ impl ParserEq<'_> {
             };
             self.parts(&n.parts(), kind, out);
         } else if let Some(n) = node.as_symbol_node() {
-            open(out, b"sym");
-            bytes(out, n.unescaped());
+            self.symbol(&n, out);
+            return;
         } else if let Some(n) = node.as_interpolated_symbol_node() {
             open(out, b"dsym");
             self.parts(&n.parts(), Lit::Interp, out);
@@ -224,23 +307,119 @@ impl ParserEq<'_> {
             }
             bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
         } else if let Some(n) = node.as_call_node() {
-            if literal_block(&n).is_some() {
-                open(out, b"block?");
-                bytes(out, node.location().as_slice());
-            } else {
-                open(
-                    out,
-                    if n.is_safe_navigation() {
-                        b"csend"
-                    } else {
-                        b"send"
-                    },
-                );
+            if let Some(blk) = literal_block(&n) {
+                let mut head = vec![];
+                self.call(&n, &mut head);
+                head.push(b')');
+                if !self.block(head, blk.parameters(), blk.body(), out) {
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                    self.hidden(node, out);
+                }
+            } else if self.match_with_lvasgn(&n) {
+                // Parser's `match_op`: infix `=~` on a static regexp.
+                open(out, b"match_with_lvasgn");
                 self.opt(out, n.receiver());
-                bytes(out, n.name().as_slice());
                 for a in parser_args(n.arguments(), n.block()) {
                     self.opt(out, Some(a));
                 }
+            } else {
+                self.call(&n, out);
+            }
+        } else if let Some(n) = node.as_if_node() {
+            // `if`/`elsif`/ternary/modifier: `(if cond then else)`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.stmts(out, n.statements());
+            match n.subsequent() {
+                None => out.extend_from_slice(b" nil"),
+                Some(e) => match e.as_else_node() {
+                    Some(e) => self.stmts(out, e.statements()),
+                    None => self.opt(out, Some(e)),
+                },
+            }
+        } else if let Some(n) = node.as_unless_node() {
+            // `unless c; a; else b; end` is `(if c b a)`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            match n.else_clause() {
+                None => out.extend_from_slice(b" nil"),
+                Some(e) => self.stmts(out, e.statements()),
+            }
+            self.stmts(out, n.statements());
+        } else if let Some(n) = node.as_match_write_node() {
+            // `/(?<a>x)/ =~ y`: the call (`match_with_lvasgn`).
+            return self.sx(&n.call().as_node(), out);
+        } else if let Some(n) = node.as_implicit_node() {
+            // `{a:}` / `foo(a:)`: the value is the variable read or call.
+            return self.sx(&n.value(), out);
+        } else if let Some(n) = node.as_yield_node() {
+            open(out, b"yield");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_return_node() {
+            open(out, b"return");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_break_node() {
+            open(out, b"break");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_next_node() {
+            open(out, b"next");
+            self.args(out, n.arguments());
+        } else if let Some(n) = node.as_super_node() {
+            let mut head = b"(super".to_vec();
+            for a in parser_args(n.arguments(), n.block()) {
+                self.opt(&mut head, Some(a));
+            }
+            head.push(b')');
+            match n.block().and_then(|b| b.as_block_node()) {
+                None => {
+                    out.extend_from_slice(&head);
+                    return;
+                }
+                Some(b) => {
+                    if self.block(head, b.parameters(), b.body(), out) {
+                        return;
+                    }
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                    self.hidden(node, out);
+                }
+            }
+        } else if let Some(n) = node.as_forwarding_super_node() {
+            match n.block() {
+                None => {
+                    out.extend_from_slice(b"(zsuper)");
+                    return;
+                }
+                Some(b) => {
+                    if self.block(b"(zsuper)".to_vec(), b.parameters(), b.body(), out) {
+                        return;
+                    }
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
+                    self.hidden(node, out);
+                }
+            }
+        } else if let Some(n) = node.as_begin_node().filter(|n| {
+            n.rescue_clause().is_none() && n.else_clause().is_none() && n.ensure_clause().is_none()
+        }) {
+            // `begin ... end` without rescue/ensure: `(kwbegin stmt...)`.
+            open(out, b"kwbegin");
+            if let Some(st) = n.statements() {
+                for c in &st.body() {
+                    self.opt(out, Some(c));
+                }
+            }
+        } else if let Some(n) = node.as_lambda_node() {
+            // RuboCop's builder: `->` is `(send nil :lambda)`.
+            if !self.block(
+                b"(send nil 6:lambda)".to_vec(),
+                n.parameters(),
+                n.body(),
+                out,
+            ) {
+                open(out, b"lambda?");
+                bytes(out, node.location().as_slice());
             }
         } else if let Some(n) = node.as_block_argument_node() {
             open(out, b"block_pass");
@@ -301,14 +480,381 @@ impl ParserEq<'_> {
             open(out, b"or");
             self.opt(out, Some(n.left()));
             self.opt(out, Some(n.right()));
+        } else if let Some(n) = node.as_if_node() {
+            // `(if cond then else)`; ternaries and modifiers too. An `elsif`
+            // is the nested `if` in the else slot.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.body(out, n.statements());
+            match n.subsequent() {
+                Some(e) => match e.as_else_node() {
+                    Some(e) => self.body(out, e.statements()),
+                    None => self.opt(out, Some(e)),
+                },
+                None => out.extend_from_slice(b" nil"),
+            }
+        } else if let Some(n) = node.as_unless_node() {
+            // `(if cond else then)`: Parser swaps the branches.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.body(out, n.else_clause().and_then(|e| e.statements()));
+            self.body(out, n.statements());
         } else if let Some(n) = node.as_defined_node() {
             open(out, b"defined?");
             self.opt(out, Some(n.value()));
         } else {
-            open(out, b"?");
-            bytes(out, node.location().as_slice());
+            return self.generic(node, out);
         }
         out.push(b')');
+    }
+
+    /// The 1-based source line `node` starts on.
+    fn line(&self, node: &Node<'_>) -> usize {
+        1 + self.src[..node.location().start() as usize]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+    }
+
+    /// What a source-text fallback's text leaves out but its Parser node
+    /// holds: the line of each `__LINE__` and each heredoc's body.
+    fn hidden(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        Hidden { eq: self, out }.visit(node);
+    }
+
+    /// Any other node kind: its Prism kind, then its source with each direct
+    /// child replaced by the child's serialization and the text between
+    /// children kept without whitespace, `;` and line continuations (so
+    /// layout-only differences compare equal; text holding a comment is kept
+    /// as is). A bare regexp condition, or children that overlap or run out
+    /// of order, fall back to the node's raw source text. This can miss an equality Parser sees (when
+    /// Prism kinds or keywords differ) but never reports a false one.
+    fn generic(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        struct Kids<'pr> {
+            depth: usize,
+            kids: Vec<Node<'pr>>,
+        }
+        impl<'pr> Visit<'pr> for Kids<'pr> {
+            fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+                if self.depth == 1 {
+                    self.kids.push(node);
+                }
+                self.depth += 1;
+            }
+            fn visit_branch_node_leave(&mut self) {
+                self.depth -= 1;
+            }
+            fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+                if self.depth == 1 {
+                    self.kids.push(node);
+                }
+            }
+        }
+        // `then` (and `do` after a loop condition) is optional syntax.
+        fn gap(text: &[u8], drop_do: bool, body: &mut Vec<u8>) {
+            let kept: Vec<u8> = if text.contains(&b'#') {
+                text.to_vec()
+            } else {
+                text.split(|b| {
+                    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'\\' | 0x0b | 0x0c)
+                })
+                .filter(|w| *w != b"then" && !(drop_do && *w == b"do"))
+                .flatten()
+                .copied()
+                .collect()
+            };
+            if !kept.is_empty() {
+                bytes(body, &kept);
+            }
+        }
+        let loc = node.location();
+        let (start, end) = (loc.start() as usize, loc.end() as usize);
+        let mut k = Kids {
+            depth: 0,
+            kids: vec![],
+        };
+        k.visit(node);
+        k.kids.sort_by_key(|c| c.location().start());
+        let drop_do = node.as_while_node().is_some()
+            || node.as_until_node().is_some()
+            || node.as_for_node().is_some();
+        let mut body = vec![];
+        let mut cursor = start;
+        // `if /a b/` (a `MatchLastLineNode`) keeps its raw text: its
+        // whitespace is regexp content.
+        let mut ok = node.as_match_last_line_node().is_none();
+        for c in &k.kids {
+            let (cs, ce) = (c.location().start() as usize, c.location().end() as usize);
+            if cs < cursor || ce > end {
+                ok = false;
+                break;
+            }
+            gap(&self.src[cursor..cs], drop_do, &mut body);
+            body.push(b' ');
+            self.sx(c, &mut body);
+            cursor = ce;
+        }
+        open(
+            out,
+            format!("{:?}", std::mem::discriminant(node)).as_bytes(),
+        );
+        if ok {
+            gap(&self.src[cursor..end], drop_do, &mut body);
+            out.extend_from_slice(&body);
+        } else {
+            out.extend_from_slice(b" ?");
+            bytes(out, loc.as_slice());
+            self.hidden(node, out);
+        }
+        out.push(b')');
+    }
+
+    /// Parser's `block`/`numblock` for a literal block or lambda, opened by
+    /// the serialized `head` (its call). False, writing nothing, for shapes
+    /// kept opaque: `rescue`/`ensure` bodies, parameter kinds not reproduced.
+    fn block(
+        &self,
+        head: Vec<u8>,
+        params: Option<Node<'_>>,
+        body: Option<Node<'_>>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let mut buf = vec![];
+        let tag: &[u8] = match &params {
+            Some(p) if p.as_numbered_parameters_node().is_some() => b"numblock",
+            Some(p) if self.it_blocks && p.as_it_parameters_node().is_some() => b"itblock",
+            _ => b"block",
+        };
+        open(&mut buf, tag);
+        buf.push(b' ');
+        buf.extend_from_slice(&head);
+        match &params {
+            None => buf.extend_from_slice(b" (args)"),
+            Some(p) => {
+                if let Some(n) = p.as_numbered_parameters_node() {
+                    buf.extend_from_slice(format!(" {}", n.maximum()).as_bytes());
+                } else if p.as_it_parameters_node().is_some() {
+                    // `(itblock call :it body)`, or `(block call (args)
+                    // body)` below 3.4 (see `it_blocks`).
+                    buf.extend_from_slice(if self.it_blocks { b" 2:it" } else { b" (args)" });
+                } else if let Some(bp) = p.as_block_parameters_node() {
+                    buf.extend_from_slice(b" (args");
+                    if let Some(ps) = bp.parameters()
+                        && !self.params(&ps, &mut buf)
+                    {
+                        return false;
+                    }
+                    for l in &bp.locals() {
+                        let Some(l) = l.as_block_local_variable_node() else {
+                            return false;
+                        };
+                        buf.extend_from_slice(b" (shadowarg");
+                        bytes(&mut buf, l.name().as_slice());
+                        buf.push(b')');
+                    }
+                    buf.push(b')');
+                } else {
+                    return false;
+                }
+            }
+        }
+        match body {
+            None => buf.extend_from_slice(b" nil"),
+            Some(b) => {
+                let Some(st) = b.as_statements_node() else {
+                    return false;
+                };
+                self.stmts(&mut buf, Some(st));
+            }
+        }
+        buf.push(b')');
+        out.extend_from_slice(&buf);
+        true
+    }
+
+    /// Parser `args` children of a parameter list (no `procarg0`: RuboCop's
+    /// builder does not emit it). False for a kind not reproduced.
+    fn params(&self, p: &ruby_prism::ParametersNode<'_>, out: &mut Vec<u8>) -> bool {
+        for r in &p.requireds() {
+            if !self.required_param(&r, out) {
+                return false;
+            }
+        }
+        for o in &p.optionals() {
+            let Some(o) = o.as_optional_parameter_node() else {
+                return false;
+            };
+            out.extend_from_slice(b" (optarg");
+            bytes(out, o.name().as_slice());
+            self.opt(out, Some(o.value()));
+            out.push(b')');
+        }
+        match p.rest() {
+            None => {}
+            // `|x,|`: no Parser node.
+            Some(r) if r.as_implicit_rest_node().is_some() => {}
+            Some(r) => {
+                let Some(r) = r.as_rest_parameter_node() else {
+                    return false;
+                };
+                out.extend_from_slice(b" (restarg");
+                if let Some(n) = r.name() {
+                    bytes(out, n.as_slice());
+                }
+                out.push(b')');
+            }
+        }
+        for r in &p.posts() {
+            if !self.required_param(&r, out) {
+                return false;
+            }
+        }
+        for k in &p.keywords() {
+            if let Some(k) = k.as_required_keyword_parameter_node() {
+                out.extend_from_slice(b" (kwarg");
+                bytes(out, k.name().as_slice());
+                out.push(b')');
+            } else if let Some(k) = k.as_optional_keyword_parameter_node() {
+                out.extend_from_slice(b" (kwoptarg");
+                bytes(out, k.name().as_slice());
+                self.opt(out, Some(k.value()));
+                out.push(b')');
+            } else {
+                return false;
+            }
+        }
+        if let Some(k) = p.keyword_rest() {
+            if let Some(k) = k.as_keyword_rest_parameter_node() {
+                out.extend_from_slice(b" (kwrestarg");
+                if let Some(n) = k.name() {
+                    bytes(out, n.as_slice());
+                }
+                out.push(b')');
+            } else if k.as_no_keywords_parameter_node().is_some() {
+                out.extend_from_slice(b" (kwnilarg)");
+            } else {
+                return false;
+            }
+        }
+        if let Some(b) = p.block() {
+            let Some(b) = b.as_block_parameter_node() else {
+                return false;
+            };
+            out.extend_from_slice(b" (blockarg");
+            if let Some(n) = b.name() {
+                bytes(out, n.as_slice());
+            }
+            out.push(b')');
+        }
+        true
+    }
+
+    /// `(arg :x)`, or `(mlhs ...)` for a destructuring parameter.
+    fn required_param(&self, r: &Node<'_>, out: &mut Vec<u8>) -> bool {
+        if let Some(r) = r.as_required_parameter_node() {
+            out.extend_from_slice(b" (arg");
+            bytes(out, r.name().as_slice());
+            out.push(b')');
+            true
+        } else if let Some(m) = r.as_multi_target_node() {
+            out.extend_from_slice(b" (mlhs");
+            for l in &m.lefts() {
+                if !self.required_param(&l, out) {
+                    return false;
+                }
+            }
+            if let Some(rest) = m.rest() {
+                // `(a, *b)`/`(a, *)`: a `restarg`.
+                let Some(splat) = rest.as_splat_node() else {
+                    return false;
+                };
+                out.extend_from_slice(b" (restarg");
+                match splat.expression() {
+                    None => {}
+                    Some(e) => match e.as_required_parameter_node() {
+                        Some(e) => bytes(out, e.name().as_slice()),
+                        None => return false,
+                    },
+                }
+                out.push(b')');
+            }
+            for l in &m.rights() {
+                if !self.required_param(&l, out) {
+                    return false;
+                }
+            }
+            out.push(b')');
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Parser's `static_regexp_node` receiver of an infix `=~`, which makes
+    /// it a `match_with_lvasgn`. An interpolation of plain strings counts
+    /// only for the Parser gem below 3.3 (`legacy_static_regexp`).
+    fn match_with_lvasgn(&self, call: &ruby_prism::CallNode<'_>) -> bool {
+        if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
+            return false;
+        }
+        match call.receiver() {
+            Some(r) if r.as_regular_expression_node().is_some() => true,
+            Some(r) => {
+                self.legacy_static_regexp
+                    && r.as_interpolated_regular_expression_node()
+                        .is_some_and(|re| {
+                            re.parts().iter().all(|p| {
+                                p.as_string_node().is_some()
+                                    || p.as_embedded_statements_node().is_some_and(|e| {
+                                        e.statements().is_none_or(|s| {
+                                            s.body().iter().all(|b| b.as_string_node().is_some())
+                                        })
+                                    })
+                            })
+                        })
+            }
+            None => false,
+        }
+    }
+
+    /// Arguments as separate Parser children (`yield`, `return`, ...).
+    fn args(&self, out: &mut Vec<u8>, args: Option<ArgumentsNode<'_>>) {
+        if let Some(a) = args {
+            for a in &a.arguments() {
+                self.opt(out, Some(a));
+            }
+        }
+    }
+
+    /// A statement list as one Parser child: `nil`, the statement, or `begin`.
+    fn stmts(&self, out: &mut Vec<u8>, st: Option<ruby_prism::StatementsNode<'_>>) {
+        let body: Vec<_> = st.map(|s| s.body().iter().collect()).unwrap_or_default();
+        if body.len() <= 1 {
+            self.opt(out, body.into_iter().next());
+        } else {
+            out.extend_from_slice(b" (begin");
+            for c in body {
+                self.opt(out, Some(c));
+            }
+            out.push(b')');
+        }
+    }
+
+    /// A call's `send`/`csend` children, without the closing parenthesis.
+    fn call(&self, n: &ruby_prism::CallNode<'_>, out: &mut Vec<u8>) {
+        open(
+            out,
+            if n.is_safe_navigation() {
+                b"csend"
+            } else {
+                b"send"
+            },
+        );
+        self.opt(out, n.receiver());
+        bytes(out, n.name().as_slice());
+        for a in parser_args(n.arguments(), n.block()) {
+            self.opt(out, Some(a));
+        }
     }
 
     /// A numeric literal, negated if `neg`.
@@ -335,10 +881,50 @@ impl ParserEq<'_> {
         out.push(b')');
     }
 
+    /// A symbol literal: a `sym`, or the `dsym` Parser makes of a quoted
+    /// symbol or label (`:"a` newline `b"`, `%s(a` newline `b)`, `"a` newline
+    /// `b":`) whose content spans source lines: one `str` per line, as for
+    /// strings.
+    fn symbol(&self, n: &ruby_prism::SymbolNode<'_>, out: &mut Vec<u8>) {
+        let open_ = n.opening_loc().map(|l| l.as_slice());
+        let close = n.closing_loc().map(|l| l.as_slice());
+        let quote = |q: &[u8]| q.contains(&b'"') || q.contains(&b'\'');
+        let kind = match (open_, close) {
+            (Some(o), _) if o.starts_with(b"%s") || o.ends_with(b"'") => Some(Lit::Plain),
+            (Some(o), _) if o.ends_with(b"\"") => Some(Lit::Interp),
+            (None, Some(c)) if quote(c) && c.starts_with(b"'") => Some(Lit::Plain),
+            (_, Some(c)) if quote(c) && c.starts_with(b"\"") => Some(Lit::Interp),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let value = n.content_loc();
+            let mut parts = vec![];
+            if self.str_parts(value.as_slice(), n.unescaped(), kind, &mut parts) > 1 {
+                out.extend_from_slice(b"(dsym");
+                out.extend_from_slice(&parts);
+                out.push(b')');
+                return;
+            }
+        }
+        out.extend_from_slice(b"(sym");
+        bytes(out, n.unescaped());
+        out.push(b')');
+    }
+
     /// A string literal: a `str`, or the `dstr` Parser makes of one that
     /// spans source lines.
     fn string(&self, n: &StringNode<'_>, out: &mut Vec<u8>) {
         let opening = n.opening_loc().map(|l| l.as_slice());
+        // Parser builds an empty `%q()`/`%()`/`%Q()` (also `%Q(\` newline `)`)
+        // or heredoc as `(dstr)`. (A `"\` newline `"` is `(str "")` under
+        // parser_whitequark but `(dstr)` under Prism's translation; this
+        // keeps the former.)
+        if n.unescaped().is_empty()
+            && opening.is_some_and(|o| o.starts_with(b"%") || o.starts_with(b"<<"))
+        {
+            out.extend_from_slice(b"(dstr)");
+            return;
+        }
         let kind = match heredoc_kind(opening) {
             Some(b'~') => Lit::Squiggly,
             Some(_) if opening.is_some_and(|o| o.contains(&b'\'')) => Lit::Plain,
@@ -403,7 +989,16 @@ impl ParserEq<'_> {
             if b == b'\n' && i + 1 < content.len() && (kind == Lit::Plain || backslashes % 2 == 0) {
                 cuts.push(i + 1);
             }
-            backslashes = if b == b'\\' { backslashes + 1 } else { 0 };
+            // A `\` before CRLF continues the line like one before LF
+            // (Parser reads the buffer with CRLF as LF).
+            let crlf = b == b'\r' && content.get(i + 1) == Some(&b'\n');
+            backslashes = if b == b'\\' {
+                backslashes + 1
+            } else if crlf {
+                backslashes
+            } else {
+                0
+            };
         }
         let piece = |out: &mut Vec<u8>, s: &[u8]| {
             out.extend_from_slice(b" (str");
@@ -414,7 +1009,9 @@ impl ParserEq<'_> {
             piece(out, unescaped);
             return 1;
         }
-        if !content.contains(&b'\\') || kind == Lit::Regexp {
+        // A regexp keeps its raw source. (Other literals split by counting
+        // line ends below, since `unescaped` reads CRLF as LF.)
+        if kind == Lit::Regexp {
             let mut start = 0;
             for &c in cuts.iter().chain([&content.len()]) {
                 piece(
@@ -425,34 +1022,74 @@ impl ParserEq<'_> {
             }
             return cuts.len() + 1;
         }
-        // With escapes: each raw line yields its own line end plus the
-        // `\n` escapes in it.
-        let mut start = 0;
-        let mut raw_start = 0;
-        for &c in &cuts {
-            let mut newlines = 1;
-            if kind == Lit::Interp {
-                let line = &content[raw_start..c];
-                let mut bs = 0;
-                for &b in line {
-                    if b == b'n' && bs % 2 == 1 {
-                        newlines += 1;
+        // With escapes: each raw line yields the unescaped lines it decodes
+        // to. The Parser gem decodes the line (`\x0a`, `\012`, `\u{a}`, `\cj`
+        // and `\n` all give a line end); Prism's translation instead counts
+        // only `\n` escapes, and drops whatever unescaped lines that count
+        // leaves after the last raw line.
+        let whitequark = self.fold_signed_numeric;
+        let newlines_in = |line: &[u8], last: bool| -> usize {
+            if kind != Lit::Interp {
+                return usize::from(!last);
+            }
+            if whitequark {
+                // Parser reads the buffer with CRLF as LF (so `\` CRLF continues
+                // the line like `\` LF).
+                let mut lf = Vec::with_capacity(line.len());
+                for (i, &b) in line.iter().enumerate() {
+                    if !(b == b'\r' && line.get(i + 1) == Some(&b'\n')) {
+                        lf.push(b);
                     }
-                    bs = if b == b'\\' { bs + 1 } else { 0 };
+                }
+                let decoded = crate::tokens::unescape_string(&lf, b"\"");
+                return decoded.iter().filter(|&&b| b == b'\n').count();
+            }
+            let mut n = 0;
+            let mut bs = 0;
+            for &b in line {
+                if b == b'n' && bs % 2 == 1 {
+                    n += 1;
+                }
+                bs = if b == b'\\' { bs + 1 } else { 0 };
+            }
+            // `count -= 1 if line.match?(/(?:\A|[^\\])(?:\\\\)*\\n\z/)`
+            if last && n > 0 && line.ends_with(b"\\n") {
+                let run = line[..line.len() - 1]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                if run % 2 == 1 {
+                    n -= 1;
                 }
             }
+            n + usize::from(!last)
+        };
+        let take = |start: usize, mut lines: usize| -> usize {
             let mut end = start;
-            while newlines > 0 && end < unescaped.len() {
+            while lines > 0 && end < unescaped.len() {
                 if unescaped[end] == b'\n' {
-                    newlines -= 1;
+                    lines -= 1;
                 }
                 end += 1;
             }
+            end
+        };
+        let mut start = 0;
+        let mut raw_start = 0;
+        for &c in &cuts {
+            let end = take(start, newlines_in(&content[raw_start..c], false));
             piece(out, &unescaped[start..end]);
             start = end;
             raw_start = c;
         }
-        piece(out, &unescaped[start..]);
+        let rest = if whitequark || kind != Lit::Interp {
+            unescaped.len()
+        } else {
+            // Prism keeps `count + 1` more unescaped lines.
+            take(start, newlines_in(&content[raw_start..], true) + 1)
+        };
+        piece(out, &unescaped[start..rest]);
         cuts.len() + 1
     }
 
@@ -487,6 +1124,54 @@ impl ParserEq<'_> {
     }
 }
 
+/// Collects [`ParserEq::hidden`].
+struct Hidden<'s, 'a> {
+    eq: &'s ParserEq<'a>,
+    out: &'s mut Vec<u8>,
+}
+
+impl<'pr> Visit<'pr> for Hidden<'_, '_> {
+    fn visit_source_line_node(&mut self, node: &ruby_prism::SourceLineNode<'pr>) {
+        self.out.extend_from_slice(b" (line");
+        bytes(
+            self.out,
+            self.eq.line(&node.as_node()).to_string().as_bytes(),
+        );
+        self.out.push(b')');
+    }
+
+    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+        if heredoc_kind(node.opening_loc().map(|l| l.as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        }
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        if heredoc_kind(node.opening_loc().map(|l| l.as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        } else {
+            ruby_prism::visit_interpolated_string_node(self, node);
+        }
+    }
+
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        if heredoc_kind(Some(node.opening_loc().as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        }
+    }
+
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        if heredoc_kind(Some(node.opening_loc().as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        } else {
+            ruby_prism::visit_interpolated_x_string_node(self, node);
+        }
+    }
+}
+
 /// `<<~`, `<<-` or `<<` (as `~`, `-`, `<`) for a heredoc opening.
 fn heredoc_kind(opening: Option<&[u8]>) -> Option<u8> {
     let o = opening?.strip_prefix(b"<<")?;
@@ -515,6 +1200,200 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
         // `(send (int -1) :-@)`.
         && r.location().as_slice().first().is_some_and(u8::is_ascii_digit))
     .then_some(r)
+}
+
+/// [`signed_numeric`] extended to postfix chains: Parser folds a spaced sign
+/// into an unsigned numeric literal before any postfix call on it, so
+/// `- 1.abs` is `(send (int -1) :abs)` where Prism has `-@` around
+/// `1.abs`. A binary `**` right above the literal stays under the sign in
+/// both (`- 2 ** 2`). Returns the operand, Parser's node for the whole sign
+/// call (its range starts at the sign), and the literal the sign folds into.
+/// Only meaningful under parser_whitequark.
+pub fn signed_numeric_operand<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+) -> Option<(Node<'pr>, Node<'pr>)> {
+    let operand = call.receiver()?;
+    if !matches!(call.name().as_slice(), b"-@" | b"+@")
+        || call.call_operator_loc().is_some()
+        || call.arguments().is_some()
+        || call.block().is_some()
+        || call.location().start() >= operand.location().start()
+    {
+        return None;
+    }
+    let mut node = operand;
+    let mut above: Option<ruby_prism::CallNode<'pr>> = None;
+    loop {
+        if node.as_integer_node().is_some()
+            || node.as_float_node().is_some()
+            || node.as_rational_node().is_some()
+            || node.as_imaginary_node().is_some()
+        {
+            break;
+        }
+        let c = node.as_call_node()?;
+        let r = c.receiver()?;
+        if r.location().start() != c.location().start() {
+            return None;
+        }
+        above = Some(c);
+        node = r;
+    }
+    let pow = above
+        .as_ref()
+        .is_some_and(|c| c.call_operator_loc().is_none() && c.name().as_slice() == b"**");
+    let unsigned = node
+        .location()
+        .as_slice()
+        .first()
+        .is_some_and(u8::is_ascii_digit);
+    (!pow && unsigned).then(|| (call.receiver().expect("checked above"), node))
+}
+
+/// Whether two sexps that differ bytewise are equal under Parser node `==`:
+/// alike but for `complex` literals whose imaginary parts `Complex#==` takes
+/// as equal. Length-prefixed contents (` N:...`) are compared whole, so a
+/// literal's text never reads as a `complex` node.
+fn complex_eq_sexps(a: &[u8], b: &[u8]) -> bool {
+    const COMPLEX: &[u8] = b"(complex ";
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i..].starts_with(COMPLEX) && b[j..].starts_with(COMPLEX) {
+            let (Some((x, ea)), Some((y, eb))) = (
+                imag_part(a, i + COMPLEX.len()),
+                imag_part(b, j + COMPLEX.len()),
+            ) else {
+                return false;
+            };
+            if !x.complex_eq(&y) {
+                return false;
+            }
+            (i, j) = (ea, eb);
+        } else if let Some((_, ea)) = token(a, i) {
+            let eb = j + (ea - i);
+            if b.get(j..eb) != Some(&a[i..ea]) {
+                return false;
+            }
+            (i, j) = (ea, eb);
+        } else if a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+        } else {
+            return false;
+        }
+    }
+    i == a.len() && j == b.len()
+}
+
+/// The length-prefixed token (` N:...`, see `bytes`) at `i` of a sexp: its
+/// contents' start and end.
+fn token(s: &[u8], i: usize) -> Option<(usize, usize)> {
+    let digits = s
+        .get(i + 1..)?
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if s[i] != b' ' || digits == 0 || s.get(i + 1 + digits) != Some(&b':') {
+        return None;
+    }
+    let n: usize = std::str::from_utf8(&s[i + 1..i + 1 + digits])
+        .ok()?
+        .parse()
+        .ok()?;
+    let start = i + 2 + digits;
+    (start + n <= s.len()).then_some((start, start + n))
+}
+
+/// The imaginary part of a `complex` literal, as `numeric` serializes it.
+enum Imag {
+    Float(f64),
+    /// Sign and magnitude (base 2**32 digits, no leading zero digits).
+    Int(bool, Vec<u32>),
+    /// Sign, numerator and denominator magnitudes.
+    Rational(bool, Vec<u32>, Vec<u32>),
+}
+
+impl Imag {
+    /// `f_eqeq_p` in `Complex#==`: by `NUM2DBL` when either is a Float.
+    fn complex_eq(&self, other: &Imag) -> bool {
+        match (self, other) {
+            (Imag::Float(_), _) | (_, Imag::Float(_)) => self.to_f64() == other.to_f64(),
+            (Imag::Int(s, n), Imag::Rational(t, m, d))
+            | (Imag::Rational(t, m, d), Imag::Int(s, n)) => s == t && n == m && d[..] == [1],
+            (Imag::Int(s, n), Imag::Int(t, m)) => s == t && n == m,
+            (Imag::Rational(s, n, d), Imag::Rational(t, m, e)) => s == t && n == m && d == e,
+        }
+    }
+
+    fn to_f64(&self) -> f64 {
+        let (neg, v) = match self {
+            Imag::Float(f) => return *f,
+            Imag::Int(neg, n) => (neg, digits_f64(n)),
+            // `rb_int_fdiv_double` (the operands are reduced).
+            Imag::Rational(neg, n, d) => (neg, digits_f64(n) / digits_f64(d)),
+        };
+        if *neg { -v } else { v }
+    }
+}
+
+/// Parses the numeric sexp at `i` (`(int ...)`, `(float ...)` or
+/// `(rational ...)`): the value and where it ends.
+fn imag_part(s: &[u8], i: usize) -> Option<(Imag, usize)> {
+    // A sign, then the digit tokens.
+    let int = |mut i: usize| -> Option<(bool, Vec<u32>, usize)> {
+        let neg = match s.get(i..i + 2)? {
+            b" -" => true,
+            b" +" => false,
+            _ => return None,
+        };
+        i += 2;
+        let mut digits = vec![];
+        while let Some((start, end)) = token(s, i) {
+            digits.push(std::str::from_utf8(&s[start..end]).ok()?.parse().ok()?);
+            i = end;
+        }
+        Some((neg, digits, i))
+    };
+    let close = |i: usize| (s.get(i) == Some(&b')')).then_some(i + 1);
+    let rest = &s[i..];
+    if rest.starts_with(b"(int") {
+        let (neg, n, end) = int(i + 4)?;
+        Some((Imag::Int(neg, n), close(end)?))
+    } else if rest.starts_with(b"(float") {
+        let (start, end) = token(s, i + 6)?;
+        let bits: u64 = std::str::from_utf8(&s[start..end]).ok()?.parse().ok()?;
+        Some((Imag::Float(f64::from_bits(bits)), close(end)?))
+    } else if rest.starts_with(b"(rational") {
+        let (neg, n, end) = int(i + 9)?;
+        let (_, d, end) = int(end)?;
+        Some((Imag::Rational(neg, n, d), close(end)?))
+    } else {
+        None
+    }
+}
+
+/// A non-negative integer (little-endian base 2**32 digits, no leading zero
+/// digits) as the nearest double, as Ruby converts an Integer to a Float.
+fn digits_f64(d: &[u32]) -> f64 {
+    if d.len() <= 2 {
+        return d.iter().rev().fold(0u64, |a, &x| (a << 32) | u64::from(x)) as f64;
+    }
+    // Decimal digits, then the correctly rounded parse.
+    let mut rest: Vec<u32> = d.to_vec();
+    let mut dec = vec![];
+    while rest.iter().any(|&x| x != 0) {
+        let mut r = 0u64;
+        for x in rest.iter_mut().rev() {
+            let cur = (r << 32) | u64::from(*x);
+            *x = (cur / 10) as u32;
+            r = cur % 10;
+        }
+        dec.push(b'0' + r as u8);
+    }
+    dec.reverse();
+    std::str::from_utf8(&dec)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(f64::INFINITY)
 }
 
 fn int_digits(out: &mut Vec<u8>, v: &ruby_prism::Integer<'_>, negate: bool) {
@@ -549,7 +1428,126 @@ fn regopt(out: &mut Vec<u8>, closing: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::signed_numeric;
+    use super::{ParserEq, parser_sexp, signed_numeric};
+
+    /// Whether the two statements of `a`, newline, `b` serialize alike.
+    fn same_stmts(a: &str, b: &str, it_blocks: bool) -> bool {
+        let src = format!("{a}\n{b}\n");
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmts: Vec<_> = program.statements().body().iter().collect();
+        assert_eq!(stmts.len(), 2, "{src}");
+        let eq = ParserEq {
+            src: src.as_bytes(),
+            file_path: None,
+            fold_signed_numeric: false,
+            legacy_static_regexp: false,
+            it_blocks,
+            stale_heredoc_hash: false,
+            transcoded: false,
+        };
+        let same = eq.sexp(&stmts[0]) == eq.sexp(&stmts[1]);
+        if !it_blocks {
+            assert_eq!(
+                same,
+                parser_sexp(src.as_bytes(), &stmts[0]) == parser_sexp(src.as_bytes(), &stmts[1])
+            );
+        }
+        same
+    }
+
+    #[test]
+    fn it_blocks_follow_the_parser() {
+        // `==` of the Parser nodes: parser_whitequark 2.7/3.3 and
+        // parser_prism 3.3 (`block`, `send :it`), parser_prism 3.4
+        // (`itblock`, `lvar :it`).
+        let pairs = [
+            ("proc { it }", "proc { it() }"),
+            ("proc { it }", "proc { it }"),
+            ("-> { it }", "lambda { it }"),
+            ("-> { it }", "-> { it() }"),
+            ("proc { it + 1 }", "proc {it+1}"),
+            ("proc { [it, proc { it }] }", "proc { [it, proc { it }] }"),
+            ("proc { it }", "proc { |it| it }"),
+        ];
+        for ((a, b), (before, after)) in pairs.iter().zip([
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (true, true),
+            (false, false),
+        ]) {
+            assert_eq!(same_stmts(a, b, false), before, "{a:?} vs {b:?} before 3.4");
+            assert_eq!(same_stmts(a, b, true), after, "{a:?} vs {b:?} on 3.4");
+        }
+    }
+
+    #[test]
+    fn compares_literal_blocks_structurally() {
+        // `==` of the two Parser nodes, from `RuboCop::AST::ProcessedSource`
+        // (alike for parser_whitequark 3.3 and parser_prism 3.3/3.4).
+        let pairs = [
+            ("proc { __LINE__ }", "proc { __LINE__ }"),
+            ("proc {1}", "proc { 1 }"),
+            ("proc { 1 }", "proc do 1 end"),
+            ("proc { |a| a }", "proc { |a,| a }"),
+            ("proc { |a| a }", "proc { |b| b }"),
+            ("proc { _1 + _2 }", "proc { _1+_2 }"),
+            ("proc { _2 }", "proc { _1 }"),
+            ("proc { it }", "proc {it}"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> x do x end", "->(x) { x }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("-> { __LINE__ }", "-> { __LINE__ }"),
+            ("a { b { __LINE__ } }", "a { b { __LINE__ } }"),
+            ("a { b { 1 } }", "a {b {1}}"),
+            ("(x ? __LINE__ : 1)", "(x ? __LINE__ : 1)"),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc{|a,b=1,*c,d:,e:2,**f,&g|}",
+            ),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc { |a, b = 1, *c, d:, e: 3, **f, &g| }",
+            ),
+            ("proc { |(a, *b), c; d| }", "proc { |( a, *b ), c;d|}"),
+            ("proc { |(a, *b), c; d| }", "proc { |(a, b), c; d| }"),
+            ("proc { |(a, *), b| }", "proc { |(a, *c), b| }"),
+            ("proc { |a, *b, c| }", "proc { |a, *b, c| nil; }"),
+            ("proc { 1; 2 }", "proc do\n  1\n  2\nend"),
+            ("proc { }", "proc { nil }"),
+            ("proc { |a| }", "proc { || }"),
+            ("proc { }", "proc { || }"),
+            ("proc { |;a| }", "proc { |a| }"),
+            ("a&.b { 1 }", "a.b { 1 }"),
+            ("proc do 1 rescue 2 end", "proc do 1 rescue 2 end"),
+            (
+                "proc do __LINE__ rescue 2 end",
+                "proc do __LINE__ rescue 2 end",
+            ),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  bar\nA"),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  foo\nA"),
+            ("proc { |a = __LINE__| }", "proc { |a = __LINE__| }"),
+            ("foo(1) { |x| x }", "foo(1) do |x| x end"),
+            ("foo(1) { |x| x }", "foo(2) { |x| x }"),
+            ("proc { |**nil| }", "proc { |**k| }"),
+            ("proc { |k:| }", "proc { |k: 1| }"),
+            ("proc { |&b| }", "proc { |b| }"),
+            ("{ a: proc { __LINE__ } }", "{ a: proc { __LINE__ } }"),
+            ("{ a: proc { 1 } }", "{a: proc {1}}"),
+            ("proc { proc { _1 } }", "proc { proc { _1 } }"),
+            ("proc { |x| proc { x } }", "proc { |x| proc { x } }"),
+        ];
+        let expected = "FTTTFTFTTTTTFFTFTFTFFFTFFTFFTFFTFTFFFFFTTT";
+        assert_eq!(pairs.len(), expected.len());
+        for ((a, b), e) in pairs.iter().zip(expected.chars()) {
+            assert_eq!(same_stmts(a, b, false), e == 'T', "{a:?} vs {b:?}");
+        }
+    }
 
     /// Whether the first statement of `src`, a call, folds as a signed literal.
     fn folds(src: &str) -> bool {
@@ -574,5 +1572,284 @@ mod tests {
         assert!(!folds("- -1.0"));
         assert!(!folds("+ -1"));
         assert!(!folds("-(1)"));
+    }
+
+    /// The operand and literal sources when the first statement of `src`, a
+    /// call, folds as a signed literal under a postfix chain.
+    fn operand(src: &str) -> Option<(String, String)> {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        let text = |n: &ruby_prism::Node<'_>| {
+            String::from_utf8_lossy(n.location().as_slice()).into_owned()
+        };
+        super::signed_numeric_operand(&stmt.as_call_node()?).map(|(o, l)| (text(&o), text(&l)))
+    }
+
+    #[test]
+    fn folds_a_sign_through_a_postfix_chain() {
+        let pair = |o: &str, l: &str| Some((o.to_string(), l.to_string()));
+        assert_eq!(operand("- 1"), pair("1", "1"));
+        assert_eq!(operand("- 1.times { }"), pair("1.times { }", "1"));
+        assert_eq!(operand("+ 1.5.abs.to_s"), pair("1.5.abs.to_s", "1.5"));
+        assert_eq!(operand("- 1[0]"), pair("1[0]", "1"));
+        assert_eq!(operand("- 1.**(2)"), pair("1.**(2)", "1"));
+        assert_eq!(operand("- 2 ** 2"), None);
+        assert_eq!(operand("- -1.abs"), None);
+        assert_eq!(operand("-(1).abs"), None);
+        assert_eq!(operand("-1.abs"), None);
+        assert_eq!(operand("- x.abs"), None);
+    }
+
+    /// Whether the last two statements of `a` and `b` (one per line, in a
+    /// method, where `yield` is valid) serialize alike.
+    fn same(a: &str, b: &str) -> bool {
+        let src = format!("def m\n{a}\n{b}\nend\n");
+        let parse = ruby_prism::parse(src.as_bytes());
+        assert!(parse.errors().next().is_none(), "{src}");
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let def = program.statements().body().iter().next().unwrap();
+        let def = def.as_def_node().unwrap();
+        let stmts = def.body().unwrap();
+        let body: Vec<_> = stmts.as_statements_node().unwrap().body().iter().collect();
+        let [.., x, y] = &body[..] else {
+            panic!("{src}");
+        };
+        super::parser_sexp(src.as_bytes(), x) == super::parser_sexp(src.as_bytes(), y)
+    }
+
+    /// Expectations from upstream (`==` of the Parser nodes, alike for
+    /// parser_whitequark and parser_prism). Equal in upstream but not yet
+    /// here (this serialization only misses equalities): `|(a, *b)|`
+    /// destructuring, `it` blocks, `case` with an empty `else`, and `while`/
+    /// `until` modifiers against the keyword form.
+    #[test]
+    fn structural_equality_matches_parser() {
+        let equal = [
+            ("foo { 1 }", "foo do 1 end"),
+            ("foo { 1 }", "foo {  1  }"),
+            ("foo { |x| x }", "foo do |x| x end"),
+            ("foo { |x| }", "foo { |x,| }"),
+            ("foo { || }", "foo { }"),
+            ("foo { |a; b| }", "foo { |a;b| }"),
+            (
+                "foo { |a = 1, *r, k:, o: 2, **kw, &blk| }",
+                "foo {|a=1,*r,k:,o:2,**kw,&blk|}",
+            ),
+            ("foo { _1 + _2 }", "foo {  _1 + _2 }"),
+            ("foo { _1 }", "foo { _1; }"),
+            ("foo { |a| }", "foo { |a,| }"),
+            ("foo do |x|\n  x.bar(1)\nend", "foo { |x| x.bar 1 }"),
+            ("foo { |x| [x, 1] }", "foo {|x|[x,1]}"),
+            // A heredoc body follows the block; `<<~` compares dedented.
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n    a\nT"),
+            ("foo { <<~T }\n  a\nT", "foo do <<~T end\n  a\nT"),
+            ("a.b { |x| x }.c", "a.b do |x| x end.c"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("-> do 1 end", "-> { 1 }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("super { 1 }", "super do 1 end"),
+            ("super(1) { }", "super(1) do end"),
+            ("a ? b : c", "if a then b else c end"),
+            ("b if a", "if a; b; end"),
+            ("b unless a", "if a; else b; end"),
+            ("unless a; b; else c; end", "if a; c; else b; end"),
+            (
+                "if a; b; elsif c; d; end",
+                "if a; b; else; if c; d; end; end",
+            ),
+            ("x if /x/", "if /x/ then x end"),
+            ("!a", "not a"),
+            ("a && b", "a and b"),
+            ("case x; when 1 then a; b; end", "case x; when 1; a; b; end"),
+            ("begin; a; b; end", "begin a; b end"),
+            ("yield(1)", "yield 1"),
+            ("loop { break 1, 2 }", "loop do break 1, 2 end"),
+            ("return if a", "if a then return end"),
+            ("x = 1; x += 1", "x  +=  1"),
+            ("@x ||= 1", "@x  ||=  1"),
+        ];
+        let mut bad = vec![];
+        for (a, b) in equal {
+            if !same(a, b) {
+                bad.push(format!("{a:?} == {b:?}"));
+            }
+        }
+        let different = [
+            ("foo { |x| x }", "foo { |y| y }"),
+            ("foo { |x| }", "foo { |x; y| }"),
+            ("foo { |(a)| }", "foo { |a| }"),
+            ("foo { |a = 1| }", "foo { |a = 2| }"),
+            ("foo { |&| }", "foo { |&b| }"),
+            ("foo { |**nil| }", "foo { |**| }"),
+            ("foo { _1 }", "foo { _2 }"),
+            ("foo { _2 }", "foo { |a, b| }"),
+            ("foo { it }", "foo { |it| it }"),
+            ("foo { it.a }", "foo { it.b }"),
+            ("foo { |a| }", "foo { |(a)| }"),
+            ("foo { |a,| }", "foo { |(a)| }"),
+            ("foo { |a| }", "foo { |a, b| }"),
+            ("foo { |a,| }", "foo { |a, b| }"),
+            ("foo { _1 }", "foo { |a| a }"),
+            ("foo { it }", "foo { |a| a }"),
+            ("foo { _1 }", "foo { it }"),
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n  b\nT"),
+            (
+                "foo { bar(<<~T) }\n  a\n  #{x}\nT",
+                "foo { bar(<<~T) }\n  a\n  #{y}\nT",
+            ),
+            ("a&.b { }", "a.b { }"),
+            ("foo { begin; a; end }", "foo { a }"),
+            ("super { }", "super() { }"),
+            ("if a; b; elsif c; d; end", "a ? b : (c ? d : nil)"),
+            ("if a then end", "a ? nil : nil"),
+            ("if a; nil; end", "if a; end"),
+            ("if a...b then end", "if a..b then end"),
+            ("begin; a; b; end", "(a; b)"),
+            ("begin; a; end", "a"),
+            ("begin; b; end while a", "b while a"),
+            ("return 1, 2", "return [1, 2]"),
+            ("return nil", "return"),
+            ("loop { next }", "loop { next() }"),
+            ("yield [1]", "yield 1"),
+            ("super", "super()"),
+            ("x = 1; x += 1", "x -= 1"),
+            ("x = 1; x += 1", "x = x + 1"),
+            ("@x ||= 1", "@x &&= 1"),
+        ];
+        for (a, b) in different {
+            if same(a, b) {
+                bad.push(format!("{a:?} != {b:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Parser makes a `dsym` (one `str` per source line) of a quoted symbol
+    /// or label spanning lines; checked against upstream under both engines.
+    #[test]
+    fn multi_line_symbols_are_dsym() {
+        let sexp = |src: &str| {
+            let parse = ruby_prism::parse(src.as_bytes());
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let stmt = program.statements().body().iter().next().unwrap();
+            let node = match stmt.as_hash_node() {
+                Some(h) => h
+                    .elements()
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .as_assoc_node()
+                    .unwrap()
+                    .key(),
+                None => stmt,
+            };
+            String::from_utf8(super::parser_sexp(src.as_bytes(), &node)).unwrap()
+        };
+        for src in [
+            ":\"a\nb\"",
+            ":'a\nb'",
+            "%s(a\nb)",
+            ":\"\na\"",
+            "{\"a\nb\": 1}",
+            "{'a\nb': 1}",
+        ] {
+            assert!(
+                sexp(src).starts_with("(dsym (str"),
+                "{src:?}: {}",
+                sexp(src)
+            );
+        }
+        for src in [
+            "%s(a\n)",
+            ":\"a\\nb\"",
+            ":\"a\\\nb\"",
+            ":a",
+            "{a: 1}",
+            "{\"a\": 1}",
+        ] {
+            assert!(sexp(src).starts_with("(sym "), "{src:?}: {}", sexp(src));
+        }
+        assert_eq!(sexp(":\"a\nb\""), sexp("%s(a\nb)"));
+        assert_eq!(sexp(":\"a\nb\""), sexp("{\"a\nb\": 1}"));
+        assert_ne!(sexp(":\"a\nb\""), sexp(":\"a\\nb\""));
+    }
+
+    /// A raw line's line-end escapes: the Parser gem decodes every escape,
+    /// Prism's translation counts only `\n` (and drops the unescaped lines
+    /// its count leaves over). Upstream under each engine:
+    /// `"\x0a⏎b"` is `(dstr (str "\n\n") (str "b"))` / `(dstr (str "\n") (str "\n"))`.
+    #[test]
+    fn line_end_escapes_split_by_engine() {
+        let sexp = |src: &str, whitequark: bool| {
+            let parse = ruby_prism::parse(src.as_bytes());
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let node = program.statements().body().iter().next().unwrap();
+            let eq = super::ParserEq {
+                src: src.as_bytes(),
+                file_path: None,
+                fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                stale_heredoc_hash: false,
+                transcoded: false,
+            };
+            String::from_utf8(eq.sexp(&node)).unwrap()
+        };
+        let cases = [
+            (
+                "\"\\x0a\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\u{a}\\012\nb\"",
+                "(dstr (str 3:\n\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\cj\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\n\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 2:\n\n) (str 1:b))",
+            ),
+            (
+                ":\"\\x0a\nb\"",
+                "(dsym (str 2:\n\n) (str 1:b))",
+                "(dsym (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"a\\\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+            (
+                ":\"a\r\nb\"",
+                "(dsym (str 2:a\n) (str 1:b))",
+                "(dsym (str 2:a\n) (str 1:b))",
+            ),
+            (
+                "'a\r\nb\r\nc'",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
+            ),
+            (
+                "\"a\\\r\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+        ];
+        for (src, wq, prism) in cases {
+            assert_eq!(sexp(src, true), wq, "{src:?} parser_whitequark");
+            assert_eq!(sexp(src, false), prism, "{src:?} parser_prism");
+        }
     }
 }

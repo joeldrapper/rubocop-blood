@@ -13,6 +13,16 @@ use crate::config::regex::compile;
 use onig::Regex;
 use std::sync::OnceLock;
 
+/// `MagicComment::KEYWORDS` (regexp sources), in upstream's order.
+pub const KEYWORDS: [&str; 6] = [
+    "(?:en)?coding",
+    "frozen[_-]string[_-]literal",
+    "rbs_inline",
+    "warn[_-]indent",
+    "shareable[_-]constant[_-]value",
+    "typed",
+];
+
 /// `MagicComment::TOKEN`.
 const TOKEN: &str = r"(?<token>[[:alnum:]\-_]+)";
 
@@ -120,12 +130,64 @@ fn split<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     parts
 }
 
+/// Ruby's `String#downcase` on a UTF-8 string: full case mapping per
+/// character, without `str::to_lowercase`'s final-sigma rule.
+pub fn downcase(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Ruby's `String#upcase` on a UTF-8 string.
+pub fn upcase(s: &str) -> String {
+    s.chars().flat_map(char::to_uppercase).collect()
+}
+
+/// A binary (ASCII-8BIT) comment as a string the regexps here see as Ruby
+/// sees the bytes: ASCII as is, every other byte one private-use character
+/// (not alphanumeric, not space, no case), so character offsets are byte
+/// offsets. [`binary_bytes`] maps it back.
+pub fn binary_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                char::from_u32(0xF0000 + b as u32).expect("private use")
+            }
+        })
+        .collect()
+}
+
+/// The bytes of a [`binary_text`] string.
+pub fn binary_bytes(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if u >= 0xF0000 {
+                (u - 0xF0000) as u8
+            } else {
+                u as u8
+            }
+        })
+        .collect()
+}
+
 impl<'a> MagicComment<'a> {
     /// `MagicComment.parse(comment)`.
     pub fn parse(comment: &'a str) -> MagicComment<'a> {
-        let (format, tokens) = if let Some(t) = EMACS_REGEXP.token(comment) {
+        // The regexps need a literal `-*-` and `vim:`; checking first skips
+        // Onigmo for the ordinary comments every file has.
+        let (format, tokens) = if let Some(t) = comment
+            .contains("-*-")
+            .then(|| EMACS_REGEXP.token(comment))
+            .flatten()
+        {
             (Format::Emacs, split(t, ";"))
-        } else if let Some(t) = VIM_REGEXP.token(comment) {
+        } else if let Some(t) = comment
+            .contains("vim:")
+            .then(|| VIM_REGEXP.token(comment))
+            .flatten()
+        {
             (Format::Vim, split(t, ", "))
         } else {
             (Format::Simple, Vec::new())
@@ -153,6 +215,10 @@ impl<'a> MagicComment<'a> {
 
     /// `#any?`.
     pub fn any(&self) -> bool {
+        // Every magic comment pattern has a literal `:` (`vim:` for Vim's).
+        if !self.comment.contains(':') {
+            return false;
+        }
         self.frozen_string_literal_specified()
             || self.encoding_specified()
             || self.rbs_inline_specified()
@@ -296,5 +362,58 @@ mod tests {
         assert!(MagicComment::parse("# -*- warn-indent: true -*-").valid());
         assert!(!MagicComment::parse("# -*- typed: true -*-").valid());
         assert!(!MagicComment::parse("# hello").valid());
+    }
+
+    #[test]
+    fn frozen_string_literal_values() {
+        use FrozenStringLiteral::{Bool, Other};
+        let v = |s: &str| MagicComment::parse(s).frozen_string_literal();
+        assert_eq!(v("# frozen_string_literal: true"), Some(Bool(true)));
+        assert_eq!(v("  #  Frozen-String_LITERAL:  TRUE  "), Some(Bool(true)));
+        assert_eq!(v("  #frozen-string-literal:FALSE  "), Some(Bool(false)));
+        assert_eq!(v("# frozen_string_literal: yes"), Some(Other("yes".into())));
+        assert_eq!(v("# frozen_string_literal: true # x"), None);
+        assert_eq!(v("# frozen_string_literal:"), None);
+        assert_eq!(v("# frozen_string_literal : true"), None);
+        assert_eq!(v("x # frozen_string_literal: true"), None);
+        // Onigmo folds U+017F LATIN SMALL LETTER LONG S to `s` under /i.
+        assert_eq!(v("# frozen_\u{17f}tring_literal: true"), Some(Bool(true)));
+        assert_eq!(
+            v("# -*- coding: utf-8; frozen_string_literal: TRUE -*-"),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            v("x -*- frozen-string-literal : False -*-"),
+            Some(Bool(false))
+        );
+        // Editor comments match the keyword case-sensitively.
+        assert_eq!(v("# -*- Frozen_string_literal: true -*-"), None);
+        assert_eq!(v("# -*--*-"), None);
+        // The Emacs regexp is greedy: the body runs to the last `-*-`.
+        assert_eq!(v("# -*- frozen_string_literal: true -*- x -*-"), None);
+        assert_eq!(v("# vim: frozen_string_literal=true"), None);
+        assert!(MagicComment::parse("# frozen_string_literal: true encoding: utf-8").valid());
+        assert!(!MagicComment::parse("# frozen_string_literal: true # encoding: utf-8").valid());
+        assert!(!MagicComment::parse("# encoding:utf-8").valid());
+        // `[[:alnum:]]` is Unicode.
+        assert_eq!(
+            MagicComment::parse("# typed: \u{e9}t\u{e9}").typed(),
+            Some("\u{e9}t\u{e9}")
+        );
+    }
+
+    #[test]
+    fn ruby_case_mapping() {
+        assert_eq!(downcase("\u{3a3}\u{391}\u{3a3}"), "\u{3c3}\u{3b1}\u{3c3}");
+        assert_eq!(upcase("\u{df}"), "SS");
+    }
+
+    #[test]
+    fn binary_round_trip() {
+        let b = b"# typed: \xff\xe9a";
+        let t = binary_text(b);
+        assert_eq!(t.chars().count(), b.len());
+        assert_eq!(binary_bytes(&t), b);
+        assert_eq!(MagicComment::parse(&t).typed(), None);
     }
 }

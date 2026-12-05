@@ -55,6 +55,11 @@ pub struct Cfg {
     pub frozen_by_default: bool,
     /// `safe_autocorrect?`.
     pub safe: bool,
+    /// parser_whitequark: a spaced sign folds into the numeric literal
+    /// below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+    /// (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
+    /// operand (`util::signed_numeric_operand`).
+    pub whitequark: bool,
 }
 
 impl super::NativeCop for MutableConstant {
@@ -87,7 +92,12 @@ impl super::NativeCop for MutableConstant {
                 .all_cops("StringLiteralsFrozenByDefault")
                 .is_some_and(|v| v.truthy()),
             safe: not_false("Safe") && not_false("SafeAutoCorrect"),
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -328,8 +338,38 @@ impl<'a> Checker<'a> {
         self.cfg.ruby
     }
 
+    /// The Parser node for `node` and its range: under parser_whitequark a
+    /// sign call folded into a literal is its operand, from the sign.
+    fn val<'pr>(&self, node: Node<'pr>) -> Val<'pr> {
+        if self.cfg.whitequark
+            && let Some((operand, _)) = node
+                .as_call_node()
+                .and_then(|c| super::util::signed_numeric_operand(&c))
+        {
+            return Val {
+                begin: node.location().start() as usize,
+                end: node.location().end() as usize,
+                node: operand,
+            };
+        }
+        Val::of(node)
+    }
+
+    /// `ptype`, with a bare spaced signed literal (`- 1`) folded under
+    /// parser_whitequark.
+    fn ptype(&self, node: &Node<'_>) -> PType {
+        if self.cfg.whitequark
+            && let Some(lit) = node
+                .as_call_node()
+                .and_then(|c| super::util::signed_numeric(&c))
+        {
+            return ptype(&lit);
+        }
+        ptype(node)
+    }
+
     fn on_assignment(&mut self, value: Node<'_>) {
-        let v = Val::of(value);
+        let v = self.val(value);
         let offending = if self.cfg.strict {
             self.strict_check(&v)
         } else {
@@ -373,13 +413,13 @@ impl<'a> Checker<'a> {
     }
 
     fn frozen_regexp_or_range_literals(&self, node: &Node<'_>) -> bool {
-        self.ruby() >= 3.0 && matches!(ptype(node), PType::Regexp | PType::Range)
+        self.ruby() >= 3.0 && matches!(self.ptype(node), PType::Regexp | PType::Range)
     }
 
     fn mutable_literal(&self, node: &Node<'_>) -> bool {
         !self.frozen_regexp_or_range_literals(node)
             && matches!(
-                ptype(node),
+                self.ptype(node),
                 PType::Str
                     | PType::Dstr
                     | PType::Xstr
@@ -393,7 +433,7 @@ impl<'a> Checker<'a> {
     fn immutable_literal(&self, node: &Node<'_>) -> bool {
         self.frozen_regexp_or_range_literals(node)
             || matches!(
-                ptype(node),
+                self.ptype(node),
                 PType::Int
                     | PType::Float
                     | PType::Sym
@@ -452,7 +492,7 @@ impl<'a> Checker<'a> {
                 if argc != 1 {
                     return false;
                 }
-                let numeric = |n: &Node<'_>| matches!(ptype(n), PType::Int | PType::Float);
+                let numeric = |n: &Node<'_>| matches!(self.ptype(n), PType::Int | PType::Float);
                 if matches!(name, b"+" | b"-" | b"*" | b"**" | b"/" | b"%" | b"<<")
                     && recv.as_ref().is_some_and(numeric)
                 {
@@ -480,7 +520,7 @@ impl<'a> Checker<'a> {
             return false;
         }
         let inner = children.into_iter().next().unwrap();
-        !is_assignment(&inner) && !self.strict_check(&Val::of(inner))
+        !is_assignment(&inner) && !self.strict_check(&self.val(inner))
     }
 
     /// `frozen_string_literal?` (the `FrozenStringLiteral` mixin).
@@ -812,6 +852,7 @@ mod tests {
             ruby,
             frozen_by_default: false,
             safe: false,
+            whitequark: false,
         }
     }
 
@@ -839,6 +880,24 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        let wq = Cfg {
+            whitequark: true,
+            ..cfg(true, 2.7)
+        };
+        assert!(run("X = - 1", wq).is_empty());
+        assert!(run("X = - 1 + foo", wq).is_empty());
+        assert!(run("X = foo - - 1.0", wq).is_empty());
+        assert!(run("X = - 1.freeze", wq).is_empty());
+        assert!(run("X = (- 1)", wq).is_empty());
+        assert_eq!(
+            run("X = - 1.abs", wq),
+            vec![("- 1.abs".into(), "X = - 1.abs.freeze".into())]
+        );
+        assert_eq!(run("X = - 1", cfg(true, 2.7))[0].1, "X = (- 1).freeze");
     }
 
     #[test]
