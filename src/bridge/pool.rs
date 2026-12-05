@@ -566,11 +566,15 @@ fn bridge_offense(o: &Value) -> BridgeOffense {
 }
 
 /// Action trees (`[begin, end, insert_before, replacement, insert_after,
-/// children?]`, text as a string or `{"b64": ...}`).
+/// children?]`, text as a string or `{"b64": ...}`; a replacement that is
+/// not a String is `{"class": ..., "text": ...}` or with `b64`).
 fn nodes(v: &Value) -> Vec<Node> {
     let text = |t: &Value| -> Vec<u8> {
         if let Some(b) = t["b64"].as_str().and_then(base64_decode) {
             return b;
+        }
+        if let Some(s) = t["text"].as_str() {
+            return s.as_bytes().to_vec();
         }
         t.as_str().unwrap_or("").as_bytes().to_vec()
     };
@@ -582,6 +586,7 @@ fn nodes(v: &Value) -> Vec<Node> {
                     end: n[1].as_u64().unwrap_or(0) as usize,
                     insert_before: text(&n[2]),
                     replacement: (!n[3].is_null()).then(|| text(&n[3])),
+                    replacement_class: n[3]["class"].as_str().map(std::sync::Arc::from),
                     insert_after: text(&n[4]),
                     children: nodes(&n[5]),
                 })
@@ -725,5 +730,21 @@ mod tests {
         assert_eq!(edit_bytes(&e), b"ok".to_vec());
         assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
         assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn nodes_keep_the_class_of_an_object_replacement() {
+        let v = serde_json::json!([
+            [0, 6, "", {"class": "Symbol", "text": "$stdout"}, ""],
+            [7, 8, "(", "x", ")", [[7, 8, "", {"class": "Array", "b64": "/w=="}, ""]]]
+        ]);
+        let n = nodes(&v);
+        assert_eq!(n[0].replacement.as_deref(), Some(&b"$stdout"[..]));
+        assert_eq!(n[0].replacement_class.as_deref(), Some("Symbol"));
+        assert_eq!(n[1].replacement.as_deref(), Some(&b"x"[..]));
+        assert_eq!(n[1].replacement_class, None);
+        assert_eq!(n[1].insert_before, b"(");
+        assert_eq!(n[1].children[0].replacement.as_deref(), Some(&[0xff][..]));
+        assert_eq!(n[1].children[0].replacement_class.as_deref(), Some("Array"));
     }
 }

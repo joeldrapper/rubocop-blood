@@ -662,7 +662,7 @@ fn execute_runner(
                     if !rep.stdout.is_empty() {
                         let _ = out.write_all(rep.stdout.as_bytes());
                     }
-                    if let Some(f) = rep.fatal {
+                    if let Some(f) = rep.fatal.take() {
                         fatal = Some(f);
                         abort.store(true, Ordering::Relaxed);
                         break 'recv;

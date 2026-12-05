@@ -613,12 +613,14 @@ module RuboCopNativeWorker
     # `[begin, end, insert_before, replacement, insert_after, children]`, in
     # byte offsets; `replacement` is null for none, `children` is left out
     # when there are none. Text that is not valid UTF-8 is `{"b64": ...}`;
-    # a replacement that is not a String (a cop bug) is sent as Parser
-    # would write it (`[replacement].join`).
+    # a replacement that is not a String (a cop bug: `replace(range, :sym)`)
+    # is `{"class": ..., "text": ...}`, the text as Parser would write it
+    # (`[replacement].join`): it never equals a String replacement, and
+    # rubocop-md can't rewrite a Markdown file with it.
     def action_data(action, map)
       range = action.range
       data = [map.byte(range.begin_pos), map.byte(range.end_pos), text_data(action.insert_before),
-              action.replacement.nil? ? nil : text_data(action.replacement), text_data(action.insert_after)]
+              replacement_data(action.replacement), text_data(action.insert_after)]
       children = children_of(action)
       data << children.map { |c| action_data(c, map) } unless children.empty?
       data
@@ -638,9 +640,11 @@ module RuboCopNativeWorker
       def insert_before = text(@action.insert_before, @action.range.first_line)
       def insert_after = text(@action.insert_after, @action.range.last_line)
 
+      # Not a String: `Document#corrected_source` raises on it (`gsub!`),
+      # so it stays as the cop gave it, for the client to see.
       def replacement
         r = @action.replacement
-        r.nil? ? nil : text(r, @action.range.first_line)
+        r.is_a?(String) ? text(r, @action.range.first_line) : r
       end
 
       def children = @action.instance_variable_get(:@children).map { |c| MarkdownAction.new(c, @document) }
@@ -658,6 +662,15 @@ module RuboCopNativeWorker
     def text_data(text)
       text = [text].join unless text.is_a?(String)
       utf8?(text) ? text : { 'b64' => Base64.strict_encode64(text.b) }
+    end
+
+    def replacement_data(replacement)
+      return if replacement.nil?
+      return text_data(replacement) if replacement.is_a?(String)
+
+      text = [replacement].join
+      data = { 'class' => replacement.class.name }
+      data.merge!(utf8?(text) ? { 'text' => text } : { 'b64' => Base64.strict_encode64(text.b) })
     end
 
     # Answers `CommentConfig#cop_enabled_at_lines?` (and so

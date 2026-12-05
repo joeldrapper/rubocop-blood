@@ -107,13 +107,14 @@ impl super::NativeCop for SendWithLiteralMethodName {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.allow_send)
+        check(&file.parse.node(), self.allow_send, file.source.raw.len())
     }
 }
 
-fn check(root: &Node<'_>, allow_send: bool) -> Vec<Offense> {
+fn check(root: &Node<'_>, allow_send: bool, len: usize) -> Vec<Offense> {
     let mut v = Checker {
         allow_send,
+        len,
         offenses: vec![],
     };
     v.visit(root);
@@ -122,6 +123,8 @@ fn check(root: &Node<'_>, allow_send: bool) -> Vec<Offense> {
 
 struct Checker {
     allow_send: bool,
+    /// The source's length, for correctors.
+    len: usize,
     offenses: Vec<Offense>,
 }
 
@@ -199,15 +202,22 @@ impl Checker {
                 },
             ]
         };
+        // `first_argument.value`: a `sym`'s is a Symbol, which upstream
+        // passes to `corrector.replace` as it is.
+        let corrector = is_sym
+            .then(|| super::util::symbol_corrector(self.len, &edits, |e| !e.replacement.is_empty()))
+            .flatten();
         let method_name = String::from_utf8(value).expect("ASCII method name");
-        self.offenses.push(offense(
+        let mut o = offense(
             COP_NAME,
             Severity::Convention,
             format!("Use `{method_name}` method call directly instead."),
             begin,
             end,
             Some(edits),
-        ));
+        );
+        o.corrector = corrector;
+        self.offenses.push(o);
     }
 }
 
@@ -224,7 +234,7 @@ mod tests {
 
     fn run(src: &str, allow_send: bool) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node(), allow_send)
+        check(&parse.node(), allow_send, src.len())
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()

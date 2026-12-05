@@ -331,6 +331,51 @@ fn inspection_loop(
     Some(out)
 }
 
+/// `RuboCop::Markdown::MARKDOWN_EXTENSIONS` (rubocop-md 3.0.0).
+const MARKDOWN_EXTENSIONS: &[&str] = &[
+    "md", "livemd", "markdown", "mdown", "mdwn", "mkd", "mkdn", "mkdown", "ronn", "scd", "workbook",
+];
+
+/// Whether upstream reads `path` as a Markdown document: rubocop-md is
+/// loaded (it patches `ProcessedSource` for the whole process) and
+/// `Markdown.markdown_file?` (`File.extname`, case-sensitive).
+fn markdown_document(plan: &ConfigPlan, path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MARKDOWN_EXTENSIONS.contains(&e))
+        && plan.config.extension_loaded("rubocop-md")
+}
+
+/// The `NoMethodError` rubocop-md's `Document#corrected_source` raises on a
+/// replacement of class `class` (`Preprocess.restore!` calls `gsub!` on
+/// it), as `CLI#run` prints it: the message, then the backtrace from the
+/// raise up to `Runner#inspect_file` (rubocop-md 3.0.0, rubocop 1.92.3).
+fn markdown_object_crash(plan: &ConfigPlan, class: &str) -> Fatal {
+    let mut message = format!("undefined method `gsub!' for an instance of {class}");
+    if let (Some(md), Some(rc)) = (
+        plan.config.gem_dir("rubocop-md"),
+        plan.config.gem_dir("rubocop"),
+    ) {
+        for frame in [
+            format!("{md}/lib/rubocop/markdown/preprocess.rb:25:in `restore!'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:44:in `block in corrected_source'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:42:in `each'"),
+            format!("{md}/lib/rubocop/markdown/document.rb:42:in `corrected_source'"),
+            format!("{md}/lib/rubocop/markdown/rubocop_ext.rb:100:in `rewrite'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:170:in `autocorrect'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:136:in `investigate_fragments'"),
+            format!("{rc}/lib/rubocop/runner.rb:579:in `inspect_file'"),
+        ] {
+            message.push('\n');
+            message.push_str(&frame);
+        }
+    }
+    Fatal {
+        message,
+        red: false,
+    }
+}
+
 /// `Offense#==` (`COMPARISON_ATTRIBUTES`): line, column, cop name, message,
 /// severity, each offense located in the source it was found in.
 fn identity(o: &Offense, default: &SourceFile) -> (usize, usize, String, String, Severity) {
@@ -1205,6 +1250,15 @@ fn pass(
     } else {
         None
     };
+    // `Team#autocorrect` rewrites a Markdown file through rubocop-md's
+    // `Document#corrected_source`, which calls `gsub!` on each replacement:
+    // one a cop gave as a Symbol raises, and nothing rescues that.
+    if let Some(class) = corrector.as_ref().and_then(Corrector::object_replacement)
+        && (processed.is_some() || markdown_document(plan, path))
+    {
+        rep.fatal = Some(markdown_object_crash(plan, &class));
+        return None;
+    }
     if native_ok && corrector.is_none() && !native_others.is_empty() {
         fctx.autocorrect = false;
         run_native(
