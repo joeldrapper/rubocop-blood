@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 37 | 0 | 188 | 169 | 394 |
-| pending | 47 | 0 | 59 | 57 | 163 |
+| true | 36 | 0 | 189 | 169 | 394 |
+| pending | 42 | 0 | 64 | 57 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
@@ -105,7 +105,11 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideBlockBraces | true | safe | 1404 | 0.26% | verified | Blocks of calls, `super` and lambdas; `single_line?` is the braces' (`BlockNode`). 
             Measured on the CRLF-normalised buffer source. Upstream's `SurroundingSpace` 
             include is unused, so the shared mixin is not needed. |
-| Naming/MethodName | true |  | 1350 | 0.25% | bridge |  |
+| Naming/MethodName | true |  | 1350 | 0.25% | ported | 0 diffs: copdiff spec corpus (152/152) and 5 repos x 2 configs (744/744), difftest repos and 
+            spec suite (157/157); -c camelCase, AllowedPatterns+IgnoredPatterns+ForbiddenIdentifiers+
+            ForbiddenPatterns and camelCase+AllowedPatterns on spec corpus + repos; edge cases (encodings, 
+            Parser shapes) at TargetRubyVersion 2.7/3.3/4.0. Known divergence: in a binary-encoded file a 
+            forbidden name holding a non-UTF-8 byte is shown with U+FFFD (upstream writes the raw byte). |
 | Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | verified | Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). 
             Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
             (rails src), where no native correction is applied yet (runner gap, any cop). |
@@ -632,13 +636,15 @@ Default-enabled first, then by cost.
 | Lint/DataDefineOverride | pending |  | 0 | 0.00% | bridge |  |
 | Lint/DeprecatedConstants | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/DeprecatedReference | pending |  | 0 | 0.00% | bridge |  |
-| Lint/DuplicateBranch | pending |  | 0 | 0.00% | bridge |  |
-| Lint/DuplicateMagicComment | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/DuplicateBranch | pending |  | 0 | 0.00% | ported | 0 diffs: copdiff spec dir (99/99), corpus default+src (346), scratch configs for all three options (Ruby 2.7/3.4, 183), difftest on repos and on the spec suite (256); no autocorrect upstream |
+| Lint/DuplicateMagicComment | pending | safe | 0 | 0.00% | ported | 0 diffs: copdiff (spec corpus, default/src repos, edge-case files: Emacs/Vim/simple, 
+            =begin, __END__, CRLF, CR CR LF, BOM, binary, EUC-JP, ^D, targets 2.7 and 3.4), 
+            difftest repos, full spec suite; autocorrect -a/-A native, 0 diffs (repos, mini spec corpus) |
 | Lint/DuplicateMatchPattern | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), rubocop spec suite; 
             edge cases (guards, hash/alt ordering, parens, inspect escapes, CRLF, 
             Latin-1, C and UTF-8 locales) |
 | Lint/DuplicateRegexpCharacterClassElement | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/DuplicateSetElement | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/DuplicateSetElement | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), spec-suite difftest, autocorrect a/A (repos, spec mini corpus), scratch fixtures (Ruby 2.6/2.7/3.3/3.4, parser_prism on 3.3, `it`/`_1`, `- 1`, heredocs, CRLF, Latin-1, op-assign, nested sets); elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported |
 | Lint/EmptyBlock | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), rubocop spec suite, 
             AllowComments/AllowEmptyLambdas true/false and non-boolean values, 
             disable/todo/-next directives on the first line (also with 
@@ -823,7 +829,7 @@ Default-enabled first, then by cost.
 | Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, autocorrect included |
 | Style/RedundantArrayFlatten | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantConstantBase | pending | safe | 0 | 0.00% | ported |  |
-| Style/RedundantCurrentDirectoryInPath | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantCurrentDirectoryInPath | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantDoubleSplatHashBraces | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, src+default corpus (--only), adversarial inputs; 
             autocorrect -a/-A 0 diffs on adversarial inputs (receiverless `merge` 
             `NoMethodError` reproduced) |
@@ -842,7 +848,8 @@ Default-enabled first, then by cost.
 | Style/RedundantStringEscape | pending | safe | 0 | 0.00% | ported | 0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs. |
 | Style/ReturnNilInPredicateMethodDefinition | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, autocorrect a/A, scratch configs (string/regexp/non-string allow entries, SafeAutoCorrect, Latin-1, CRLF, nested defs, ternaries, `&&`/`and`, rescue/ensure bodies, endless defs) |
 | Style/ReverseFind | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus with --only (target Ruby 4.0), adversarial -a/-A |
-| Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | bridge |  |
+| Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus (3), edge cases (Max 1/2/3/nil/false; Max 0, 2.5, '2' go to the bridge; Ruby 2.7, 3.4, parser_prism), 
+            5 repos src+default copdiff and difftest, spec-suite difftest; cargo test passes; no autocorrect upstream |
 | Style/SelectByKind | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/SelectByRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | ported |  |
