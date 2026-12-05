@@ -21,8 +21,8 @@ use ruby_prism::{EmbeddedVariableNode, Visit};
 pub const COP_NAME: &str = "Style/VariableInterpolation";
 pub const COP: super::Cop = super::Cop {
     native: Some(&VariableInterpolation),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff (30 offenses), difftest corpus+specs, autocorrect -a/-A (corpus+mini); no options; edge file (heredocs, CRLF, multibyte, %W/%I, dsym, xstr, &., numblock/itblock) at 2.7/3.4/parser_prism",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

@@ -369,9 +369,13 @@ impl<'a> Tokens<'a> {
         });
         let mut tokens = lex::translate(&lexed, &ptoks, wq.as_ref());
         if let Some(m) = &map {
+            // An offset past the end (Parser's range for an `=begin`
+            // comment at the end of the file) stays that far past it.
+            let last = m.len() - 1;
+            let to_raw = |o: usize| m[o.min(last)] as usize + o.saturating_sub(last);
             for t in &mut tokens {
-                t.begin = m[t.begin.min(m.len() - 1)] as usize;
-                t.end = m[t.end.min(m.len() - 1)] as usize;
+                t.begin = to_raw(t.begin);
+                t.end = to_raw(t.end);
             }
         }
         if let Some(root) = whitequark {
@@ -387,6 +391,9 @@ impl<'a> Tokens<'a> {
                 if t.kind == Kind::tCONSTANT && file.raw.get(t.begin).is_some_and(|&b| b >= 0x80) {
                     t.kind = Kind::tIDENTIFIER;
                 }
+            }
+            if let Some(i) = indented_end_marker(&tokens, file.raw.as_ref()) {
+                tokens.truncate(i);
             }
         }
         let sorted = tokens.windows(2).all(|w| w[0].begin <= w[1].begin);
@@ -492,6 +499,44 @@ impl<'a> Tokens<'a> {
         let pos = t.begin.saturating_sub(1);
         self.raw.get(pos).is_some_and(|&b| values::is_space(b))
     }
+}
+
+/// Parser's lexer (target Ruby below 3.3) skips blanks (space, tab, CR,
+/// VT, FF) at the start of a
+/// line before it looks for `__END__`, so `  __END__` alone on a line ends
+/// the file where Ruby and Prism read an identifier. This holds only where
+/// the lexer is at a line start: at the top of the file (after comments)
+/// or after an emitted newline. A BOM before it counts as nothing either.
+/// Returns the index of that token.
+fn indented_end_marker(tokens: &[Token], raw: &[u8]) -> Option<usize> {
+    let mut prev: Option<Kind> = None;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::tIDENTIFIER
+            && matches!(prev, None | Some(Kind::tNL))
+            && raw.get(t.begin..t.end) == Some(b"__END__".as_slice())
+        {
+            let line = raw[..t.begin]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            let mut blanks = &raw[line..t.begin];
+            if line == 0 {
+                blanks = blanks.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(blanks);
+            }
+            let rest = &raw[t.end..];
+            if blanks
+                .iter()
+                .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
+                && (rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+            {
+                return Some(i);
+            }
+        }
+        if t.kind != Kind::tCOMMENT {
+            prev = Some(t.kind);
+        }
+    }
+    None
 }
 
 /// The first `i` in `0..n` for which `pred(i)` is false (`pred` must be true

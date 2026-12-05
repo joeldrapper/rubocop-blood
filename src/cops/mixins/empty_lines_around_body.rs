@@ -316,11 +316,14 @@ fn constant_definition(n: &Node<'_>) -> bool {
     n.as_class_node().is_some() || n.as_module_node().is_some()
 }
 
-/// `access_modifier_send?`: `(send nil? {:private :protected :public})`.
+/// `access_modifier_send?`: `(send nil? {:private :protected :public})`,
+/// with no arguments (a `&blk` is one in Parser) and no block literal
+/// (Parser's `block` wraps the `send`).
 fn access_modifier_send(n: &Node<'_>) -> bool {
     n.as_call_node().is_some_and(|c| {
         c.receiver().is_none()
-            && c.block().is_none_or(|b| b.as_block_node().is_none())
+            && c.arguments().is_none()
+            && c.block().is_none()
             && matches!(c.name().as_slice(), b"private" | b"protected" | b"public")
     })
 }

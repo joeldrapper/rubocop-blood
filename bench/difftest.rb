@@ -22,7 +22,8 @@
 #   --out DIR           per-diff details (default: tmp/difftest)
 #   --args "..."        extra rubocop arguments for both sides
 #   --autocorrect a|A   autocorrect (`-a` or `-A`): each side runs in its own
-#                       fresh copy of the repo (at the same path), and the
+#                       fresh copy of the repo (at the same path, under a
+#                       directory private to the run), and the
 #                       files it changed are compared byte for byte
 #   --show N            diffs to print per run (default 10)
 #
@@ -141,8 +142,13 @@ def run_cmd(env, cmd, dir)
 end
 
 # --autocorrect: both sides correct a fresh copy of the repo at this path.
+# Each run has its own root, so concurrent runs (several worktrees on one
+# box) never share a copy.
 def work_dir(repo, variant)
-  File.join(Dir.tmpdir, 'rubocop-native-difftest', "#{repo[:name]}-#{variant}")
+  @work_root ||= Dir.mktmpdir('rubocop-native-difftest-').tap do |root|
+    at_exit { FileUtils.rm_rf(root) }
+  end
+  File.join(@work_root, "#{repo[:name]}-#{variant}")
 end
 
 def fresh_copy(dir, work)
@@ -190,10 +196,13 @@ def upstream(opts, repo, variant, dir, env)
   meta = File.join(cdir, 'meta.json')
   return JSON.parse(File.read(meta)).merge('dir' => cdir) if File.exist?(meta)
 
-  FileUtils.mkdir_p(cdir)
-  Dir.mktmpdir('rubocop-cache') do |cache_root|
+  # Written into a private directory and renamed into place, so a concurrent
+  # run never reads a half-written entry (a complete one has meta.json).
+  tdir = "#{cdir}.tmp-#{Process.pid}-#{rand(1 << 32).to_s(16)}"
+  FileUtils.mkdir_p(tdir)
+  data = Dir.mktmpdir('rubocop-cache') do |cache_root|
     cmd = ['rubocop', "_#{UPSTREAM_VERSION}_", '--format', 'progress',
-           '--format', 'json', '--out', File.join(cdir, 'out.json'),
+           '--format', 'json', '--out', File.join(tdir, 'out.json'),
            '-P', '--cache-root', cache_root, *opts[:args]]
     warn "  upstream: #{repo[:name]} (#{variant}) ..."
     run_dir = dir
@@ -202,16 +211,29 @@ def upstream(opts, repo, variant, dir, env)
       fresh_copy(dir, run_dir)
     end
     out, err, status, secs = run_cmd(BASE_ENV.merge(env), cmd, run_dir)
-    File.write(File.join(cdir, 'progress.txt'), out)
-    File.write(File.join(cdir, 'stderr.txt'), err)
+    File.write(File.join(tdir, 'progress.txt'), out)
+    File.write(File.join(tdir, 'stderr.txt'), err)
     if opts[:autocorrect]
-      save_changes(tree_changes(dir, run_dir), run_dir, File.join(cdir, 'corrected'))
+      save_changes(tree_changes(dir, run_dir), run_dir, File.join(tdir, 'corrected'))
       FileUtils.rm_rf(run_dir)
     end
-    data = { 'status' => status, 'secs' => secs, 'cmd' => cmd }
-    File.write(meta, JSON.pretty_generate(data))
-    data.merge('dir' => cdir)
+    { 'status' => status, 'secs' => secs, 'cmd' => cmd }
   end
+  File.write(File.join(tdir, 'meta.json'), JSON.pretty_generate(data))
+  publish_cache(tdir, cdir)
+  JSON.parse(File.read(meta)).merge('dir' => cdir)
+end
+
+# Renames a finished cache entry into place. Another run may have published
+# the same entry meanwhile (same inputs, same result): keep theirs. A
+# directory left without meta.json by an interrupted older harness is
+# replaced.
+def publish_cache(tdir, cdir)
+  FileUtils.rm_rf(cdir) if File.directory?(cdir) && !File.exist?(File.join(cdir, 'meta.json'))
+  File.rename(tdir, cdir)
+rescue SystemCallError
+  FileUtils.rm_rf(tdir)
+  raise unless File.exist?(File.join(cdir, 'meta.json'))
 end
 
 def native(opts, repo, variant, mode, dir, env)

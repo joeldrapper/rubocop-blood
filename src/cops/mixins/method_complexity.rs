@@ -162,6 +162,8 @@ pub struct Ctx<'a> {
     /// Parsed with `parser_prism` (Prism's Parser translation) rather than
     /// the Parser gem.
     pub prism: bool,
+    /// The file's path: Parser's `__FILE__` is a `str` holding it.
+    pub path: &'a [u8],
 }
 
 /// A Parser `send`/`csend`.
@@ -291,7 +293,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     fn var_shorthand(&mut self, cond: bool, target: Ev<'_, 'pr>, value: &Node<'pr>) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34) as u32,
+            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
             update: None,
         };
         self.sink.enter(&ev);
@@ -311,7 +313,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     ) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: 1 + rhs_dispatch(value, self.ruby34) as u32,
+            miscount: 1 + rhs_dispatch(value, self.ruby34, self.prism) as u32,
             update: Some((recv.as_ref(), name)),
         };
         self.sink.enter(&ev);
@@ -343,7 +345,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     ) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: 1 + rhs_dispatch(value, self.ruby34) as u32,
+            miscount: 1 + rhs_dispatch(value, self.ruby34, self.prism) as u32,
             update: Some((recv.as_ref(), b"[]")),
         };
         self.sink.enter(&ev);
@@ -372,7 +374,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     fn const_shorthand(&mut self, cond: bool, name: &'pr [u8], value: &Node<'pr>) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34) as u32,
+            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
             update: Some((None, name)),
         };
         self.sink.enter(&ev);
@@ -392,7 +394,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
         let name = target.name().map(|n| n.as_slice()).unwrap_or(b"");
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34) as u32,
+            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
             // `::X ||= v`: a `cbase` receiver is not a root, so no update.
             update: parent.as_ref().map(|p| (Some(p), name)),
         };
@@ -476,11 +478,41 @@ pub(crate) fn static_regexp(node: &Node<'_>, prism: bool) -> bool {
 /// `setter_method?` without being a setter (`MethodDispatchNode`: send,
 /// csend, super, zsuper, yield, defined?), which AbcSize counts as an
 /// assignment.
-fn rhs_dispatch(value: &Node<'_>, ruby34: bool) -> bool {
+fn rhs_dispatch(value: &Node<'_>, ruby34: bool, prism: bool) -> bool {
     match value {
         Node::CallNode { .. } => {
             let c = value.as_call_node().unwrap();
-            !c.is_attribute_write() && !matches!(c.block(), Some(Node::BlockNode { .. }))
+            let name = c.name().as_slice();
+            let plain = c.call_operator_loc().is_none() && c.block().is_none();
+            if c.is_attribute_write() || matches!(c.block(), Some(Node::BlockNode { .. })) {
+                false
+            } else if name == b"=~"
+                && plain
+                && c.receiver()
+                    .as_ref()
+                    .is_some_and(|r| static_regexp(r, prism))
+            {
+                // `/re/ =~ s` is `match_with_lvasgn`, not a send.
+                false
+            } else if !prism
+                && (name == b"-@" || name == b"+@")
+                && plain
+                && c.arguments().is_none()
+                && matches!(
+                    c.receiver(),
+                    Some(
+                        Node::IntegerNode { .. }
+                            | Node::FloatNode { .. }
+                            | Node::RationalNode { .. }
+                            | Node::ImaginaryNode { .. }
+                    )
+                )
+            {
+                // The Parser gem folds `- 1` into `(int -1)`.
+                false
+            } else {
+                true
+            }
         }
         Node::SuperNode { .. } => !matches!(
             value.as_super_node().unwrap().block(),
@@ -1250,6 +1282,8 @@ fn simple_in_pattern(pattern: &Node<'_>) -> bool {
             | Node::RationalNode { .. }
             | Node::SourceFileNode { .. }
             | Node::SourceLineNode { .. }
+            // Parser has `__ENCODING__` as (const (const nil :Encoding) :UTF_8).
+            | Node::SourceEncodingNode { .. }
             | Node::ConstantReadNode { .. }
             | Node::ConstantPathNode { .. }
     )
@@ -1638,6 +1672,7 @@ impl crate::cops::ConfiguredCop for Configured {
             src: &file.source.raw,
             ruby34: file.config.target_ruby_version() >= 3.4,
             prism: file.config.parser_engine() == "parser_prism",
+            path: file.path.as_os_str().as_encoded_bytes(),
         };
         let mut finder = Finder {
             cop: self,
@@ -1732,7 +1767,7 @@ impl<'pr> Visit<'pr> for Finder<'_> {
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(name) = define_method_name(node, self.ctx.src)
+        if let Some(name) = define_method_name(node, self.ctx.src, self.ctx.path)
             && let Some(body) = node
                 .block()
                 .and_then(|b| b.as_block_node())
@@ -1747,8 +1782,9 @@ impl<'pr> Visit<'pr> for Finder<'_> {
 
 /// `(any_block (send nil? :define_method ({sym str} $_)) _ _)`: the name
 /// of a `define_method` call with a block and one plain symbol or
-/// single-line string argument.
-fn define_method_name(node: &CallNode<'_>, src: &[u8]) -> Option<Vec<u8>> {
+/// single-line string argument (`__FILE__` included: Parser has it as a
+/// `str` of the file's path).
+fn define_method_name(node: &CallNode<'_>, src: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     if node.receiver().is_some()
         || node.name().as_slice() != b"define_method"
         || !matches!(node.block(), Some(Node::BlockNode { .. }))
@@ -1787,6 +1823,7 @@ fn define_method_name(node: &CallNode<'_>, src: &[u8]) -> Option<Vec<u8>> {
             }
             Some(s.unescaped().to_vec())
         }
+        Node::SourceFileNode { .. } => Some(path.to_vec()),
         _ => None,
     }
 }

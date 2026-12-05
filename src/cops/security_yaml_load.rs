@@ -38,9 +38,15 @@ pub const COP_NAME: &str = "Security/YAMLLoad";
 const MSG: &str = "Prefer using `YAML.safe_load` over `YAML.load`.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&YamlLoad),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A (specs, corpus)",
+    notes: "0 diffs: spec corpus, 10 corpus variants (difftest + copdiff), src corpus at \
+            TargetRubyVersion 2.7, -a/-A (corpus, spec mini corpus), fixtures at TargetRubyVersion \
+            2.0/2.2/2.5/2.6/2.7/3.0/3.1/3.2/3.3/3.4 and from .ruby-version (2.7, 3.1) and gemspec \
+            required_ruby_version (2.5), each with -a/-A: cbase, Foo::YAML, csend, YAML::load, \
+            no-args/parens, blocks (_1/it/&blk), op-assigns, setters/masgn, (YAML), multiline \
+            receivers, heredoc/dstr/xstr interpolation, defined?, lambdas, disable/enable \
+            directives (an enable directive reports at 3.1+ like upstream), CRLF, ISO-8859-1",
 };
 
 pub struct YamlLoad;

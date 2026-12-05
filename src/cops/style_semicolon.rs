@@ -34,8 +34,8 @@ use std::collections::{HashMap, HashSet};
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&Semicolon),
-    status: super::Status::Ported,
-    notes: "Token positions, `begin` nodes, heredoc, range and value-omission corrections and the `return x, a:;` `NoMethodError` verified against upstream on the spec and real-world corpora, with `AllowAsExpressionSeparator` both ways.",
+    status: super::Status::Verified,
+    notes: "0 diffs on main 2026-12-05: spec corpus, default/src repos, full spec suite (445), -a/-A on repos and mini corpus, AllowAsExpressionSeparator both ways, Ruby 2.7/3.1/3.4, parser_prism, CRLF/Shift_JIS/binary/heredoc/`&.`/numbered-/it-block edge files; reproduces the `return x, a:;` NoMethodError.",
 };
 
 pub const COP_NAME: &str = "Style/Semicolon";
@@ -62,6 +62,10 @@ impl super::NativeCop for Semicolon {
                 .get("AllowAsExpressionSeparator")
                 .is_some_and(|v| v.truthy()),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

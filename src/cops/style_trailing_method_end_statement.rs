@@ -66,6 +66,10 @@ impl super::NativeCop for TrailingMethodEndStatement {
         };
         Ok(Box::new(Settings { whitequark }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

@@ -29,16 +29,18 @@
 
 use super::util::{literal_block, nil_methods, offense, operator_method, send_range};
 use crate::config::{Config, CopConfig};
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::Corrector;
+use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, Location, Node, Visit};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/SafeNavigationChain";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SafeNavigationChain),
-    notes: "nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge",
+    notes: "Verified 0 diffs: spec corpus (74), src+default repos, AllowedMethods/IgnoredMethods variants (empty: 201), -a/-A difftest (repos, empty AllowedMethods, spec suite); nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge",
 };
 
 const MSG: &str = "Do not chain ordinary method call after safe navigation operator.";
@@ -62,12 +64,17 @@ impl super::NativeCop for SafeNavigationChain {
         let nil_methods = nil_methods(cop_config, config)?;
         Ok(Box::new(Cfg { nil_methods }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            source: &file.source,
             cfg: self,
             stack: vec![],
             offenses: vec![],
@@ -167,6 +174,7 @@ enum Parent<'pr> {
 
 struct Walker<'a, 'pr> {
     src: &'a [u8],
+    source: &'a SourceFile,
     cfg: &'a Cfg,
     stack: Vec<Node<'pr>>,
     offenses: Vec<Offense>,
@@ -176,6 +184,12 @@ struct Walker<'a, 'pr> {
 impl<'a, 'pr> Walker<'a, 'pr> {
     fn text(&self, (b, e): (usize, usize)) -> &'a [u8] {
         &self.src[b..e]
+    }
+
+    /// `src[b..e]` as Parser's buffer holds it (UTF-8, CRLF as LF): what
+    /// upstream copies into a correction.
+    fn buffer(&self, (b, e): (usize, usize), out: &mut Vec<u8>) {
+        self.source.buffer_bytes(b, e, out);
     }
 
     fn multiline(&self, range: (usize, usize)) -> bool {
@@ -663,19 +677,31 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         if !self.seen.insert(range) {
             return;
         }
-        let edits = (!else_branch).then(|| self.correction(&s, range, &parent));
-        let o = offense(
+        let corrector = if else_branch {
+            None
+        } else {
+            self.correction(&s, range, &parent)
+        };
+        let mut o = offense(
             COP_NAME,
             Severity::Warning,
             MSG.to_string(),
             range.0,
             range.1,
-            edits,
+            corrector.is_some().then(Vec::new),
         );
+        o.corrector = corrector;
         self.offenses.push(o);
     }
 
-    fn correction(&self, s: &Send<'pr>, range: (usize, usize), parent: &Parent<'pr>) -> Vec<Edit> {
+    /// `autocorrect`: `corrector.replace(offense_range, ...)`, then
+    /// `corrector.wrap(send_node, '(', ')')` when `require_parentheses?`.
+    fn correction(
+        &self,
+        s: &Send<'pr>,
+        range: (usize, usize),
+        parent: &Parent<'pr>,
+    ) -> Option<Corrector> {
         let brackets = s.name == b"[]" || s.name == b"[]=";
         let mut repl: Vec<u8> = if brackets {
             let mut r = s.name.to_vec();
@@ -684,33 +710,25 @@ impl<'a, 'pr> Walker<'a, 'pr> {
                 if i > 0 {
                     r.extend_from_slice(b", ");
                 }
-                r.extend_from_slice(self.text(*a));
+                self.buffer(*a, &mut r);
             }
             r.push(b')');
             r
         } else {
-            self.text(range).to_vec()
+            let mut r = vec![];
+            self.buffer(range, &mut r);
+            r
         };
         if !repl.starts_with(b".") {
             repl.insert(0, b'.');
         }
         repl.insert(0, b'&');
-        let edit = |begin, end, replacement: Vec<u8>| Edit {
-            begin,
-            end,
-            replacement,
-            replacement_json: None,
-        };
-        let main = edit(range.0, range.1, repl);
+        let mut c = Corrector::new(self.src.len());
+        c.replace(range.0, range.1, repl).ok()?;
         if s.dot.is_none() && !brackets && !self.command_call_allowed(parent, s.range.1) {
-            vec![
-                edit(s.range.0, s.range.0, b"(".to_vec()),
-                main,
-                edit(s.range.1, s.range.1, b")".to_vec()),
-            ]
-        } else {
-            vec![main]
+            c.wrap(s.range.0, s.range.1, "(", ")").ok()?;
         }
+        Some(c)
     }
 }
 
