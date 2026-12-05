@@ -1675,7 +1675,9 @@ pub mod rb {
         if f < 0.0 {
             out.push('-');
         }
-        if decpt > 0 && decpt <= 15 {
+        // Ruby's flo_to_s: fixed notation when decpt <= DBL_DIG + 1 and the
+        // digits run past the point, or when decpt <= DBL_DIG (pad with zeros).
+        if decpt > 0 && (decpt <= 15 || (decpt == 16 && nd > decpt)) {
             if nd <= decpt {
                 out.push_str(&digits);
                 out.push_str(&"0".repeat((decpt - nd) as usize));
