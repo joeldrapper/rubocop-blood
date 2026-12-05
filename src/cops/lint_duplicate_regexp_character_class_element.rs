@@ -40,7 +40,7 @@ use ruby_prism::Visit;
 pub const COP_NAME: &str = "Lint/DuplicateRegexpCharacterClassElement";
 pub const COP: super::Cop = super::Cop {
     native: Some(&DuplicateRegexpCharacterClassElement),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     notes: "0 diffs: spec corpus (11 offenses), 5 repos own + default config (98+98), rubocop spec suite (18); \
             autocorrect -a/-A 0 diffs on the repos and the spec mini corpus. No options. regexp_parser 2.13.4's \
             set trees and errors reproduced natively (with OutOfRangeRegexpRef's `capture_counts` for errors outside \
@@ -50,10 +50,8 @@ pub const COP: super::Cop = super::Cop {
             Verify pass (2026-12-05): copdiff spec corpus + 5 repos 207/207 0 diffs; difftest spec suite 18 and repos \
             0 diffs, -a/-A 0 diffs; ~30 edge files (interpolation, #@var, \\h \\p{} \\u \\x octal \\c \\M-, nested, &&, \
             ranges, POSIX, /x comments, %r, flags incl. e/s, binary/Latin-1/SJIS/EUC-JP, BOM, CRLF) plus 3000 random \
-            patterns 0 diffs with -a/-A at TargetRubyVersion 2.7. Left Ported: at 3.3+ the shared Prism syntax gate \
-            (runner/inspect.rs `regexp_compiles`, Oniguruma) accepts char classes Onigmo rejects when a char type sits \
-            next to `-` (`/[\\d-a]/`, `/[\\s-\\#]/`, `/[\\t-\\d]/`, `/[)-\\d]/`): upstream reports only Lint/Syntax, native \
-            runs this cop on the file. Not cop-specific (any native cop diverges there); flip once the gate is fixed.",
+            patterns 0 diffs with -a/-A at TargetRubyVersion 2.7. At 3.4 the same edge files and fuzz corpus are 0 diffs incl. -a/-A since the syntax gate sends \
+            char-type-next-to-`-` classes (`/[\\d-a]/`, Onigmo rejects them) to the bridge (#391).",
 };
 
 const MSG: &str = "Duplicate element inside regexp character class";
