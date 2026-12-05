@@ -21,10 +21,7 @@ pub const COP_NAME: &str = "Style/ClassCheck";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&ClassCheck),
-    notes: "zero diffs: spec corpus, 5 src+default repos, difftest -a/-A (rails/mastodon/\
-discourse, specs); EnforcedStyle is_a?/kind_of? on default repos + specs; edge dir \
-(csend, ::, self, no-receiver, numblock/itblock, heredoc, CRLF, disable comments, \
-iso-8859-1) under each style incl. -a/-A file diffs",
+    notes: "zero diffs: spec corpus, 5 src+default repos, difftest -a/-A (rails/mastodon/discourse, specs); EnforcedStyle is_a?/kind_of? on default repos + specs; edge dir (csend, ::, self, no-receiver, numblock/itblock, heredoc, CRLF, disable comments, iso-8859-1) under each style incl. -a/-A file diffs",
 };
 
 pub struct ClassCheck;
