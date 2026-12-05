@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// The entry timing each file's whole inspection.
+pub(crate) const FILE_TOTAL: &str = "(file total)";
+
 /// Whether per-cop timing is on.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -40,7 +43,15 @@ pub(crate) fn print(top: usize) {
         return;
     }
     let t = table().lock().unwrap_or_else(|e| e.into_inner());
-    let mut rows: Vec<_> = t.iter().collect();
+    // `(file total)` contains every other entry (and, in a mixed run, the
+    // file's bridge round trips), so it is shown apart from the total.
+    if let Some((d, n)) = t.get(FILE_TOTAL) {
+        eprintln!(
+            "rubocop-native stats: {FILE_TOTAL} {:.3}s over {n} files (thread time, summed; includes bridge calls)",
+            d.as_secs_f64()
+        );
+    }
+    let mut rows: Vec<_> = t.iter().filter(|(k, _)| *k != FILE_TOTAL).collect();
     rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     let total: Duration = rows.iter().map(|r| r.1.0).sum();
     eprintln!(

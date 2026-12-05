@@ -642,7 +642,7 @@ fn execute_runner(
                             break;
                         }
                         let rep =
-                            profile::time("(file total)", || inspect::inspect_file(ctx, &files[i]));
+                            profile::time(profile::FILE_TOTAL, || inspect::inspect_file(ctx, &files[i]));
                         if tx.send((i, rep)).is_err() {
                             break;
                         }
