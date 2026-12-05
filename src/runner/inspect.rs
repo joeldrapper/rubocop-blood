@@ -923,18 +923,30 @@ fn pass(
     let parse = ruby_prism::parse(&src.raw);
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
-    let native_tree = prism_ok && !parser_reads_differently(plan, &src.raw);
+    // A plugin may turn a file that isn't `.rb` into Ruby first (rubocop-md
+    // comments out a Markdown file's prose), so native cops, which read the
+    // file itself, would lint the wrong source: such files run every cop
+    // in the bridge.
+    let preprocessed =
+        plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb");
+    let parser_differs = parser_reads_differently(plan, &src.raw);
+    let native_tree = prism_ok && !parser_differs && !preprocessed;
     if prism_ok
         && !native_tree
         && let Some(x) = super::selection::expect_native()
     {
-        // Not fatal: upstream's Parser tree differs for this file, so every
-        // cop has to run in the bridge here. Say so for the harnesses.
+        // Not fatal: every cop has to run in the bridge for this file. Say
+        // so for the harnesses.
+        let why = if preprocessed {
+            "a plugin may preprocess it"
+        } else {
+            "the Parser gem reads it differently from Prism"
+        };
         for name in plan.enabled.iter().filter(|n| plan.native(n).is_some()) {
             if super::selection::expects(x, name) {
                 rep.stderr.push_str(&format!(
                     "rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: {name} ran in the Ruby bridge \
-                     for {pstr}: the Parser gem reads it differently from Prism\n"
+                     for {pstr}: {why}\n"
                 ));
             }
         }

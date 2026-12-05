@@ -882,7 +882,10 @@ fn formatter_pluralize(n: usize, thing: &str) -> String {
 /// `Runner#mark_as_safe_by_config?` on the default configuration.
 fn default_safe(store: &ConfigStore, cop: &str) -> bool {
     static DEFAULT: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
-    safe_in(DEFAULT.get_or_init(|| store.default_config().ok()).as_ref(), cop)
+    safe_in(
+        DEFAULT.get_or_init(|| store.default_config().ok()).as_ref(),
+        cop,
+    )
 }
 
 /// `Safe` and `SafeAutoCorrect` of `cop` in `config` (default `true`).
