@@ -415,7 +415,7 @@ pub mod statement_modifier {
     }
 
     /// `unparenthesized_call_with_omitted_value?` for a `send`/`csend`.
-    fn unparenthesized_call_with_omitted_value(c: &ruby_prism::CallNode<'_>) -> bool {
+    pub fn unparenthesized_call_with_omitted_value(c: &ruby_prism::CallNode<'_>) -> bool {
         if c.name().as_slice() == b"[]=" || c.closing_loc().is_some_and(|l| l.as_slice() == b")") {
             return false;
         }
