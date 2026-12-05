@@ -19,3 +19,4 @@ pub mod preceding_following_alignment;
 pub mod space_after_punctuation;
 pub mod space_before_punctuation;
 pub mod surrounding_space;
+pub mod variable_force;

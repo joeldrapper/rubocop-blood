@@ -25,8 +25,8 @@ use ruby_prism::{StringNode, Visit};
 pub const COP_NAME: &str = "Style/EmptyHeredoc";
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyHeredoc),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (--only), adversarial -a/-A",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (21 offenses) and its mini corpus, Style/StringLiterals variants (single, double_quotes, disabled double_quotes) on edge cases (quoted/backtick/dotted/nested/interpolated heredocs, several per line, &., numblock/itblock, `;` on the opener line, no final newline, CRLF, ISO-8859-1, Shift_JIS); the cop has no options of its own",
 };
 
 const MSG: &str = "Use an empty string literal instead of heredoc.";

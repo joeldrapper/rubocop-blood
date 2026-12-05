@@ -80,6 +80,10 @@ pub struct FileResult {
     /// the message, then the backtrace (upstream's frames up to the
     /// Commissioner), one per line.
     pub crash: Option<String>,
+    /// The crash is a `RuboCop::Error` (a cop's `ValidationError`), which
+    /// `CLI#run` prints as `Error: <message>` in red, without a backtrace;
+    /// `crash` is then the message alone.
+    pub crash_rubocop_error: bool,
     /// Cop names the worker does not know (first registration only).
     pub unknown_cops: Vec<String>,
     /// `ProcessedSource#valid_syntax?` as the worker saw it (`None` when the
@@ -398,6 +402,9 @@ impl Pool {
                     cops.autocorrect.as_ref(),
                     cops.stdin,
                 )?;
+                if r["ok"] != true {
+                    return Ok(r);
+                }
                 if let Some(u) = r["unknown"].as_array() {
                     result.unknown_cops = u
                         .iter()
@@ -436,6 +443,11 @@ impl Pool {
         if resp["ok"] != true && resp["crash"] == true {
             let e = &resp["error"];
             let mut text = e["message"].as_str().unwrap_or("").to_string();
+            if resp["rubocop_error"] == true {
+                result.crash = Some(text);
+                result.crash_rubocop_error = true;
+                return result;
+            }
             for frame in e["backtrace"].as_array().into_iter().flatten() {
                 text.push('\n');
                 text.push_str(frame.as_str().unwrap_or(""));
