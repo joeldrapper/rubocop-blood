@@ -30,6 +30,7 @@ use super::regex;
 use super::target_ruby;
 use super::validator::Validation;
 use super::value::{Hash, Value, hget, hkey};
+use crate::rstring::{fs_path, os_text};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -104,14 +105,13 @@ impl ConfigStore {
 
     /// `ConfigStore#for_file`.
     pub fn for_file(&self, path: &Path) -> Result<Arc<Config>, ConfigError> {
-        let p = path.to_string_lossy();
-        self.for_dir(Path::new(&pathutil::dirname(&p)))
+        let p = os_text(path.as_os_str());
+        self.for_dir_text(pathutil::dirname(&p))
     }
 
     /// `ConfigStore#for_pwd`.
     pub fn for_pwd(&self) -> Result<Arc<Config>, ConfigError> {
-        let cwd = PathBuf::from(&self.ctx.env.cwd);
-        self.for_dir(&cwd)
+        self.for_dir_text(self.ctx.env.cwd.clone())
     }
 
     /// `ConfigStore#for`: a directory, or a file's directory.
@@ -133,11 +133,15 @@ impl ConfigStore {
 
     /// `ConfigStore#for_dir`.
     pub fn for_dir(&self, dir: &Path) -> Result<Arc<Config>, ConfigError> {
+        self.for_dir_text(os_text(dir.as_os_str()))
+    }
+
+    /// [`Self::for_dir`] for a directory as an [`os_text`] spelling.
+    fn for_dir_text(&self, dir: String) -> Result<Arc<Config>, ConfigError> {
         let mut st = self.state.lock().unwrap();
         if let Some(c) = &st.options_config {
             return Ok(c.clone());
         }
-        let dir = dir.to_string_lossy().into_owned();
         let path = match st.path_cache.get(&dir) {
             Some(p) => p.clone(),
             None => {
@@ -161,7 +165,7 @@ impl ConfigStore {
 
     /// `ConfigFinder.find_config_path`.
     pub fn config_path_for(&self, dir: &Path) -> String {
-        find_config_path(&self.ctx, &dir.to_string_lossy())
+        find_config_path(&self.ctx, &os_text(dir.as_os_str()))
     }
 
     /// `ConfigFinder.project_root`.
@@ -221,17 +225,17 @@ fn find_config_path(ctx: &Ctx, target_dir: &str) -> String {
     }
     if let Some(root) = &root {
         let dotfile = pathutil::join(root, ".config/.rubocop.yml");
-        if Path::new(&dotfile).exists() {
+        if fs_path(&dotfile).exists() {
             return dotfile;
         }
         let xdg = pathutil::join(root, ".config/rubocop/config.yml");
-        if Path::new(&xdg).exists() {
+        if fs_path(&xdg).exists() {
             return xdg;
         }
     }
     if let Some(home) = ctx.home() {
         let f = pathutil::join(home, DOTFILE);
-        if Path::new(&f).exists() {
+        if fs_path(&f).exists() {
             return f;
         }
     }
@@ -246,7 +250,7 @@ fn find_config_path(ctx: &Ctx, target_dir: &str) -> String {
         ctx.env.expand(&xdg_home)
     };
     let xdg = pathutil::join(&xdg_home, "rubocop/config.yml");
-    if Path::new(&xdg).exists() {
+    if fs_path(&xdg).exists() {
         return xdg;
     }
     ctx.default_file()
@@ -875,7 +879,7 @@ impl Loader<'_> {
         let contents = if path == ctx.default_file() {
             include_str!("../../vendor/rubocop/default.yml").to_string()
         } else {
-            match std::fs::read(path) {
+            match std::fs::read(fs_path(path)) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(ConfigError::not_found(format!(

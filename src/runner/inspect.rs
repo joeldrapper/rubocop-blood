@@ -130,10 +130,13 @@ pub fn inspect_file(ctx: &RunCtx, path: &Path) -> FileReport {
         None => match SourceFile::read(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                rep.fatal = Some(Fatal::error(format!(
-                    "No such file or directory: {}",
-                    path.display()
-                )));
+                rep.fatal = Some(Fatal {
+                    spelled: true,
+                    ..Fatal::error(format!(
+                        "No such file or directory: {}",
+                        crate::rstring::os_text(path.as_os_str())
+                    ))
+                });
                 return rep;
             }
             Err(e) => {
@@ -381,6 +384,7 @@ fn markdown_object_crash(plan: &ConfigPlan, class: &str) -> Fatal {
     Fatal {
         message,
         red: false,
+        spelled: false,
     }
 }
 
@@ -1333,6 +1337,7 @@ fn pass(
                 Fatal {
                     message: crash,
                     red: false,
+                    spelled: false,
                 }
             });
             return None;

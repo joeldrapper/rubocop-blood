@@ -1,6 +1,7 @@
 //! `File.fnmatch?` and `Dir.glob`, ported from Ruby 3.3's `dir.c`
 //! (UTF-8 paths, no case folding: the flags RuboCop uses).
 
+use crate::rstring::{cmp_unspelled, fs_path, os_text};
 use std::fs;
 
 pub const FNM_NOESCAPE: u32 = 0x01;
@@ -365,14 +366,14 @@ fn remove_backslashes(seg: &str, flags: u32) -> String {
 
 fn sorted_entries(dir: &str) -> Vec<String> {
     let path = if dir.is_empty() { "." } else { dir };
-    let mut names: Vec<String> = match fs::read_dir(path) {
+    let mut names: Vec<String> = match fs::read_dir(fs_path(path)) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
+            .map(|e| os_text(&e.file_name()))
             .collect(),
         Err(_) => return vec![],
     };
-    names.sort();
+    names.sort_by(|a, b| cmp_unspelled(a, b));
     names
 }
 
@@ -387,19 +388,19 @@ fn join(base: &str, name: &str) -> String {
 }
 
 fn is_dir(path: &str) -> bool {
-    fs::metadata(if path.is_empty() { "." } else { path })
+    fs::metadata(fs_path(if path.is_empty() { "." } else { path }))
         .map(|m| m.is_dir())
         .unwrap_or(false)
 }
 
 fn is_real_dir(path: &str) -> bool {
-    fs::symlink_metadata(path)
+    fs::symlink_metadata(fs_path(path))
         .map(|m| m.is_dir())
         .unwrap_or(false)
 }
 
 fn exists(path: &str) -> bool {
-    fs::symlink_metadata(path).is_ok()
+    fs::symlink_metadata(fs_path(path)).is_ok()
 }
 
 /// `Dir.glob(pattern, flags)`: results in Ruby's order (depth first, each

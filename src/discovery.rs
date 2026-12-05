@@ -9,6 +9,7 @@ use crate::config::fnmatch::{self, FNM_DOTMATCH, FNM_EXTGLOB, FNM_PATHNAME};
 use crate::config::pathutil::{self, Env};
 use crate::config::value::hget;
 use crate::config::{Config, ConfigError, ConfigStore, Value};
+use crate::rstring::{cmp_unspelled, fs_path, os_path, os_text, unspell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ pub struct DiscoveryOptions {
 
 /// `TargetFinder#find(args, mode)`: the files a run inspects, as absolute
 /// paths. No arguments means the working directory.
+///
+/// Paths are held as [`os_text`] spellings, so names that are not valid
+/// UTF-8 are found and kept exactly (upstream inspects them); they go back
+/// to the filesystem through [`fs_path`].
 pub fn find_target_files(
     store: &ConfigStore,
     args: &[PathBuf],
@@ -37,7 +42,7 @@ pub fn find_target_files(
 ) -> Result<Vec<PathBuf>, ConfigError> {
     let mut finder = Finder::new(store, opts);
     let files = finder.find(args)?;
-    Ok(files.into_iter().map(PathBuf::from).collect())
+    Ok(files.iter().map(|f| os_path(f)).collect())
 }
 
 struct Finder<'a> {
@@ -62,8 +67,8 @@ impl<'a> Finder<'a> {
             store,
             opts,
             env: Env {
-                cwd: o.cwd.to_string_lossy().into_owned(),
-                home: o.home.as_ref().map(|h| h.to_string_lossy().into_owned()),
+                cwd: os_text(o.cwd.as_os_str()),
+                home: o.home.as_ref().map(|h| os_text(h.as_os_str())),
             },
             all_cops_include: None,
             interpreters: HashMap::new(),
@@ -74,21 +79,23 @@ impl<'a> Finder<'a> {
 
     fn real(&self, path: &str) -> PathBuf {
         if pathutil::is_absolute(path) {
-            PathBuf::from(path)
+            os_path(path)
         } else {
-            Path::new(&self.env.cwd).join(path)
+            os_path(&self.env.cwd).join(os_path(path))
         }
     }
 
     fn find(&mut self, args: &[PathBuf]) -> Result<Vec<String>, ConfigError> {
         if args.is_empty() {
             let cwd = self.env.cwd.clone();
-            return self.target_files_in_dir(&cwd);
+            // `PathUtil.pwd` (`Dir.pwd`) is binary outside a UTF-8 locale.
+            let utf8 = default_external() == External::Utf8;
+            return self.target_files_in_dir(&cwd, utf8);
         }
         let mut seen_args: Vec<String> = vec![];
         let mut files = vec![];
         for arg in args {
-            let arg = arg.to_string_lossy().into_owned();
+            let arg = os_text(arg.as_os_str());
             if seen_args.contains(&arg) {
                 continue;
             }
@@ -98,7 +105,9 @@ impl<'a> Finder<'a> {
                 // `""`, which expands to the working directory (upstream quirk).
                 let chomped = arg.strip_suffix('/').unwrap_or(&arg);
                 let base = self.env.expand(chomped);
-                files.extend(self.target_files_in_dir(&base)?);
+                // `ARGV` is binary outside a UTF-8 locale when not ASCII.
+                let utf8 = default_external() == External::Utf8 || unspell(&base).is_ascii();
+                files.extend(self.target_files_in_dir(&base, utf8)?);
             } else {
                 files.extend(self.process_explicit_path(&arg)?);
             }
@@ -114,10 +123,16 @@ impl<'a> Finder<'a> {
         Ok(out)
     }
 
-    /// `TargetFinder#target_files_in_dir`.
-    fn target_files_in_dir(&mut self, base_dir: &str) -> Result<Vec<String>, ConfigError> {
-        let all_files = self.find_files(base_dir)?;
-        let config = self.store.for_path(Path::new(base_dir))?;
+    /// `TargetFinder#target_files_in_dir`. `utf8`: whether upstream holds
+    /// `base_dir` as a UTF-8 string (else binary), which decides whether a
+    /// directory below it that is not valid UTF-8 makes it raise.
+    fn target_files_in_dir(
+        &mut self,
+        base_dir: &str,
+        utf8: bool,
+    ) -> Result<Vec<String>, ConfigError> {
+        let all_files = self.find_files(base_dir, utf8)?;
+        let config = self.store.for_path(&fs_path(base_dir))?;
         self.prefetch_plugin_ruby_files(&all_files)?;
         let mut target = vec![];
         if is_hidden_dir(base_dir) {
@@ -136,9 +151,9 @@ impl<'a> Finder<'a> {
         if self.opts.fail_fast {
             // Upstream sorts by -mtime with an unstable sort; ties keep
             // bytewise order here.
-            target.sort();
+            target.sort_by(|a, b| cmp_unspelled(a, b));
             let mtime = |p: &String| {
-                fs::metadata(p)
+                fs::metadata(fs_path(p))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -147,22 +162,24 @@ impl<'a> Finder<'a> {
             };
             target.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
         } else {
-            target.sort();
+            target.sort_by(|a, b| cmp_unspelled(a, b));
         }
         Ok(target)
     }
 
     /// `TargetFinder#find_files`: every file under the wanted directories
     /// (the result is sorted by the caller, so the order here is free).
-    fn find_files(&mut self, base_dir: &str) -> Result<Vec<String>, ConfigError> {
+    fn find_files(&mut self, base_dir: &str, utf8: bool) -> Result<Vec<String>, ConfigError> {
         let exclude = self.combined_exclude_glob_patterns(base_dir)?;
         let mut dirs = vec![];
-        wanted_dirs(base_dir, true, &exclude, &mut dirs)?;
+        // What `Dir.glob` finds is binary below a binary base directory,
+        // else UTF-8.
+        wanted_dirs(base_dir, true, utf8, &exclude, &mut dirs)?;
         let mut files = vec![];
         for dir in dirs {
             for name in entries(&dir) {
                 let path = pathutil::join(&dir, &name);
-                if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                if fs::metadata(fs_path(&path)).is_ok_and(|m| m.is_file()) {
                     files.push(path);
                 }
             }
@@ -172,7 +189,7 @@ impl<'a> Finder<'a> {
 
     /// `TargetFinder#combined_exclude_glob_patterns`.
     fn combined_exclude_glob_patterns(&self, base_dir: &str) -> Result<String, ConfigError> {
-        let config = self.store.for_path(Path::new(base_dir))?;
+        let config = self.store.for_path(&fs_path(base_dir))?;
         let prefix = format!("{base_dir}/");
         let patterns: Vec<String> = hget(config.for_all_cops(), "Exclude")
             .map(Value::to_array)
@@ -193,13 +210,13 @@ impl<'a> Finder<'a> {
         base_dir: &str,
         config: &Config,
     ) -> Result<bool, ConfigError> {
-        if config.file_to_exclude(Path::new(file)) {
+        if config.file_to_exclude(&fs_path(file)) {
             return Ok(false);
         }
         if !hidden_file_in_dir(file, base_dir) && self.ruby_file(file)? {
             return Ok(true);
         }
-        Ok(config.file_to_include(Path::new(file)))
+        Ok(config.file_to_include(&fs_path(file)))
     }
 
     /// `TargetFinder#process_explicit_path`.
@@ -228,11 +245,11 @@ impl<'a> Finder<'a> {
         let mut kept = vec![];
         for f in files {
             let config = if self.opts.ignore_parent_exclusion {
-                self.store.for_path(Path::new(&f))?
+                self.store.for_path(&fs_path(&f))?
             } else {
                 self.store.for_path(Path::new("."))?
             };
-            if !config.file_to_exclude(Path::new(&self.env.expand(&f))) {
+            if !config.file_to_exclude(&fs_path(&self.env.expand(&f))) {
                 kept.push(f);
             }
         }
@@ -246,7 +263,7 @@ impl<'a> Finder<'a> {
         Ok(self
             .store
             .for_pwd()?
-            .file_to_include(Path::new(&self.env.expand(file))))
+            .file_to_include(&fs_path(&self.env.expand(file))))
     }
 
     /// `TargetFinder#ruby_file?`.
@@ -400,7 +417,7 @@ impl<'a> Finder<'a> {
     }
 
     fn interpreter_regex(&mut self, file: &str) -> Result<Option<Arc<onig::Regex>>, ConfigError> {
-        let config = self.store.for_path(Path::new(file))?;
+        let config = self.store.for_path(&fs_path(file))?;
         let interpreters: Vec<String> = hget(config.for_all_cops(), "RubyInterpreters")
             .map(Value::to_array)
             .unwrap_or_default()
@@ -432,14 +449,23 @@ impl<'a> Finder<'a> {
 fn wanted_dirs(
     base_dir: &str,
     top: bool,
+    utf8: bool,
     exclude: &str,
     out: &mut Vec<String>,
 ) -> Result<(), ConfigError> {
+    // Upstream escapes glob characters in each directory with `gsub`,
+    // which raises on a path that is not valid UTF-8.
+    if utf8 && std::str::from_utf8(&unspell(base_dir)).is_err() {
+        return Err(ConfigError::other(
+            "ArgumentError",
+            "invalid byte sequence in UTF-8",
+        ));
+    }
     out.push(base_dir.to_string());
     let mut subdirs = vec![];
     for name in entries(base_dir) {
         let dir = pathutil::join(base_dir, &name);
-        if !fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !fs::metadata(fs_path(&dir)).is_ok_and(|m| m.is_dir()) {
             continue;
         }
         let slashed = format!("{dir}/");
@@ -452,7 +478,7 @@ fn wanted_dirs(
         subdirs.push(dir);
     }
     for dir in subdirs {
-        wanted_dirs(&dir, false, exclude, out)?;
+        wanted_dirs(&dir, false, utf8, exclude, out)?;
     }
     Ok(())
 }
@@ -463,11 +489,11 @@ fn symlink_excluded_or_infinite_loop(
     dir: &str,
     exclude: &str,
 ) -> Result<bool, ConfigError> {
-    let dir_real = match fs::canonicalize(dir) {
-        Ok(p) => p.to_string_lossy().into_owned(),
+    let dir_real = match fs::canonicalize(fs_path(dir)) {
+        Ok(p) => os_text(p.as_os_str()),
         Err(e) => return Err(io_error(&e, dir)),
     };
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+    if !fs::symlink_metadata(fs_path(dir)).is_ok_and(|m| m.file_type().is_symlink()) {
         return Ok(false);
     }
     if fnmatch::fnmatch(exclude, &format!("{dir_real}/"), DIR_FLAGS) {
@@ -484,8 +510,8 @@ fn symlink_excluded_or_infinite_loop(
             format!("No such file or directory @ rb_check_realpath_internal - {escaped}{slash}"),
         ));
     }
-    let base_real = match fs::canonicalize(base_dir) {
-        Ok(p) => p.to_string_lossy().into_owned(),
+    let base_real = match fs::canonicalize(fs_path(base_dir)) {
+        Ok(p) => os_text(p.as_os_str()),
         Err(e) => return Err(io_error(&e, base_dir)),
     };
     // A plain string prefix test, as upstream does.
@@ -503,17 +529,18 @@ fn escape_glob(s: &str) -> String {
     out
 }
 
-/// A directory's entries, sorted bytewise, without `.` and `..`; nothing
-/// for a directory that cannot be read (as `Dir.glob` skips it).
+/// A directory's entries ([`os_text`] spellings), sorted bytewise, without
+/// `.` and `..`; nothing for a directory that cannot be read (as `Dir.glob`
+/// skips it).
 fn entries(dir: &str) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(rd) = fs::read_dir(fs_path(dir)) else {
         return vec![];
     };
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| os_text(&e.file_name()))
         .collect();
-    names.sort();
+    names.sort_by(|a, b| cmp_unspelled(a, b));
     names
 }
 

@@ -91,10 +91,14 @@ pub fn unspell(s: &str) -> Cow<'_, [u8]> {
     Cow::Owned(bytes)
 }
 
-/// A command-line argument as text: valid UTF-8 as is, otherwise
-/// [`spell`]ed (lossless on Unix, unlike `to_string_lossy`).
+/// A command-line argument or path as text: valid UTF-8 as is, otherwise
+/// [`spell`]ed (lossless on Unix, unlike `to_string_lossy`). Valid UTF-8
+/// holding a character in U+F700..U+F7FF is spelled too, so that
+/// [`os_path`] always gives the original back.
 pub fn os_text(a: &std::ffi::OsStr) -> String {
-    if let Some(s) = a.to_str() {
+    if let Some(s) = a.to_str()
+        && !s.chars().any(is_raw)
+    {
         return s.to_owned();
     }
     #[cfg(unix)]
@@ -119,6 +123,21 @@ pub fn os_path(s: &str) -> PathBuf {
     {
         PathBuf::from(s)
     }
+}
+
+/// [`os_path`], borrowing when `s` spells no raw bytes (as for every
+/// valid UTF-8 path): for handing a spelled path to the filesystem.
+pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
+    if !s.chars().any(is_raw) {
+        return Cow::Borrowed(std::path::Path::new(s));
+    }
+    Cow::Owned(os_path(s))
+}
+
+/// Compares two [`spell`]ed texts by the bytes they stand for (Ruby's
+/// bytewise `String#<=>`, as `Dir.glob` and `Array#sort` order paths).
+pub fn cmp_unspelled(a: &str, b: &str) -> std::cmp::Ordering {
+    unspell(a).cmp(&unspell(b))
 }
 
 /// A Ruby string encoding, of the two offense messages come in.
@@ -494,6 +513,31 @@ mod tests {
         // A genuine U+F729 and the raw byte 0x29 spell differently.
         assert_ne!(spell("\u{F729}".as_bytes()), spell(b"\x29"));
         assert_ne!(spell("\u{F729}".as_bytes()), "\u{F729}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_paths_round_trip() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        for bytes in [
+            &b"/a/plain.rb"[..],
+            b"/a/bad\xff.rb",
+            "/a/icon\u{F729}.rb".as_bytes(),
+            "/a/caf\u{e9}.rb".as_bytes(),
+        ] {
+            let os = OsString::from_vec(bytes.to_vec());
+            let text = os_text(&os);
+            assert_eq!(os_path(&text).as_os_str().as_bytes(), bytes);
+            assert_eq!(fs_path(&text).as_os_str().as_bytes(), bytes);
+        }
+        assert_eq!(os_text(std::ffi::OsStr::new("/a/b.rb")), "/a/b.rb");
+        assert!(matches!(fs_path("/a/b.rb"), Cow::Borrowed(_)));
+        // Bytewise, as Ruby sorts: 0xFF after any UTF-8 lead byte.
+        let ff = os_text(&OsString::from_vec(b"a\xff".to_vec()));
+        let emoji = "a\u{1F600}";
+        assert!(ff.as_str() < emoji);
+        assert_eq!(cmp_unspelled(&ff, emoji), std::cmp::Ordering::Greater);
     }
 
     fn bin(b: &[u8]) -> RStr {

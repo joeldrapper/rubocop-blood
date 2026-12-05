@@ -85,7 +85,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 7
+  PROTOCOL_VERSION = 8
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -480,6 +480,16 @@ module RuboCopNativeWorker
       @configs.fetch(header.fetch('config')) { raise ProtocolError, "unknown config #{header['config']}" }
     end
 
+    # The request's file path. One that is not valid UTF-8 comes as its
+    # bytes (`path_bytes`), as a UTF-8 string, which is what upstream's
+    # `Dir.glob` gives (and `ARGV` in a UTF-8 locale).
+    def request_path(header)
+      bytes = header['path_bytes']
+      return header.fetch('path') unless bytes
+
+      bytes.pack('C*').force_encoding(Encoding::UTF_8)
+    end
+
     def processed_source(entry, path, src)
       CurrentConfigStore.install(entry.config)
       # ProcessedSource.from_file reads in binary and forces UTF-8; do the same.
@@ -493,14 +503,14 @@ module RuboCopNativeWorker
     def parse_only(header, src)
       entry = config_entry(header)
       t0 = RuboCopNativeWorker.now_us
-      ps = processed_source(entry, header.fetch('path'), src)
+      ps = processed_source(entry, request_path(header), src)
       { 'ok' => true, 'valid' => ps.valid_syntax?, 't' => { 'parse_us' => RuboCopNativeWorker.now_us - t0 } }
     end
 
     def inspect_file(header, src)
       entry = config_entry(header)
       cop_set = entry.cop_set(header.fetch('cops'))
-      path = header.fetch('path')
+      path = request_path(header)
       # `Options#parse` reads stdin in binary mode.
       cop_set.options[:stdin] = src if cop_set.options.key?(:stdin)
 

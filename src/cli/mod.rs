@@ -175,7 +175,7 @@ pub fn parse_with(args: &[OsString], env: &ParseEnv) -> Result<Options, CliExit>
     let mut argv: Vec<String> = Vec::with_capacity(args.len());
     for a in args {
         let s = arg_text(a);
-        if a.to_str().is_none() {
+        if a.to_str() != Some(s.as_str()) {
             originals.entry(s.clone()).or_insert_with(|| a.clone());
         }
         argv.push(s);

@@ -63,6 +63,9 @@ pub struct Fatal {
     /// Printed in red (`ConfigNotFoundError`, `RuboCop::Error`, ...);
     /// other exceptions print plainly.
     pub red: bool,
+    /// `message` is [`crate::rstring::spell`]ed (it names a path that is
+    /// not valid UTF-8), and prints as the bytes it stands for.
+    pub spelled: bool,
 }
 
 impl Fatal {
@@ -71,6 +74,7 @@ impl Fatal {
         Fatal {
             message: format!("Error: {}", message.into()),
             red: true,
+            spelled: false,
         }
     }
 
@@ -78,6 +82,7 @@ impl Fatal {
         Fatal {
             message: message.into(),
             red: true,
+            spelled: false,
         }
     }
 
@@ -98,6 +103,7 @@ impl Fatal {
             _ => Fatal {
                 message: e.message.clone(),
                 red: false,
+                spelled: false,
             },
         }
     }
@@ -112,6 +118,16 @@ impl Fatal {
             text
         } else {
             format!("{text}\n")
+        }
+    }
+
+    /// [`Self::render`] as the bytes to print.
+    fn render_bytes(&self, color: bool) -> Vec<u8> {
+        let text = self.render(color);
+        if self.spelled {
+            crate::rstring::unspell(&text).into_owned()
+        } else {
+            text.into_bytes()
         }
     }
 }
@@ -274,7 +290,7 @@ fn build_store(opts: &Options, env: &ParseEnv) -> Result<ConfigStore, ConfigErro
     co.config_file = opts
         .config
         .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
+        .map(|p| crate::rstring::os_text(p.as_os_str()));
     co.force_default_config = opts.force_default_config;
     co.debug = opts.debug;
     co.ignore_parent_exclusion = opts.ignore_parent_exclusion;
@@ -493,7 +509,7 @@ fn execute_runner(
         editor_mode: opts.editor_mode,
         color,
         env: Env {
-            cwd: env.cwd.to_string_lossy().into_owned(),
+            cwd: crate::rstring::os_text(env.cwd.as_os_str()),
             home: std::env::var("HOME").ok(),
         },
         parallel: false,
@@ -553,8 +569,11 @@ fn execute_runner(
 
     if opts.list_target_files {
         for f in &files {
-            let rel = ctx.env.relative_path(&f.to_string_lossy(), &ctx.env.cwd);
-            let _ = writeln!(out, "{rel}");
+            let rel = ctx
+                .env
+                .relative_path(&crate::rstring::os_text(f.as_os_str()), &ctx.env.cwd);
+            let _ = out.write_all(&crate::rstring::unspell(&rel));
+            let _ = out.write_all(b"\n");
         }
         let _ = out.flush();
         print_suggestions(opts, &ctx.store, pwd_config, &mut out);
@@ -796,7 +815,9 @@ fn execute_runner(
     }
     if let Some(f) = fatal {
         let _ = out.flush();
-        eprint_str(&f.render(color));
+        let mut e = std::io::stderr().lock();
+        let _ = e.write_all(&f.render_bytes(color));
+        let _ = e.flush();
         return status::STATUS_ERROR;
     }
 

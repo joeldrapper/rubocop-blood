@@ -1,0 +1,140 @@
+//! Files and directories whose names are not valid UTF-8: found, read,
+//! configured and reported with their exact bytes, as upstream does. The
+//! expected outputs are `rubocop _1.92.3_`'s (no `LANG`).
+#![cfg(unix)]
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rubocop-native-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+fn raw(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
+}
+
+/// `bad\xff.rb`, `a\xff.gemfile` and `good.rb`.
+fn fixture(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(raw(b"bad\xff.rb")), "x  = 1\n").unwrap();
+    std::fs::write(dir.join(raw(b"a\xff.gemfile")), "source \"x\"\n").unwrap();
+    std::fs::write(dir.join("good.rb"), "y = 'ok'\n").unwrap();
+    dir
+}
+
+/// Exit status, stdout and stderr (bytes) of a native-only run in `dir`,
+/// with `dir/` removed from the output.
+fn run(dir: &Path, args: &[&OsStr]) -> (i32, Vec<u8>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rubocop-native"))
+        .args(["--cache", "false", "--only"])
+        .arg("Layout/ExtraSpacing,Style/StringLiterals")
+        .args(args)
+        .current_dir(dir)
+        .env("RUBOCOP_NATIVE_WORKER", "/nonexistent/worker.rb")
+        .env_remove("RUBOCOP_OPTS")
+        .env_remove("RUBOCOP_NATIVE_BRIDGE_ONLY")
+        .env_remove("LANG")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .output()
+        .unwrap();
+    let prefix = [dir.as_os_str().as_bytes(), b"/"].concat();
+    let mut stdout = vec![];
+    let mut rest = &out.stdout[..];
+    while let Some(i) = rest.windows(prefix.len()).position(|w| w == prefix) {
+        stdout.extend_from_slice(&rest[..i]);
+        rest = &rest[i + prefix.len()..];
+    }
+    stdout.extend_from_slice(rest);
+    (
+        out.status.code().unwrap_or(-1),
+        stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+const GEMFILE_OFFENSE: &[u8] = b"a\xff.gemfile:1:8: C: [Correctable] Style/StringLiterals: Prefer \
+    single-quoted strings when you don't need string interpolation or special symbols.\n";
+const BAD_OFFENSE: &[u8] =
+    b"bad\xff.rb:1:2: C: [Correctable] Layout/ExtraSpacing: Unnecessary spacing detected.\n";
+
+#[test]
+fn discovery_finds_and_reports_raw_names() {
+    let dir = fixture("raw-discovery");
+    let (status, stdout, stderr) = run(&dir, &["--format".as_ref(), "emacs".as_ref()]);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(stdout, [GEMFILE_OFFENSE, BAD_OFFENSE].concat());
+    let (status, stdout, _) = run(&dir, &["-L".as_ref()]);
+    assert_eq!(status, 0);
+    assert_eq!(stdout, b"a\xff.gemfile\nbad\xff.rb\ngood.rb\n");
+    // `Pathname#relative_path_from` raises on the UTF-8 string upstream
+    // holds for a name it found below `.`; `finished` still runs.
+    let (status, stdout, stderr) =
+        run(&dir, &["--format".as_ref(), "worst".as_ref(), ".".as_ref()]);
+    assert_eq!(status, 2);
+    assert_eq!(stdout, b"\n--\n0  Total in 0 files\n\n");
+    assert_eq!(stderr, "invalid byte sequence in UTF-8\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_raw_names_are_inspected() {
+    let dir = fixture("raw-explicit");
+    let args = [
+        OsStr::new("--format"),
+        OsStr::new("emacs"),
+        OsStr::from_bytes(b"bad\xff.rb"),
+        OsStr::from_bytes(b"a\xff.gemfile"),
+    ];
+    let (status, stdout, stderr) = run(&dir, &args);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(stdout, [BAD_OFFENSE, GEMFILE_OFFENSE].concat());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_raw_directory_has_its_own_config() {
+    let dir = scratch("raw-dir");
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\n",
+    )
+    .unwrap();
+    let sub = dir.join(raw(b"dir\xfe"));
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(
+        sub.join(".rubocop.yml"),
+        "inherit_from: ../.rubocop.yml\nStyle/StringLiterals:\n  EnforcedStyle: double_quotes\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("in.rb"), "w = 'a'\n").unwrap();
+    let want: &[u8] = b"dir\xfe/in.rb:1:5: C: [Correctable] Style/StringLiterals: Prefer \
+        double-quoted strings unless you need single quotes to avoid extra backslashes for \
+        escaping.\n";
+    let file = OsStr::from_bytes(b"dir\xfe/in.rb");
+    let (status, stdout, stderr) = run(&dir, &["--format".as_ref(), "emacs".as_ref(), file]);
+    assert_eq!((status, &stdout[..]), (1, want), "{stderr}");
+    // Outside a UTF-8 locale `ARGV` is binary, so upstream walks the
+    // directory without complaint.
+    let arg = OsStr::from_bytes(b"dir\xfe");
+    let (status, stdout, stderr) = run(&dir, &["--format".as_ref(), "emacs".as_ref(), arg]);
+    assert_eq!((status, &stdout[..]), (1, want), "{stderr}");
+    // Below an ASCII base, upstream's directory names are UTF-8 strings, and
+    // escaping glob characters in one that is not valid UTF-8 raises.
+    let (status, stdout, stderr) = run(&dir, &[".".as_ref()]);
+    assert_eq!(status, 2);
+    assert_eq!(stdout, b"");
+    assert_eq!(stderr, "invalid byte sequence in UTF-8\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

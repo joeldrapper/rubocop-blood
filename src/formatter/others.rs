@@ -289,6 +289,11 @@ impl Formatter for WorstOffendersFormatter {
         if offenses.is_empty() {
             return Ok(());
         }
+        // `Pathname#relative_path_from` matches a regexp on the path's
+        // basename, which raises on a path that is not valid UTF-8.
+        if std::str::from_utf8(&path::bytes(path)).is_err() {
+            return Err(RubyError::invalid_byte_sequence(crate::rstring::Enc::Utf8).into_io());
+        }
         let rel = relative_path_from(&path::bytes(path), &path::bytes(&self.pwd));
         // A hash keyed by Pathname: a repeated file keeps its first place.
         match self.counts.iter_mut().find(|(p, _)| *p == rel) {
