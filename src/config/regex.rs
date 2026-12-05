@@ -257,6 +257,85 @@ pub fn translate(source: &str, icase: bool, extended: bool) -> String {
     out
 }
 
+/// Whether a case-insensitive Ruby regexp may match differently here than
+/// in Onigmo whatever the text: under `i` (the `options` bit or a `(?i`
+/// group), a bracket class holding `\w`, `\W`, `\h` or `\H` (rewritten as
+/// ASCII ranges that Oniguruma then case-folds, so `[\W_]` matches `s` and
+/// `k`), a negated, nested or POSIX class or a class intersection (case
+/// folding of classes differs between the engines), or a non-ASCII
+/// character with a special case fold in the pattern. A caller that needs
+/// Onigmo's exact answer runs the cop in the bridge instead.
+///
+/// The engines also differ on multi-character folds (`ß` and `ss`, `ﬆ` and
+/// `st`) across class, quantifier, group and escape boundaries, which only
+/// shows on text holding such characters: see [`has_special_fold`].
+pub fn icase_doubt(source: &str, options: i64) -> bool {
+    let icase = options & 1 != 0 || option_group_sets_i(source);
+    if !icase {
+        return false;
+    }
+    if source.chars().any(special_fold) {
+        return true;
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if depth > 0 && matches!(chars.get(i + 1), Some('w' | 'W' | 'h' | 'H')) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            '[' if depth > 0 => return true,
+            '[' => {
+                depth = 1;
+                if matches!(chars.get(i + 1), Some('^' | ':')) {
+                    return true;
+                }
+                // A leading `]` is a member.
+                if chars.get(i + 1) == Some(&']') {
+                    i += 1;
+                }
+            }
+            ']' if depth > 0 => depth = 0,
+            '&' if depth > 0 && chars.get(i + 1) == Some(&'&') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `(?i` or `(?mi:` and the like: an option group that turns `i` on.
+fn option_group_sets_i(source: &str) -> bool {
+    source.match_indices("(?").any(|(at, _)| {
+        source[at + 2..]
+            .chars()
+            .take_while(|c| "imxadu".contains(*c))
+            .any(|c| c == 'i')
+    })
+}
+
+/// Whether `text` holds a character whose case folding Oniguruma and
+/// Onigmo may treat differently under `i`: one with a multi-character fold
+/// (`ß`, `ﬆ`, `ŉ`, `İ`, ...) or a special single one (`ẞ`, `ſ`, `ı`, the
+/// Kelvin and Angstrom signs). A cop matching text against
+/// case-insensitive patterns can send such a file to the bridge
+/// ([`crate::cops::ConfiguredCop::bridges_file`]).
+pub fn has_special_fold(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(special_fold)
+}
+
+fn special_fold(c: char) -> bool {
+    !c.is_ascii()
+        && (c.to_uppercase().nth(1).is_some()
+            || c.to_lowercase().nth(1).is_some()
+            || matches!(c, '\u{1E9E}' | '\u{017F}' | '\u{0131}' | '\u{212A}' | '\u{212B}'))
+}
+
 /// A regexp compiled once, for patterns that are constants in upstream's
 /// source.
 pub struct Lazy {
@@ -285,6 +364,41 @@ impl Lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubts_case_insensitive_constructs_onigmo_folds_differently() {
+        for (src, opts) in [
+            (r"[\W_]", 1),
+            (r"[a\h]", 1),
+            (r"[^a]", 1),
+            (r"[[:alpha:]]", 1),
+            (r"[a[b]]", 1),
+            (r"[a-z&&[^aeiou]]", 1),
+            (r"(?i)[\w]", 0),
+            (r"(?mi:[^a])", 0),
+            ("stra\u{DF}e", 1),
+        ] {
+            assert!(icase_doubt(src, opts), "{src}");
+        }
+        for (src, opts) in [
+            (r"[\W_]", 0),
+            (r"master", 1),
+            (r"[a-z]\w+", 1),
+            (r"[\]a]", 1),
+            (r"(?-i)[^a]", 0),
+        ] {
+            assert!(!icase_doubt(src, opts), "{src}");
+        }
+    }
+
+    #[test]
+    fn finds_special_folds_in_text() {
+        assert!(has_special_fold("Stra\u{DF}e"));
+        assert!(has_special_fold("ma\u{FB06}er"));
+        assert!(has_special_fold("\u{212A}elvin"));
+        assert!(has_special_fold("\u{130}"));
+        assert!(!has_special_fold("caf\u{E9} master"));
+    }
 
     #[test]
     fn ascii_classes_like_ruby() {

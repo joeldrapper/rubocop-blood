@@ -394,6 +394,15 @@ pub fn native_autocorrect(cop: &dyn NativeCop) -> bool {
 /// A native cop with its configuration read, shared by the runner's threads.
 pub trait ConfiguredCop: Send + Sync {
     fn investigate(&self, file: &FileContext<'_>) -> Vec<Offense>;
+
+    /// Whether this cop runs in the bridge for a file with this source,
+    /// where its native answer may differ from upstream's (case-insensitive
+    /// patterns on text with special case folds:
+    /// [`crate::config::regex::has_special_fold`]). Not for the
+    /// `VariableForce` cops, which share one force.
+    fn bridges_file(&self, _raw: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Where a cop's port stands, as `COPS.md` reports it.

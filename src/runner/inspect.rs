@@ -1210,7 +1210,7 @@ fn pass(
     let mut native_others: Vec<&str> = vec![];
     let mut bridged: Vec<String> = vec![];
     for &name in &team {
-        if native_tree && plan.native(name).is_some() {
+        if native_tree && plan.native(name).is_some_and(|c| !c.bridges_file(&src.raw)) {
             let correcting = ac.is_some_and(|m| {
                 correct::supports_autocorrect(name)
                     && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
