@@ -47,6 +47,7 @@ mod fname;
 mod lex;
 mod prism_types;
 mod values;
+pub(crate) use values::unescape_string;
 
 use crate::source::{LineIndex, SourceFile};
 use std::borrow::Cow;
