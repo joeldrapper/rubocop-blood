@@ -574,7 +574,14 @@ fn execute_runner(
         pwd: env.cwd.clone(),
         metadata: formatter::JsonMetadata::default(),
         minimum_severity_to_fail: min_fail,
-        cop_autocorrect: None,
+        // `OffenseCountFormatter#cop_information`: a fresh cop on the
+        // default configuration (`correctable?`, `safe_autocorrect?`).
+        cop_autocorrect: Some({
+            let default = Arc::new(ctx.store.default_config().ok());
+            Arc::new(move |cop: &str| {
+                correct::supports_autocorrect(cop).then(|| safe_in((*default).as_ref(), cop))
+            })
+        }),
     };
     let mut fmt = match FormatterSet::from_specs(specs, &fopts, stream.clone()) {
         Ok(f) => f,
@@ -875,7 +882,12 @@ fn formatter_pluralize(n: usize, thing: &str) -> String {
 /// `Runner#mark_as_safe_by_config?` on the default configuration.
 fn default_safe(store: &ConfigStore, cop: &str) -> bool {
     static DEFAULT: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
-    let Some(d) = DEFAULT.get_or_init(|| store.default_config().ok()) else {
+    safe_in(DEFAULT.get_or_init(|| store.default_config().ok()).as_ref(), cop)
+}
+
+/// `Safe` and `SafeAutoCorrect` of `cop` in `config` (default `true`).
+fn safe_in(config: Option<&Config>, cop: &str) -> bool {
+    let Some(d) = config else {
         return true;
     };
     match d.get(cop) {
