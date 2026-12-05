@@ -38,8 +38,8 @@ use ruby_prism::{Node, OrNode, Visit};
 pub const COP_NAME: &str = "Style/MultipleComparison";
 pub const COP: super::Cop = super::Cop {
     native: Some(&MultipleComparison),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (src/default), AllowMethodComparison false, ComparisonsThreshold 3; autocorrect a/A native.",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs: spec corpus, 5 default repos, AllowMethodComparison false, ComparisonsThreshold 1/3, Ruby 2.7/3.4 (signed literals, it/_1), edge files; acdiff -a/-A incl. variants.",
 };
 
 const MSG: &str = "Avoid comparing a variable with multiple items in a conditional, use `Array#include?` instead.";

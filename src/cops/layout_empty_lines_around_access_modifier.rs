@@ -13,8 +13,10 @@
 //!   Macro scope is tracked down the tree with the Parser shape (root,
 //!   `class`/`module`/`sclass` and class constructors set it;
 //!   `begin`/`kwbegin`/blocks/`if` branches pass it on). Modifiers are
-//!   checked where they are statements (and arguments of a class
-//!   constructor); the absurd `class A < private` superclass slot is not.
+//!   checked where they are statements, arguments of a class constructor,
+//!   or the superclass / `class << private` expression slot (Parser children
+//!   of `class`/`sclass`, so in macro scope; their right sibling is the
+//!   body).
 //! * `previous_line_ignoring_comments` reads `processed_source[0..line - 2]`,
 //!   which for line 1 is the whole file (`[0..-1]`).
 //! * `node.parent.children.first != node` compares Parser nodes
@@ -42,8 +44,8 @@ pub const COP_NAME: &str = "Layout/EmptyLinesAroundAccessModifier";
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundAccessModifier),
-    status: super::Status::Ported,
-    notes: "Upstream's stale class/block line state, structural node comparison and `NoMethodError`s reproduced. Not checked natively: a bare modifier used as a superclass or `class << private` expression.",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, real repos (own and default config), EnforcedStyle only_before and Layout/EmptyLinesAroundBlockBody empty_lines / disabled variants, TargetRubyVersion 3.4, ISO-8859-1 and Shift_JIS fixtures (LF and CRLF), difftest -a/-A on repos and specs. Upstream's stale class/block line state, structural node comparison, one-character blank-line removal and `NoMethodError`s reproduced.",
 };
 
 const MSG_AFTER: &str = "Keep a blank line after `%s`.";
@@ -93,6 +95,10 @@ impl super::NativeCop for EmptyLinesAroundAccessModifier {
             only_before,
             block_body_style,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -325,6 +331,30 @@ impl<'a> Checker<'a> {
         Some(s)
     }
 
+    /// The Parser node after a class's superclass or an `sclass`'s
+    /// expression: its body (a statement, a `begin`, a `rescue`/`ensure`).
+    fn class_body_sib(&self, body: Option<Node<'_>>) -> Option<Sib> {
+        let b = body?;
+        if let Some(st) = b.as_statements_node() {
+            return self.body_sib(Some(st));
+        }
+        // Prism's implicit `begin` starts at the `class` keyword; Parser's
+        // `rescue`/`ensure` starts at the first statement, or else at the
+        // `rescue` (then `ensure`) keyword.
+        let start = b.as_begin_node().and_then(|bn| {
+            bn.statements()
+                .and_then(|st| st.body().iter().next())
+                .map(|n| n.location())
+                .or_else(|| bn.rescue_clause().map(|r| r.location()))
+                .or_else(|| bn.ensure_clause().map(|e| e.location()))
+        });
+        let start = start.unwrap_or_else(|| b.location()).start() as usize;
+        Some(Sib {
+            line: self.line1(start),
+            bare: false,
+        })
+    }
+
     fn block_start(&self, line: usize) -> bool {
         self.block_line.is_some_and(|b| line == b + 1)
     }
@@ -498,7 +528,9 @@ impl<'a> Checker<'a> {
             }
         };
         if before {
-            let _ = corrector.insert_before(line_begin, line_begin, "\n");
+            // `insert_before(line, ...)` on the whole-line range, which a
+            // removal of that line swallows (a `ClobberingError` upstream).
+            let _ = corrector.insert_before(line_begin, line_end, "\n");
         }
 
         // `correct_next_line_if_denied_style`: `should_insert_line_after?`
@@ -526,7 +558,7 @@ impl<'a> Checker<'a> {
                 let _ = corrector.remove(b, e);
             }
         } else if !self.next_line_empty(last_line)? {
-            let _ = corrector.insert_after(line_end, line_end, "\n");
+            let _ = corrector.insert_after(line_begin, line_end, "\n");
         }
         Ok(corrector)
     }
@@ -653,6 +685,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         self.class_last_line = Some(self.line1(l.end() as usize));
         self.visit(&node.constant_path());
         if let Some(s) = node.superclass() {
+            // `class A < private`: the superclass slot is in macro scope.
+            if let Some(call) = bare_call(&s) {
+                let right = self.class_body_sib(node.body());
+                let cand = self.candidate(&call, Parent::Other, right);
+                self.check(cand);
+            }
             self.visit(&s);
         }
         if let Some(b) = node.body() {
@@ -675,6 +713,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         let e = node.expression();
         self.class_first_line = Some(self.line1(e.location().start() as usize));
         self.class_last_line = Some(self.line1(l.end() as usize));
+        // `class << private`: the expression slot is in macro scope.
+        if let Some(call) = bare_call(&e) {
+            let right = self.class_body_sib(node.body());
+            let cand = self.candidate(&call, Parent::Other, right);
+            self.check(cand);
+        }
         self.visit(&e);
         if let Some(b) = node.body() {
             self.body(&b, Owner::ClassLike);

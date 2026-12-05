@@ -18,18 +18,28 @@
 //! * `pair` = Prism AssocNode (in hashes, keyword arguments and hash
 //!   patterns); `colon?` = the key is a label (no `=>` operator).
 //! * The `%i`/`%I` parent = an ArrayNode whose `opening_loc` starts so.
+//! * A hash pattern's value-less key (`in {true:}`, `in {"true":}`) is a
+//!   Parser `match_var`, not a `pair` holding a `sym`: Prism gives an
+//!   AssocNode whose value is an ImplicitNode around a
+//!   LocalVariableTargetNode, and its key is skipped. A hash literal's
+//!   shorthand (`{ true: }`) stays a `pair` and is flagged.
 
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{ArrayNode, AssocNode, Node, SymbolNode, Visit};
 
 pub const COP_NAME: &str = "Lint/BooleanSymbol";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BooleanSymbol),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), \
+            adversarial edges (escaped/quoted/%s symbols, labels, %i/%I, \
+            alias/undef, hash-pattern shorthand keys, CRLF, Shift_JIS; \
+            Ruby 2.7/3.3/3.4); no options; autocorrect a/A on \
+            rails/mastodon/discourse and A on the spec corpus",
 };
 
 pub struct BooleanSymbol;
@@ -57,7 +67,7 @@ impl super::NativeCop for BooleanSymbol {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
-            src: &file.source.raw,
+            src: file.source,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -66,7 +76,7 @@ impl super::ConfiguredCop for Cfg {
 }
 
 struct Walker<'s> {
-    src: &'s [u8],
+    src: &'s SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -96,15 +106,16 @@ impl Walker<'_> {
         if label {
             end -= 1;
         }
-        let source = &self.src[begin..end];
+        let mut source = Vec::new();
+        self.src.buffer_bytes(begin, end, &mut source);
         let edits = if pair_key && label {
-            let mut repl = source.to_vec();
+            let mut repl = source;
             repl.extend_from_slice(b" =>");
             // Upstream removes the operator, then replaces the key; the
             // rewriter reports its edits in source order.
             vec![edit(begin, end, repl), edit(end, end + 1, vec![])]
         } else {
-            let repl = source.iter().copied().filter(|&b| b != b':').collect();
+            let repl = source.into_iter().filter(|&b| b != b':').collect();
             vec![edit(begin, end, repl)]
         };
         self.offenses.push(offense(
@@ -139,10 +150,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
 
     fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
         let key: Node<'pr> = node.key();
+        let value = node.value();
+        let match_var = value
+            .as_implicit_node()
+            .is_some_and(|i| i.value().as_local_variable_target_node().is_some());
         match key.as_symbol_node() {
+            Some(_) if match_var => {}
             Some(sym) => self.on_sym(&sym, true),
             None => self.visit(&key),
         }
-        self.visit(&node.value());
+        self.visit(&value);
     }
 }

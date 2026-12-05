@@ -13,6 +13,16 @@
 //! `frozen_string_literals_enabled?` (the leading comment lines' magic
 //! comment, else `AllCops: StringLiteralsFrozenByDefault`). `Rails.cache`
 //! receivers and splat, `*`, `**` or brace-less hash arguments are skipped.
+//! The correction copies the key and body source through
+//! `SourceFile::buffer_bytes`, as Parser's buffer holds them.
+//!
+//! Upstream quirks kept on purpose: whether `- 1` (sign, space, number) is a
+//! literal depends on the parser engine (an `int` under parser_whitequark,
+//! below Ruby 3.3; a `-@` send under Prism), so the same file is flagged at
+//! TargetRubyVersion 2.7 and not at 3.4; `__ENCODING__` counts as a constant
+//! (needs `SafeForConstants`); `Rails&.cache.fetch` and `Rails.cache(x).fetch`
+//! are not skipped, as `rails_cache?` matches only `(send (const _ :Rails)
+//! :cache)`.
 
 use super::style_string_literals::line_chunks;
 use super::util::signed_numeric;
@@ -26,9 +36,12 @@ pub const COP_NAME: &str = "Style/RedundantFetchBlock";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantFetchBlock),
-    notes: "zero diffs: spec corpus (SafeForConstants both ways) and real-world corpus",
+    notes: "zero diffs: spec corpus, src+default repos, SafeForConstants/Safe/\
+            StringLiteralsFrozenByDefault/TargetRubyVersion 3.4 variants, magic-comment, \
+            `- 1` (2.7 vs 3.4) and ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), \
+            difftest -a/-A and specs -A",
 };
 
 pub struct RedundantFetchBlock;
@@ -171,6 +184,19 @@ impl Checker<'_, '_> {
             Some(b) => format!("fetch({key_src}) {{ {b} }}"),
             None => format!("fetch({key_src}) {{}}"),
         };
+        // The correction copies source as Parser's buffer holds it.
+        let slice = |n: &Node<'_>, out: &mut Vec<u8>| {
+            let l = n.location();
+            src.buffer_bytes(l.start() as usize, l.end() as usize, out);
+        };
+        let mut replacement = b"fetch(".to_vec();
+        slice(&key, &mut replacement);
+        replacement.extend_from_slice(b", ");
+        match &body {
+            Some(b) => slice(b, &mut replacement),
+            None => replacement.extend_from_slice(b"nil"),
+        }
+        replacement.push(b')');
         let begin = call.message_loc().expect("fetch selector").start() as usize;
         let end = block.closing_loc().end() as usize;
         let mut o = offense(
@@ -182,7 +208,7 @@ impl Checker<'_, '_> {
             Some(vec![Edit {
                 begin,
                 end,
-                replacement: good.into_bytes(),
+                replacement,
                 replacement_json: None,
             }]),
         );

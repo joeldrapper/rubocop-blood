@@ -28,10 +28,13 @@ pub const COP_NAME: &str = "Style/NegatedUnless";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&NegatedUnless),
-    notes: "zero diffs: spec corpus, real-world corpus, autocorrect -a/-A; \
-            reproduces upstream's NoMethodError on a `()` nested in the condition's parentheses",
+    notes: "verified 0 diffs vs 1.92.3: spec corpus (7 offenses), 5 src + 5 default repos, \
+            EnforcedStyle prefix/postfix (spec corpus, default repos, fixtures), \
+            ISO-8859-1/Shift_JIS LF/CRLF fixtures (-a/-A byte-identical), difftest -a/-A on \
+            rails/mastodon/discourse and -A on the rubocop specs; reproduces upstream's \
+            NoMethodError on a `()` nested in the condition's parentheses",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

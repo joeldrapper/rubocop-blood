@@ -27,8 +27,8 @@ use ruby_prism::{Node, Visit};
 pub const COP_NAME: &str = "Style/MultilineWhenThen";
 pub const COP: super::Cop = super::Cop {
     native: Some(&MultilineWhenThen),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (offenses, -a, -A); endless-range conditions (`when 1.. then`) found anywhere at the condition's end, as `each_node(:range)` does",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs: spec corpus, 5 default repos, Enabled+AutoCorrect variant, -a/-A (specs, rails, mastodon, sinatra, variant), edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., numbered/it blocks, endless ranges) at TargetRubyVersion 2.7 and 3.4",
 };
 
 const MSG: &str = "Do not use `then` for multiline `when` statement.";

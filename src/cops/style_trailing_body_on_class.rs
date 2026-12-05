@@ -29,8 +29,8 @@ pub const COP_NAME: &str = "Style/TrailingBodyOnClass";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&TrailingBodyOnClass),
-    status: super::Status::Ported,
-    notes: "zero diffs (offenses + corrections): spec corpus, corpus src/default, IndentationWidth options and adversarial inputs (sclass, rescue/ensure bodies per engine, CRLF, comments, `;`, empty parens cop error)",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff spec/src/default, difftest native + rubocop specs, -a/-A (corpus + minicorpus, native_autocorrect); Layout/IndentationWidth Width 0/1/2/4 and cop IndentationWidth 3; edge file (sclass, rescue/ensure, heredoc, CRLF, multibyte, &., _1/it, ;) at 2.7, 3.4 and parser_prism",
 };
 
 const MSG: &str = "Place the first line of class body on its own line.";
@@ -57,6 +57,10 @@ impl super::NativeCop for TrailingBodyOnClass {
             width: trailing_body::configured_indentation_width(cop_config, config)?,
             prism: trailing_body::prism_engine(config)?,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

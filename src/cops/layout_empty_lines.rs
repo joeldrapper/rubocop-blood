@@ -14,7 +14,8 @@
 //!   `chomp!` also drops one CR before the LF, from `ProcessedSource#lines`,
 //!   which ends at a `__END__` line at or after the last token's line.
 //!   Indexing past those lines is `nil.empty?` there, a `NoMethodError` that
-//!   aborts the cop; the offenses added before it stay (see [`check`]).
+//!   aborts the cop; the offenses added before it stay, and the error is
+//!   reported as upstream's `Commissioner` reports it (see [`check`]).
 //! * The offense is `source_range(buffer, line, 0)`: the first character of
 //!   the blank line (its LF, which is a CRLF in the raw file, or a lone CR
 //!   that `chomp!` hid), and the correction removes it.
@@ -25,8 +26,8 @@ use crate::tokens::Tokens;
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLines),
-    status: super::Status::Ported,
-    notes: "Upstream raises `NoMethodError` (reported as a cop error on stderr) when a heredoc on the last token's line holds a `__END__` line before blank lines inside an interpolation; native keeps the offenses found before that point but prints no error.",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (23 offenses), 10 repo dirs src/default (264), TargetRubyVersion 2.7, 81 edge-case files (121) (CRLF, `\\r\\r\\n`, BOM, multibyte, binary, heredocs, `=begin`, `__END__`, directives, syntax errors), also under 2.7; no options. Upstream's `NoMethodError` (a heredoc on the last token's line holding `__END__` before blank lines in an interpolation) reproduced as a cop error.",
 };
 
 pub const COP_NAME: &str = "Layout/EmptyLines";
@@ -55,19 +56,31 @@ impl super::NativeCop for EmptyLines {
 
 impl super::ConfiguredCop for EmptyLines {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, file.tokens())
+        let (offenses, raised) = check(file.source, file.tokens());
+        if raised {
+            // `on_new_investigation` has no node: no line or column.
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: None,
+                column: None,
+                class: "NoMethodError".into(),
+                message: "undefined method `empty?' for nil".into(),
+            });
+        }
+        offenses
     }
 }
 
-/// Runs the cop over one file and its tokens.
-pub fn check(src: &SourceFile, tokens: &Tokens<'_>) -> Vec<Offense> {
+/// Runs the cop over one file and its tokens: the offenses, and whether
+/// upstream raises `NoMethodError` after adding them.
+pub fn check(src: &SourceFile, tokens: &Tokens<'_>) -> (Vec<Offense>, bool) {
     let mut offenses = vec![];
     let toks = tokens.as_slice();
     let Some(last) = toks.last() else {
-        return offenses;
+        return (offenses, false);
     };
     if !consecutive_blank_lines_possible(&src.raw) {
-        return offenses;
+        return (offenses, false);
     }
 
     let lines = Lines::new(src, tokens.line(last));
@@ -81,12 +94,12 @@ pub fn check(src: &SourceFile, tokens: &Tokens<'_>) -> Vec<Offense> {
             for line in (prev_line + 1)..cur_line {
                 // `processed_source[line - 2].empty? && processed_source[line - 1].empty?`
                 match lines.empty(line - 2) {
-                    None => return offenses, // upstream: NoMethodError
+                    None => return (offenses, true), // upstream: NoMethodError
                     Some(false) => continue,
                     Some(true) => {}
                 }
                 match lines.empty(line - 1) {
-                    None => return offenses,
+                    None => return (offenses, true),
                     Some(false) => continue,
                     Some(true) => {}
                 }
@@ -111,7 +124,7 @@ pub fn check(src: &SourceFile, tokens: &Tokens<'_>) -> Vec<Offense> {
         }
         prev_line = cur_line;
     }
-    offenses
+    (offenses, false)
 }
 
 /// `buffer.source.include?("\n\n\n")`, with CRLF read as LF.
@@ -174,16 +187,22 @@ mod tests {
 
     /// (1-based line, byte begin, byte end) of each offense.
     fn run(src: &[u8]) -> Vec<(usize, usize, usize)> {
+        run_raised(src).0
+    }
+
+    fn run_raised(src: &[u8]) -> (Vec<(usize, usize, usize)>, bool) {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.to_vec());
         let tokens = Tokens::new(&file);
-        check(&file, &tokens)
+        let (offenses, raised) = check(&file, &tokens);
+        let found = offenses
             .iter()
             .map(|o| {
                 assert_eq!(o.edits.len(), 1);
                 assert_eq!((o.edits[0].begin, o.edits[0].end), (o.begin, o.end));
                 (file.line_index().line_of(o.begin) + 1, o.begin, o.end)
             })
-            .collect()
+            .collect();
+        (found, raised)
     }
 
     #[test]
@@ -221,7 +240,8 @@ mod tests {
         // `ProcessedSource#lines` ends at the heredoc's `__END__` (line 6,
         // after the last token's line), so line 9 is `nil` upstream.
         let src = b"x\n\n\n\nfoo(<<~X)\n__END__\n#{a\n\n\n\n}\nX\n";
-        assert_eq!(run(src), [(3, 3, 4), (4, 4, 5)]);
+        assert_eq!(run_raised(src), (vec![(3, 3, 4), (4, 4, 5)], true));
+        assert!(!run_raised(b"a\n\n\n\nb\n").1);
     }
 
     #[test]

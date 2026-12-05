@@ -18,8 +18,8 @@ use ruby_prism::{Node, SymbolNode, Visit};
 pub const COP_NAME: &str = "Style/SymbolLiteral";
 pub const COP: super::Cop = super::Cop {
     native: Some(&SymbolLiteral),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus and 10 real-world runs (offenses, -a, -A); scratch files (alias/undef, %i, %s, labels, `\"k\":` keys, pattern matching, interpolation, CRLF, Latin-1). No options",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus), fixtures for alias/undef, %i/%s, labels and `\"k\":` keys, pattern matching, dsym, csend, ::Const, heredoc interpolation, disable directive, `it`/`_1` at TargetRubyVersion 2.6/3.4, CRLF, Latin-1 magic encoding, invalid UTF-8, non-ASCII names. No options",
 };
 
 const MSG: &str = "Do not use strings for word-like symbol literals.";

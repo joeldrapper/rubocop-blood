@@ -18,9 +18,9 @@ use ruby_prism::{DefNode, Visit};
 pub const COP_NAME: &str = "Style/ColonMethodDefinition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ColonMethodDefinition),
-    notes: "0 diffs: spec corpus, corpus (own/default config), adversarial -a/-A",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture",
 };
 
 const MSG: &str = "Do not use `::` for defining class methods.";

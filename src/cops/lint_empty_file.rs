@@ -26,9 +26,9 @@ use crate::offense::{Offense, Severity};
 pub const COP_NAME: &str = "Lint/EmptyFile";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyFile),
-    notes: "",
+    notes: "Verified 0 diffs: spec corpus, 5 src + 5 default repos, AllowComments: false on the 5 default repos, 28 edge files (empty, blank, BOM, CRLF, lone CR, NUL, VT/FF, multibyte, NBSP, =begin, __END__ variants, invalid UTF-8) under both AllowComments values. No corrector upstream.",
 };
 
 const MSG: &str = "Empty file detected.";

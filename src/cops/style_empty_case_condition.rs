@@ -37,8 +37,8 @@ const MSG: &str = "Do not use empty `case` condition, instead use an `if` expres
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyCaseCondition),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec+default+src (52), difftest repos, full rubocop spec suite (30), -a/-A repos and mini spec corpus (41); no options; edge files (send/csend/index/op-asgn/masgn parents, match_with_lvasgn, return/break/next/yield/super, nested/root/paren case, then/; joins, heredoc, comments, CRLF, multibyte, iso-8859-1) at 2.7, 3.4 parser_prism and parser_whitequark.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

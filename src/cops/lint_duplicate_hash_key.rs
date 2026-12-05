@@ -33,9 +33,11 @@ pub const COP_NAME: &str = "Lint/DuplicateHashKey";
 const MSG: &str = "Duplicated key in hash literal.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicateHashKey),
-    notes: "0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq",
+    notes: "0 diffs: spec corpus, 10 repos (own/default config), edge cases (empty %q()/heredoc keys, \
+            numerics under 2.7/3.4, consts, __FILE__, kwargs); no options, no autocorrect; \
+            Parser key equality via util::ParserEq",
 };
 
 pub struct DuplicateHashKey;
@@ -66,6 +68,7 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
                 stale_heredoc_hash: whitequark,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },

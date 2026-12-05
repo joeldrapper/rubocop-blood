@@ -53,7 +53,8 @@ use super::util::{is_global_const, offense, send_range};
 use crate::config::value::{Regexp, inspect_str};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
-use crate::source::SourceFile;
+use crate::rstring::State;
+use crate::source::{Quote, SourceFile};
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -204,9 +205,8 @@ struct Name {
     /// the formats matches, as a binary string's byte matches none).
     text: String,
     /// The name as a message shows it: upstream writes a binary name's bytes
-    /// as they are, so this is exact when they are UTF-8 (U+FFFD for any
-    /// other byte, which a Rust string cannot hold).
-    display: String,
+    /// as they are.
+    display: Quote,
     /// The name is a UTF-8 string that is not valid: upstream's first
     /// string operation on it raises.
     invalid: Option<Vec<u8>>,
@@ -217,7 +217,7 @@ struct Name {
 struct Lit {
     value: String,
     /// [`Name::display`].
-    display: String,
+    display: Quote,
     /// The value's bytes when it is not valid UTF-8 (see [`Name::invalid`]).
     invalid: Option<Vec<u8>>,
     str: bool,
@@ -253,22 +253,26 @@ struct Walker<'a, 'pr> {
 
 impl<'pr> Walker<'_, 'pr> {
     fn add(&mut self, message: String, begin: usize, end: usize) {
+        self.add_stated(message, None, begin, end);
+    }
+
+    fn add_stated(&mut self, message: String, state: Option<State>, begin: usize, end: usize) {
         if !self.seen.insert((begin, end)) {
             return;
         }
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            begin,
-            end,
-            None,
-        ));
+        self.offenses.push(
+            offense(COP_NAME, Severity::Convention, message, begin, end, None)
+                .with_message_state(state),
+        );
     }
 
-    fn add_forbidden(&mut self, name: &str, begin: usize, end: usize) {
-        self.add(
-            format!("`{name}` is forbidden, use another method name instead."),
+    fn add_forbidden(&mut self, name: &Quote, begin: usize, end: usize) {
+        self.add_stated(
+            format!(
+                "`{}` is forbidden, use another method name instead.",
+                name.text
+            ),
+            name.state(State::FORMATTED_BINARY),
             begin,
             end,
         );
@@ -333,19 +337,19 @@ impl<'pr> Walker<'_, 'pr> {
                 .collect();
             return Name {
                 text,
-                display: String::from_utf8_lossy(bytes).into_owned(),
+                display: Quote::of_bytes(bytes, true),
                 invalid: None,
             };
         }
         match std::str::from_utf8(bytes) {
             Ok(s) => Name {
                 text: s.to_string(),
-                display: s.to_string(),
+                display: Quote::of_bytes(bytes, false),
                 invalid: None,
             },
             Err(_) => Name {
                 text: String::from_utf8_lossy(bytes).into_owned(),
-                display: String::from_utf8_lossy(bytes).into_owned(),
+                display: Quote::of_bytes(bytes, false),
                 invalid: Some(bytes.to_vec()),
             },
         }

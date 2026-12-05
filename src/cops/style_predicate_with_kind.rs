@@ -26,9 +26,9 @@ pub const COP_NAME: &str = "Style/PredicateWithKind";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&PredicateWithKind),
-    notes: "zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRuby 2.6/2.7/3.3/3.4 + Safe/SafeAutoCorrect variants, -a/-A acdiff (specs, rails/mastodon/sinatra/discourse, variants), edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it)",
 };
 
 pub struct PredicateWithKind;

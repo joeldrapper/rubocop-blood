@@ -31,7 +31,10 @@
 //! * `(int n)` is an `IntegerNode` (`0x2`, `+2`, `-0`), or a
 //!   `SourceLineNode`: Parser reads `__LINE__` as `(int <line>)`, so
 //!   `Dir.entries(x).size == __LINE__` on line 2 is an offense upstream
-//!   too (reproduced, not a bug of the port).
+//!   too (reproduced, not a bug of the port). Under parser_whitequark a
+//!   spaced sign folds into the literal (`+ 2`, `- 0` are `(int 2)`,
+//!   `(int 0)`), where Prism has a `-@`/`+@` CallNode
+//!   (`util::signed_numeric`).
 //!
 //! Sources in the message and the correction are Parser's buffer text
 //! (UTF-8, CRLF-normalised).
@@ -78,14 +81,16 @@ impl super::NativeCop for DirEmpty {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        check(file.source, &file.parse.node(), whitequark)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
+        whitequark,
         offenses: vec![],
     };
     v.visit(root);
@@ -94,6 +99,8 @@ pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
 
 struct Checker<'a> {
     source: &'a SourceFile,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -151,9 +158,19 @@ fn dir_send<'pr>(node: &Node<'pr>, name: &[u8]) -> Option<(Node<'pr>, Node<'pr>)
 impl Checker<'_> {
     /// The value of `(int n)`, as far as the patterns need it (`0` or `2`).
     fn small_int(&self, node: &Node<'_>) -> Option<u32> {
+        let mut negate = false;
+        let folded = node
+            .as_call_node()
+            .filter(|_| self.whitequark)
+            .and_then(|sign| {
+                negate = sign.name().as_slice() == b"-@";
+                util::signed_numeric(&sign)
+            });
+        let node = folded.as_ref().unwrap_or(node);
         if let Some(int) = node.as_integer_node() {
             let value = int.value();
             let (negative, digits) = value.to_u32_digits();
+            let negative = negative != negate;
             let len = digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
             return match &digits[..len] {
                 [] => Some(0),
@@ -243,10 +260,15 @@ mod tests {
 
     /// (offense source, message, corrected source) for each offense.
     fn run(src: &str) -> Vec<(String, String, String)> {
+        run_engine(src, false)
+    }
+
+    /// `run` with spaced signs folded into literals (parser_whitequark) or not.
+    fn run_engine(src: &str, whitequark: bool) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node());
+        let mut offs = check(&file, &result.node(), whitequark);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
@@ -323,5 +345,19 @@ mod tests {
         ] {
             assert!(run(src).is_empty(), "{src}");
         }
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        for src in [
+            "Dir.entries(x).size == + 2",
+            "Dir.children(x).size == - 0",
+            "Dir.children(x).size > + 0",
+        ] {
+            assert_eq!(run_engine(src, true).len(), 1, "{src}");
+            assert!(run_engine(src, false).is_empty(), "{src}");
+        }
+        assert!(run_engine("Dir.entries(x).size == - 2", true).is_empty());
+        assert!(run_engine("Dir.children(x).size == - -0", true).is_empty());
     }
 }

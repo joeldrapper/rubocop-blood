@@ -14,9 +14,12 @@ pub const COP_NAME: &str = "Style/LineEndConcatenation";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&LineEndConcatenation),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A \
+            (repos, mini corpus, edge files: +/<< at line end, heredocs, %-strings, interpolation, \
+            ?c literals, comments, CRLF, Shift_JIS, `\\` continuations); Ruby 2.7/3.4, \
+            parser_whitequark and parser_prism; SafeAutoCorrect true/false",
 };
 
 pub struct LineEndConcatenation;
