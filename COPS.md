@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 18 | 0 | 135 | 241 | 394 |
+| true | 18 | 0 | 134 | 242 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -237,7 +237,7 @@ Default-enabled first, then by cost.
 | Lint/PercentStringArray | true | unsafe | 172 | 0.03% | verified | 0 diffs: spec corpus, corpus (own/default config), edge cases (multi-byte, CRLF, escaped newlines, interpolation); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; no options. The array-literal re-parse uses Prism for every engine |
 | Lint/ElseLayout | true | safe | 167 | 0.03% | verified | a non-integer or negative `IndentationWidth`/`Width` goes to the bridge |
 | Style/NestedModifier | true | safe | 166 | 0.03% | verified | no options; zero diffs: spec corpus, real-world corpus (default and own configs), autocorrect -a/-A (repos and rubocop spec suite); setter operands (`a.b = 1` -> `(a.b=(1))`) and the `defined? a && b` correction reproduced |
-| Style/NegatedUnless | true | safe | 164 | 0.03% | ported | zero diffs: spec corpus, real-world corpus, autocorrect -a/-A; reproduces upstream's NoMethodError on a `()` nested in the condition's parentheses |
+| Style/NegatedUnless | true | safe | 164 | 0.03% | verified | verified 0 diffs vs 1.92.3: spec corpus (7 offenses), 5 src + 5 default repos, EnforcedStyle prefix/postfix (spec corpus, default repos, fixtures), ISO-8859-1/Shift_JIS LF/CRLF fixtures (-a/-A byte-identical), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop specs; reproduces upstream's NoMethodError on a `()` nested in the condition's parentheses |
 | Lint/DeprecatedOpenSSLConstant | true | safe | 162 | 0.03% | ported | upstream NoMethodErrors reproduced as cop errors; Rust Unicode case mapping |
 | Style/CaseLikeIf | true | unsafe | 162 | 0.03% | ported | 0 diffs: spec corpus, 10 real-world runs, MinBranchesCount 1/2/4/5 on default repos, edge cases (Ruby 2.7, 3.4, 3.3 parser_whitequark), difftest -a/-A on rails/mastodon/discourse; spec-corpus -A difftest and cargo test not yet run |
 | Style/ParallelAssignment | true | safe | 155 | 0.03% | verified | zero diffs: spec corpus, 5 repos (default + src), IndentationWidth variants (Layout/IndentationWidth Width, cop IndentationWidth), TargetRubyVersion 2.6, adversarial set at Ruby 2.6/2.7/3.4; autocorrect -a/-A on rails, mastodon, discourse and the spec corpus; ISO-8859-1/Shift_JIS fixtures (LF, CRLF) and %i/%I control/C1/U+200B/U+FEFF elements, -a/-A byte-identical under US-ASCII and UTF-8 locales; Symbol#inspect swept over every scalar value |
