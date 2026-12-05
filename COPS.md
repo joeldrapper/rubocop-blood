@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 190 | 138 | 394 |
-| pending | 119 | 0 | 27 | 17 | 163 |
+| pending | 118 | 0 | 28 | 17 | 163 |
 | false | 31 | 0 | 14 | 11 | 56 |
 
 ## All cops
@@ -708,7 +708,7 @@ Default-enabled first, then by cost.
 | Style/RedundantFilterChain | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantFormat | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantHeredocDelimiterQuotes | pending | safe | 0 | 0.00% | bridge |  |
-| Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world runs, scratch configs (AllowComments true/false/nil, -a/-A, CRLF, Latin-1, Shift_JIS); native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count) |
 | Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | bridge |  |
