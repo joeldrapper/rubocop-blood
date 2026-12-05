@@ -40,8 +40,8 @@ pub const COP_NAME: &str = "Style/ZeroLengthPredicate";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&ZeroLengthPredicate),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "no options but Safe/SafeAutoCorrect; 0 diffs on main 2026-12-05: copdiff spec corpus + default/src (713), difftest repos and rubocop spec suite, -a/-A on repos and mini corpus, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect true, edge file (`&.`, `__LINE__`, `- 0`, block-pass/literal blocks, File/Tempfile/StringIO exceptions, heredoc, CRLF, multibyte, numblock/itblock); reproduces the `x.length&.==(0)` -> `!x.empty?` bug",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
