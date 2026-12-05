@@ -49,8 +49,9 @@
 //! An `it` block is an `itblock` with `(lvar :it)` under Prism's
 //! translation for Ruby 3.4+ (`it_blocks`), else the `block` with `(args)`
 //! and `(send nil :it)` that parser_whitequark and the Parser33 translation
-//! build (equal to `proc { it() }` there). `_1` is a `numblock` whatever
-//! the target version.
+//! build (equal to `proc { it() }` there). Likewise `_1` makes a
+//! `numblock` from Ruby 2.7 (`numblock`), and below a `block` with `(args)`
+//! whose `_1` is a method call.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -86,6 +87,20 @@ pub struct ParserEq<'a> {
     /// source text instead. (This misses `"\u00e9" == "é"`-style equalities
     /// in such files.)
     pub transcoded: bool,
+    /// A block reading `_1` is a `numblock` (Ruby 2.7 on); else it is a
+    /// `block` with empty `(args)` and its `_1` a method call.
+    pub numblock: bool,
+}
+
+/// Parser's view of a block's parameters: its type and `arguments`.
+#[derive(PartialEq)]
+pub enum BlockParams {
+    /// A `block`'s `args` node, serialized.
+    Args(Vec<u8>),
+    /// A `numblock` with its highest numbered parameter.
+    Num(u8),
+    /// An `itblock` (see `it_blocks`).
+    It,
 }
 
 /// Whether upstream builds `itblock`s for `config`: [`Config::it_block`]
@@ -107,6 +122,7 @@ pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
         it_blocks: false,
         stale_heredoc_hash: false,
         transcoded: false,
+        numblock: true,
     }
     .equal(a, b)
 }
@@ -121,6 +137,7 @@ pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
         it_blocks: false,
         stale_heredoc_hash: false,
         transcoded: false,
+        numblock: true,
     }
     .sexp(node)
 }
@@ -191,8 +208,14 @@ impl ParserEq<'_> {
 
     fn sx(&self, node: &Node<'_>, out: &mut Vec<u8>) {
         if let Some(n) = node.as_local_variable_read_node() {
-            open(out, b"lvar");
-            bytes(out, n.name().as_slice());
+            let name = n.name().as_slice();
+            // Before numbered parameters, `_1` is a method call.
+            if !self.numblock && matches!(name, [b'_', b'1'..=b'9']) {
+                open(out, b"send nil");
+            } else {
+                open(out, b"lvar");
+            }
+            bytes(out, name);
         } else if let Some(n) = node.as_instance_variable_read_node() {
             open(out, b"ivar");
             bytes(out, n.name().as_slice());
@@ -774,39 +797,88 @@ impl ParserEq<'_> {
         body: Option<Node<'_>>,
         out: &mut Vec<u8>,
     ) -> bool {
-        let mut buf = vec![];
-        match &params {
-            Some(p) if p.as_it_parameters_node().is_some() => {
-                // `(itblock call :it body)`, or `(block call (args) body)`
-                // below 3.4 (see `it_blocks`).
-                if self.it_blocks {
-                    open(&mut buf, b"itblock ");
-                    buf.extend_from_slice(&head);
-                    bytes(&mut buf, b"it");
-                } else {
-                    open(&mut buf, b"block ");
-                    buf.extend_from_slice(&head);
-                    buf.extend_from_slice(b" (args)");
-                }
+        let Some(params) = self.try_block_params(params.as_ref()) else {
+            return false;
+        };
+        match params {
+            // `(itblock call :it body)`.
+            BlockParams::It => {
+                open(out, b"itblock ");
+                out.extend_from_slice(&head);
+                bytes(out, b"it");
             }
-            Some(p) if p.as_numbered_parameters_node().is_some() => {
-                let max = p.as_numbered_parameters_node().unwrap().maximum();
-                open(&mut buf, b"numblock ");
-                buf.extend_from_slice(&head);
-                bytes(&mut buf, max.to_string().as_bytes());
+            BlockParams::Num(max) => {
+                open(out, b"numblock ");
+                out.extend_from_slice(&head);
+                bytes(out, max.to_string().as_bytes());
             }
-            _ => {
-                open(&mut buf, b"block ");
-                buf.extend_from_slice(&head);
-                if !self.block_args(params.as_ref(), &mut buf) {
-                    return false;
-                }
+            BlockParams::Args(args) => {
+                open(out, b"block ");
+                out.extend_from_slice(&head);
+                out.extend_from_slice(&args);
             }
         }
-        self.body_node(&mut buf, body);
-        buf.push(b')');
-        out.extend_from_slice(&buf);
+        self.body_node(out, body);
+        out.push(b')');
         true
+    }
+
+    /// Parser's type and `arguments` of a block (or lambda) with these
+    /// Prism parameters. A shape not reproduced gives `Args` of its source
+    /// text.
+    pub fn block_params(&self, params: Option<Node<'_>>) -> BlockParams {
+        self.try_block_params(params.as_ref()).unwrap_or_else(|| {
+            let mut out = b"(args?".to_vec();
+            bytes(&mut out, params.map_or(&[][..], |p| p.location().as_slice()));
+            out.push(b')');
+            BlockParams::Args(out)
+        })
+    }
+
+    fn try_block_params(&self, params: Option<&Node<'_>>) -> Option<BlockParams> {
+        // An `it` block below 3.4 and a `_1` block below 2.7 are `block`s
+        // with empty `(args)`.
+        let empty = || BlockParams::Args(b" (args)".to_vec());
+        if let Some(p) = params {
+            if p.as_it_parameters_node().is_some() {
+                return Some(if self.it_blocks {
+                    BlockParams::It
+                } else {
+                    empty()
+                });
+            }
+            if let Some(num) = p.as_numbered_parameters_node() {
+                return Some(if self.numblock {
+                    BlockParams::Num(num.maximum())
+                } else {
+                    empty()
+                });
+            }
+        }
+        let mut out = vec![];
+        self.block_args(params, &mut out)
+            .then_some(BlockParams::Args(out))
+    }
+
+    /// A Parser body (`nil`, one statement, or a `begin` of several) of a
+    /// block, branch or clause.
+    pub fn body_sexp(&self, body: Option<Node<'_>>) -> Vec<u8> {
+        let mut out = vec![];
+        self.body_node(&mut out, body);
+        out.remove(0);
+        out
+    }
+
+    /// A Parser assignment target (`for` variable, multiple assignment,
+    /// `rescue => x`): `(lvasgn :a)`, `(mlhs ...)`, ...; Prism kind and text
+    /// (`generic`) for a shape not reproduced.
+    pub fn target_sexp(&self, n: &Node<'_>) -> Vec<u8> {
+        let mut out = vec![];
+        if !self.target(n, &mut out) {
+            out.clear();
+            self.generic(n, &mut out);
+        }
+        out
     }
 
     /// ` (args ...)` for a block's or lambda's parameters; false for a shape
@@ -2081,6 +2153,7 @@ mod tests {
             it_blocks,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let same = eq.sexp(&stmts[0]) == eq.sexp(&stmts[1]);
         if !it_blocks {
@@ -2515,6 +2588,7 @@ mod tests {
                         it_blocks: false,
                         stale_heredoc_hash: false,
                         transcoded: false,
+                        numblock: true,
                     };
                     assert_eq!(
                         eq.sexp(&body[0]) == eq.sexp(&body[1]),
@@ -2596,6 +2670,7 @@ mod tests {
                 it_blocks: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
+                numblock: true,
             };
             String::from_utf8(eq.sexp(&node)).unwrap()
         };
@@ -2677,6 +2752,43 @@ mod tests {
                 // `generic` writes a Prism kind (`Discriminant(..)`).
                 assert!(!text.contains("Discriminant"), "{k}: {text}");
             });
+        }
+    }
+
+    /// `same` with the given `numblock`/`it_blocks`.
+    fn same_at(a: &str, b: &str, numblock: bool, it_blocks: bool) -> bool {
+        let src = format!("{a}\n{b}\n");
+        let mut result = false;
+        statements(&src, |body| {
+            let eq = super::ParserEq {
+                src: src.as_bytes(),
+                file_path: None,
+                fold_signed_numeric: false,
+                legacy_static_regexp: false,
+                it_blocks,
+                stale_heredoc_hash: false,
+                transcoded: false,
+                numblock,
+            };
+            result = eq.sexp(&body[0]) == eq.sexp(&body[1]);
+        });
+        result
+    }
+
+    /// Upstream under Ruby 2.6 (both off), 3.3 (`it_blocks` off) and 3.4.
+    #[test]
+    fn numbered_and_it_blocks_follow_the_target() {
+        let pairs = [
+            // (a, b, 2.6, 3.3, 3.4)
+            ("foo { _1 }", "foo { _1() }", true, false, false),
+            ("-> { _1 }", "lambda { _1() }", true, false, false),
+            ("foo { it }", "foo { it() }", true, true, false),
+            ("foo { _2 }", "foo { _1 }", false, false, false),
+        ];
+        for (a, b, v26, v33, v34) in pairs {
+            assert_eq!(same_at(a, b, false, false), v26, "2.6: {a} == {b}");
+            assert_eq!(same_at(a, b, true, false), v33, "3.3: {a} == {b}");
+            assert_eq!(same_at(a, b, true, true), v34, "3.4: {a} == {b}");
         }
     }
 }

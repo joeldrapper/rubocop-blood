@@ -83,6 +83,7 @@ impl super::ConfiguredCop for Configured {
             it_blocks: crate::cops::util::parser_it_blocks(file.config),
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         let mut offenses = check(file.source, &file.parse.node(), &eq, whitequark);
         for o in &mut offenses {
@@ -286,6 +287,7 @@ mod tests {
             it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let mut offs: Vec<_> = check(&source, &result.node(), &eq, true)
             .into_iter()
