@@ -266,7 +266,7 @@ impl<'s> Checker<'s> {
                     .map(|(_, node)| range(node))
                     .collect();
                 rewrites.push(Rewrite {
-                    node: range(&m.call.as_node()),
+                    node: super::util::send_range(&m.call),
                     writer: is_writer(&m.call),
                     bisected: bisection,
                     rest,
