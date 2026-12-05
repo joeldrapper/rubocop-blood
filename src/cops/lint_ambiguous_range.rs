@@ -67,6 +67,10 @@ impl super::NativeCop for AmbiguousRange {
                 .is_some_and(Value::truthy),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {
