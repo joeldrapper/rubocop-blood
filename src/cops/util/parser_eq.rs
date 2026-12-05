@@ -1796,6 +1796,7 @@ mod tests {
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
                 stale_heredoc_hash: false,
+                it_blocks: false,
                 transcoded: false,
             };
             String::from_utf8(eq.sexp(&node)).unwrap()
