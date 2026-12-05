@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 58 | 0 | 188 | 148 | 394 |
-| pending | 100 | 0 | 34 | 29 | 163 |
-| false | 24 | 0 | 15 | 17 | 56 |
+| pending | 99 | 0 | 35 | 29 | 163 |
+| false | 22 | 0 | 17 | 17 | 56 |
 
 ## All cops
 
@@ -673,7 +673,7 @@ Default-enabled first, then by cost.
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, 
             flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's 
             tokenization of `\A literal \z` reproduced |
-| Style/FetchEnvVar | pending | safe | 0 | 0.00% | bridge |  |
+| Style/FetchEnvVar | pending | safe | 0 | 0.00% | ported |  |
 | Style/FileEmpty | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/FileNull | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/FileOpen | pending |  | 0 | 0.00% | bridge |  |
@@ -812,7 +812,7 @@ Default-enabled first, then by cost.
 | Style/HashLookupMethod | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/ImplicitRuntimeError | false |  | 0 | 0.00% | bridge |  |
 | Style/InlineComment | false |  | 0 | 0.00% | ported |  |
-| Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
 | Style/IpAddresses | false |  | 0 | 0.00% | bridge |  |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
 | Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | bridge |  |
@@ -827,7 +827,7 @@ Default-enabled first, then by cost.
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | bridge |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
-| Style/StringMethods | false | safe | 0 | 0.00% | bridge |  |
+| Style/StringMethods | false | safe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, 9 real-world runs, rubocop spec suite (16), scratch configs (overrides, operators, index/op-asgn/masgn sends, static-regexp `=~` and `it` per target Ruby/ParserEngine); `a.()` with `call` configured raises upstream: same cop error |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run) |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/UnlessLogicalOperators | false |  | 0 | 0.00% | bridge |  |
