@@ -26,7 +26,7 @@
 //!   Parser children can be a `send`; for the rest it is taken as holding no
 //!   `ENV[]` lookup.
 
-use super::util::{literal_block, parser_args, send_range, ParserEq};
+use super::util::{ParserEq, literal_block, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
@@ -35,8 +35,8 @@ pub const COP_NAME: &str = "Style/FetchEnvVar";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&FetchEnvVar),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03), 5 repos src/default, rubocop spec suite; DefaultToNil true/false, AllowedVariables (ASCII, non-ASCII), TargetRubyVersion 2.7/3.2/3.3/3.4 and ParserEngine parser_prism on the default repos; edge cases (||/&&/op-assign, flags in if/unless/ternary/guards, =~ and match_with_lvasgn, &., numblock/itblock, block pass, heredoc keys, CRLF, ISO-8859-1/Shift_JIS keys with \\x and \\u escapes, binary files under parser_whitequark and parser_prism); a non-array AllowedVariables goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -254,6 +254,15 @@ impl<'pr> Walker<'_, '_, 'pr> {
     /// `allowed_var?`: a `str` key listed in `AllowedVariables`.
     fn allowed_var(&self, key: &Node<'_>) -> bool {
         let s = self.sexp(key);
+        if self.eq.transcoded
+            && (s.starts_with(b"(str ") || s.starts_with(b"(str?raw"))
+            && let Some(n) = key.as_string_node()
+            && !(n.content_loc().as_slice().is_ascii() && n.unescaped().is_ascii())
+        {
+            return self
+                .transcoded_value(&n)
+                .is_some_and(|value| self.cfg.allowed.iter().any(|a| *a == value));
+        }
         let Some(rest) = s.strip_prefix(b"(str ") else {
             return false;
         };
@@ -272,7 +281,43 @@ impl<'pr> Walker<'_, '_, 'pr> {
             return false;
         }
         let value = &value[..len];
+        // A non-ASCII binary (ASCII-8BIT) string never equals a UTF-8 one.
+        // Parser (not Prism's translation) gives a literal with a non-ASCII
+        // `\u` escape (Prism's `forced_utf8`) a UTF-8 value even there.
+        if !value.is_ascii()
+            && self.file.source.encoding().is_binary()
+            && !(self.file.config.parser_engine() == "parser_whitequark"
+                && key
+                    .as_string_node()
+                    .is_some_and(|n| n.is_forced_utf8_encoding()))
+        {
+            return false;
+        }
         self.cfg.allowed.iter().any(|a| a == value)
+    }
+
+    /// A non-ASCII string literal's `value` in a file Parser transcodes to
+    /// UTF-8: literal characters are re-encoded, escaped bytes (`"\xE9"`)
+    /// are kept as they are. Reparsing the literal's UTF-8 source (CRLF as
+    /// LF, as Parser's buffer holds it) gives exactly that.
+    fn transcoded_value(&self, n: &ruby_prism::StringNode<'_>) -> Option<Vec<u8>> {
+        let src = &self.file.source;
+        let content = n.content_loc();
+        let opening = n.opening_loc();
+        let end = n.closing_loc().map_or(content.end(), |l| l.end()) as usize;
+        let text = match opening {
+            Some(o) if o.as_slice().starts_with(b"<<") => format!(
+                "{}\n{}",
+                src.text(o.start() as usize, o.end() as usize),
+                src.text(content.start() as usize, end)
+            ),
+            Some(o) => src.text(o.start() as usize, end).into_owned(),
+            None => src.text(content.start() as usize, end).into_owned(),
+        };
+        let parse = ruby_prism::parse(text.as_bytes());
+        let program = parse.node().as_program_node()?;
+        let stmt = program.statements().body().iter().next()?;
+        Some(stmt.as_string_node()?.unescaped().to_vec())
     }
 
     fn allowable_use(&self, call: &CallNode<'pr>, node: &[u8], children: &[Vec<u8>; 2]) -> bool {
