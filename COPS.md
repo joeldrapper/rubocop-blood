@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 190 | 138 | 394 |
-| pending | 120 | 0 | 26 | 17 | 163 |
+| pending | 119 | 0 | 27 | 17 | 163 |
 | false | 31 | 0 | 14 | 11 | 56 |
 
 ## All cops
@@ -547,7 +547,7 @@ Default-enabled first, then by cost.
 | Gemspec/DevelopmentDependencies | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures for all styles and AllowedGems shapes |
 | Gemspec/RequireMFA | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives |
 | Layout/EmptyLinesAfterModuleInclusion | pending | safe | 0 | 0.00% | bridge |  |
-| Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | bridge |  |
+| Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | ported | Checks the juxtaposed-literal `dstr`s (Prism `InterpolatedStringNode` parts as Parser's children). Keeps upstream's CRLF position drift and its `NoMethodError` when the other line does not match. |
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) and numbered-param shapes on Ruby 2.7/3.0/3.1/3.3/3.4 |
