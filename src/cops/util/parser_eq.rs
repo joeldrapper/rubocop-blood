@@ -8,7 +8,8 @@
 //! `it` parameters, `rescue` bodies and destructuring with a splat; `if`,
 //! `unless`, ternaries and modifiers are `(if cond then else)`; `a:` shorthand
 //! values are their variable or call; `yield`/`return`/`break`/`next`/
-//! `super`/`zsuper` and a plain `begin ... end` (`kwbegin`) are structural, `&blk` is a Parser argument, parentheses are `begin`, a
+//! `super`/`zsuper` and a plain `begin ... end` (`kwbegin`) are structural; infix
+//! `=~` on a static regexp is `match_with_lvasgn`, `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
@@ -260,6 +261,13 @@ impl ParserEq<'_> {
                     open(out, b"block?");
                     bytes(out, node.location().as_slice());
                 }
+            } else if self.match_with_lvasgn(&n) {
+                // Parser's `match_op`: infix `=~` on a static regexp.
+                open(out, b"match_with_lvasgn");
+                self.opt(out, n.receiver());
+                for a in parser_args(n.arguments(), n.block()) {
+                    self.opt(out, Some(a));
+                }
             } else {
                 self.call(&n, out);
             }
@@ -284,6 +292,9 @@ impl ParserEq<'_> {
                 Some(e) => self.stmts(out, e.statements()),
             }
             self.stmts(out, n.statements());
+        } else if let Some(n) = node.as_match_write_node() {
+            // `/(?<a>x)/ =~ y`: the call (`match_with_lvasgn`).
+            return self.sx(&n.call().as_node(), out);
         } else if let Some(n) = node.as_implicit_node() {
             // `{a:}` / `foo(a:)`: the value is the variable read or call.
             return self.sx(&n.value(), out);
@@ -579,6 +590,34 @@ impl ParserEq<'_> {
             true
         } else {
             false
+        }
+    }
+
+    /// Parser's `static_regexp_node` receiver of an infix `=~`, which makes
+    /// it a `match_with_lvasgn`. An interpolation of plain strings counts
+    /// only for the Parser gem below 3.3; `fold_signed_numeric` (set under
+    /// parser_whitequark) stands in for that.
+    fn match_with_lvasgn(&self, call: &ruby_prism::CallNode<'_>) -> bool {
+        if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
+            return false;
+        }
+        match call.receiver() {
+            Some(r) if r.as_regular_expression_node().is_some() => true,
+            Some(r) => {
+                self.fold_signed_numeric
+                    && r.as_interpolated_regular_expression_node()
+                        .is_some_and(|re| {
+                            re.parts().iter().all(|p| {
+                                p.as_string_node().is_some()
+                                    || p.as_embedded_statements_node().is_some_and(|e| {
+                                        e.statements().is_none_or(|s| {
+                                            s.body().iter().all(|b| b.as_string_node().is_some())
+                                        })
+                                    })
+                            })
+                        })
+            }
+            None => false,
         }
     }
 
