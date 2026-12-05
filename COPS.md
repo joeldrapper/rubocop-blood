@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 53 | 0 | 188 | 153 | 394 |
-| pending | 90 | 0 | 42 | 31 | 163 |
+| pending | 89 | 0 | 43 | 31 | 163 |
 | false | 21 | 0 | 18 | 17 | 56 |
 
 ## All cops
@@ -780,7 +780,7 @@ Default-enabled first, then by cost.
 | Style/StringChars | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus, -a/-A. No options. |
 | Style/SuperArguments | pending | safe | 0 | 0.00% | bridge |  |
 | Style/SuperWithArgsParentheses | pending | safe | 0 | 0.00% | ported |  |
-| Style/SwapValues | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/SwapValues | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/TallyMethod | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/TimeNow | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS) |
 | Style/YAMLFileRead | pending | safe | 0 | 0.00% | bridge |  |
