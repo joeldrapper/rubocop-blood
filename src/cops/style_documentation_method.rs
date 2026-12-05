@@ -126,7 +126,14 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let comments = crate::directives::comments(file.parse);
         let lines = file.source.line_index();
-        check(&file.source.raw, &file.parse.node(), &comments, lines, self)
+        check(
+            &file.source.raw,
+            &file.parse.node(),
+            &comments,
+            lines,
+            self,
+            Some(file.source),
+        )
     }
 }
 
@@ -1592,6 +1599,8 @@ struct Ctx<'a, 'pr, 's> {
     assoc: &'a [Vec<usize>],
     lines: &'a crate::source::LineIndex,
     cop: &'a Configured,
+    /// The file, to read names as Parser's UTF-8 buffer holds them.
+    source: Option<&'a crate::source::SourceFile>,
 }
 
 /// Whether the file has a method definition at all, and how deep it nests.
@@ -1632,6 +1641,7 @@ pub fn check(
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
+    source: Option<&crate::source::SourceFile>,
 ) -> Vec<Offense> {
     let mut scan = Scan::default();
     scan.visit(root);
@@ -1645,7 +1655,7 @@ pub fn check(
                 .stack_size(DEEP_STACK)
                 .spawn_scoped(s, || {
                     let parse = ruby_prism::parse(src);
-                    run(src, &parse.node(), comments, lines, cop)
+                    run(src, &parse.node(), comments, lines, cop, source)
                 })
                 .ok()
                 .map(|h| h.join())
@@ -1656,7 +1666,7 @@ pub fn check(
             None => {}
         }
     }
-    run(src, root, comments, lines, cop)
+    run(src, root, comments, lines, cop, source)
 }
 
 fn run(
@@ -1665,6 +1675,7 @@ fn run(
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
+    source: Option<&crate::source::SourceFile>,
 ) -> Vec<Offense> {
     let tree = Builder::build(root, cop.settings.whitequark);
     let infos: Vec<CommentInfo<'_>> = comments
@@ -1682,6 +1693,7 @@ fn run(
         assoc: &assoc,
         lines,
         cop,
+        source,
     };
     let mut out: Vec<Offense> = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -1718,13 +1730,19 @@ impl Ctx<'_, '_, '_> {
     /// `on_def`: the node to report, if any.
     fn on_def(&self, n: usize) -> Option<usize> {
         let name = self.node(n).name;
+        // `AllowedMethods` holds UTF-8 strings; Parser's names come from its
+        // buffer, transcoded from the source encoding.
+        let decoded = match self.source {
+            Some(src) => src.decode_bytes(name),
+            None => String::from_utf8_lossy(name),
+        };
         if name == b"initialize"
             || self
                 .cop
                 .settings
                 .allowed_methods
                 .iter()
-                .any(|m| m.as_bytes() == name)
+                .any(|m| *m == decoded)
         {
             return None;
         }
@@ -1890,7 +1908,7 @@ mod tests {
         let comments = crate::directives::comments(&parse);
         let lines = crate::source::LineIndex::new(src);
         let cop = Configured::new(settings);
-        let mut v: Vec<(usize, usize)> = check(src, &parse.node(), &comments, &lines, &cop)
+        let mut v: Vec<(usize, usize)> = check(src, &parse.node(), &comments, &lines, &cop, None)
             .iter()
             .map(|o| (o.begin, o.end))
             .collect();
