@@ -11,12 +11,6 @@
 //!   `ParserEngine`, so the token types upstream sees (`tIDENTIFIER` for a
 //!   `def foo?` name under the Parser gem's lexer, `tFID`/`tLABEL` tokens that
 //!   are never checked, ...) come out the same.
-//! * One gap of the native stream is closed here: the Parser gem's lexer
-//!   (`parser_whitequark`, the default below target Ruby 3.3) only starts a
-//!   constant with an ASCII capital, so `Été`, `x.Ça` and `Été::Foo`'s
-//!   `Été` are `tIDENTIFIER` there, while Prism (and so the native stream)
-//!   lexes them as constants. Such a `tCONSTANT` is checked as a
-//!   `tIDENTIFIER` (identifier message, whatever `AsciiConstants` says).
 //! * The token's text lives in the buffer's source (UTF-8, LF line endings),
 //!   while offsets are bytes of `SourceFile::raw`. When the raw bytes of the
 //!   token are its text (UTF-8 or binary files) the run's byte offsets are
@@ -45,8 +39,6 @@ pub struct AsciiIdentifiers;
 
 pub struct Cfg {
     ascii_constants: bool,
-    /// `parser_whitequark`: the Parser gem's lexer.
-    whitequark: bool,
 }
 
 impl super::NativeCop for AsciiIdentifiers {
@@ -57,11 +49,10 @@ impl super::NativeCop for AsciiIdentifiers {
     fn configure(
         &self,
         cop_config: &CopConfig,
-        config: &Config,
+        _config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
             ascii_constants: cop_config.get("AsciiConstants").is_some_and(|v| v.truthy()),
-            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -78,10 +69,8 @@ impl super::ConfiguredCop for Cfg {
             if text.is_ascii() {
                 continue;
             }
-            let identifier = t.kind == Kind::tIDENTIFIER
-                || (self.whitequark && text.first().is_some_and(|&b| b >= 0x80));
             // `should_check?`
-            let message = if identifier {
+            let message = if t.kind == Kind::tIDENTIFIER {
                 IDENTIFIER_MSG
             } else if self.ascii_constants {
                 CONSTANT_MSG

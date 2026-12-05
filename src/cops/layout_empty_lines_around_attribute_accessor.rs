@@ -1,6 +1,650 @@
-//! `Layout/EmptyLinesAroundAttributeAccessor`: not native yet, so it runs in the Ruby bridge.
+//! `Layout/EmptyLinesAroundAttributeAccessor` (rubocop 1.92.3).
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream's `on_send` for `attribute_accessor?` sends (`attr_reader`,
+//! `attr_writer`, `attr_accessor`, `attr` with no receiver and at least one
+//! Parser argument, a `&blk` included). The Parser `send` ends before a
+//! literal block. The next line (`processed_source[last_line]`, lines cut
+//! at `__END__`) must be blank (`String#blank?`: empty or only `\0`, `\t`,
+//! `\n`, `\v`, `\f`, `\r`, space), or an enable directive followed by a
+//! blank line; otherwise the send's Parser `right_sibling` decides.
+//!
+//! `right_sibling` is reconstructed from Prism for the parents a Parser
+//! `send` can have siblings in: `begin` (two or more statements), a body
+//! with `rescue` (the `resbody`) or only `ensure` (the ensure body), call,
+//! `super`, `yield`, `return`/`next`/`break` arguments (a `&blk` last),
+//! array elements, pair key, `and`/`or`, ranges, `while`/`until`/`for`
+//! headers, `case` subjects and `when` conditions, `rescue` modifiers and
+//! exception lists, `=>`/`in` match values, a superclass and an `sclass`
+//! subject.
+//! Everywhere else the send is its parent's last child, or its sibling is
+//! not a node (a receiver's method name, a numblock's `1`, an itblock's
+//! `:it`), so there is no offense.
+//!
+//! Upstream's quirks are kept:
+//! - a send with a literal block has the block's `args` as its sibling;
+//!   without `|...|` that node has no location and `node.first_line` raises
+//!   `NoMethodError` (as does `it`/`_1` below the Ruby versions that make
+//!   them `itblock`/`numblock`);
+//! - a lone top-level statement has no parent: `node.parent.if_type?`
+//!   raises `NoMethodError`;
+//! - any sibling on another line counts, so a `rescue` right after a lone
+//!   body statement, the next argument of a multi-line call or a `when`
+//!   after `case attr_reader :x` is an offense;
+//! - `comment_at_line` takes any comment starting on the line (a trailing
+//!   one too) and an `=begin` block holding a directive.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::FileContext;
+use super::mixins::allowed_methods::AllowedMethods;
+use super::util::{has_parser_args, line_end_of, send_range};
+use crate::config::{Config, CopConfig, Value};
+use crate::corrector::Corrector;
+use crate::directives::{Comment, DirectiveComment};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{CallNode, Node, StatementsNode, Visit};
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+#[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
+pub const COP: super::Cop = super::Cop {
+    native: Some(&EmptyLinesAroundAttributeAccessor),
+    status: super::Status::Verified,
+    notes: "Parser `right_sibling` rebuilt from Prism; upstream's `NoMethodError`s (lone \
+            top-level accessor, block without `|...|`) reproduced. 0 diffs: spec corpus, 10 \
+            repo dirs, AllowAliasSyntax/AllowedMethods variants, edge files, autocorrect a/A.",
+    ..super::Cop::BRIDGE
+};
+
+pub const COP_NAME: &str = "Layout/EmptyLinesAroundAttributeAccessor";
+const MSG: &str = "Add an empty line after attribute accessor.";
+const ACCESSORS: &[&[u8]] = &[b"attr_reader", b"attr_writer", b"attr_accessor", b"attr"];
+
+/// The native-cop hook.
+pub struct EmptyLinesAroundAttributeAccessor;
+
+pub struct Cfg {
+    allow_alias_syntax: bool,
+    allowed: AllowedMethods,
+    /// Parser emits `numblock` (target Ruby 2.7+) and `itblock` (3.4+).
+    numblock: bool,
+    itblock: bool,
+}
+
+impl super::NativeCop for EmptyLinesAroundAttributeAccessor {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        cop_config: &CopConfig,
+        config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let ruby = config.target_ruby_version();
+        Ok(Box::new(Cfg {
+            allow_alias_syntax: cop_config.get("AllowAliasSyntax").is_none_or(Value::truthy),
+            allowed: AllowedMethods::from_config(cop_config)?,
+            numblock: ruby >= 2.7,
+            itblock: ruby >= 3.4,
+        }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &FileContext<'_>) -> Vec<Offense> {
+        let src = file.source;
+        let lines = match file.parse.data_loc() {
+            Some(d) => src.line_index().line_of(d.start() as usize),
+            None => src.line_count(),
+        };
+        let mut v = Checker {
+            file,
+            cfg: self,
+            lines,
+            comments: OnceCell::new(),
+            next: HashMap::new(),
+            offenses: vec![],
+        };
+        v.visit(&file.parse.node());
+        v.offenses
+    }
+}
+
+/// What the Parser sibling of a node is to `require_empty_line?`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Alias,
+    /// A `send`: whether it is `attribute_accessor?` or an allowed method.
+    Send(bool),
+    Other,
+}
+
+/// `next_line_node(node)` for an accessor send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// No parent: `node.parent.if_type?` raises.
+    Root,
+    /// The parent is an `if`.
+    If,
+    /// A node starting on this 0-based line.
+    Node(usize, Kind),
+    /// A block's `args` without location: `first_line` raises.
+    NoLocArgs,
+}
+
+struct Checker<'a, 'c> {
+    file: &'a FileContext<'c>,
+    cfg: &'a Cfg,
+    /// `processed_source.lines.size`.
+    lines: usize,
+    /// The comments by start line (the last one per line).
+    comments: OnceCell<HashMap<usize, Comment>>,
+    /// The Parser sibling of the accessor sends seen in their parents, by
+    /// the call's location. Absent: the last child, or no node.
+    next: HashMap<(usize, usize), Next>,
+    offenses: Vec<Offense>,
+}
+
+fn loc(node: &Node<'_>) -> (usize, usize) {
+    let l = node.location();
+    (l.start() as usize, l.end() as usize)
+}
+
+fn accessor(call: &CallNode<'_>) -> bool {
+    call.receiver().is_none()
+        && !call.is_safe_navigation()
+        && ACCESSORS.contains(&call.name().as_slice())
+        && has_parser_args(call)
+}
+
+impl Checker<'_, '_> {
+    fn line0(&self, byte: usize) -> usize {
+        self.file.source.line_index().line_of(byte)
+    }
+
+    /// `processed_source[line0].nil? || processed_source[line0].blank?`.
+    fn blank(&self, line0: usize) -> bool {
+        if line0 >= self.lines {
+            return true;
+        }
+        let raw = &self.file.source.raw;
+        let start = self.file.source.line_index().line_start(line0);
+        if start >= raw.len() {
+            return true;
+        }
+        let end = line_end_of(raw, start);
+        raw[start..end]
+            .iter()
+            .all(|b| matches!(b, 0 | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' '))
+    }
+
+    /// `processed_source.comment_at_line(line0 + 1)`.
+    fn comment_at(&self, line0: usize) -> Option<Comment> {
+        self.comments
+            .get_or_init(|| {
+                let mut m = HashMap::new();
+                for c in crate::directives::comments(self.file.parse) {
+                    m.insert(self.line0(c.begin), c);
+                }
+                m
+            })
+            .get(&line0)
+            .copied()
+    }
+
+    /// `next_line_enable_directive_comment?`, with the comment.
+    fn enable_directive(&self, line0: usize) -> Option<Comment> {
+        let c = self.comment_at(line0)?;
+        let text = c.text(&self.file.source.raw).to_vec();
+        DirectiveComment::new(Some(c), text, line0 as i64 + 1)
+            .enabled()
+            .then_some(c)
+    }
+
+    /// The Parser node of a node, as a sibling.
+    fn info(&self, node: &Node<'_>) -> Next {
+        let line = self.line0(node.location().start() as usize);
+        let kind = if node.as_alias_method_node().is_some()
+            || node.as_alias_global_variable_node().is_some()
+        {
+            Kind::Alias
+        } else if let Some(call) = node.as_call_node() {
+            if call.is_safe_navigation()
+                || call.block().is_some_and(|b| b.as_block_node().is_some())
+            {
+                Kind::Other
+            } else {
+                let name = String::from_utf8_lossy(call.name().as_slice());
+                Kind::Send(accessor(&call) || self.cfg.allowed.allowed_method(&name))
+            }
+        } else {
+            Kind::Other
+        };
+        Next::Node(line, kind)
+    }
+
+    /// The Parser node of a body (`nil`, the lone statement or a `begin`).
+    fn body_info(&self, body: Option<StatementsNode<'_>>) -> Option<Next> {
+        let body = body?;
+        let stmts = body.body();
+        match stmts.len() {
+            0 => None,
+            1 => Some(self.info(&stmts.iter().next()?)),
+            _ => Some(Next::Node(
+                self.line0(body.location().start() as usize),
+                Kind::Other,
+            )),
+        }
+    }
+
+    /// The Parser node of a class or `sclass` body: `nil`, the lone
+    /// statement, a `begin`, or a `rescue`/`ensure` for an implicit begin.
+    fn node_body_info(&self, body: Option<Node<'_>>) -> Option<Next> {
+        let body = body?;
+        if let Some(stmts) = body.as_statements_node() {
+            return self.body_info(Some(stmts));
+        }
+        let b = body.as_begin_node()?;
+        let start = b
+            .statements()
+            .and_then(|s| s.body().iter().next().map(|n| n.location().start()))
+            .or_else(|| b.rescue_clause().map(|r| r.keyword_loc().start()))
+            .or_else(|| b.ensure_clause().map(|e| e.ensure_keyword_loc().start()))
+            .unwrap_or_else(|| b.location().start());
+        Some(Next::Node(self.line0(start as usize), Kind::Other))
+    }
+
+    /// Records `next` as the sibling of `node` when it is an accessor send
+    /// (a call with a literal block is a Parser `block`, not the send).
+    fn set(&mut self, node: &Node<'_>, next: Option<Next>) {
+        let (Some(call), Some(next)) = (node.as_call_node(), next) else {
+            return;
+        };
+        if accessor(&call) && call.block().is_none_or(|b| b.as_block_node().is_none()) {
+            self.next.insert(loc(node), next);
+        }
+    }
+
+    /// Each node of a Parser children list gets the next one as sibling.
+    fn set_list(&mut self, nodes: &[Node<'_>]) {
+        for pair in nodes.windows(2) {
+            let next = self.info(&pair[1]);
+            self.set(&pair[0], Some(next));
+        }
+    }
+
+    fn set_args(&mut self, args: Option<ruby_prism::ArgumentsNode<'_>>, block: Option<Node<'_>>) {
+        let mut list: Vec<Node<'_>> = args
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        if let Some(b) = block.filter(|b| b.as_block_argument_node().is_some()) {
+            list.push(b);
+        }
+        self.set_list(&list);
+    }
+
+    /// A lone statement of `body` whose parent is an `if`.
+    fn set_if_body(&mut self, body: Option<StatementsNode<'_>>) {
+        if let Some(body) = body
+            && body.body().len() == 1
+        {
+            let stmt = body.body().iter().next().unwrap();
+            self.set(&stmt, Some(Next::If));
+        }
+    }
+
+    fn on_send(&mut self, call: &CallNode<'_>) {
+        if !accessor(call) {
+            return;
+        }
+        let (begin, end) = send_range(call);
+        let last = self.line0(end);
+        // next_line_empty?(node.last_line)
+        if self.blank(last + 1) {
+            return;
+        }
+        // next_line_empty_or_enable_directive_comment?
+        if self.enable_directive(last + 1).is_some() && self.blank(last + 2) {
+            return;
+        }
+        let next = match call.block().and_then(|b| b.as_block_node()) {
+            Some(block) => match block.parameters() {
+                None => Some(Next::NoLocArgs),
+                Some(p) if p.as_numbered_parameters_node().is_some() => {
+                    (!self.cfg.numblock).then_some(Next::NoLocArgs)
+                }
+                Some(p) if p.as_it_parameters_node().is_some() => {
+                    (!self.cfg.itblock).then_some(Next::NoLocArgs)
+                }
+                Some(p) => Some(Next::Node(
+                    self.line0(p.location().start() as usize),
+                    Kind::Other,
+                )),
+            },
+            None => self.next.get(&loc(&call.as_node())).copied(),
+        };
+        let kind = match next {
+            None | Some(Next::If) => return,
+            Some(Next::Root) => return self.no_method_error(begin, "if_type?"),
+            Some(Next::NoLocArgs) => return self.no_method_error(begin, "line"),
+            Some(Next::Node(line, kind)) => {
+                // `node.left_sibling.last_line == node.first_line`
+                if line == last {
+                    return;
+                }
+                kind
+            }
+        };
+        match kind {
+            Kind::Alias if self.cfg.allow_alias_syntax => return,
+            Kind::Send(true) => return,
+            _ => {}
+        }
+        // autocorrect: `insert_after(range_by_whole_lines(node), "\n")`, or
+        // after the enable directive on the next line.
+        let raw = &self.file.source.raw;
+        let idx = self.file.source.line_index();
+        let (cb, ce) = match self.enable_directive(last + 1) {
+            Some(c) => (c.begin, c.end),
+            None => (
+                idx.line_start(self.line0(begin)),
+                line_end_of(raw, idx.line_start(last)),
+            ),
+        };
+        let mut corrector = Corrector::new(raw.len());
+        let _ = corrector.insert_after(cb, ce, "\n");
+        self.offenses.push(Offense {
+            cop_name: COP_NAME.to_string(),
+            severity: Severity::Convention,
+            message: MSG.to_string(),
+            begin,
+            end,
+            correctable: true,
+            corrector: Some(corrector),
+            ..Offense::default()
+        });
+    }
+
+    fn no_method_error(&self, begin: usize, method: &str) {
+        let (line, column) = self.file.source.line_index().line_col(begin);
+        self.file.cop_error(super::CopError {
+            cop: COP_NAME,
+            line: Some(line as u64),
+            column: Some(column as u64),
+            class: "NoMethodError".into(),
+            message: format!("undefined method `{method}' for nil"),
+        });
+    }
+}
+
+impl<'pr> Visit<'pr> for Checker<'_, '_> {
+    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
+        let stmts = node.statements().body();
+        if stmts.len() == 1 {
+            self.set(&stmts.iter().next().unwrap(), Some(Next::Root));
+        }
+        ruby_prism::visit_program_node(self, node);
+    }
+
+    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+        let stmts: Vec<Node<'pr>> = node.body().iter().collect();
+        self.set_list(&stmts);
+        ruby_prism::visit_statements_node(self, node);
+    }
+
+    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+        if let Some(body) = node.statements()
+            && body.body().len() == 1
+        {
+            let stmt = body.body().iter().next().unwrap();
+            let next = if let Some(r) = node.rescue_clause() {
+                Some(Next::Node(
+                    self.line0(r.keyword_loc().start() as usize),
+                    Kind::Other,
+                ))
+            } else if let Some(e) = node.ensure_clause() {
+                self.body_info(e.statements())
+            } else {
+                None
+            };
+            self.set(&stmt, next);
+        }
+        ruby_prism::visit_begin_node(self, node);
+    }
+
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        self.set_args(node.arguments(), node.block());
+        self.on_send(node);
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+        self.set_args(node.arguments(), node.block());
+        ruby_prism::visit_super_node(self, node);
+    }
+
+    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+        self.set_args(node.arguments(), None);
+        ruby_prism::visit_yield_node(self, node);
+    }
+
+    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+        self.set_args(node.arguments(), None);
+        ruby_prism::visit_return_node(self, node);
+    }
+
+    fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+        self.set_args(node.arguments(), None);
+        ruby_prism::visit_next_node(self, node);
+    }
+
+    fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+        self.set_args(node.arguments(), None);
+        ruby_prism::visit_break_node(self, node);
+    }
+
+    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
+        let elems: Vec<Node<'pr>> = node.elements().iter().collect();
+        self.set_list(&elems);
+        ruby_prism::visit_array_node(self, node);
+    }
+
+    fn visit_assoc_node(&mut self, node: &ruby_prism::AssocNode<'pr>) {
+        self.set_list(&[node.key(), node.value()]);
+        ruby_prism::visit_assoc_node(self, node);
+    }
+
+    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+        self.set_list(&[node.left(), node.right()]);
+        ruby_prism::visit_and_node(self, node);
+    }
+
+    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+        self.set_list(&[node.left(), node.right()]);
+        ruby_prism::visit_or_node(self, node);
+    }
+
+    fn visit_range_node(&mut self, node: &ruby_prism::RangeNode<'pr>) {
+        if let (Some(l), Some(r)) = (node.left(), node.right()) {
+            self.set_list(&[l, r]);
+        }
+        ruby_prism::visit_range_node(self, node);
+    }
+
+    fn visit_flip_flop_node(&mut self, node: &ruby_prism::FlipFlopNode<'pr>) {
+        if let (Some(l), Some(r)) = (node.left(), node.right()) {
+            self.set_list(&[l, r]);
+        }
+        ruby_prism::visit_flip_flop_node(self, node);
+    }
+
+    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+        let next = self.body_info(node.statements());
+        self.set(&node.predicate(), next);
+        ruby_prism::visit_while_node(self, node);
+    }
+
+    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+        let next = self.body_info(node.statements());
+        self.set(&node.predicate(), next);
+        ruby_prism::visit_until_node(self, node);
+    }
+
+    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+        let next = self.body_info(node.statements());
+        self.set(&node.collection(), next);
+        ruby_prism::visit_for_node(self, node);
+    }
+
+    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+        if let (Some(p), Some(w)) = (node.predicate(), node.conditions().iter().next()) {
+            let next = Next::Node(self.line0(w.location().start() as usize), Kind::Other);
+            self.set(&p, Some(next));
+        }
+        ruby_prism::visit_case_node(self, node);
+    }
+
+    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+        if let (Some(p), Some(w)) = (node.predicate(), node.conditions().iter().next()) {
+            let next = Next::Node(self.line0(w.location().start() as usize), Kind::Other);
+            self.set(&p, Some(next));
+        }
+        ruby_prism::visit_case_match_node(self, node);
+    }
+
+    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
+        let conds: Vec<Node<'pr>> = node.conditions().iter().collect();
+        self.set_list(&conds);
+        if let Some(last) = conds.last() {
+            let next = self.body_info(node.statements());
+            self.set(last, next);
+        }
+        ruby_prism::visit_when_node(self, node);
+    }
+
+    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
+        let next = Next::Node(self.line0(node.keyword_loc().start() as usize), Kind::Other);
+        self.set(&node.expression(), Some(next));
+        ruby_prism::visit_rescue_modifier_node(self, node);
+    }
+
+    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+        // `(resbody (array exc...) var body)`
+        let excs: Vec<Node<'pr>> = node.exceptions().iter().collect();
+        self.set_list(&excs);
+        ruby_prism::visit_rescue_node(self, node);
+    }
+
+    fn visit_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
+        self.set_list(&[node.value(), node.pattern()]);
+        ruby_prism::visit_match_predicate_node(self, node);
+    }
+
+    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
+        self.set_list(&[node.value(), node.pattern()]);
+        ruby_prism::visit_match_required_node(self, node);
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        // `(class name superclass body)`
+        if let Some(sup) = node.superclass() {
+            let next = self.node_body_info(node.body());
+            self.set(&sup, next);
+        }
+        ruby_prism::visit_class_node(self, node);
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        // `(sclass expr body)`
+        let next = self.node_body_info(node.body());
+        self.set(&node.expression(), next);
+        ruby_prism::visit_singleton_class_node(self, node);
+    }
+
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        self.set(&node.predicate(), Some(Next::If));
+        self.set_if_body(node.statements());
+        if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
+            self.set_if_body(e.statements());
+        }
+        ruby_prism::visit_if_node(self, node);
+    }
+
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.set(&node.predicate(), Some(Next::If));
+        self.set_if_body(node.statements());
+        if let Some(e) = node.else_clause() {
+            self.set_if_body(e.statements());
+        }
+        ruby_prism::visit_unless_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::NativeCop;
+    use crate::source::SourceFile;
+
+    /// (1-based line, error count) per offense; expectations from upstream.
+    fn run(src: &str) -> (Vec<usize>, usize) {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-elaaa-{}-{}",
+            std::process::id(),
+            src.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            "AllCops:\n  TargetRubyVersion: 3.4\n",
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let cop = EmptyLinesAroundAttributeAccessor
+            .configure(&cop_config, &config)
+            .unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let mut lines: Vec<usize> = cop
+            .investigate(&file)
+            .iter()
+            .map(|o| source.line_index().line_col(o.begin).0)
+            .collect();
+        lines.sort();
+        let errors = file.errors.borrow().len();
+        (lines, errors)
+    }
+
+    #[test]
+    fn siblings() {
+        let src = "class A\n  attr_reader :a\n  def x; end\n  attr_reader :b\n  private\n  \
+                   attr_reader :c\n  alias d e\n  attr_reader :f\n\n  def y; end\nend\n";
+        assert_eq!(run(src), (vec![2], 0));
+    }
+
+    #[test]
+    fn rescue_and_args() {
+        let src = "def foo\n  attr_reader :x\nrescue\n  bar\nend\nfoo(attr_reader(:x),\n    bar)\n";
+        assert_eq!(run(src), (vec![2, 6], 0));
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(run("attr_reader :foo\n# comment\n"), (vec![], 1));
+        assert_eq!(
+            run("class A\n  attr_reader :x do\n    foo\n  end\n  bar\nend\n"),
+            (vec![], 1)
+        );
+    }
+}

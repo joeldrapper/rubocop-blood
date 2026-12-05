@@ -29,9 +29,9 @@ const MSG: &str = "Do not use `::` for method calls.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ColonMethodCall),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture",
 };
 
 pub struct ColonMethodCall;
@@ -49,6 +49,10 @@ impl super::NativeCop for ColonMethodCall {
         _config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

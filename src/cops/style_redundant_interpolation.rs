@@ -66,6 +66,10 @@ impl super::NativeCop for RedundantInterpolation {
             ruby30: config.target_ruby_version() >= 3.0,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {

@@ -59,6 +59,12 @@ pub struct SpawnOptions {
     pub timeout: Option<Duration>,
 }
 
+/// The `ruby` that runs workers: `RUBOCOP_NATIVE_RUBY`, as for the config
+/// helper (`/bin/false` makes any run that needs the bridge fail).
+pub fn ruby_bin() -> std::ffi::OsString {
+    std::env::var_os("RUBOCOP_NATIVE_RUBY").unwrap_or_else(|| "ruby".into())
+}
+
 /// Extra `ruby` flags, e.g. `RUBOCOP_NATIVE_RUBY_FLAGS="--yjit"`.
 pub fn ruby_flags() -> Vec<String> {
     std::env::var("RUBOCOP_NATIVE_RUBY_FLAGS")
@@ -95,7 +101,7 @@ impl Worker {
     /// Spawns a worker and waits for its handshake (bounded by the timeout).
     pub fn spawn_with(opts: &SpawnOptions) -> io::Result<Worker> {
         let t0 = Instant::now();
-        let mut cmd = Command::new("ruby");
+        let mut cmd = Command::new(ruby_bin());
         cmd.args(ruby_flags())
             .arg(worker_script())
             .stdin(Stdio::piped())
@@ -283,7 +289,9 @@ impl Worker {
         if stdin {
             header["stdin"] = json!(true);
         }
-        self.request_ok("cops", header, None)
+        // An `"ok": false` response may be a crash, which the caller
+        // reports as upstream's `CLI#run` does.
+        self.request("cops", header, None)
     }
 
     pub fn shutdown(mut self) {

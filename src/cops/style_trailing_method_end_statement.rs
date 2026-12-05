@@ -36,8 +36,8 @@ const MSG: &str = "Place the end statement of a multi-line method on its own lin
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
     native: Some(&TrailingMethodEndStatement),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus (g01-g02), all corpus variants, rescue/ensure/then edge cases under both parser engines, CRLF/BOM/multibyte",
+    status: super::Status::Verified,
+    notes: "0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -65,6 +65,10 @@ impl super::NativeCop for TrailingMethodEndStatement {
             e => return Err(format!("unsupported ParserEngine {e}")),
         };
         Ok(Box::new(Settings { whitequark }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

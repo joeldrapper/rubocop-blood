@@ -21,9 +21,12 @@ const MSG_EXPANDED: &str = "Put the `end` of empty method definitions on the nex
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyMethod),
-    notes: "zero diffs: spec corpus (both styles, LineLength and SingleLineMethods options) and real-world corpus",
+    notes: "0 diffs: spec corpus; 5 repos own + default config; variants EnforcedStyle expanded, \
+            SingleLineMethods AllowIfMethodIsEmpty false (enabled/disabled), LineLength Max 40 / \
+            disabled; parser + Prism (3.4) edge fixtures incl. LineLength boundary; ISO-8859-1, \
+            Shift_JIS, binary (LF/CRLF) -A byte-identical; difftest -a/-A repos and -A specs",
 };
 
 pub struct EmptyMethod;
@@ -79,6 +82,10 @@ impl super::NativeCop for EmptyMethod {
             max_line_length,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
@@ -132,14 +139,12 @@ impl Checker<'_> {
         self.line(b) != self.line(e)
     }
 
-    /// `Range#source` as upstream's buffer has it (UTF-8, or the raw bytes
-    /// of a binary file).
+    /// `Range#source` as upstream's buffer has it (transcoded to UTF-8, or
+    /// the raw bytes of a binary file; CRLF as LF).
     fn source(&self, (b, e): (usize, usize)) -> Vec<u8> {
-        if self.source.encoding().is_binary() {
-            self.source.raw[b..e].to_vec()
-        } else {
-            self.source.text(b, e).into_owned().into_bytes()
-        }
+        let mut out = vec![];
+        self.source.buffer_bytes(b, e, &mut out);
+        out
     }
 
     fn on_def(&mut self, node: &DefNode<'_>) {

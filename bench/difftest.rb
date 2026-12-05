@@ -22,9 +22,18 @@
 #   --out DIR           per-diff details (default: tmp/difftest)
 #   --args "..."        extra rubocop arguments for both sides
 #   --autocorrect a|A   autocorrect (`-a` or `-A`): each side runs in its own
-#                       fresh copy of the repo (at the same path), and the
+#                       fresh copy of the repo (at the same path, under a
+#                       directory private to the run), and the
 #                       files it changed are compared byte for byte
 #   --show N            diffs to print per run (default 10)
+#   --allow-bridged     with `--only COPS` in --args, don't stop when one of
+#                       COPS runs in the Ruby bridge in native mode
+#
+# In native mode with `--only COPS` in --args, rubocop-native runs with
+# RUBOCOP_NATIVE_EXPECT_NATIVE=COPS: if one would run in the bridge (no native
+# implementation, `configure` failing for the repo's config, or
+# `native_autocorrect` false under --autocorrect), it exits 2 and says why,
+# instead of comparing upstream with upstream.
 #
 # For every repo variant, upstream runs as
 #   rubocop _1.92.3_ --format progress --format json --out J -P --cache-root <fresh dir>
@@ -78,9 +87,20 @@ OptionParser.new do |o|
   o.on('--args ARGS') { |v| opts[:args] = Shellwords.split(v) }
   o.on('--autocorrect MODE', %w[a A]) { |v| opts[:autocorrect] = v }
   o.on('--show N', Integer) { |v| opts[:show] = v }
+  o.on('--allow-bridged') { opts[:allow_bridged] = true }
 end.parse!
 opts[:cache] ||= File.join(opts[:corpus], 'upstream-cache')
 opts[:args] = ["-#{opts[:autocorrect]}", *opts[:args]] if opts[:autocorrect]
+
+# The cops named by `--only` in --args (`--only A,B` or `--only=A,B`).
+def only_cops(args)
+  args.each_with_index.filter_map do |a, i|
+    if a == '--only' then args[i + 1]
+    elsif a.start_with?('--only=') then a.delete_prefix('--only=')
+    end
+  end.join(',')
+end
+EXPECT_NATIVE = opts[:allow_bridged] ? '' : only_cops(opts[:args])
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
   next if l.start_with?('#') || l.strip.empty?
@@ -141,8 +161,13 @@ def run_cmd(env, cmd, dir)
 end
 
 # --autocorrect: both sides correct a fresh copy of the repo at this path.
+# Each run has its own root, so concurrent runs (several worktrees on one
+# box) never share a copy.
 def work_dir(repo, variant)
-  File.join(Dir.tmpdir, 'rubocop-native-difftest', "#{repo[:name]}-#{variant}")
+  @work_root ||= Dir.mktmpdir('rubocop-native-difftest-').tap do |root|
+    at_exit { FileUtils.rm_rf(root) }
+  end
+  File.join(@work_root, "#{repo[:name]}-#{variant}")
 end
 
 def fresh_copy(dir, work)
@@ -190,10 +215,13 @@ def upstream(opts, repo, variant, dir, env)
   meta = File.join(cdir, 'meta.json')
   return JSON.parse(File.read(meta)).merge('dir' => cdir) if File.exist?(meta)
 
-  FileUtils.mkdir_p(cdir)
-  Dir.mktmpdir('rubocop-cache') do |cache_root|
+  # Written into a private directory and renamed into place, so a concurrent
+  # run never reads a half-written entry (a complete one has meta.json).
+  tdir = "#{cdir}.tmp-#{Process.pid}-#{rand(1 << 32).to_s(16)}"
+  FileUtils.mkdir_p(tdir)
+  data = Dir.mktmpdir('rubocop-cache') do |cache_root|
     cmd = ['rubocop', "_#{UPSTREAM_VERSION}_", '--format', 'progress',
-           '--format', 'json', '--out', File.join(cdir, 'out.json'),
+           '--format', 'json', '--out', File.join(tdir, 'out.json'),
            '-P', '--cache-root', cache_root, *opts[:args]]
     warn "  upstream: #{repo[:name]} (#{variant}) ..."
     run_dir = dir
@@ -202,16 +230,29 @@ def upstream(opts, repo, variant, dir, env)
       fresh_copy(dir, run_dir)
     end
     out, err, status, secs = run_cmd(BASE_ENV.merge(env), cmd, run_dir)
-    File.write(File.join(cdir, 'progress.txt'), out)
-    File.write(File.join(cdir, 'stderr.txt'), err)
+    File.write(File.join(tdir, 'progress.txt'), out)
+    File.write(File.join(tdir, 'stderr.txt'), err)
     if opts[:autocorrect]
-      save_changes(tree_changes(dir, run_dir), run_dir, File.join(cdir, 'corrected'))
+      save_changes(tree_changes(dir, run_dir), run_dir, File.join(tdir, 'corrected'))
       FileUtils.rm_rf(run_dir)
     end
-    data = { 'status' => status, 'secs' => secs, 'cmd' => cmd }
-    File.write(meta, JSON.pretty_generate(data))
-    data.merge('dir' => cdir)
+    { 'status' => status, 'secs' => secs, 'cmd' => cmd }
   end
+  File.write(File.join(tdir, 'meta.json'), JSON.pretty_generate(data))
+  publish_cache(tdir, cdir)
+  JSON.parse(File.read(meta)).merge('dir' => cdir)
+end
+
+# Renames a finished cache entry into place. Another run may have published
+# the same entry meanwhile (same inputs, same result): keep theirs. A
+# directory left without meta.json by an interrupted older harness is
+# replaced.
+def publish_cache(tdir, cdir)
+  FileUtils.rm_rf(cdir) if File.directory?(cdir) && !File.exist?(File.join(cdir, 'meta.json'))
+  File.rename(tdir, cdir)
+rescue SystemCallError
+  FileUtils.rm_rf(tdir)
+  raise unless File.exist?(File.join(cdir, 'meta.json'))
 end
 
 def native(opts, repo, variant, mode, dir, env)
@@ -221,13 +262,18 @@ def native(opts, repo, variant, mode, dir, env)
   cmd = [opts[:native], '--format', 'progress',
          '--format', 'json', '--out', File.join(ndir, 'out.json'), '-P', *opts[:args]]
   menv = BASE_ENV.merge(env).merge('RUBOCOP_NATIVE_STATS' => '1',
-                                   'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil)
+                                   'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil,
+                                   'RUBOCOP_NATIVE_EXPECT_NATIVE' =>
+                                     mode == 'native' && !EXPECT_NATIVE.empty? ? EXPECT_NATIVE : nil)
   run_dir = dir
   if opts[:autocorrect]
     run_dir = work_dir(repo, variant)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
+  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).each do |l|
+    warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
+  end
   File.write(File.join(ndir, 'progress.txt'), out)
   File.write(File.join(ndir, 'stderr.txt'), err)
   if opts[:autocorrect]
