@@ -22,16 +22,16 @@ use super::util::{column, is_space, line0, line_start_of};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node, ParseResult, Visit};
 
 pub const COP_NAME: &str = "Layout/FirstParameterIndentation";
 
 pub struct FirstParameterIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FirstParameterIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (g01-g09, 7 offenses), 5 edge configs (both styles, IndentationWidth, ParameterAlignment fixed on/off, tabs, CRLF; 46 offenses, -a/-A identical) and all 10 corpus variants plain/-a/-A (no offenses there); cargo test and clippy clean",
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +78,10 @@ impl super::NativeCop for FirstParameterIndentation {
         COP_NAME
     }
 
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+
     fn configure(
         &self,
         cop_config: &CopConfig,
@@ -118,20 +122,26 @@ impl super::NativeCop for FirstParameterIndentation {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut v = Checker {
-            cfg: self,
-            file,
-            strings: None,
-            offenses: vec![],
-        };
-        v.visit(&file.parse.node());
-        v.offenses
+        check_file(self, file.source, file.parse)
     }
 }
 
-struct Checker<'a, 'f> {
+fn check_file(cfg: &Settings, source: &SourceFile, parse: &ParseResult<'_>) -> Vec<Offense> {
+    let mut v = Checker {
+        cfg,
+        source,
+        parse,
+        strings: None,
+        offenses: vec![],
+    };
+    v.visit(&parse.node());
+    v.offenses
+}
+
+struct Checker<'a, 'p> {
     cfg: &'a Settings,
-    file: &'a super::FileContext<'f>,
+    source: &'a SourceFile,
+    parse: &'a ParseResult<'p>,
     /// Built on the first offense.
     strings: Option<StringRanges>,
     offenses: Vec<Offense>,
@@ -153,14 +163,13 @@ fn parameters<'pr>(p: &ruby_prism::ParametersNode<'pr>) -> Vec<Node<'pr>> {
 /// `left_brace.source_line =~ /\S/`.
 fn start_of_line_column(src: &SourceFile, byte: usize) -> i64 {
     let start = line_start_of(src, byte);
-    src.raw[start..].iter().take_while(|&&b| is_space(b)).count() as i64
+    src.raw[start..]
+        .iter()
+        .take_while(|&&b| is_space(b))
+        .count() as i64
 }
 
 impl Checker<'_, '_> {
-    fn src(&self) -> &SourceFile {
-        self.file.source
-    }
-
     /// `on_def`/`on_defs`.
     fn on_def(&mut self, node: &DefNode<'_>) {
         // `node.arguments.empty?` / `node.arguments.loc.begin.nil?`.
@@ -175,7 +184,9 @@ impl Checker<'_, '_> {
             return;
         };
         // `autocorrect_incompatible_with_other_cops?`.
-        if params.len() >= 2 && self.cfg.style == Style::AlignParentheses && self.cfg.fixed_parameters
+        if params.len() >= 2
+            && self.cfg.style == Style::AlignParentheses
+            && self.cfg.fixed_parameters
         {
             return;
         }
@@ -184,7 +195,7 @@ impl Checker<'_, '_> {
             first.location().start() as usize,
             first.location().end() as usize,
         );
-        let src = self.src();
+        let src = self.source;
         if line0(src, begin) == line0(src, left_paren) {
             return;
         }
@@ -208,10 +219,11 @@ impl Checker<'_, '_> {
             "Use {} spaces for indentation in method args, relative to {}.",
             self.cfg.width, description
         );
-        let raw = &self.file.source.raw;
+        let raw = &self.source.raw;
+        let parse = self.parse;
         let strings = self
             .strings
-            .get_or_insert_with(|| StringRanges::new(raw, self.file.parse));
+            .get_or_insert_with(|| StringRanges::new(raw, parse));
         let ind = self.cfg.indentation;
         let edits = alignment_corrector::correct(raw, strings, begin, end, delta, false, ind);
         let corrector = alignment_corrector::corrector(raw, |c| {
@@ -235,5 +247,100 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
     fn visit_def_node(&mut self, node: &DefNode<'pr>) {
         self.on_def(node);
         ruby_prism::visit_def_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    type Found = (String, usize, usize, Vec<(usize, usize, Vec<u8>)>);
+
+    fn run(src: &str, style: Style, width: i64, fixed: bool, tabs: bool) -> Vec<Found> {
+        let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(src.as_bytes());
+        let cfg = Settings {
+            style,
+            width,
+            fixed_parameters: fixed,
+            indentation: Indentation {
+                using_tabs: tabs,
+                width: 2,
+            },
+        };
+        check_file(&cfg, &file, &parse)
+            .into_iter()
+            .map(|o| {
+                assert_eq!(o.correctable, !o.edits.is_empty());
+                let edits = o
+                    .edits
+                    .into_iter()
+                    .map(|e| (e.begin, e.end, e.replacement))
+                    .collect();
+                (o.message, o.begin, o.end, edits)
+            })
+            .collect()
+    }
+
+    const CONSISTENT: &str =
+        "Use 2 spaces for indentation in method args, relative to the start of the line where the left parenthesis is.";
+
+    #[test]
+    fn consistent_style() {
+        let r = run(
+            "  def foo(\na, b)\n  end\n",
+            Style::Consistent,
+            2,
+            false,
+            false,
+        );
+        assert_eq!(
+            r,
+            vec![(
+                CONSISTENT.to_string(),
+                11,
+                12,
+                vec![(11, 11, b"    ".to_vec())]
+            )]
+        );
+        // Over-indented: whitespace is removed.
+        let r = run(
+            "def foo(\n      *rest)\nend\n",
+            Style::Consistent,
+            2,
+            false,
+            false,
+        );
+        assert_eq!(r[0].1, 15);
+        assert_eq!(r[0].3, vec![(11, 15, vec![])]);
+        assert!(run("def foo(\n  a)\nend\n", Style::Consistent, 2, false, false).is_empty());
+        // Same line as `(`, no parentheses, and empty parentheses are skipped.
+        assert!(run("def foo(a,\nb)\nend\n", Style::Consistent, 2, false, false).is_empty());
+        assert!(run("def foo a,\nb\nend\n", Style::Consistent, 2, false, false).is_empty());
+        assert!(run("def foo(\n)\nend\n", Style::Consistent, 2, false, false).is_empty());
+    }
+
+    #[test]
+    fn align_parentheses_style() {
+        let msg = "Use 4 spaces for indentation in method args, relative to the position of the opening parenthesis.";
+        let src = "def self.baz(\n**opts)\nend\n";
+        let r = run(src, Style::AlignParentheses, 4, false, false);
+        assert_eq!(
+            r,
+            vec![(msg.to_string(), 14, 20, vec![(14, 14, vec![b' '; 16])])]
+        );
+        // An enabled `with_fixed_indentation` ParameterAlignment skips two or more parameters.
+        assert_eq!(run(src, Style::AlignParentheses, 4, true, false).len(), 1);
+        let two = "def baz(\na, b)\nend\n";
+        assert!(run(two, Style::AlignParentheses, 2, true, false).is_empty());
+        assert_eq!(run(two, Style::Consistent, 2, true, false).len(), 1);
+    }
+
+    #[test]
+    fn tabs_report_without_correction() {
+        let r = run("\tdef t(\n\ta)\n\tend\n", Style::Consistent, 2, false, true);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].3.is_empty());
     }
 }
