@@ -141,35 +141,22 @@ fn non_ascii(name: &[u8]) -> bool {
     name.first().is_some_and(|b| !b.is_ascii())
 }
 
-/// The group names of a regexp's source (`(?<name>`, `(?'name'`).
-fn regexp_names(src: &[u8]) -> Vec<Vec<u8>> {
+/// `Regexp.new(source, x ? EXTENDED : nil).names`, as Parser's
+/// `static_regexp` computes them (Oniguruma with Ruby syntax, so `x`-mode
+/// comments, `(?#...)`, escapes and inline `(?x)` are honoured). A source
+/// that does not compile here, or is not UTF-8, declares nothing.
+fn regexp_names(src: &[u8], extended: bool) -> Vec<Vec<u8>> {
+    let Ok(src) = std::str::from_utf8(src) else {
+        return vec![];
+    };
+    let Ok(re) = crate::config::regex::compile(src, if extended { 2 } else { 0 }) else {
+        return vec![];
+    };
     let mut names = vec![];
-    let mut i = 0;
-    let mut class = 0usize;
-    while i < src.len() {
-        match src[i] {
-            b'\\' => i += 1,
-            b'[' => class += 1,
-            b']' if class > 0 => class -= 1,
-            b'(' if class == 0 && src[i..].starts_with(b"(?") => {
-                let close = match src.get(i + 2) {
-                    Some(b'<') if !matches!(src.get(i + 3), Some(b'=' | b'!')) => b'>',
-                    Some(b'\'') => b'\'',
-                    _ => {
-                        i += 1;
-                        continue;
-                    }
-                };
-                let start = i + 3;
-                if let Some(len) = src[start..].iter().position(|&b| b == close) {
-                    names.push(src[start..start + len].to_vec());
-                    i = start + len;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    re.foreach_name(|name, _| {
+        names.push(name.as_bytes().to_vec());
+        true
+    });
     names
 }
 
@@ -663,13 +650,23 @@ impl<'pr> Visit<'pr> for Walker<'_> {
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         ruby_prism::visit_call_node(self, node);
-        if !self.cfg.whitequark || node.name().as_slice() != b"=~" {
+        // `match_with_lvasgn` (Parser's `match_op`): only the infix
+        // `/re/ =~ x` (not `.=~`, `&.=~` or a parenthesised regexp) with a
+        // regexp literal without interpolation declares its group names.
+        if !self.cfg.whitequark
+            || node.name().as_slice() != b"=~"
+            || node.call_operator_loc().is_some()
+        {
             return;
         }
-        // `match_with_lvasgn`: a static regexp's group names are declared.
         if let Some(re) = node.receiver().and_then(|r| r.as_regular_expression_node()) {
+            // `n`/`e`/`s` re-encode the source (`String#encode`); not
+            // modelled, so nothing is declared.
+            if re.is_ascii_8bit() || re.is_euc_jp() || re.is_windows_31j() {
+                return;
+            }
             let at = node.location().end() as usize;
-            for name in regexp_names(re.content_loc().as_slice()) {
+            for name in regexp_names(re.content_loc().as_slice(), re.is_extended()) {
                 if non_ascii(&name) {
                     self.declare(&name, at);
                 }
