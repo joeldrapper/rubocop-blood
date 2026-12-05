@@ -6,6 +6,7 @@ use super::display_width;
 use super::path::smart_path;
 use super::{Formatter, FormatterOptions, Output, pluralize};
 use crate::offense::{Offense, Severity};
+use crate::rstring::{RStr, RubyError, unspell};
 use crate::source::SourceFile;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,9 @@ pub struct TextFormatter {
     /// `progress`: the offense listing, written by `finished`.
     report: Vec<u8>,
     any_offenses: bool,
+    /// `progress`: what upstream's `finished` raises when it reports the
+    /// offense `report` stops before.
+    report_error: Option<RubyError>,
     pacman: Option<Pacman>,
 }
 
@@ -104,6 +108,7 @@ impl TextFormatter {
             total_correctable_count: 0,
             report: Vec::new(),
             any_offenses: false,
+            report_error: None,
             pacman,
         }
     }
@@ -164,10 +169,32 @@ impl TextFormatter {
             .paint(&o.severity.code().to_string(), severity_color(o.severity))
     }
 
+    /// `SimpleTextFormatter#message` of a message that is not plain text:
+    /// the bytes `printf` writes after `printf_args` (the `%s` arguments
+    /// before it), or what upstream raises, here or in that `printf`.
+    fn message(&self, o: &Offense, printf_args: &[&RStr]) -> Result<Vec<u8>, RubyError> {
+        // annotate_message: `gsub` checks the string first.
+        let m = o.message_rstr();
+        m.check_regexp()?;
+        let annotated =
+            m.rewritten(unspell(&annotate_message(&o.message, self.rainbow)).into_owned());
+        // "#{message}#{annotate_message(offense.message)}"
+        let prefix = RStr::utf8(self.status_prefix(o));
+        let full = RStr::interp(&[&prefix, &annotated])?;
+        let mut args = printf_args.to_vec();
+        args.push(&full);
+        RStr::check_printf(&args)?;
+        Ok(full.bytes)
+    }
+
     /// `SimpleTextFormatter#message`: status prefix and the message with
     /// backquoted parts highlighted (the backquotes are dropped).
-    fn message(&self, o: &Offense) -> String {
-        let prefix = if o.disabled {
+    fn message_text(&self, o: &Offense) -> String {
+        self.status_prefix(o) + &annotate_message(&o.message, self.rainbow)
+    }
+
+    fn status_prefix(&self, o: &Offense) -> String {
+        if o.disabled {
             self.rainbow.paint("[Suppressed] ", Color::Magenta)
         } else if o.corrected_with_todo {
             self.rainbow.paint("[Todo] ", Color::Green)
@@ -177,8 +204,7 @@ impl TextFormatter {
             self.rainbow.paint("[Correctable] ", Color::Yellow)
         } else {
             String::new()
-        };
-        prefix + &annotate_message(&o.message, self.rainbow)
+        }
     }
 
     /// `SimpleTextFormatter#report_file`.
@@ -202,45 +228,60 @@ impl TextFormatter {
         self.out.write_all(b"\n")?;
         for o in offenses {
             let (line, col) = position(o, source);
-            let s = format!(
-                "{}:{:>3}:{:>3}: {}\n",
-                self.colored_severity_code(o),
-                line,
-                col + 1,
-                self.message(o)
-            );
+            let sev = self.colored_severity_code(o);
+            let message = match o.message_state {
+                None => self.message_text(o).into_bytes(),
+                Some(_) => self
+                    .message(o, &[&RStr::utf8(sev.as_bytes())])
+                    .map_err(RubyError::into_io)?,
+            };
+            let s = format!("{}:{:>3}:{:>3}: ", sev, line, col + 1);
             self.out.write_all(s.as_bytes())?;
+            self.out.write_all(&message)?;
+            self.out.write_all(b"\n")?;
         }
         Ok(())
     }
 
-    /// `ClangStyleFormatter#report_offense`, into `w`.
-    fn report_offense(&self, w: &mut Vec<u8>, path: &Path, o: &Offense, source: &SourceFile) {
+    /// `ClangStyleFormatter#report_offense`, into `w`. Nothing is written
+    /// for an offense whose message upstream raises on.
+    fn report_offense(
+        &self,
+        w: &mut Vec<u8>,
+        path: &Path,
+        o: &Offense,
+        source: &SourceFile,
+    ) -> Result<(), RubyError> {
         let source = o.source.as_deref().unwrap_or(source);
         let p = smart_path(path, &self.pwd);
         let (line, col) = position(o, source);
+        let mut colored_path = Vec::with_capacity(p.len() + 9);
         if self.rainbow.enabled {
-            w.extend_from_slice(b"\x1b[36m");
-            w.extend_from_slice(&p);
-            w.extend_from_slice(b"\x1b[0m");
+            colored_path.extend_from_slice(b"\x1b[36m");
+            colored_path.extend_from_slice(&p);
+            colored_path.extend_from_slice(b"\x1b[0m");
         } else {
-            w.extend_from_slice(&p);
+            colored_path.extend_from_slice(&p);
         }
-        let rest = format!(
-            ":{}:{}: {}: {}\n",
-            line,
-            col + 1,
-            self.colored_severity_code(o),
-            self.message(o)
-        );
-        w.extend_from_slice(rest.as_bytes());
+        let sev = self.colored_severity_code(o);
+        let message = match o.message_state {
+            None => self.message_text(o).into_bytes(),
+            Some(_) => {
+                let path_arg = RStr::utf8(colored_path.clone());
+                self.message(o, &[&path_arg, &RStr::utf8(sev.as_bytes())])?
+            }
+        };
+        w.extend_from_slice(&colored_path);
+        w.extend_from_slice(format!(":{}:{}: {}: ", line, col + 1, sev).as_bytes());
+        w.extend_from_slice(&message);
+        w.push(b'\n');
         if o.global {
-            return;
+            return Ok(());
         }
         let line0 = line - 1;
         let source_line = source.line_bytes(line0);
         if is_blank(&source_line) {
-            return;
+            return Ok(());
         }
         let (last_line, last_col) = source.line_index().line_col(o.end);
         // report_line
@@ -292,6 +333,27 @@ impl TextFormatter {
         w.extend(std::iter::repeat_n(b' ', space.1));
         w.extend(std::iter::repeat_n(b'^', area));
         w.push(b'\n');
+        Ok(())
+    }
+
+    /// `ClangStyleFormatter#report_file`: the offenses up to one upstream
+    /// raises on, then the exception.
+    fn report_file_clang(
+        &mut self,
+        path: &Path,
+        offenses: &[Offense],
+        source: &SourceFile,
+    ) -> io::Result<()> {
+        let mut w = Vec::new();
+        let mut result = Ok(());
+        for o in offenses {
+            if let Err(e) = self.report_offense(&mut w, path, o, source) {
+                result = Err(e.into_io());
+                break;
+            }
+        }
+        self.out.write_all(&w)?;
+        result
     }
 
     fn report_summary(&mut self, file_count: usize) -> io::Result<()> {
@@ -472,11 +534,18 @@ impl Formatter for TextFormatter {
                 if !offenses.is_empty() {
                     self.count_stats(offenses);
                     self.any_offenses = true;
-                    let mut report = std::mem::take(&mut self.report);
-                    for o in offenses {
-                        self.report_offense(&mut report, path, o, source);
+                    // `finished` reports the files; the report stops where
+                    // upstream's raises.
+                    if self.report_error.is_none() {
+                        let mut report = std::mem::take(&mut self.report);
+                        for o in offenses {
+                            if let Err(e) = self.report_offense(&mut report, path, o, source) {
+                                self.report_error = Some(e);
+                                break;
+                            }
+                        }
+                        self.report = report;
                     }
-                    self.report = report;
                 }
                 // report_file_as_mark
                 let mark = match offenses.iter().max_by_key(|o| o.severity) {
@@ -497,11 +566,7 @@ impl Formatter for TextFormatter {
                         self.step(&ghost)?;
                     }
                 }
-                let mut w = Vec::new();
-                for o in offenses {
-                    self.report_offense(&mut w, path, o, source);
-                }
-                self.out.write_all(&w)
+                self.report_file_clang(path, offenses, source)
             }
             _ if offenses.is_empty() => Ok(()),
             Style::Simple | Style::Quiet => {
@@ -510,11 +575,7 @@ impl Formatter for TextFormatter {
             }
             Style::Clang => {
                 self.count_stats(offenses);
-                let mut w = Vec::new();
-                for o in offenses {
-                    self.report_offense(&mut w, path, o, source);
-                }
-                self.out.write_all(&w)
+                self.report_file_clang(path, offenses, source)
             }
         }
     }
@@ -526,6 +587,10 @@ impl Formatter for TextFormatter {
                 self.out.write_all(b"\nOffenses:\n\n")?;
                 let report = std::mem::take(&mut self.report);
                 self.out.write_all(&report)?;
+            }
+            if let Some(e) = self.report_error.take() {
+                self.out.flush()?;
+                return Err(e.into_io());
             }
         }
         self.report_summary(inspected_files.len())?;

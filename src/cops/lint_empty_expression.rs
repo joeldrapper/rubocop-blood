@@ -28,9 +28,9 @@ use ruby_prism::{EmbeddedStatementsNode, Location, ParenthesesNode, Visit};
 pub const COP_NAME: &str = "Lint/EmptyExpression";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyExpression),
-    notes: "",
+    notes: "copdiff 0 diffs: spec corpus (12), 5 repos own + default config, adversarial edges (parens/interpolation in every position, heredocs, %W/%I, &., numblock/itblock, CRLF, multibyte) at Ruby 2.7/3.3/3.4; no options, no autocorrect",
 };
 
 const MSG: &str = "Avoid empty expressions.";

@@ -228,6 +228,71 @@ impl SourceFile {
         Cow::Owned(decoded.replace("\r\n", "\n"))
     }
 
+    /// The source of `begin..end` for a message that quotes it, as the
+    /// Ruby string upstream's cop gets from `Range#source`: see
+    /// [`Quote`]. Unlike [`Self::text`], it keeps the bytes of a
+    /// `# encoding: binary` source.
+    pub fn quote(&self, begin: usize, end: usize) -> Quote {
+        self.quote_bytes(&self.raw[begin..end])
+    }
+
+    /// [`Self::text`], but a binary source's bytes spelled
+    /// ([`crate::rstring::spell`]) rather than lossy: for a cop that builds
+    /// both its message and its correction from source text. Turn such
+    /// text back into bytes with [`Self::text_bytes`], and give a message
+    /// made by `format` from it [`Self::formatted_state`].
+    pub fn exact_text(&self, begin: usize, end: usize) -> String {
+        self.quote(begin, end).text
+    }
+
+    /// The bytes of text built from [`Self::exact_text`].
+    pub fn text_bytes(&self, text: &str) -> Vec<u8> {
+        if self.encoding.is_binary() {
+            crate::rstring::unspell(text).into_owned()
+        } else {
+            text.as_bytes().to_vec()
+        }
+    }
+
+    /// The state of a message that `format` built from an ASCII template
+    /// and [`Self::exact_text`]s: not plain when it quotes non-ASCII bytes
+    /// of a binary source.
+    pub fn formatted_state(&self, message: &str) -> Option<crate::rstring::State> {
+        (self.encoding.is_binary() && !message.is_ascii())
+            .then_some(crate::rstring::State::FORMATTED_BINARY)
+    }
+
+    /// [`Self::quote`] of bytes taken from this source (a slice of `raw`,
+    /// or bytes a cop derived from one).
+    pub fn quote_bytes(&self, bytes: &[u8]) -> Quote {
+        if self.encoding.is_binary() && !bytes.is_ascii() {
+            let mut lf = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                    continue;
+                }
+                lf.push(bytes[i]);
+                i += 1;
+            }
+            return Quote {
+                text: crate::rstring::spell(&lf),
+                binary: true,
+            };
+        }
+        let text = self.decode_bytes(bytes);
+        let text = if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text.into_owned()
+        };
+        Quote {
+            text,
+            binary: false,
+        }
+    }
+
     /// Byte offset of the 0-based character column `col` on line `line0`,
     /// the inverse of [`LineIndex::line_col`]; clamped to the line's end.
     pub fn byte_at(&self, line0: usize, col: usize) -> usize {
@@ -335,6 +400,62 @@ impl SourceFile {
                 Cow::Owned(out)
             }
         }
+    }
+}
+
+/// Source text a cop quotes in a message (see [`SourceFile::quote`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quote {
+    /// The text: plain UTF-8, or, when `binary`, the bytes
+    /// [`crate::rstring::spell`]ed.
+    pub text: String,
+    /// The quote is a binary string with non-ASCII bytes (a
+    /// `# encoding: binary` source): a message that contains it is not
+    /// plain text. Its [`crate::rstring::State`] depends on how upstream's
+    /// cop builds the message: [`crate::rstring::State::FORMATTED_BINARY`]
+    /// for `format`/`String#%`, [`crate::rstring::State::BINARY`] for
+    /// interpolation or `+`.
+    pub binary: bool,
+}
+
+impl Quote {
+    /// The message state for a message built from this quote the way
+    /// `state` says, or `None` when the message is plain text.
+    pub fn state(&self, state: crate::rstring::State) -> Option<crate::rstring::State> {
+        self.binary.then_some(state)
+    }
+
+    /// The quote of UTF-8 `bytes` (lossily), or of a binary source's
+    /// bytes when `binary`, for a cop that reads the buffer itself.
+    pub fn of_bytes(bytes: &[u8], binary: bool) -> Quote {
+        if binary && !bytes.is_ascii() {
+            return Quote {
+                text: crate::rstring::spell(bytes),
+                binary: true,
+            };
+        }
+        Quote {
+            text: String::from_utf8_lossy(bytes).into_owned(),
+            binary: false,
+        }
+    }
+
+    /// The quote of `text`, a part of this quote's text (a binary string
+    /// stays binary, but only one with non-ASCII bytes is not plain).
+    pub fn part(&self, text: &str) -> Quote {
+        Quote {
+            text: text.to_string(),
+            binary: self.binary && !text.is_ascii(),
+        }
+    }
+
+    /// [`Self::state`] of a message that quotes all of `quotes`: `state`
+    /// when any of them is binary.
+    pub fn state_of<'q>(
+        quotes: impl IntoIterator<Item = &'q Quote>,
+        state: crate::rstring::State,
+    ) -> Option<crate::rstring::State> {
+        quotes.into_iter().any(|q| q.binary).then_some(state)
     }
 }
 

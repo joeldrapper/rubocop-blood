@@ -13,6 +13,10 @@
 //!   `#multi_lhs` splat the inner `mlhs`'s children). Prism keeps a
 //!   `MultiTargetNode` whose only child is another one; we unwrap it. A
 //!   trailing comma (`((a, b),)`) keeps both groups in Parser too.
+//! * Under `parser_prism` (the default from Ruby 3.3) Prism's translator
+//!   collapses nothing in a nested group, and only one level for the whole
+//!   left-hand side (`visit_multi_write_node`, again not with a trailing
+//!   comma): `a, ((b, _)) = foo` has an `mlhs` inside an `mlhs`.
 //!
 //! A variable can start the trailing run of unneeded ones when it is an
 //! `lvasgn` (`LocalVariableTargetNode`) or a `splat` of one whose name is
@@ -26,7 +30,7 @@
 //! occurrence, so `a, _, *_, _ = foo` sees the `*_` "before" the offense and
 //! registers nothing.
 //!
-//! Quirk reproduced: for doubled parentheses (`a, ((b, _)) = foo`) the
+//! Quirk reproduced: under Parser, for doubled parentheses (`a, ((b, _)) = foo`) the
 //! range ends before the outer `)`, so the inner `)` is removed too and the
 //! correction does not parse (upstream's loop then stops).
 
@@ -37,8 +41,8 @@ use ruby_prism::{Location, MultiWriteNode, Node, NodeList, Visit};
 pub const COP_NAME: &str = "Style/TrailingUnderscoreVariable";
 pub const COP: super::Cop = super::Cop {
     native: Some(&TrailingUnderscoreVariable),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (both `AllowNamedUnderscoreVariables` values), autocorrect -a/-A; quirks kept: structural `reverse_index` (`a, _, *_, _ = foo` is accepted), doubled parentheses (`a, ((b, _)) = foo`) also remove the inner `)`",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 12-dir corpus, rubocop spec suite (54), AllowNamedUnderscoreVariables true/false on repos (2.7, 3.4) and edge files (2.7, 3.3, 3.4 parser_prism and parser_whitequark, CRLF, multibyte, heredoc, &., numblock/itblock, nested/doubled parens), -a/-A on repos and minicorpus (61); parser_prism keeps nested doubled-paren groups (Prism translator), Parser collapses them (and its correction also removes the inner `)`); structural `reverse_index` kept (`a, _, *_, _ = foo` accepted)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -52,12 +56,13 @@ impl super::NativeCop for TrailingUnderscoreVariable {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
             allow_named: cop_config
                 .get("AllowNamedUnderscoreVariables")
                 .is_some_and(|v| v.truthy()),
+            prism: matches!(config.parser_engine().as_str(), "parser_prism" | "prism"),
         }))
     }
 
@@ -69,6 +74,8 @@ impl super::NativeCop for TrailingUnderscoreVariable {
 struct Configured {
     /// `AllowNamedUnderscoreVariables` (truthiness, as upstream tests it).
     allow_named: bool,
+    /// Parsed with Prism's Parser translation (see the module docs).
+    prism: bool,
 }
 
 impl super::ConfiguredCop for Configured {
@@ -78,6 +85,7 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             buffer: std::cell::OnceCell::new(),
             allow_named: self.allow_named,
+            prism: self.prism,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -96,8 +104,20 @@ struct Mlhs<'pr> {
     vars: Vec<Node<'pr>>,
 }
 
+/// How a group holding only another group (`((a, b))`) is collapsed.
+#[derive(Clone, Copy, PartialEq)]
+enum Collapse {
+    /// Parser: every level.
+    All,
+    /// Prism's translator, for the whole left-hand side: one level.
+    Once,
+    /// Prism's translator, for a nested group: none.
+    None,
+}
+
 impl<'pr> Mlhs<'pr> {
     fn build(
+        collapse: Collapse,
         lparen: Option<Location<'pr>>,
         rparen: Option<Location<'pr>>,
         lefts: NodeList<'pr>,
@@ -117,11 +137,17 @@ impl<'pr> Mlhs<'pr> {
         vars.extend(rights.iter());
         if let (Some(l), Some(r)) = (lparen, rparen) {
             // `((a, b))`: Parser's `mlhs` holds the inner group's children.
-            if vars.len() == 1
+            if collapse != Collapse::None
+                && vars.len() == 1
                 && !trailing_comma
                 && let Some(inner) = vars[0].as_multi_target_node()
             {
-                let inner = Mlhs::target(&inner);
+                let next = if collapse == Collapse::All {
+                    Collapse::All
+                } else {
+                    Collapse::None
+                };
+                let inner = Mlhs::target(&inner, next);
                 return Mlhs {
                     begin: l.start() as usize,
                     end: r.end() as usize,
@@ -146,8 +172,9 @@ impl<'pr> Mlhs<'pr> {
         }
     }
 
-    fn target(node: &ruby_prism::MultiTargetNode<'pr>) -> Mlhs<'pr> {
+    fn target(node: &ruby_prism::MultiTargetNode<'pr>, collapse: Collapse) -> Mlhs<'pr> {
         Mlhs::build(
+            collapse,
             node.lparen_loc(),
             node.rparen_loc(),
             node.lefts(),
@@ -182,6 +209,7 @@ struct Checker<'a> {
     /// [`crate::source::SourceFile::buffer_source`], computed on first use.
     buffer: std::cell::OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
     allow_named: bool,
+    prism: bool,
     offenses: Vec<Offense>,
 }
 
@@ -251,7 +279,12 @@ impl Checker<'_> {
     fn unneeded_ranges(&self, mlhs: &Mlhs<'_>, masgn: Option<&Masgn>, out: &mut Vec<Unneeded>) {
         for var in &mlhs.vars {
             if let Some(target) = var.as_multi_target_node() {
-                self.unneeded_ranges(&Mlhs::target(&target), None, out);
+                let collapse = if self.prism {
+                    Collapse::None
+                } else {
+                    Collapse::All
+                };
+                self.unneeded_ranges(&Mlhs::target(&target, collapse), None, out);
             }
         }
         if let Some(u) = self.main_node_offense(mlhs, masgn) {
@@ -314,7 +347,13 @@ impl Checker<'_> {
                 .as_array_node()
                 .is_some_and(|a| a.opening_loc().is_none()),
         };
+        let collapse = if self.prism {
+            Collapse::Once
+        } else {
+            Collapse::All
+        };
         let mlhs = Mlhs::build(
+            collapse,
             node.lparen_loc(),
             node.rparen_loc(),
             node.lefts(),
@@ -329,7 +368,10 @@ impl Checker<'_> {
             good.extend_from_slice(u.replacement.as_bytes());
             good.extend(self.buffer_slice(u.end, masgn.end));
             good.extend_from_slice(closing);
-            let message = format!("{MSG_PREFIX}{}`.", String::from_utf8_lossy(&good));
+            // The buffer's text (binary bytes in a binary source).
+            let good = crate::source::Quote::of_bytes(&good, self.source.encoding().is_binary());
+            let message = format!("{MSG_PREFIX}{}`.", good.text);
+            let message_state = good.state(crate::rstring::State::FORMATTED_BINARY);
 
             let mut c = Corrector::new(self.src.len());
             let _ = c.replace(u.begin, u.end, u.replacement.as_bytes().to_vec());
@@ -337,6 +379,13 @@ impl Checker<'_> {
                 let _ = c.insert_after(masgn.begin, masgn.end, closing.to_vec());
             }
             self.add(u.begin, u.end, message, c);
+            if let Some(o) = self
+                .offenses
+                .last_mut()
+                .filter(|o| o.begin == u.begin && o.end == u.end)
+            {
+                o.message_state = message_state;
+            }
         }
     }
 

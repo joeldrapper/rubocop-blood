@@ -25,6 +25,28 @@ pub fn offense(
     }
 }
 
+/// `edits` applied in order to a fresh corrector over `len` bytes, the
+/// replacements `symbol` picks as Symbols (`corrector.replace(range,
+/// :name)`): for an offense's `corrector` when upstream passes a Symbol.
+/// `None` when the edits clobber each other.
+pub fn symbol_corrector(
+    len: usize,
+    edits: &[Edit],
+    symbol: impl Fn(&Edit) -> bool,
+) -> Option<crate::corrector::Corrector> {
+    let mut c = crate::corrector::Corrector::new(len);
+    for e in edits {
+        let r = e.replacement.clone();
+        let done = if symbol(e) {
+            c.replace_symbol(e.begin, e.end, r)
+        } else {
+            c.replace(e.begin, e.end, r)
+        };
+        done.ok()?;
+    }
+    Some(c)
+}
+
 /// The removal edit for `range_by_whole_lines(range, include_final_newline:
 /// true)`: from the start of `begin`'s line through the newline ending
 /// `end`'s line (or the end of the source). Parser's buffer drops the `\r`

@@ -22,8 +22,8 @@ pub const COP_NAME: &str = "Style/RedundantStructKeywordInit";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantStructKeywordInit),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`)",
+    status: super::Status::Verified,
+    notes: "0 diffs (offenses incl. correctable, -a/-A output): spec corpus, 10 corpus variants, difftest -a/-A (rubocop specs, sinatra, rubocop-rspec); TargetRubyVersion 3.1/3.2/3.3/4.0 and parser_whitequark at 3.3 on rails+discourse+edge files; SafeAutoCorrect true, AutoCorrect false; edge files: true/false/nil/other/`(true)` values, duplicate and mixed keyword_init pairs, `::Struct`/`Foo::Struct`/`Struct::new`/`&.`, kwsplats, braced hash, string/quoted/`%s`/escaped-symbol keys, value omission, `&blk`/anonymous `&`/`*`/`**`, blocks/numblock/`it`, heredoc args, comments and disable directives in the removed range, CRLF, BOM, tabs, multibyte, ISO-8859-1, `__END__`; upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`, comments between the previous argument and the pair are removed)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

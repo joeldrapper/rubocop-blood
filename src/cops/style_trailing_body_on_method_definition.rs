@@ -28,9 +28,9 @@ use ruby_prism::{DefNode, Visit};
 pub const COP_NAME: &str = "Style/TrailingBodyOnMethodDefinition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TrailingBodyOnMethodDefinition),
-    notes: "zero diffs (offenses + -a/-A): spec corpus, corpus src/default, IndentationWidth stress and adversarial inputs (rescue/ensure bodies per engine, CRLF, comments, `;` before the def, empty parens cop error)",
+    notes: "0 diffs: spec corpus (g01-g03), 10 corpus variants, difftest --only, -a/-A difftests (corpus + spec mini corpus); fixtures with -a/-A for Layout/IndentationWidth Width 4/0/nil, cop IndentationWidth 3/false/\"4\" (upstream TypeError drops offenses), TargetRubyVersion 2.6/3.3/3.4, ParserEngine parser_prism at 3.3, CRLF, BOM, iso-8859-1 magic encoding, multibyte before def, tabs, rescue/ensure/else bodies, parens and empty-parens cop error, endless defs, defs, nested defs, heredocs, %w/dstr/xstr, csend, ::Const, _1/it, disable directives, EOL comment moves, ;; and backslash continuations",
 };
 
 const MSG: &str = "Place the first line of a multi-line method definition's body on its own line.";

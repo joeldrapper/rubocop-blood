@@ -31,9 +31,9 @@ use trailing_comma::{CallShape, Ctx, Item, Style, Subject};
 pub const COP_NAME: &str = "Style/TrailingCommaInArguments";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TrailingCommaInArguments),
-    notes: "zero diffs (offenses + edits): spec corpus, 5 repos default/src, 4 styles x Ruby 2.7/3.4 on lib trees and adversarial inputs",
+    notes: "verified 2026-12-05: 0 diffs offenses + -a/-A on spec corpus, 5 repos default/src, spec suite (mini for -a/-A), 4 styles x Ruby 2.7/3.4 x both parser engines, adversarial inputs",
 };
 
 const KIND: &str = "parameter of %<article>s method call";

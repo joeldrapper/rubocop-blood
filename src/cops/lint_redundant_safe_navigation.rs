@@ -52,7 +52,7 @@
 //!   change it.
 
 use super::mixins::allowed_methods::AllowedMethods;
-use super::util::{offense, parser_sexp};
+use super::util::{offense, parser_sexp, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -99,6 +99,7 @@ struct Cfg {
     additional_nil_methods: HashSet<Vec<u8>>,
     ruby34: bool,
     prism_engine: bool,
+    whitequark: bool,
 }
 
 impl super::NativeCop for RedundantSafeNavigation {
@@ -146,6 +147,7 @@ impl super::NativeCop for RedundantSafeNavigation {
             additional_nil_methods,
             ruby34: config.target_ruby_version() >= 3.4,
             prism_engine: config.parser_engine() == "parser_prism",
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -299,7 +301,8 @@ impl Cfg {
         let Some(or) = t.nodes[i].node.as_ref().and_then(|n| n.as_or_node()) else {
             return;
         };
-        let Some((dot, lhs_end)) = conversion_with_default(&or, self.prism_engine) else {
+        let Some((dot, lhs_end)) = conversion_with_default(&or, self.prism_engine, self.whitequark)
+        else {
             return;
         };
         let or_end = or.location().end() as usize;
@@ -314,10 +317,13 @@ impl Cfg {
 }
 
 /// `conversion_with_default?`: the `&.` of the captured `csend` and the end
-/// of the `or`'s lhs.
+/// of the `or`'s lhs. Under parser_whitequark a spaced sign folds into the
+/// default literal (`- 0` is `(int 0)`, `- 0.0` is `(float -0.0)`, which is
+/// `== 0.0`), where Prism has a `-@`/`+@` CallNode (`util::signed_numeric`).
 fn conversion_with_default(
     or: &ruby_prism::OrNode<'_>,
     prism_engine: bool,
+    whitequark: bool,
 ) -> Option<((usize, usize), usize)> {
     let lhs = or.left();
     let call = lhs.as_call_node()?;
@@ -333,6 +339,10 @@ fn conversion_with_default(
     }
     let name = call.name().as_slice();
     let rhs = or.right();
+    let rhs = match rhs.as_call_node().filter(|_| whitequark) {
+        Some(sign) => signed_numeric(&sign).unwrap_or(rhs),
+        None => rhs,
+    };
     let ok = match name {
         b"to_h" => rhs
             .as_hash_node()
@@ -1585,6 +1595,31 @@ impl<'pr> Builder<'pr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `src`'s first statement, an `or`, is `conversion_with_default?`.
+    fn conversion(src: &str, whitequark: bool) -> bool {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        conversion_with_default(&stmt.as_or_node().unwrap(), !whitequark, whitequark).is_some()
+    }
+
+    #[test]
+    fn spaced_signed_defaults_fold_under_whitequark() {
+        for src in [
+            "x&.to_i || - 0",
+            "x&.to_i || + 0",
+            "x&.to_f || - 0.0",
+            "x&.to_f || + 0.0",
+        ] {
+            assert!(conversion(src, true), "{src}");
+            assert!(!conversion(src, false), "{src}");
+        }
+        assert!(conversion("x&.to_i || -0", false));
+        assert!(!conversion("x&.to_i || - 1", true));
+        assert!(!conversion("x&.to_i || - -0", true));
+    }
 
     #[test]
     fn snake_case_constants() {

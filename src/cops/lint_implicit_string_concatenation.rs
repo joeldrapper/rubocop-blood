@@ -184,11 +184,14 @@ impl<'a, 'f> Walker<'a, 'f> {
             if !quoted(lhs) {
                 continue;
             }
+            let (lq, rq) = (self.display_str(lhs), self.display_str(rhs));
             let mut message = format!(
                 "Combine {} and {} into a single string literal, rather than using implicit string concatenation.",
-                self.display_str(lhs),
-                self.display_str(rhs)
+                lq.text, rq.text
             );
+            // `format`, then `<<` of ASCII text, which keeps its state.
+            let message_state =
+                crate::source::Quote::state_of([&lq, &rq], crate::rstring::State::FORMATTED_BINARY);
             match parent {
                 Some(Parent::Array) => message.push_str(FOR_ARRAY),
                 Some(Parent::Send) => message.push_str(FOR_METHOD),
@@ -217,31 +220,38 @@ impl<'a, 'f> Walker<'a, 'f> {
                     replacement_json: None,
                 }
             };
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                message,
-                lb,
-                re,
-                Some(vec![edit]),
-            ));
+            self.offenses.push(
+                offense(
+                    COP_NAME,
+                    Severity::Warning,
+                    message,
+                    lb,
+                    re,
+                    Some(vec![edit]),
+                )
+                .with_message_state(message_state),
+            );
         }
     }
 
-    fn display_str(&self, node: &Node<'_>) -> String {
+    fn display_str(&self, node: &Node<'_>) -> crate::source::Quote {
         let (b, e) = range(node);
         let source = &self.file.source.raw[b..e];
         if !source.contains(&b'\n') {
-            return self.file.source.text(b, e).into_owned();
+            return self.file.source.quote(b, e);
         }
         let mut c = Collector {
             path: self.file.path.as_os_str().as_encoded_bytes(),
             out: vec![],
         };
         c.visit(node);
-        match ValueEncoding::of(self.file.source) {
+        let text = match ValueEncoding::of(self.file.source) {
             ValueEncoding::Binary => binary_inspect(&c.out),
             _ => utf8_inspect(&c.out, utf8_external()),
+        };
+        crate::source::Quote {
+            text,
+            binary: false,
         }
     }
 }

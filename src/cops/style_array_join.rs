@@ -21,9 +21,9 @@ const MSG: &str = "Favor `Array#join` over `Array#*`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArrayJoin),
-    notes: "zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A)",
+    notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture",
 };
 
 pub struct ArrayJoin;

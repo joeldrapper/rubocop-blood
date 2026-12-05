@@ -27,7 +27,12 @@
 //!   the outer body, in both ASTs.
 //! * `String#upcase`/`#downcase` are full Unicode case mappings applied char
 //!   by char (Ruby has no final-sigma rule, so `char::to_lowercase`, not
-//!   `str::to_lowercase`); `String#strip` drops `\0` and `\s` at both ends.
+//!   `str::to_lowercase`) on the UTF-8 text Parser's buffer holds (a
+//!   Latin-1 or Shift_JIS file is transcoded, and upstream writes the
+//!   corrected file back as UTF-8, which the runner reproduces). A binary
+//!   (`# encoding: binary`) buffer keeps its raw bytes, and Ruby maps only
+//!   their ASCII letters, so that case works on raw bytes. `String#strip`
+//!   drops `\0` and `\s` at both ends.
 
 use super::util::offense;
 use crate::config::{Config, CopConfig};
@@ -40,7 +45,7 @@ pub const COP_NAME: &str = "Naming/HeredocDelimiterCase";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&HeredocDelimiterCase),
-    notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; EnforcedStyle lowercase on the default repos (10341 offenses); edge cases (nested, CRLF, xstr, Unicode case mapping, body-line match); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop spec suite",
+    notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; EnforcedStyle lowercase on the default repos (10341 offenses); edge cases (nested, CRLF, xstr, Unicode case mapping, body-line match, binary/Latin-1/Shift_JIS/UTF-8 sources, both styles, report and -A); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop spec suite",
 };
 
 pub struct HeredocDelimiterCase;
@@ -72,11 +77,10 @@ impl super::NativeCop for HeredocDelimiterCase {
         Ok(Box::new(Cfg { uppercase }))
     }
 
-    // Corrections stay in the bridge for now: a binary-encoded source with a
-    // non-ASCII byte in the delimiter would be rewritten from the lossy
-    // decoded text (Codex review on PR #86).
+    // 0 diffs on difftest -a/-A (rails, mastodon, discourse), -A on the
+    // rubocop spec suite, and the binary/Latin-1/Shift_JIS/UTF-8 edge files.
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -98,26 +102,53 @@ struct Walker<'a> {
     offenses: Vec<Offense>,
 }
 
-/// Ruby's `String#strip`: `\0` and whitespace off both ends.
-fn ruby_strip(s: &str) -> &str {
-    s.trim_matches(|c: char| matches!(c, '\0' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'))
+/// Ruby's `String#strip`: `\0` and whitespace off both ends (all ASCII,
+/// so the same on UTF-8 text and on a binary buffer's bytes).
+fn ruby_strip(s: &[u8]) -> &[u8] {
+    let ws = |b: &u8| matches!(b, b'\0' | b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
+    let start = s.iter().position(|b| !ws(b)).unwrap_or(s.len());
+    let end = s.iter().rposition(|b| !ws(b)).map_or(start, |e| e + 1);
+    &s[start..end]
 }
 
 impl Walker<'_> {
-    /// `correct_delimiters`: `upcase` or `downcase`, as Ruby maps a string
-    /// of the buffer's encoding (only ASCII letters in a binary buffer).
-    fn correct(&self, s: &str) -> String {
-        let ascii = self.src.encoding().is_binary();
+    /// `Range#source` as bytes: the raw bytes of a binary (ASCII-8BIT)
+    /// buffer, which Parser keeps as is, else the UTF-8 text Parser's buffer
+    /// holds (transcoded, CRLF as LF).
+    fn source(&self, begin: usize, end: usize) -> Vec<u8> {
+        if self.src.encoding().is_binary() {
+            self.src.raw[begin..end].to_vec()
+        } else {
+            self.src.text(begin, end).into_owned().into_bytes()
+        }
+    }
+
+    /// `correct_delimiters`: `upcase` or `downcase`. On an ASCII-8BIT
+    /// string Ruby maps only ASCII letters and keeps every other byte; on
+    /// UTF-8 it applies the full Unicode mapping char by char.
+    fn correct(&self, s: &[u8]) -> Vec<u8> {
+        if self.src.encoding().is_binary() {
+            return s
+                .iter()
+                .map(|b| {
+                    if self.cfg.uppercase {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+        }
+        let text = String::from_utf8_lossy(s);
         let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            match (self.cfg.uppercase, ascii) {
-                (true, true) => out.push(c.to_ascii_uppercase()),
-                (false, true) => out.push(c.to_ascii_lowercase()),
-                (true, false) => out.extend(c.to_uppercase()),
-                (false, false) => out.extend(c.to_lowercase()),
+        for c in text.chars() {
+            if self.cfg.uppercase {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
             }
         }
-        out
+        out.into_bytes()
     }
 
     /// `on_heredoc` for a heredoc with opener `opening`, terminator line
@@ -138,17 +169,17 @@ impl Walker<'_> {
                 end_end -= 1;
             }
         }
-        let end_source = self.src.text(end_begin, end_end);
+        let end_source = self.source(end_begin, end_end);
         let delimiter = ruby_strip(&end_source);
         let corrected = self.correct(delimiter);
-        if delimiter == corrected {
+        if delimiter == corrected.as_slice() {
             return;
         }
         let body_begin = super::util::line_start_of(self.src, body_first.min(end_begin));
-        let body = self.src.text(body_begin, end_begin);
+        let body = self.source(body_begin, end_begin);
         if body
-            .split_inclusive('\n')
-            .any(|line| ruby_strip(line) == corrected)
+            .split_inclusive(|&b| b == b'\n')
+            .any(|line| ruby_strip(line) == corrected.as_slice())
         {
             return;
         }
@@ -157,15 +188,13 @@ impl Walker<'_> {
             Edit {
                 begin: open_begin,
                 end: open_end,
-                replacement: self
-                    .correct(&self.src.text(open_begin, open_end))
-                    .into_bytes(),
+                replacement: self.correct(&self.source(open_begin, open_end)),
                 replacement_json: None,
             },
             Edit {
                 begin: end_begin,
                 end: end_end,
-                replacement: self.correct(&end_source).into_bytes(),
+                replacement: self.correct(&end_source),
                 replacement_json: None,
             },
         ];

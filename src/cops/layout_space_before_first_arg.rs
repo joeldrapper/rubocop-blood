@@ -25,8 +25,10 @@ use std::collections::HashSet;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceBeforeFirstArg),
-    status: super::Status::Ported,
-    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`).",
+    status: super::Status::Verified,
+    notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). 0 diffs: spec corpus \
+            (also -A), 10 corpus variants, AllowForAlignment false and TargetRubyVersion 2.7 \
+            on rails/discourse, -a/-A on rails/mastodon/discourse; native autocorrect.",
     ..super::Cop::BRIDGE
 };
 

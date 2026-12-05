@@ -14,6 +14,10 @@
 //! The offense is on the send (receiver to `each`, or to `)` of `each()`)
 //! and the correction replaces it with `"#{max - min}.times"` (`max + 1`
 //! for `..`), with Ruby's arbitrary-precision integers.
+//!
+//! Under parser_whitequark a spaced sign folds into the literal (`(- 1..3)`
+//! is `(range (int -1) (int 3))`), where Prism has a `-@`/`+@` CallNode
+//! (`util::signed_numeric`).
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
@@ -36,6 +40,8 @@ struct Configured {
     ruby27: bool,
     /// Target Ruby 3.4 or later: `it` makes an `itblock`.
     ruby34: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for EachForSimpleLoop {
@@ -52,6 +58,7 @@ impl super::NativeCop for EachForSimpleLoop {
         Ok(Box::new(Configured {
             ruby27: v >= 2.7,
             ruby34: v >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -67,15 +74,23 @@ impl super::ConfiguredCop for Configured {
             &file.parse.node(),
             self.ruby27,
             self.ruby34,
+            self.whitequark,
         )
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, ruby27: bool, ruby34: bool) -> Vec<Offense> {
+pub fn check(
+    src: &[u8],
+    root: &Node<'_>,
+    ruby27: bool,
+    ruby34: bool,
+    whitequark: bool,
+) -> Vec<Offense> {
     let mut v = Checker {
         src,
         ruby27,
         ruby34,
+        whitequark,
         offenses: vec![],
     };
     v.visit(root);
@@ -86,6 +101,7 @@ struct Checker<'a> {
     src: &'a [u8],
     ruby27: bool,
     ruby34: bool,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -198,6 +214,19 @@ fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
 impl Checker<'_> {
     /// The value of a Parser `int`: an integer literal or `__LINE__`.
     fn int(&self, node: &Node<'_>) -> Option<BigInt> {
+        if self.whitequark
+            && let Some(sign) = node.as_call_node()
+            && let Some(lit) = crate::cops::util::signed_numeric(&sign)
+        {
+            let value = lit.as_integer_node()?.value();
+            let (neg, digits) = value.to_u32_digits();
+            let v = BigInt::new(neg, digits);
+            return Some(if sign.name().as_slice() == b"-@" {
+                v.negate()
+            } else {
+                v
+            });
+        }
         if let Some(i) = node.as_integer_node() {
             let value = i.value();
             let (neg, digits) = value.to_u32_digits();
@@ -296,9 +325,18 @@ mod tests {
     use super::*;
 
     fn run_with(src: &str, ruby27: bool, ruby34: bool) -> Vec<(String, String)> {
+        run_engine(src, ruby27, ruby34, false)
+    }
+
+    fn run_engine(
+        src: &str,
+        ruby27: bool,
+        ruby34: bool,
+        whitequark: bool,
+    ) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), ruby27, ruby34)
+        check(src.as_bytes(), &result.node(), ruby27, ruby34, whitequark)
             .into_iter()
             .map(|o| {
                 (
@@ -364,5 +402,20 @@ mod tests {
         assert!(run_with("(1..5).each { it }", true, true).is_empty());
         assert_eq!(run_with("(1..5).each { it }", true, false).len(), 1);
         assert_eq!(run_with("(1..5).each { _1 }", false, false).len(), 1);
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        let wq = |src: &str| run_engine(src, true, false, true);
+        assert_eq!(
+            wq("(- 1..3).each { }"),
+            vec![("(- 1..3).each".into(), "5.times".into())]
+        );
+        assert_eq!(
+            wq("(+ 1..+ 4).each { }"),
+            vec![("(+ 1..+ 4).each".into(), "4.times".into())]
+        );
+        assert!(run("(- 1..3).each { }").is_empty());
+        assert!(wq("(- -1..3).each { }").is_empty());
     }
 }

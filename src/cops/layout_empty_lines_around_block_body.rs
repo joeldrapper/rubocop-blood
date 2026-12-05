@@ -46,6 +46,10 @@ impl super::NativeCop for EmptyLinesAroundBlockBody {
         let style = Style::from_config(cop_config, &[Style::NoEmptyLines, Style::EmptyLines])?;
         Ok(Box::new(Settings { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

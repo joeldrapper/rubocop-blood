@@ -53,6 +53,10 @@ impl super::NativeCop for NilLambda {
         // applied by the runner.
         Ok(Box::new(Configured))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured;

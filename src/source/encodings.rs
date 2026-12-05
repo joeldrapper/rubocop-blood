@@ -81,6 +81,12 @@ impl Encoding {
     pub fn is_binary(&self) -> bool {
         self.kind == Kind::Binary
     }
+
+    /// Whether native code transcodes this encoding to UTF-8 the way Ruby
+    /// does (a single- or multi-byte table), so `decode_bytes` is exact.
+    pub fn transcodes(&self) -> bool {
+        matches!(self.kind, Kind::SingleByte(_) | Kind::MultiByte(_))
+    }
 }
 
 /// Ruby's locale charmap: UTF-8 when the locale says so, else US-ASCII (the

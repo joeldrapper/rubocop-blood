@@ -85,7 +85,7 @@ require 'rubocop'
 require 'timeout'
 
 module RuboCopNativeWorker
-  PROTOCOL_VERSION = 5
+  PROTOCOL_VERSION = 7
 
   # Options every cop instance gets. Disable comments come from the client
   # (`disabled` in the inspect request) and cop names are added by the
@@ -469,6 +469,11 @@ module RuboCopNativeWorker
       unknown = config_entry(header).register_cop_set(header.fetch('set'), header.fetch('names'),
                                                       header['autocorrect'], stdin: header['stdin'] == true)
       { 'ok' => true, 'unknown' => unknown, 't' => { 'cops_us' => RuboCopNativeWorker.now_us - t0 } }
+    rescue StandardError, SyntaxError, LoadError => e
+      # A cop that rejects its configuration (`RuboCop::ValidationError`
+      # from `Base#initialize`) raises where upstream builds its team, which
+      # no one rescues before `CLI#run`: the run ends.
+      { 'ok' => false, 'crash' => true, 'rubocop_error' => e.is_a?(RuboCop::Error), 'error' => crash_data(e) }
     end
 
     def config_entry(header)
@@ -518,7 +523,14 @@ module RuboCopNativeWorker
       map = OffsetMap.for(src, document ? document.buffer : ps.buffer)
       status = cop_set.autocorrect?
       offenses = report.offenses.map { |o| offense_data(o, map, status) }
-      errors = report.errors.map { |e| cop_error_data(e) }
+      begin
+        errors = report.errors.map { |e| cop_error_data(e) }
+      rescue StandardError => e
+        # `Team#process_errors` itself raised, e.g. `#line` of an error whose
+        # offense has no location (Metrics/ParameterLists with `Max: -1`):
+        # nothing rescues that upstream, so the run ends.
+        return { 'ok' => false, 'crash' => true, 'error' => crash_data(e) }
+      end
       response = {
         'ok' => true,
         'offenses' => offenses,
@@ -601,12 +613,14 @@ module RuboCopNativeWorker
     # `[begin, end, insert_before, replacement, insert_after, children]`, in
     # byte offsets; `replacement` is null for none, `children` is left out
     # when there are none. Text that is not valid UTF-8 is `{"b64": ...}`;
-    # a replacement that is not a String (a cop bug) is sent as Parser
-    # would write it (`[replacement].join`).
+    # a replacement that is not a String (a cop bug: `replace(range, :sym)`)
+    # is `{"class": ..., "text": ...}`, the text as Parser would write it
+    # (`[replacement].join`): it never equals a String replacement, and
+    # rubocop-md can't rewrite a Markdown file with it.
     def action_data(action, map)
       range = action.range
       data = [map.byte(range.begin_pos), map.byte(range.end_pos), text_data(action.insert_before),
-              action.replacement.nil? ? nil : text_data(action.replacement), text_data(action.insert_after)]
+              replacement_data(action.replacement), text_data(action.insert_after)]
       children = children_of(action)
       data << children.map { |c| action_data(c, map) } unless children.empty?
       data
@@ -626,9 +640,11 @@ module RuboCopNativeWorker
       def insert_before = text(@action.insert_before, @action.range.first_line)
       def insert_after = text(@action.insert_after, @action.range.last_line)
 
+      # Not a String: `Document#corrected_source` raises on it (`gsub!`),
+      # so it stays as the cop gave it, for the client to see.
       def replacement
         r = @action.replacement
-        r.nil? ? nil : text(r, @action.range.first_line)
+        r.is_a?(String) ? text(r, @action.range.first_line) : r
       end
 
       def children = @action.instance_variable_get(:@children).map { |c| MarkdownAction.new(c, @document) }
@@ -646,6 +662,15 @@ module RuboCopNativeWorker
     def text_data(text)
       text = [text].join unless text.is_a?(String)
       utf8?(text) ? text : { 'b64' => Base64.strict_encode64(text.b) }
+    end
+
+    def replacement_data(replacement)
+      return if replacement.nil?
+      return text_data(replacement) if replacement.is_a?(String)
+
+      text = [replacement].join
+      data = { 'class' => replacement.class.name }
+      data.merge!(utf8?(text) ? { 'text' => text } : { 'b64' => Base64.strict_encode64(text.b) })
     end
 
     # Answers `CommentConfig#cop_enabled_at_lines?` (and so
@@ -698,7 +723,7 @@ module RuboCopNativeWorker
       data = {
         'cop' => offense.cop_name,
         'sev' => offense.severity.name.to_s,
-        'msg' => offense.message,
+        'msg' => message_data(offense.message),
         'b' => map.byte(loc.begin_pos),
         'e' => map.byte(loc.end_pos),
         'correctable' => offense.correctable?
@@ -712,7 +737,15 @@ module RuboCopNativeWorker
         data['safe'] = offense.correction_safe ? true : false
         data['edits'] = offense.corrections.map do |c|
           r = c.replacement
-          next [map.byte(c.begin_pos), map.byte(c.end_pos), r] if r.is_a?(String)
+          if r.is_a?(String)
+            # A replacement that is not plain text also sends its state
+            # (as `message_data` does), which decides what `--format json`
+            # prints or raises.
+            state = string_state(r)
+            next [map.byte(c.begin_pos), map.byte(c.end_pos), r] unless state
+
+            next [map.byte(c.begin_pos), map.byte(c.end_pos), r, nil, nil, state]
+          end
 
           # A cop passed a non-string to `corrector.replace` (upstream bug):
           # `--format json` prints the object, so send its JSON text.
@@ -720,6 +753,34 @@ module RuboCopNativeWorker
         end
       end
       data
+    end
+
+    # An offense's message: the string when it is plain UTF-8 text, else
+    # `{"b64": bytes, "enc": encoding name, "cr": "7bit"|"valid"|"broken"}`
+    # with the coderange Ruby has cached for it, which can be wrong
+    # (`format` of a binary string flags the result 7-bit). Encoding and
+    # coderange decide what upstream's formatters print or raise.
+    def message_data(msg)
+      msg = msg.to_s
+      state = string_state(msg)
+      return msg unless state
+
+      { 'b64' => Base64.strict_encode64(msg.unpack1('a*')), **state }
+    end
+
+    # `nil` for plain text (ASCII, or valid UTF-8 that Ruby knows to be),
+    # else `{"enc" => encoding name, "cr" => cached coderange}`.
+    def string_state(str)
+      ascii = str.ascii_only?
+      real_ascii = str.each_byte.all? { |b| b < 0x80 }
+      return if ascii && real_ascii
+      return if !ascii && str.encoding == Encoding::UTF_8 && str.valid_encoding? && utf8?(str)
+
+      cr = if ascii then '7bit'
+           elsif str.valid_encoding? then 'valid'
+           else 'broken'
+           end
+      { 'enc' => str.encoding.name, 'cr' => cr }
     end
 
     # A cop error caught by the Commissioner, classified like Team#process_errors.
@@ -760,8 +821,11 @@ module RuboCopNativeWorker
       json = begin
         JSON.generate(response)
       rescue JSON::GeneratorError, EncodingError
-        JSON.generate(sanitize(response))
+        nil
       end
+      # The generator copies a string Ruby wrongly takes for ASCII (`format`
+      # of a binary string) as is, which is not JSON's UTF-8.
+      json = JSON.generate(sanitize(response)) unless json && utf8?(json)
       @out.write(json, "\n")
       @out.flush
     end
@@ -774,7 +838,9 @@ module RuboCopNativeWorker
       when Hash
         value.to_h do |k, v|
           if k == 'edits'
-            [k, v.map { |b, e, r, *rest| utf8?(r) ? [b, e, r, *rest] : [b, e, scrub(r), Base64.strict_encode64(r.b)] }]
+            [k, v.map do |b, e, r, *rest|
+              utf8?(r) ? [b, e, r, *rest] : [b, e, scrub(r), Base64.strict_encode64(r.b), *rest.drop(1)]
+            end]
           else
             [k, sanitize(v)]
           end
@@ -785,9 +851,11 @@ module RuboCopNativeWorker
       end
     end
 
-    def utf8?(str) = str.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+    # On a fresh copy of the bytes: a copy made with `dup` keeps a wrong
+    # cached coderange (see `message_data`).
+    def utf8?(str) = str.unpack1('a*').force_encoding(Encoding::UTF_8).valid_encoding?
 
-    def scrub(str) = str.dup.force_encoding(Encoding::UTF_8).scrub("�")
+    def scrub(str) = str.unpack1('a*').force_encoding(Encoding::UTF_8).scrub("�")
   end
 end
 
