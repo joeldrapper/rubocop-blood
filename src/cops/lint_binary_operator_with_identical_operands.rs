@@ -121,7 +121,8 @@ impl Checker<'_> {
             return;
         }
         let Some(recv) = call.receiver() else { return };
-        if name == b"=~" && self.static_regexp(&recv) {
+        // Only the infix form is `match_with_lvasgn`; `/a/.=~(/a/)` stays a send.
+        if name == b"=~" && call.call_operator_loc().is_none() && self.static_regexp(&recv) {
             return;
         }
         let Some(first) = parser_args(call.arguments(), call.block())
