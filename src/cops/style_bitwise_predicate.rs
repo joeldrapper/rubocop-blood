@@ -181,6 +181,8 @@ impl Checker<'_> {
         neg != sign_neg
     }
 
+    /// The node's source as upstream reports it: a binary source's raw
+    /// bytes show as U+FFFD in its message and `--format json` edits.
     fn src(&self, node: &Node<'_>) -> String {
         let loc = node.location();
         self.source
@@ -215,8 +217,8 @@ impl Checker<'_> {
         }
         .or_else(|| {
             (name == b"==" && in_begin && args.len() == 1 && {
-                let flags = self.eq.sexp(&args[0]);
-                self.eq.sexp(&rhs) == flags || self.eq.sexp(&lhs) == flags
+                // Parser node `==`, not `eql?`: `1i == 1.0i`.
+                self.eq.equal(&rhs, &args[0]) || self.eq.equal(&lhs, &args[0])
             })
             .then_some("allbits?")
         })
