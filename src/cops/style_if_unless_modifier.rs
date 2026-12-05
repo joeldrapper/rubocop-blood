@@ -63,7 +63,8 @@ pub const COP: super::Cop = super::Cop {
             SpaceInsideParens styles. Fixed in verification: binary sources measured in bytes, \
             and a fixed-UTF-8 AllowedPattern on a non-ASCII binary line raises as upstream. \
             Review fixes: regexp comments ((?#..), x-mode #) don't make a pattern fixed-UTF-8; \
-            high bytes match no character class (U+0378 stand-in), as in Ruby's binary match. \
+            each high byte has its own stand-in (U+40000 + byte, unassigned) in no character \
+            class, as in Ruby's binary match. \
             A pattern the shared regex compiler rejects (`\\u{41 e9}`) bridges.",
 };
 
@@ -1779,14 +1780,22 @@ fn fixed_utf8(source: &str, extended: bool) -> bool {
 }
 
 /// A binary source's bytes as text to measure and match: one character
-/// per byte. A non-ASCII byte becomes U+0378, an unassigned code point: like
-/// a high byte in Ruby's binary matching it is in no character class
-/// (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, ...), but matches `.`, negated
-/// classes and `\W`/`\S`. (U+0080 would be a control character.)
+/// per byte. A non-ASCII byte `b` becomes U+40000 + `b`, an unassigned code
+/// point of its own: like a high byte in Ruby's binary matching it is in no
+/// character class (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, `\h`, ...)
+/// and has no case folding, but matches `.`, negated classes and `\W`/`\S`;
+/// distinct bytes stay distinct for backreferences. (U+0080 would be a
+/// control character.)
 fn bytes_as_chars(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .map(|&b| if b < 0x80 { b as char } else { '\u{378}' })
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                char::from_u32(0x40000 + b as u32).expect("plane 4 code point")
+            }
+        })
         .collect()
 }
 
@@ -2288,14 +2297,32 @@ mod tests {
 
     #[test]
     fn binary_high_bytes_match_no_class() {
-        let t = bytes_as_chars(b"\xe9\xff");
+        let all: Vec<u8> = (0x80..=0xff).collect();
+        let t = bytes_as_chars(&all);
         for re in [
             "[[:cntrl:]]",
             "[[:print:]]",
             "[[:graph:]]",
             "[[:alpha:]]",
+            "[[:alnum:]]",
+            "[[:punct:]]",
+            "[[:space:]]",
+            "[[:blank:]]",
+            "[[:upper:]]",
+            "[[:lower:]]",
+            "[[:xdigit:]]",
+            "[[:word:]]",
+            "(?i)[[:upper:]]",
+            "(?i)[[:lower:]]",
+            "(?i)[a-z]",
             "(?u)\\w",
+            "(?u)\\d",
+            "(?u)\\s",
             "\\s",
+            "\\h",
+            "\\R",
+            "(.)\\1",
+            "(?i)(.)\\1",
         ] {
             let re = crate::config::regex::compile(re, 0).unwrap();
             assert!(re.find(&t).is_none(), "{re:?}");
@@ -2306,9 +2333,12 @@ mod tests {
             "^\\S\\S$",
             "^[^a]{2}$",
             "^[[:^cntrl:]]{2}$",
+            "^\\H\\H$",
+            "^\\X\\X$",
+            "^[^\\x00-\\x7f]{2}$",
         ] {
             let re = crate::config::regex::compile(re, 0).unwrap();
-            assert!(re.find(&t).is_some(), "{re:?}");
+            assert!(re.find(&bytes_as_chars(b"\xe9\xff")).is_some(), "{re:?}");
         }
     }
 }
