@@ -1690,20 +1690,25 @@ impl crate::cops::ConfiguredCop for Configured {
 struct Finder<'a> {
     cop: &'a Configured,
     ctx: &'a Ctx<'a>,
-    /// Decodes the method name: Parser's buffer is UTF-8 whatever the
-    /// source encoding (`def laté` in a Latin-1 file is named `laté`).
+    /// Decodes method names: Parser's buffer is UTF-8 whatever the source
+    /// encoding (`def laté` in a Latin-1 file is named `laté`).
     source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
 }
 
 impl Finder<'_> {
-    fn check(&mut self, name: &[u8], body: &Node<'_>, begin: usize, end: usize) {
-        // Parser's buffer is UTF-8 whatever the source encoding; a binary
-        // source's bytes stay as they are.
-        let quote = self.source.quote_bytes(name);
-        let name = self.source.decode_bytes(name);
-        if self.cop.allowed.allowed(&name) {
+    /// Scores the method `name` (as `AllowedMethods` sees it), quoted in
+    /// the message as `quote`.
+    fn check(
+        &mut self,
+        name: &str,
+        quote: crate::source::Quote,
+        body: &Node<'_>,
+        begin: usize,
+        end: usize,
+    ) {
+        if self.cop.allowed.allowed(name) {
             return;
         }
         let name = &quote.text;
@@ -1764,9 +1769,12 @@ impl<'pr> Visit<'pr> for Finder<'_> {
     fn visit_def_node(&mut self, node: &DefNode<'pr>) {
         if let Some(body) = node.body() {
             let loc = node.location();
-            // Parser's name is the token (`def ~@` is `:~@`, not `:~`).
+            // Parser's name is the token (`def ~@` is `:~@`, not `:~`), in
+            // its UTF-8 buffer; a binary source's bytes stay as they are.
+            let name = node.name_loc().as_slice();
             self.check(
-                node.name_loc().as_slice(),
+                &self.source.decode_bytes(name),
+                self.source.quote_bytes(name),
                 &body,
                 loc.start() as usize,
                 loc.end() as usize,
@@ -1776,14 +1784,22 @@ impl<'pr> Visit<'pr> for Finder<'_> {
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(name) = define_method_name(node, self.ctx.src, self.ctx.path)
+        if let Some(name) = define_method_name(node, self.source, self.ctx.src, self.ctx.path)
             && let Some(body) = node
                 .block()
                 .and_then(|b| b.as_block_node())
                 .and_then(|b| b.body())
         {
             let loc = node.location();
-            self.check(&name, &body, loc.start() as usize, loc.end() as usize);
+            // Already Parser's value: not decoded again.
+            let quote = crate::source::Quote::of_bytes(&name, self.source.encoding().is_binary());
+            self.check(
+                &String::from_utf8_lossy(&name),
+                quote,
+                &body,
+                loc.start() as usize,
+                loc.end() as usize,
+            );
         }
         visit_call_node(self, node);
     }
@@ -1792,8 +1808,13 @@ impl<'pr> Visit<'pr> for Finder<'_> {
 /// `(any_block (send nil? :define_method ({sym str} $_)) _ _)`: the name
 /// of a `define_method` call with a block and one plain symbol or
 /// single-line string argument (`__FILE__` included: Parser has it as a
-/// `str` of the file's path).
-fn define_method_name(node: &CallNode<'_>, src: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+/// `str` of the file's path), as Parser has it: see [`literal_value`].
+fn define_method_name(
+    node: &CallNode<'_>,
+    source: &crate::source::SourceFile,
+    src: &[u8],
+    path: &[u8],
+) -> Option<Vec<u8>> {
     if node.receiver().is_some()
         || node.name().as_slice() != b"define_method"
         || !matches!(node.block(), Some(Node::BlockNode { .. }))
@@ -1817,7 +1838,7 @@ fn define_method_name(node: &CallNode<'_>, src: &[u8], path: &[u8]) -> Option<Ve
             ) {
                 return None;
             }
-            Some(s.unescaped().to_vec())
+            Some(literal_value(source, src, &arg, s.unescaped()))
         }
         Node::StringNode { .. } => {
             let s = arg.as_string_node().unwrap();
@@ -1830,11 +1851,58 @@ fn define_method_name(node: &CallNode<'_>, src: &[u8], path: &[u8]) -> Option<Ve
             ) {
                 return None;
             }
-            Some(s.unescaped().to_vec())
+            Some(literal_value(source, src, &arg, s.unescaped()))
         }
         Node::SourceFileNode { .. } => Some(path.to_vec()),
         _ => None,
     }
+}
+
+/// A `sym`/`str` literal's value as Parser has it. In a transcoded file
+/// (Latin-1, Shift_JIS, ...) Parser lexes the source transcoded to UTF-8,
+/// so a source character is UTF-8 in the value while an escape keeps its
+/// bytes (`"\u00e9"` is `é` either way). Prism's value keeps the source
+/// encoding and cannot tell the two apart, so the literal's source is
+/// transcoded and parsed again on its own (as Naming/MethodName does).
+fn literal_value(
+    source: &crate::source::SourceFile,
+    src: &[u8],
+    node: &Node<'_>,
+    unescaped: &[u8],
+) -> Vec<u8> {
+    if !source.encoding().transcodes() {
+        return unescaped.to_vec();
+    }
+    let slice = |l: Location<'_>| &src[l.start() as usize..l.end() as usize];
+    let mut snippet: Vec<u8> = Vec::new();
+    if let Some(s) = node.as_string_node()
+        && let Some(opening) = s.opening_loc()
+        && opening.as_slice().starts_with(b"<<")
+    {
+        snippet.extend_from_slice(opening.as_slice());
+        snippet.push(b'\n');
+        snippet.extend_from_slice(slice(s.content_loc()));
+        if let Some(closing) = s.closing_loc() {
+            snippet.extend_from_slice(closing.as_slice());
+        }
+        snippet.push(b'\n');
+    } else {
+        snippet.extend_from_slice(slice(node.location()));
+    }
+    if snippet.is_ascii() {
+        return unescaped.to_vec();
+    }
+    let text = source.decode_bytes(&snippet).into_owned();
+    let result = ruby_prism::parse(text.as_bytes());
+    result
+        .node()
+        .as_program_node()
+        .and_then(|p| p.statements().body().iter().next())
+        .and_then(|n| match n.as_string_node() {
+            Some(s) => Some(s.unescaped().to_vec()),
+            None => n.as_symbol_node().map(|s| s.unescaped().to_vec()),
+        })
+        .unwrap_or_else(|| source.decode_bytes(unescaped).into_owned().into_bytes())
 }
 
 pub(crate) fn opening_interpolates(opening: Option<Location<'_>>) -> bool {
@@ -2100,6 +2168,37 @@ mod tests {
             let yml = format!("AllCops:\n  NewCops: disable\n{name}:\n  Max: {max}\n");
             assert_eq!(messages(kind, name, &yml, src), [want], "{name} Max {max}");
         }
+    }
+
+    /// A `define_method` name is a literal's value: its source characters
+    /// are transcoded, its escapes are not decoded again (`"\u00e9"` is
+    /// `é`, not `Ã©`), and `AllowedMethods` sees the same name.
+    #[test]
+    fn latin1_define_method_names() {
+        let src = b"# encoding: iso-8859-1\n\
+            define_method(\"\\u00e9\") { a if b }\n\
+            define_method(:\xe9x) { a if b }\n\
+            define_method(\"\\u00e9y\") { a if b }\n\
+            define_method('\xe9z') { a if b }\n";
+        let name = "Metrics/CyclomaticComplexity";
+        let yml = format!("AllCops:\n  NewCops: disable\n{name}:\n  Max: 0\n");
+        assert_eq!(
+            messages(Kind::Cyclomatic, name, &yml, src),
+            [
+                "Cyclomatic complexity for `é` is too high. [2/0]",
+                "Cyclomatic complexity for `éx` is too high. [2/0]",
+                "Cyclomatic complexity for `éy` is too high. [2/0]",
+                "Cyclomatic complexity for `éz` is too high. [2/0]",
+            ]
+        );
+        let yml = format!("{yml}  AllowedMethods: ['é', 'éx']\n");
+        assert_eq!(
+            messages(Kind::Cyclomatic, name, &yml, src),
+            [
+                "Cyclomatic complexity for `éy` is too high. [2/0]",
+                "Cyclomatic complexity for `éz` is too high. [2/0]",
+            ]
+        );
     }
 
     #[test]
