@@ -22,11 +22,12 @@
 //! `corrector.replace(nil, ...)` raise `TypeError`: reproduced as a cop
 //! error with no offense.
 //!
-//! Autocorrect is left to the bridge: under rubocop-md, upstream's
-//! `corrector.replace(selector, :sym)` (a Symbol `InverseMethods` value) makes
-//! `Markdown::Document#corrected_source` call `gsub!` on a Symbol, aborting the
-//! whole run (exit 2) at the first such Markdown file; a cop cannot reproduce
-//! that. Everywhere else the native corrections match.
+//! Under rubocop-md, upstream's `corrector.replace(selector, :sym)` (a
+//! Symbol `InverseMethods` value) makes `Markdown::Document#corrected_source`
+//! call `gsub!` on a Symbol, aborting the whole run (exit 2). The runner
+//! merges a Markdown file's corrections itself, bridged or native, and does
+//! not reproduce that abort; a cop cannot. Everywhere else the native
+//! corrections match, so `native_autocorrect` waits on the runner.
 
 use crate::config::value::Value;
 use crate::corrector::Corrector;
@@ -39,7 +40,7 @@ pub const COP_NAME: &str = "Style/InvertibleUnlessCondition";
 pub const COP: super::Cop = super::Cop {
     native: Some(&InvertibleUnlessCondition),
     status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value",
+    notes: "0 offense diffs: spec corpus, 5 repos src/default, rubocop spec suite; InverseMethods with symbol/string keys and values, `:it` key (Ruby 3.3/3.4), parser_whitequark, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Latin-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, `in ... unless` guards). `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Native corrections: 0 diffs on -a, spec-suite -A and every repo but rails src -A, where upstream aborts the run (rubocop-md `gsub!` on a Symbol `InverseMethods` value in a Markdown file) and the runner does not, bridged or native (same 20 diffs); autocorrect stays off until the runner reproduces that abort",
 };
 
 /// `MethodIdentifierPredicates::OPERATOR_METHODS`.
