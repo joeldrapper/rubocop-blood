@@ -115,6 +115,10 @@ impl super::NativeCop for GuardClause {
             engine: parser_eq::Engine::from_config(config),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

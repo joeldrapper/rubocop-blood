@@ -111,6 +111,10 @@ impl super::NativeCop for For {
             ruby34: v >= 3.4 && config.parser_engine() != "parser_whitequark",
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

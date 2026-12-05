@@ -17,9 +17,11 @@
 //!   CRLF-normalized buffer: `\r\n` becomes `\n` there.
 //! * The correction replaces the whitespace left of the first argument
 //!   (`range_with_surrounding_space(side: :left, whitespace: true,
-//!   continuations: true)`) with `(` and inserts `)` after the last one.
+//!   continuations: true)`) with `(` and inserts `)` after the last one
+//!   (`insert_after` on its range), as a [`Corrector`].
 
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::Corrector;
+use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{CallNode, Node, Visit};
 
@@ -83,6 +85,10 @@ impl super::NativeCop for NestedParenthesizedCalls {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // `Severity` and `AutoCorrect` are applied by the runner.
         Ok(Box::new(Config::from_cop_config(cop_config)))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -186,22 +192,18 @@ impl Checker<'_> {
         let message = format!("Add parentheses to nested method call `{source}`.");
 
         let first = args[0].location().start() as usize;
-        let last = args[args.len() - 1].location().end() as usize;
+        let last_loc = args[args.len() - 1].location();
+        let (last_arg_begin, last) = (last_loc.start() as usize, last_loc.end() as usize);
         let leading = leading_space_begin(&self.source.raw, first);
-        let edits = vec![
-            Edit {
-                begin: leading,
-                end: first,
-                replacement: b"(".to_vec(),
-                replacement_json: None,
-            },
-            Edit {
-                begin: last,
-                end: last,
-                replacement: b")".to_vec(),
-                replacement_json: None,
-            },
-        ];
+        // `corrector.replace(leading_space, '(')`, then
+        // `corrector.insert_after(last_arg, ')')`.
+        let mut corrector = Corrector::new(self.source.raw.len());
+        corrector
+            .replace(leading, first, "(")
+            .expect("replacing the space before the first argument");
+        corrector
+            .insert_after(last_arg_begin, last, ")")
+            .expect("inserting after the last argument");
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -209,7 +211,7 @@ impl Checker<'_> {
             begin,
             end,
             correctable: true,
-            edits,
+            corrector: Some(corrector),
             ..Default::default()
         });
     }
@@ -263,10 +265,7 @@ mod tests {
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
-                let mut out = src.as_bytes().to_vec();
-                for e in o.edits.iter().rev() {
-                    out.splice(e.begin..e.end, e.replacement.iter().copied());
-                }
+                let out = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
                 (
                     src[o.begin..o.end].to_string(),
                     String::from_utf8(out).unwrap(),
@@ -339,6 +338,8 @@ mod tests {
             offs[0].message,
             "Add parentheses to nested method call `nex \\\n  5`."
         );
-        assert_eq!((offs[0].edits[0].begin, offs[0].edits[0].end), (8, 14));
+        let reps = offs[0].corrector.as_ref().unwrap().as_replacements();
+        assert_eq!(reps[0], (8, 14, b"(".to_vec()));
+        assert_eq!(reps[1], (15, 15, b")".to_vec()));
     }
 }
