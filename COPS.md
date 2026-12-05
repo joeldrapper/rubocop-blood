@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 61 | 0 | 188 | 145 | 394 |
-| pending | 113 | 0 | 29 | 21 | 163 |
+| pending | 110 | 0 | 29 | 24 | 163 |
 | false | 26 | 0 | 13 | 17 | 56 |
 
 ## All cops
@@ -563,9 +563,15 @@ Default-enabled first, then by cost.
 | Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
 | Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g08, 31 offenses), 5 default repos (479), aligned/indented x IndentationWidth 4/Width 3/tabs on 3 repos (~2.5k), edge cases (parents, numblock/itblock, CRLF, BOM, tabs, heredocs, multibyte) |
 | Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) and numbered-param shapes on Ruby 2.7/3.0/3.1/3.3/3.4 |
-| Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | bridge |  |
-| Lint/AmbiguousOperatorPrecedence | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/AmbiguousRange | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (44), 10 real-repo dirs default/own config + Enabled variant (no offenses), 80-case edge files (every asgn/op/or/and-asgn shape, masgn, setters/index/&., signed literals, lambdas, heredocs, CRLF/BOM/multibyte/tabs); no options, no autocorrect |
+| Lint/AmbiguousOperatorPrecedence | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (default config), enabled-only config, 
+            edge cases (CRLF, BOM, multibyte, heredocs, comments, `&.`, `and`/`or`, 
+            dotted operators); autocorrect -a/-A on the spec corpus and 
+            rails/mastodon/sinatra/discourse, edge cases, with Style/LineEndConcatenation |
+| Lint/AmbiguousRange | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 default repos, RequireParenthesesForMethodChains 
+            true/false on rails/mastodon/discourse, edge files (whitequark sign folding, 
+            dstr/dsym receivers, CRLF, BOM, heredocs, patterns, _1/it); autocorrect -a/-A 
+            on specs + rails/mastodon/sinatra (also with the option) and the edge files |
 | Lint/ArgumentMismatch | pending |  | 0 | 0.00% | bridge |  |
 | Lint/ArrayLiteralInRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/ConstantOverwrittenInRescue | pending | safe | 0 | 0.00% | bridge |  |
