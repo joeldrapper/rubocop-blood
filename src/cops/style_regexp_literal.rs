@@ -41,9 +41,9 @@ use std::collections::HashMap;
 pub const COP_NAME: &str = "Style/RegexpLiteral";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RegexpLiteral),
-    notes: "",
+    notes: "0 diffs vs 1.92.3 (offenses, -a, -A) on the repo and spec corpora; all 3 styles x AllowInnerSlashes x %r delimiters {} () [] <> || !! //, omit_parentheses, Ruby 2.7/3.4, parser_prism, CRLF, multibyte, &., match_current_line, escaped delimiters on a 48-config edge file and 3 option sets on the real-world repos",
 };
 
 const MSG_USE_SLASHES: &str = "Use `//` around regular expression.";

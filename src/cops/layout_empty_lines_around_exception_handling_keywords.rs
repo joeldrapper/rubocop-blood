@@ -76,6 +76,10 @@ impl super::NativeCop for EmptyLinesAroundExceptionHandlingKeywords {
             block_body_empty_lines,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

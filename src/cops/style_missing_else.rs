@@ -32,10 +32,11 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/MissingElse";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MissingElse),
-    notes: "reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; \
-            a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge",
+    notes: "0 diffs: spec corpus, 5 repos, EnforcedStyle if/case/both and Style/EmptyElse \
+            empty/nil, UnlessElse/GuardClause off/pending, Preview, Ruby 2.7/3.4 variants, \
+            -a/-A acdiff and edge files (CRLF, BOM, elsif `then`/`;`); other ParserEngines bridge",
 };
 
 pub struct MissingElse;

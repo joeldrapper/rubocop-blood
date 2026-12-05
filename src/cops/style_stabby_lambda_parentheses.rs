@@ -46,8 +46,8 @@ const MSG_NO_REQUIRE: &str = "Do not wrap stabby lambda arguments with parenthes
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&StabbyLambdaParentheses),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus (both styles), adversarial inputs (comments/blank padding, braced vs brace-less hashes, blocks in defaults, mlhs, block locals, multiline, CRLF, multibyte); native -a/-A",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures for EnforcedStyle require_parentheses/require_no_parentheses/invalid at TargetRubyVersion 2.6/2.7/3.4 incl. -a/-A: anonymous */**/&/**nil params, comment/backslash/tab padding, braced vs brace-less hashes, blocks/numblock/itblock/lambdas in defaults, mlhs first vs later, block locals, heredoc/dstr/xstr/%w defaults, multiline, nested lambdas, `_1`/`it` lambdas, directives, CRLF, Shift_JIS",
 };
 
 pub struct StabbyLambdaParentheses;

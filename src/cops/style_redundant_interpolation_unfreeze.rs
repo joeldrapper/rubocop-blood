@@ -32,8 +32,8 @@ pub const COP_NAME: &str = "Style/RedundantInterpolationUnfreeze";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantInterpolationUnfreeze),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff 304 offenses (spec dirs + default/src repos), difftest 10 repo configs and the 31k-file spec suite (14), autocorrect -a/-A on repos and minicorpus (28); edge file (heredocs, CRLF, multibyte, &., numblock/itblock, op-asgn dup, comments) at TRV 2.7/3.0/3.3/3.4 with parser_whitequark and parser_prism, plus enabled-without---only; `#$&` counts only under whitequark.",
 };
 
 const MSG: &str = "Don't unfreeze interpolated strings as they are already unfrozen.";

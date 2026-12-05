@@ -38,6 +38,10 @@
 //!   Rational nodes, plus `__FILE__` (str) and `__LINE__` (int).
 //!   `(begin literal?)` = a ParenthesesNode holding exactly one statement
 //!   that is a literal.
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!   (int -1) :abs)`), where Prism has a `-@`/`+@` call around the operand
+//!   (`util::signed_numeric_operand`): the operand is the value.
 //! * `if` = IfNode (if, elsif, modifier, ternary) and UnlessNode.
 //!   `IfNode#branches`: a ternary gives both branches; otherwise the `then`
 //!   body, plus, when there is an `else`/`elsif` keyword, the elsif's own
@@ -67,6 +71,8 @@ pub struct Cfg {
     numblock: bool,
     /// Parser emits `itblock` for `it` blocks (target Ruby 3.4+).
     itblock: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for ConstantName {
@@ -83,6 +89,7 @@ impl super::NativeCop for ConstantName {
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -161,8 +168,9 @@ fn is_literal(node: &Node<'_>) -> bool {
     )
 }
 
-/// `{(send literal? ...) (send (begin literal?) ...)}` on the receiver.
-fn literal_receiver(recv: &Node<'_>) -> bool {
+/// `{(send literal? ...) (send (begin literal?) ...)}` on the receiver;
+/// `whitequark` folds a spaced sign into the literal in parentheses.
+fn literal_receiver(recv: &Node<'_>, whitequark: bool) -> bool {
     if is_literal(recv) {
         return true;
     }
@@ -176,7 +184,12 @@ fn literal_receiver(recv: &Node<'_>) -> bool {
             None => Some(b),
         },
     };
-    inner.is_some_and(|n| is_literal(&n))
+    inner.is_some_and(|n| {
+        is_literal(&n)
+            || (whitequark
+                && n.as_call_node()
+                    .is_some_and(|c| super::util::signed_numeric(&c).is_some()))
+    })
 }
 
 /// `IfNode#branches`, keeping only whether one of them is a `const`.
@@ -230,6 +243,13 @@ impl Walker<'_, '_> {
         let Some(value) = value else {
             return false;
         };
+        if self.cfg.whitequark
+            && let Some((operand, _)) = value
+                .as_call_node()
+                .and_then(|c| super::util::signed_numeric_operand(&c))
+        {
+            return self.allowed(Some(operand));
+        }
         // `block`
         if let Some(call) = value.as_call_node() {
             if let Some(b) = call.block().and_then(|b| b.as_block_node()) {
@@ -241,7 +261,9 @@ impl Walker<'_, '_> {
             if call.is_safe_navigation() {
                 return false;
             }
-            return call.receiver().is_none_or(|r| !literal_receiver(&r));
+            return call
+                .receiver()
+                .is_none_or(|r| !literal_receiver(&r, self.cfg.whitequark));
         }
         if let Some(l) = value.as_lambda_node() {
             return self.plain_block_params(l.parameters());

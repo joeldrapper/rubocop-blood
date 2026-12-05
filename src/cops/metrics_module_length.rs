@@ -6,9 +6,9 @@ use super::mixins::code_length::{self as cl, Kind};
 pub const COP_NAME: &str = "Metrics/ModuleLength";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ModuleLength),
-    notes: "0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4).",
+    notes: "0 diffs vs RuboCop 1.92.3: spec corpus (12 offenses), rubocop spec suite --only (13), 5 repos own+default config (502), Max 0 stress on the 5 default/ repos (Ruby 2.7 and 3.4 x CountComments, CountAsOne each type/all four/string form; parser_prism variants; Preview: true), edge corpus x 56 configs (Max 0/1, malformed CountAsOne/CountComments/YAML errors).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

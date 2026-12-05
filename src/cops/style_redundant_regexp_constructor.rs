@@ -30,10 +30,10 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantRegexpConstructor";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantRegexpConstructor),
-    notes: "0 diffs: copdiff (spec dir, corpus default/ and src/, scratch edge cases), \
-            difftest native on all repos and the spec suite, -a/-A on all repos and the spec mini corpus",
+    notes: "Verified 0 diffs: copdiff spec dir, 5 default repos, src/ variant, edge files (CRLF, BOM, binary/Shift_JIS/EUC-JP/Latin-1, \
+            heredocs, comments, &., blocks, ambiguous `/ a/`, Ruby 2.7/3.4); -a/-A on spec dir, rails/mastodon/sinatra, discourse variant, edge",
 };
 
 pub struct RedundantRegexpConstructor;
@@ -193,16 +193,19 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             let ambiguous = may_be_ambiguous && self.command_first_args.contains(&begin);
             let edits = (!ambiguous).then(|| {
                 let loc = regexp.location();
+                // `regexp.source`: Parser-buffer bytes (re-encoded to UTF-8,
+                // binary kept as is, CRLF as LF), like the unchanged parts
+                // of the corrected source.
+                let mut replacement = Vec::new();
+                self.source.buffer_bytes(
+                    loc.start() as usize,
+                    loc.end() as usize,
+                    &mut replacement,
+                );
                 vec![Edit {
                     begin,
                     end,
-                    // Parser-buffer text (UTF-8, CRLF as LF), like the
-                    // unchanged parts of the corrected source.
-                    replacement: self
-                        .source
-                        .text(loc.start() as usize, loc.end() as usize)
-                        .into_owned()
-                        .into_bytes(),
+                    replacement,
                     replacement_json: None,
                 }]
             });

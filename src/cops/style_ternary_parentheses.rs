@@ -15,11 +15,13 @@
 //! `sclass` holding the condition (or the whole file) and compares the
 //! trees with single-child `begin`s collapsed. The port does the same with
 //! Prism: [`fingerprint`] flattens a tree to node kinds plus each node's own
-//! source text (whitespace and parentheses dropped, since Parser's tree
-//! records neither), with single-statement `ParenthesesNode`s transparent.
-//! Upstream's fragment cut is off by one character per CRLF in the file
-//! (the corrected buffer has LF endings, the delta is taken against the raw
-//! source); that truncation is reproduced.
+//! source text (whitespace, parentheses and comments dropped, since
+//! Parser's tree records none of them), with single-statement
+//! `ParenthesesNode`s transparent. The correction is applied to Parser's
+//! buffer source (UTF-8, LF). Upstream's fragment cut is taken in characters
+//! with the delta against `raw_source.length`, so it is off by one character
+//! per CRLF; that truncation is reproduced. Without a scope, a non-UTF-8 file's corrected
+//! text is decoded again by its magic comment, so non-ASCII code fails.
 
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
@@ -29,9 +31,9 @@ use std::hash::{Hash, Hasher};
 pub const COP_NAME: &str = "Style/TernaryParentheses";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TernaryParentheses),
-    notes: "0 diffs incl. -a/-A: spec corpus (86 offenses, 6 groups), default+src corpus, all 3 styles and AllowSafeAssignment false on rails/discourse/mastodon; ReparsedEquivalence gate via Prism reparse (CRLF fragment truncation reproduced)",
+    notes: "0 diffs: spec corpus (6 groups, 86 offenses), 10 corpus variants, difftest --only, -a/-A (corpus + spec mini corpus); fixtures for all 3 EnforcedStyles x AllowSafeAssignment true/false x TargetRubyVersion 2.6/2.7/3.4, Preview (require_parentheses_when_complex), Exclude, one-line pattern matching, safe assignment kinds, modifier if/unless, and/or/not, csend, ::Const, _1/it, heredocs, comments, def/defs/class/sclass/endless-def scopes, CRLF, BOM, ISO-8859-1/Shift_JIS/binary magic encodings (with CRLF); ReparsedEquivalence emulated on the buffer source incl. CRLF fragment truncation and the non-UTF-8 double decode at top level",
 };
 
 pub struct TernaryParentheses;
@@ -89,6 +91,8 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             scopes: vec![],
             program: None,
+            buffer: None,
+            comments: None,
             offenses: vec![],
         };
         v.visit(&root);
@@ -104,6 +108,10 @@ struct Checker<'a, 'f, 'pr> {
     scopes: Vec<Node<'pr>>,
     /// The whole file's fingerprint, once computed.
     program: Option<Vec<Entry>>,
+    /// `Buffer#source` and the raw offset of each of its bytes, once needed.
+    buffer: Option<(Vec<u8>, Option<Vec<u32>>)>,
+    /// The file's comment ranges, once needed.
+    comments: Option<Vec<(usize, usize)>>,
     offenses: Vec<Offense>,
 }
 
@@ -319,7 +327,7 @@ impl<'pr> Checker<'_, '_, 'pr> {
             {
                 return None;
             }
-            self.correct_parenthesized(&mut c, &p).ok()?;
+            self.correct_parenthesized(&mut c, &p, &|r| r).ok()?;
         } else {
             let (b, e) = range(cond);
             c.wrap(b, e, "(", ")").ok()?;
@@ -331,11 +339,12 @@ impl<'pr> Checker<'_, '_, 'pr> {
         &self,
         c: &mut Corrector,
         p: &ParenthesesNode<'pr>,
+        pos: &dyn Fn(usize) -> usize,
     ) -> Result<(), CorrectorError> {
         let open = p.opening_loc();
         let close = p.closing_loc();
-        let (ob, oe) = (open.start() as usize, open.end() as usize);
-        let (clb, cle) = (close.start() as usize, close.end() as usize);
+        let (ob, oe) = (pos(open.start() as usize), pos(open.end() as usize));
+        let (clb, cle) = (pos(close.start() as usize), pos(close.end() as usize));
         c.remove(ob, oe)?;
         c.remove(clb, cle)?;
         if !self.whitespace_after(p.location().end() as usize) {
@@ -344,8 +353,8 @@ impl<'pr> Checker<'_, '_, 'pr> {
         if let Some(last) = begin_children(p).pop()
             && let Some((sel_end, first_begin, last_end)) = node_args_need_parens(&last)
         {
-            c.replace(sel_end, first_begin, "(")?;
-            c.insert_after(last_end, last_end, ")")?;
+            c.replace(pos(sel_end), pos(first_begin), "(")?;
+            c.insert_after(pos(last_end), pos(last_end), ")")?;
         }
         Ok(())
     }
@@ -359,33 +368,60 @@ impl<'pr> Checker<'_, '_, 'pr> {
         }
     }
 
-    /// `verified_by_reparse([condition])` (`oversized: :report`).
+    /// `verified_by_reparse([condition])` (`oversized: :report`), on
+    /// Parser's buffer source (UTF-8, LF): the correction is applied there
+    /// and the scope fragment is cut by characters, with the delta taken
+    /// against `raw_source.length`.
     fn verified_by_reparse(&mut self, p: &ParenthesesNode<'pr>) -> bool {
-        let src = self.src;
+        let file = self.file;
+        let source = file.source;
+        if self.buffer.is_none() {
+            self.buffer = Some(match source.buffer_source() {
+                Some((b, m)) => (b, Some(m)),
+                None => (source.raw.clone(), None),
+            });
+        }
+        let Some((buf, map)) = &self.buffer else {
+            return false;
+        };
+        let map = map.as_deref();
+        let pos = |r: usize| match map {
+            None => r,
+            Some(m) => m.partition_point(|&x| (x as usize) < r),
+        };
+        let binary = source.encoding().is_binary();
+        // `raw_source.length`: Parser's `reencode_string` forces the raw
+        // string to the magic comment's encoding in place, so it counts the
+        // buffer's characters plus the CRs of CRLFs.
+        let raw_len =
+            char_count(buf, binary) + source.raw.windows(2).filter(|w| w == b"\r\n").count();
         let scope = self.scopes.last().map(range);
         let too_large = match scope {
-            Some((b, e)) => chars(&src[b..e]) - crlfs(&src[b..e]) > MAX_FRAGMENT,
-            None => chars(src) > MAX_FRAGMENT,
+            Some((b, e)) => char_count(&buf[pos(b)..pos(e)], binary) > MAX_FRAGMENT,
+            None => raw_len > MAX_FRAGMENT,
         };
         if too_large {
             return true;
         }
-        let mut c = Corrector::new(src.len());
-        if self.correct_parenthesized(&mut c, p).is_err() {
+        let mut c = Corrector::new(buf.len());
+        if self.correct_parenthesized(&mut c, p, &pos).is_err() {
             return false;
         }
-        let corrected = c.rewrite(src);
-        let delta = corrected.len() as isize - src.len() as isize;
+        let corrected = c.rewrite(buf);
         match scope {
             Some((b, e)) => {
-                let end = (e as isize + delta).max(b as isize) as usize;
-                let mut frag = corrected[b..end.min(corrected.len())].to_vec();
-                let n = crlfs(src);
-                if n > 0 {
-                    frag = lf_normalize(&frag);
-                    truncate_chars(&mut frag, n);
-                }
-                let parse = ruby_prism::parse(&frag);
+                let (bb, be) = (pos(b), pos(e));
+                let delta = char_count(&corrected, binary) as isize - raw_len as isize;
+                let bc = char_count(&buf[..bb], binary);
+                let ec = (char_count(&buf[..be], binary) as isize + delta).max(0) as usize;
+                let from = byte_at_char(&corrected, bc, binary);
+                let to = byte_at_char(&corrected, ec, binary).max(from);
+                let frag = &corrected[from..to];
+                let opts = ruby_prism::Options::default()
+                    .encoding("UTF-8")
+                    .encoding_locked(true)
+                    .build();
+                let parse = ruby_prism::parse_with_options(frag, &opts);
                 if parse.errors().next().is_some() {
                     return false;
                 }
@@ -397,22 +433,65 @@ impl<'pr> Checker<'_, '_, 'pr> {
                 if stmts.len() != 1 {
                     return false;
                 }
-                let original = fingerprint(src, self.scopes.last().unwrap());
-                fingerprint(&frag, &stmts[0]) == original
+                let original = fingerprint(
+                    self.src,
+                    self.scopes.last().unwrap(),
+                    Some(source),
+                    self.comments
+                        .get_or_insert_with(|| comment_ranges(file.parse)),
+                );
+                fingerprint(frag, &stmts[0], None, &comment_ranges(&parse)) == original
             }
             None => {
-                let parse = ruby_prism::parse(&corrected);
+                // The magic comment makes Parser decode the UTF-8 text again.
+                let again;
+                let text: &[u8] = if source.encoding() != crate::source::encodings::Encoding::UTF_8
+                {
+                    let sf = crate::source::SourceFile::from_bytes(
+                        source.path.clone(),
+                        corrected.clone(),
+                    );
+                    if sf.encoding_error().is_some() {
+                        return false;
+                    }
+                    again = match sf.buffer_source() {
+                        Some((b, _)) => b,
+                        None => sf.raw,
+                    };
+                    &again
+                } else {
+                    &corrected
+                };
+                let parse = ruby_prism::parse(text);
                 if parse.errors().next().is_some() {
                     return false;
                 }
-                let rewritten = fingerprint(&corrected, &parse.node());
+                let rewritten = fingerprint(text, &parse.node(), None, &comment_ranges(&parse));
                 if self.program.is_none() {
-                    self.program = Some(fingerprint(src, &self.file.parse.node()));
+                    self.program = Some(fingerprint(
+                        self.src,
+                        &self.file.parse.node(),
+                        Some(source),
+                        self.comments
+                            .get_or_insert_with(|| comment_ranges(file.parse)),
+                    ));
                 }
                 self.program.as_ref() == Some(&rewritten)
             }
         }
     }
+}
+
+fn comment_ranges(parse: &ruby_prism::ParseResult<'_>) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = parse
+        .comments()
+        .map(|c| {
+            let l = c.location();
+            (l.start() as usize, l.end() as usize)
+        })
+        .collect();
+    v.sort_unstable();
+    v
 }
 
 /// `node_args_need_parens?` for the condition's last child: the ranges
@@ -461,37 +540,29 @@ fn node_args_need_parens(node: &Node<'_>) -> Option<(usize, usize, usize)> {
 /// `ReparsedEquivalence::MAX_VERIFICATION_FRAGMENT_SIZE`, in characters.
 const MAX_FRAGMENT: usize = 64 * 1024;
 
-fn chars(s: &[u8]) -> usize {
+/// Characters in buffer text (UTF-8, or bytes for a binary source).
+fn char_count(s: &[u8], binary: bool) -> usize {
+    if binary {
+        return s.len();
+    }
     s.iter().filter(|&&b| b & 0xC0 != 0x80).count()
 }
 
-fn crlfs(s: &[u8]) -> usize {
-    s.windows(2).filter(|w| w == b"\r\n").count()
-}
-
-fn lf_normalize(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
+/// Byte offset of character `n` (clamped to the end).
+fn byte_at_char(s: &[u8], n: usize, binary: bool) -> usize {
+    if binary {
+        return n.min(s.len());
+    }
+    let mut seen = 0;
     for (i, &b) in s.iter().enumerate() {
-        if b == b'\r' && s.get(i + 1) == Some(&b'\n') {
-            continue;
+        if b & 0xC0 != 0x80 {
+            if seen == n {
+                return i;
+            }
+            seen += 1;
         }
-        out.push(b);
     }
-    out
-}
-
-/// Drops the last `n` characters.
-fn truncate_chars(s: &mut Vec<u8>, n: usize) {
-    for _ in 0..n {
-        if s.is_empty() {
-            return;
-        }
-        let mut i = s.len() - 1;
-        while i > 0 && s[i] & 0xC0 == 0x80 {
-            i -= 1;
-        }
-        s.truncate(i);
-    }
+    s.len()
 }
 
 /// One node of a [`fingerprint`]: its kind, own text and child count.
@@ -506,10 +577,20 @@ struct Entry {
 /// kind, the source text not covered by its children (whitespace and
 /// parentheses dropped) and its number of children. A `ParenthesesNode`
 /// holding exactly one statement is transparent, as `normalize_reparsed_ast`
-/// collapses a one-child `begin`.
-fn fingerprint(src: &[u8], node: &Node<'_>) -> Vec<Entry> {
+/// collapses a one-child `begin`. Comments (`comments`, sorted ranges) are
+/// left out of the text, as they are of Parser's tree; with `decode`, `src`
+/// is that file's raw bytes and the text is taken as Parser's buffer holds
+/// it (UTF-8).
+fn fingerprint(
+    src: &[u8],
+    node: &Node<'_>,
+    decode: Option<&crate::source::SourceFile>,
+    comments: &[(usize, usize)],
+) -> Vec<Entry> {
     let mut fp = Fingerprint {
         src,
+        decode,
+        comments,
         out: vec![],
         stack: vec![],
         skip_statements: false,
@@ -527,6 +608,8 @@ struct Frame {
 
 struct Fingerprint<'s> {
     src: &'s [u8],
+    decode: Option<&'s crate::source::SourceFile>,
+    comments: &'s [(usize, usize)],
     out: Vec<Entry>,
     stack: Vec<Option<Frame>>,
     skip_statements: bool,
@@ -575,11 +658,27 @@ impl Fingerprint<'_> {
         let Some(Some(mut f)) = self.stack.pop() else {
             return;
         };
+        let first = self.comments.partition_point(|&(_, e)| e <= f.begin);
+        f.kids.extend(
+            self.comments[first..]
+                .iter()
+                .take_while(|&&(b, _)| b < f.end)
+                .copied(),
+        );
         f.kids.sort_unstable();
         let mut text = vec![];
         let mut pos = f.begin;
+        let (src, decode) = (self.src, self.decode);
         let mut push = |from: usize, to: usize| {
-            text.extend(self.src[from..to].iter().filter(|b| {
+            let mut decoded = vec![];
+            let bytes = match decode {
+                Some(sf) => {
+                    sf.buffer_bytes(from, to, &mut decoded);
+                    &decoded[..]
+                }
+                None => &src[from..to],
+            };
+            text.extend(bytes.iter().filter(|b| {
                 !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b'(' | b')')
             }));
         };

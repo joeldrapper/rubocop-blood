@@ -26,6 +26,10 @@
 //!   or `&:itself`. `it` makes an `itblock` only for target Ruby >= 3.4
 //!   (older parsers read it as a method call in an argument-less block).
 //!
+//! Under parser_whitequark a spaced sign folds into the literal (`Hash.new(+
+//! 0)`, `h[e] += + 1` hold `(int 0)`, `(int 1)`), where Prism has a
+//! `-@`/`+@` CallNode (`util::signed_numeric`).
+//!
 //! The offense is on the `each_with_object`/`group_by` selector, and the
 //! correction (one `replace`) turns everything from that selector to the end
 //! of the outer call (its block included) into `tally`.
@@ -43,9 +47,13 @@ const COUNTING_METHODS: &[&[u8]] = &[b"count", b"size", b"length"];
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TallyMethod),
-    notes: "0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A corpus and \
+            spec mini corpus, fixtures (~110 shapes) at TargetRubyVersion 2.6/2.7/3.3/3.4 for \
+            each_with_object/group_by forms, csend, ::Hash, int spellings, numblock/itblock, \
+            procarg/mlhs/locals/rest params, heredocs, CRLF, iso-8859-1, directives, \
+            Safe: true -a",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -54,6 +62,8 @@ pub struct TallyMethod;
 struct Configured {
     /// Target Ruby >= 3.4: `it` makes an `itblock`.
     ruby34: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for TallyMethod {
@@ -68,6 +78,7 @@ impl super::NativeCop for TallyMethod {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
             ruby34: config.target_ruby_version() >= 3.4,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -78,13 +89,14 @@ impl super::NativeCop for TallyMethod {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.ruby34)
+        check(&file.parse.node(), self.ruby34, self.whitequark)
     }
 }
 
-pub fn check(root: &Node<'_>, ruby34: bool) -> Vec<Offense> {
+pub fn check(root: &Node<'_>, ruby34: bool, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         ruby34,
+        whitequark,
         offenses: vec![],
     };
     v.visit(root);
@@ -93,6 +105,7 @@ pub fn check(root: &Node<'_>, ruby34: bool) -> Vec<Offense> {
 
 struct Checker {
     ruby34: bool,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -108,12 +121,19 @@ enum Params<'a> {
     Other,
 }
 
-fn int_is(node: &Node<'_>, want: u32) -> bool {
-    let Some(i) = node.as_integer_node() else {
+/// `(int want)`; `whitequark` folds a spaced sign into the literal.
+fn int_is(node: &Node<'_>, want: u32, whitequark: bool) -> bool {
+    let mut negate = false;
+    let folded = node.as_call_node().filter(|_| whitequark).and_then(|sign| {
+        negate = sign.name().as_slice() == b"-@";
+        super::util::signed_numeric(&sign)
+    });
+    let Some(i) = folded.as_ref().unwrap_or(node).as_integer_node() else {
         return false;
     };
     let value = i.value();
     let (neg, digits) = value.to_u32_digits();
+    let neg = neg != negate;
     let mut digits = digits.to_vec();
     while digits.last() == Some(&0) {
         digits.pop();
@@ -239,7 +259,7 @@ impl Checker {
         let Some(block) = call.block().and_then(|b| b.as_block_node()) else {
             return;
         };
-        if !hash_new_zero_arg(call) {
+        if !hash_new_zero_arg(call, self.whitequark) {
             return;
         }
         let Some(body) = single_body(&block) else {
@@ -256,7 +276,7 @@ impl Checker {
         if w.is_safe_navigation()
             || w.binary_operator().as_slice() != b"+"
             || w.block().is_some()
-            || !int_is(&w.value(), 1)
+            || !int_is(&w.value(), 1, self.whitequark)
             || w.receiver().as_ref().and_then(lvar_name) != Some(hash)
         {
             return;
@@ -345,7 +365,7 @@ impl Checker {
 
 /// The call's only Parser argument is `(send (const {nil? cbase} :Hash) :new
 /// (int 0))`.
-fn hash_new_zero_arg(call: &CallNode<'_>) -> bool {
+fn hash_new_zero_arg(call: &CallNode<'_>, whitequark: bool) -> bool {
     let Some(args) = call.arguments() else {
         return false;
     };
@@ -369,7 +389,7 @@ fn hash_new_zero_arg(call: &CallNode<'_>) -> bool {
         return false;
     };
     let nargs = nargs.arguments();
-    nargs.len() == 1 && int_is(&nargs.iter().next().unwrap(), 0)
+    nargs.len() == 1 && int_is(&nargs.iter().next().unwrap(), 0, whitequark)
 }
 
 impl<'pr> Visit<'pr> for Checker {
@@ -384,9 +404,13 @@ mod tests {
     use super::*;
 
     fn run(src: &str, ruby34: bool) -> Vec<(String, String)> {
+        run_engine(src, ruby34, false)
+    }
+
+    fn run_engine(src: &str, ruby34: bool, whitequark: bool) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node(), ruby34)
+        check(&result.node(), ruby34, whitequark)
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];
@@ -411,6 +435,19 @@ mod tests {
 
     fn none(src: &str) {
         assert!(run(src, true).is_empty(), "{src}");
+    }
+
+    #[test]
+    fn spaced_signs_fold_under_whitequark() {
+        for src in [
+            "a.each_with_object(Hash.new(+ 0)) { |i, c| c[i] += + 1 }",
+            "a.each_with_object(Hash.new(- 0)) { |i, c| c[i] += 1 }",
+        ] {
+            assert_eq!(run_engine(src, false, true).len(), 1, "{src}");
+            assert!(run_engine(src, false, false).is_empty(), "{src}");
+        }
+        let neg = "a.each_with_object(Hash.new(0)) { |i, c| c[i] += - 1 }";
+        assert!(run_engine(neg, false, true).is_empty());
     }
 
     #[test]
