@@ -7,6 +7,7 @@
 use crate::cli::Options;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
+use crate::rstring::{RStr, RubyError};
 
 /// The run options `MessageAnnotator` reads.
 #[derive(Clone, Debug, Default)]
@@ -125,6 +126,57 @@ impl Annotator<'_> {
         out
     }
 
+    /// `MessageAnnotator#annotate` of an offense's message, which may be
+    /// a Ruby string that is not plain text (see `src/rstring.rs`).
+    pub fn annotate_offense(&self, o: &mut Offense) {
+        if o.message_state.is_none() {
+            o.message = self.annotate(&o.message);
+            return;
+        }
+        if let Ok(m) = self.annotate_rstr(o.message_rstr()) {
+            o.set_message_rstr(m);
+        }
+        // Otherwise upstream's `add_offense` raises
+        // `Encoding::CompatibilityError` (a binary message with non-ASCII
+        // bytes, and non-ASCII `Details` or URLs); not reproduced, the
+        // message stays unannotated.
+    }
+
+    /// `MessageAnnotator#annotate` on a Ruby string.
+    fn annotate_rstr(&self, message: RStr) -> Result<RStr, RubyError> {
+        let mut m = message;
+        if self.display_cop_names() {
+            // "#{cop_name}: #{message}"
+            m = RStr::interp(&[&RStr::utf8(self.cop_name), &RStr::utf8(": "), &m])?;
+        }
+        if self.extra_details()
+            && let Some(d) = self.details()
+        {
+            // message += " #{details}"
+            m = m.plus(&RStr::utf8(format!(" {d}")))?;
+        }
+        if self.display_style_guide() {
+            let urls = self.urls();
+            if !urls.is_empty() {
+                // "#{message} (#{links})"
+                m = RStr::interp(&[
+                    &m,
+                    &RStr::utf8(" ("),
+                    &RStr::utf8(urls.join(", ")),
+                    &RStr::utf8(")"),
+                ])?;
+            }
+        }
+        Ok(m)
+    }
+
+    fn display_style_guide(&self) -> bool {
+        self.opts.display_style_guide
+            || self
+                .all_cops("DisplayStyleGuide")
+                .is_some_and(Value::truthy)
+    }
+
     /// `MessageAnnotator#annotate`.
     pub fn annotate(&self, message: &str) -> String {
         let mut m = if self.display_cop_names() {
@@ -138,11 +190,7 @@ impl Annotator<'_> {
             m.push(' ');
             m.push_str(&d);
         }
-        let display_style_guide = self.opts.display_style_guide
-            || self
-                .all_cops("DisplayStyleGuide")
-                .is_some_and(Value::truthy);
-        if display_style_guide {
+        if self.display_style_guide() {
             let urls = self.urls();
             if !urls.is_empty() {
                 m = format!("{m} ({})", urls.join(", "));

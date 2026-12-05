@@ -26,6 +26,11 @@
 //!   a bare `send`.
 //! * `it` is an `lvar` from Ruby 3.4 under Prism and a `send` otherwise;
 //!   `_1` is a `send` before Ruby 2.7.
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!   (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
+//!   operand (`util::signed_numeric_operand`): `(- 1)` holds a literal and
+//!   `(- 1.abs)` a method call, not a unary operation.
 //!
 //! The reparse is emulated with Prism: the corrected scope (the innermost
 //! `def`/`class`/`module`/`sclass` containing the parentheses, else the
@@ -49,8 +54,9 @@ pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantParentheses),
     notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, \
             Ruby 2.5/2.7/3.3/3.4 x whitequark/prism, Ternary/ParenthesesAroundCondition configs, \
-            Latin-1/Shift_JIS/CRLF; `children.one?` counts non-nil children; reparse emulates \
-            whitequark's `- 1` fold; `(Proc.new)` raises NoMethodError as upstream does",
+            Latin-1/Shift_JIS/CRLF/binary (scope fragments forced to UTF-8); `children.one?` \
+            counts non-nil children; reparse emulates whitequark's `- 1` fold; `(Proc.new)` \
+            raises NoMethodError as upstream does",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -1698,7 +1704,16 @@ impl<'a, 'pr> Finder<'a, 'pr> {
 
     fn check_send(&mut self, x: &BeginX<'pr>, node: &Node<'pr>) {
         // `node = node.send_node if node.any_block_type?`
-        let s = Send::of(node, true, self.cfg);
+        let mut s = Send::of(node, true, self.cfg);
+        // A spaced sign folded into the literal under a postfix call: Parser's
+        // node is the call (`(send (int -1) :abs)`).
+        if self.cfg.parser.whitequark
+            && let Some((operand, _)) = node
+                .as_call_node()
+                .and_then(|c| super::util::signed_numeric_operand(&c))
+        {
+            s = Send::of(&operand, true, self.cfg);
+        }
         if s.unary() {
             return self.check_unary(x, &s);
         }
@@ -2321,6 +2336,7 @@ mod reparse {
             buf,
             crlf: source.raw.windows(2).filter(|w| w == b"\r\n").count(),
             originals: HashMap::new(),
+            binary_values: HashMap::new(),
         };
         v.precompute(items);
         let mut order: Vec<Option<(usize, usize)>> = vec![];
@@ -2352,6 +2368,8 @@ mod reparse {
         buf: &'a Buf,
         crlf: usize,
         originals: HashMap<Option<(usize, usize)>, Option<Tree>>,
+        /// Per scope: [`binary_mismatch`] of its original source.
+        binary_values: HashMap<(usize, usize), bool>,
     }
 
     impl Verifier<'_> {
@@ -2462,11 +2480,38 @@ mod reparse {
                     }
                 }
             };
+            if let Some((b, e)) = scope
+                && self.binary()
+                && self.binary_scope_differs((b, e), &corrected)
+            {
+                return false;
+            }
             let Some(original) = self.original(scope) else {
                 return false;
             };
             let magic = scope.is_none() && self.binary();
             tree(&corrected, self.parser, scope.is_some(), magic).is_some_and(|t| t == original)
+        }
+
+        /// In a binary file, `ProcessedSource` forces the corrected scope
+        /// fragment to UTF-8: it does not parse unless it is valid UTF-8, and
+        /// unless the original side is reparsed too (`__LINE__`), each of its
+        /// non-ASCII string or symbol values (UTF-8) differs from the
+        /// original's (ASCII-8BIT).
+        fn binary_scope_differs(&mut self, scope: (usize, usize), corrected: &[u8]) -> bool {
+            if std::str::from_utf8(corrected).is_err() {
+                return true;
+            }
+            let (bb, be) = (self.buf.pos(scope.0), self.buf.pos(scope.1));
+            let text = &self.buf.bytes[bb..be];
+            if text.windows(8).any(|w| w == b"__LINE__") {
+                return false;
+            }
+            let parser = self.parser;
+            *self
+                .binary_values
+                .entry(scope)
+                .or_insert_with(|| binary_mismatch(text, parser))
         }
 
         /// `normalized_original`: the original side's tree, cached.
@@ -2483,6 +2528,126 @@ mod reparse {
             };
             self.originals.insert(scope, t.clone());
             t
+        }
+    }
+
+    /// Whether the Parser AST of `text` (a valid UTF-8 scope of a binary
+    /// file) holds an ASCII-8BIT non-ASCII string or symbol: a non-ASCII
+    /// byte outside comments (string contents, identifiers, regexp sources)
+    /// or an escape that unescapes to one (Parser keeps a regexp's source
+    /// unescaped). `parser_whitequark` makes a value with a `\u` escape
+    /// UTF-8, which the fragment's matches; the Prism translation does not.
+    fn binary_mismatch(text: &[u8], parser: Parser) -> bool {
+        let opts = ruby_prism::Options::default()
+            .version(parser.version)
+            .encoding("ASCII-8BIT")
+            .encoding_locked(true)
+            .build();
+        let parse = ruby_prism::parse_with_options(text, &opts);
+        let mut v = NonAsciiValue {
+            found: false,
+            whitequark: parser.whitequark,
+            delimiters: vec![],
+        };
+        v.visit(&parse.node());
+        if v.found {
+            return true;
+        }
+        // Comments and heredoc delimiters (`<<~'ID'` and its terminator
+        // line) are not values.
+        let mut skip = comment_ranges(&parse);
+        skip.extend(v.delimiters);
+        skip.sort_unstable();
+        let mut cursor = 0;
+        for &(a, b) in &skip {
+            if text[cursor.min(a)..a].iter().any(|c| !c.is_ascii()) {
+                return true;
+            }
+            cursor = cursor.max(b);
+        }
+        text[cursor.min(text.len())..].iter().any(|c| !c.is_ascii())
+    }
+
+    struct NonAsciiValue {
+        found: bool,
+        whitequark: bool,
+        /// The opening and closing ranges of heredocs.
+        delimiters: Vec<(usize, usize)>,
+    }
+
+    impl NonAsciiValue {
+        fn heredoc(
+            &mut self,
+            open: Option<ruby_prism::Location<'_>>,
+            close: Option<ruby_prism::Location<'_>>,
+        ) {
+            if open
+                .as_ref()
+                .is_some_and(|o| o.as_slice().starts_with(b"<<"))
+            {
+                for l in [open, close].into_iter().flatten() {
+                    self.delimiters.push((l.start() as usize, l.end() as usize));
+                }
+            }
+        }
+
+        fn check(&mut self, value: &[u8], forced_utf8: bool) {
+            self.found |= !(self.whitequark && forced_utf8) && value.iter().any(|c| !c.is_ascii());
+        }
+
+        /// A regexp's string parts are its source, not unescaped values.
+        fn regexp_parts<'pr>(&mut self, parts: ruby_prism::NodeList<'pr>) {
+            for part in &parts {
+                if part.as_string_node().is_none() {
+                    self.visit(&part);
+                }
+            }
+        }
+    }
+
+    impl<'pr> Visit<'pr> for NonAsciiValue {
+        fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+            self.heredoc(node.opening_loc(), node.closing_loc());
+            self.check(node.unescaped(), node.is_forced_utf8_encoding());
+        }
+
+        fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+            self.heredoc(Some(node.opening_loc()), Some(node.closing_loc()));
+            self.check(node.unescaped(), node.is_forced_utf8_encoding());
+        }
+
+        fn visit_interpolated_string_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedStringNode<'pr>,
+        ) {
+            self.heredoc(node.opening_loc(), node.closing_loc());
+            ruby_prism::visit_interpolated_string_node(self, node);
+        }
+
+        fn visit_interpolated_x_string_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedXStringNode<'pr>,
+        ) {
+            self.heredoc(Some(node.opening_loc()), Some(node.closing_loc()));
+            ruby_prism::visit_interpolated_x_string_node(self, node);
+        }
+
+        fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+            self.check(node.unescaped(), node.is_forced_utf8_encoding());
+        }
+
+        fn visit_interpolated_regular_expression_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+        ) {
+            self.regexp_parts(node.parts());
+        }
+
+        fn visit_interpolated_match_last_line_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
+        ) {
+            self.regexp_parts(node.parts());
         }
     }
 

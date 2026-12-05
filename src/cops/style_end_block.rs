@@ -15,8 +15,8 @@ pub const COP_NAME: &str = "Style/EndBlock";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EndBlock),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec+default+src, difftest default/specs, -a/-A difftest default+minicorpus; edge file (nested END, heredoc, multibyte, CRLF, iso-8859-1, END in def/class, `;`-shared lines) at 2.7/3.4, parser_prism, parser_whitequark, Severity/AutoCorrect: false/Safe: false/SafeAutoCorrect: false; no cop options",
 };
 
 const MSG: &str = "Avoid the use of `END` blocks. Use `Kernel#at_exit` instead.";

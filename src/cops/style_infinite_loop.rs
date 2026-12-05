@@ -458,6 +458,13 @@ mod tests {
     }
 
     #[test]
+    fn spaced_signed_literals_under_whitequark() {
+        assert_eq!(run("while + 1.5; x; end\n").len(), 1);
+        assert_eq!(run("while - -1; x; end\n").len(), 0);
+        assert_eq!(run("while - 1.abs; x; end\n").len(), 0);
+    }
+
+    #[test]
     fn variables() {
         assert_eq!(run("while true\n  a = 1\nend\np a\n").len(), 0);
         assert_eq!(run("a = 0\nwhile true\n  a = 1\nend\np a\n").len(), 1);

@@ -74,6 +74,14 @@
 //!   `Lint` and `Security` warning, `Metrics` refactor, everything else
 //!   convention) unless the cop passes `severity:` itself;
 //! - `message`: the bare message (no `Cop/Name: ` prefix, no details);
+//! - `message_state`: `None` for a plain UTF-8 message. A message that
+//!   quotes non-ASCII bytes of a `# encoding: binary` source is a binary
+//!   Ruby string upstream, written out byte for byte (or making a formatter
+//!   raise): quote such text with `SourceFile::quote` (or `exact_text` when
+//!   the correction uses it too, turned back into bytes with `text_bytes`),
+//!   and set the state of the string upstream's cop builds
+//!   (`State::FORMATTED_BINARY` for `format`, `State::BINARY` for
+//!   interpolation); see `src/rstring.rs`;
 //! - `begin`/`end`: the offense range as byte offsets into
 //!   `SourceFile::raw` (upstream's character offsets are converted at the
 //!   reporting boundary; CRLF and non-UTF-8 encodings are handled there);

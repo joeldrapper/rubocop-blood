@@ -9,6 +9,12 @@
 //! still a `const`). The offense covers the const's source: for the
 //! hash shorthand `{STDOUT:}` Prism's node includes the colon, Parser's
 //! does not.
+//!
+//! The replacement is a Symbol (`corrector.replace(node, gvar_name.to_sym)`),
+//! so the correction is a corrector with a Symbol replacement: it rewrites
+//! Ruby like the String, but clobbers an equal String replacement of the
+//! same range, and ends the run on a Markdown file (rubocop-md calls `gsub!`
+//! on it).
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
@@ -62,8 +68,10 @@ impl super::NativeCop for GlobalStdStream {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut offenses = check(&file.parse.node());
+        let len = file.source.raw.len();
         for o in &mut offenses {
             o.correction_safe = self.safe;
+            o.corrector = super::util::symbol_corrector(len, &o.edits, |_| true);
         }
         offenses
     }

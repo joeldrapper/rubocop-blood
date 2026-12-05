@@ -24,6 +24,7 @@
 
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
 use std::collections::HashSet;
 
@@ -42,12 +43,15 @@ pub struct Config {
     max_line_length: Option<i64>,
     /// `Layout/EndAlignment` `EnforcedStyleAlignWith: keyword`.
     end_align_keyword: bool,
+    /// Target Ruby below 3.3: upstream reparses with Parser's ruby27-32
+    /// grammars, which accept void value expressions (`x = return`).
+    void_values_ok: bool,
 }
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConditionalAssignment),
-    notes: "0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses)",
+    notes: "0 diffs (offenses, -a, -A): spec corpus 959, minicorpus 938, 10 corpus variants, real repos under both styles x SingleLineConditionsOnly/IncludeTernaryExpressions/LineLength off+Max 60/EndAlignment, targets 2.7/3.3/3.4, parser_prism; CRLF, latin-1/Shift_JIS/binary, heredoc, rescue-body and void-value edge files",
 };
 
 pub struct ConditionalAssignment;
@@ -57,11 +61,11 @@ impl super::NativeCop for ConditionalAssignment {
         COP_NAME
     }
 
-    // Native autocorrect stays off: replacement text is copied from the raw
-    // source, so a file with a non-UTF-8 magic encoding (or CRLF inside a
-    // copied range) would be written with mixed bytes. Copy ranges through
-    // `SourceFile::buffer_bytes` before turning it on. The corpus `-a`/`-A`
-    // runs with it forced on showed 0 diffs.
+    /// Copied text comes from `SourceFile::buffer_bytes` (names transcoded
+    /// alike), so corrections are written as upstream writes them.
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 
     fn configure(
         &self,
@@ -97,23 +101,25 @@ impl super::NativeCop for ConditionalAssignment {
             include_ternary: truthy("IncludeTernaryExpressions"),
             max_line_length,
             end_align_keyword,
+            void_values_ok: config.target_ruby_version() < 3.3,
         }))
     }
 }
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self)
+        check(file.source, &file.parse.node(), self)
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(sf: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
-        s: Src::new(src),
+        s: Src::new(sf),
         cfg,
         ignored: vec![],
         offenses: vec![],
         seen: HashSet::new(),
+        resbody_bodies: HashSet::new(),
     };
     v.visit(root);
     v.offenses
@@ -123,70 +129,50 @@ pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
 // Source helpers
 
 struct Src<'a> {
+    sf: &'a SourceFile,
     raw: &'a [u8],
-    line_starts: std::cell::OnceCell<Vec<usize>>,
 }
 
 impl<'a> Src<'a> {
-    fn new(raw: &'a [u8]) -> Self {
-        Src {
-            raw,
-            line_starts: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn starts(&self) -> &[usize] {
-        self.line_starts.get_or_init(|| {
-            let mut v = vec![0];
-            v.extend(
-                self.raw
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| **b == b'\n')
-                    .map(|(i, _)| i + 1),
-            );
-            v
-        })
+    fn new(sf: &'a SourceFile) -> Self {
+        Src { sf, raw: &sf.raw }
     }
 
     fn line(&self, pos: usize) -> usize {
-        self.starts().partition_point(|&s| s <= pos) - 1
+        self.sf.line_index().line_of(pos)
     }
 
-    fn line_start(&self, pos: usize) -> usize {
-        self.starts()[self.line(pos)]
-    }
-
-    /// Character column.
+    /// Character column (in the file's encoding).
     fn column(&self, pos: usize) -> usize {
-        char_count(&self.raw[self.line_start(pos)..pos])
+        self.sf.line_index().line_col(pos).1
     }
 
     /// The byte offset `n` characters before `pos` on its line (`None`
     /// past the line start: never needed, as upstream's sizes are bounded
     /// by the column).
     fn back_chars(&self, pos: usize, n: usize) -> Option<usize> {
-        let start = self.line_start(pos);
-        let mut p = pos;
-        for _ in 0..n {
-            if p <= start {
-                return None;
-            }
-            p -= 1;
-            while p > start && (self.raw[p] & 0xC0) == 0x80 {
-                p -= 1;
-            }
+        let col = self.column(pos);
+        if n > col {
+            return None;
         }
-        Some(p)
+        Some(self.sf.byte_at(self.line(pos), col - n))
     }
 
-    fn text(&self, r: (usize, usize)) -> &'a [u8] {
-        &self.raw[r.0..r.1]
+    /// The range's source as Parser's buffer holds it (`Range#source`).
+    fn text(&self, r: (usize, usize)) -> Vec<u8> {
+        let mut out = vec![];
+        self.sf.buffer_bytes(r.0, r.1, &mut out);
+        out
     }
-}
 
-fn char_count(b: &[u8]) -> usize {
-    b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
+    /// A name Prism took from the source, as Parser's (UTF-8) buffer has it.
+    fn name(&self, b: &[u8]) -> Vec<u8> {
+        if b.is_ascii() || self.sf.encoding().is_binary() {
+            b.to_vec()
+        } else {
+            self.sf.decode_bytes(b).into_owned().into_bytes()
+        }
+    }
 }
 
 /// A copy of a Prism node handle. Prism's node types are plain pointers
@@ -409,7 +395,7 @@ fn last_child<'pr>(n: &Node<'pr>) -> Option<Node<'pr>> {
 }
 
 impl Checker<'_, '_> {
-    fn src_of(&self, n: &Node<'_>) -> &[u8] {
+    fn src_of(&self, n: &Node<'_>) -> Vec<u8> {
         self.s.text(range(n))
     }
 
@@ -419,14 +405,11 @@ impl Checker<'_, '_> {
         match ptype(n) {
             PType::Send => {
                 let c = n.as_call_node().unwrap();
-                let recv = c
-                    .receiver()
-                    .map(|r| self.src_of(&r).to_vec())
-                    .unwrap_or_default();
-                let name = call_name(&c);
+                let recv = c.receiver().map(|r| self.src_of(&r)).unwrap_or_default();
+                let name = self.s.name(&call_name(&c));
                 if name == b"[]=" {
                     let args = send_args(&c);
-                    let idx: Vec<&[u8]> = args[..args.len().saturating_sub(1)]
+                    let idx: Vec<Vec<u8>> = args[..args.len().saturating_sub(1)]
                         .iter()
                         .map(|a| self.src_of(a))
                         .collect();
@@ -448,26 +431,28 @@ impl Checker<'_, '_> {
             }
             PType::OpAsgn | PType::OrAsgn | PType::AndAsgn => {
                 let (target, op): ((usize, usize), Vec<u8>) = self.op_asgn_parts(n);
-                out.extend_from_slice(self.s.text(target));
+                out.extend_from_slice(&self.s.text(target));
                 out.push(b' ');
                 out.extend_from_slice(&op);
                 out.extend_from_slice(b"= ");
             }
             PType::Casgn => {
                 if let Some(w) = n.as_constant_write_node() {
-                    out.extend_from_slice(w.name().as_slice());
+                    out.extend_from_slice(&self.s.name(w.name().as_slice()));
                 } else {
                     let t = n.as_constant_path_write_node().unwrap().target();
                     match t.parent() {
                         None => out.extend_from_slice(b"::"),
                         Some(p) => {
                             if let Some(ns) = const_name(&p) {
-                                out.extend_from_slice(&ns);
+                                out.extend_from_slice(&self.s.name(&ns));
                             }
                             out.extend_from_slice(b"::");
                         }
                     }
-                    out.extend_from_slice(t.name().map(|n| n.as_slice()).unwrap_or(b""));
+                    out.extend_from_slice(
+                        &self.s.name(t.name().map(|n| n.as_slice()).unwrap_or(b"")),
+                    );
                 }
                 out.extend_from_slice(b" = ");
             }
@@ -479,10 +464,10 @@ impl Checker<'_, '_> {
                     .or_else(|| n.as_class_variable_write_node().map(|w| w.name()))
                     .or_else(|| n.as_global_variable_write_node().map(|w| w.name()))
                     .unwrap();
-                out.extend_from_slice(name.as_slice());
+                out.extend_from_slice(&self.s.name(name.as_slice()));
                 out.extend_from_slice(b" = ");
             }
-            _ => out.extend_from_slice(self.src_of(n)),
+            _ => out.extend_from_slice(&self.src_of(n)),
         }
         out
     }
@@ -802,6 +787,10 @@ struct Checker<'a, 'c> {
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    /// Ranges of statements whose Parser parent is a `resbody` (a rescue
+    /// clause's only statement, a `rescue` modifier's rescue expression):
+    /// `assignment_rhs_exist?` is false for them.
+    resbody_bodies: HashSet<(usize, usize)>,
 }
 
 type R<T> = Result<T, CorrectorError>;
@@ -811,8 +800,23 @@ fn some<T>(v: Option<T>) -> R<T> {
 }
 
 impl<'pr> Visit<'pr> for Checker<'_, '_> {
+    // Prism reaches a rescue clause through `visit_rescue_node`, without
+    // `visit_branch_node_enter`.
+    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+        if self.cfg.inside
+            && let Some(b) = body(node.statements())
+            && ptype(&b) != PType::Begin
+        {
+            self.resbody_bodies.insert(range(&b));
+        }
+        ruby_prism::visit_rescue_node(self, node);
+    }
+
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         if self.cfg.inside {
+            if let Some(r) = node.as_rescue_modifier_node() {
+                self.resbody_bodies.insert(range(&r.rescue_expression()));
+            }
             self.on_assignment_like(&node);
         } else if let Some(c) = Cond::of(&node) {
             self.on_if(c);
@@ -850,12 +854,29 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// `safe_to_correct?`: the correction applies and the result parses.
+    /// Upstream parses `corrector.process`, the buffer's UTF-8 text, which
+    /// Parser's buffer decodes again in the magic comment's encoding: where
+    /// that fails (UTF-8 bytes that are not, say, valid Shift_JIS), the
+    /// correction does not parse.
     fn parses(&self, rw: &Corrector) -> bool {
         if rw.is_empty() {
             return true;
         }
-        let corrected = rw.rewrite(self.s.raw);
-        ruby_prism::parse(&corrected).is_success()
+        let sf = self.s.sf;
+        let corrected = rw.rewrite_with(sf.raw.len(), |b, e, out| sf.buffer_bytes(b, e, out));
+        if SourceFile::from_bytes(sf.path.clone(), corrected.clone())
+            .encoding_error()
+            .is_some()
+        {
+            return false;
+        }
+        let result = ruby_prism::parse(&corrected);
+        if self.cfg.void_values_ok {
+            return result
+                .errors()
+                .all(|e| e.message() == b"unexpected void value expression");
+        }
+        result.is_success()
     }
 
     // -- assign_to_condition ------------------------------------------------
@@ -966,29 +987,31 @@ impl<'a> Checker<'a, '_> {
 
     /// `longest_line(node, assignment).length`.
     fn longest_line(&self, node: &Node<'_>, assignment: &[u8]) -> usize {
-        let pat: Vec<Item> = String::from_utf8_lossy(assignment)
+        let assignment = String::from_utf8_lossy(assignment);
+        let pat: Vec<Item> = assignment
             .chars()
             .map(|c| if c == ' ' { Item::Ws } else { Item::Lit(c) })
             .collect();
         let mut full = vec![Item::Ws];
         full.extend(pat);
-        let src = self.s.text(range(node));
+        let r = range(node);
+        let src = self.s.sf.text(r.0, r.1);
         let mut longest = 0;
-        for line in src.split_inclusive(|&b| b == b'\n') {
+        for line in src.split_inclusive('\n') {
             let line = chomp(line);
-            let chars: Vec<char> = String::from_utf8_lossy(line).chars().collect();
+            let chars: Vec<char> = line.chars().collect();
             let len = match regex_find(&full, &chars) {
                 Some((b, e)) => chars.len() - (e - b),
                 None => chars.len(),
             };
             longest = longest.max(len);
         }
-        char_count(assignment) + longest
+        assignment.chars().count() + longest
     }
 
     fn indent(&self, lhs: &[u8]) -> Vec<u8> {
         if self.cfg.end_align_keyword {
-            vec![b' '; char_count(lhs)]
+            vec![b' '; String::from_utf8_lossy(lhs).chars().count()]
         } else {
             vec![]
         }
@@ -999,8 +1022,8 @@ impl<'a> Checker<'a, '_> {
         let a = some(last_child(branch))?;
         let src = self.src_of(&a);
         let replacement = match a.as_array_node() {
-            Some(arr) if arr.opening_loc().is_none() => [b"[", src, b"]"].concat(),
-            _ => src.to_vec(),
+            Some(arr) if arr.opening_loc().is_none() => [b"[", &src[..], b"]"].concat(),
+            _ => src,
         };
         let r = range(branch);
         rw.replace(r.0, r.1, replacement)
@@ -1025,11 +1048,11 @@ impl<'a> Checker<'a, '_> {
             let else_branch = some(c.else_branch())?;
             let if_rhs = some(last_child(&if_branch))?;
             let else_rhs = some(last_child(&else_branch))?;
-            let mut expr = self.src_of(&c.predicate()).to_vec();
+            let mut expr = self.src_of(&c.predicate());
             expr.extend_from_slice(b" ? ");
-            expr.extend_from_slice(self.src_of(&if_rhs));
+            expr.extend_from_slice(&self.src_of(&if_rhs));
             expr.extend_from_slice(b" : ");
-            expr.extend_from_slice(self.src_of(&else_rhs));
+            expr.extend_from_slice(&self.src_of(&else_rhs));
             let element = ptype(&if_branch) == PType::Send
                 && call_name(&if_branch.as_call_node().unwrap()) != b"[]=";
             if element {
@@ -1084,6 +1107,10 @@ impl<'a> Checker<'a, '_> {
                 return;
             }
         } else if !(t == PType::Send && assignment_type(node)) {
+            return;
+        }
+        // candidate_node?: assignment_rhs_exist?
+        if self.resbody_bodies.contains(&range(node)) {
             return;
         }
         self.check_assignment_to_condition(node);
@@ -1204,7 +1231,7 @@ impl<'a> Checker<'a, '_> {
         rw.remove(assignment.0, assignment.1)?;
         let text = self.s.text(assignment);
         let ib = some(if_branch)?;
-        rw.insert_before(ib.0, ib.1, text)?;
+        rw.insert_before(ib.0, ib.1, text.as_slice())?;
         let eb = some(else_branch)?;
         rw.insert_before(eb.0, eb.1, text)
     }
@@ -1214,7 +1241,7 @@ impl<'a> Checker<'a, '_> {
         let cn = c.node();
         let assignment = self.assignment_range(node, &cn);
         rw.remove(assignment.0, assignment.1)?;
-        let text = self.s.text(assignment).to_vec();
+        let text = self.s.text(assignment);
         let mut branches = vec![];
         c.branches(&mut branches);
         let last_else_line = match branches.last() {
@@ -1257,7 +1284,7 @@ impl<'a> Checker<'a, '_> {
         let column = self.s.column(range(node).0);
         let assignment = self.assignment_range(node, &c.node);
         rw.remove(assignment.0, assignment.1)?;
-        let text = self.s.text(assignment).to_vec();
+        let text = self.s.text(assignment);
         let else_branch = c.else_branch().map_err(|_| CorrectorError::Clobbering)?;
         let else_line = else_branch.as_ref().map(|e| self.s.line(range(e).0));
         let mut branches = c.bodies();
@@ -1397,9 +1424,9 @@ impl<'pr> Visit<'pr> for Starts {
     }
 }
 
-fn chomp(line: &[u8]) -> &[u8] {
-    let l = line.strip_suffix(b"\n").unwrap_or(line);
-    l.strip_suffix(b"\r").unwrap_or(l)
+fn chomp(line: &str) -> &str {
+    let l = line.strip_suffix('\n').unwrap_or(line);
+    l.strip_suffix('\r').unwrap_or(l)
 }
 
 /// `/\s*#{Regexp.escape(assignment).gsub('\ ', '\s*')}/`, item by item.
@@ -1449,9 +1476,11 @@ mod tests {
             include_ternary: true,
             max_line_length: Some(120),
             end_align_keyword: true,
+            void_values_ok: false,
         };
+        let sf = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(src.as_bytes());
-        let mut offs = check(src.as_bytes(), &parse.node(), &cfg);
+        let mut offs = check(&sf, &parse.node(), &cfg);
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {

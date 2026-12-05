@@ -38,6 +38,7 @@
 use super::util::{ParserEq, offense, parser_args, parser_sexp, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{
     BlockNode, CallNode, DefNode, InNode, LambdaNode, Location, Node, SuperNode, UnlessNode,
     UntilNode, Visit, WhileNode,
@@ -124,19 +125,16 @@ impl Walker<'_, '_> {
             return;
         }
         let r = rhs.location();
-        let literal = self.file.source.text(r.start() as usize, r.end() as usize);
+        let literal = self.file.source.quote(r.start() as usize, r.end() as usize);
         let message = format!(
-            "Don't use literal assignment `= {literal}` in conditional, \
-             should be `==` or non-literal operand."
+            "Don't use literal assignment `= {}` in conditional, \
+             should be `==` or non-literal operand.",
+            literal.text
         );
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            begin,
-            end,
-            None,
-        ));
+        self.offenses.push(
+            offense(COP_NAME, Severity::Warning, message, begin, end, None)
+                .with_message_state(literal.state(State::FORMATTED_BINARY)),
+        );
     }
 
     fn all_literals(&self, node: &Node<'_>) -> bool {

@@ -1016,6 +1016,54 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
     .then_some(r)
 }
 
+/// [`signed_numeric`] extended to postfix chains: Parser folds a spaced sign
+/// into an unsigned numeric literal before any postfix call on it, so
+/// `- 1.abs` is `(send (int -1) :abs)` where Prism has `-@` around
+/// `1.abs`. A binary `**` right above the literal stays under the sign in
+/// both (`- 2 ** 2`). Returns the operand, Parser's node for the whole sign
+/// call (its range starts at the sign), and the literal the sign folds into.
+/// Only meaningful under parser_whitequark.
+pub fn signed_numeric_operand<'pr>(
+    call: &ruby_prism::CallNode<'pr>,
+) -> Option<(Node<'pr>, Node<'pr>)> {
+    let operand = call.receiver()?;
+    if !matches!(call.name().as_slice(), b"-@" | b"+@")
+        || call.call_operator_loc().is_some()
+        || call.arguments().is_some()
+        || call.block().is_some()
+        || call.location().start() >= operand.location().start()
+    {
+        return None;
+    }
+    let mut node = operand;
+    let mut above: Option<ruby_prism::CallNode<'pr>> = None;
+    loop {
+        if node.as_integer_node().is_some()
+            || node.as_float_node().is_some()
+            || node.as_rational_node().is_some()
+            || node.as_imaginary_node().is_some()
+        {
+            break;
+        }
+        let c = node.as_call_node()?;
+        let r = c.receiver()?;
+        if r.location().start() != c.location().start() {
+            return None;
+        }
+        above = Some(c);
+        node = r;
+    }
+    let pow = above
+        .as_ref()
+        .is_some_and(|c| c.call_operator_loc().is_none() && c.name().as_slice() == b"**");
+    let unsigned = node
+        .location()
+        .as_slice()
+        .first()
+        .is_some_and(u8::is_ascii_digit);
+    (!pow && unsigned).then(|| (call.receiver().expect("checked above"), node))
+}
+
 /// Whether two sexps that differ bytewise are equal under Parser node `==`:
 /// alike but for `complex` literals whose imaginary parts `Complex#==` takes
 /// as equal. Length-prefixed contents (` N:...`) are compared whole, so a
@@ -1219,6 +1267,34 @@ mod tests {
         assert!(!folds("- -1.0"));
         assert!(!folds("+ -1"));
         assert!(!folds("-(1)"));
+    }
+
+    /// The operand and literal sources when the first statement of `src`, a
+    /// call, folds as a signed literal under a postfix chain.
+    fn operand(src: &str) -> Option<(String, String)> {
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        let text = |n: &ruby_prism::Node<'_>| {
+            String::from_utf8_lossy(n.location().as_slice()).into_owned()
+        };
+        super::signed_numeric_operand(&stmt.as_call_node()?).map(|(o, l)| (text(&o), text(&l)))
+    }
+
+    #[test]
+    fn folds_a_sign_through_a_postfix_chain() {
+        let pair = |o: &str, l: &str| Some((o.to_string(), l.to_string()));
+        assert_eq!(operand("- 1"), pair("1", "1"));
+        assert_eq!(operand("- 1.times { }"), pair("1.times { }", "1"));
+        assert_eq!(operand("+ 1.5.abs.to_s"), pair("1.5.abs.to_s", "1.5"));
+        assert_eq!(operand("- 1[0]"), pair("1[0]", "1"));
+        assert_eq!(operand("- 1.**(2)"), pair("1.**(2)", "1"));
+        assert_eq!(operand("- 2 ** 2"), None);
+        assert_eq!(operand("- -1.abs"), None);
+        assert_eq!(operand("-(1).abs"), None);
+        assert_eq!(operand("-1.abs"), None);
+        assert_eq!(operand("- x.abs"), None);
     }
 
     /// Whether the last two statements of `a` and `b` (one per line, in a

@@ -46,6 +46,8 @@ use super::{CopError, FileContext};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::rstring::{State, unspell};
+use crate::source::Quote;
 use ruby_prism::{
     BlockArgumentNode, BlockNode, CallNode, DefNode, ElseNode, EnsureNode, IfNode, InNode,
     MatchPredicateNode, MatchRequiredNode, MatchWriteNode, Node, ParametersNode, RescueNode,
@@ -641,7 +643,11 @@ impl<'f, 'a> Walker<'f, 'a> {
         if self.cfg.allow_consecutive_conditionals && self.consecutive_conditionals(&ctx, &node) {
             return Ok(());
         }
-        self.register_offense(&node, "return".into(), node.inverse_keyword(), None)?;
+        let scope = Quote {
+            text: "return".into(),
+            binary: false,
+        };
+        self.register_offense(&node, scope, node.inverse_keyword(), None)?;
         if let Some(branch) = node.if_branch() {
             let condition_is_if = IfLike::from_node(&node.condition()).is_some();
             self.check_ending_body(&branch, Ctx::If { condition_is_if })?;
@@ -705,11 +711,7 @@ impl<'f, 'a> Walker<'f, 'a> {
         };
         let (source_range, and_or) = guard_clause;
         let guard = (!and_or).then_some(side);
-        let src = self
-            .file
-            .source
-            .text(source_range.0, source_range.1)
-            .into_owned();
+        let src = self.file.source.quote(source_range.0, source_range.1);
         let start = node.range().0;
         if self.register_offense(&node, src, kw, guard).is_err() {
             self.raised(start);
@@ -778,7 +780,14 @@ impl<'f, 'a> Walker<'f, 'a> {
         let Some(max) = self.cfg.max_line_length else {
             return false;
         };
-        (column(self.file.source, node.range().0) + example.chars().count()) as i64 > max
+        // `example.length`: bytes in a binary source (whose text is
+        // spelled).
+        let length = if self.file.source.encoding().is_binary() {
+            unspell(example).len()
+        } else {
+            example.chars().count()
+        };
+        (column(self.file.source, node.range().0) + length) as i64 > max
     }
 
     fn trivial(&self, node: &IfLike<'a>) -> bool {
@@ -793,13 +802,16 @@ impl<'f, 'a> Walker<'f, 'a> {
     fn register_offense(
         &mut self,
         node: &IfLike<'a>,
-        scope_exiting_keyword: String,
+        scope: Quote,
         conditional_keyword: &str,
         guard: Option<Side>,
     ) -> Result<(), Raised> {
         let src = self.file.source;
         let condition = range(&node.condition());
-        let condition = src.text(condition.0, condition.1).into_owned();
+        let condition = src.quote(condition.0, condition.1);
+        // Interpolated into `example`, which `format` quotes.
+        let message_state = Quote::state_of([&scope, &condition], State::FORMATTED_BINARY);
+        let (scope_exiting_keyword, condition) = (scope.text, condition.text);
         let mut example = format!("{scope_exiting_keyword} {conditional_keyword} {condition}");
         let mut replacement = None;
         if self.too_long_for_single_line(node, &example) {
@@ -832,6 +844,7 @@ impl<'f, 'a> Walker<'f, 'a> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: kw.0,
             end: kw.1,
             correctable: corrector.is_some(),
@@ -907,7 +920,14 @@ impl<'f, 'a> Walker<'f, 'a> {
         let kw = node.kw().expect("keyword");
         let cond = range(&node.condition());
         let range = (kw.0.min(cond.0), kw.1.max(cond.1));
-        c.replace(range.0, range.1, multiline_replacement.unwrap_or(example))?;
+        // A binary source's text is spelled: write its bytes.
+        let text = multiline_replacement.unwrap_or(example);
+        let text = if self.file.source.encoding().is_binary() {
+            unspell(text).into_owned()
+        } else {
+            text.as_bytes().to_vec()
+        };
+        c.replace(range.0, range.1, text)?;
         if let Some(t) = node.then_loc() {
             c.replace(t.0, t.1, "\n")?;
         }

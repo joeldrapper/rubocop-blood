@@ -238,13 +238,14 @@ impl Checker<'_> {
         let correction = self.correction(&shuffle_args, method, args, size);
         let message = format!(
             "Use `{correction}` instead of `{}`.",
-            self.source.text(begin, end)
+            self.source.exact_text(begin, end)
         );
+        let message_state = self.source.formatted_state(&message);
         let edits = shuffle_args.is_empty().then(|| {
             vec![Edit {
                 begin,
                 end,
-                replacement: correction.into_bytes(),
+                replacement: self.source.text_bytes(&correction),
                 replacement_json: None,
             }]
         });
@@ -252,6 +253,7 @@ impl Checker<'_> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin,
             end,
             correctable: edits.is_some(),
@@ -350,8 +352,7 @@ impl Checker<'_> {
     fn node_source(&self, node: &Node<'_>) -> String {
         let loc = node.location();
         self.source
-            .text(loc.start() as usize, loc.end() as usize)
-            .into_owned()
+            .exact_text(loc.start() as usize, loc.end() as usize)
     }
 }
 

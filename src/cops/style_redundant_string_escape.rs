@@ -41,7 +41,7 @@ pub const COP_NAME: &str = "Style/RedundantStringEscape";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantStringEscape),
     status: super::Status::Ported,
-    notes: "0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs.",
+    notes: "0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1.",
 };
 
 pub struct RedundantStringEscape;
@@ -225,10 +225,22 @@ impl<'a> Checker<'a> {
     fn add(&mut self, b: usize, e: usize, c: char) {
         let (begin, end) = (self.to_raw(b), self.to_raw(e));
         let bs_end = self.to_raw(b + 1);
+        // `format(MSG, char: range.source[-1])`: in a binary source a
+        // non-ASCII character is one raw byte, and `format` of a binary
+        // string returns one flagged 7-bit (see `src/rstring.rs`).
+        let (ch, message_state) = if self.binary && self.buf[b + 1] >= 0x80 {
+            (
+                crate::rstring::spell(&self.buf[b + 1..e]),
+                Some(crate::rstring::State::FORMATTED_BINARY),
+            )
+        } else {
+            (c.to_string(), None)
+        };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message: format!("Redundant escape of {c} inside string literal."),
+            message: format!("Redundant escape of {ch} inside string literal."),
+            message_state,
             begin,
             end,
             correctable: true,

@@ -149,3 +149,24 @@ fn crlf_source() {
     assert_eq!(offenses, vec![(1, 2, 1, UNNECESSARY.into(), true)]);
     assert_eq!(corrected, b"x = 1\r\ny = 2\r\n");
 }
+
+#[test]
+fn const_hash_pattern_spans_only_its_elements() {
+    // Parser's `hash_pattern` in `Foo(...)` spans its elements and
+    // `**rest`, not the constant and parentheses.
+    let src = "case x\nin Foo(\n  a:   1)\n  nil\nin Baz(a:   1,\n       bb:  2)\n  nil\n\
+               in Qux(\n  x:   1, **r\n)\n  nil\nin Quux(y:   1,\n        **nil)\n  nil\nend\n";
+    let (offenses, corrected) = run(src.as_bytes(), "  Enabled: true\n");
+    assert_eq!(
+        offenses,
+        vec![
+            (3, 5, 2, UNNECESSARY.into(), true),
+            (9, 5, 2, UNNECESSARY.into(), true),
+        ]
+    );
+    assert_eq!(
+        String::from_utf8(corrected).unwrap(),
+        "case x\nin Foo(\n  a: 1)\n  nil\nin Baz(a:   1,\n       bb:  2)\n  nil\n\
+         in Qux(\n  x: 1, **r\n)\n  nil\nin Quux(y:   1,\n        **nil)\n  nil\nend\n"
+    );
+}
