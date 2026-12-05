@@ -569,7 +569,10 @@ pub fn tokenize(string: &str) -> Result<Value, YamlError> {
         let cleaned: String = string.chars().filter(|c| *c != ',' && *c != '_').collect();
         return Ok(match ruby_integer(&cleaned) {
             Some(i) => Value::Int(i),
-            None => Value::str(string),
+            None => match ruby_big_integer(&cleaned) {
+                Some(digits) => Value::BigInt(digits),
+                None => Value::str(string),
+            },
         });
     }
     Ok(Value::str(string))
@@ -655,9 +658,71 @@ pub fn ruby_integer(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
+/// `Integer(s)` for a value [`ruby_integer`] can't hold in an `i64`: its
+/// decimal digits (with `-` when negative), or `None` when `s` is not an
+/// integer in the syntax [`ruby_integer`] accepts.
+pub fn ruby_big_integer(s: &str) -> Option<String> {
+    let (neg, rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let lower = rest.to_ascii_lowercase();
+    let (radix, digits) = if let Some(d) = lower.strip_prefix("0b") {
+        (2, d)
+    } else if let Some(d) = lower.strip_prefix("0x") {
+        (16, d)
+    } else if let Some(d) = lower.strip_prefix("0o") {
+        (8, d)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (8, &lower[1..])
+    } else {
+        (10, lower.as_str())
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    // Little-endian base-10^9 limbs.
+    let mut limbs: Vec<u64> = vec![0];
+    for c in digits.chars() {
+        let mut carry = c.to_digit(radix)? as u64;
+        for limb in limbs.iter_mut() {
+            let v = *limb * radix as u64 + carry;
+            *limb = v % 1_000_000_000;
+            carry = v / 1_000_000_000;
+        }
+        if carry > 0 {
+            limbs.push(carry);
+        }
+    }
+    let mut out = String::new();
+    if neg && limbs.iter().any(|&l| l != 0) {
+        out.push('-');
+    }
+    out.push_str(&limbs.last().unwrap().to_string());
+    for limb in limbs.iter().rev().skip(1) {
+        out.push_str(&format!("{limb:09}"));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_integers() {
+        assert_eq!(
+            t("123456789012345678901234567890"),
+            Value::BigInt("123456789012345678901234567890".into())
+        );
+        assert_eq!(
+            t("-9_223_372_036_854_775_809"),
+            Value::BigInt("-9223372036854775809".into())
+        );
+        assert_eq!(t("0x10000000000000000"), Value::BigInt("18446744073709551616".into()));
+        assert_eq!(t("9223372036854775807"), Value::Int(i64::MAX));
+    }
 
     fn t(s: &str) -> Value {
         tokenize(s).unwrap()
