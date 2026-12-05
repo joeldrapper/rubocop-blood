@@ -26,7 +26,7 @@
 //! match; that is reported as a cop error on the `send`.
 
 use super::bundler_gem_comment::gem_declaration::{
-    StrCtx, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+    StrCtx, broken, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
 };
 use super::util::{column, offense, send_range};
 use crate::config::value::Value;
@@ -129,61 +129,6 @@ fn includes_version_specification(args: &[Node<'_>], path: StrCtx<'_>) -> Result
         }
     }
     Ok(false)
-}
-
-/// Whether a Parser `str`'s value (`value`, as [`parser_str_value`] gives
-/// it) is a string broken in its encoding, which a regexp match raises on.
-/// An `ASCII-8BIT` (binary source) string never is; in a UTF-8 source it is
-/// when `value` is invalid UTF-8. Parser transcodes any other source to
-/// UTF-8 before lexing, so its literal characters are valid, but the bytes
-/// of escapes (`"\xFF"`) stay as they are: the value is rebuilt by
-/// unescaping the transcoded content as a double-quoted literal.
-fn broken(node: &Node<'_>, value: &[u8], path: StrCtx<'_>) -> bool {
-    let enc = path.source.encoding();
-    if enc.is_binary() {
-        return false;
-    }
-    if enc.name.eq_ignore_ascii_case("UTF-8") {
-        return std::str::from_utf8(value).is_err();
-    }
-    let Some(s) = node.as_string_node() else {
-        return false;
-    };
-    let content = s.content_loc().as_slice();
-    let open = s.opening_loc().map_or(&b""[..], |l| l.as_slice());
-    let plain = open == b"'"
-        || open.starts_with(b"%q")
-        || open.strip_prefix(b"<<").is_some_and(|id| {
-            id.strip_prefix(b"~")
-                .or(id.strip_prefix(b"-"))
-                .unwrap_or(id)
-                .starts_with(b"'")
-        });
-    if plain || !content.contains(&b'\\') {
-        return false;
-    }
-    let decoded = path.source.decode_bytes(content);
-    let mut lit = b"\"".to_vec();
-    let mut bytes = decoded.as_bytes().iter();
-    while let Some(&b) = bytes.next() {
-        match b {
-            b'\\' => {
-                lit.push(b);
-                if let Some(&n) = bytes.next() {
-                    lit.push(n);
-                }
-            }
-            b'"' => lit.extend_from_slice(b"\\\""),
-            _ => lit.push(b),
-        }
-    }
-    lit.push(b'"');
-    let parsed = ruby_prism::parse(&lit);
-    let stmts = parsed.node().as_program_node().map(|p| p.statements());
-    stmts
-        .and_then(|st| st.body().iter().next())
-        .and_then(|n| n.as_string_node().map(|s| s.unescaped().to_vec()))
-        .is_some_and(|v| std::str::from_utf8(&v).is_err())
 }
 
 fn includes_commit_reference(args: &[Node<'_>]) -> bool {

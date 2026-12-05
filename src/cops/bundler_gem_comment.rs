@@ -34,9 +34,12 @@
 //! ... end` belongs to the `if`/`block`, and one above a body with `rescue`
 //! to the `rescue` node, so such gems are reported; a comment after
 //! `source 'x'` on the line above a gem decorates `'x'`, not the gem.
+//! With `restrictive_version_specifiers`, an uncommented gem whose version
+//! string is invalid in its encoding (`"\xFF"`) raises `ArgumentError`
+//! from the regexp match, even on a line a directive disables.
 
 use super::style_string_literals::line_chunks;
-use super::util::{literal_block, offense, send_range};
+use super::util::{column, literal_block, offense, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -50,11 +53,17 @@ pub const COP_NAME: &str = "Bundler/GemComment";
 const MSG: &str = "Missing gem description comment.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&GemComment),
-    notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures \
-            (OnlyFor, AllowedGems, comment association); Parser comment \
-            association replayed over Prism",
+    notes: "0 diffs (offenses and cop errors): spec corpus, 10 corpus variants, \
+            difftest --only; fixtures for OnlyFor ([], version_specifiers, \
+            restrictive_version_specifiers, option names, mixed, non-string/nil \
+            entries, nil/string/hash values), AllowedGems (array, string, \
+            non-string), Gemfile/gems.rb/*.gemfile/*.gemspec, comment association \
+            (blocks, rescue, if, heredocs, =begin, shebang/magic/encoding \
+            comments, directives), _1/it at Ruby 2.6/3.4, CRLF, UTF-8/latin-1/ \
+            windows-1252/binary sources (invalid-byte version strings raise \
+            ArgumentError like upstream, non-ASCII option symbols). No autocorrect.",
 };
 
 /// The `GemDeclaration` mixin: `gem_declaration?`, for the Bundler cops.
@@ -163,10 +172,66 @@ pub mod gem_declaration {
         }
         source.decode_bytes(v).into_owned().into_bytes()
     }
+
+    /// Whether a Parser `str`'s value (`value`, as [`parser_str_value`] gives
+    /// it) is a string broken in its encoding, which a regexp match raises on.
+    /// An `ASCII-8BIT` (binary source) string never is; in a UTF-8 source it is
+    /// when `value` is invalid UTF-8. Parser transcodes any other source to
+    /// UTF-8 before lexing, so its literal characters are valid, but the bytes
+    /// of escapes (`"\xFF"`) stay as they are: the value is rebuilt by
+    /// unescaping the transcoded content as a double-quoted literal.
+    pub fn broken(node: &Node<'_>, value: &[u8], path: StrCtx<'_>) -> bool {
+        let enc = path.source.encoding();
+        if enc.is_binary() {
+            return false;
+        }
+        if enc.name.eq_ignore_ascii_case("UTF-8") {
+            return std::str::from_utf8(value).is_err();
+        }
+        let Some(s) = node.as_string_node() else {
+            return false;
+        };
+        let content = s.content_loc().as_slice();
+        let open = s.opening_loc().map_or(&b""[..], |l| l.as_slice());
+        let plain = open == b"'"
+            || open.starts_with(b"%q")
+            || open.strip_prefix(b"<<").is_some_and(|id| {
+                id.strip_prefix(b"~")
+                    .or(id.strip_prefix(b"-"))
+                    .unwrap_or(id)
+                    .starts_with(b"'")
+            });
+        if plain || !content.contains(&b'\\') {
+            return false;
+        }
+        let decoded = path.source.decode_bytes(content);
+        let mut lit = b"\"".to_vec();
+        let mut bytes = decoded.as_bytes().iter();
+        while let Some(&b) = bytes.next() {
+            match b {
+                b'\\' => {
+                    lit.push(b);
+                    if let Some(&n) = bytes.next() {
+                        lit.push(n);
+                    }
+                }
+                b'"' => lit.extend_from_slice(b"\\\""),
+                _ => lit.push(b),
+            }
+        }
+        lit.push(b'"');
+        let parsed = ruby_prism::parse(&lit);
+        let stmts = parsed.node().as_program_node().map(|p| p.statements());
+        stmts
+            .and_then(|st| st.body().iter().next())
+            .and_then(|n| n.as_string_node().map(|s| s.unescaped().to_vec()))
+            .is_some_and(|v| std::str::from_utf8(&v).is_err())
+    }
 }
 
 use gem_declaration::{
-    StrCtx, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+    StrCtx, broken, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
+    utf8_bytes,
 };
 
 pub struct GemComment;
@@ -218,25 +283,40 @@ impl Cfg {
         self.only_for.iter().any(|o| o == name)
     }
 
-    /// Everything upstream's `on_send` checks but the comments.
-    fn wants(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> bool {
+    /// Everything upstream's `on_send` checks but the comments; `Err` when
+    /// upstream raises (`RESTRICTIVE_VERSION_PATTERN.match?` on a string
+    /// that is not valid in its encoding: `ArgumentError`).
+    fn wants(&self, call: &CallNode<'_>, path: StrCtx<'_>) -> Result<bool, ()> {
         let args = parser_arguments(call);
         let name = parser_str_value(&args[0], path).expect("str");
         if self.allowed.contains(&name) {
-            return false;
+            return Ok(false);
         }
-        !self.only_for_any || self.checked_options_present(&args, path)
+        Ok(!self.only_for_any || self.checked_options_present(&args, path)?)
     }
 
-    fn checked_options_present(&self, args: &[Node<'_>], path: StrCtx<'_>) -> bool {
+    fn checked_options_present(&self, args: &[Node<'_>], path: StrCtx<'_>) -> Result<bool, ()> {
         let version_specified = args.get(1).is_some_and(is_parser_str);
-        (self.only(b"version_specifiers") && version_specified)
-            || (self.only(b"restrictive_version_specifiers")
-                && version_specified
-                && args[1..].iter().any(|a| {
-                    is_parser_str(a) && parser_str_value(a, path).is_some_and(|v| restrictive(&v))
-                }))
-            || gem_options(args, path).iter().any(|o| self.only(o))
+        if self.only(b"version_specifiers") && version_specified {
+            return Ok(true);
+        }
+        if self.only(b"restrictive_version_specifiers") && version_specified {
+            for a in &args[1..] {
+                if !is_parser_str(a) {
+                    continue;
+                }
+                let Some(v) = parser_str_value(a, path) else {
+                    continue;
+                };
+                if broken(a, &v, path) {
+                    return Err(());
+                }
+                if restrictive(&v) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(gem_options(args, path).iter().any(|o| self.only(o)))
     }
 }
 
@@ -270,7 +350,11 @@ fn gem_options<'pr>(args: &[Node<'pr>], path: StrCtx<'_>) -> Vec<Vec<u8>> {
         .filter_map(|e| {
             let key = e.as_assoc_node()?.key();
             if let Some(s) = key.as_symbol_node() {
-                Some(s.unescaped().to_vec())
+                Some(utf8_bytes(
+                    path.source,
+                    s.unescaped(),
+                    s.is_forced_utf8_encoding(),
+                ))
             } else if is_parser_str(&key) {
                 parser_str_value(&key, path)
             } else {
@@ -304,20 +388,31 @@ impl super::ConfiguredCop for Cfg {
             gems: vec![],
         };
         w.visit(&file.parse.node());
-        w.gems
-            .iter()
-            .filter(|&&(idx, _, _)| !(idx..w.nodes[idx].subtree_end).any(|i| w.commented(i)))
-            .map(|&(_, begin, end)| {
-                offense(
-                    COP_NAME,
-                    Severity::Convention,
-                    MSG.to_string(),
-                    begin,
-                    end,
-                    None,
-                )
-            })
-            .collect()
+        let mut offenses = vec![];
+        for &(idx, begin, end, raised) in &w.gems {
+            if (idx..w.nodes[idx].subtree_end).any(|i| w.commented(i)) {
+                continue;
+            }
+            if raised {
+                file.cop_error(super::CopError {
+                    cop: COP_NAME,
+                    line: Some(file.source.line_index().line_of(begin) as u64 + 1),
+                    column: Some(column(file.source, begin) as u64),
+                    class: "ArgumentError".into(),
+                    message: "invalid byte sequence in UTF-8".into(),
+                });
+                continue;
+            }
+            offenses.push(offense(
+                COP_NAME,
+                Severity::Convention,
+                MSG.to_string(),
+                begin,
+                end,
+                None,
+            ));
+        }
+        offenses
     }
 }
 
@@ -452,7 +547,9 @@ struct Walk<'c> {
     /// The file, for string values (`__FILE__`, encoding).
     path: StrCtx<'c>,
     /// Gem declarations to report unless commented: (node, begin, end).
-    gems: Vec<(usize, usize, usize)>,
+    /// `(node, begin, end, raised)` of the gems upstream reports unless
+    /// commented (`raised`: upstream raises instead).
+    gems: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Walk<'_> {
@@ -755,10 +852,14 @@ impl<'pr> Visit<'pr> for Walk<'_> {
         };
         if let Some(send) = send
             && is_gem_declaration(node)
-            && self.cfg.wants(node, self.path)
         {
+            let raised = match self.cfg.wants(node, self.path) {
+                Ok(false) => return,
+                Ok(true) => false,
+                Err(()) => true,
+            };
             let (begin, end) = send_range(node);
-            self.gems.push((send, begin, end));
+            self.gems.push((send, begin, end, raised));
         }
     }
 
