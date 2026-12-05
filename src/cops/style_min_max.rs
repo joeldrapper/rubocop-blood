@@ -24,9 +24,9 @@
 //! * parser_whitequark lexes a spaced sign before a numeric literal into the
 //!   literal (`- 1.min` is `(send (int -1) :min)`, receiver source `- 1`;
 //!   `x(- 1.foo)` is `x(-1.foo)`), where Prism has `-@` around the whole
-//!   operand; elements holding such a sign are matched in a reparse of the
-//!   source with the signs moved onto their literals
-//!   ([`Checker::folded_receiver_range`]).
+//!   operand; candidates holding such a sign are matched in one reparse of
+//!   the source with their signs moved onto their literals
+//!   ([`resolve_folded`]).
 
 use super::util::ParserEq;
 use crate::offense::{Edit, Offense, Severity};
@@ -39,7 +39,7 @@ pub const COP_NAME: &str = "Style/MinMax";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&MinMax),
-    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7 (parser_whitequark) and 3.4, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, rescue lists, literal-block receivers incl. _1/it/params/whitespace, complex `1i == 1.0i`, whitequark `- 1` folding at any depth incl. across newlines/comments and with __LINE__)",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7 (parser_whitequark) and 3.4, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, rescue lists, literal-block receivers incl. _1/it/params/whitespace, complex `1i == 1.0i`, whitequark `- 1` folding at any depth incl. across comments, heredoc bodies and with __LINE__; one reparse per file)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -86,18 +86,56 @@ impl super::ConfiguredCop for Cfg {
 /// Runs the cop over one parsed file.
 pub fn check(source: &SourceFile, root: &Node<'_>, eq: &ParserEq<'_>) -> Vec<Offense> {
     let mut v = Checker {
-        source,
         eq,
-        offenses: vec![],
+        found: vec![],
+        folded: vec![],
     };
     v.visit(root);
-    v.offenses
+    let Checker {
+        mut found, folded, ..
+    } = v;
+    if !folded.is_empty() {
+        resolve_folded(root, eq, &folded, &mut found);
+    }
+    // `add_offense` drops a second offense at a range already reported.
+    let mut offenses: Vec<Offense> = vec![];
+    for m in found.into_iter().flatten() {
+        if !offenses
+            .iter()
+            .any(|o| o.begin == m.begin && o.end == m.end)
+        {
+            offenses.push(offense(source, &m));
+        }
+    }
+    offenses
+}
+
+/// A matched candidate: the offending range and the min receiver's range.
+#[derive(Clone, Copy)]
+struct Match {
+    begin: usize,
+    end: usize,
+    receiver: (usize, usize),
+}
+
+/// A candidate whose elements hold signs whitequark folds, left for
+/// [`resolve_folded`]: its slot in `found`, offending range, elements'
+/// ranges and those signs.
+struct Folded {
+    slot: usize,
+    begin: usize,
+    end: usize,
+    min: (usize, usize),
+    max: (usize, usize),
+    signs: Vec<(usize, usize)>,
 }
 
 struct Checker<'a> {
-    source: &'a SourceFile,
     eq: &'a ParserEq<'a>,
-    offenses: Vec<Offense>,
+    /// Matches in visit order (`None`: a folded candidate that did not
+    /// match, or one not resolved yet).
+    found: Vec<Option<Match>>,
+    folded: Vec<Folded>,
 }
 
 impl<'pr> Visit<'pr> for Checker<'_> {
@@ -153,11 +191,29 @@ fn plain_send<'pr>(node: &Node<'pr>, name: &[u8]) -> Option<Node<'pr>> {
 }
 
 /// Under parser_whitequark, a sign written apart from an unsigned numeric
-/// literal (`- 1.foo`, `x(+ 1)`, even across a newline or comment) lexes as
-/// a signed literal: whitequark reads `- 1<rest>` exactly as `-1<rest>`
-/// (`- 1.foo` is `(send (int -1) :foo)`), where Prism keeps `-@` around
-/// the whole operand. Returns each such sign inside `node` as (sign offset,
-/// literal offset).
+/// literal (`- 1.foo`, `x(+ 1)`, even across a comment or heredoc body)
+/// lexes as a signed literal: whitequark reads `- 1<rest>` exactly as
+/// `-1<rest>` (`- 1.foo` is `(send (int -1) :foo)`), where Prism keeps `-@`
+/// around the whole operand. The sign's and the literal's offsets, if `call`
+/// is such a sign (as `signed_numeric` takes it: `-`/`+` written before its
+/// operand, no dot, no arguments, the operand's first token a numeric
+/// literal written without a sign).
+fn folded_sign(call: &CallNode<'_>, src: &[u8]) -> Option<(usize, usize)> {
+    if !matches!(call.name().as_slice(), b"-@" | b"+@")
+        || call.call_operator_loc().is_some()
+        || call.arguments().is_some()
+        || call.block().is_some()
+    {
+        return None;
+    }
+    let (sign, lit) = (
+        call.location().start() as usize,
+        call.receiver()?.location().start() as usize,
+    );
+    (sign < lit && src.get(lit).is_some_and(u8::is_ascii_digit)).then_some((sign, lit))
+}
+
+/// Each [`folded_sign`] inside `node`.
 fn folded_signs(node: &Node<'_>, src: &[u8], out: &mut Vec<(usize, usize)>) {
     struct Signs<'a> {
         src: &'a [u8],
@@ -165,48 +221,247 @@ fn folded_signs(node: &Node<'_>, src: &[u8], out: &mut Vec<(usize, usize)>) {
     }
     impl<'pr> Visit<'pr> for Signs<'_> {
         fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-            // The sign as `signed_numeric` takes it: `-`/`+` written before
-            // its operand, no dot, no arguments, and the operand's first
-            // token a numeric literal written without a sign.
-            if matches!(node.name().as_slice(), b"-@" | b"+@")
-                && node.call_operator_loc().is_none()
-                && node.arguments().is_none()
-                && node.block().is_none()
-                && let Some(r) = node.receiver()
-            {
-                let (sign, lit) = (
-                    node.location().start() as usize,
-                    r.location().start() as usize,
-                );
-                if sign < lit && self.src.get(lit).is_some_and(u8::is_ascii_digit) {
-                    self.out.push((sign, lit));
-                }
-            }
+            self.out.extend(folded_sign(node, self.src));
             ruby_prism::visit_call_node(self, node);
         }
     }
     Signs { src, out }.visit(node);
 }
 
-/// The first node (outermost, in source order) that ends at `end` and
-/// starts within `lo..=hi`.
-fn node_at<'pr>(root: &Node<'pr>, lo: usize, hi: usize, end: usize) -> Option<Node<'pr>> {
-    struct Find<'pr> {
-        lo: usize,
-        hi: usize,
-        end: usize,
-        found: Option<Node<'pr>>,
+/// Whether `node` can be `(send [$_receiver !nil?] <name>)` once
+/// whitequark's signs are folded: a plain `name` call, or a folded sign
+/// around one (folding changes the node only under such a sign).
+fn may_send(node: &Node<'_>, name: &[u8], src: &[u8]) -> bool {
+    plain_send(node, name).is_some()
+        || node.as_call_node().is_some_and(|c| {
+            folded_sign(&c, src).is_some()
+                && c.receiver().is_some_and(|r| plain_send(&r, name).is_some())
+        })
+}
+
+impl Checker<'_> {
+    /// `min_max_candidate` on an `array`/`return` of `children`, offending
+    /// range `begin..end`.
+    fn candidate(&mut self, children: &[Node<'_>], begin: usize, end: usize) {
+        let [min, max] = children else {
+            return;
+        };
+        let src = self.eq.src;
+        let mut signs = vec![];
+        if self.eq.fold_signed_numeric {
+            if !may_send(min, b"min", src) || !may_send(max, b"max", src) {
+                return;
+            }
+            folded_signs(min, src, &mut signs);
+            folded_signs(max, src, &mut signs);
+        }
+        if signs.is_empty() {
+            let (Some(a), Some(b)) = (plain_send(min, b"min"), plain_send(max, b"max")) else {
+                return;
+            };
+            if self.eq.equal(&a, &b) {
+                let loc = a.location();
+                self.found.push(Some(Match {
+                    begin,
+                    end,
+                    receiver: (loc.start() as usize, loc.end() as usize),
+                }));
+            }
+            return;
+        }
+        let range = |n: &Node<'_>| (n.location().start() as usize, n.location().end() as usize);
+        self.folded.push(Folded {
+            slot: self.found.len(),
+            begin,
+            end,
+            min: range(min),
+            max: range(max),
+            signs,
+        });
+        self.found.push(None);
     }
-    impl<'pr> Find<'pr> {
-        fn enter(&mut self, node: Node<'pr>) {
-            let loc = node.location();
-            let (s, e) = (loc.start() as usize, loc.end() as usize);
-            if self.found.is_none() && e == self.end && (self.lo..=self.hi).contains(&s) {
-                self.found = Some(node);
+}
+
+/// Heredoc bodies as (line break before the body, end of the terminator
+/// line), which must stay intact where a sign is moved across them.
+fn heredoc_bodies(root: &Node<'_>, src: &[u8]) -> Vec<(usize, usize)> {
+    struct Bodies<'a> {
+        src: &'a [u8],
+        out: Vec<(usize, usize)>,
+    }
+    impl Bodies<'_> {
+        /// The body starts at the start of the line holding its first byte
+        /// (`first`), after the line break that ends some earlier line.
+        fn add(&mut self, opening: Option<ruby_prism::Location<'_>>, first: usize, closing: usize) {
+            if opening.is_some_and(|o| o.as_slice().starts_with(b"<<")) {
+                let line = self.src[..first]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .unwrap_or(0);
+                self.out.push((line, closing));
             }
         }
     }
-    impl<'pr> Visit<'pr> for Find<'pr> {
+    impl<'pr> Visit<'pr> for Bodies<'_> {
+        fn visit_string_node(&mut self, n: &ruby_prism::StringNode<'pr>) {
+            if let Some(c) = n.closing_loc() {
+                self.add(
+                    n.opening_loc(),
+                    n.content_loc().start() as usize,
+                    c.end() as usize,
+                );
+            }
+        }
+        fn visit_x_string_node(&mut self, n: &ruby_prism::XStringNode<'pr>) {
+            let c = n.closing_loc();
+            self.add(
+                Some(n.opening_loc()),
+                n.content_loc().start() as usize,
+                c.end() as usize,
+            );
+        }
+        fn visit_interpolated_string_node(&mut self, n: &ruby_prism::InterpolatedStringNode<'pr>) {
+            if let Some(c) = n.closing_loc() {
+                let first = n
+                    .parts()
+                    .iter()
+                    .next()
+                    .map_or(c.start(), |p| p.location().start());
+                self.add(n.opening_loc(), first as usize, c.end() as usize);
+            }
+            ruby_prism::visit_interpolated_string_node(self, n);
+        }
+        fn visit_interpolated_x_string_node(
+            &mut self,
+            n: &ruby_prism::InterpolatedXStringNode<'pr>,
+        ) {
+            let c = n.closing_loc();
+            let first = n
+                .parts()
+                .iter()
+                .next()
+                .map_or(c.start(), |p| p.location().start());
+            self.add(Some(n.opening_loc()), first as usize, c.end() as usize);
+            ruby_prism::visit_interpolated_x_string_node(self, n);
+        }
+    }
+    let mut b = Bodies { src, out: vec![] };
+    b.visit(root);
+    b.out
+}
+
+/// Matches the [`Folded`] candidates (once per file): the source is
+/// rewritten with each of their signs moved onto its literal and parsed
+/// again, so Prism reads the signed literals as whitequark does, and each
+/// candidate's elements are matched in that parse. The rewrite keeps every
+/// offset outside the sign-to-literal gaps: a gap `-G1` becomes `G'-1`, the
+/// gap shifted left by one byte with heredoc bodies kept and everything else
+/// (spaces, comments, line breaks) blanked, so the expression stays on one
+/// logical line. `ParserEq` reads the rewritten text with the gaps' line
+/// breaks back in place, for `__LINE__`.
+fn resolve_folded(
+    root: &Node<'_>,
+    eq: &ParserEq<'_>,
+    folded: &[Folded],
+    found: &mut [Option<Match>],
+) {
+    let raw = eq.src;
+    let mut signs: Vec<(usize, usize)> = folded
+        .iter()
+        .flat_map(|f| f.signs.iter().copied())
+        .collect();
+    signs.sort_unstable();
+    signs.dedup();
+    let mut kept = vec![false; raw.len()];
+    for (b, e) in heredoc_bodies(root, raw) {
+        kept[b..e].fill(true);
+    }
+    let mut parsed = raw.to_vec();
+    let mut text = raw.to_vec();
+    // Last sign first: one inside an earlier sign's gap (in a heredoc
+    // body's interpolation) is moved before that gap shifts it.
+    for &(sign, lit) in signs.iter().rev() {
+        for i in sign + 1..lit {
+            let keep = kept[i];
+            parsed[i - 1] = if keep { parsed[i] } else { b' ' };
+            text[i - 1] = if keep || raw[i] == b'\n' {
+                text[i]
+            } else {
+                b' '
+            };
+        }
+        parsed[lit - 1] = raw[sign];
+        text[lit - 1] = raw[sign];
+    }
+    let result = ruby_prism::parse(&parsed);
+    let new_root = result.node();
+    let eq = ParserEq { src: &text, ..*eq };
+    // An element moved right at most by its own leading sign.
+    let target = |(start, end): (usize, usize)| {
+        let hi = signs
+            .binary_search_by_key(&start, |&(sign, _)| sign)
+            .map_or(start, |i| signs[i].1 - 1);
+        (start, hi, end)
+    };
+    // Where each moved sign landed.
+    let moved_from: std::collections::HashMap<usize, usize> =
+        signs.iter().map(|&(sign, lit)| (lit - 1, sign)).collect();
+    let targets: Vec<_> = folded
+        .iter()
+        .flat_map(|f| [target(f.min), target(f.max)])
+        .collect();
+    let nodes = nodes_at(&new_root, &targets);
+    for (f, pair) in folded.iter().zip(nodes.chunks(2)) {
+        let [Some(min), Some(max)] = pair else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (plain_send(min, b"min"), plain_send(max, b"max")) else {
+            continue;
+        };
+        if !eq.equal(&a, &b) {
+            continue;
+        }
+        // Back to the source: a receiver starting at a moved sign starts
+        // where the sign was written.
+        let loc = a.location();
+        let start = loc.start() as usize;
+        let begin = moved_from.get(&start).copied().unwrap_or(start);
+        found[f.slot] = Some(Match {
+            begin: f.begin,
+            end: f.end,
+            receiver: (begin, loc.end() as usize),
+        });
+    }
+}
+
+/// For each target (`lo`, `hi`, `end`), the first node (outermost, in
+/// source order) that ends at `end` and starts within `lo..=hi`, if it is a
+/// call (the only kind [`plain_send`] takes), found in one walk of `root`.
+fn nodes_at<'pr>(root: &Node<'pr>, targets: &[(usize, usize, usize)]) -> Vec<Option<Node<'pr>>> {
+    struct Find<'a, 'pr> {
+        /// Target indices by `end`.
+        by_end: std::collections::HashMap<usize, Vec<usize>>,
+        targets: &'a [(usize, usize, usize)],
+        decided: Vec<bool>,
+        found: Vec<Option<Node<'pr>>>,
+    }
+    impl<'pr> Find<'_, 'pr> {
+        fn enter(&mut self, node: Node<'pr>) {
+            let loc = node.location();
+            let (s, e) = (loc.start() as usize, loc.end() as usize);
+            let Some(ids) = self.by_end.get(&e) else {
+                return;
+            };
+            for &i in ids {
+                let (lo, hi, _) = self.targets[i];
+                if !self.decided[i] && (lo..=hi).contains(&s) {
+                    self.decided[i] = true;
+                    self.found[i] = node.as_call_node().map(|c| c.as_node());
+                }
+            }
+        }
+    }
+    impl<'pr> Visit<'pr> for Find<'_, 'pr> {
         fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
             self.enter(node);
         }
@@ -214,131 +469,46 @@ fn node_at<'pr>(root: &Node<'pr>, lo: usize, hi: usize, end: usize) -> Option<No
             self.enter(node);
         }
     }
+    let mut by_end: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    for (i, &(_, _, end)) in targets.iter().enumerate() {
+        by_end.entry(end).or_default().push(i);
+    }
     let mut f = Find {
-        lo,
-        hi,
-        end,
-        found: None,
+        by_end,
+        targets,
+        decided: vec![false; targets.len()],
+        found: targets.iter().map(|_| None).collect(),
     };
     f.visit(root);
     f.found
 }
 
-impl Checker<'_> {
-    /// `min_max_candidate`: the min receiver's source range when `min` and
-    /// `max` are `(send [$_receiver !nil?] :min)` and
-    /// `(send [$_receiver !nil?] :max)` on `==` receivers.
-    fn receiver_range(&self, min: &Node<'_>, max: &Node<'_>) -> Option<(usize, usize)> {
-        let mut signs = vec![];
-        if self.eq.fold_signed_numeric {
-            folded_signs(min, self.eq.src, &mut signs);
-            folded_signs(max, self.eq.src, &mut signs);
-        }
-        if signs.is_empty() {
-            let (a, b) = (plain_send(min, b"min")?, plain_send(max, b"max")?);
-            let loc = a.location();
-            return self
-                .eq
-                .equal(&a, &b)
-                .then_some((loc.start() as usize, loc.end() as usize));
-        }
-        self.folded_receiver_range(min, max, &signs)
-    }
-
-    /// [`Self::receiver_range`] for elements holding signs whitequark folds
-    /// ([`folded_signs`]): the source is rewritten with each sign moved onto
-    /// its literal (`- 1.foo` becomes ` -1.foo`, same length, so every other
-    /// offset holds) and parsed again, so Prism reads the signed literal as
-    /// whitequark does, and the elements are matched in that parse.
-    fn folded_receiver_range(
-        &self,
-        min: &Node<'_>,
-        max: &Node<'_>,
-        signs: &[(usize, usize)],
-    ) -> Option<(usize, usize)> {
-        let raw = self.eq.src;
-        // The parsed text blanks what lies between a sign and its literal
-        // (whitespace, comments, line continuations); `ParserEq` reads the
-        // text with the gap's line breaks kept, for `__LINE__`.
-        let mut parsed = raw.to_vec();
-        for &(sign, lit) in signs {
-            parsed[sign..lit].fill(b' ');
-            parsed[lit - 1] = raw[sign];
-        }
-        let mut text = parsed.clone();
-        for &(sign, lit) in signs {
-            // As many line breaks as the gap held, ahead of the moved sign.
-            let lines = raw[sign..lit].iter().filter(|&&b| b == b'\n').count();
-            text[sign..sign + lines].fill(b'\n');
-        }
-        let result = ruby_prism::parse(&parsed);
-        let root = result.node();
-        // An element moved right at most by its own leading sign.
-        let moved = |n: &Node<'_>| {
-            let start = n.location().start() as usize;
-            let hi = signs
-                .iter()
-                .find(|&&(sign, _)| sign == start)
-                .map_or(start, |&(_, lit)| lit - 1);
-            node_at(&root, start, hi, n.location().end() as usize)
-        };
-        let (min, max) = (moved(min)?, moved(max)?);
-        let (a, b) = (plain_send(&min, b"min")?, plain_send(&max, b"max")?);
-        let eq = ParserEq {
-            src: &text,
-            ..*self.eq
-        };
-        if !eq.equal(&a, &b) {
-            return None;
-        }
-        // Back to the source: a receiver starting at a moved sign starts
-        // where the sign was written.
-        let loc = a.location();
-        let start = loc.start() as usize;
-        let begin = signs
-            .iter()
-            .find(|&&(_, lit)| lit - 1 == start)
-            .map_or(start, |&(sign, _)| sign);
-        Some((begin, loc.end() as usize))
-    }
-
-    fn candidate(&mut self, children: &[Node<'_>], begin: usize, end: usize) {
-        let [min, max] = children else {
-            return;
-        };
-        let Some((rb, re)) = self.receiver_range(min, max) else {
-            return;
-        };
-        if self
-            .offenses
-            .iter()
-            .any(|o| o.begin == begin && o.end == end)
-        {
-            return;
-        }
-        let message = format!(
-            "Use `{}.minmax` instead of `{}`.",
-            self.source.text(rb, re),
-            self.source.text(begin, end)
-        );
-        let mut replacement = vec![];
-        self.source.buffer_bytes(rb, re, &mut replacement);
-        replacement.extend_from_slice(b".minmax");
-        self.offenses.push(Offense {
-            cop_name: COP_NAME.to_string(),
-            severity: Severity::Convention,
-            message,
-            begin,
-            end,
-            correctable: true,
-            edits: vec![Edit {
-                begin,
-                end,
-                replacement,
-                replacement_json: None,
-            }],
-            ..Default::default()
-        });
+/// The offense `add_offense` adds for a match: MSG with the receiver's and
+/// the offender's source, corrected to `"#{receiver.source}.minmax"`.
+fn offense(source: &SourceFile, m: &Match) -> Offense {
+    let (rb, re) = m.receiver;
+    let message = format!(
+        "Use `{}.minmax` instead of `{}`.",
+        source.text(rb, re),
+        source.text(m.begin, m.end)
+    );
+    let mut replacement = vec![];
+    source.buffer_bytes(rb, re, &mut replacement);
+    replacement.extend_from_slice(b".minmax");
+    Offense {
+        cop_name: COP_NAME.to_string(),
+        severity: Severity::Convention,
+        message,
+        begin: m.begin,
+        end: m.end,
+        correctable: true,
+        edits: vec![Edit {
+            begin: m.begin,
+            end: m.end,
+            replacement,
+            replacement_json: None,
+        }],
+        ..Default::default()
     }
 }
 
@@ -423,6 +593,46 @@ mod tests {
         );
         assert!(run("[- 1.min, 1.max]\n").is_empty());
         assert!(run("[- -1.min, 1.max]\n").is_empty());
+    }
+
+    #[test]
+    fn whitequark_sign_across_heredoc_body() {
+        let src = "[x(<<~STR, - # c\n  hello\nSTR\n  1.foo).min, x(\"hello\\n\", -1.foo).max]\n";
+        let offs = run(src);
+        assert_eq!(offs.len(), 1);
+        assert_eq!(
+            offs[0].2,
+            "x(<<~STR, - # c\n  hello\nSTR\n  1.foo).minmax\n"
+        );
+        assert!(run(&src.replace("\"hello", "\"hellO")).is_empty());
+        // Two candidates, one reparse; `__LINE__` in a kept body.
+        let src = "[x(<<~S, - # c\n  #{__LINE__}\nS\n  1).min, x(\"#{2}\\n\", -1).max]\n\
+                   [- 1.foo.min, -1.foo.max]\n";
+        assert_eq!(run(src).len(), 2);
+    }
+
+    /// Elements that cannot be `min`/`max` sends never reach the reparse.
+    #[test]
+    fn folded_candidates_need_min_max_shapes() {
+        let src =
+            "[- 1, 1]\n[- 1.foo, - 2.bar]\nreturn - 1, 2\n[- 1.min, 1.foo]\n[- 1.min, -1.max]\n";
+        let result = ruby_prism::parse(src.as_bytes());
+        let eq = ParserEq {
+            src: src.as_bytes(),
+            file_path: None,
+            fold_signed_numeric: true,
+            legacy_static_regexp: false,
+            stale_heredoc_hash: false,
+            transcoded: false,
+        };
+        let mut v = Checker {
+            eq: &eq,
+            found: vec![],
+            folded: vec![],
+        };
+        v.visit(&result.node());
+        assert_eq!(v.folded.len(), 1);
+        assert_eq!(v.found.len(), 1);
     }
 
     #[test]
