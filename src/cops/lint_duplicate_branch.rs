@@ -226,8 +226,11 @@ impl<'a> Walker<'a> {
         if !strict_eq(&a.val, &b.val) {
             return false;
         }
-        if self.u_escapes && utf8_strings(&a.node) != utf8_strings(&b.node) {
-            return false;
+        if self.u_escapes {
+            let (ua, ub) = (utf8_strings(&a.node), utf8_strings(&b.node));
+            if (ua.contains(&true) || ub.contains(&true)) && ua != ub {
+                return false;
+            }
         }
         let Some(st) = &self.stale else {
             return true;
@@ -513,7 +516,10 @@ fn all_descendants(v: &Val, f: &dyn Fn(&str) -> bool) -> bool {
 
 /// For each string-like literal (or part) in `n`, in source order, whether
 /// the Parser gem makes its value a non-ASCII UTF-8 string in a binary
-/// source: it has a `\u` escape.
+/// source: it has a `\u` escape (Prism's forced UTF-8 flag). `__FILE__`
+/// counts as one (never UTF-8-forced), so positions line up with the `str`s
+/// of the lowering; [`Walker::set_eq`] compares the lists only when one of
+/// them has a forced-UTF-8 value.
 fn utf8_strings(n: &Node<'_>) -> Vec<bool> {
     struct U {
         out: Vec<bool>,
@@ -526,6 +532,10 @@ fn utf8_strings(n: &Node<'_>) -> Vec<bool> {
         fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
             let u = node.is_forced_utf8_encoding() && !node.unescaped().is_ascii();
             self.out.push(u);
+        }
+        // `__FILE__` is a `str` too (never forced UTF-8).
+        fn visit_source_file_node(&mut self, _: &ruby_prism::SourceFileNode<'pr>) {
+            self.out.push(false);
         }
         fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
             let u = node.is_forced_utf8_encoding() && !node.unescaped().is_ascii();
