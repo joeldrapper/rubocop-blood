@@ -241,6 +241,27 @@ impl Checker<'_, '_> {
                 let text = crate::config::value::ruby_float_to_s(value);
                 Some((text.into_bytes(), Enc::Utf8))
             }
+            // parser_whitequark lexes `- 1`/`+ 1.5` (a sign, then
+            // whitespace, before a numeric literal) as one `int`/`float`
+            // (`fold_signed_numeric`); Prism keeps a `-@`/`+@` call.
+            Node::CallNode { .. } if self.whitequark => {
+                let call = node.as_call_node().unwrap();
+                let num = super::util::signed_numeric(&call)?;
+                let minus = call.name().as_slice() == b"-@";
+                if let Some(i) = num.as_integer_node() {
+                    let value = i.value();
+                    let (negative, digits) = value.to_u32_digits();
+                    let zero = digits.iter().all(|&d| d == 0);
+                    let negative = if minus && !zero { !negative } else { negative };
+                    Some((int_to_s(negative, digits).into_bytes(), Enc::Utf8))
+                } else if let Some(f) = num.as_float_node() {
+                    let value = if minus { -f.value() } else { f.value() };
+                    let text = crate::config::value::ruby_float_to_s(value);
+                    Some((text.into_bytes(), Enc::Utf8))
+                } else {
+                    None
+                }
+            }
             Node::TrueNode { .. } => Some((b"true".to_vec(), Enc::Utf8)),
             Node::FalseNode { .. } => Some((b"false".to_vec(), Enc::Utf8)),
             Node::NilNode { .. } => Some((b"nil".to_vec(), Enc::Utf8)),
