@@ -18,10 +18,7 @@ pub const COP_NAME: &str = "Style/BarePercentLiterals";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&BarePercentLiterals),
-    notes: "zero diffs, EnforcedStyle bare_percent and percent_q: spec corpus, 5 repos \
-            (src + default), edge cases (%/%Q/%q with every delimiter, interpolation, \
-            nesting, multiline, continuations, heredocs, CRLF, ISO-8859-1, disable \
-            comments, csend/numblock/itblock); -a/-A output identical under both styles",
+    notes: "zero diffs, EnforcedStyle bare_percent and percent_q: spec corpus, 5 repos (src + default), edge cases (%/%Q/%q with every delimiter, interpolation, nesting, multiline, continuations, heredocs, CRLF, ISO-8859-1, disable comments, csend/numblock/itblock); -a/-A output identical under both styles",
 };
 
 pub struct BarePercentLiterals;
