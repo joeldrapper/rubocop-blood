@@ -14,8 +14,8 @@ use crate::tokens::Token;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceBeforeComma),
-    status: super::Status::Ported,
-    notes: "Shares `SpaceBeforePunctuation` (`src/cops/mixins`). 0 diffs on spec corpus, 5 repos (src+default), edge cases and SpaceInsideBlockBraces/SpaceInsideParens/TargetRubyVersion 2.7/AutoCorrect variants; native -a/-A 0 diffs. `ParserEngine: parser_whitequark` on a Ruby 4.0 target: upstream aborts with a config error, native runs (runner gap, not this cop).",
+    status: super::Status::Verified,
+    notes: "Verified against 1.92.3: 0 diffs on the spec corpus, 10 corpus dirs (src+default, own config), src/* under stress configs (SpaceInsideBlockBraces no_space + SpaceInsideParens space; SpaceInsideParens compact disabled + AutoCorrect false + Severity warning; SpaceInsideParens compact + Exclude) and Prism 3.4, and adversarial files (CRLF, binary encoding, multibyte, tabs, heredocs, comments, `&.`, `_1`/`it` blocks, directives, `__END__`, line continuations) at Ruby 2.7 and Prism 3.4; -a/-A identical on spec corpus, adversarial dirs, sinatra and discourse. The cop has no options of its own; it reads SpaceInsideBlockBraces/SpaceInsideParens styles. No configs go to the bridge.",
     ..super::Cop::BRIDGE
 };
 
