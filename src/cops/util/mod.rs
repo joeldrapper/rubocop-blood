@@ -8,6 +8,7 @@ pub mod alignment_corrector;
 pub mod magic_comment;
 mod nil_methods;
 mod parser_eq;
+pub mod ruby_inspect;
 mod shapes;
 
 pub use nil_methods::{nil_methods, operator_method};
