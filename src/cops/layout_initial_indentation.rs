@@ -16,7 +16,9 @@ use crate::offense::{Edit, Offense, Severity};
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&InitialIndentation),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 repos own + default config, TargetRubyVersion 2.7; \
+            autocorrect -a/-A on rails, mastodon, discourse and the spec corpus",
     ..super::Cop::BRIDGE
 };
 
