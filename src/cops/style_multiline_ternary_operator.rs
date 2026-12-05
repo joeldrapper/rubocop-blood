@@ -71,6 +71,10 @@ impl super::NativeCop for MultilineTernaryOperator {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {

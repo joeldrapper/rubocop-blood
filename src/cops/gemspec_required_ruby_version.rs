@@ -48,9 +48,16 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Gemspec/RequiredRubyVersion";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RequiredRubyVersion),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), no autocorrect upstream; \
+            fixtures (offenses + error lines, TargetRubyVersion 2.7/3.4, parser_whitequark/parser_prism) for \
+            str/array/%w/Gem::Requirement.new (str+, ::Gem, array arg, .freeze, no args, splat, dstr), \
+            >=/~>/</>/!=/bare/blank/2.10, dstr/xstr/sym/heredoc/escapes/line continuation, consts/cbase/ivar/gvar/cvar/nth_ref, \
+            csend, masgn/for/rescue targets (NoMethodError), _1/it blocks, directives, CRLF, latin1/invalid UTF-8, \
+            missing/empty/comment-only/syntax-error files; TargetRuby detection from .rubocop.yml vs gemspec \
+            (str/array/~>/Gem::Requirement/.freeze/unsatisfiable/unparsable/several/subdir), .ruby-version, \
+            .tool-versions, mise.toml, Gemfile.lock RUBY VERSION, default",
 };
 
 const MISSING_MSG: &str = "`required_ruby_version` should be specified.";

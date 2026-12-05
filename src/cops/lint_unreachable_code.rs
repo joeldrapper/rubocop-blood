@@ -27,8 +27,12 @@
 //! * `instance_eval` blocks: a `CallNode` named `instance_eval` with a
 //!   `BlockNode` (block, numblock or itblock); the count covers the whole
 //!   call, receiver and arguments included, as Parser's `block` node does.
+//!   Upstream only defines `after_block`, not `after_numblock`/
+//!   `after_itblock`, so a `numblock` (Ruby >= 2.7) or `itblock`
+//!   (Ruby >= 3.4) `instance_eval` raises the count for the rest of the
+//!   file; that bug is reproduced.
 
-use super::util::{is_global_const, offense};
+use super::util::{BlockKind, block_kind, is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
@@ -44,14 +48,22 @@ const MSG: &str = "Unreachable code detected.";
 const REDEFINABLE: &[&[u8]] = &[b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"];
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&UnreachableCode),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, corpus (own/default config), edge cases \
+            (redefined flow methods, instance_eval incl. the numblock/itblock \
+            count leak at Ruby 2.6/2.7/3.3/3.4, if/unless/case/case-in branches); \
+            no config options, no autocorrect",
 };
 
 pub struct UnreachableCode;
 
-pub struct Cfg;
+pub struct Cfg {
+    /// Parser builds `numblock` for `_1` blocks (Ruby >= 2.7).
+    numblock: bool,
+    /// Parser builds `itblock` for `it` blocks (Ruby >= 3.4).
+    itblock: bool,
+}
 
 impl super::NativeCop for UnreachableCode {
     fn name(&self) -> &'static str {
@@ -61,9 +73,13 @@ impl super::NativeCop for UnreachableCode {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        let ruby = config.target_ruby_version();
+        Ok(Box::new(Cfg {
+            numblock: ruby >= 2.7,
+            itblock: ruby >= 3.4,
+        }))
     }
 }
 
@@ -74,6 +90,8 @@ impl super::ConfiguredCop for Cfg {
             instance_eval_count: 0,
             offenses: vec![],
             seen: HashSet::new(),
+            numblock: self.numblock,
+            itblock: self.itblock,
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -87,6 +105,8 @@ struct Walker {
     instance_eval_count: usize,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    numblock: bool,
+    itblock: bool,
 }
 
 /// The children of a Parser `begin`/`kwbegin` built from Prism statements.
@@ -267,6 +287,22 @@ impl Walker {
     }
 }
 
+impl Walker {
+    /// No `after_numblock`/`after_itblock` upstream: such a block is never
+    /// counted back down.
+    fn leaks_count(&self, call: &CallNode<'_>) -> bool {
+        match call
+            .block()
+            .and_then(|b| b.as_block_node())
+            .map(|b| block_kind(&b))
+        {
+            Some(BlockKind::Numblock) => self.numblock,
+            Some(BlockKind::Itblock) => self.itblock,
+            _ => false,
+        }
+    }
+}
+
 impl<'pr> Visit<'pr> for Walker {
     fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
         let body: Vec<Node<'pr>> = node.body().iter().collect();
@@ -324,7 +360,7 @@ impl<'pr> Visit<'pr> for Walker {
             self.instance_eval_count += 1;
         }
         ruby_prism::visit_call_node(self, node);
-        if ie {
+        if ie && !self.leaks_count(node) {
             self.instance_eval_count -= 1;
         }
     }

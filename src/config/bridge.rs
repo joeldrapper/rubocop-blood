@@ -32,6 +32,8 @@ fn write_value(out: &mut String, v: &Value) {
     match v {
         Value::Nil => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        // JSON numbers have no size limit; Ruby's parser reads a Bignum.
+        Value::BigInt(s) => out.push_str(s),
         Value::Int(i) => out.push_str(&i.to_string()),
         Value::Float(f) => {
             if f.is_finite() {

@@ -82,6 +82,10 @@ impl super::NativeCop for SoleNestedConditional {
             parser_gem: config.parser_engine() == "parser_whitequark",
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Options {

@@ -18,6 +18,9 @@ pub enum Value {
     Nil,
     Bool(bool),
     Int(i64),
+    /// An integer outside `i64` (a Ruby Bignum), as its decimal digits
+    /// with an optional leading `-`.
+    BigInt(String),
     Float(f64),
     Str(String),
     Sym(String),
@@ -227,6 +230,7 @@ impl Value {
             Value::Nil => String::new(),
             Value::Bool(b) => b.to_string(),
             Value::Int(i) => i.to_string(),
+            Value::BigInt(s) => s.clone(),
             Value::Float(f) => ruby_float_to_s(*f),
             Value::Str(s) | Value::Sym(s) => s.clone(),
             Value::Regexp(r) => regexp_to_s(r),
@@ -378,6 +382,7 @@ impl PartialEq for Value {
             (Value::Nil, Value::Nil) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits() || a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Sym(a), Value::Sym(b)) => a == b,
@@ -400,6 +405,7 @@ impl StdHash for Value {
             Value::Nil => {}
             Value::Bool(b) => b.hash(state),
             Value::Int(i) => i.hash(state),
+            Value::BigInt(s) => s.hash(state),
             Value::Float(f) => {
                 let f = if *f == 0.0 { 0.0 } else { *f };
                 f.to_bits().hash(state)

@@ -73,6 +73,10 @@ impl super::NativeCop for HashEachMethods {
             it_is_lvar: config.target_ruby_version() >= 3.4,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]

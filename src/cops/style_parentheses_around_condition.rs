@@ -80,6 +80,10 @@ impl super::NativeCop for ParenthesesAroundCondition {
             allow_multiline: truthy(cop_config.get("AllowInMultilineConditions")),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

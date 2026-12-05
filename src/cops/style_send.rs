@@ -1,6 +1,125 @@
-//! `Style/Send`: not native yet, so it runs in the Ruby bridge.
+//! `Style/Send`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) reports every Parser `send`/`csend` named
+//! `send` (`RESTRICT_ON_SEND`, `alias on_csend on_send`) that has
+//! arguments, at its selector. Parser-vs-Prism mapping:
+//!
+//! * `send`/`csend` = a Prism CallNode named `send` (`&.` only changes the
+//!   flag); with or without a receiver.
+//! * Parser's arguments include a block-pass (`&blk`, `&`), which Prism keeps
+//!   in `block` (`util::has_parser_args`); `...` and `*`/`**` forwarding are
+//!   arguments in both.
+//! * A literal block wraps the send in Parser, but the send is still visited
+//!   and its selector is unchanged.
+//! * Attribute writes (`foo.send = x`) are sends of `send=`, and op-assigns
+//!   (`foo.send ||= x`) read `send` without arguments: neither is reported.
+//!
+//! No options and no autocorrection.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::{has_parser_args, offense};
+use crate::config::{Config, CopConfig};
+use crate::offense::{Offense, Severity};
+use ruby_prism::{CallNode, Node, Visit};
+
+pub const COP_NAME: &str = "Style/Send";
+
+const MSG: &str = "Prefer `Object#__send__` or `Object#public_send` to `send`.";
+
+/// This cop's entry ([`super::Cop`]).
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&StyleSend),
+    notes: "0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect.",
+};
+
+pub struct StyleSend;
+
+struct Configured;
+
+impl super::NativeCop for StyleSend {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Configured))
+    }
+}
+
+impl super::ConfiguredCop for Configured {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        check(&file.parse.node())
+    }
+}
+
+fn check(root: &Node<'_>) -> Vec<Offense> {
+    let mut v = Checker { offenses: vec![] };
+    v.visit(root);
+    v.offenses
+}
+
+struct Checker {
+    offenses: Vec<Offense>,
+}
+
+impl<'pr> Visit<'pr> for Checker {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        if node.name().as_slice() == b"send"
+            && has_parser_args(node)
+            && let Some(selector) = node.message_loc()
+        {
+            self.offenses.push(offense(
+                COP_NAME,
+                Severity::Convention,
+                MSG.to_string(),
+                selector.start() as usize,
+                selector.end() as usize,
+                None,
+            ));
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> Vec<(usize, usize)> {
+        let parse = ruby_prism::parse(src.as_bytes());
+        check(&parse.node())
+            .into_iter()
+            .map(|o| (o.begin, o.end))
+            .collect()
+    }
+
+    #[test]
+    fn registers_sends_with_arguments() {
+        assert_eq!(run("Foo.send(bar)"), vec![(4, 8)]);
+        assert_eq!(run("Foo&.send(bar)"), vec![(5, 9)]);
+        assert_eq!(run("send :bar"), vec![(0, 4)]);
+        assert_eq!(run("a.send(&b)"), vec![(2, 6)]);
+        assert_eq!(run("def f(...) = a.send(...)"), vec![(15, 19)]);
+        assert_eq!(run("a.send(:x) { }"), vec![(2, 6)]);
+        assert_eq!(run("a.send(b.send(c))"), vec![(2, 6), (9, 13)]);
+    }
+
+    #[test]
+    fn ignores_other_shapes() {
+        for src in [
+            "Foo.send",
+            "Foo&.send",
+            "a.send { }",
+            "a.send = 1",
+            "a.send ||= 1",
+            "a.__send__(:x)",
+            "a.public_send(:x)",
+        ] {
+            assert!(run(src).is_empty(), "{src:?}");
+        }
+    }
+}
