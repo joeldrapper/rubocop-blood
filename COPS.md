@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 41 | 0 | 187 | 166 | 394 |
-| pending | 54 | 0 | 58 | 51 | 163 |
-| false | 12 | 0 | 20 | 24 | 56 |
+| pending | 52 | 0 | 58 | 53 | 163 |
+| false | 10 | 0 | 20 | 26 | 56 |
 
 ## All cops
 
@@ -795,8 +795,11 @@ Default-enabled first, then by cost.
 | Style/NumberedParameters | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus; src and default corpus with `--only`, both styles; 
             adversarial files (lambdas, `super`, `&.`, CRLF, multibyte, heredocs, `it` 
             blocks) at TargetRubyVersion 2.6, 2.7, 3.3, 3.4. No autocorrect. |
-| Style/NumberedParametersLimit | pending |  | 0 | 0.00% | bridge |  |
-| Style/ObjectThen | pending | safe | 0 | 0.00% | bridge |  |
+| Style/NumberedParametersLimit | pending |  | 0 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default config and Max 0/2/9), 
+            edge cases (lambdas, super/zsuper, &., pins, nesting, CRLF, BOM, multibyte) 
+            with Max -1/0/2/3/9/20, parser_whitequark, TargetRubyVersion 2.6/2.7/3.4; 
+            non-Integer Max goes to the bridge |
+| Style/ObjectThen | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (default + src), both EnforcedStyles at TargetRubyVersion 2.5/2.6/2.7/3.4 on rails/discourse/mastodon + edge set (CRLF, BOM, multibyte, &., numblock/itblock, ::, anonymous &); -a/-A 0 diffs on spec corpus, rails/mastodon/sinatra/discourse and edge set in both styles |
 | Style/OneClassPerFile | pending |  | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, `AllowedClasses` exercised |
 | Style/OpenStructUse | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, src+default repos, repo and spec-suite difftests; no options, no autocorrect |
 | Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
@@ -883,7 +886,10 @@ Default-enabled first, then by cost.
 | Lint/HeredocMethodCallPosition | false | safe | 0 | 0.00% | verified | 0 diffs (offenses and -a/-A corrections) on the rubocop spec corpus, 
             the src/default repos and an edge-case set (block-wrapped chains, xstr, 
             trailing comma, op-assign/masgn targets, CRLF); no options. |
-| Lint/NumberConversion | false | unsafe | 0 | 0.00% | bridge |  |
+| Lint/NumberConversion | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowedMethods, 
+            AllowedPatterns (strings, regexp, deprecated IgnoredMethods), AllowedClasses 
+            (custom, empty) on default repos, edge files (2.7, 3.3, 3.4); autocorrect -a/-A 
+            on rails/mastodon/discourse and -A on the rubocop spec corpus |
 | Lint/ShadowingOuterLocalVariable | false |  | 0 | 0.00% | bridge |  |
 | Lint/UnusedPrivateMethod | false |  | 0 | 0.00% | bridge |  |
 | Naming/InclusiveLanguage | false | safe | 0 | 0.00% | bridge |  |
@@ -916,7 +922,7 @@ Default-enabled first, then by cost.
 | Style/MissingElse | false | safe | 0 | 0.00% | ported | reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; 
             a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/MultilineMethodSignature | false | safe | 0 | 0.00% | verified | Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending). |
-| Style/OptionHash | false |  | 0 | 0.00% | bridge |  |
+| Style/OptionHash | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos default config, SuspiciousParamNames/Allowlist variants (lists, strings, nil, non-string items, Ruby 2.7/3.3/3.4), edge files; no autocorrect |
 | Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`) |
 | Style/RequireOrder | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (src/default), -a/-A; Parser tree and comment association rebuilt over Prism |
 | Style/ReturnNil | false | safe | 0 | 0.00% | ported |  |
