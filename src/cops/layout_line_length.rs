@@ -1,8 +1,21 @@
 //! `Layout/LineLength` (rubocop 1.92.3), with its corrections, on Prism.
 //!
 //! The line checks (`check_line` and the `LineLengthHelp` exemptions) work
-//! on `processed_source.lines` ([`SourceFile::line_text`], stopping before
-//! a `__END__` data section as upstream's `ProcessedSource#lines` does).
+//! on `processed_source.lines` ([`SourceFile::line_text`], cut as upstream's
+//! `ProcessedSource#lines` cuts them, see [`lines_len`]).
+//!
+//! `processed_source.lines` stops at the first `__END__` line at or after
+//! the last token's line. The last token is in Parser's order, where a
+//! heredoc's body comes before the rest of its opening line, so a heredoc
+//! opened on the last line of code whose body holds a line `__END__` cuts
+//! `lines` there: the lines after it are not checked, and
+//! `CheckLineBreakable#extract_breakable_node_from_elements` reads
+//! `processed_source.lines[node.first_line - 1]` as `nil` for a breakable
+//! collection (an interpolated call, array, hash or `def` with two or more
+//! elements) starting further down the body, raising `NoMethodError`
+//! (`nil.length`) in that `on_send`/`on_array`/`on_hash`/`on_def`. The cop
+//! reproduces each such error ([`super::FileContext::cop_error`]) at the
+//! node, walking the tree even when no line is too long.
 //!
 //! The corrections need upstream's `breakable_range_by_line_index`, which
 //! is filled in this order:
@@ -49,7 +62,7 @@ pub struct LineLength;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&LineLength),
-    notes: "0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI. In a binary source a high byte matches no character class (U+0378 stand-in), and a fixed-UTF-8 AllowedPattern on a long line with high bytes raises Encoding::CompatibilityError, ending the check, as upstream",
+    notes: "0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI. In a binary source a high byte matches no character class (U+0378 stand-in), and a fixed-UTF-8 AllowedPattern on a long line with high bytes raises Encoding::CompatibilityError, ending the check, as upstream. A heredoc opened on the last code line with a body line `__END__` cuts `processed_source.lines` there (later lines unchecked), and a breakable call/array/hash/def further down the body raises NoMethodError (`nil.length` in `CheckLineBreakable`), as upstream",
 };
 
 /// `AllowHeredoc`.
@@ -365,10 +378,13 @@ impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let src = file.source;
         let idx = src.line_index();
-        let mut nlines = src.line_count();
-        if let Some(d) = file.parse.data_loc() {
-            nlines = nlines.min(idx.line_of(d.start() as usize));
-        }
+        let nlines = lines_len(file);
+        // Lines cut before a node may start: the callbacks can raise.
+        let may_raise = nlines < src.line_count()
+            && file
+                .parse
+                .data_loc()
+                .is_none_or(|d| idx.line_of(d.start() as usize) != nlines);
         let max = self.max;
         // `processed_source.lines[i].length`, exact whenever it exceeds Max.
         let mut line_len = Vec::with_capacity(nlines);
@@ -397,17 +413,22 @@ impl super::ConfiguredCop for Config {
                 long.push((l, t.into_owned(), length));
             }
         }
-        if long.is_empty() {
+        if long.is_empty() && !may_raise {
             return vec![];
         }
 
         let prep = Prep::new(file, self);
         let comments = crate::directives::comments(file.parse);
+        // The AST callbacks run (and raise) before `on_investigation_end`.
+        let mut breaks: Option<Breaks> =
+            may_raise.then(|| Breaker::run(self, file, &prep, &line_len, &comments));
+        if long.is_empty() {
+            return vec![];
+        }
         let mut comment_at: HashMap<usize, (usize, usize)> = HashMap::new();
         for c in &comments {
             comment_at.insert(idx.line_of(c.begin), (c.begin, c.end));
         }
-        let mut breaks: Option<Breaks> = None;
         let mut offenses = vec![];
         let mut seen = HashSet::new();
         for (l, line, length) in &long {
@@ -474,6 +495,23 @@ impl super::ConfiguredCop for Config {
         }
         offenses
     }
+}
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+fn lines_len(file: &super::FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
 }
 
 /// What `check_line` does with a long line.
@@ -1220,6 +1258,9 @@ struct Breaker<'a> {
     kinds: Vec<Kind>,
     anc: Vec<Anc>,
     b: Breaks,
+    /// Where `extract_breakable_node_from_elements` read a line past
+    /// `processed_source.lines` (the node's start) and raised.
+    raised: Vec<usize>,
 }
 
 /// Parser's arguments of a call (block pass last), and `process_args` of
@@ -1290,11 +1331,21 @@ impl<'a> Breaker<'a> {
             kinds: vec![],
             anc: vec![],
             b: Breaks::default(),
+            raised: vec![],
         };
         if src.raw.contains(&b';') {
             b.semicolons(file);
         }
         b.visit(&file.parse.node());
+        for &at in &b.raised {
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(util::line0(src, at) as u64 + 1),
+                column: Some(util::column(src, at) as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `length' for nil".into(),
+            });
+        }
         b.b
     }
 
@@ -1392,7 +1443,12 @@ impl<'a> Breaker<'a> {
     fn candidate(&mut self, c: Cand) {
         let max = self.cfg.max;
         let first_line = self.line(c.begin);
-        if self.line_len[first_line] as i64 <= max {
+        let Some(&len) = self.line_len.get(first_line) else {
+            // `processed_source.lines[node.first_line - 1].length` on nil.
+            self.raised.push(c.begin);
+            return;
+        };
+        if len as i64 <= max {
             return;
         }
         if self.comment_lines.contains(&first_line) || c.multi {
@@ -2058,6 +2114,14 @@ mod tests {
     /// The 1-based lines of the offenses, and the cop errors' classes, for
     /// `src` with `AllowedPatterns` (YAML) and Max 18.
     fn run_patterns(src: &[u8], patterns: &str) -> (Vec<usize>, Vec<String>) {
+        let (lines, errors) = run(src, &format!("  Max: 18\n  AllowedPatterns: {patterns}\n"));
+        (lines, errors.into_iter().map(|e| e.0).collect())
+    }
+
+    /// Offense lines and `(class, line, column)` of the errors with this
+    /// `Layout/LineLength` configuration (indented YAML).
+    #[allow(clippy::type_complexity)]
+    fn run(src: &[u8], cop_yml: &str) -> (Vec<usize>, Vec<(String, u64, u64)>) {
         use crate::config::{ConfigOptions, ConfigStore};
         use crate::cops::NativeCop;
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2069,10 +2133,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(".rubocop.yml"),
-            format!(
-                "AllCops:\n  TargetRubyVersion: 3.4\nLayout/LineLength:\n  Max: 18\n  \
-                 AllowedPatterns: {patterns}\n"
-            ),
+            format!("AllCops:\n  TargetRubyVersion: 3.4\nLayout/LineLength:\n{cop_yml}"),
         )
         .unwrap();
         let mut opts = ConfigOptions::new(dir.clone());
@@ -2094,10 +2155,34 @@ mod tests {
             .errors
             .borrow()
             .iter()
-            .map(|e| e.class.clone())
+            .map(|e| (e.class.clone(), e.line.unwrap_or(0), e.column.unwrap_or(0)))
             .collect();
         std::fs::remove_dir_all(&dir).ok();
         (lines, errors)
+    }
+
+    #[test]
+    fn heredoc_end_line_cuts_lines() {
+        let long = "z".repeat(30);
+        let cfg = "  Max: 20\n  AllowHeredoc: false\n";
+        // A heredoc on the last code line: `lines` stops at its `__END__`,
+        // and a breakable call further down raises (even with no long line).
+        let src = format!("foo(<<~X)\n  {long}\n__END__\n  #{{bar(a, b)}} {long}\n  #{{[1]}}\nX\n");
+        let (lines, errors) = run(src.as_bytes(), cfg);
+        assert_eq!(lines, vec![2]);
+        assert_eq!(errors, vec![("NoMethodError".into(), 4, 4)]);
+        let (lines, errors) = run(b"foo(<<~X)\n__END__\n  #{{a: 1, b: 2}}\nX\n", cfg);
+        assert!(lines.is_empty());
+        assert_eq!(errors, vec![("NoMethodError".into(), 3, 4)]);
+        // Code after the heredoc: no cut.
+        let src = format!("foo(<<~X)\n__END__\n  #{{bar(a, b)}} {long}\nX\ny\n");
+        let (lines, errors) = run(src.as_bytes(), cfg);
+        assert_eq!(lines, vec![3]);
+        assert!(errors.is_empty());
+        // A real data section.
+        let src = format!("x\n__END__\n{long}\n");
+        let (lines, errors) = run(src.as_bytes(), cfg);
+        assert!(lines.is_empty() && errors.is_empty());
     }
 
     #[test]
