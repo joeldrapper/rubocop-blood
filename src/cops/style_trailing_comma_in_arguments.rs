@@ -60,6 +60,10 @@ impl super::NativeCop for TrailingCommaInArguments {
             style: trailing_comma::configured_style(cop_config)?,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {
@@ -286,10 +290,16 @@ mod tests {
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {
-                let mut out = src.to_string();
-                for e in o.edits.iter().rev() {
-                    out.replace_range(e.begin..e.end, &e.replacement_str());
-                }
+                let out = match &o.corrector {
+                    Some(c) => String::from_utf8(c.rewrite(src.as_bytes())).unwrap(),
+                    None => {
+                        let mut out = src.to_string();
+                        for e in o.edits.iter().rev() {
+                            out.replace_range(e.begin..e.end, &e.replacement_str());
+                        }
+                        out
+                    }
+                };
                 (src[o.begin..o.end].to_string(), o.message, out)
             })
             .collect()
@@ -381,6 +391,7 @@ mod tests {
 /// same answers. Lines are 0-based [`LineIndex`] lines, which Parser's
 /// `line`/`last_line` match (`last_line` is the line of `end_pos`).
 pub mod trailing_comma {
+    use crate::corrector::Corrector;
     use crate::offense::{Edit, Offense, Severity};
     use crate::source::LineIndex;
     use ruby_prism::Node;
@@ -654,14 +665,15 @@ pub mod trailing_comma {
                 kind.replace("%<article>s", article),
                 self.style.extra_avoid_comma_info()
             );
-            // PunctuationCorrector.swap_comma: the range is the comma; remove it.
+            // PunctuationCorrector.swap_comma: the range is the comma, so
+            // `corrector.remove(range)`, which a flat edit is.
             let edits = vec![Edit {
                 begin: pos,
                 end: pos + 1,
                 replacement: vec![],
                 replacement_json: None,
             }];
-            self.add(pos, pos + 1, message, edits, out, seen);
+            self.add(pos, pos + 1, message, edits, None, out, seen);
         }
 
         /// `put_comma`.
@@ -685,21 +697,23 @@ pub mod trailing_comma {
             };
             let begin = last.begin + ix + first;
             let message = format!("{MSG_PUT}{}.", kind.replace("%<article>s", "a multiline"));
-            let edits = vec![Edit {
-                begin: last.end,
-                end: last.end,
-                replacement: b",".to_vec(),
-                replacement_json: None,
-            }];
-            self.add(begin, last.end, message, edits, out, seen);
+            // `corrector.insert_after(last_item, ',')`: anchored to the whole
+            // item, not to the offense range.
+            let mut corrector = Corrector::new(self.src.len());
+            if corrector.insert_after(last.begin, last.end, ",").is_err() {
+                return; // a fresh corrector never refuses an insertion.
+            }
+            self.add(begin, last.end, message, vec![], Some(corrector), out, seen);
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn add(
             &self,
             begin: usize,
             end: usize,
             message: String,
             edits: Vec<Edit>,
+            corrector: Option<Corrector>,
             out: &mut Vec<Offense>,
             seen: &mut HashSet<(usize, usize)>,
         ) {
@@ -714,6 +728,7 @@ pub mod trailing_comma {
                 end,
                 correctable: true,
                 edits,
+                corrector,
                 ..Default::default()
             });
         }

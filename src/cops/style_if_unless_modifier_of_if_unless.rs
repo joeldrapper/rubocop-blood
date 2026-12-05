@@ -40,6 +40,10 @@ impl super::NativeCop for IfUnlessModifierOfIfUnless {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

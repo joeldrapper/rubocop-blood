@@ -27,6 +27,7 @@
 //! that pair or any later pair of the same node. The error is reported as
 //! upstream's `Commissioner` does, at the `begin` node's line and column.
 
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
 use ruby_prism::{
@@ -64,6 +65,10 @@ pub struct Settings {
 impl super::NativeCop for EmptyLineBetweenDefs {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -468,13 +473,13 @@ impl<'a> Checker<'a> {
         self.seen.insert(node.loc);
 
         // `add_offense` runs the corrector block only on enabled lines.
-        let edits = if (self.enabled)(node.loc.0, node.loc.1) {
+        let (edits, corrector) = if (self.enabled)(node.loc.0, node.loc.1) {
             match self.correction(end_pos, node, count) {
-                Some(e) => vec![e],
+                Some(c) => c,
                 None => return false,
             }
         } else {
-            vec![]
+            (vec![], None)
         };
 
         let expected = if self.cfg.min != self.cfg.max {
@@ -496,13 +501,21 @@ impl<'a> Checker<'a> {
             end: node.loc.1,
             correctable: true,
             edits,
+            corrector,
             ..Default::default()
         });
         true
     }
 
-    /// `autocorrect`'s edit; `None` when upstream raises.
-    fn correction(&self, end_pos: usize, node: &Candidate<'_>, count: i64) -> Option<Edit> {
+    /// `autocorrect`'s correction: `corrector.remove` as an edit, or
+    /// `corrector.insert_after(range_between(newline_pos, newline_pos + 1))`
+    /// as a corrector; `None` when upstream raises.
+    fn correction(
+        &self,
+        end_pos: usize,
+        node: &Candidate<'_>,
+        count: i64,
+    ) -> Option<(Vec<Edit>, Option<Corrector>)> {
         // `autocorrect`: the first line break after the first definition.
         let Some(nl) = self.src[end_pos..].iter().position(|&b| b == b'\n') else {
             // `nil > begin_pos` raises NoMethodError.
@@ -528,20 +541,20 @@ impl<'a> Checker<'a> {
             for _ in 0..difference {
                 e = self.next_char(e);
             }
-            Edit {
+            let edit = Edit {
                 begin: nl_start,
                 end: e,
                 replacement: vec![],
                 replacement_json: None,
-            }
+            };
+            (vec![edit], None)
         } else {
             let difference = (self.cfg.min - count) as usize;
-            Edit {
-                begin: nl_after,
-                end: nl_after,
-                replacement: vec![b'\n'; difference],
-                replacement_json: None,
-            }
+            let mut corrector = Corrector::new(self.src.len());
+            corrector
+                .insert_after(nl_start, nl_after, vec![b'\n'; difference])
+                .ok()?;
+            (vec![], Some(corrector))
         })
     }
 
