@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 60 | 0 | 188 | 146 | 394 |
-| pending | 102 | 0 | 34 | 27 | 163 |
+| pending | 101 | 0 | 34 | 28 | 163 |
 | false | 24 | 0 | 15 | 17 | 56 |
 
 ## All cops
@@ -685,7 +685,11 @@ Default-enabled first, then by cost.
 | Style/IfWithBooleanLiteralBranches | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), AllowedMethods variants, 
             adversarial -a/-A; quirks kept: `(a; b)` checks only `a`, `&&` checks only its 
             rhs, an `if` that is a direct child of an `elsif` is skipped |
-| Style/InPatternThen | pending | safe | 0 | 0.00% | bridge |  |
+| Style/InPatternThen | pending | safe | 0 | 0.00% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, 
+            TargetRubyVersion 3.4 and Enabled: true variants, autocorrect -a/-A on 
+            rails/mastodon/discourse and -A on rubocop specs, ISO-8859-1/Shift_JIS 
+            fixtures (LF/CRLF, -A byte-identical), adversarial patterns (guards, `|` 
+            chains, parens, trailing commas, `;;`, heredoc bodies) |
 | Style/ItAssignment | pending |  | 0 | 0.00% | bridge |  |
 | Style/ItBlockParameter | pending | safe | 0 | 0.00% | bridge |  |
 | Style/KeywordArgumentsMerging | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus --only (own/default config), adversarial -a/-A; 
