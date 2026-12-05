@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 189 | 156 | 394 |
-| pending | 74 | 0 | 44 | 45 | 163 |
+| pending | 73 | 0 | 44 | 46 | 163 |
 | false | 17 | 0 | 18 | 21 | 56 |
 
 ## All cops
@@ -788,7 +788,7 @@ Default-enabled first, then by cost.
 | Style/RedundantEach | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantFilterChain | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantFormat | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/RedundantHeredocDelimiterQuotes | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantHeredocDelimiterQuotes | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, copdiff default/src repos (90 offenses), repo difftest, full spec suite (67), autocorrect -a/-A on repos and mini spec corpus; edge cases (CRLF, Shift_JIS, binary, nested, adjacent heredocs) |
 | Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world runs, scratch configs (AllowComments true/false/nil, -a/-A, CRLF, Latin-1, Shift_JIS); native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count) |
 | Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
