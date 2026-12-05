@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 27 | 0 | 188 | 179 | 394 |
+| true | 27 | 0 | 186 | 181 | 394 |
 | pending | 27 | 0 | 65 | 71 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -254,7 +254,7 @@ Default-enabled first, then by cost.
 | Style/RegexpLiteral | true | safe | 347 | 0.06% | ported |  |
 | Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | ported | zero diffs: spec corpus (SafeForConstants both ways) and real-world corpus |
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
-| Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | ported | 0 diffs incl. edits: spec corpus (g01-g02), all corpus variants, rescue/ensure/then edge cases under both parser engines, CRLF/BOM/multibyte |
+| Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | verified | 0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (3 offenses), corpus default + Ruby 2.7/3.3/3.4/AutoCorrect-off variants, edge cases (operators, setters, defs, endless, multiline args, CRLF, BOM, multibyte; 52 offenses) |
 | Style/TernaryParentheses | true | safe | 329 | 0.06% | ported | 0 diffs incl. -a/-A: spec corpus (86 offenses, 6 groups), default+src corpus, all 3 styles and AllowSafeAssignment false on rails/discourse/mastodon; ReparsedEquivalence gate via Prism reparse (CRLF fragment truncation reproduced) |
 | Layout/ParameterAlignment | true | safe | 329 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses) |
@@ -455,7 +455,7 @@ Default-enabled first, then by cost.
 | Style/PerlBackrefs | true | safe | 30 | 0.01% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             autocorrect -a/-A (repos and specs); no options |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
-| Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | ported | 0 diffs: spec corpus, corpus (both `AllowNamedUnderscoreVariables` values), autocorrect -a/-A; quirks kept: structural `reverse_index` (`a, _, *_, _ = foo` is accepted), doubled parentheses (`a, ((b, _)) = foo`) also remove the inner `)` |
+| Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | verified | 0 diffs: spec corpus, 12-dir corpus, rubocop spec suite (54), AllowNamedUnderscoreVariables true/false on repos (2.7, 3.4) and edge files (2.7, 3.3, 3.4 parser_prism and parser_whitequark, CRLF, multibyte, heredoc, &., numblock/itblock, nested/doubled parens), -a/-A on repos and minicorpus (61); parser_prism keeps nested doubled-paren groups (Prism translator), Parser collapses them (and its correction also removes the inner `)`); structural `reverse_index` kept (`a, _, *_, _ = foo` accepted) |
 | Style/EvenOdd | true | safe | 28 | 0.01% | ported |  |
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
