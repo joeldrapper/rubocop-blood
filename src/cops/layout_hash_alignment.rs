@@ -45,7 +45,7 @@ pub struct HashAlignment;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&HashAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g24, 98 offenses), all 10 corpus variants (7,577 offenses), edge configs incl. ParserEq pair equality; native -a/-A difftest not yet run",
+    notes: "0 diffs incl. edits: spec corpus (g01-g24, 98 offenses), all 10 corpus variants (2,366 offenses) plain and native -a/-A, edge configs incl. ParserEq pair equality",
 };
 
 /// The alignment classes of `HashAlignmentStyles`.
@@ -113,6 +113,10 @@ fn styles(cop_config: &crate::config::CopConfig, key: &str) -> Result<Vec<Style>
 impl super::NativeCop for HashAlignment {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
