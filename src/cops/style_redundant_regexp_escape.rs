@@ -324,6 +324,9 @@ pub mod regexp_source {
         /// The last byte of `loc.begin` and the first of `loc.end`.
         pub open_delim: u8,
         pub close_delim: u8,
+        /// The last [`Regexp::pos`] answer, (index, buffer offset), so that
+        /// increasing indexes cost linear time overall.
+        cursor: std::cell::Cell<(usize, usize)>,
     }
 
     impl Regexp {
@@ -385,6 +388,7 @@ pub mod regexp_source {
                 content_end: buf.of_raw(close.start() as usize),
                 open_delim: ob.last().copied().unwrap_or(b'/'),
                 close_delim: cl.first().copied().unwrap_or(b'/'),
+                cursor: std::cell::Cell::new((0, buf.of_raw(open.end() as usize))),
             }
         }
 
@@ -419,6 +423,23 @@ pub mod regexp_source {
             (c(self.open_delim), c(self.close_delim))
         }
 
+        /// The buffer offset `index` characters after `loc.begin.end_pos`
+        /// (`buf.advance(content_begin, index)`), resuming from the previous
+        /// answer when `index` is not smaller.
+        pub fn pos(&self, buf: &Buffer<'_>, index: usize) -> usize {
+            let (ci, cb) = self.cursor.get();
+            let (ci, cb) = if index >= ci {
+                (ci, cb)
+            } else {
+                (0, self.content_begin)
+            };
+            let b = buf.advance(cb, index - ci);
+            if b <= buf.text.len() {
+                self.cursor.set((index, b));
+            }
+            b
+        }
+
         /// The raw range of the `len` characters `index` characters into the
         /// contents (`loc.begin.end_pos + index`), as (begin, end).
         #[allow(dead_code)] // for the other regexp cops
@@ -428,7 +449,7 @@ pub mod regexp_source {
             index: usize,
             len: usize,
         ) -> Option<(usize, usize)> {
-            let b = buf.advance(self.content_begin, index);
+            let b = self.pos(buf, index);
             let e = buf.advance(b, len);
             if e > buf.text.len() {
                 return None;
@@ -443,7 +464,7 @@ pub mod regexp_source {
             buf: &Buffer<'_>,
             index: usize,
         ) -> Option<(usize, usize, usize)> {
-            let b = buf.advance(self.content_begin, index);
+            let b = self.pos(buf, index);
             let m = buf.advance(b, 1);
             let e = buf.advance(m, 1);
             if e > buf.text.len() {
@@ -964,7 +985,7 @@ pub mod regexp_tree {
     }
 
     /// Characters (as `String#length` counts them on UTF-8) in `s`.
-    fn char_count(s: &[u8]) -> usize {
+    pub fn char_count(s: &[u8]) -> usize {
         let mut n = 0;
         let mut i = 0;
         while i < s.len() {
