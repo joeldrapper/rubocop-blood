@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 66 | 0 | 193 | 135 | 394 |
+| true | 66 | 0 | 192 | 136 | 394 |
 | pending | 121 | 0 | 27 | 15 | 163 |
 | false | 31 | 0 | 14 | 11 | 56 |
 
@@ -64,7 +64,7 @@ Default-enabled first, then by cost.
 | Layout/FirstArrayElementIndentation | true | safe | 2660 | 0.49% | bridge |  |
 | Style/PercentLiteralDelimiters | true | safe | 2522 | 0.47% | ported | zero diffs (offenses + edits) on the spec corpus, 5 repos x default/own config, and adversarial inputs (CRLF, Shift_JIS, binary, Latin-1, both parser engines, 9 PreferredDelimiters variants); non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge |
 | Layout/SpaceAroundKeyword | true | safe | 2471 | 0.46% | ported | 0 diffs incl. edits: spec corpus (g01-g06, 69 offenses), extra edge cases (2.7/3.3/3.4 prism, no_space braces, CRLF, BOM, Shift_JIS) and all 10 corpus variants (258 offenses) |
-| Lint/SelfAssignment | true |  | 2412 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism |
+| Lint/SelfAssignment | true |  | 2412 | 0.45% | verified | 0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism |
 | Lint/Debugger | true |  | 2402 | 0.45% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Metrics/PerceivedComplexity | true |  | 2369 | 0.44% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Style/HashSyntax | true | safe | 2348 | 0.44% | ported | all EnforcedStyle/EnforcedShorthandSyntax values native; an EnforcedStyle outside SupportedStyles goes to the bridge |
