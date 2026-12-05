@@ -26,9 +26,9 @@ use super::style_trailing_comma_in_arguments::trailing_comma::{self, Ctx, Item, 
 pub const COP_NAME: &str = "Style/TrailingCommaInArrayLiteral";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TrailingCommaInArrayLiteral),
-    notes: "zero diffs (offenses + -a/-A corrections): spec corpus, corpus src/default, 4 styles and adversarial inputs; the put-comma correction is `insert_after(last_item, ',')`",
+    notes: "0 diffs: spec corpus (g01-g04), 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus); fixtures for all 4 EnforcedStyleForMultiline values plus invalid/custom/non-string styles (same config error), TargetRubyVersion 2.6/3.4, CRLF, latin-1 magic encoding, UTF-8, no final newline, heredocs (plain, method-chained, in call args, in hash values), comments before/after the comma, disable directives, nested arrays, braceless-hash items, splats, csend, `::Const`, `_1`/`it` blocks, %w/pattern/index/masgn non-arrays, each style corrected with -a/-A",
 };
 
 const KIND: &str = "item of %<article>s array";
