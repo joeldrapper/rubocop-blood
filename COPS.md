@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 17 | 0 | 129 | 248 | 394 |
-| pending | 20 | 0 | 56 | 87 | 163 |
-| false | 8 | 0 | 13 | 35 | 56 |
+| pending | 20 | 0 | 55 | 88 | 163 |
+| false | 8 | 0 | 12 | 36 | 56 |
 
 ## All cops
 
@@ -532,7 +532,7 @@ Default-enabled first, then by cost.
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | verified | verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 and Safe variants on 3 repos, -a/-A autocorrect, edge files (spaced signs, CRLF, BOM, heredocs, &., cop error) |
 | Style/NestedFileDirname | pending | safe | 0 | 0.00% | verified | 0 diffs on the spec corpus, 5 default-config trees, 3 trees at TargetRubyVersion 3.0/3.1/3.4 and adversarial inputs (non-File receivers, &., blocks, block-pass, heredocs, CRLF/BOM, nil first argument error); autocorrect -a/-A 0 diffs |
 | Style/NilLambda | pending | safe | 0 | 0.00% | ported |  |
-| Style/NumberedParameters | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus; src and default corpus with `--only`, both styles; adversarial files (lambdas, `super`, `&.`, CRLF, multibyte, heredocs, `it` blocks) at TargetRubyVersion 2.6, 2.7, 3.3, 3.4. No autocorrect. |
+| Style/NumberedParameters | pending |  | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own and default config), both EnforcedStyle values at TargetRubyVersion 2.6/2.7/3.3/3.4, invalid styles, edge files (lambdas, `super`, `&.`, `it`, CRLF, BOM, multibyte, heredocs, `__END__`, opt-in comments). No autocorrect upstream. |
 | Style/NumberedParametersLimit | pending |  | 0 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default config and Max 0/2/9), edge cases (lambdas, super/zsuper, &., pins, nesting, CRLF, BOM, multibyte) with Max -1/0/2/3/9/20, parser_whitequark, TargetRubyVersion 2.6/2.7/3.4; non-Integer Max goes to the bridge |
 | Style/ObjectThen | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (default + src), both EnforcedStyles at TargetRubyVersion 2.5/2.6/2.7/3.4 on rails/discourse/mastodon + edge set (CRLF, BOM, multibyte, &., numblock/itblock, ::, anonymous &); -a/-A 0 diffs on spec corpus, rails/mastodon/sinatra/discourse and edge set in both styles |
 | Style/OneClassPerFile | pending |  | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, `AllowedClasses` exercised |
@@ -610,7 +610,7 @@ Default-enabled first, then by cost.
 | Style/DisableCopsWithinSourceCodeDirective | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (12 configs), 13 scratch configs (AllowedCops incl. departments/non-strings/scalar, DisallowedCops, AllowedDirectives, AllowWithReason, AllowTrailingComment false/nil), default+src corpora, repos, full spec suite; -a/-A 0 diffs on repos, mini spec corpus and scratch; upstream's `sub` quirk (first occurrence anywhere in the comment) reproduced |
 | Style/DocumentationMethod | false |  | 0 | 0.00% | bridge |  |
 | Style/HashLookupMethod | false | unsafe | 0 | 0.00% | ported | both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs |
-| Style/ImplicitRuntimeError | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus with `--only` (incl. `__FILE__`, heredocs, adjacent literals, blocks, block-pass). No options, no autocorrect. |
+| Style/ImplicitRuntimeError | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, TargetRubyVersion 2.7/3.3/3.4/4.0 (Parser and Prism translation) on 2 repos + fixtures: str/dstr/%q/%Q/%()/?c/__FILE__, plain/squiggly/interpolated/empty heredocs, adjacent and `\`-continued literals, parenthesised arg, trailing comma, block-pass incl. anonymous `&`, splat/kwargs/`...` forwarding, extra args, blocks/numblock/itblock, self./Kernel./Kernel::/csend receivers, modifiers/rescue modifier, nested raise in interpolation, disable directives, CRLF, BOM, tabs, __END__, multibyte, binary and ISO-8859-1 encodings; no options, no autocorrect upstream |
 | Style/InlineComment | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants; edge fixtures under default config, TargetRubyVersion 2.7 (parser_whitequark) and 3.4 (parser_prism) on edge + 2 repos: directives (disable/enable/todo, `#rubocop:`, `# rubocop: `, Rubocop), =begin/=end incl. at EOF without newline, CRLF, lone CR, BOM, tabs, \v/\f, heredocs and interpolation lines, multi-line strings, __END__ in =begin and data, multibyte, ISO-8859-1, invalid UTF-8, shebang/magic comments, csend, numbered/it params, endless def; no autocorrect upstream |
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
 | Style/IpAddresses | false |  | 0 | 0.00% | verified | zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream |
