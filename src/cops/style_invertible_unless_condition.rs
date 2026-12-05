@@ -132,7 +132,7 @@ fn range(node: &Node<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-fn classify<'pr>(node: &Node<'pr>, pre33: bool) -> Cond<'pr> {
+fn classify<'pr>(node: &Node<'pr>, pre33: bool, whitequark: bool) -> Cond<'pr> {
     if let Some(p) = node.as_parentheses_node() {
         return match p.body() {
             None => Cond::OtherBegin,
@@ -151,6 +151,10 @@ fn classify<'pr>(node: &Node<'pr>, pre33: bool) -> Cond<'pr> {
     }
     if let Some(c) = node.as_call_node() {
         if c.is_safe_navigation() || super::util::literal_block(&c).is_some() {
+            return Cond::Other;
+        }
+        // The Parser gem lexes `- 1` as one numeric literal.
+        if whitequark && super::util::signed_numeric(&c).is_some() {
             return Cond::Other;
         }
         // `=~` with a static regexp receiver is Parser's `match_with_lvasgn`,
@@ -240,7 +244,7 @@ impl Checker<'_, '_> {
     }
 
     fn invertible(&self, node: &Node<'_>) -> Result<bool, Raise> {
-        Ok(match classify(node, self.cfg.pre33) {
+        Ok(match classify(node, self.cfg.pre33, self.cfg.whitequark) {
             Cond::Begin(child) => self.invertible(&child)?,
             Cond::OtherBegin | Cond::Other => false,
             Cond::Send(call) => {
@@ -272,7 +276,7 @@ impl Checker<'_, '_> {
     }
 
     fn preferred(&self, node: &Node<'_>) -> String {
-        match classify(node, self.cfg.pre33) {
+        match classify(node, self.cfg.pre33, self.cfg.whitequark) {
             Cond::Begin(child) => format!("({})", self.preferred(&child)),
             Cond::Send(call) => self.preferred_send(&call),
             Cond::Logical(is_or, lhs, rhs, op) => {
@@ -332,7 +336,7 @@ impl Checker<'_, '_> {
     /// Upstream's `autocorrect`; `Err` where `corrector.replace(nil, ...)`
     /// raises.
     fn autocorrect(&self, c: &mut Corrector, node: &Node<'_>) -> Result<(), ()> {
-        match classify(node, self.cfg.pre33) {
+        match classify(node, self.cfg.pre33, self.cfg.whitequark) {
             Cond::Begin(child) => self.autocorrect(c, &child),
             Cond::Send(call) => {
                 let Some(sel) = call.message_loc() else {
