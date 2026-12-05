@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 19 | 0 | 147 | 228 | 394 |
-| pending | 24 | 0 | 62 | 77 | 163 |
+| pending | 23 | 0 | 63 | 77 | 163 |
 | false | 8 | 0 | 16 | 32 | 56 |
 
 ## All cops
@@ -505,7 +505,7 @@ Default-enabled first, then by cost.
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's tokenization of `\A literal \z` reproduced |
 | Style/FetchEnvVar | pending | safe | 0 | 0.00% | ported |  |
 | Style/FileEmpty | pending | unsafe | 0 | 0.00% | ported |  |
-| Style/FileNull | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/FileNull | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 9 real-world runs, adversarial scratch dirs (multi-line / interpolated / regexp / xstr / dsym `str`s, rescue lists, hash patterns, CRLF, escapes) |
 | Style/FileOpen | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial (Parser parents for `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); no autocorrect upstream |
 | Style/FileRead | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus, src + default corpus (--only), adversarial set; autocorrect a/A by hand |
 | Style/FileTouch | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial inputs (CRLF, multibyte, heredocs, `::File`, `&.`, numbered/`it` blocks), -a/-A by hand. No options. |
