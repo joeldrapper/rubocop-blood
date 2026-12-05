@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 190 | 155 | 394 |
-| pending | 85 | 0 | 44 | 34 | 163 |
+| pending | 84 | 0 | 44 | 35 | 163 |
 | false | 19 | 0 | 18 | 19 | 56 |
 
 ## All cops
@@ -683,7 +683,7 @@ Default-enabled first, then by cost.
 | Style/ConcatArrayLiterals | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DataInheritance | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DigChain | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/DirEmpty | pending | safe | 0 | 0.00% | bridge |  |
+| Style/DirEmpty | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos (default + src), Enabled: true at TargetRubyVersion 2.7/3.4/2.3, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), autocorrect -a/-A on rails/mastodon/discourse and spec corpus |
 | Style/DirectiveScope | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DocumentDynamicEvalDefinition | pending |  | 0 | 0.00% | bridge |  |
 | Style/EmptyClassDefinition | pending | safe | 0 | 0.00% | bridge |  |
