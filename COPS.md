@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 31 | 0 | 188 | 175 | 394 |
+| true | 30 | 0 | 188 | 176 | 394 |
 | pending | 32 | 0 | 65 | 66 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -587,7 +587,14 @@ Default-enabled first, then by cost.
 | Lint/UnderscorePrefixedVariableName | true |  | 0 | 0.00% | bridge |  |
 | Lint/UnusedBlockArgument | true | safe | 0 | 0.00% | bridge |  |
 | Lint/UnusedMethodArgument | true | safe | 0 | 0.00% | bridge |  |
-| Lint/UselessAssignment | true | safe | 0 | 0.00% | bridge |  |
+| Lint/UselessAssignment | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), all 30k 
+            rubocop spec snippets at Ruby 2.7 and 3.4 (offenses and -A), edge 
+            files (2.7/3.4, CRLF, Shift_JIS, loop-assignment literal equality 
+            incl. parser_whitequark's `- 1` fold), autocorrect -a/-A on rails/mastodon/
+            discourse and the spec corpus; on the shared VariableForce 
+            (mixins/variable_force.rs). Gap: upstream's HookError (a `for` 
+            with a nested mlhs) also stops the other VariableForce cops; 
+            here only this cop |
 | Lint/UselessElseWithoutRescue | true |  | 0 | 0.00% | verified | native no-op: every source with the offense is rejected by Prism, so the runner 
             bridges that file whole; 0 diffs: spec corpus (target 2.5), corpus (own and default 
             config) |
