@@ -49,8 +49,8 @@ pub const COP_NAME: &str = "Style/SoleNestedConditional";
 #[allow(clippy::needless_update)]
 pub const COP: super::Cop = super::Cop {
     native: Some(&SoleNestedConditional),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus (69 offenses, 3 config groups), all corpus runs, scratch dirs (AllowModifier, Ruby 2.7, CRLF, =begin, disable/todo/enable directives)",
+    status: super::Status::Verified,
+    notes: "0 diffs (offenses, -a, -A), 2026-12-05: copdiff spec corpus + 10 repo variants (577), repo + spec-suite difftests, -a/-A on repos + mini corpus; AllowModifier true/false/truthy, Ruby 2.7/3.4, both parser engines; edge files (comments, and/or/not, assignments in conditions, unless, &., numbered/it blocks, heredocs, line continuations, CRLF, Shift_JIS/ISO-8859-1/EUC-JP/Windows-31J/CP1252/binary). Fixed: transcoded files (reparse of the UTF-8 correction; UTF-8 replacement text)",
     ..super::Cop::BRIDGE
 };
 
@@ -90,22 +90,30 @@ impl super::NativeCop for SoleNestedConditional {
 
 impl super::ConfiguredCop for Options {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, file.parse, *self, &|b, e| {
-            file.enabled_lines(COP_NAME, b, e)
-        })
+        let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
+        let enc = file.source.encoding();
+        // Upstream's corrector works on the buffer's UTF-8 text, which still
+        // carries the magic comment, so the reparse re-decodes it.
+        let reencode = (enc.name != "UTF-8" && !enc.is_binary() && !file.source.raw.is_ascii())
+            .then_some(file.source);
+        check(&file.source.raw, file.parse, *self, &enabled, reencode)
     }
 }
 
 /// The offenses of one file; `enabled` is `Base#enabled_lines?` for an
-/// offense range (whether upstream runs its corrector block).
+/// offense range (whether upstream runs its corrector block). `reencode` is
+/// the file when its magic comment names an encoding Parser transcodes
+/// (`None` for UTF-8, binary and ASCII-only files).
 pub fn check(
     src: &[u8],
     parse: &ruby_prism::ParseResult<'_>,
     opts: Options,
     enabled: &dyn Fn(usize, usize) -> bool,
+    reencode: Option<&crate::source::SourceFile>,
 ) -> Vec<Offense> {
     let mut v = Checker {
         src,
+        reencode,
         enabled,
         line_starts: line_starts(src),
         comments: comments(src, parse),
@@ -255,6 +263,7 @@ impl<'pr> Cond<'pr> {
 
 struct Checker<'a> {
     src: &'a [u8],
+    reencode: Option<&'a crate::source::SourceFile>,
     line_starts: Vec<usize>,
     comments: Vec<Range>,
     opts: Options,
@@ -280,8 +289,13 @@ impl Checker<'_> {
         self.line_starts.partition_point(|&s| s <= pos)
     }
 
+    /// Source text for a correction: UTF-8, as upstream's buffer has it.
     fn text(&self, r: Range) -> Vec<u8> {
-        normalize(&self.src[r.0..r.1])
+        let raw = normalize(&self.src[r.0..r.1]);
+        match self.reencode {
+            Some(file) => file.decode_bytes(&raw).into_owned().into_bytes(),
+            None => raw,
+        }
     }
 
     fn on_if(&mut self, node: &Cond<'_>) {
@@ -296,7 +310,9 @@ impl Checker<'_> {
         };
         // use_variable_assignment_in_condition?
         let names = assigned_variables(&node.predicate);
-        if names.contains(&self.text(nloc(&inner.predicate))) {
+        // Both sides in the source encoding, as Prism has the names.
+        let (b, e) = nloc(&inner.predicate);
+        if names.contains(&normalize(&self.src[b..e])) {
             return;
         }
         // offending_branch?
@@ -353,8 +369,23 @@ impl Checker<'_> {
     }
 
     /// `correction_parses?`: the corrected file parses.
+    ///
+    /// In a transcoded file (Shift_JIS, ISO-8859-1, ...) upstream's
+    /// corrected source is UTF-8 text that still has the magic comment, so
+    /// `Buffer#source=` reads its UTF-8 bytes in the declared encoding: when
+    /// that conversion fails (`EncodingError`) the correction does not parse,
+    /// otherwise the mojibake is parsed (Prism reads the same bytes in the
+    /// same declared encoding). Replacement texts are UTF-8 already
+    /// ([`Self::text`]); unchanged runs are decoded here.
     fn parses(&self, rw: &Corrector) -> bool {
-        ruby_prism::parse(&rw.rewrite(self.src)).is_success()
+        let Some(file) = self.reencode else {
+            return ruby_prism::parse(&rw.rewrite(self.src)).is_success();
+        };
+        let utf8 = rw.rewrite_with(self.src.len(), |b, e, out| {
+            out.extend_from_slice(file.decode_bytes(&self.src[b..e]).as_bytes())
+        });
+        let reread = crate::source::SourceFile::from_bytes(std::path::PathBuf::new(), utf8);
+        reread.encoding_error().is_none() && ruby_prism::parse(&reread.raw).is_success()
     }
 
     /// The correction. `parser_gem` also drops the indentation in front of
@@ -1030,7 +1061,7 @@ mod tests {
             allow_modifier,
             parser_gem: false,
         };
-        check(src.as_bytes(), &parse, opts, enabled)
+        check(src.as_bytes(), &parse, opts, enabled, None)
             .into_iter()
             .map(|o| {
                 let edits = o.corrector.map(|c| c.as_replacements()).unwrap_or_default();
@@ -1046,7 +1077,13 @@ mod tests {
 
     fn corrected(src: &str) -> String {
         let parse = ruby_prism::parse(src.as_bytes());
-        let offenses = check(src.as_bytes(), &parse, Options::default(), &|_, _| true);
+        let offenses = check(
+            src.as_bytes(),
+            &parse,
+            Options::default(),
+            &|_, _| true,
+            None,
+        );
         let mut c = Corrector::new(src.len());
         for o in offenses {
             if let Some(oc) = o.corrector {
