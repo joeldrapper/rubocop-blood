@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 45 | 0 | 185 | 164 | 394 |
-| pending | 65 | 0 | 51 | 47 | 163 |
+| pending | 64 | 0 | 51 | 48 | 163 |
 | false | 14 | 0 | 19 | 23 | 56 |
 
 ## All cops
@@ -646,7 +646,7 @@ Default-enabled first, then by cost.
             `- 1` under parser_whitequark, kwsplat hashes, in-guards, while_post, 
             block/def/lambda bodies, send/super == body quirk). No options; 
             no autocorrect. |
-| Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/MisplacedMagicComment | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (15 offenses), 30 edge-case files (BOM, CRLF, binary, shebang, Emacs/Vim, `=begin`, `__END__`; 41 offenses) at Ruby 2.7 and 3.4, src+default rails/mastodon/discourse/sinatra/rubocop-rspec (0 offenses); autocorrect -a/-A on rails/mastodon/discourse, specs -A (18 files corrected) and the edge files -A (35 corrected). No config options. |
 | Lint/MixedCaseRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/NameTypo | pending |  | 0 | 0.00% | bridge |  |
 | Lint/NoReturnInBeginEndBlocks | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect |
