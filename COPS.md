@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 58 | 0 | 188 | 148 | 394 |
+| true | 58 | 0 | 187 | 149 | 394 |
 | pending | 99 | 0 | 35 | 29 | 163 |
 | false | 22 | 0 | 17 | 17 | 56 |
 
@@ -31,7 +31,10 @@ Default-enabled first, then by cost.
 | Metrics/AbcSize | true |  | 6499 | 1.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
 | Style/RedundantSelf | true | safe | 6150 | 1.14% | ported | zero diffs: spec corpus, 5 repos (default + src), adversarial set at Ruby 2.6/2.7/3.3/3.4 |
 | Layout/ArgumentAlignment | true | safe | 6064 | 1.13% | ported | 0 diffs incl. edits: spec corpus (g01-g12) and all 10 corpus variants (1,091 offenses); also 5 repos x {with_fixed_indentation, + HashAlignment separator, + Width 4, tabs} (~139k offenses) |
-| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/UselessAccessModifier | true | safe | 5438 | 1.01% | verified | 0 diffs: spec corpus, corpus (own/default config), 
+            ContextCreatingMethods/MethodCreatingMethods (incl. `included`, 
+            ActiveSupportExtensionsEnabled), numblock/itblock `included` by 
+            target Ruby; -a/-A difftest (repos and specs) |
 | Lint/MissingCopEnableDirective | true |  | 5212 | 0.97% | ported | 0 diffs: spec corpus, corpus (own/default config). Assumes default run options 
             (--only/--except/--safe/pending/preview flags) for config-disabled cops |
 | Layout/EmptyLineBetweenDefs | true | safe | 4848 | 0.90% | ported | 0 diffs incl. edits: spec corpus (g01-g11) and all 10 corpus variants (236 offenses) |
