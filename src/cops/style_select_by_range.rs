@@ -65,7 +65,7 @@ impl super::NativeCop for SelectByRange {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Configured {
             ruby,
-            itblock: ruby >= 3.4 && config.parser_engine() == "parser_prism",
+            itblock: config.it_block(),
         }))
     }
 

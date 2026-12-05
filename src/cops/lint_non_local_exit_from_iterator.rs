@@ -72,7 +72,7 @@ impl super::NativeCop for NonLocalExitFromIterator {
         let v = config.target_ruby_version();
         Ok(Box::new(Cfg {
             ruby27: v >= 2.7,
-            ruby34: v >= 3.4,
+            ruby34: config.it_block(),
         }))
     }
 }

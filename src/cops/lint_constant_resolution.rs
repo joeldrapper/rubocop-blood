@@ -102,7 +102,7 @@ impl super::NativeCop for ConstantResolution {
             only_empty,
             ignore,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             ascii_constants,
         }))
     }

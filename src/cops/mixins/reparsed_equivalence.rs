@@ -76,7 +76,10 @@ impl Parser {
     /// `Config#parser_engine`).
     pub fn for_config(config: &crate::config::Config) -> Parser {
         let target = config.target_ruby_version();
-        let version = if target < 3.4 {
+        // Parser's `Ruby34` grammar (parser_whitequark) has no implicit `it`
+        // parameter (`Config#it_block`): `it` stays a method call, as in
+        // Prism's 3.3 syntax (a 3.4 reparse rejects `{ |a| it() }` -> `it`).
+        let version = if target < 3.4 || !config.it_block() {
             ruby_prism::Version::CRuby3_3
         } else if target < 3.5 {
             ruby_prism::Version::CRuby3_4

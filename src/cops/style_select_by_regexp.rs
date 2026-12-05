@@ -40,6 +40,8 @@ pub struct SelectByRegexp;
 
 struct Configured {
     ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool,
     safe: bool,
 }
 
@@ -56,6 +58,7 @@ impl super::NativeCop for SelectByRegexp {
         let truthy = |key: &str| cop_config.get(key).is_none_or(|v| v.truthy());
         Ok(Box::new(Configured {
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
             safe: truthy("Safe") && truthy("SafeAutoCorrect"),
         }))
     }
@@ -243,17 +246,18 @@ fn is_hash_const(node: &Node<'_>) -> bool {
 
 /// Parser's block flavour for the target Ruby: `_1` is a numblock from Ruby
 /// 2.7 and `it` an itblock from 3.4; below, the block has no arguments (and
-/// `_1`/`it` are method calls).
-fn parser_block_kind(block: &BlockNode<'_>, ruby: f64) -> BlockKind {
+/// `_1`/`it` are method calls; `it` also under parser_whitequark, see
+/// `Config#it_block`).
+fn parser_block_kind(block: &BlockNode<'_>, ruby: f64, itblock: bool) -> BlockKind {
     match block_kind(block) {
         BlockKind::Numblock if ruby < 2.7 => BlockKind::Block,
-        BlockKind::Itblock if ruby < 3.4 => BlockKind::Block,
+        BlockKind::Itblock if !itblock => BlockKind::Block,
         k => k,
     }
 }
 
 /// `receiver_allowed?`: a hash literal, `creates_hash?` or `ENV`.
-fn receiver_allowed(node: &Node<'_>, ruby: f64) -> bool {
+fn receiver_allowed(node: &Node<'_>, ruby: f64, itblock: bool) -> bool {
     if node.as_hash_node().is_some() || super::util::is_global_const(node, &[b"ENV"]) {
         return true;
     }
@@ -264,7 +268,7 @@ fn receiver_allowed(node: &Node<'_>, ruby: f64) -> bool {
     match literal_block(&call) {
         // `(block (call (const _ :Hash) :new ...) ...)`
         Some(b) => {
-            parser_block_kind(&b, ruby) == BlockKind::Block
+            parser_block_kind(&b, ruby, itblock) == BlockKind::Block
                 && name == b"new"
                 && call.receiver().is_some_and(|r| is_hash_const(&r))
         }
@@ -303,11 +307,11 @@ impl Checker<'_> {
         }
         if node
             .receiver()
-            .is_some_and(|r| receiver_allowed(&r, self.cfg.ruby))
+            .is_some_and(|r| receiver_allowed(&r, self.cfg.ruby, self.cfg.itblock))
         {
             return;
         }
-        let kind = parser_block_kind(&block, self.cfg.ruby);
+        let kind = parser_block_kind(&block, self.cfg.ruby, self.cfg.itblock);
         let Some((m, first_arg)) = self.extract_send_node(&block, kind) else {
             return;
         };
@@ -447,7 +451,11 @@ mod tests {
     fn run(src: &str, ruby: f64) -> Vec<(usize, usize, String, String)> {
         let file = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
-        let cfg = Configured { ruby, safe: false };
+        let cfg = Configured {
+            ruby,
+            itblock: ruby >= 3.4,
+            safe: false,
+        };
         check(&cfg, &file, &result.node())
             .into_iter()
             .map(|o| {

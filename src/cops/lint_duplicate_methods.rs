@@ -94,7 +94,7 @@ impl super::NativeCop for DuplicateMethods {
             active_support,
             delegating,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }
