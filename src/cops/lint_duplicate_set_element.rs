@@ -22,8 +22,15 @@
 //!   `__FILE__`/`__LINE__` are `str`/`int`, and under parser_whitequark a
 //!   sign before a numeric literal (`- 1`) is part of it. `__ENCODING__` is
 //!   a `const`. `variable?` is `lvar`, `ivar`, `cvar`, `gvar` (not
-//!   `nth_ref`/`back_ref`; `it` is an `lvar` only for target Ruby 3.4+,
-//!   a `send` before).
+//!   `nth_ref`/`back_ref`; `it` is an `lvar` only for target Ruby 3.4+
+//!   under parser_prism, a `send` before or under parser_whitequark; `_1`
+//!   is an `lvar` only for target Ruby 2.7+, a `send` before).
+//! * Under parser_whitequark a constant name starting with a non-ASCII
+//!   character (`É`, `A::É`; Prism: a constant) is an identifier: `A::É`
+//!   is a `send`, `É` an `lvar` once a `É = ...` (Prism's `Constant*Write`
+//!   / `ConstantTargetNode`) precedes it in its scope (`def`/`class`/
+//!   `module`/`class <<` start a new one, blocks extend the outer one), a
+//!   `send` otherwise.
 //! * `Set#include?` uses `hash`/`eql?`: `util::ParserEq`, with the stale
 //!   `<<~` heredoc hash of parser_whitequark. Upstream is not deterministic
 //!   there: while the seen set holds at most 8 elements, Ruby's small hash
@@ -41,16 +48,18 @@ use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
     ArgumentsNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, Node, Visit,
+    ConstantAndWriteNode, ConstantOperatorWriteNode, ConstantOrWriteNode, ConstantReadNode,
+    ConstantTargetNode, ConstantWriteNode, IndexAndWriteNode, IndexOperatorWriteNode,
+    IndexOrWriteNode, Node, Visit,
 };
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/DuplicateSetElement";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicateSetElement),
-    notes: "0 diffs: spec corpus, corpus (own/default config), spec-suite difftest, autocorrect a/A (repos, spec mini corpus), scratch fixtures (Ruby 2.6/2.7/3.3/3.4, parser_prism on 3.3, `it`/`_1`, `- 1`, heredocs, CRLF, Latin-1, op-assign, nested sets); elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported",
+    notes: "0 diffs (native-confirmed, no options): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; difftest -a and -A on rails/mastodon/discourse and the rubocop spec suite, plus a plain spec-suite difftest; edge files (op-assign, csend, blocks and `&blk`, numerics and `- 1`, heredocs, `it`/`_1`, non-ASCII constants and their assignment scopes, CRLF, BOM, ISO-8859-1) at TargetRubyVersion 2.6, 2.7 and 3.4, parser_prism at 3.3 and 3.4 and parser_whitequark at 3.4, offenses and -a/-A output; elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported",
 };
 
 pub struct DuplicateSetElement;
@@ -79,7 +88,8 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         use std::os::unix::ffi::OsStrExt;
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        let it_lvar = file.config.target_ruby_version() >= 3.4;
+        let it_lvar = !whitequark && file.config.target_ruby_version() >= 3.4;
+        let numparam_lvar = file.config.target_ruby_version() >= 2.7;
         let enc = file.source.encoding();
         let mut w = Walker {
             eq: ParserEq {
@@ -91,6 +101,9 @@ impl super::ConfiguredCop for Cfg {
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             it_lvar,
+            numparam_lvar,
+            whitequark,
+            scopes: vec![(vec![], true)],
             reported: HashSet::new(),
             offenses: vec![],
         };
@@ -101,8 +114,22 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'a> {
     eq: ParserEq<'a>,
-    /// Target Ruby >= 3.4: `it` is `(lvar :it)`, before `(send nil :it)`.
+    /// Target Ruby >= 3.4 under parser_prism: `it` is `(lvar :it)`; before
+    /// 3.4, or under parser_whitequark (which parses 3.4 as 3.3), it is
+    /// `(send nil :it)`.
     it_lvar: bool,
+    /// Target Ruby >= 2.7: a numbered parameter (`_1`, Prism's
+    /// `LocalVariableReadNode`) is `(lvar :_1)`; Parser before 2.7 has none,
+    /// so it is `(send nil :_1)`. (Prism reads `_1` only as a numbered
+    /// parameter: a local of that name is a syntax error at its version.)
+    numparam_lvar: bool,
+    /// parser_whitequark: a constant name starting with a non-ASCII
+    /// character is an identifier, so a `send`, or an `lvar` once assigned.
+    whitequark: bool,
+    /// Parser's static environment for those names: the non-ASCII-initial
+    /// constants assigned so far per scope, and whether the scope is hard
+    /// (`def`, `class`, `module`, `class <<`) or a block's.
+    scopes: Vec<(Vec<Vec<u8>>, bool)>,
     reported: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
 }
@@ -188,7 +215,7 @@ impl Walker<'_> {
     fn check(&mut self, class: &[u8], elems: &[Node<'_>]) {
         let mut seen = HashSet::new();
         for (i, e) in elems.iter().enumerate() {
-            if !(self.literal(e) || is_const(e) || self.is_variable(e)) {
+            if !(self.literal(e) || self.is_const(e) || self.is_variable(e)) {
                 continue;
             }
             if seen.insert(self.eq.sexp(e)) {
@@ -251,25 +278,129 @@ impl Walker<'_> {
     }
 }
 
-/// `const_type?` (`__ENCODING__` is `Encoding::UTF_8`).
-fn is_const(node: &Node<'_>) -> bool {
-    node.as_constant_read_node().is_some()
-        || node.as_constant_path_node().is_some()
-        || node.as_source_encoding_node().is_some()
+/// A name Parser lexes as an identifier rather than a constant: its first
+/// character is not ASCII.
+fn non_ascii(name: &[u8]) -> bool {
+    name.first().is_some_and(|b| !b.is_ascii())
 }
 
 impl Walker<'_> {
+    /// `const_type?` (`__ENCODING__` is `Encoding::UTF_8`; under
+    /// parser_whitequark `A::É` is a `send`, `É` a `send` or `lvar`).
+    fn is_const(&self, node: &Node<'_>) -> bool {
+        if let Some(c) = node.as_constant_read_node() {
+            return !(self.whitequark && non_ascii(c.name().as_slice()));
+        }
+        if let Some(p) = node.as_constant_path_node() {
+            return !(self.whitequark && p.name().is_some_and(|n| non_ascii(n.as_slice())));
+        }
+        node.as_source_encoding_node().is_some()
+    }
+
+    /// Under parser_whitequark, `É` is an `lvar` when an assignment to it
+    /// precedes it in the scope (Parser's static environment).
+    fn declared(&self, c: &ConstantReadNode<'_>) -> bool {
+        let name = c.name();
+        let name = name.as_slice();
+        if !(self.whitequark && non_ascii(name)) {
+            return false;
+        }
+        for (names, hard) in self.scopes.iter().rev() {
+            if names.iter().any(|n| n == name) {
+                return true;
+            }
+            if *hard {
+                break;
+            }
+        }
+        false
+    }
+
+    fn declare(&mut self, name: &[u8]) {
+        if self.whitequark && non_ascii(name) {
+            self.scopes.last_mut().unwrap().0.push(name.to_vec());
+        }
+    }
+
     /// `variable?`: `lvar`, `ivar`, `cvar`, `gvar`.
     fn is_variable(&self, node: &Node<'_>) -> bool {
-        node.as_local_variable_read_node().is_some()
-            || (self.it_lvar && node.as_it_local_variable_read_node().is_some())
+        node.as_local_variable_read_node().is_some_and(|n| {
+            let name = n.name();
+            let name = name.as_slice();
+            self.numparam_lvar
+                || !(name.len() == 2 && name[0] == b'_' && matches!(name[1], b'1'..=b'9'))
+        }) || (self.it_lvar && node.as_it_local_variable_read_node().is_some())
             || node.as_instance_variable_read_node().is_some()
             || node.as_class_variable_read_node().is_some()
             || node.as_global_variable_read_node().is_some()
+            || node
+                .as_constant_read_node()
+                .is_some_and(|c| self.declared(&c))
     }
 }
 
 impl<'pr> Visit<'pr> for Walker<'_> {
+    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+        self.scopes.push((vec![], true));
+        ruby_prism::visit_def_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.scopes.push((vec![], true));
+        ruby_prism::visit_class_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.scopes.push((vec![], true));
+        ruby_prism::visit_module_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.scopes.push((vec![], true));
+        ruby_prism::visit_singleton_class_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        self.scopes.push((vec![], false));
+        ruby_prism::visit_block_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+        self.scopes.push((vec![], false));
+        ruby_prism::visit_lambda_node(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_constant_write_node(&mut self, node: &ConstantWriteNode<'pr>) {
+        self.declare(node.name().as_slice());
+        ruby_prism::visit_constant_write_node(self, node);
+    }
+
+    fn visit_constant_or_write_node(&mut self, node: &ConstantOrWriteNode<'pr>) {
+        self.declare(node.name().as_slice());
+        ruby_prism::visit_constant_or_write_node(self, node);
+    }
+
+    fn visit_constant_and_write_node(&mut self, node: &ConstantAndWriteNode<'pr>) {
+        self.declare(node.name().as_slice());
+        ruby_prism::visit_constant_and_write_node(self, node);
+    }
+
+    fn visit_constant_operator_write_node(&mut self, node: &ConstantOperatorWriteNode<'pr>) {
+        self.declare(node.name().as_slice());
+        ruby_prism::visit_constant_operator_write_node(self, node);
+    }
+
+    fn visit_constant_target_node(&mut self, node: &ConstantTargetNode<'pr>) {
+        self.declare(node.name().as_slice());
+        ruby_prism::visit_constant_target_node(self, node);
+    }
+
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         self.on_call(node);
         ruby_prism::visit_call_node(self, node);
@@ -318,5 +449,114 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
         self.on_call_write(node.receiver(), node.read_name().as_slice());
         ruby_prism::visit_call_and_write_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// The offense messages and ranges for `src` under `.rubocop.yml`
+    /// `options` (which must configure natively, or the runner would bridge
+    /// the cop).
+    fn offenses(options: &str, src: &str) -> Vec<(String, usize, usize)> {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-duplicate-set-element-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!("AllCops:\n  NewCops: disable\n{options}"),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = DuplicateSetElement
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .expect("configures natively");
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let out = cop
+            .investigate(&file)
+            .into_iter()
+            .map(|o| (o.message, o.begin, o.end))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    const SRC: &str = "Set[1, 1]\n::SortedSet.new([:a, :a])\n[x, x].to_set\n";
+
+    #[test]
+    fn configures_natively() {
+        let expected = vec![
+            ("Remove the duplicate element in Set.".to_string(), 7, 8),
+            (
+                "Remove the duplicate element in SortedSet.".to_string(),
+                31,
+                33,
+            ),
+        ];
+        assert_eq!(offenses("", SRC), expected);
+        assert_eq!(
+            offenses(
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n",
+                SRC
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn numbered_parameter_is_a_send_below_ruby_27() {
+        let src = "foo { Set[_1, _1] }\n";
+        assert_eq!(
+            offenses("", src),
+            [("Remove the duplicate element in Set.".to_string(), 14, 16)]
+        );
+        assert_eq!(offenses("  TargetRubyVersion: 2.6\n", src), []);
+    }
+
+    #[test]
+    fn it_is_a_variable_only_under_parser_prism_for_ruby_34() {
+        let src = "foo { Set[it, it] }\n";
+        let hit = [("Remove the duplicate element in Set.".to_string(), 14, 16)];
+        assert_eq!(offenses("  TargetRubyVersion: 3.4\n", src), hit);
+        assert_eq!(offenses("  TargetRubyVersion: 3.3\n", src), []);
+        assert_eq!(
+            offenses(
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+                src
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn non_ascii_constant_is_an_identifier_under_parser_whitequark() {
+        let src =
+            "Set[\u{c9}, \u{c9}]\nSet[A::\u{c9}, A::\u{c9}]\n\u{c9} = 1\nSet[\u{c9}, \u{c9}]\n";
+        let msg = "Remove the duplicate element in Set.".to_string();
+        assert_eq!(offenses("", src), [(msg.clone(), 45, 47)]);
+        assert_eq!(
+            offenses(
+                "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n",
+                src
+            ),
+            [(msg.clone(), 8, 10), (msg.clone(), 23, 28), (msg, 45, 47)]
+        );
     }
 }
