@@ -14,6 +14,17 @@
 //!   line; an `enable-next` there counts as the `enable` of a pair.
 //! - An `enable` whose names expand to no cop (`enable Lint/Syntax`) passes
 //!   `closed_open_disables?` (`all?` of nothing).
+//! - An `enable` line that both closes one pair and opens the next
+//!   (`disable`/stmt/`enable`/stmt/`disable`) gives two offenses whose
+//!   corrections clobber: under autocorrection upstream's `merge!` raises
+//!   `ClobberingError` out of `on_new_investigation`, so the second offense
+//!   and every later one in the file are lost, and the error is reported
+//!   without a node location ([`clobber_abort`]).
+//!
+//! Not reproduced: the stderr "no department given" warning upstream's
+//! `qualified_name` prints a second time (after `CommentConfig`'s) for a
+//! bare cop name in an `enable`/`disable` pair; a native cop has no channel
+//! for warnings. Offenses and corrections are unaffected.
 //!
 //! Upstream builds both replacements from `comment.text`, which comes from
 //! Parser's buffer: re-encoded to UTF-8 for a magic-comment encoding such as
@@ -23,7 +34,8 @@
 //! them.
 
 use crate::config::{Config, CopConfig};
-use crate::cops::{ConfiguredCop, FileContext, NativeCop, util};
+use crate::cops::{ConfiguredCop, CopError, FileContext, NativeCop, util};
+use crate::corrector::Corrector;
 use crate::directives::{self, CommentConfig, CopIndex, DirRef, DirectiveComment, Mode, POS_INF};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -35,10 +47,15 @@ pub const COP_NAME: &str = "Style/DirectiveScope";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&DirectiveScope),
-    status: super::Status::Ported,
-    notes: "Reads the runner's CommentConfig. Not reproduced: the stderr \
-            'no department given' warning upstream's `qualified_name` prints \
-            again for a bare cop name in an `enable`/`disable` pair",
+    status: super::Status::Verified,
+    notes: "Reads the runner's CommentConfig. 0 diffs: spec corpus (6), 5 repos own+default \
+            config (76), Enabled: true and TargetRubyVersion 3.4 variants (118 incl. edge \
+            fixtures: pairs, push/pop +/-, nesting, all, departments, unknown cops, \
+            enable-next, =begin, CRLF, reasons), ISO-8859-1/Shift_JIS/UTF-8 LF+CRLF \
+            fixtures (-A byte-identical); difftest -a/-A rails/mastodon/discourse and -A \
+            rubocop specs (47) 0 diffs; upstream ClobberingError abort reproduced. Not \
+            reproduced: the stderr 'no department given' warning upstream's \
+            `qualified_name` prints again for a bare cop name in an `enable`/`disable` pair",
 };
 
 const MSG_ENABLE_PAIR: &str =
@@ -140,7 +157,43 @@ impl ConfiguredCop for Cfg {
             };
             out.extend(found);
         }
+        if file.autocorrect {
+            clobber_abort(file, &mut out);
+        }
         out
+    }
+}
+
+/// Upstream merges each offense's corrector into the cop's as it adds the
+/// offense (`add_offense` -> `apply_correction` -> `merge!`), skipping
+/// offenses a directive disables. A merge that clobbers (an `enable` both
+/// closing one pair and opening the next) raises `ClobberingError` out of
+/// `on_new_investigation`: that offense and every later one are lost, and
+/// the Commissioner reports the error with no node location.
+fn clobber_abort(file: &FileContext<'_>, out: &mut Vec<Offense>) {
+    let len = file.source.raw.len();
+    let mut merged = Corrector::new(len);
+    for n in 0..out.len() {
+        let o = &out[n];
+        if !file.enabled_lines(COP_NAME, o.begin, o.end) {
+            continue;
+        }
+        let mut c = Corrector::new(len);
+        for e in &o.edits {
+            // An offense's own edits never overlap.
+            let _ = c.replace(e.begin, e.end, e.replacement.clone());
+        }
+        if merged.merge(&c).is_err() {
+            file.cop_error(CopError {
+                cop: COP_NAME,
+                line: None,
+                column: None,
+                class: "Parser::ClobberingError".into(),
+                message: "Parser::Source::TreeRewriter detected clobbering".into(),
+            });
+            out.truncate(n);
+            return;
+        }
     }
 }
 

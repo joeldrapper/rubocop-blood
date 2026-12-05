@@ -27,6 +27,10 @@
 //!   `__LINE__` is an `int`; `__ENCODING__` a `const`; an implicit hash value
 //!   (`{a:}`) an `lvar`/`send` that is never literal; a regexp in a
 //!   condition (`match_current_line`) and flip-flops are not literals.
+//!   Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.*(2)` is `(send
+//!   (int -1) :* (int 2))`), where Prism has a `-@`/`+@` call around the
+//!   operand (`util::signed_numeric_operand`): the operand is the node.
 
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
@@ -55,7 +59,10 @@ const RECURSIVE_METHODS: &[&[u8]] = &[
 
 pub struct Eval;
 
-pub struct Cfg;
+pub struct Cfg {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
+}
 
 impl super::NativeCop for Eval {
     fn name(&self) -> &'static str {
@@ -65,21 +72,27 @@ impl super::NativeCop for Eval {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        Ok(Box::new(Cfg {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 }
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
+        let mut w = Walker {
+            whitequark: self.whitequark,
+            offenses: vec![],
+        };
         w.visit(&file.parse.node());
         w.offenses
     }
 }
 
 struct Walker {
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -112,34 +125,41 @@ fn first_arg<'pr>(call: &CallNode<'pr>) -> Option<Node<'pr>> {
 
 /// Whether `node` offends as the first argument: not a `str`, and not a
 /// recursively literal `dstr`.
-fn offends(node: &Node<'_>) -> bool {
+fn offends(node: &Node<'_>, wq: bool) -> bool {
     if node.as_string_node().is_some() || node.as_source_file_node().is_some() {
         return false;
     }
     match node.as_interpolated_string_node() {
-        Some(_) => !recursive_literal(node),
+        Some(_) => !recursive_literal(node, wq),
         None => true,
     }
 }
 
 /// `children.compact.all?(&:recursive_literal?)` over Prism nodes.
-fn all_recursive<'pr>(mut nodes: impl Iterator<Item = Node<'pr>>) -> bool {
-    nodes.all(|n| recursive_literal(&n))
+fn all_recursive<'pr>(mut nodes: impl Iterator<Item = Node<'pr>>, wq: bool) -> bool {
+    nodes.all(|n| recursive_literal(&n, wq))
 }
 
 /// The statements of a Parser `begin` body (parentheses, interpolation).
-fn body_recursive(body: Option<Node<'_>>) -> bool {
+fn body_recursive(body: Option<Node<'_>>, wq: bool) -> bool {
     match body {
         None => true,
         Some(b) => match b.as_statements_node() {
-            Some(s) => all_recursive(s.body().iter()),
-            None => recursive_literal(&b),
+            Some(s) => all_recursive(s.body().iter(), wq),
+            None => recursive_literal(&b, wq),
         },
     }
 }
 
 /// `Node#recursive_literal?` for the Parser node `node` stands for.
-fn recursive_literal(node: &Node<'_>) -> bool {
+fn recursive_literal(node: &Node<'_>, wq: bool) -> bool {
+    if wq
+        && let Some((operand, _)) = node
+            .as_call_node()
+            .and_then(|c| super::util::signed_numeric_operand(&c))
+    {
+        return recursive_literal(&operand, wq);
+    }
     match node {
         // Basic literals (`str`, `int`, `float`, `sym`, `true`, ...).
         Node::StringNode { .. }
@@ -155,50 +175,59 @@ fn recursive_literal(node: &Node<'_>) -> bool {
         | Node::NilNode { .. }
         | Node::XStringNode { .. }
         | Node::RegularExpressionNode { .. } => true,
-        Node::InterpolatedStringNode { .. } => {
-            all_recursive(node.as_interpolated_string_node().unwrap().parts().iter())
-        }
-        Node::InterpolatedXStringNode { .. } => {
-            all_recursive(node.as_interpolated_x_string_node().unwrap().parts().iter())
-        }
-        Node::InterpolatedSymbolNode { .. } => {
-            all_recursive(node.as_interpolated_symbol_node().unwrap().parts().iter())
-        }
+        Node::InterpolatedStringNode { .. } => all_recursive(
+            node.as_interpolated_string_node().unwrap().parts().iter(),
+            wq,
+        ),
+        Node::InterpolatedXStringNode { .. } => all_recursive(
+            node.as_interpolated_x_string_node().unwrap().parts().iter(),
+            wq,
+        ),
+        Node::InterpolatedSymbolNode { .. } => all_recursive(
+            node.as_interpolated_symbol_node().unwrap().parts().iter(),
+            wq,
+        ),
         // The `regopt` child is a literal.
         Node::InterpolatedRegularExpressionNode { .. } => all_recursive(
             node.as_interpolated_regular_expression_node()
                 .unwrap()
                 .parts()
                 .iter(),
+            wq,
         ),
         Node::EmbeddedStatementsNode { .. } => body_recursive(
             node.as_embedded_statements_node()
                 .unwrap()
                 .statements()
                 .map(|s| s.as_node()),
+            wq,
         ),
-        Node::ParenthesesNode { .. } => body_recursive(node.as_parentheses_node().unwrap().body()),
-        Node::ArrayNode { .. } => all_recursive(node.as_array_node().unwrap().elements().iter()),
-        Node::HashNode { .. } => all_recursive(node.as_hash_node().unwrap().elements().iter()),
+        Node::ParenthesesNode { .. } => {
+            body_recursive(node.as_parentheses_node().unwrap().body(), wq)
+        }
+        Node::ArrayNode { .. } => {
+            all_recursive(node.as_array_node().unwrap().elements().iter(), wq)
+        }
+        Node::HashNode { .. } => all_recursive(node.as_hash_node().unwrap().elements().iter(), wq),
         Node::KeywordHashNode { .. } => {
-            all_recursive(node.as_keyword_hash_node().unwrap().elements().iter())
+            all_recursive(node.as_keyword_hash_node().unwrap().elements().iter(), wq)
         }
         Node::AssocNode { .. } => {
             let a = node.as_assoc_node().unwrap();
-            recursive_literal(&a.key()) && recursive_literal(&a.value())
+            recursive_literal(&a.key(), wq) && recursive_literal(&a.value(), wq)
         }
         Node::RangeNode { .. } => {
             let r = node.as_range_node().unwrap();
-            r.left().is_none_or(|n| recursive_literal(&n))
-                && r.right().is_none_or(|n| recursive_literal(&n))
+            r.left().is_none_or(|n| recursive_literal(&n, wq))
+                && r.right().is_none_or(|n| recursive_literal(&n, wq))
         }
         Node::AndNode { .. } => {
             let a = node.as_and_node().unwrap();
-            recursive_literal(&a.left()) && recursive_literal(&a.right())
+            recursive_literal(&a.left(), wq) && recursive_literal(&a.right(), wq)
         }
         Node::OrNode { .. } => {
             let o = node.as_or_node().unwrap();
-            recursive_literal(&o.left()) && recursive_literal(&o.right())
+            recursive_literal(&o.left(), wq) && recursive_literal(&o.right(), wq)
         }
         Node::CallNode { .. } => {
             let c = node.as_call_node().unwrap();
@@ -209,9 +238,9 @@ fn recursive_literal(node: &Node<'_>) -> bool {
                 return false;
             }
             // Every recursive method is an operator with a receiver.
-            c.receiver().is_some_and(|r| recursive_literal(&r))
+            c.receiver().is_some_and(|r| recursive_literal(&r, wq))
                 && c.arguments()
-                    .is_none_or(|a| all_recursive(a.arguments().iter()))
+                    .is_none_or(|a| all_recursive(a.arguments().iter(), wq))
                 && c.block().is_none()
         }
         _ => false,
@@ -223,7 +252,7 @@ impl<'pr> Visit<'pr> for Walker {
         if node.name().as_slice() == b"eval"
             && !node.is_safe_navigation()
             && receiver_matches(node)
-            && first_arg(node).is_some_and(|a| offends(&a))
+            && first_arg(node).is_some_and(|a| offends(&a, self.whitequark))
             && let Some(sel) = node.message_loc()
         {
             self.offenses.push(offense(

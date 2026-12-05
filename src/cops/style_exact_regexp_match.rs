@@ -35,11 +35,14 @@ use ruby_prism::{CallNode, Node, RegularExpressionNode, Visit};
 pub const COP_NAME: &str = "Style/ExactRegexpMatch";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ExactRegexpMatch),
-    notes: "0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, \
-            flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's \
-            tokenization of `\\A literal \\z` reproduced",
+    notes: "0 diffs incl. -a/-A corrections (no config options): spec corpus, 11 corpus dirs \
+            (19 offenses), default repos, rubocop spec suite (17), mini corpus, edge cases \
+            (csend/`&.===`, numblock/itblock, heredocs, escaped delimiters, quotes/backslashes, \
+            quantified anchors, alternation, flags, interpolation, multiline, value-used \
+            vs condition contexts, parenthesized replacements, CRLF, ISO-8859-1, Shift_JIS, \
+            Ruby 2.7/3.4); regexp_parser's tokenization of `\\A literal \\z` reproduced",
 };
 
 pub struct ExactRegexpMatch;

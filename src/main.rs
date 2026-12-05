@@ -14,6 +14,7 @@ mod directives;
 mod discovery;
 mod formatter;
 mod offense;
+mod rstring;
 mod runner;
 mod source;
 mod spike;

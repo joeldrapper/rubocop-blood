@@ -5,6 +5,7 @@ use super::path::{self, pathname_cmp, relative_path_from, smart_path};
 use super::text::position;
 use super::{Formatter, FormatterOptions, Output, pluralize};
 use crate::offense::{Offense, Severity};
+use crate::rstring::{RStr, RubyError};
 use crate::source::SourceFile;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -49,16 +50,48 @@ impl Formatter for EmacsFormatter {
             } else {
                 ""
             };
-            let message = format!("{prefix}{}", o.message).replace('\n', " ");
+            let message = match o.message_state {
+                None => format!("{prefix}{}", o.message)
+                    .replace('\n', " ")
+                    .into_bytes(),
+                Some(_) => emacs_message(prefix, o, &p).map_err(RubyError::into_io)?,
+            };
             self.out.write_all(&p)?;
-            let rest = format!(":{line}:{}: {}: {message}\n", col + 1, o.severity.code());
+            let rest = format!(":{line}:{}: {}: ", col + 1, o.severity.code());
             self.out.write_all(rest.as_bytes())?;
+            self.out.write_all(&message)?;
+            self.out.write_all(b"\n")?;
         }
         Ok(())
     }
     fn finished(&mut self, _inspected_files: &[PathBuf]) -> io::Result<()> {
         self.out.flush()
     }
+}
+
+/// `EmacsStyleFormatter#message` for a message that is not plain text
+/// (`"#{prefix}#{offense.message}"`, or the message itself, then
+/// `tr("\n", ' ')`), checked as `printf` checks it after the path.
+fn emacs_message(prefix: &str, o: &Offense, path: &[u8]) -> Result<Vec<u8>, RubyError> {
+    let m = o.message_rstr();
+    let m = if prefix.is_empty() {
+        m
+    } else {
+        RStr::interp(&[&RStr::utf8(prefix), &m])?
+    };
+    m.check_regexp()?;
+    let bytes: Vec<u8> = m
+        .bytes
+        .iter()
+        .map(|&b| if b == b'\n' { b' ' } else { b })
+        .collect();
+    let m = m.rewritten(bytes);
+    RStr::check_printf(&[
+        &RStr::utf8(path),
+        &RStr::utf8(o.severity.code().to_string()),
+        &m,
+    ])?;
+    Ok(m.bytes)
 }
 
 /// `FileListFormatter`: the absolute path of each file with offenses.
@@ -126,6 +159,16 @@ impl OffenseCountFormatter {
     }
 }
 
+/// `offense.message[/ \(http\S+\)\Z/]`, which raises on a broken UTF-8
+/// message.
+fn offense_style_guide_link(o: &Offense) -> Result<Option<String>, RubyError> {
+    if o.message_state.is_some() {
+        o.message_rstr().check_regexp()?;
+    }
+    // A link is ASCII, so the spelled message finds the same one.
+    Ok(style_guide_link(&o.message))
+}
+
 /// `message[/ \(http\S+\)\Z/]`.
 fn style_guide_link(message: &str) -> Option<String> {
     let s = message.strip_suffix('\n').unwrap_or(message);
@@ -180,7 +223,7 @@ impl Formatter for OffenseCountFormatter {
                     .entry(o.cop_name.clone())
                     .or_default();
                 if link.is_none() {
-                    *link = style_guide_link(&o.message);
+                    *link = offense_style_guide_link(o).map_err(RubyError::into_io)?;
                 }
             }
         }
@@ -272,6 +315,9 @@ pub struct GitHubActionsFormatter {
     minimum_severity_to_fail: Severity,
     /// The commands for every file with offenses, in order.
     report: Vec<u8>,
+    /// What upstream's `finished` raises on the offense `report` stops
+    /// before.
+    report_error: Option<RubyError>,
 }
 
 impl GitHubActionsFormatter {
@@ -281,8 +327,28 @@ impl GitHubActionsFormatter {
             pwd: opts.pwd.clone(),
             minimum_severity_to_fail: opts.minimum_severity_to_fail,
             report: Vec::new(),
+            report_error: None,
         }
     }
+}
+
+/// `github_escape(offense.message)` for a message that is not plain text,
+/// checked as `printf` checks it after the severity and the path.
+fn github_message(o: &Offense, severity: &str, path: &[u8]) -> Result<Vec<u8>, RubyError> {
+    let m = o.message_rstr();
+    m.check_regexp()?;
+    let mut bytes = Vec::with_capacity(m.bytes.len());
+    for &b in &m.bytes {
+        match b {
+            b'%' => bytes.extend_from_slice(b"%25"),
+            b'\n' => bytes.extend_from_slice(b"%0A"),
+            b'\r' => bytes.extend_from_slice(b"%0D"),
+            _ => bytes.push(b),
+        }
+    }
+    let m = m.rewritten(bytes);
+    RStr::check_printf(&[&RStr::utf8(severity), &RStr::utf8(path), &m])?;
+    Ok(m.bytes)
 }
 
 /// `github_escape`.
@@ -306,6 +372,9 @@ impl Formatter for GitHubActionsFormatter {
         source: &SourceFile,
         offenses: &[Offense],
     ) -> io::Result<()> {
+        if self.report_error.is_some() {
+            return Ok(());
+        }
         let p = smart_path(path, &self.pwd);
         for o in offenses {
             let (line, col) = position(o, source);
@@ -314,23 +383,33 @@ impl Formatter for GitHubActionsFormatter {
             } else {
                 "error"
             };
+            let message = match o.message_state {
+                None => github_escape(&o.message).into_bytes(),
+                Some(_) => match github_message(o, severity, &p) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        // `finished` reports up to here, then raises.
+                        self.report_error = Some(e);
+                        return Ok(());
+                    }
+                },
+            };
             self.report
                 .extend_from_slice(format!("\n::{severity} file=").as_bytes());
             self.report.extend_from_slice(&p);
-            self.report.extend_from_slice(
-                format!(
-                    ",line={line},col={}::{}",
-                    col + 1,
-                    github_escape(&o.message)
-                )
-                .as_bytes(),
-            );
+            self.report
+                .extend_from_slice(format!(",line={line},col={}::", col + 1).as_bytes());
+            self.report.extend_from_slice(&message);
         }
         Ok(())
     }
     fn finished(&mut self, _inspected_files: &[PathBuf]) -> io::Result<()> {
         let report = std::mem::take(&mut self.report);
         self.out.write_all(&report)?;
+        if let Some(e) = self.report_error.take() {
+            self.out.flush()?;
+            return Err(e.into_io());
+        }
         self.out.write_all(b"\n")?;
         self.out.flush()
     }

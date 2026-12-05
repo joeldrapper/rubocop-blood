@@ -528,7 +528,9 @@ impl<'a> Checker<'a> {
             }
         };
         if before {
-            let _ = corrector.insert_before(line_begin, line_begin, "\n");
+            // `insert_before(line, ...)` on the whole-line range, which a
+            // removal of that line swallows (a `ClobberingError` upstream).
+            let _ = corrector.insert_before(line_begin, line_end, "\n");
         }
 
         // `correct_next_line_if_denied_style`: `should_insert_line_after?`
@@ -556,7 +558,7 @@ impl<'a> Checker<'a> {
                 let _ = corrector.remove(b, e);
             }
         } else if !self.next_line_empty(last_line)? {
-            let _ = corrector.insert_after(line_end, line_end, "\n");
+            let _ = corrector.insert_after(line_begin, line_end, "\n");
         }
         Ok(corrector)
     }

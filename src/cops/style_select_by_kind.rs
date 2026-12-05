@@ -25,8 +25,8 @@ pub const COP_NAME: &str = "Style/SelectByKind";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SelectByKind),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff specs+default+src (118), difftest repos and rubocop specs (84), -a/-A repos and mini spec corpus; edge file (|x,|, shadow/rest args, `!`/`not`/`.!`, `&.`, numblock/itblock, Hash/ENV receivers, heredoc, CRLF, multibyte, iso-8859-1) at Ruby 2.6/2.7/3.3/3.4, parser_prism, parser_whitequark, AutoCorrect false; correction text via buffer_bytes",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -60,7 +60,7 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker {
             ruby: self.ruby,
-            src: &file.source.raw,
+            source: file.source,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -70,7 +70,7 @@ impl super::ConfiguredCop for Configured {
 
 struct Checker<'a> {
     ruby: f64,
-    src: &'a [u8],
+    source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -149,7 +149,7 @@ impl Checker<'_> {
             String::from_utf8_lossy(name)
         );
         let mut text = format!("{replacement}(").into_bytes();
-        text.extend_from_slice(&self.src[arg.0..arg.1]);
+        self.source.buffer_bytes(arg.0, arg.1, &mut text);
         text.push(b')');
         self.offenses.push(super::util::offense(
             COP_NAME,
