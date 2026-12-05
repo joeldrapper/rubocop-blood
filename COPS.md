@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 22 | 0 | 172 | 200 | 394 |
 | pending | 26 | 0 | 64 | 73 | 163 |
-| false | 9 | 0 | 18 | 29 | 56 |
+| false | 8 | 0 | 19 | 29 | 56 |
 
 ## All cops
 
@@ -997,7 +997,7 @@ Default-enabled first, then by cost.
 | Style/DateTime | false | unsafe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/"no" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument) |
 | Style/DisableCopsWithinSourceCodeDirective | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (12 configs), 13 scratch configs (AllowedCops incl. departments/non-strings/scalar, DisallowedCops, AllowedDirectives, AllowWithReason, AllowTrailingComment false/nil), default+src corpora, repos, full spec suite; -a/-A 0 diffs on repos, mini spec corpus and scratch; upstream's `sub` quirk (first occurrence anywhere in the comment) reproduced |
 | Style/DocumentationMethod | false |  | 0 | 0.00% | bridge |  |
-| Style/HashLookupMethod | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/HashLookupMethod | false | unsafe | 0 | 0.00% | ported | both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs |
 | Style/ImplicitRuntimeError | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus with `--only` (incl. `__FILE__`, heredocs, adjacent literals, blocks, block-pass). No options, no autocorrect. |
 | Style/InlineComment | false |  | 0 | 0.00% | ported |  |
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
