@@ -32,11 +32,9 @@ const COERCION_MSG: &str = "Do not use `#to_datetime`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DateTime),
-    notes: "zero diffs: spec corpus, real-world corpus (--only), AllowCoercion true/false and \
-            adversarial inputs, -a/-A; op-assign and multiple-assignment targets are Parser \
-            sends too",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/\"no\" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument)",
 };
 
 pub struct DateTime;
