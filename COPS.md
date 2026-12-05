@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 19 | 0 | 150 | 225 | 394 |
 | pending | 24 | 0 | 63 | 76 | 163 |
-| false | 8 | 0 | 17 | 31 | 56 |
+| false | 8 | 0 | 16 | 32 | 56 |
 
 ## All cops
 
@@ -626,7 +626,7 @@ Default-enabled first, then by cost.
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | ported |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
-| Style/StringMethods | false | safe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, 9 real-world runs, rubocop spec suite (16), scratch configs (overrides, operators, index/op-asgn/masgn sends, static-regexp `=~` and `it` per target Ruby/ParserEngine); `a.()` with `call` configured raises upstream: same cop error |
+| Style/StringMethods | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A difftests (corpus + spec mini corpus), fixtures with -a/-A for PreferredMethods default/override (to_sym: intern)/many keys (operators, unary, index []/[]=, setters, lambda, it, _1/_2/_9, non-ASCII names)/nil and false values/empty/integer value (cop error)/symbol key/non-hash, Safe and SafeAutoCorrect false, `call` with `a.()` (cop error), TargetRubyVersion 2.6/2.7/3.2/3.3/3.4 under parser_whitequark and parser_prism, csend, op-asgn/masgn/rescue/for targets, static-regexp `=~`, heredocs, dstr/xstr/dsym, CRLF, magic encoding and invalid UTF-8, disable directives; pre-2.7 `_1` as send fixed |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run) |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/UnlessLogicalOperators | false |  | 0 | 0.00% | ported | both EnforcedStyles native; zero diffs: spec corpus, real-world corpus; reproduces upstream missing a parenthesized whole condition in the and/or-type checks |
