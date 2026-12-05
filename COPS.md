@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 61 | 0 | 188 | 145 | 394 |
 | pending | 114 | 0 | 29 | 20 | 163 |
-| false | 29 | 0 | 13 | 14 | 56 |
+| false | 26 | 0 | 13 | 17 | 56 |
 
 ## All cops
 
@@ -757,12 +757,12 @@ Default-enabled first, then by cost.
             second Gem::Specification block, directives, CRLF, ISO-8859-1, 
             no-argument/`||=` NoMethodError; not correctable |
 | Layout/ClassStructure | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (61), 5 default repos x {default, ExpectedOrder, Categories} (1,125/1,196/1,773) + node-type config (1,785), edge cases; -a/-A 0 diffs (spec, rails, mastodon, sinatra, edge x 5 configs) incl. upstream IndexError/ClobberingError cop errors; configs naming other Parser node types go to the bridge |
-| Layout/EmptyLineAfterMultilineCondition | false | safe | 0 | 0.00% | bridge |  |
-| Layout/FirstArrayElementLineBreak | false | safe | 0 | 0.00% | bridge |  |
+| Layout/EmptyLineAfterMultilineCondition | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (9 offenses), 5 default repos default + enabled config (1097), edge cases (all node shapes and parents, block/lambda conditions, heredocs, comments, tabs, CRLF, BOM, multibyte, __END__; 65); no options |
+| Layout/FirstArrayElementLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (10), 5 repos default (629), 3 repos AllowMultilineFinalElement/AllowImplicitArrayLiterals/compact brackets (550/600/565), edge cases under Ruby 2.7 and 3.4 (implicit arrays, masgn, %w/%i, heredocs, splats, rescue lists, endless def, pin, it/_1, CRLF, BOM, multibyte, tabs) |
 | Layout/FirstHashElementLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos (105; 77 with AllowMultilineFinalElement true), edge cases (braceless kwargs, double splats incl. anonymous **, heredocs, comments, nested hashes, hash patterns, CRLF, BOM, multibyte, tabs) |
 | Layout/FirstMethodArgumentLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (7), 5 repos with AllowMultilineFinalElement false/true and AllowedMethods/IgnoredMethods (970/469/925), edge cases (&., super/super(...), kwargs, kwsplat, &blk, anonymous/forwarded args, heredocs, no parens, comments, index op-assign/targets, match_with_lvasgn, CRLF, BOM, multibyte, tabs) |
 | Layout/FirstMethodParameterLineBreak | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (6/6), edge cases (def/defs, no parens, endless def, `...`, `**nil`, mlhs, anonymous params, heredoc defaults, comments, CRLF, BOM, tabs, multibyte) false/true (22/20) |
-| Layout/HeredocArgumentClosingParenthesis | false | safe | 0 | 0.00% | bridge |  |
+| Layout/HeredocArgumentClosingParenthesis | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (108 files, 52 offenses), 13 edge files (CRLF, BOM, tabs, multibyte, index forms, heredoc receivers, chains, &., numbered/it blocks, trailing commas, nested calls; 95 offenses, also under Prism/3.4) and the 5 default repos (0 offenses) |
 | Layout/MultilineArrayLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (5), 5 repos with AllowMultilineFinalElement false/true (1036/1018), edge cases (rescue lists, heredocs, %w/%i, bracketless arrays, CRLF, BOM, multibyte, directives) |
 | Layout/MultilineAssignmentLayout | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (8 groups), 5 default repos, both EnforcedStyles and SupportedTypes subsets (incl. array/hash/sclass/case_match, Ruby 3.4 itblock), edge cases (all write nodes, setters, CRLF, BOM, multibyte, heredocs); other SupportedTypes go to the bridge |
 | Layout/MultilineHashKeyLineBreaks | false | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (6), 5 repos (143) and AllowMultilineFinalElement true, edge cases (bare kwargs, double-splats incl. anonymous **, heredocs, nested hashes, CRLF, BOM, multibyte, tabs, directives) |
