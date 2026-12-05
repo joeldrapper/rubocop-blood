@@ -327,14 +327,13 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
                 let l = node.location();
                 (l.start() as usize, l.end() as usize)
             };
-            if let Some(&(cursor, pstart, pend)) = self.gaps.last() {
+            if let Some(&(cursor, _, pend)) = self.gaps.last() {
                 // Heredoc bodies lie outside the parent's range; their nodes
                 // record their own gaps.
                 if start >= cursor && end <= pend {
                     self.emit_gap(cursor, start);
                     self.gaps.last_mut().unwrap().0 = end;
                 }
-                let _ = pstart;
             }
             self.gaps.push((start, start, end));
             let kind = format!("{:?};", std::mem::discriminant(node));
@@ -359,8 +358,17 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
         }
         fn leave(&mut self) {
             if self.opaque_at.is_some() {
-                if let Some((cursor, _, end)) = self.gaps.pop() {
-                    self.emit_gap(cursor, end);
+                if let Some((cursor, start, end)) = self.gaps.pop() {
+                    if cursor == start {
+                        // A node with no children in range (a literal,
+                        // regexp, symbol, identifier): its whitespace can be
+                        // significant, so keep it.
+                        self.out.push(b'<');
+                        self.out.extend_from_slice(&self.src[start..end]);
+                        self.out.push(b'>');
+                    } else {
+                        self.emit_gap(cursor, end);
+                    }
                 }
             }
             if self.opaque_at == Some(self.depth) {
