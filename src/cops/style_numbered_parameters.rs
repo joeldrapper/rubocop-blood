@@ -19,6 +19,11 @@
 //!   `loc.begin` (`{` / `do`) and `loc.end` are on different lines, so a
 //!   multiline receiver chain with a one-line block is not multiline: the
 //!   Prism block's `opening_loc` and `closing_loc` lines.
+//! * Below TargetRubyVersion 2.7 Parser never builds a `numblock` (`_1` is
+//!   a plain identifier), so the cop finds nothing. The runner normally
+//!   skips the cop there, but a `# rubocop:enable` opt-in runs it at any
+//!   target (upstream's `cop_opted_in?` bypasses the version check), and
+//!   Prism still reports numbered parameters.
 //! * `style` is `ConfigurableEnforcedStyle#style`, which raises for a style
 //!   missing from `SupportedStyles` (only once a `numblock` is seen): such a
 //!   configuration, or any style other than the two known ones, goes to the
@@ -34,11 +39,12 @@ use ruby_prism::{
 pub const COP_NAME: &str = "Style/NumberedParameters";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&NumberedParameters),
-    notes: "0 diffs: spec corpus; src and default corpus with `--only`, both styles; \
-            adversarial files (lambdas, `super`, `&.`, CRLF, multibyte, heredocs, `it` \
-            blocks) at TargetRubyVersion 2.6, 2.7, 3.3, 3.4. No autocorrect.",
+    notes: "Verified: spec corpus, 5 repos (own and default config), both \
+            EnforcedStyle values at TargetRubyVersion 2.6/2.7/3.3/3.4, invalid styles, \
+            edge files (lambdas, `super`, `&.`, `it`, CRLF, BOM, multibyte, heredocs, \
+            `__END__`, opt-in comments). No autocorrect upstream.",
 };
 
 const MSG_DISALLOW: &str = "Avoid using numbered parameters.";
@@ -48,6 +54,8 @@ pub struct NumberedParameters;
 
 pub struct Cfg {
     disallow: bool,
+    /// Whether Parser builds `numblock`s at the target (2.7+).
+    numblocks: bool,
 }
 
 impl super::NativeCop for NumberedParameters {
@@ -58,7 +66,7 @@ impl super::NativeCop for NumberedParameters {
     fn configure(
         &self,
         cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let style = cop_config
             .str("EnforcedStyle")
@@ -76,12 +84,18 @@ impl super::NativeCop for NumberedParameters {
         {
             return Err(format!("EnforcedStyle {style} is not in SupportedStyles"));
         }
-        Ok(Box::new(Cfg { disallow }))
+        Ok(Box::new(Cfg {
+            disallow,
+            numblocks: config.target_ruby_version() >= 2.7,
+        }))
     }
 }
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        if !self.numblocks {
+            return vec![];
+        }
         let mut w = Walker {
             disallow: self.disallow,
             source: file.source,
