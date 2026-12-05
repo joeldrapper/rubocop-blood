@@ -258,10 +258,11 @@ impl<'a, 'f> Walker<'a, 'f> {
             Correction::Edit(e) => {
                 // An array replacement (`proc_name`): `--format json` prints
                 // the array, while Parser's rewriter joins it when applying,
-                // so the correction itself goes in a corrector.
+                // so the correction itself goes in a corrector (where it is
+                // still an Array: rubocop-md can't rewrite Markdown with it).
                 let applied = e.replacement_json.as_ref().map(|_| {
                     let mut c = crate::corrector::Corrector::new(self.src().raw.len());
-                    c.replace(e.begin, e.end, e.replacement.clone())
+                    c.replace_object(e.begin, e.end, e.replacement.clone(), "Array")
                         .expect("one replacement");
                     c
                 });
@@ -351,7 +352,7 @@ impl<'a, 'f> Walker<'a, 'f> {
                 begin,
                 end,
                 replacement: name.into_bytes(),
-                replacement_json: Some(json),
+                replacement_json: Some(crate::offense::ReplacementJson::Object(json)),
             });
         }
         if let Some(b) = plain_block {

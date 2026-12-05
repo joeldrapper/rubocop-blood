@@ -490,11 +490,12 @@ impl Checker<'_> {
             return;
         }
         let bracketed = self.build_bracketed_array(node, elems);
-        let message = format!(
-            "Use {} for an array of words.",
-            percent_array::preferred_array_code(&bracketed)
-        );
+        let (prefer, state) = percent_array::preferred_array_code(&bracketed, self.enc);
+        let message = format!("Use {prefer} for an array of words.");
         self.add(whole.0, whole.1, message, bracketed);
+        if let Some(o) = self.offenses.last_mut() {
+            o.message_state = state;
+        }
     }
 
     /// `WordArray#build_bracketed_array`.

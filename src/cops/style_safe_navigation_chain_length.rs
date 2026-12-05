@@ -29,9 +29,10 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/SafeNavigationChainLength";
 pub const COP: super::Cop = super::Cop {
     native: Some(&SafeNavigationChainLength),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus (3), edge cases (Max 1/2/3/nil/false; Max 0, 2.5, '2' go to the bridge; Ruby 2.7, 3.4, parser_prism), \
-            5 repos src+default copdiff and difftest, spec-suite difftest; cargo test passes; no autocorrect upstream",
+    status: super::Status::Verified,
+    notes: "0 diffs (verified against 1.92.3): spec corpus (26 offenses), 5 repos src+default at default Max and at Max 1, \
+            edge cases (op-asgn/rescue/for targets, attribute writes, args, blocks, numblock/itblock, block-pass, splat, parens) \
+            at Max 1/2/3/nil/false under Ruby 2.7 and 3.4; Max 0, 2.5, '2' go to the bridge; no autocorrect upstream",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

@@ -2168,9 +2168,8 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
             if !self.seen.insert((b, en)) {
                 continue;
             }
-            let mut message = MSG_PREFIX.to_string();
-            message.push_str(&self.file.source.text(b, en));
-            message.push_str(MSG_SUFFIX);
+            let source = self.file.source.quote(b, en);
+            let message = format!("{MSG_PREFIX}{}{MSG_SUFFIX}", source.text);
             let mut corrector = None;
             if self.file.enabled_lines(COP_NAME, b, en)
                 && hoistable
@@ -2190,6 +2189,7 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
                 cop_name: COP_NAME.to_string(),
                 severity: Severity::Convention,
                 message,
+                message_state: source.state(crate::rstring::State::FORMATTED_BINARY),
                 begin: b,
                 end: en,
                 correctable: corrector.is_some(),

@@ -75,10 +75,19 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut t = Tracker::new(Mode::Main(vec![]));
         t.visit(&file.parse.node());
-        match t.mode {
-            Mode::Main(offenses) => offenses,
-            Mode::Kids(_) => unreachable!(),
+        let Mode::Main(mut offenses) = t.mode else {
+            unreachable!()
+        };
+        // `add` spelled the name's bytes; quote them as upstream's
+        // `format` does (exactly, for a binary source).
+        for o in &mut offenses {
+            let q = file
+                .source
+                .quote_bytes(&crate::rstring::unspell(&o.message));
+            o.message_state = q.state(crate::rstring::State::FORMATTED_BINARY);
+            o.message = q.text;
         }
+        offenses
     }
 }
 
@@ -288,7 +297,7 @@ fn add(offenses: &mut Vec<Offense>, name: &[u8], begin: usize, end: usize) {
         Severity::Warning,
         format!(
             "`ruby2_keywords` is unnecessary for method `{}`.",
-            String::from_utf8_lossy(name)
+            crate::rstring::spell(name)
         ),
         begin,
         end,

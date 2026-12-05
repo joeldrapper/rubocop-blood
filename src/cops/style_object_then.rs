@@ -4,8 +4,8 @@
 //! `on_block` (and its `numblock`/`itblock` aliases) and from `on_send`
 //! (and `on_csend`) when the only argument is a block pass. A call whose
 //! method is not the `EnforcedStyle` is reported at its selector, which is
-//! replaced with the style's method name (`self.then` for a receiverless
-//! `yield_self` under `then`). `minimum_target_ruby_version 2.6` is applied
+//! replaced with the style's method name, a Symbol (`self.then`, a String,
+//! for a receiverless `yield_self` under `then`). `minimum_target_ruby_version 2.6` is applied
 //! by the runner.
 //!
 //! Parser-vs-Prism mapping:
@@ -109,7 +109,15 @@ impl super::NativeCop for ObjectThen {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self)
+        let mut offenses = check(&file.parse.node(), self);
+        // `prefer` is the `style` Symbol, except the String `'self.then'`:
+        // a Symbol replacement (see `Corrector::replace_symbol`).
+        let len = file.source.raw.len();
+        for o in &mut offenses {
+            o.corrector =
+                super::util::symbol_corrector(len, &o.edits, |e| e.replacement != b"self.then");
+        }
+        offenses
     }
 }
 

@@ -368,7 +368,10 @@ impl Checker<'_> {
             good.extend_from_slice(u.replacement.as_bytes());
             good.extend(self.buffer_slice(u.end, masgn.end));
             good.extend_from_slice(closing);
-            let message = format!("{MSG_PREFIX}{}`.", String::from_utf8_lossy(&good));
+            // The buffer's text (binary bytes in a binary source).
+            let good = crate::source::Quote::of_bytes(&good, self.source.encoding().is_binary());
+            let message = format!("{MSG_PREFIX}{}`.", good.text);
+            let message_state = good.state(crate::rstring::State::FORMATTED_BINARY);
 
             let mut c = Corrector::new(self.src.len());
             let _ = c.replace(u.begin, u.end, u.replacement.as_bytes().to_vec());
@@ -376,6 +379,13 @@ impl Checker<'_> {
                 let _ = c.insert_after(masgn.begin, masgn.end, closing.to_vec());
             }
             self.add(u.begin, u.end, message, c);
+            if let Some(o) = self
+                .offenses
+                .last_mut()
+                .filter(|o| o.begin == u.begin && o.end == u.end)
+            {
+                o.message_state = message_state;
+            }
         }
     }
 

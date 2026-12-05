@@ -164,6 +164,9 @@ pub struct Ctx<'a> {
     pub prism: bool,
     /// The file's path: Parser's `__FILE__` is a `str` holding it.
     pub path: &'a [u8],
+    /// The source is `# encoding: binary` (method names are binary
+    /// strings, which the message quotes as they are).
+    pub binary: bool,
 }
 
 /// A Parser `send`/`csend`.
@@ -1673,6 +1676,7 @@ impl crate::cops::ConfiguredCop for Configured {
             ruby34: file.config.target_ruby_version() >= 3.4,
             prism: file.config.parser_engine() == "parser_prism",
             path: file.path.as_os_str().as_encoded_bytes(),
+            binary: file.source.encoding().is_binary(),
         };
         let mut finder = Finder {
             cop: self,
@@ -1695,10 +1699,12 @@ struct Finder<'a> {
 
 impl Finder<'_> {
     fn check(&mut self, name: &[u8], body: &Node<'_>, begin: usize, end: usize) {
+        let quote = crate::source::Quote::of_bytes(name, self.ctx.binary);
         let name = String::from_utf8_lossy(name);
         if self.cop.allowed.allowed(&name) {
             return;
         }
+        let name = &quote.text;
         let ruby34 = self.ctx.ruby34;
         let message = match self.cop.kind {
             Kind::AbcSize => {
@@ -1744,6 +1750,7 @@ impl Finder<'_> {
             cop_name: self.cop.name.to_string(),
             severity: Severity::Refactor,
             message,
+            message_state: quote.state(crate::rstring::State::FORMATTED_BINARY),
             begin,
             end,
             ..Default::default()

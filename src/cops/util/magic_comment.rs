@@ -175,9 +175,19 @@ pub fn binary_bytes(s: &str) -> Vec<u8> {
 impl<'a> MagicComment<'a> {
     /// `MagicComment.parse(comment)`.
     pub fn parse(comment: &'a str) -> MagicComment<'a> {
-        let (format, tokens) = if let Some(t) = EMACS_REGEXP.token(comment) {
+        // The regexps need a literal `-*-` and `vim:`; checking first skips
+        // Onigmo for the ordinary comments every file has.
+        let (format, tokens) = if let Some(t) = comment
+            .contains("-*-")
+            .then(|| EMACS_REGEXP.token(comment))
+            .flatten()
+        {
             (Format::Emacs, split(t, ";"))
-        } else if let Some(t) = VIM_REGEXP.token(comment) {
+        } else if let Some(t) = comment
+            .contains("vim:")
+            .then(|| VIM_REGEXP.token(comment))
+            .flatten()
+        {
             (Format::Vim, split(t, ", "))
         } else {
             (Format::Simple, Vec::new())
@@ -205,6 +215,10 @@ impl<'a> MagicComment<'a> {
 
     /// `#any?`.
     pub fn any(&self) -> bool {
+        // Every magic comment pattern has a literal `:` (`vim:` for Vim's).
+        if !self.comment.contains(':') {
+            return false;
+        }
         self.frozen_string_literal_specified()
             || self.encoding_specified()
             || self.rbs_inline_specified()
