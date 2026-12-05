@@ -28,9 +28,15 @@
 //! * Under parser_whitequark a constant name starting with a non-ASCII
 //!   character (`É`, `A::É`; Prism: a constant) is an identifier: `A::É`
 //!   is a `send`, `É` an `lvar` once a `É = ...` (Prism's `Constant*Write`
-//!   / `ConstantTargetNode`) precedes it in its scope (`def`/`class`/
-//!   `module`/`class <<` start a new one, blocks extend the outer one), a
-//!   `send` otherwise.
+//!   / `ConstantTargetNode`) precedes it in its scope, a `send` otherwise.
+//!   The declarations are collected in a first pass, with the offset of
+//!   their name, so one inside the same `Set[É = 1, É, É]` counts for the
+//!   elements after it. A `def`/`class`/`module`/`class <<` body (and a
+//!   `def`'s parameters) start a new scope, a block or lambda extends the
+//!   outer one; a `def` receiver, superclass and `class <<` expression
+//!   belong to the enclosing scope. (Since #407 the runner sends a file
+//!   with such a constant to the bridge under parser_whitequark, so this
+//!   only runs when the cop is called directly, as in the tests below.)
 //! * `Set#include?` uses `hash`/`eql?`: `util::ParserEq`, with the stale
 //!   `<<~` heredoc hash of parser_whitequark. Upstream is not deterministic
 //!   there: while the seen set holds at most 8 elements, Ruby's small hash
@@ -59,7 +65,7 @@ pub const COP_NAME: &str = "Lint/DuplicateSetElement";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&DuplicateSetElement),
-    notes: "0 diffs (native-confirmed, no options): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; difftest -a and -A on rails/mastodon/discourse and the rubocop spec suite, plus a plain spec-suite difftest; edge files (op-assign, csend, blocks and `&blk`, numerics and `- 1`, heredocs, `it`/`_1`, non-ASCII constants and their assignment scopes, CRLF, BOM, ISO-8859-1) at TargetRubyVersion 2.6, 2.7 and 3.4, parser_prism at 3.3 and 3.4 and parser_whitequark at 3.4, offenses and -a/-A output; elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported",
+    notes: "0 diffs (native-confirmed, no options): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; difftest -a and -A on rails/mastodon/discourse and the rubocop spec suite, plus a plain spec-suite difftest; edge files (op-assign, csend, blocks and `&blk`, numerics and `- 1`, heredocs, `it`/`_1`, non-ASCII constants and their assignment scopes (under parser_whitequark the runner bridges such files since #407; the cop's own handling is unit-tested against upstream's offsets), CRLF, BOM, ISO-8859-1) at TargetRubyVersion 2.6, 2.7 and 3.4, parser_prism at 3.3 and 3.4 and parser_whitequark at 3.4, offenses and -a/-A output; elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported",
 };
 
 pub struct DuplicateSetElement;
@@ -98,16 +104,26 @@ impl super::ConfiguredCop for Cfg {
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: whitequark,
                 legacy_static_regexp: false,
-                it_blocks: crate::cops::util::parser_it_blocks(file.config),
+                it_blocks: it_lvar,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             it_lvar,
             numparam_lvar,
             whitequark,
-            scopes: vec![(vec![], true)],
+            collecting: whitequark,
+            stack: vec![0],
+            next_scope: 1,
+            scope_info: vec![(None, true)],
+            decls: vec![],
             reported: HashSet::new(),
             offenses: vec![],
         };
+        if whitequark {
+            w.visit(&file.parse.node());
+            w.collecting = false;
+            w.stack = vec![0];
+            w.next_scope = 1;
+        }
         w.visit(&file.parse.node());
         w.offenses
     }
@@ -117,7 +133,8 @@ struct Walker<'a> {
     eq: ParserEq<'a>,
     /// Target Ruby >= 3.4 under parser_prism: `it` is `(lvar :it)`; before
     /// 3.4, or under parser_whitequark (which parses 3.4 as 3.3), it is
-    /// `(send nil :it)`.
+    /// `(send nil :it)` (`Config::it_block`, as `ParserEq::it_blocks`,
+    /// which only shapes equality; this decides `variable?`).
     it_lvar: bool,
     /// Target Ruby >= 2.7: a numbered parameter (`_1`, Prism's
     /// `LocalVariableReadNode`) is `(lvar :_1)`; Parser before 2.7 has none,
@@ -127,10 +144,17 @@ struct Walker<'a> {
     /// parser_whitequark: a constant name starting with a non-ASCII
     /// character is an identifier, so a `send`, or an `lvar` once assigned.
     whitequark: bool,
-    /// Parser's static environment for those names: the non-ASCII-initial
-    /// constants assigned so far per scope, and whether the scope is hard
-    /// (`def`, `class`, `module`, `class <<`) or a block's.
-    scopes: Vec<(Vec<Vec<u8>>, bool)>,
+    /// The first pass (whitequark only): collect `decls`, check nothing.
+    collecting: bool,
+    /// Parser's static environment for those names. Scopes are numbered in
+    /// visit order (the same in both passes); `stack` holds the open ones.
+    stack: Vec<usize>,
+    next_scope: usize,
+    /// Per scope: its parent and whether it is hard (`def`, `class`,
+    /// `module`, `class <<`) or a block's.
+    scope_info: Vec<(Option<usize>, bool)>,
+    /// Non-ASCII-initial constant assignments: scope, name, name offset.
+    decls: Vec<(usize, Vec<u8>, usize)>,
     reported: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
 }
@@ -214,6 +238,9 @@ impl Walker<'_> {
     }
 
     fn check(&mut self, class: &[u8], elems: &[Node<'_>]) {
+        if self.collecting {
+            return;
+        }
         let mut seen = HashSet::new();
         for (i, e) in elems.iter().enumerate() {
             if !(self.literal(e) || self.is_const(e) || self.is_variable(e)) {
@@ -299,28 +326,51 @@ impl Walker<'_> {
     }
 
     /// Under parser_whitequark, `É` is an `lvar` when an assignment to it
-    /// precedes it in the scope (Parser's static environment).
+    /// precedes it in its scope or an enclosing block's (Parser's static
+    /// environment).
     fn declared(&self, c: &ConstantReadNode<'_>) -> bool {
         let name = c.name();
         let name = name.as_slice();
         if !(self.whitequark && non_ascii(name)) {
             return false;
         }
-        for (names, hard) in self.scopes.iter().rev() {
-            if names.iter().any(|n| n == name) {
+        let pos = c.location().start() as usize;
+        let mut scope = self.stack.last().copied();
+        while let Some(id) = scope {
+            if self
+                .decls
+                .iter()
+                .any(|(s, n, at)| *s == id && n == name && *at < pos)
+            {
                 return true;
             }
-            if *hard {
+            let (parent, hard) = self.scope_info[id];
+            if hard {
                 break;
             }
+            scope = parent;
         }
         false
     }
 
-    fn declare(&mut self, name: &[u8]) {
-        if self.whitequark && non_ascii(name) {
-            self.scopes.last_mut().unwrap().0.push(name.to_vec());
+    fn declare(&mut self, name: &[u8], at: usize) {
+        if self.collecting && non_ascii(name) {
+            let scope = *self.stack.last().unwrap();
+            self.decls.push((scope, name.to_vec(), at));
         }
+    }
+
+    fn push_scope(&mut self, hard: bool) {
+        let id = self.next_scope;
+        self.next_scope += 1;
+        if self.collecting {
+            self.scope_info.push((self.stack.last().copied(), hard));
+        }
+        self.stack.push(id);
+    }
+
+    fn pop_scope(&mut self) {
+        self.stack.pop();
     }
 
     /// `variable?`: `lvar`, `ivar`, `cvar`, `gvar`.
@@ -341,64 +391,86 @@ impl Walker<'_> {
 }
 
 impl<'pr> Visit<'pr> for Walker<'_> {
+    // Parser extends its static environment after a `def`'s name (so after
+    // a receiver), after a superclass and after a `class <<` expression.
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.scopes.push((vec![], true));
-        ruby_prism::visit_def_node(self, node);
-        self.scopes.pop();
+        if let Some(r) = node.receiver() {
+            self.visit(&r);
+        }
+        self.push_scope(true);
+        if let Some(p) = node.parameters() {
+            self.visit_parameters_node(&p);
+        }
+        if let Some(b) = node.body() {
+            self.visit(&b);
+        }
+        self.pop_scope();
     }
 
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.scopes.push((vec![], true));
-        ruby_prism::visit_class_node(self, node);
-        self.scopes.pop();
+        self.visit(&node.constant_path());
+        if let Some(s) = node.superclass() {
+            self.visit(&s);
+        }
+        self.push_scope(true);
+        if let Some(b) = node.body() {
+            self.visit(&b);
+        }
+        self.pop_scope();
     }
 
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.scopes.push((vec![], true));
-        ruby_prism::visit_module_node(self, node);
-        self.scopes.pop();
+        self.visit(&node.constant_path());
+        self.push_scope(true);
+        if let Some(b) = node.body() {
+            self.visit(&b);
+        }
+        self.pop_scope();
     }
 
     fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.scopes.push((vec![], true));
-        ruby_prism::visit_singleton_class_node(self, node);
-        self.scopes.pop();
+        self.visit(&node.expression());
+        self.push_scope(true);
+        if let Some(b) = node.body() {
+            self.visit(&b);
+        }
+        self.pop_scope();
     }
 
     fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.scopes.push((vec![], false));
+        self.push_scope(false);
         ruby_prism::visit_block_node(self, node);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.scopes.push((vec![], false));
+        self.push_scope(false);
         ruby_prism::visit_lambda_node(self, node);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_constant_write_node(&mut self, node: &ConstantWriteNode<'pr>) {
-        self.declare(node.name().as_slice());
+        self.declare(node.name().as_slice(), node.name_loc().start() as usize);
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ConstantOrWriteNode<'pr>) {
-        self.declare(node.name().as_slice());
+        self.declare(node.name().as_slice(), node.name_loc().start() as usize);
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_and_write_node(&mut self, node: &ConstantAndWriteNode<'pr>) {
-        self.declare(node.name().as_slice());
+        self.declare(node.name().as_slice(), node.name_loc().start() as usize);
         ruby_prism::visit_constant_and_write_node(self, node);
     }
 
     fn visit_constant_operator_write_node(&mut self, node: &ConstantOperatorWriteNode<'pr>) {
-        self.declare(node.name().as_slice());
+        self.declare(node.name().as_slice(), node.name_loc().start() as usize);
         ruby_prism::visit_constant_operator_write_node(self, node);
     }
 
     fn visit_constant_target_node(&mut self, node: &ConstantTargetNode<'pr>) {
-        self.declare(node.name().as_slice());
+        self.declare(node.name().as_slice(), node.location().start() as usize);
         ruby_prism::visit_constant_target_node(self, node);
     }
 
@@ -559,5 +631,90 @@ mod tests {
             ),
             [(msg.clone(), 8, 10), (msg.clone(), 23, 28), (msg, 45, 47)]
         );
+    }
+
+    #[test]
+    fn non_ascii_assignment_order_and_scope_headers_under_parser_whitequark() {
+        let wq = "  ParserEngine: parser_whitequark\n";
+        let ends = |src: &str| -> Vec<usize> {
+            offenses(wq, src).into_iter().map(|(_, _, e)| e).collect()
+        };
+        // An assignment inside the literal makes the later reads `lvar`s.
+        assert_eq!(ends("Set[\u{c9} = 1, \u{c9}, \u{c9}]\n"), [18]);
+        assert_eq!(ends("[\u{c9} ||= 1, \u{c9}, \u{c9}].to_set\n"), [17]);
+        assert_eq!(
+            ends("Set.new([(\u{c9}, x = 1, 2), \u{c9}, \u{c9}])\n"),
+            [31]
+        );
+        assert_eq!(ends("Set[\u{c9}, \u{c9} = 1, \u{c9}, \u{c9}]\n"), [22]);
+        // Headers belong to the enclosing scope, bodies do not.
+        let pre = "\u{c9} = 1\n";
+        assert_eq!(
+            ends(&format!("{pre}class << Set[\u{c9}, \u{c9}]\nend\n")),
+            [26]
+        );
+        assert_eq!(
+            ends(&format!("{pre}class A < Set[\u{c9}, \u{c9}]\nend\n")),
+            [27]
+        );
+        assert_eq!(
+            ends(&format!("{pre}def (Set[\u{c9}, \u{c9}]).f; end\n")),
+            [22]
+        );
+        assert_eq!(
+            ends(&format!("{pre}class A\n  Set[\u{c9}, \u{c9}]\nend\n")),
+            Vec::<usize>::new()
+        );
+    }
+
+    /// Upstream 1.92.3's offenses (parser_whitequark, Ruby 2.7) for
+    /// assignments inside set literals, scope headers and nested scopes.
+    #[test]
+    fn non_ascii_constants_match_upstream_under_parser_whitequark() {
+        const SRC: &str = r#"É = 1
+class << Set[É, É]
+end
+class Foo < Set[É, É]
+end
+def (Set[É, É]).foo; end
+Set[Ñ = 1, Ñ, Ñ]
+[Ö = 1, Ö, Ö].to_set
+Set.new([Ü = 1, Ü, Ü])
+Set[Ä ||= 1, Ä, Ä]
+Set[(Ø, x = 1, 2), Ø, Ø]
+Set[[Ŧ = 1], Ŧ, Ŧ]
+Set[Ŀ, Ŀ = 1, Ŀ, Ŀ]
+Ã = 1
+foo { Set[Ã, Ã] }
+foo { Ç = 1 }
+Set[Ç, Ç]
+class B < (Ð = 1; Object)
+  Set[Ð, Ð]
+end
+Set[Ð, Ð]
+Set[[Ê = 1].to_set, Ê, Ê]
+Set[Ë, Ë] if (Ë = 1)
+x = Set[Ì, Ì]; Ì = 2
+Set[Ì, Ì]
+-> (a = (Í = 1)) { Set[Í, Í] }
+Set[Í, Í]
+foo(Set[Î, Î], Î = 1, Set[Î, Î])
+Set[<<~A, Ï = 1, Ï, Ï]
+  #{Ï = 2}
+A
+"#;
+        let starts = [
+            24, 52, 73, 103, 120, 152, 175, 203, 225, 249, 274, 360, 389, 449, 481, 532, 559,
+        ];
+        let expected: Vec<(usize, usize)> = starts.iter().map(|&s| (s, s + 2)).collect();
+        let got: Vec<(usize, usize)> = offenses(
+            "  ParserEngine: parser_whitequark
+",
+            SRC,
+        )
+        .into_iter()
+        .map(|(_, b, e)| (b, e))
+        .collect();
+        assert_eq!(got, expected);
     }
 }
