@@ -26,8 +26,8 @@ const MSG: &str = "Prefer `Time.now` over `Time.new` to retrieve the current tim
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&TimeNow),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); no options; fixtures at TargetRubyVersion 2.6/3.4 with -a/-A: &., ::Time, Time::new, Foo::Time, new(), multiline dot, blocks incl. _1/it, block-pass, op/or/and-asgn, index/multi-assign targets, .(), dstr/xstr/heredoc interpolation, %w, `new ()`, endless def, lambda, rescue modifier, disable directive, CRLF, Latin-1; pending enablement with/without NewCops",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

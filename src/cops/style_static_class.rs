@@ -36,9 +36,9 @@ use ruby_prism::{Node, Visit};
 pub const COP_NAME: &str = "Style/StaticClass";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StaticClass),
-    notes: "0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A difftests (corpus + spec mini corpus), fixtures at TargetRubyVersion 2.6/3.4 with -a/-A (defs/sclass/equals_asgn/extend shapes, `class << private/public/protected`, `def (x).y`, `self&.extend`, extend with block/block-pass, rescue/ensure/kwbegin bodies, nested classes, `::Const`/`A::B` names, operator defs, endless defs, heredocs, `_1`/`it`, disable directives, CRLF, Latin-1/UTF-8 magic encoding); UseProjectIndex goes to the bridge (0 diffs)",
 };
 
 const MSG: &str = "Prefer modules to classes with only class methods.";
