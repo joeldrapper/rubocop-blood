@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 39 | 0 | 189 | 166 | 394 |
+| true | 39 | 0 | 188 | 167 | 394 |
 | pending | 51 | 0 | 59 | 53 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
@@ -537,7 +537,14 @@ Default-enabled first, then by cost.
             missing/empty/comment-only/syntax-error files; TargetRuby detection from .rubocop.yml vs gemspec 
             (str/array/~>/Gem::Requirement/.freeze/unsatisfiable/unparsable/several/subdir), .ruby-version, 
             .tool-versions, mise.toml, Gemfile.lock RUBY VERSION, default |
-| Bundler/DuplicatedGroup | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Bundler/DuplicatedGroup | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures for Include 
+            (Gemfile, gems.rb, *.gemfile, other .rb), source/git/platforms/path keys, 
+            block/numblock/itblock at TargetRubyVersion 2.6/3.4, cbase/csend receivers, 
+            disable directive, CRLF, magic encoding, hash/kwargs/kwsplat/&blk args, numerics 
+            (signed, rational, complex, under parser_whitequark and parser_prism), 
+            __FILE__/__LINE__, heredocs, dstr, and xstr first-child s-expressions 
+            (multi-line, escapes, <<~ dedent with tabs/blank lines/continuations/interpolation, interpolated variables, back-refs below/at 3.3, sends, 
+            blocks, if/unless, literals). No autocorrect upstream. |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, binding/zsuper references, pattern variables, post-condition and modifier loops, CRLF, multibyte, IndentationWidth), -a/-A |
 | Lint/EachWithObjectArgument | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/Loop | true | unsafe | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
