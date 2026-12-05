@@ -552,6 +552,7 @@ impl Checker<'_> {
             file_path: Some(&self.path),
             fold_signed_numeric: false,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: self.enc == ValueEnc::Transcoded,
         };

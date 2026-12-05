@@ -23,11 +23,11 @@
 //! `int`) and each heredoc's body, so it never merges nodes Parser tells
 //! apart that way.
 //!
-//! An `it` block is the `block` with `(args)` and `(send nil :it)` that
-//! parser_whitequark and Prism's Parser33 translation build. For Ruby 3.4+
-//! the translation builds an `itblock` instead, so there `proc { it }` also
-//! equals `proc { || it }` and `proc { it() }`, which Parser does not (a
-//! known gap). `_1` is a `numblock` whatever the target version.
+//! An `it` block is an `itblock` with `(lvar :it)` under Prism's
+//! translation for Ruby 3.4+ (`it_blocks`), else the `block` with `(args)`
+//! and `(send nil :it)` that parser_whitequark and the Parser33 translation
+//! build (equal to `proc { it() }` there). `_1` is a `numblock` whatever
+//! the target version.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -50,6 +50,11 @@ pub struct ParserEq<'a> {
     /// (`/#{"a"}/`) into a static regexp, so infix `=~` on it is a
     /// `match_with_lvasgn` (parser_whitequark and target < 3.3).
     pub legacy_static_regexp: bool,
+    /// Prism's translation for Ruby 3.4+ ([`parser_it_blocks`]): a block
+    /// reading `it` is an `itblock` and `it` an `lvar`. Otherwise (the
+    /// Parser gem, or the translation below 3.4) it is a `block` with
+    /// `(args)` and `(send nil :it)`, like an explicit `it()`.
+    pub it_blocks: bool,
     pub stale_heredoc_hash: bool,
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
@@ -60,6 +65,12 @@ pub struct ParserEq<'a> {
     pub transcoded: bool,
 }
 
+/// Whether upstream builds `itblock`s for `config`: `parser_prism` (Prism's
+/// translation) with target Ruby 3.4 or later.
+pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
+    config.parser_engine() != "parser_whitequark" && config.target_ruby_version() >= 3.4
+}
+
 /// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
 /// [`ParserEq::equal`].
 pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -68,6 +79,7 @@ pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
         file_path: None,
         fold_signed_numeric: false,
         legacy_static_regexp: false,
+        it_blocks: false,
         stale_heredoc_hash: false,
         transcoded: false,
     }
@@ -81,6 +93,7 @@ pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
         file_path: None,
         fold_signed_numeric: false,
         legacy_static_regexp: false,
+        it_blocks: false,
         stale_heredoc_hash: false,
         transcoded: false,
     }
@@ -217,8 +230,12 @@ impl ParserEq<'_> {
             open(out, b"int +");
             bytes(out, self.line(node).to_string().as_bytes());
         } else if node.as_it_local_variable_read_node().is_some() {
-            // `it` in a parameterless block: a `send` (see `block`).
-            out.extend_from_slice(b"(send nil");
+            // `it` in a parameterless block (see `it_blocks`).
+            if self.it_blocks {
+                open(out, b"lvar");
+            } else {
+                out.extend_from_slice(b"(send nil");
+            }
             bytes(out, b"it");
         } else if let (Some(_), Some(path)) = (node.as_source_file_node(), self.file_path) {
             open(out, b"str");
@@ -605,6 +622,7 @@ impl ParserEq<'_> {
         let mut buf = vec![];
         let tag: &[u8] = match &params {
             Some(p) if p.as_numbered_parameters_node().is_some() => b"numblock",
+            Some(p) if self.it_blocks && p.as_it_parameters_node().is_some() => b"itblock",
             _ => b"block",
         };
         open(&mut buf, tag);
@@ -616,9 +634,9 @@ impl ParserEq<'_> {
                 if let Some(n) = p.as_numbered_parameters_node() {
                     buf.extend_from_slice(format!(" {}", n.maximum()).as_bytes());
                 } else if p.as_it_parameters_node().is_some() {
-                    // parser_whitequark's (and Parser33's) `(args)` with
-                    // `(send nil :it)`; see the module doc for 3.4+.
-                    buf.extend_from_slice(b" (args)");
+                    // `(itblock call :it body)`, or `(block call (args)
+                    // body)` below 3.4 (see `it_blocks`).
+                    buf.extend_from_slice(if self.it_blocks { b" 2:it" } else { b" (args)" });
                 } else if let Some(bp) = p.as_block_parameters_node() {
                     buf.extend_from_slice(b" (args");
                     if let Some(ps) = bp.parameters()
@@ -1338,17 +1356,61 @@ fn regopt(out: &mut Vec<u8>, closing: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parser_sexp, signed_numeric};
+    use super::{ParserEq, parser_sexp, signed_numeric};
 
     /// Whether the two statements of `a`, newline, `b` serialize alike.
-    fn same_stmts(a: &str, b: &str) -> bool {
+    fn same_stmts(a: &str, b: &str, it_blocks: bool) -> bool {
         let src = format!("{a}\n{b}\n");
         let parse = ruby_prism::parse(src.as_bytes());
         let root = parse.node();
         let program = root.as_program_node().unwrap();
         let stmts: Vec<_> = program.statements().body().iter().collect();
         assert_eq!(stmts.len(), 2, "{src}");
-        parser_sexp(src.as_bytes(), &stmts[0]) == parser_sexp(src.as_bytes(), &stmts[1])
+        let eq = ParserEq {
+            src: src.as_bytes(),
+            file_path: None,
+            fold_signed_numeric: false,
+            legacy_static_regexp: false,
+            it_blocks,
+            stale_heredoc_hash: false,
+            transcoded: false,
+        };
+        let same = eq.sexp(&stmts[0]) == eq.sexp(&stmts[1]);
+        if !it_blocks {
+            assert_eq!(
+                same,
+                parser_sexp(src.as_bytes(), &stmts[0]) == parser_sexp(src.as_bytes(), &stmts[1])
+            );
+        }
+        same
+    }
+
+    #[test]
+    fn it_blocks_follow_the_parser() {
+        // `==` of the Parser nodes: parser_whitequark 2.7/3.3 and
+        // parser_prism 3.3 (`block`, `send :it`), parser_prism 3.4
+        // (`itblock`, `lvar :it`).
+        let pairs = [
+            ("proc { it }", "proc { it() }"),
+            ("proc { it }", "proc { it }"),
+            ("-> { it }", "lambda { it }"),
+            ("-> { it }", "-> { it() }"),
+            ("proc { it + 1 }", "proc {it+1}"),
+            ("proc { [it, proc { it }] }", "proc { [it, proc { it }] }"),
+            ("proc { it }", "proc { |it| it }"),
+        ];
+        for ((a, b), (before, after)) in pairs.iter().zip([
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (true, true),
+            (false, false),
+        ]) {
+            assert_eq!(same_stmts(a, b, false), before, "{a:?} vs {b:?} before 3.4");
+            assert_eq!(same_stmts(a, b, true), after, "{a:?} vs {b:?} on 3.4");
+        }
     }
 
     #[test]
@@ -1411,7 +1473,7 @@ mod tests {
         let expected = "FTTTFTFTTTTTFFTFTFTFFFTFFTFFTFFTFTFFFFFTTT";
         assert_eq!(pairs.len(), expected.len());
         for ((a, b), e) in pairs.iter().zip(expected.chars()) {
-            assert_eq!(same_stmts(a, b), e == 'T', "{a:?} vs {b:?}");
+            assert_eq!(same_stmts(a, b, false), e == 'T', "{a:?} vs {b:?}");
         }
     }
 
