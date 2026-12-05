@@ -3378,7 +3378,12 @@ fn parser_childless(t: &Tree<'_>, n: NodeId) -> bool {
     if node.ty == Type::Zsuper || node.ty == Type::Splat || node.ty == Type::Retry {
         return true;
     }
-    if matches!(node.ty, Type::Array | Type::Hash | Type::Begin) {
+    // `(yield)`, `(super)` (`super()`), `(kwbegin)` (`begin; end`), `[]`,
+    // `{}`, `()`.
+    if matches!(
+        node.ty,
+        Type::Array | Type::Hash | Type::Begin | Type::Kwbegin | Type::Yield | Type::Super
+    ) {
         return node.children.is_empty();
     }
     let Some(p) = &node.prism else {
@@ -3392,6 +3397,33 @@ fn parser_childless(t: &Tree<'_>, n: NodeId) -> bool {
         | Node::RedoNode { .. }
         | Node::ForwardingArgumentsNode { .. } => true,
         Node::AssocSplatNode { .. } => p.as_assoc_splat_node().unwrap().value().is_none(),
+        // Parser builds an empty string or symbol with a non-quote opening
+        // as a childless `(dstr)` / `(dsym)`: `%()`, `%q()`, `%Q[]`, an empty
+        // heredoc, `:""`, `:''`, `%s()`. `''` and `""` are `(str "")`.
+        Node::StringNode { .. } => {
+            let s = p.as_string_node().unwrap();
+            let c = s.content_loc();
+            c.as_slice().is_empty()
+                && s.opening_loc()
+                    .is_some_and(|o| !matches!(o.as_slice(), b"\"" | b"'"))
+        }
+        Node::InterpolatedStringNode { .. } => p
+            .as_interpolated_string_node()
+            .unwrap()
+            .parts()
+            .iter()
+            .next()
+            .is_none(),
+        Node::SymbolNode { .. } => {
+            let s = p.as_symbol_node().unwrap();
+            s.unescaped().is_empty() && s.opening_loc().is_some_and(|o| o.as_slice() != b":")
+        }
+        // `(xstr)`: ``` `` ``` and `%x()`.
+        Node::XStringNode { .. } => {
+            let x = p.as_x_string_node().unwrap();
+            let c = x.content_loc();
+            c.as_slice().is_empty()
+        }
         _ => false,
     }
 }
