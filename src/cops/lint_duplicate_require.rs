@@ -87,6 +87,7 @@ impl super::ConfiguredCop for Cfg {
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: false,
                 legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             offenses: vec![],

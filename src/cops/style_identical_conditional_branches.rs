@@ -102,6 +102,7 @@ impl super::ConfiguredCop for Configured {
                 file_path: Some(path),
                 fold_signed_numeric: true,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: true,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             }),
