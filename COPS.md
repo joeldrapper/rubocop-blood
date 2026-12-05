@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 141 | 234 | 394 |
+| true | 19 | 0 | 138 | 237 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -261,7 +261,7 @@ Default-enabled first, then by cost.
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | ported | 0 diffs incl. autocorrect: spec corpus, real-world runs; Parser comment association reproduced for statements only |
 | Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
 | Lint/RedundantStringCoercion | true | safe | 125 | 0.02% | verified | 0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec (own and default config); autocorrect -a/-A on rails, mastodon, discourse and the spec suite (no options) |
-| Style/MultilineIfThen | true | safe | 125 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
+| Style/MultilineIfThen | true | safe | 125 | 0.02% | verified | verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 (Parser/Prism) on rails/mastodon/sinatra, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, Prism borrowed elsif then), acdiff -a/-A |
 | Style/ParenthesesAroundCondition | true | safe | 124 | 0.02% | ported | zero diffs (offenses and correction edits): spec corpus, real-world corpus, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, CRLF/heredoc/comment inputs |
 | Style/RedundantCapitalW | true | safe | 124 | 0.02% | verified | zero offense and autocorrect diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/RedundantRegexpEscape | true | safe | 122 | 0.02% | ported | 0 diffs: spec corpus and real-world corpus; regexp_parser 2.13.4 emulated (pub mod regexp_tree), Parser str splitting and #@var offset quirks reproduced. |
@@ -288,7 +288,7 @@ Default-enabled first, then by cost.
 | Layout/InitialIndentation | true | safe | 87 | 0.02% | ported |  |
 | Style/LambdaCall | true | safe | 85 | 0.02% | ported |  |
 | Style/MutableConstant | true | unsafe | 84 | 0.02% | ported | zero diffs: spec corpus (both styles) and real-world corpus; `Recursive: true` runs in the bridge |
-| Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Ruby 2.7/3.4, parser_prism, CRLF, multibyte, comments, nested ternaries, every parent kind, disable directives, Safe: false) |
+| Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | verified | Verified 0 diffs: copdiff spec corpus + 5 default repos + Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect/AutoCorrect false variants; acdiff -a/-A spec + rails/mastodon/sinatra + variants; edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it blocks, every parent kind, directives) |
 | Style/NestedTernaryOperator | true | safe | 82 | 0.02% | verified | no options; 0 diffs: spec corpus (16), stress file (34), real repos src+default (656), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; only the first enabled offense per outer ternary corrects (`ignore_node` in the corrector block), as upstream |
 | Lint/ScriptPermission | true | safe | 82 | 0.02% | verified | Verified: spec corpus, 5 real repos (own and default config), CRLF/BOM/lone-CR shebangs, symlinks, owner/group/other bits as root and non-root. No options. Autocorrect (chmod +x) is native. |
 | Style/ModuleFunction | true | unsafe | 82 | 0.02% | verified | verified 0 diffs: spec corpus, 5 default repos, all 3 EnforcedStyles + TargetRubyVersion 2.7/3.4 + Preview on 4 repos, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., _1/it); autocorrect -a/-A on spec+rails/mastodon/sinatra+edge in every style |
@@ -350,7 +350,7 @@ Default-enabled first, then by cost.
 | Style/DoubleNegation | true | unsafe | 17 | 0.00% | verified | zero diffs: spec corpus, 5 repos (default + src), EnforcedStyle forbidden, adversarial set (Ruby 2.7/3.3/3.4, upstream NoMethodErrors at same nodes); autocorrect a/A (repos, specs) |
 | Style/PreferredHashMethods | true | unsafe | 16 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), EnforcedStyle: verbose, autocorrect -a/-A (repos and specs) |
 | Lint/DuplicateCaseCondition | true |  | 16 | 0.00% | bridge |  |
-| Style/MultilineWhenThen | true | safe | 16 | 0.00% | ported | 0 diffs: spec corpus, corpus (offenses, -a, -A); endless-range conditions (`when 1.. then`) found anywhere at the condition's end, as `each_node(:range)` does |
+| Style/MultilineWhenThen | true | safe | 16 | 0.00% | verified | Verified 0 diffs: spec corpus, 5 default repos, Enabled+AutoCorrect variant, -a/-A (specs, rails, mastodon, sinatra, variant), edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., numbered/it blocks, endless ranges) at TargetRubyVersion 2.7 and 3.4 |
 | Bundler/OrderedGems | true | safe | 15 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures (offenses, emacs output, errors, -a/-A corrected files) for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false, Include (Gemfile, gems.rb, *.gemfile, overridden), Preview without --only, leading/trailing/inline/indented comments, shebang+magic+encoding comments, =begin docs, blank lines, multi-line gem calls, heredoc first/later arguments, literal and &blk blocks, modifier if/unless, gems nested in calls/blocks/_1/it (TargetRubyVersion 2.6/3.4)/begin-rescue/def, dstr/xstr/%-literals/symbols/__FILE__, CRLF + ISO-8859-1, non-ASCII and invalid UTF-8 names (ArgumentError), no final newline |
 | Style/HashLikeCase | true |  | 13 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (src + default), MinBranchesCount 1/2/3/4/10/nil/false/0x2/1_0 and invalid values (0, -1, 2.0, true, '3': bridge, as upstream raises) on edge files + 2 repos, TargetRubyVersion 2.7/3.3/3.4 (Parser vs Prism translation: signed numerics `- 1`, `+3.0`, `- 2i`), str/dstr/sym/dsym conditions and bodies (multi-line, adjacent, heredocs, `__FILE__`, `?a`, `%s`, line continuations), composite and operator bodies (`!`/`not`, `==`/`<=>`/`*`, `&.`, literal blocks, `and`/`or`, ranges, regexp/xstr/dsym interpolation, splats, `**`, shorthand hash), empty/comment-only/`nil` else, numbered params/`it`/safe navigation, disable directives, CRLF, BOM, tabs, multibyte, `__END__`, Shift_JIS/ISO-8859-1/binary; no autocorrect upstream |
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | ported | zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine |
