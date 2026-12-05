@@ -14,11 +14,19 @@
 //!   line; an `enable-next` there counts as the `enable` of a pair.
 //! - An `enable` whose names expand to no cop (`enable Lint/Syntax`) passes
 //!   `closed_open_disables?` (`all?` of nothing).
+//!
+//! Upstream builds both replacements from `comment.text`, which comes from
+//! Parser's buffer: re-encoded to UTF-8 for a magic-comment encoding such as
+//! ISO-8859-1 or Shift_JIS, raw bytes for binary and UTF-8 sources. The
+//! comments are read the same way here ([`SourceFile::buffer_bytes`]), so
+//! the replacements match the unchanged source the corrector writes around
+//! them.
 
 use crate::config::{Config, CopConfig};
 use crate::cops::{ConfiguredCop, FileContext, NativeCop, util};
 use crate::directives::{self, CommentConfig, CopIndex, DirRef, DirectiveComment, Mode, POS_INF};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use regex::bytes::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -75,7 +83,7 @@ struct Run<'a> {
     /// `processed_source.file_path`
     path: String,
     cc: &'a CommentConfig,
-    src: &'a [u8],
+    source: &'a SourceFile,
     /// `processed_source.comment_index`: first line -> comment (last wins).
     comment_index: HashMap<i64, directives::Comment>,
     /// `statement_scope_after(line)` of each candidate directive's line.
@@ -101,7 +109,6 @@ impl ConfiguredCop for Cfg {
         if candidates.is_empty() {
             return vec![];
         }
-        let src = &file.source.raw[..];
         let lines = file.source.line_index();
         let mut comment_index = HashMap::new();
         for c in directives::comments(file.parse) {
@@ -117,7 +124,7 @@ impl ConfiguredCop for Cfg {
             cfg: self,
             path: file.path.to_string_lossy().into_owned(),
             cc,
-            src,
+            source: file.source,
             comment_index,
             scopes,
         };
@@ -163,14 +170,22 @@ impl Run<'_> {
         line < 1 || self.cc.comment_only_line0((line - 1) as usize)
     }
 
+    /// `comment.text`: the comment as Parser's buffer holds it.
+    fn comment_text(&self, c: directives::Comment) -> Vec<u8> {
+        let mut text = vec![];
+        self.source.buffer_bytes(c.begin, c.end, &mut text);
+        text
+    }
+
+    /// `DirectiveComment.new(comment)`, parsed from [`Self::comment_text`].
+    fn buffer_directive(&self, c: directives::Comment, line: i64) -> DirectiveComment {
+        DirectiveComment::new(Some(c), self.comment_text(c), line)
+    }
+
     /// `processed_source.comment_at_line(line)` as a `DirectiveComment`.
     fn directive_at_line(&self, line: i64) -> Option<DirectiveComment> {
         let c = *self.comment_index.get(&line)?;
-        Some(DirectiveComment::new(
-            Some(c),
-            c.text(self.src).to_vec(),
-            line,
-        ))
+        Some(self.buffer_directive(c, line))
     }
 
     /// The index of `d`'s comment among the config's directives.
@@ -197,8 +212,8 @@ impl Run<'_> {
     /// `corrector.replace(directive.comment, text.sub(re, with))`.
     fn sub_edit(&self, d: &DirectiveComment, re: &Regex, with: &[u8]) -> Edit {
         let c = d.comment.expect("a source directive");
-        let mut text = d.text.clone();
-        if let Some(m) = re.find(&d.text) {
+        let mut text = self.comment_text(c);
+        if let Some(m) = re.find(&text) {
             text.splice(m.start()..m.end(), with.iter().copied());
         }
         replace_edit(c, text)
@@ -207,7 +222,7 @@ impl Run<'_> {
     /// `remove_line`
     fn remove_line(&self, d: &DirectiveComment) -> Edit {
         let c = d.comment.expect("a source directive");
-        util::whole_lines_removal(self.src, c.begin, c.end)
+        util::whole_lines_removal(&self.source.raw, c.begin, c.end)
     }
 
     /// `wraps_single_statement?`
@@ -275,19 +290,31 @@ impl Run<'_> {
         }
         let pop = self.directive_at_line(pop_line)?;
         let mode = replacement_mode(d);
-        let mut text = match mode {
-            "disable-next" => format!("# rubocop:disable-next {}", signed(d, '-').join(", ")),
-            "enable-next" => format!("# rubocop:enable-next {}", signed(d, '+').join(", ")),
-            _ => format!("# rubocop:next {}", d.cops.as_deref().unwrap_or("")),
-        };
-        if let Some(reason) = d.reason() {
-            text.push_str(" -- ");
-            text.push_str(&reason);
-        }
-        let message = format!("Use `{mode}` instead of `push`/`pop` around a single statement.");
         let c = d.comment.expect("a source directive");
-        let edits = vec![replace_edit(c, text.into_bytes()), self.remove_line(&pop)];
+        let edits = vec![
+            replace_edit(c, self.push_replacement(c, d.line)),
+            self.remove_line(&pop),
+        ];
+        let message = format!("Use `{mode}` instead of `push`/`pop` around a single statement.");
         Some(self.offense(d, message, edits))
+    }
+
+    /// `push_replacement`, from the push parsed off [`Self::comment_text`].
+    /// The reason is spliced in as the buffer's bytes, which are not UTF-8
+    /// in a binary source.
+    fn push_replacement(&self, c: directives::Comment, line: i64) -> Vec<u8> {
+        let d = self.buffer_directive(c, line);
+        let mut text = match replacement_mode(&d) {
+            "disable-next" => format!("# rubocop:disable-next {}", signed(&d, '-').join(", ")),
+            "enable-next" => format!("# rubocop:enable-next {}", signed(&d, '+').join(", ")),
+            _ => format!("# rubocop:next {}", d.cops.as_deref().unwrap_or("")),
+        }
+        .into_bytes();
+        if let Some(reason) = reason_bytes(&d) {
+            text.extend_from_slice(b" -- ");
+            text.extend_from_slice(reason);
+        }
+        text
     }
 
     /// `balancing_pop_line`
@@ -381,6 +408,21 @@ fn signed(d: &DirectiveComment, op: char) -> Vec<String> {
         .find(|(o, _)| *o == op)
         .map(|(_, names)| names)
         .unwrap_or_default()
+}
+
+/// `directive.reason` as the bytes of `d.text` it was read from.
+/// [`DirectiveComment::reason`] decodes them lossily; the text after the
+/// directive is the reason with only ASCII (blanks and the `--` marker)
+/// around it, and ASCII decodes to itself, so the reason's place in that
+/// decoded tail gives its place in the bytes.
+fn reason_bytes(d: &DirectiveComment) -> Option<&[u8]> {
+    let reason = d.reason()?;
+    let (_, end) = d.range()?;
+    let tail = &d.text[end - d.comment?.begin..];
+    let decoded = String::from_utf8_lossy(tail);
+    let at = decoded.rfind(reason.as_str())?;
+    let after = decoded.len() - at - reason.len();
+    Some(&tail[at..tail.len() - after])
 }
 
 fn replace_edit(c: directives::Comment, replacement: Vec<u8>) -> Edit {
