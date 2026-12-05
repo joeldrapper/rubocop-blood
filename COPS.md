@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 27 | 0 | 189 | 178 | 394 |
+| true | 27 | 0 | 188 | 179 | 394 |
 | pending | 27 | 0 | 65 | 71 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -284,7 +284,7 @@ Default-enabled first, then by cost.
 | Layout/MultilineMethodDefinitionBraceLayout | true | safe | 263 | 0.05% | verified | 0 diffs incl. -a/-A corrections: spec corpus (11 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 2 repos (up to 429 offenses), edge cases (all param kinds, defs, endless, nested lambdas/defs, heredocs, comments, CRLF, BOM, tabs, multibyte) |
 | Style/FrozenStringLiteralComment | true | unsafe | 253 | 0.05% | bridge |  |
 | Lint/DuplicateRequire | true | unsafe | 250 | 0.05% | bridge |  |
-| Style/Encoding | true | safe | 250 | 0.05% | ported | line-based; private port of MagicComment (Emacs/Vim/simple); zero diffs on spec, src and default corpora and adversarial inputs, autocorrect a/A identical |
+| Style/Encoding | true | safe | 250 | 0.05% | verified | line-based; private port of MagicComment (Emacs/Vim/simple); 0 diffs: spec corpus, src+default repos, ISO-8859-1/Shift_JIS/binary LF+CRLF fixtures (-A byte-identical), difftest -a/-A repos and -A specs; no options |
 | Lint/AssignmentInCondition | true | unsafe | 244 | 0.05% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowSafeAssignment: false 
             on default repos, adversarial edge files (2.7 and 3.4, both option values); 
             autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop specs |
