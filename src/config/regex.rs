@@ -55,14 +55,73 @@ pub fn high_byte_escape(rest: &str) -> Option<(u8, usize)> {
             let v = u8::from_str_radix(&rest[..3], 8).ok()?;
             Some((v, 3))
         }
-        b'M' if b.get(1) == Some(&b'-') => match b.get(2..) {
-            Some([b'\\', b'C', b'-', c, ..]) if c.is_ascii() => Some((0x80 | (c & 0x9f), 6)),
-            Some([b'\\', b'c', c, ..]) if c.is_ascii() => Some((0x80 | (c & 0x9f), 5)),
-            Some([c, ..]) if c.is_ascii() && *c != b'\\' => Some((0x80 | c, 3)),
-            _ => Some((0x80, 2)),
+        // A meta escape is always high; one with an operand left undecoded
+        // still makes the regexp binary.
+        b'M' if b.get(1) == Some(&b'-') => match meta_operand(&b[2..]) {
+            Some((v, n)) => Some((0x80 | v, 2 + n)),
+            None => Some((0x80, 2)),
         },
+        b'C' if b.get(1) == Some(&b'-') => meta_operand(&b[2..])
+            .map(|(v, n)| (control(v), 2 + n))
+            .filter(|(v, _)| *v >= 0x80),
+        b'c' => meta_operand(&b[1..])
+            .map(|(v, n)| (control(v), 1 + n))
+            .filter(|(v, _)| *v >= 0x80),
         _ => None,
     }
+}
+
+/// The byte that `\M-` or `\C-` applies to (the text after the `-`, or
+/// after `\c`) and its length: a plain character, a control or meta escape,
+/// or a one-character escape such as `\n` or `\\`.
+fn meta_operand(b: &[u8]) -> Option<(u8, usize)> {
+    match b {
+        [b'\\', b'M', b'-', rest @ ..] => meta_operand(rest).map(|(v, n)| (0x80 | v, 3 + n)),
+        [b'\\', b'C', b'-', rest @ ..] => meta_operand(rest).map(|(v, n)| (control(v), 3 + n)),
+        [b'\\', b'c', rest @ ..] => meta_operand(rest).map(|(v, n)| (control(v), 2 + n)),
+        [b'\\', c, ..] if c.is_ascii() => {
+            let v = match c {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'f' => 0x0c,
+                b'v' => 0x0b,
+                b'a' => 0x07,
+                b'e' => 0x1b,
+                b'b' => 0x08,
+                b'x' => {
+                    let n = b[2..]
+                        .iter()
+                        .take(2)
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .count();
+                    let v = u8::from_str_radix(std::str::from_utf8(&b[2..2 + n]).ok()?, 16).ok()?;
+                    return Some((v, 2 + n));
+                }
+                b'0'..=b'7' => {
+                    let n = b[1..]
+                        .iter()
+                        .take(3)
+                        .take_while(|c| (b'0'..=b'7').contains(c))
+                        .count();
+                    let v = u16::from_str_radix(std::str::from_utf8(&b[1..1 + n]).ok()?, 8).ok()?;
+                    return Some((v as u8, 1 + n));
+                }
+                // A Unicode operand is left undecoded.
+                b'u' | b'8' | b'9' => return None,
+                c => *c,
+            };
+            Some((v, 2))
+        }
+        [c, ..] if c.is_ascii() => Some((*c, 1)),
+        _ => None,
+    }
+}
+
+/// `\C-x` in a regexp: the low five bits and the meta bit (`\C-?` is 0x1F
+/// here, unlike in a string literal).
+fn control(v: u8) -> u8 {
+    v & 0x9f
 }
 
 /// A binary (`/n`, ASCII-8BIT) regexp's source with each escaped byte above
@@ -457,6 +516,30 @@ mod tests {
         ] {
             assert!(!icase_doubt(src, opts), "{src}");
         }
+    }
+
+    #[test]
+    fn decodes_high_byte_escapes_like_onigmo() {
+        // The byte each matches in Ruby 3.3.6 (`Regexp.new(s, 32)`).
+        for (escape, byte) in [
+            ("M-\\n", 0x8a),
+            ("M-a", 0xe1),
+            ("M-\\C-a", 0x81),
+            ("M-\\ca", 0x81),
+            ("C-\\M-a", 0x81),
+            ("c\\M-a", 0x81),
+            ("M-\\\\", 0xdc),
+            ("M-\\x41", 0xc1),
+            ("M-\\101", 0xc1),
+            ("M-\\C-?", 0x9f),
+            ("xE9", 0xe9),
+            ("351", 0xe9),
+        ] {
+            let (v, n) = high_byte_escape(escape).unwrap();
+            assert_eq!((v, n), (byte, escape.len()), "{escape}");
+        }
+        assert_eq!(high_byte_escape("x41"), None);
+        assert_eq!(high_byte_escape("C-a"), None);
     }
 
     #[test]

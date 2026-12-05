@@ -630,6 +630,12 @@ mod tests {
         assert!(!ci("\\xDF").is_match("ss.rb"));
         assert!(!ci("[\\x80-\\xFF]").is_match("ss"));
         assert!(ci("[\\x80-\\xFF]|A").is_match("a"));
+        // A meta escape's operand is decoded whole: `[\M-\n-\M-\r]` is
+        // 0x8A-0x8D, not a range from `\n`.
+        let re = |s: &str| Regexp::new(s.into(), both);
+        assert!(!re("[\\M-\\n-\\M-\\r]").is_match("foo.rb"));
+        assert!(!re("[\\C-\\M-a-\\M-\\x41]").is_match("foo.rb"));
+        assert!(re("\\M-\\C-a|b").is_match("b"));
     }
 
     #[test]
