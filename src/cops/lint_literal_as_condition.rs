@@ -550,6 +550,15 @@ impl<'pr> Visit<'pr> for EndsOnLine<'_> {
     }
 }
 
+/// Ruby's `String#sub` with a string pattern: the first occurrence of
+/// `pat` replaced, byte for byte.
+fn sub(s: &[u8], pat: &[u8], with: &[u8]) -> Vec<u8> {
+    match s.windows(pat.len()).position(|w| w == pat) {
+        Some(i) => [&s[..i], with, &s[i + pat.len()..]].concat(),
+        None => s.to_vec(),
+    }
+}
+
 struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     fold: bool,
@@ -565,6 +574,20 @@ struct Walker<'a, 'f, 'pr> {
 impl<'pr> Walker<'_, '_, 'pr> {
     fn text(&self, (b, e): (usize, usize)) -> String {
         self.file.source.text(b, e).into_owned()
+    }
+
+    /// The range's bytes as Parser's buffer holds them (`node.source` in a
+    /// correction).
+    fn bytes(&self, r: (usize, usize)) -> Vec<u8> {
+        self.wrap("", r, "")
+    }
+
+    /// `"#{prefix}#{source}#{suffix}"` with the source's buffer bytes.
+    fn wrap(&self, prefix: &str, (b, e): (usize, usize), suffix: &str) -> Vec<u8> {
+        let mut out = prefix.as_bytes().to_vec();
+        self.file.source.buffer_bytes(b, e, &mut out);
+        out.extend_from_slice(suffix.as_bytes());
+        out
     }
 
     fn is_dstr(&self, n: &Node<'_>) -> bool {
@@ -665,7 +688,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         target: Key<'pr>,
         extra: Option<Key<'pr>>,
         (b, e): (usize, usize),
-        text: String,
+        text: Vec<u8>,
     ) -> Option<Vec<Edit>> {
         if self.stack.iter().any(|a| self.ignored.contains(&key(a)))
             || extra.is_some_and(|k| self.ignored.contains(&k))
@@ -676,7 +699,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         Some(vec![Edit {
             begin: b,
             end: e,
-            replacement: text.into_bytes(),
+            replacement: text,
             replacement_json: None,
         }])
     }
@@ -697,7 +720,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             if void_value(&rhs) {
                 return None;
             }
-            let t = w.text(range(&rhs));
+            let t = w.bytes(range(&rhs));
             w.replace(k, None, r, t)
         });
     }
@@ -747,19 +770,21 @@ impl<'pr> Walker<'_, '_, 'pr> {
         }
         let new = if elsif && result {
             let r = self.range_with_comments(if_branch.as_ref().unwrap(), &cond);
-            format!("else\n  {}", self.text(r))
+            self.wrap("else\n  ", r, "")
         } else if elsif {
-            format!("else\n  {}", self.text(else_branch.unwrap().0))
+            self.wrap("else\n  ", else_branch.unwrap().0, "")
         } else if let (Some(b), true) = (&if_branch, result) {
-            self.text(range(&b.as_node()))
+            self.bytes(range(&b.as_node()))
         } else if let Some((r, true)) = else_branch {
-            format!("{}\nend", self.text(r).replacen("elsif", "if", 1))
+            let mut t = sub(&self.bytes(r), b"elsif", b"if");
+            t.extend_from_slice(b"\nend");
+            t
         } else if has_else || ternary {
-            else_branch.map_or(String::new(), |(r, _)| self.text(r))
+            else_branch.map_or(Vec::new(), |(r, _)| self.bytes(r))
         } else if self.removable(node) {
-            String::new()
+            Vec::new()
         } else {
-            "nil".to_string()
+            b"nil".to_vec()
         };
         let k = key(node);
         let r = parser_range(node);
@@ -787,10 +812,10 @@ impl<'pr> Walker<'_, '_, 'pr> {
             let ck = key(&cond);
             self.add(cr, |w| {
                 if post {
-                    let t = w.text(r).replacen(&w.text(cr), keep, 1);
+                    let t = sub(&w.bytes(r), &w.bytes(cr), keep.as_bytes());
                     w.replace(k, None, r, t)
                 } else {
-                    w.replace(ck, Some(k), cr, keep.to_string())
+                    w.replace(ck, Some(k), cr, keep.as_bytes().to_vec())
                 }
             });
         } else if post {
@@ -805,15 +830,15 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 if o.found {
                     return None;
                 }
-                let t: Vec<String> = kwbegin_child_ranges(&b)
+                let t: Vec<Vec<u8>> = kwbegin_child_ranges(&b)
                     .into_iter()
-                    .map(|x| w.text(x))
+                    .map(|x| w.bytes(x))
                     .collect();
-                w.replace(k, None, r, t.join("\n"))
+                w.replace(k, None, r, t.join(&b'\n'))
             });
         } else {
             let t = if self.removable(node) { "" } else { "nil" };
-            self.add(cr, |w| w.replace(k, None, r, t.to_string()));
+            self.add(cr, |w| w.replace(k, None, r, t.as_bytes().to_vec()));
         }
     }
 
