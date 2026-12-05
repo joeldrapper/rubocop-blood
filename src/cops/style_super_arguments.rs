@@ -43,9 +43,9 @@ const MSG_INLINE_BLOCK: &str = "Call `super` without arguments and parentheses w
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SuperArguments),
-    notes: "zero diffs: spec corpus and real-world corpus (`--only`)",
+    notes: "0 diffs incl. -a/-A corrections (pending cop, run with --only; no options): spec corpus (g01-g03), 5 repos src/default, rubocop spec suite, edge cases at TargetRubyVersion 2.7 and 3.4 (anonymous `*`/`**`/`&`/`...` and leading-arg `...`, shorthand hashes, literal/numblock/itblock blocks on super, super in blocks/lambdas/define_method/instance_exec, nested super blocks, block-arg reassignment via ||=/+=/for/rescue/patterns, mlhs params, endless defs, heredoc args, CRLF, Latin-1, Shift_JIS, binary)",
 };
 
 pub struct SuperArguments;
