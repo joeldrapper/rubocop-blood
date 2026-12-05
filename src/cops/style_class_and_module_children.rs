@@ -14,6 +14,7 @@
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, column, line0, offense};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{Location, Node, Visit};
 use std::cell::OnceCell;
 
@@ -112,6 +113,10 @@ impl super::NativeCop for ClassAndModuleChildren {
                 width: layout_width,
             },
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -265,17 +270,21 @@ fn const_eq(a: &Node<'_>, b: &Node<'_>) -> bool {
     }
 }
 
-/// `const_name`: `nil` (an empty interpolation) for a non-constant.
-fn const_name(node: &Node<'_>, out: &mut Vec<u8>) {
+/// `const_name`: `nil` (an empty interpolation) for a non-constant. The
+/// names are Parser's buffer bytes (Prism's names keep the source
+/// encoding's raw bytes).
+fn const_name(src: &SourceFile, node: &Node<'_>, out: &mut Vec<u8>) {
     if let Some(c) = node.as_constant_read_node() {
-        out.extend_from_slice(c.name().as_slice());
+        let (b, e) = range(&c.location());
+        src.buffer_bytes(b, e, out);
     } else if let Some(p) = node.as_constant_path_node() {
         if let Some(parent) = p.parent() {
-            const_name(&parent, out);
+            const_name(src, &parent, out);
             out.extend_from_slice(b"::");
         }
-        if let Some(n) = p.name() {
-            out.extend_from_slice(n.as_slice());
+        if p.name().is_some() {
+            let (b, e) = range(&p.name_loc());
+            src.buffer_bytes(b, e, out);
         }
     }
 }
@@ -683,9 +692,9 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         }
         replacement.extend_from_slice(inner.type_name().as_bytes());
         replacement.push(b' ');
-        const_name(&def.identifier(), &mut replacement);
+        const_name(self.file.source, &def.identifier(), &mut replacement);
         replacement.extend_from_slice(b"::");
-        const_name(&inner.identifier(), &mut replacement);
+        const_name(self.file.source, &inner.identifier(), &mut replacement);
         edits.push(edit(
             (
                 def.keyword().start() as usize,
@@ -716,13 +725,18 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         // `inline_end_range`: indexes `processed_source.raw_source` (CRLF
         // kept) with a buffer position (CRLF as LF), as upstream does.
         let begin = if self.src.windows(2).any(|w| w == b"\r\n") {
-            let chars: Vec<char> = String::from_utf8_lossy(self.src).chars().collect();
+            let starts = raw_char_starts(src, self.src);
             let mut pos = src.line_index().char_offset(eb);
-            let at = |p: usize| p.checked_sub(1).and_then(|i| chars.get(i)).copied();
-            while at(pos) == Some(' ') {
+            // An ASCII byte is always a character of its own.
+            let at = |p: usize| {
+                p.checked_sub(1)
+                    .and_then(|i| starts.get(i))
+                    .map(|&b| self.src[b])
+            };
+            while at(pos) == Some(b' ') {
                 pos -= 1;
             }
-            if at(pos) == Some(';') {
+            if at(pos) == Some(b';') {
                 pos -= 1;
             }
             super::util::byte_at_char(src, pos)
@@ -804,7 +818,10 @@ impl<'a, 'pr> Checker<'a, 'pr> {
                             && (e <= ie || line == inner_last_line)))
             })
             .map(|&(b, e, _, _)| {
-                let mut text = src.text(b, e).into_owned().into_bytes();
+                // `Comment#text`: Parser's buffer bytes (transcoded, CRLF
+                // as LF), never a lossy UTF-8 decoding.
+                let mut text = Vec::new();
+                src.buffer_bytes(b, e, &mut text);
                 while text.last() == Some(&b'\r') {
                     text.pop();
                 }
@@ -853,6 +870,32 @@ fn edit((begin, end): (usize, usize), replacement: Vec<u8>) -> Edit {
         replacement,
         replacement_json: None,
     }
+}
+
+/// Where each character of `processed_source.raw_source` starts. Parser's
+/// `Buffer.reencode_string` force-encodes that very string to the
+/// magic-comment encoding, so its characters are the source encoding's
+/// (one per byte for binary and single-byte encodings), CRs included. For
+/// UTF-8, Ruby counts each byte of an invalid sequence as a character of
+/// its own (a lossy decoding would merge an incomplete one into one
+/// U+FFFD).
+fn raw_char_starts(src: &SourceFile, bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    if src.encoding().name == "UTF-8" {
+        for chunk in bytes.utf8_chunks() {
+            starts.extend(chunk.valid().char_indices().map(|(j, _)| i + j));
+            i += chunk.valid().len();
+            starts.extend(i..i + chunk.invalid().len());
+            i += chunk.invalid().len();
+        }
+    } else {
+        while i < bytes.len() {
+            starts.push(i);
+            i += src.char_len_at(bytes, i);
+        }
+    }
+    starts
 }
 
 fn utf8_len(b: u8) -> usize {

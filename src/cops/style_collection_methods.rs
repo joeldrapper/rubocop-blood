@@ -108,6 +108,12 @@ impl super::NativeCop for CollectionMethods {
                     if !identifier(key) || matches!(key.as_str(), "lambda" | "super" | "call") {
                         return Err(format!("unsupported PreferredMethods key {key}"));
                     }
+                    // Under -A on a binary-encoded file, upstream's rewriter
+                    // raises Encoding::CompatibilityError on a non-ASCII
+                    // replacement; the bridge reproduces that.
+                    if !v.is_ascii() {
+                        return Err(format!("non-ASCII PreferredMethods value {v}"));
+                    }
                     preferred.insert(key.clone(), v.clone());
                 }
                 v => {
@@ -132,12 +138,17 @@ impl super::NativeCop for CollectionMethods {
             accepting_symbol,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker {
             cop: self,
+            file,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -145,15 +156,19 @@ impl super::ConfiguredCop for Configured {
     }
 }
 
-struct Checker<'c> {
+struct Checker<'c, 'f, 'a> {
     cop: &'c Configured,
+    file: &'f super::FileContext<'a>,
     offenses: Vec<Offense>,
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_, '_> {
     /// `on_block` and `on_send` together: both check the same call.
     fn on_call(&mut self, node: &CallNode<'_>) {
-        let name = String::from_utf8_lossy(node.name().as_slice());
+        // `method_name` as Parser's buffer has it (transcoded from the
+        // magic-comment encoding), for the `PreferredMethods` lookup and the
+        // message. The correction is the configured name only.
+        let name = self.file.source.decode_bytes(node.name().as_slice());
         let Some(prefer) = self.cop.preferred.get(name.as_ref()) else {
             return;
         };
@@ -194,7 +209,7 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         self.on_call(node);
         ruby_prism::visit_call_node(self, node);
