@@ -3,8 +3,9 @@
 //! serialize alike exactly when the Parser nodes upstream builds for them
 //! are equal.
 //!
-//! Parser shapes reproduced: a call with a literal block is a `block` (kept
-//! opaque), `&blk` is a Parser argument, parentheses are `begin`, a
+//! Parser shapes reproduced: a call with a literal block (or a `->`
+//! lambda, as `(send nil :lambda)`) is a `block`/`numblock`, opaque for
+//! `it` parameters, `rescue` bodies and destructuring with a splat, `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
@@ -248,23 +249,27 @@ impl ParserEq<'_> {
             }
             bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
         } else if let Some(n) = node.as_call_node() {
-            if literal_block(&n).is_some() {
-                open(out, b"block?");
-                bytes(out, node.location().as_slice());
-            } else {
-                open(
-                    out,
-                    if n.is_safe_navigation() {
-                        b"csend"
-                    } else {
-                        b"send"
-                    },
-                );
-                self.opt(out, n.receiver());
-                bytes(out, n.name().as_slice());
-                for a in parser_args(n.arguments(), n.block()) {
-                    self.opt(out, Some(a));
+            if let Some(blk) = literal_block(&n) {
+                let mut head = vec![];
+                self.call(&n, &mut head);
+                head.push(b')');
+                if !self.block(head, blk.parameters(), blk.body(), out) {
+                    open(out, b"block?");
+                    bytes(out, node.location().as_slice());
                 }
+            } else {
+                self.call(&n, out);
+            }
+        } else if let Some(n) = node.as_lambda_node() {
+            // RuboCop's builder: `->` is `(send nil :lambda)`.
+            if !self.block(
+                b"(send nil 6:lambda)".to_vec(),
+                n.parameters(),
+                n.body(),
+                out,
+            ) {
+                open(out, b"lambda?");
+                bytes(out, node.location().as_slice());
             }
         } else if let Some(n) = node.as_block_argument_node() {
             open(out, b"block_pass");
@@ -333,6 +338,192 @@ impl ParserEq<'_> {
             bytes(out, node.location().as_slice());
         }
         out.push(b')');
+    }
+
+    /// Parser's `block`/`numblock` for a literal block or lambda, opened by
+    /// the serialized `head` (its call). False, writing nothing, for shapes
+    /// kept opaque: `it` parameters (`itblock` only under parser_prism),
+    /// `rescue`/`ensure` bodies, parameter kinds not reproduced.
+    fn block(
+        &self,
+        head: Vec<u8>,
+        params: Option<Node<'_>>,
+        body: Option<Node<'_>>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let mut buf = vec![];
+        let tag: &[u8] = match &params {
+            Some(p) if p.as_numbered_parameters_node().is_some() => b"numblock",
+            _ => b"block",
+        };
+        open(&mut buf, tag);
+        buf.push(b' ');
+        buf.extend_from_slice(&head);
+        match &params {
+            None => buf.extend_from_slice(b" (args)"),
+            Some(p) => {
+                if let Some(n) = p.as_numbered_parameters_node() {
+                    buf.extend_from_slice(format!(" {}", n.maximum()).as_bytes());
+                } else if let Some(bp) = p.as_block_parameters_node() {
+                    buf.extend_from_slice(b" (args");
+                    if let Some(ps) = bp.parameters()
+                        && !self.params(&ps, &mut buf)
+                    {
+                        return false;
+                    }
+                    for l in &bp.locals() {
+                        let Some(l) = l.as_block_local_variable_node() else {
+                            return false;
+                        };
+                        buf.extend_from_slice(b" (shadowarg");
+                        bytes(&mut buf, l.name().as_slice());
+                        buf.push(b')');
+                    }
+                    buf.push(b')');
+                } else {
+                    return false;
+                }
+            }
+        }
+        match body {
+            None => buf.extend_from_slice(b" nil"),
+            Some(b) => {
+                let Some(st) = b.as_statements_node() else {
+                    return false;
+                };
+                let body: Vec<_> = st.body().iter().collect();
+                if body.len() == 1 {
+                    self.opt(&mut buf, body.into_iter().next());
+                } else {
+                    buf.extend_from_slice(b" (begin");
+                    for c in body {
+                        self.opt(&mut buf, Some(c));
+                    }
+                    buf.push(b')');
+                }
+            }
+        }
+        buf.push(b')');
+        out.extend_from_slice(&buf);
+        true
+    }
+
+    /// Parser `args` children of a parameter list (no `procarg0`: RuboCop's
+    /// builder does not emit it). False for a kind not reproduced.
+    fn params(&self, p: &ruby_prism::ParametersNode<'_>, out: &mut Vec<u8>) -> bool {
+        for r in &p.requireds() {
+            if !self.required_param(&r, out) {
+                return false;
+            }
+        }
+        for o in &p.optionals() {
+            let Some(o) = o.as_optional_parameter_node() else {
+                return false;
+            };
+            out.extend_from_slice(b" (optarg");
+            bytes(out, o.name().as_slice());
+            self.opt(out, Some(o.value()));
+            out.push(b')');
+        }
+        match p.rest() {
+            None => {}
+            // `|x,|`: no Parser node.
+            Some(r) if r.as_implicit_rest_node().is_some() => {}
+            Some(r) => {
+                let Some(r) = r.as_rest_parameter_node() else {
+                    return false;
+                };
+                out.extend_from_slice(b" (restarg");
+                if let Some(n) = r.name() {
+                    bytes(out, n.as_slice());
+                }
+                out.push(b')');
+            }
+        }
+        for r in &p.posts() {
+            if !self.required_param(&r, out) {
+                return false;
+            }
+        }
+        for k in &p.keywords() {
+            if let Some(k) = k.as_required_keyword_parameter_node() {
+                out.extend_from_slice(b" (kwarg");
+                bytes(out, k.name().as_slice());
+                out.push(b')');
+            } else if let Some(k) = k.as_optional_keyword_parameter_node() {
+                out.extend_from_slice(b" (kwoptarg");
+                bytes(out, k.name().as_slice());
+                self.opt(out, Some(k.value()));
+                out.push(b')');
+            } else {
+                return false;
+            }
+        }
+        if let Some(k) = p.keyword_rest() {
+            if let Some(k) = k.as_keyword_rest_parameter_node() {
+                out.extend_from_slice(b" (kwrestarg");
+                if let Some(n) = k.name() {
+                    bytes(out, n.as_slice());
+                }
+                out.push(b')');
+            } else if k.as_no_keywords_parameter_node().is_some() {
+                out.extend_from_slice(b" (kwnilarg)");
+            } else {
+                return false;
+            }
+        }
+        if let Some(b) = p.block() {
+            let Some(b) = b.as_block_parameter_node() else {
+                return false;
+            };
+            out.extend_from_slice(b" (blockarg");
+            if let Some(n) = b.name() {
+                bytes(out, n.as_slice());
+            }
+            out.push(b')');
+        }
+        true
+    }
+
+    /// `(arg :x)`, or `(mlhs ...)` for a destructuring parameter.
+    fn required_param(&self, r: &Node<'_>, out: &mut Vec<u8>) -> bool {
+        if let Some(r) = r.as_required_parameter_node() {
+            out.extend_from_slice(b" (arg");
+            bytes(out, r.name().as_slice());
+            out.push(b')');
+            true
+        } else if let Some(m) = r.as_multi_target_node() {
+            if m.rest().is_some() || m.rights().iter().next().is_some() {
+                return false;
+            }
+            out.extend_from_slice(b" (mlhs");
+            for l in &m.lefts() {
+                if !self.required_param(&l, out) {
+                    return false;
+                }
+            }
+            out.push(b')');
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A call's `send`/`csend` children, without the closing parenthesis.
+    fn call(&self, n: &ruby_prism::CallNode<'_>, out: &mut Vec<u8>) {
+        open(
+            out,
+            if n.is_safe_navigation() {
+                b"csend"
+            } else {
+                b"send"
+            },
+        );
+        self.opt(out, n.receiver());
+        bytes(out, n.name().as_slice());
+        for a in parser_args(n.arguments(), n.block()) {
+            self.opt(out, Some(a));
+        }
     }
 
     /// A numeric literal, negated if `neg`.
