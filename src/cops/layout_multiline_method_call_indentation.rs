@@ -56,7 +56,7 @@ pub struct Settings {
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&MultilineMethodCallIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles, Ruby 2.7 and 3.4) and all 10 corpus variants (4,310 offenses); native -a/-A: 0 diffs on all 10 variants and the spec corpus (2.7, 3.4)",
 };
 
 pub struct MultilineMethodCallIndentation;
@@ -64,6 +64,10 @@ pub struct MultilineMethodCallIndentation;
 impl super::NativeCop for MultilineMethodCallIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
