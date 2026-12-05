@@ -765,11 +765,13 @@ impl<'a, 'pr> Finder<'a, 'pr> {
             return self.node_parent(pi - 1, None);
         }
         if let Some(r) = p.as_rescue_node() {
-            if r.statements().is_some_and(|s| same(&s.as_node(), child)) {
+            // The body and the `=> target` (`lvasgn`, `casgn`, `send :x=`,
+            // ...) are children of the `resbody` itself, so parentheses in
+            // the target (`rescue => (foo)::Err`) match `^^resbody`.
+            if r.statements().is_some_and(|s| same(&s.as_node(), child))
+                || r.reference().is_some_and(|x| same(&x, child))
+            {
                 return self.resolve(Up::Resbody(pi));
-            }
-            if r.reference().is_some_and(|x| same(&x, child)) {
-                return Some(PNode::new(PK::Other, 2, Up::Resbody(pi)));
             }
             return Some(PNode::new(PK::Array, r.exceptions().len(), Up::Resbody(pi)));
         }
