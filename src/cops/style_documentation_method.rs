@@ -1678,12 +1678,28 @@ fn run(
     source: Option<&crate::source::SourceFile>,
 ) -> Vec<Offense> {
     let tree = Builder::build(root, cop.settings.whitequark);
+    // `Comment#text` comes from Parser's buffer: transcoded to UTF-8, so a
+    // non-ASCII annotation keyword matches in a non-UTF-8 file.
+    let texts: Vec<std::borrow::Cow<'_, [u8]>> = comments
+        .iter()
+        .map(|c| {
+            let raw = c.text(src);
+            match source {
+                Some(f) if !raw.is_ascii() => match f.decode_bytes(raw) {
+                    std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(raw),
+                    std::borrow::Cow::Owned(t) => std::borrow::Cow::Owned(t.into_bytes()),
+                },
+                _ => std::borrow::Cow::Borrowed(raw),
+            }
+        })
+        .collect();
     let infos: Vec<CommentInfo<'_>> = comments
         .iter()
-        .map(|c| CommentInfo {
+        .zip(&texts)
+        .map(|(c, text)| CommentInfo {
             end: c.end,
             line: lines.line_of(c.begin),
-            text: c.text(src),
+            text,
         })
         .collect();
     let assoc = associate(&tree, &infos, lines);
