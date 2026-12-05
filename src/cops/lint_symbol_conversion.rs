@@ -49,6 +49,7 @@ use super::style_string_literals::{ValueEncoding, line_chunks};
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{
     AliasMethodNode, ArrayNode, AssocNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
     CallOrWriteNode, HashNode, HashPatternNode, KeywordHashNode, Location, Node, NodeList,
@@ -287,7 +288,23 @@ impl Checker<'_, '_> {
 
     // ---- offenses ---------------------------------------------------------
 
-    fn add(&mut self, begin: usize, end: usize, message: String, correction: Vec<u8>) {
+    /// Text for the message, and its state: a binary source's bytes (unless
+    /// a `\u` escape made the value UTF-8) as upstream's `format` quotes
+    /// them.
+    fn shown(&self, bytes: &[u8], forced_utf8: bool) -> (String, Option<State>) {
+        if matches!(self.enc, ValueEncoding::Binary) && !forced_utf8 && !bytes.is_ascii() {
+            return (crate::rstring::spell(bytes), Some(State::FORMATTED_BINARY));
+        }
+        (String::from_utf8_lossy(bytes).into_owned(), None)
+    }
+
+    fn add(
+        &mut self,
+        begin: usize,
+        end: usize,
+        (message, message_state): (String, Option<State>),
+        correction: Vec<u8>,
+    ) {
         if !self.seen.insert((begin, end)) {
             return;
         }
@@ -297,22 +314,30 @@ impl Checker<'_, '_> {
             replacement: correction,
             replacement_json: None,
         };
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            begin,
-            end,
-            Some(vec![edit]),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Warning,
+                message,
+                begin,
+                end,
+                Some(vec![edit]),
+            )
+            .with_message_state(message_state),
+        );
     }
 
-    fn register(&mut self, begin: usize, end: usize, correction: Vec<u8>, shown: &[u8]) {
-        let message = format!(
-            "Unnecessary symbol conversion; use `{}` instead.",
-            String::from_utf8_lossy(shown)
-        );
-        self.add(begin, end, message, correction);
+    fn register(
+        &mut self,
+        begin: usize,
+        end: usize,
+        correction: Vec<u8>,
+        shown: &[u8],
+        forced_utf8: bool,
+    ) {
+        let (shown, state) = self.shown(shown, forced_utf8);
+        let message = format!("Unnecessary symbol conversion; use `{shown}` instead.");
+        self.add(begin, end, (message, state), correction);
     }
 
     // ---- on_send ------------------------------------------------------------
@@ -379,13 +404,14 @@ impl Checker<'_, '_> {
         let Some(receiver) = receiver else {
             return;
         };
+        let mut forced = false;
         let correction = match self.receiver(&receiver) {
             None => return,
             Some(Receiver::Value(value)) => {
                 if !self.to_sym_ok(&value, begin) {
                     return;
                 }
-                let forced = receiver
+                forced = receiver
                     .as_string_node()
                     .is_some_and(|s| s.is_forced_utf8_encoding())
                     || receiver
@@ -413,7 +439,7 @@ impl Checker<'_, '_> {
                 s
             }
         };
-        self.register(begin, end, correction.clone(), &correction);
+        self.register(begin, end, correction.clone(), &correction, forced);
     }
 
     // ---- on_sym ---------------------------------------------------------------
@@ -465,7 +491,13 @@ impl Checker<'_, '_> {
                 first_child: true,
                 colon,
             } => self.correct_hash_key(s, colon),
-            _ => self.register(b, e, inspected.clone(), &inspected),
+            _ => self.register(
+                b,
+                e,
+                inspected.clone(),
+                &inspected,
+                s.is_forced_utf8_encoding(),
+            ),
         }
     }
 
@@ -487,7 +519,7 @@ impl Checker<'_, '_> {
         if colon {
             shown.push(b':');
         }
-        self.register(b, e, correction, &shown);
+        self.register(b, e, correction, &shown, s.is_forced_utf8_encoding());
     }
 
     // ---- on_hash --------------------------------------------------------------
@@ -523,11 +555,9 @@ impl Checker<'_, '_> {
                 if self.properly_quoted(&source, &correction) {
                     continue;
                 }
-                let message = format!(
-                    "{MSG_CONSISTENCY_PREFIX}{}:` instead.",
-                    String::from_utf8_lossy(&correction)
-                );
-                self.add(b, e, message, correction);
+                let (shown, state) = self.shown(&correction, key.is_forced_utf8_encoding());
+                let message = format!("{MSG_CONSISTENCY_PREFIX}{shown}:` instead.");
+                self.add(b, e, (message, state), correction);
             }
         } else {
             for (key, pair) in &keys {
@@ -916,7 +946,7 @@ fn special_global_name(rest: &[u8]) -> bool {
 /// literal runs of `src` decoded from the source encoding, escape output
 /// bytes (taken from Prism's `unescaped`) kept as they are. `None` when the
 /// escapes can't be lined up with `unescaped`.
-fn segment_value(
+pub(crate) fn segment_value(
     source: &crate::source::SourceFile,
     src: &[u8],
     unescaped: &[u8],

@@ -18,6 +18,11 @@
 //!   `"else\n#{indentation(node)}#{expression}"` (`Alignment#indentation`:
 //!   the keyword's character column plus the configured indentation width),
 //!   and the message gets that text after a newline.
+//! * The condition is a comparison whatever the parser engine: Parser's
+//!   `- 1` numeric literal vs Prism's call only changes the operand, never
+//!   the `send`, so TargetRubyVersion 3.4 behaves the same.
+//! * The replacement copies the condition through `SourceFile::buffer_bytes`
+//!   (UTF-8, CRLF-normalised), as Parser's `node.condition.source` reads.
 
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
@@ -30,10 +35,13 @@ const COMPARISON_OPERATORS: &[&[u8]] = &[b"==", b"===", b"!=", b"<=", b">=", b">
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantConditional),
-    notes: "zero diffs: spec corpus, real-world corpus (default and own config), \
-            IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses)",
+    notes: "zero diffs: spec corpus (8 offenses), real-world corpus own and default config, \
+            IndentationWidth / Layout/IndentationWidth Width variants and TargetRubyVersion 3.4 \
+            (edge fixtures incl. elsif, unless, ternary, csend, block-pass), ISO-8859-1 and \
+            Shift_JIS LF/CRLF -A byte-identical, autocorrect -a/-A on rails/mastodon/discourse \
+            and rubocop spec suite (53 offenses, 53 corrected)",
 };
 
 pub struct RedundantConditional;
@@ -155,21 +163,25 @@ impl Checker<'_, '_> {
     ) {
         let src = self.file.source;
         let loc = cond.location();
-        let condition = src.text(loc.start() as usize, loc.end() as usize);
-        let expression = if inverted {
-            format!("!({condition})")
-        } else {
-            condition.into_owned()
-        };
-        let (replacement, msg) = match elsif_keyword {
+        let (cb, ce) = (loc.start() as usize, loc.end() as usize);
+        // `node.condition.source`: the message takes the decoded text; the
+        // replacement takes the buffer's bytes (UTF-8, LF) via `buffer_bytes`.
+        let condition = src.text(cb, ce);
+        let (open, close) = if inverted { ("!(", ")") } else { ("", "") };
+        let expression = format!("{open}{condition}{close}");
+        let mut replacement = Vec::new();
+        let msg = match elsif_keyword {
             Some(kw) => {
                 let col = super::util::column(src, kw);
-                let r = format!("else\n{}{expression}", " ".repeat(col + self.width));
-                let m = format!("\n{r}");
-                (r, m)
+                let prefix = format!("else\n{}", " ".repeat(col + self.width));
+                replacement.extend_from_slice(prefix.as_bytes());
+                format!("\n{prefix}{expression}")
             }
-            None => (expression.clone(), expression),
+            None => expression,
         };
+        replacement.extend_from_slice(open.as_bytes());
+        src.buffer_bytes(cb, ce, &mut replacement);
+        replacement.extend_from_slice(close.as_bytes());
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -180,7 +192,7 @@ impl Checker<'_, '_> {
             edits: vec![Edit {
                 begin,
                 end,
-                replacement: replacement.into_bytes(),
+                replacement,
                 replacement_json: None,
             }],
             ..Default::default()

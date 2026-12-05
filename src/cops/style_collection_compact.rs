@@ -25,8 +25,8 @@ pub const COP_NAME: &str = "Style/CollectionCompact";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&CollectionCompact),
-    status: super::Status::Ported,
-    notes: "`AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (43 offenses; -a/-A on a 9-dir mini corpus), AllowedReceivers variants (plain, dotted, const-qualified, ivar, self., non-array/nil to the bridge), TargetRubyVersion 2.3/2.5/2.6/2.7/3.0/3.1/3.3/3.4, Safe/SafeAutoCorrect, edge cases (&., numblock/itblock, block-arg shapes, to_enum/lazy, grep_v(::NilClass), heredocs, CRLF, ISO-8859-1, Shift_JIS); upstream's NoMethodError on a bare `grep_v(nil)` and an argument-less block reproduced as cop errors",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

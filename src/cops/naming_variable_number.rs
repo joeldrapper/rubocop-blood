@@ -41,9 +41,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Naming/VariableNumber";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&VariableNumber),
-    notes: "0 diffs: spec corpus g01-g10 (53 offenses), 10 corpus variants (7629), stress on 5 default repos: snake_case, non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers/AllowedPatterns/IgnoredPatterns, Ruby 2.7 and 3.4 (3.8k-20k each); class emitter and its NoMethodError reproduced",
+    notes: "0 diffs (2026-12-05): spec corpus g01-g10 (53), default/* and src/* (7629), repo difftest, spec-suite difftest (94); stress: normalcase/snake_case/non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers, AllowedPatterns, Ruby 2.7 and 3.4 on rails/rubocop-rspec/mastodon and edge cases (quoted/multiline symbols, setters/operators, ivars/cvars/gvars, pattern captures, numbered params, CRLF, non-ASCII); class emitter and its NoMethodError reproduced; Preview disables it; no autocorrect upstream",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

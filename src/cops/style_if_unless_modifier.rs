@@ -14,13 +14,18 @@
 //!   parentheses, `#{}` (which are the `begin` themselves) and a plain
 //!   `begin ... end` (`kwbegin` holds the statements). See [`Walker::parent`].
 //! * A `case`/`in` guard is an `IfNode` in Prism but an `if_guard` in Parser.
-//! * Line lengths are in characters, tabs widened as `LineLengthHelp` does;
+//! * Line lengths are in characters (bytes for a binary source, whose
+//!   lines are byte strings), tabs widened as `LineLengthHelp` does;
 //!   `Layout/LineLength`'s exemptions (directives disabling it, allowed
 //!   patterns, cop directives, URIs) apply to existing modifier lines.
 //!   Whether `Layout/LineLength` is disabled at a line is read from the
 //!   file's `CommentConfig` directly (`processed_source.comment_config`, so
 //!   directives count even under `--ignore-disable-comments`, and a cop
 //!   disabled in the config, `pending` included, is disabled everywhere).
+//!   Allowed patterns run natively only when plainly ASCII
+//!   ([`plain_ascii_pattern`]): anything that could give the regexp a fixed
+//!   or non-ASCII encoding (which changes how it matches a binary line, or
+//!   makes `match?` raise) bridges.
 //! * The corrector block calls `ignore_node`, and only runs when the
 //!   offense's lines are not disabled for this cop (`enabled_lines?`, true
 //!   everywhere under `--ignore-disable-comments`), so nested corrections
@@ -28,6 +33,7 @@
 //! * Replacements are the source as Parser's buffer holds it: re-encoded to
 //!   UTF-8 (raw bytes for a binary source), CRLF as LF.
 
+use crate::cops::style_while_until_modifier::statement_modifier;
 use crate::directives::{Comment, CommentConfig, before_comment};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -47,9 +53,21 @@ const MSG_USE_NORMAL: &str = "Modifier form of `%s` makes the line too long.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfUnlessModifier),
-    notes: "zero diffs: spec corpus (all 19 config groups) and real-world corpus",
+    notes: "zero diffs: spec corpus (all 19 config groups) and real-world corpus. Verified: \
+            0 diffs on copdiff (spec + 5 repos src/default), difftest specs, repos and -a/-A; \
+            edge fixtures (CRLF, binary/Latin-1/Shift_JIS, multibyte, tabs, heredocs, \
+            comments, directives, URIs, csend/numblock/itblock, odd parents) under Ruby 2.7, \
+            3.3 and 3.4 with every Layout/LineLength option (Max, disabled/pending, AllowURI, \
+            URISchemes, AllowCopDirectives, AllowedPatterns), IndentationStyle/Width and \
+            SpaceInsideParens styles. Fixed in verification: binary sources measured in bytes, \
+            each high byte a distinct stand-in (U+40000 + byte, unassigned) in no character \
+            class, as in Ruby's binary match. AllowedPatterns run natively only when plainly \
+            ASCII; one with a non-ASCII character, \\p, \\u, \\o, \\x or octal escape of 0x80+, \
+            \\M-, \\C-, \\c or \\N, a /n regexp, or one the shared regex compiler rejects \
+            bridges (upstream's encoding behaviour, CompatibilityError included, is not \
+            emulated).",
 };
 
 pub struct IfUnlessModifier;
@@ -60,6 +78,7 @@ pub struct Settings {
     pub max: Option<i64>,
     /// `Layout/IndentationStyle` `IndentationWidth` (or the fallbacks).
     pub tab_width: i64,
+    /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
     pub allowed_patterns: Vec<onig::Regex>,
     pub allow_cop_directives: bool,
     /// The URI regexp when `AllowURI` is set.
@@ -121,11 +140,40 @@ impl super::NativeCop for IfUnlessModifier {
             Some(Value::Array(items)) => {
                 for item in items.iter() {
                     let re = match item {
-                        Value::Str(s) => crate::config::regex::compile(s, 0),
-                        Value::Regexp(r) => crate::config::regex::compile(&r.source, r.options),
+                        Value::Str(src) => {
+                            if !plain_ascii_pattern(src) {
+                                return Err(format!("AllowedPatterns {src:?} not plain ASCII"));
+                            }
+                            crate::config::regex::compile(src, 0)
+                        }
+                        Value::Regexp(r) => {
+                            use crate::config::value::Regexp;
+                            // Only the `i`, `x` and `m` flags are modelled
+                            // (plus the fixed encoding the loader derives):
+                            // an `n` regexp is ASCII-8BIT and matches bytewise,
+                            // so it bridges.
+                            let modelled = Regexp::IGNORECASE
+                                | Regexp::EXTENDED
+                                | Regexp::MULTILINE
+                                | Regexp::FIXEDENCODING;
+                            if r.options & !modelled != 0 {
+                                return Err(format!(
+                                    "AllowedPatterns regexp options {} (/n) not modelled",
+                                    r.options
+                                ));
+                            }
+                            if !plain_ascii_pattern(&r.source) {
+                                return Err(format!(
+                                    "AllowedPatterns /{}/ not plain ASCII",
+                                    r.source
+                                ));
+                            }
+                            crate::config::regex::compile(&r.source, r.options)
+                        }
                         v => return Err(format!("AllowedPatterns entry {}", v.inspect())),
                     };
-                    allowed_patterns.push(re.map_err(|e| format!("AllowedPatterns: {e}"))?);
+                    let re = re.map_err(|e| format!("AllowedPatterns: {e}"))?;
+                    allowed_patterns.push(re);
                 }
             }
             Some(v) => return Err(format!("AllowedPatterns {}", v.inspect())),
@@ -595,6 +643,29 @@ impl<'pr> Walker<'_, 'pr> {
 
     fn text(&self, r: (usize, usize)) -> Cow<'_, str> {
         self.src.text(r.0, r.1)
+    }
+
+    /// Line `line0` as upstream measures it: [`SourceFile::line_text`],
+    /// except that a binary (ASCII-8BIT) source's lines are byte strings,
+    /// so each non-ASCII byte is one character (`'\u{80}'`, which no ASCII
+    /// pattern matches), as in `Layout/LineLength`.
+    fn measured_line(&self, line0: usize) -> Cow<'_, str> {
+        if self.src.encoding().is_binary() {
+            Cow::Owned(bytes_as_chars(&self.src.line_bytes(line0)))
+        } else {
+            self.src.line_text(line0)
+        }
+    }
+
+    /// [`Self::text`], measured as [`Self::measured_line`] measures.
+    fn measured_text(&self, r: (usize, usize)) -> Cow<'_, str> {
+        if self.src.encoding().is_binary() {
+            let mut bytes = vec![];
+            self.src.buffer_bytes(r.0, r.1, &mut bytes);
+            Cow::Owned(bytes_as_chars(&bytes))
+        } else {
+            self.text(r)
+        }
     }
 
     fn comment_at(&self, line0: usize) -> Option<Comment> {
@@ -1104,7 +1175,7 @@ impl<'pr> Walker<'_, 'pr> {
     fn code_after(&self, node: &IfLike<'pr>) -> Option<String> {
         let (_, e) = node.end_loc()?;
         let (line0, col) = (self.line(e), self.col(e));
-        let rest: String = self.src.line_text(line0).chars().skip(col).collect();
+        let rest: String = self.measured_line(line0).chars().skip(col).collect();
         (!rest.is_empty()).then_some(rest)
     }
 
@@ -1260,9 +1331,9 @@ impl<'pr> Walker<'_, 'pr> {
         let parens = self.parenthesize(k);
         let (kb, _) = node.keyword_loc().expect("keyword");
         let (line0, col) = (self.line(kb), self.col(kb));
-        let mut line: String = self.src.line_text(line0).chars().take(col).collect();
+        let mut line: String = self.measured_line(line0).chars().take(col).collect();
         let form = self.to_modifier_form(k, node, body, cond, parens, &|b, e| {
-            self.text((b, e)).as_bytes().to_vec()
+            self.measured_text((b, e)).as_bytes().to_vec()
         });
         line.push_str(&String::from_utf8_lossy(&form));
         if let Some(after) = self.code_after(node) {
@@ -1311,7 +1382,7 @@ impl<'pr> Walker<'_, 'pr> {
         let br = range(body);
         if let Some(c) = body.as_call_node()
             && !c.block().is_some_and(|b| b.as_block_node().is_some())
-            && unparenthesized_call_with_omitted_value(&c)
+            && statement_modifier::unparenthesized_call_with_omitted_value(&c)
         {
             let end = if c.name().as_slice() == b"call" && c.message_loc().is_none() {
                 c.call_operator_loc().map_or(br.1, |l| l.end() as usize)
@@ -1355,10 +1426,11 @@ impl<'pr> Walker<'_, 'pr> {
         if line0 != self.line(r.1) {
             return false;
         }
-        let line = self.src.line_text(line0);
+        let line = self.measured_line(line0);
         !self.acceptable_line_length(&line, line0) && !self.another_statement_on_same_line(k)
     }
 
+    /// `acceptable_line_length?`.
     fn acceptable_line_length(&self, line: &str, line0: usize) -> bool {
         let Some(max) = self.cfg.max else {
             return true;
@@ -1374,6 +1446,8 @@ impl<'pr> Walker<'_, 'pr> {
         {
             return true;
         }
+        // `matches_allowed_pattern?`. The patterns are plain ASCII, so they
+        // match a binary line too (its high bytes as stand-ins).
         if self
             .cfg
             .allowed_patterns
@@ -1570,10 +1644,90 @@ impl<'pr> Walker<'_, 'pr> {
         let Some(max) = self.cfg.max else {
             return false;
         };
-        let source_length = self.src.line_text(self.line(nr.0)).chars().count() as i64;
-        let comment_length = self.text((c.begin, c.end)).chars().count() as i64;
+        let source_length = self.measured_line(self.line(nr.0)).chars().count() as i64;
+        let comment_length = self.measured_text((c.begin, c.end)).chars().count() as i64;
         source_length - comment_length <= max && max <= source_length
     }
+}
+
+/// Whether an `AllowedPatterns` source is plainly ASCII, so that Ruby
+/// builds a US-ASCII regexp that matches UTF-8 and binary lines alike
+/// without raising. Conservatively false for anything that could give it a
+/// fixed or non-ASCII encoding, or that the matcher may treat differently:
+/// a non-ASCII character, `\p`/`\P`, `\u`, `\x` of 0x80 or more, `\o{..}`,
+/// an octal escape of `\200` or more, `\M-`, `\C-`, `\c` and `\N`. Escapes
+/// are found even inside regexp comments (bridging is always safe).
+fn plain_ascii_pattern(source: &str) -> bool {
+    if !source.is_ascii() {
+        return false;
+    }
+    let b = source.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let Some(&c) = b.get(i + 1) else {
+            break;
+        };
+        match c {
+            b'p' | b'P' | b'u' | b'o' | b'M' | b'C' | b'c' | b'N' => return false,
+            b'x' => {
+                let digits = b[i + 2..]
+                    .iter()
+                    .take(2)
+                    .take_while(|d| d.is_ascii_hexdigit())
+                    .count();
+                if b.get(i + 2) == Some(&b'{')
+                    || (digits > 0
+                        && std::str::from_utf8(&b[i + 2..i + 2 + digits])
+                            .ok()
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .is_some_and(|v| v >= 0x80))
+                {
+                    return false;
+                }
+            }
+            b'0'..=b'7' => {
+                let digits = b[i + 1..]
+                    .iter()
+                    .take(3)
+                    .take_while(|d| (b'0'..=b'7').contains(d))
+                    .count();
+                let v = std::str::from_utf8(&b[i + 1..i + 1 + digits])
+                    .ok()
+                    .and_then(|o| u32::from_str_radix(o, 8).ok())
+                    .unwrap_or(0);
+                if v >= 0o200 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+    true
+}
+
+/// A binary source's bytes as text to measure and match: one character
+/// per byte. A non-ASCII byte `b` becomes U+40000 + `b`, an unassigned code
+/// point of its own: like a high byte in Ruby's binary matching it is in no
+/// character class (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, `\h`, ...)
+/// and has no case folding, but matches `.`, negated classes and `\W`/`\S`;
+/// distinct bytes stay distinct for backreferences. (U+0080 would be a
+/// control character.)
+fn bytes_as_chars(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                char::from_u32(0x40000 + b as u32).expect("plane 4 code point")
+            }
+        })
+        .collect()
 }
 
 fn edit(begin: usize, end: usize, replacement: Vec<u8>) -> Edit {
@@ -1652,31 +1806,6 @@ fn first_of_parens<'pr>(p: &ruby_prism::ParenthesesNode<'pr>) -> Option<Node<'pr
         Some(s) => s.body().iter().next(),
         None => Some(b),
     }
-}
-
-fn unparenthesized_call_with_omitted_value(c: &ruby_prism::CallNode<'_>) -> bool {
-    if c.name().as_slice() == b"[]=" || c.closing_loc().is_some_and(|l| l.as_slice() == b")") {
-        return false;
-    }
-    if c.block().is_some() {
-        // A block-pass is the last argument.
-        return false;
-    }
-    let Some(last) = c.arguments().and_then(|a| a.arguments().iter().last()) else {
-        return false;
-    };
-    let elements = if let Some(h) = last.as_keyword_hash_node() {
-        h.elements()
-    } else if let Some(h) = last.as_hash_node() {
-        h.elements()
-    } else {
-        return false;
-    };
-    elements
-        .iter()
-        .last()
-        .and_then(|p| p.as_assoc_node())
-        .is_some_and(|p| p.location().as_slice().ends_with(b":"))
 }
 
 /// `wrapped_value`.
@@ -2020,5 +2149,122 @@ mod tests {
             edits_of(raw),
             vec![(19, 41, b"puts \"caf\xe9\" if a".to_vec())]
         );
+    }
+
+    #[test]
+    fn binary_lines_are_measured_in_bytes() {
+        let e = "\u{e9}".repeat(38);
+        // 92 bytes, 54 characters: too long only as a byte string.
+        let modifier = format!("foo(\"{e}\") if cond_x\n");
+        let file = |s: &str, binary: bool| {
+            let mut raw = if binary {
+                b"# encoding: binary\n".to_vec()
+            } else {
+                vec![]
+            };
+            raw.extend_from_slice(s.as_bytes());
+            raw
+        };
+        let offs = |raw: Vec<u8>| {
+            let f = SourceFile::from_bytes(PathBuf::from("t.rb"), raw.clone());
+            check(
+                &f,
+                &ruby_prism::parse(&raw),
+                &settings(Some(80)),
+                None,
+                false,
+            )
+            .len()
+        };
+        assert_eq!(offs(file(&modifier, true)), 1);
+        assert_eq!(offs(file(&modifier, false)), 0);
+        let normal = format!("if cond_x\n  foo(\"{}\")\nend\n", "\u{e9}".repeat(34));
+        assert_eq!(offs(file(&normal, true)), 0);
+        assert_eq!(offs(file(&normal, false)), 1);
+    }
+
+    #[test]
+    fn plain_ascii_patterns() {
+        for s in [
+            "a",
+            "^\\s*# .*https?:\\/\\/.+",
+            "\\x41",
+            "\\x7f",
+            "\\177",
+            "\\1",
+            "\\\\p{L}",
+            "\\\\u00e9",
+            "[[:alpha:]]",
+            "\\h\\w\\s\\d\\X\\R",
+            "(?x)a # b",
+        ] {
+            assert!(plain_ascii_pattern(s), "{s}");
+        }
+        for s in [
+            "\u{e9}",
+            "\\p{L}",
+            "\\P{L}",
+            "\\u00e9",
+            "\\u0041",
+            "\\xC3\\xA9",
+            "\\x{e9}",
+            "\\303\\251",
+            "\\200",
+            "\\o{351}",
+            "\\M-a",
+            "\\C-a",
+            "\\ca",
+            "\\N",
+            "(?#\\p{L})x",
+        ] {
+            assert!(!plain_ascii_pattern(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn binary_high_bytes_match_no_class() {
+        let all: Vec<u8> = (0x80..=0xff).collect();
+        let t = bytes_as_chars(&all);
+        for re in [
+            "[[:cntrl:]]",
+            "[[:print:]]",
+            "[[:graph:]]",
+            "[[:alpha:]]",
+            "[[:alnum:]]",
+            "[[:punct:]]",
+            "[[:space:]]",
+            "[[:blank:]]",
+            "[[:upper:]]",
+            "[[:lower:]]",
+            "[[:xdigit:]]",
+            "[[:word:]]",
+            "(?i)[[:upper:]]",
+            "(?i)[[:lower:]]",
+            "(?i)[a-z]",
+            "(?u)\\w",
+            "(?u)\\d",
+            "(?u)\\s",
+            "\\s",
+            "\\h",
+            "\\R",
+            "(.)\\1",
+            "(?i)(.)\\1",
+        ] {
+            let re = crate::config::regex::compile(re, 0).unwrap();
+            assert!(re.find(&t).is_none(), "{re:?}");
+        }
+        for re in [
+            "^..$",
+            "^\\W\\W$",
+            "^\\S\\S$",
+            "^[^a]{2}$",
+            "^[[:^cntrl:]]{2}$",
+            "^\\H\\H$",
+            "^\\X\\X$",
+            "^[^\\x00-\\x7f]{2}$",
+        ] {
+            let re = crate::config::regex::compile(re, 0).unwrap();
+            assert!(re.find(&bytes_as_chars(b"\xe9\xff")).is_some(), "{re:?}");
+        }
     }
 }

@@ -13,9 +13,9 @@ use crate::config::{Config, CopConfig};
 pub const COP_NAME: &str = "Style/HashTransformValues";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashTransformValues),
-    notes: "shares `hash_transform_method` with Style/HashTransformKeys; 0 diffs (offenses + edits): spec corpus, corpus default/ and src/ runs, scratch configs (Ruby 2.4/2.6/2.7/3.4, Safe/SafeAutoCorrect, AutoCorrect: false)",
+    notes: "shares `hash_transform_method` with Style/HashTransformKeys; verified 0 diffs (offenses + edits): spec corpus g01-g04 (Ruby 2.3/2.4/2.5/2.6), full corpus own + default config, `--only` run, copdiff variants (Safe: true, SafeAutoCorrect: false, AutoCorrect: false/contextual, Ruby 2.5), `-a`/`-A` on repos and spec corpus, adversarial files (CRLF, Latin-1, binary, UTF-8, comments/heredocs/disable directives in blocks, `&.`, numblock/itblock, destructuring, nested offenses) at Ruby 2.3-2.7 (Parser), 3.3/3.4 (Prism) and no TargetRubyVersion",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

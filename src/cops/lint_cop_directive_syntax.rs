@@ -18,9 +18,9 @@
 //!   itself is not reported).
 //! - `DidYouMean::Levenshtein` and `NameSimilarity` are assumed available.
 //!
-//! Not reproduced: Ruby's `\b` after the mode is Unicode-aware (a mode
-//! followed by a non-ASCII letter is no mode), `src/directives` and this
-//! cop treat non-ASCII bytes as non-word.
+//! Ruby's `\b` after the mode is Unicode-aware (a mode followed by a
+//! non-ASCII letter is no mode): `directive_regex` and `NEAR_MISS_RE` use
+//! `(?u:\b)` for it. `\s`, `\w` and `split(' ')` stay ASCII, as in Ruby.
 
 use crate::config::{Config, CopConfig};
 use crate::cops::{ConfiguredCop, FileContext, NativeCop, util};
@@ -35,10 +35,14 @@ use std::sync::LazyLock;
 pub const COP_NAME: &str = "Lint/CopDirectiveSyntax";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CopDirectiveSyntax),
-    notes: "0 diffs: spec corpus, corpus (own/default config). An ambiguous cop name \
-            (upstream raises) ends the investigation silently",
+    notes: "0 diffs: spec corpus, corpus (own/default config), no options; autocorrect \
+            (-a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus); edge cases \
+            (odd spacing, missing modes/names, push/pop/next args, multiple directives, \
+            near-miss keywords, unknown/misqualified names, EOL -next, CRLF/lone CR, \
+            NUL/control bytes, non-ASCII). An ambiguous cop name (upstream raises) ends \
+            the investigation silently",
 };
 
 const COMMON_MSG: &str = "Malformed directive comment detected.";

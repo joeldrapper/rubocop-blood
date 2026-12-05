@@ -33,6 +33,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
 
 use super::util::{ParserEq, parser_args, whole_lines_removal};
@@ -41,9 +42,9 @@ pub const COP_NAME: &str = "Style/EachWithObject";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EachWithObject),
-    notes: "0 diffs on the spec corpus and the real-world corpus (offenses and -a/-A corrections)",
+    notes: "No config options. 0 diffs (offenses and -a/-A) on the spec corpus, 5 repos src+default, difftest -a/-A, and an edge dir (block param shapes, numblock/itblock, comments, heredocs, CRLF, disable comments, Latin-1 params and literals) at TargetRubyVersion 2.7 and 3.4; swapped params are copied in buffer form (UTF-8, LF).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -80,11 +81,14 @@ impl super::ConfiguredCop for Cfg {
         use std::os::unix::ffi::OsStrExt;
         let whitequark = file.config.parser_engine() == "parser_whitequark";
         let mut c = Checker {
+            file: file.source,
             src: &file.source.raw,
             eq: ParserEq {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: false,
             },
@@ -97,6 +101,7 @@ impl super::ConfiguredCop for Cfg {
 }
 
 struct Checker<'a> {
+    file: &'a SourceFile,
     src: &'a [u8],
     eq: ParserEq<'a>,
     numblock: bool,
@@ -138,11 +143,9 @@ fn param(node: &Node<'_>) -> Option<Param> {
         n.name()
     } else if let Some(n) = node.as_block_parameter_node() {
         n.name()
-    } else if let Some(n) = node.as_block_local_variable_node() {
-        Some(n.name())
     } else {
-        // `mlhs`, `**nil`.
-        None
+        // `mlhs` and `**nil` have no name.
+        node.as_block_local_variable_node().map(|n| n.name())
     };
     Some(Param {
         begin: l.start() as usize,
@@ -315,12 +318,11 @@ impl Checker<'_> {
         let mut c = Corrector::new(self.src.len());
         c.replace(selector.0, selector.1, b"each_with_object".to_vec())
             .ok()?;
-        c.swap(
-            self.src,
+        self.swap(
+            &mut c,
             (params[0].begin, params[0].end),
             (params[1].begin, params[1].end),
-        )
-        .ok()?;
+        )?;
         let l = ret.location();
         let (b, e) = (l.start() as usize, l.end() as usize);
         if self.occupies_whole_line(b, e) {
@@ -330,6 +332,27 @@ impl Checker<'_> {
             c.remove(b, e).ok()?;
         }
         Some(c)
+    }
+
+    /// `Corrector#swap`, with each range's text as the buffer holds it
+    /// (UTF-8, LF), not the raw bytes of a non-UTF-8 or CRLF file.
+    fn swap(&self, c: &mut Corrector, r1: (usize, usize), r2: (usize, usize)) -> Option<()> {
+        let text = |r: (usize, usize)| {
+            let mut out = vec![];
+            self.file.buffer_bytes(r.0, r.1, &mut out);
+            out
+        };
+        let (t1, t2) = (text(r1), text(r2));
+        if r1.1 == r2.0 {
+            c.insert_before(r1.0, r1.1, t2).ok()?;
+            c.remove(r2.0, r2.1).ok()
+        } else if r2.1 == r1.0 {
+            c.insert_before(r2.0, r2.1, t1).ok()?;
+            c.remove(r1.0, r1.1).ok()
+        } else {
+            c.replace(r1.0, r1.1, t2).ok()?;
+            c.replace(r2.0, r2.1, t1).ok()
+        }
     }
 
     /// `whole_line_expression(node).source.strip == node.source`.
@@ -544,18 +567,20 @@ impl<'pr> Visit<'pr> for NumberedReads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::SourceFile;
 
     fn run(src: &str, numblock: bool) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let mut c = Checker {
+            file: &file,
             src: &file.raw,
             eq: ParserEq {
                 src: &file.raw,
                 file_path: Some(b"t.rb"),
                 fold_signed_numeric: true,
+                legacy_static_regexp: false,
+                it_blocks: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
             },

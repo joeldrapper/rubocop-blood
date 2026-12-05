@@ -45,9 +45,9 @@ pub const COP_NAME: &str = "Layout/SpaceAroundKeyword";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SpaceAroundKeyword),
-    notes: "0 diffs incl. edits: spec corpus (g01-g06, 69 offenses), extra edge cases (2.7/3.3/3.4 prism, no_space braces, CRLF, BOM, Shift_JIS) and all 10 corpus variants (258 offenses)",
+    notes: "Verified, 0 diffs: spec corpus (69), corpus own config (515), corpus src under SpaceBeforeBlockBraces no_space / no_space+disabled / Prism 3.4 / Prism 3.4+no_space (258 each), adversarial at default (2.7), 2.7/3.0/3.3/3.4 Prism (CRLF, BOM, UTF-8, binary, Shift_JIS, heredocs, directives, &., _1/it, not, super/yield, operator ancestors); -a/-A identical on all of those plus discourse (257 corrections). No own options; nothing goes to the bridge.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

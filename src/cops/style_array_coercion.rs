@@ -25,9 +25,9 @@ pub const COP_NAME: &str = "Style/ArrayCoercion";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArrayCoercion),
-    notes: "zero diffs: spec corpus, real-world corpus (`--only`), adversarial -a/-A",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default (63 offenses), rubocop spec suite, no options beyond Enabled/Safe; edge cases (`&.`, `::Array`, block/block-pass, ternary, elsif, empty else, unless/else, pattern guards, `%w[]`, `[*]`, heredoc operands, numblock/itblock, CRLF, Latin-1, Shift_JIS, Ruby 2.7/3.4, --only and config-enabled)",
 };
 
 pub struct ArrayCoercion;

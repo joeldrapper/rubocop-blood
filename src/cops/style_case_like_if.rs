@@ -57,8 +57,8 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/CaseLikeIf";
 pub const COP: super::Cop = super::Cop {
     native: Some(&CaseLikeIf),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 10 real-world runs, MinBranchesCount 1/2/4/5 on default repos, edge cases (Ruby 2.7, 3.4, 3.3 parser_whitequark), difftest -a/-A on rails/mastodon/discourse; spec-corpus -A difftest and cargo test not yet run",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 real-world runs, MinBranchesCount 1/2/4/5 on default repos, edge cases (Ruby 2.7, 3.4, 3.3 parser_whitequark), difftest -a/-A on rails/mastodon/discourse; difftest -A on the rubocop specs; ISO-8859-1 fixture",
 };
 
 const MSG: &str = "Convert `if-elsif` to `case-when`.";
@@ -88,6 +88,10 @@ impl super::NativeCop for CaseLikeIf {
             min,
             engine: parser_eq::Engine::from_config(config),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

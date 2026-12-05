@@ -27,9 +27,9 @@ pub const COP_NAME: &str = "Lint/DuplicateRescueException";
 const MSG: &str = "Duplicate `rescue` exception detected.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicateRescueException),
-    notes: "0 diffs: spec corpus, corpus (own/default config); Parser exception equality via util::ParserEq",
+    notes: "0 diffs: spec corpus (6), corpus own/default config (0 offenses), adversarial edges at Ruby 3.4 (Prism) and 2.7 (Parser: splats, ::Const, calls, def/defs/block/lambda/class/module/sclass bodies, nested begin, rescue modifier, `=> e`, heredocs, literals) (187); no options, no autocorrect; Parser exception equality via util::ParserEq",
 };
 
 pub struct DuplicateRescueException;
@@ -60,6 +60,8 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
+                legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: whitequark,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
