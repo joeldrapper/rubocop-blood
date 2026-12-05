@@ -210,7 +210,7 @@ impl super::NativeCop for RedundantSelf {
         let target = config.target_ruby_version();
         Ok(Box::new(Config {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

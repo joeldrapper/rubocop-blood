@@ -102,7 +102,7 @@ impl super::NativeCop for DuplicatedGroup {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             embedded_back_ref_gvar: ruby < 3.3,
         }))
     }

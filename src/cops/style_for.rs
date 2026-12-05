@@ -107,8 +107,7 @@ impl super::NativeCop for For {
             style,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             ruby27: v >= 2.7,
-            // The Parser gem builds no `itblock` at any target.
-            ruby34: v >= 3.4 && config.parser_engine() != "parser_whitequark",
+            ruby34: config.it_block(),
         }))
     }
 

@@ -551,6 +551,25 @@ mod tests {
         assert!(!same("a.b\n", "a&.b\n"));
     }
 
+    /// parser_whitequark at 3.4 (`Parser::for_config`: Prism's 3.3 syntax):
+    /// `it` is a method call in any block, so dropping `it()`'s
+    /// parentheses keeps the tree.
+    #[test]
+    fn signatures_under_whitequark_34() {
+        let wq = Parser {
+            version: ruby_prism::Version::CRuby3_3,
+            whitequark: true,
+            target: 3.4,
+        };
+        let sig = |s: &str| signature(s.as_bytes(), wq, false, false);
+        for (a, b) in [
+            ("0.times { |_n|\n  it()\n}\n", "0.times { |_n|\n  it\n}\n"),
+            ("0.times { ||\n  it()\n}\n", "0.times { ||\n  it\n}\n"),
+        ] {
+            assert!(sig(a).is_some() && sig(a) == sig(b), "{a:?}");
+        }
+    }
+
     /// (candidate starts, raising call starts) for `src`.
     fn candidates(src: &str) -> (Vec<usize>, Vec<usize>) {
         let result = ruby_prism::parse(src.as_bytes());

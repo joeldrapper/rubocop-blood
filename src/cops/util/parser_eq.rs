@@ -65,10 +65,12 @@ pub struct ParserEq<'a> {
     pub transcoded: bool,
 }
 
-/// Whether upstream builds `itblock`s for `config`: `parser_prism` (Prism's
-/// translation) with target Ruby 3.4 or later.
+/// Whether upstream builds `itblock`s for `config`: [`Config::it_block`]
+/// (a Prism engine with target Ruby 3.4 or later).
+///
+/// [`Config::it_block`]: crate::config::Config::it_block
 pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
-    config.parser_engine() != "parser_whitequark" && config.target_ruby_version() >= 3.4
+    config.it_block()
 }
 
 /// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see

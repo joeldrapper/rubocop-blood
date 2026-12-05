@@ -146,7 +146,7 @@ impl super::NativeCop for Void {
             nonmutating: cop_config
                 .get("CheckForMethodsWithNoSideEffects")
                 .is_some_and(Value::truthy),
-            ruby34: config.target_ruby_version() >= 3.4 && config.parser_engine() == "parser_prism",
+            ruby34: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

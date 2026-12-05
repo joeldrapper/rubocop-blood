@@ -50,6 +50,9 @@ pub enum Style {
 
 pub struct Cfg {
     pub style: Style,
+    /// `Config#it_block`: `it` blocks are `itblock`s (parser_whitequark's
+    /// `Ruby34` makes them plain blocks without arguments).
+    pub itblock: bool,
 }
 
 /// This cop's entry ([`super::Cop`]).
@@ -70,7 +73,7 @@ impl super::NativeCop for ItBlockParameter {
     fn configure(
         &self,
         cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         use crate::config::Value;
         let style = match cop_config.get("EnforcedStyle") {
@@ -93,7 +96,10 @@ impl super::NativeCop for ItBlockParameter {
             "disallow" => Style::Disallow,
             _ => return Err(format!("unsupported EnforcedStyle {style}")),
         };
-        Ok(Box::new(Cfg { style }))
+        Ok(Box::new(Cfg {
+            style,
+            itblock: config.it_block(),
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -103,12 +109,17 @@ impl super::NativeCop for ItBlockParameter {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self.style)
+        check(
+            &file.source.raw,
+            &file.parse.node(),
+            self.style,
+            self.itblock,
+        )
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], root: &Node<'_>, style: Style) -> Vec<Offense> {
+pub fn check(src: &[u8], root: &Node<'_>, style: Style, itblock: bool) -> Vec<Offense> {
     let mut defs = Definitions {
         scopes: vec![],
         out: vec![],
@@ -123,6 +134,7 @@ pub fn check(src: &[u8], root: &Node<'_>, style: Style) -> Vec<Offense> {
     let mut checker = Checker {
         src,
         style,
+        itblock,
         it_defs,
         scopes: vec![],
         blocks: vec![],
@@ -276,6 +288,7 @@ struct BlockFrame {
 struct Checker<'a> {
     src: &'a [u8],
     style: Style,
+    itblock: bool,
     /// `it_variable_definitions`: (nearest scope, begin, end).
     it_defs: Vec<(Option<usize>, usize, usize)>,
     scopes: Vec<Scope>,
@@ -339,7 +352,9 @@ impl Checker<'_> {
                 let max = p.as_numbered_parameters_node().unwrap().maximum();
                 self.on_numblock(block, max)
             }
-            Some(p) if p.as_it_parameters_node().is_some() => self.on_itblock(block),
+            Some(p) if p.as_it_parameters_node().is_some() && self.itblock => {
+                self.on_itblock(block)
+            }
             _ => self.on_block(block),
         }
     }
@@ -768,11 +783,24 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(usize, usize, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(src.as_bytes(), &result.node(), style);
+        let mut offs = check(src.as_bytes(), &result.node(), style, true);
         crate::offense::sort(&mut offs);
         offs.iter()
             .map(|o| (o.begin, o.end, src[o.begin..o.end].to_string()))
             .collect()
+    }
+
+    /// parser_whitequark's `Ruby34` has no `itblock`: `it` blocks are
+    /// plain blocks without arguments, which no style reports.
+    #[test]
+    fn it_blocks_under_whitequark() {
+        let src = "block do\n  it\nend\nblock { foo(it) }\n";
+        let result = ruby_prism::parse(src.as_bytes());
+        for style in [Style::AllowSingleLine, Style::Disallow, Style::Always] {
+            assert!(check(src.as_bytes(), &result.node(), style, false).is_empty());
+        }
+        assert_eq!(run(src, Style::AllowSingleLine).len(), 1);
+        assert_eq!(run(src, Style::Disallow).len(), 1);
     }
 
     #[test]

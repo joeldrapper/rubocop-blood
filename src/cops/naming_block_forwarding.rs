@@ -65,6 +65,8 @@ pub struct Cfg {
     forwarding_name: Vec<u8>,
     /// `target_ruby_version <= 3.3` (`invalidates_syntax?`).
     block_bug: bool,
+    /// `Config#it_block`: `it` in a parameterless block is an lvar.
+    it_lvar: bool,
 }
 
 impl super::NativeCop for BlockForwarding {
@@ -93,6 +95,7 @@ impl super::NativeCop for BlockForwarding {
             anonymous,
             forwarding_name,
             block_bug: config.target_ruby_version() <= 3.3,
+            it_lvar: config.it_block(),
         }))
     }
 
@@ -281,18 +284,14 @@ impl Collector<'_> {
                 return empty;
             }
             // `last_argument.source[1..]`.
-            if lvar_used(body.as_ref(), &self.src[ab + 1..ae], !self.cfg.block_bug) {
+            if lvar_used(body.as_ref(), &self.src[ab + 1..ae], self.cfg.it_lvar) {
                 return empty;
             }
         } else {
             if blockarg.name().is_some() {
                 return empty;
             }
-            name_in_use = lvar_used(
-                body.as_ref(),
-                &self.cfg.forwarding_name,
-                !self.cfg.block_bug,
-            );
+            name_in_use = lvar_used(body.as_ref(), &self.cfg.forwarding_name, self.cfg.it_lvar);
         }
         let parens = if node.lparen_loc().is_some() {
             Parens::None

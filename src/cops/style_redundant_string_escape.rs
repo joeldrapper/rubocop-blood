@@ -40,8 +40,8 @@ pub const COP_NAME: &str = "Style/RedundantStringEscape";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantStringEscape),
-    status: super::Status::Ported,
-    notes: "0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1.",
+    status: super::Status::Verified,
+    notes: "0 diffs (offenses, -a/-A) on spec corpus and full repo corpus (src and default variants); hand-written edge cases (adjacent/multi-line/percent/heredoc/dsym/regexp/xstr/%w/%W/%I literals, nested interpolation, Unicode, CRLF, ISO-8859-1, binary-encoded non-ASCII escapes in default and JSON formatters) match upstream at Ruby 2.7 and 3.4 targets.",
 };
 
 pub struct RedundantStringEscape;

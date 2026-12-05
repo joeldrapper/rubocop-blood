@@ -88,7 +88,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         use std::os::unix::ffi::OsStrExt;
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        let it_lvar = !whitequark && file.config.target_ruby_version() >= 3.4;
+        let it_lvar = file.config.it_block();
         let numparam_lvar = file.config.target_ruby_version() >= 2.7;
         let enc = file.source.encoding();
         let mut w = Walker {

@@ -32,8 +32,8 @@ use ruby_prism::{CallNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantSelfAssignment";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantSelfAssignment),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 9 src+default repos, scratch dirs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, parser_whitequark, CRLF, Latin-1, &., numbered/it blocks, heredocs, anonymous forwarding) and native autocorrect -a/-A on specs and scratch dirs, -a and -A on the full corpus; setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -482,7 +482,7 @@ pub mod parser_eq {
                 Engine::Whitequark(version)
             } else {
                 Engine::Translation {
-                    it_blocks: version >= 3.4,
+                    it_blocks: config.it_block(),
                 }
             }
         }

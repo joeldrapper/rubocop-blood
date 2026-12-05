@@ -157,7 +157,7 @@ impl super::NativeCop for NumberConversion {
         Ok(Box::new(Cfg {
             allowed,
             classes,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

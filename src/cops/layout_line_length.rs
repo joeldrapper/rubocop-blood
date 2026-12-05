@@ -49,7 +49,7 @@ pub struct LineLength;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&LineLength),
-    notes: "0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI",
+    notes: "0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI. In a binary source a high byte matches no character class (U+0378 stand-in), and a fixed-UTF-8 AllowedPattern on a long line with high bytes raises Encoding::CompatibilityError, ending the check, as upstream",
 };
 
 /// `AllowHeredoc`.
@@ -71,7 +71,9 @@ pub struct Config {
     uri: Option<UriMatcher>,
     allow_rbs: bool,
     allow_cop_directives: bool,
-    patterns: Vec<Arc<Regexp>>,
+    /// `allowed_pattern_regexps`, each with whether Ruby gives it a fixed
+    /// UTF-8 encoding ([`util::fixed_utf8`]).
+    patterns: Vec<(Arc<Regexp>, bool)>,
     split_strings: bool,
     /// `tab_indentation_width`.
     tab_width: i64,
@@ -158,7 +160,14 @@ impl super::NativeCop for LineLength {
             uri,
             allow_rbs: truthy("AllowRBSInlineAnnotation"),
             allow_cop_directives,
-            patterns: util::allowed_patterns(cc)?,
+            patterns: util::allowed_patterns(cc)?
+                .into_iter()
+                .map(|r| {
+                    let fixed = r.options & Regexp::NOENCODING == 0
+                        && util::fixed_utf8(&r.source, r.options & Regexp::EXTENDED != 0);
+                    (r, fixed)
+                })
+                .collect(),
             split_strings: truthy("SplitStrings"),
             tab_width,
             endless_indent,
@@ -366,18 +375,13 @@ impl super::ConfiguredCop for Config {
         let mut long = vec![];
         // A binary (ASCII-8BIT) source's lines are byte strings: lengths and
         // match offsets count bytes. Each non-ASCII byte becomes one
-        // non-word character, which no ASCII pattern matches.
+        // character in no character class ([`util::bytes_as_chars`]).
         let binary = src.encoding().is_binary();
         for l in 0..nlines {
             let t = if binary {
                 let start = idx.line_start(l);
                 let end = super::util::line_end_of(&src.raw, start);
-                std::borrow::Cow::Owned(
-                    src.raw[start..end]
-                        .iter()
-                        .map(|&b| if b < 0x80 { b as char } else { '\u{80}' })
-                        .collect::<String>(),
-                )
+                std::borrow::Cow::Owned(util::bytes_as_chars(&src.raw[start..end]))
             } else {
                 src.line_text(l)
             };
@@ -407,6 +411,33 @@ impl super::ConfiguredCop for Config {
         let mut offenses = vec![];
         let mut seen = HashSet::new();
         for (l, line, length) in &long {
+            // allowed_line? (`matches_allowed_pattern?`): a binary line with
+            // non-ASCII bytes is incompatible with a fixed-UTF-8 pattern, and
+            // `match?` raises, ending `on_investigation_end` (no node: no
+            // line or column); the offenses of earlier lines stay.
+            let high = binary && !line.is_ascii();
+            let mut allowed = false;
+            for (re, fixed) in &self.patterns {
+                if high && *fixed {
+                    file.cop_error(super::CopError {
+                        cop: COP_NAME,
+                        line: None,
+                        column: None,
+                        class: "Encoding::CompatibilityError".into(),
+                        message: "incompatible encoding regexp match (UTF-8 regexp with \
+                                  ASCII-8BIT string)"
+                            .into(),
+                    });
+                    return offenses;
+                }
+                if re.is_match(line) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if allowed {
+                continue;
+            }
             let Some(action) = self.check_line(&prep, &comment_at, src, *l, line, *length) else {
                 continue;
             };
@@ -488,10 +519,7 @@ impl Config {
         line: &str,
         length: i64,
     ) -> Option<Action> {
-        // allowed_line?
-        if self.patterns.iter().any(|p| p.is_match(line)) {
-            return None;
-        }
+        // allowed_line? (the patterns are matched by the caller)
         if l == 0 && line.starts_with("#!") {
             return None;
         }
@@ -2025,5 +2053,82 @@ mod tests {
     #[test]
     fn regexp_escape_as_ruby() {
         assert_eq!(regexp_escape("a b\t-#."), "a\\ b\\t\\-\\#\\.");
+    }
+
+    /// The 1-based lines of the offenses, and the cop errors' classes, for
+    /// `src` with `AllowedPatterns` (YAML) and Max 18.
+    fn run_patterns(src: &[u8], patterns: &str) -> (Vec<usize>, Vec<String>) {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::NativeCop;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-line-length-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!(
+                "AllCops:\n  TargetRubyVersion: 3.4\nLayout/LineLength:\n  Max: 18\n  \
+                 AllowedPatterns: {patterns}\n"
+            ),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = LineLength
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = super::super::FileContext::new(&path, &source, &parse, &config);
+        let offenses = cop.investigate(&file);
+        let idx = source.line_index();
+        let lines = offenses.iter().map(|o| idx.line_of(o.begin) + 1).collect();
+        let errors = file
+            .errors
+            .borrow()
+            .iter()
+            .map(|e| e.class.clone())
+            .collect();
+        std::fs::remove_dir_all(&dir).ok();
+        (lines, errors)
+    }
+
+    #[test]
+    fn binary_high_bytes_in_no_character_class() {
+        // As Ruby matching an ASCII-8BIT line: a high byte is neither a
+        // control nor a printable character.
+        let src = b"# encoding: binary\nx = \"\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\"\ny = 'aaaaaaaaaaaaaaaa'\n";
+        assert_eq!(run_patterns(src, "['[[:cntrl:]]']"), (vec![2, 3], vec![]));
+        assert_eq!(run_patterns(src, "['[^[:print:]]']"), (vec![3], vec![]));
+        assert_eq!(run_patterns(src, "['[^\\x00-\\x7f]']"), (vec![3], vec![]));
+        // A pattern only regexp comments make look fixed-UTF-8 is not.
+        assert_eq!(
+            run_patterns(src, "['(?#\\p{L})[^\\x00-\\x7f]']"),
+            (vec![3], vec![])
+        );
+    }
+
+    #[test]
+    fn binary_high_bytes_and_fixed_utf8_patterns() {
+        // `match?` raises on the first long line with high bytes; earlier
+        // offenses stay, later lines go unchecked.
+        let src = b"# encoding: binary\nz = 'aaaaaaaaaaaaaaaa'\nx = \"\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\"\ny = 'aaaaaaaaaaaaaaaa'\n";
+        let err = vec!["Encoding::CompatibilityError".to_string()];
+        assert_eq!(run_patterns(src, "['\\p{Cc}']"), (vec![2], err.clone()));
+        assert_eq!(run_patterns(src, "['\\u00e9']"), (vec![2], err.clone()));
+        // Patterns are tried in order: one that matches first exempts the
+        // line, and an ASCII-only line matches a fixed pattern as usual.
+        assert_eq!(
+            run_patterns(src, "['x =', '\\p{Cc}']"),
+            (vec![2, 4], vec![])
+        );
+        assert_eq!(run_patterns(src, "['y =', '\\p{Cc}']"), (vec![2], err));
     }
 }

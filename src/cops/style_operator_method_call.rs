@@ -54,9 +54,13 @@ const OPERATOR_METHODS: &[&[u8]] = &[
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&OperatorMethodCall),
-    notes: "no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus",
+    notes: "no options; 0 diffs: spec corpus (offenses, autocorrect -a/-A), 10 corpus variants (offenses, -a/-A), \
+            edge fixtures at TargetRubyVersion 2.7 (whitequark) and 3.4 (Prism), offenses and -a/-A; \
+            quirk reproduced: `foo.+(arg).baz` is accepted when the argument's first Parser child is truthy \
+            (`@bar`, `x.y`, `::Bar`) and flagged when it is nil/absent (`bar`, `Bar`, `nil`, `[]`, `:\"\"`, \
+            `%s()`, empty heredoc, and, under Prism only, `\"\\<newline>\"`); `it` depends on the engine",
 };
 
 pub struct OperatorMethodCall;
@@ -80,8 +84,7 @@ impl super::NativeCop for OperatorMethodCall {
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
-            it_lvar: config.parser_engine() != "parser_whitequark"
-                && config.target_ruby_version() >= 3.4,
+            it_lvar: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
@@ -273,12 +276,34 @@ impl Walker<'_, '_> {
             Node::ItLocalVariableReadNode { .. } => self.it_lvar,
             Node::StringNode { .. } => {
                 // An empty heredoc or percent string (`%q()`, `%Q()`,
-                // `%()`) is a childless `(dstr)`; `''` is `(str "")`.
+                // `%()`) is a childless `(dstr)`; `''` is `(str "")`. Under
+                // Prism's translator (not whitequark, where it is
+                // `(str "")`), a multi-line `"..."`, split per line, that
+                // unescapes to nothing (`"\<newline>"`) is `(dstr)` too.
                 let s = node.as_string_node().unwrap();
-                !(s.opening_loc().is_some_and(|o| {
-                    let o = o.as_slice();
-                    o.starts_with(b"<<") || o.starts_with(b"%")
-                }) && s.unescaped().is_empty())
+                !(s.unescaped().is_empty()
+                    && s.opening_loc().is_some_and(|o| {
+                        let o = o.as_slice();
+                        o.starts_with(b"<<")
+                            || o.starts_with(b"%")
+                            || (!self.whitequark
+                                && o == b"\""
+                                && s.content_loc().as_slice().contains(&b'\n'))
+                    }))
+            }
+            Node::SymbolNode { .. } => {
+                // A quoted symbol with no content (`:""`, `:''`, `%s()`) is
+                // a childless `(dsym)`, as is a multi-line interpolating one
+                // that unescapes to nothing (`:"\<newline>"`).
+                let s = node.as_symbol_node().unwrap();
+                let (Some(open), Some(_)) = (s.opening_loc(), s.closing_loc()) else {
+                    return true;
+                };
+                let content = s.content_loc().as_slice();
+                let interpolating = !(open.as_slice().ends_with(b"'")
+                    || open.as_slice().starts_with(b"%s"));
+                !(content.is_empty()
+                    || (interpolating && content.contains(&b'\n') && s.unescaped().is_empty()))
             }
             Node::XStringNode { .. } => !node.as_x_string_node().unwrap().unescaped().is_empty(),
             Node::ArrayNode { .. } => !node.as_array_node().unwrap().elements().is_empty(),
@@ -907,9 +932,25 @@ mod tests {
             "a[foo.+(@x)] += 1",
             "a.b = foo.+(@x)",
             "foo.+(\"\").baz",
+            "foo.+(:a).baz",
+            "foo.+(:\"a\").baz",
+            "foo.+(:'\\\n').baz",
+            "foo.+(%s(\\\n)).baz",
         ] {
             assert_eq!(fixed(src), Vec::<String>::new(), "{src}");
         }
+        for src in [
+            "foo.+(:\"\").baz",
+            "foo.+(:'').baz",
+            "foo.+(%s()).baz",
+            "foo.+(:\"\\\n\").baz",
+            "foo.+(\"\\\n\").baz",
+        ] {
+            assert_eq!(fixed(src).len(), 1, "{src}");
+        }
+        // whitequark: `"\<newline>"` is `(str "")`.
+        assert_eq!(run_engine("foo.+(\"\\\n\").baz", false, true).len(), 0);
+        assert_eq!(run_engine("foo.+(:\"\\\n\").baz", false, true).len(), 1);
         assert_eq!(fixed("foo.+(@x)&.b"), ["(foo + @x)&.b"]);
         let it = "[1].map { foo.+(it).bar }";
         assert_eq!(run(it, false).len(), 1);
