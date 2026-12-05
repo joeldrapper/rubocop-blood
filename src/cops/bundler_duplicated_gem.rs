@@ -26,9 +26,11 @@
 //!   non-ASCII name makes a binary message flagged 7-bit, and a name with
 //!   bytes that are invalid UTF-8 (escapes in any other source, which Parser
 //!   transcodes to UTF-8) a broken UTF-8 one, which upstream's formatters
-//!   raise on (`Offense::message_state`). parser_whitequark keeps a literal
-//!   with a `\u` escape in a binary source UTF-8, so it is not `==` to a
-//!   binary literal of the same bytes; Prism's translation makes both binary.
+//!   raise on (`Offense::message_state`). Encodings also decide `==`: in a
+//!   binary source parser_whitequark keeps a literal with a `\u` escape
+//!   UTF-8 (Prism's translation makes it binary), and `__FILE__` is the
+//!   UTF-8 path under both, so neither is `==` to a binary literal of the
+//!   same non-ASCII bytes (`EncSig`).
 //!
 //! Parser shapes over Prism:
 //!
@@ -55,7 +57,9 @@ use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::rstring::{Enc, State};
 use crate::source::LineIndex;
-use ruby_prism::{CallNode, Node, StatementsNode, StringNode, SymbolNode, Visit};
+use ruby_prism::{
+    CallNode, Node, SourceFileNode, StatementsNode, StringNode, SymbolNode, Visit, XStringNode,
+};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Bundler/DuplicatedGem";
@@ -63,7 +67,7 @@ pub const COP_NAME: &str = "Bundler/DuplicatedGem";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&DuplicatedGem),
-    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment; messages byte for byte (progress, json, -P, at Ruby 2.7 and 3.4): the gem name keeps its Ruby encoding through `format` (binary non-ASCII: a binary string flagged 7-bit, printed raw; invalid UTF-8 from escapes in UTF-8, US-ASCII, ISO-8859-1, Windows-1252 or Shift_JIS sources: upstream's formatters raise, reproduced), and parser_whitequark's UTF-8 `\\u` literals in a binary source are not `==` to the same bytes (grouping and the conditional check; Prism's translation makes them binary); no autocorrect upstream",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment; messages byte for byte (progress, json, -P, at Ruby 2.7 and 3.4): the gem name keeps its Ruby encoding through `format` (binary non-ASCII: a binary string flagged 7-bit, printed raw; invalid UTF-8 from escapes in UTF-8, US-ASCII, ISO-8859-1, Windows-1252 or Shift_JIS sources: upstream's formatters raise, reproduced), and in a binary source a non-ASCII UTF-8 value is not `==` to a binary one of the same bytes (grouping and the conditional check): parser_whitequark's `\\u` literals (str, dstr/dsym parts, %W/%I, heredoc, ?c, xstr, symbols; Prism's translation makes them binary) and `__FILE__` under a non-ASCII directory (UTF-8 under both parsers); no autocorrect upstream",
 };
 
 pub struct DuplicatedGem;
@@ -138,7 +142,6 @@ impl super::ConfiguredCop for Cfg {
             file_path: Some(path),
             fold_signed_numeric: whitequark,
             legacy_static_regexp: false,
-            it_blocks: crate::cops::util::parser_it_blocks(file.config),
             stale_heredoc_hash: whitequark,
             transcoded: false,
         };
@@ -150,7 +153,11 @@ impl super::ConfiguredCop for Cfg {
             eq: &hash_eq,
             source: file.source,
             utf8: transcoded,
-            utf8_escapes: whitequark && enc.is_binary(),
+            sig: EncSig {
+                binary: enc.is_binary(),
+                utf8_escapes: whitequark && enc.is_binary(),
+                path_ascii: path.is_ascii(),
+            },
             stack: vec![],
             decls: vec![],
             keys: HashMap::new(),
@@ -160,7 +167,7 @@ impl super::ConfiguredCop for Cfg {
 
         let mut offenses: Vec<Offense> = vec![];
         for (name, group) in &w.groups {
-            if group.len() < 2 || conditional_declaration(&eq, w.utf8_escapes, &w.decls, group) {
+            if group.len() < 2 || conditional_declaration(&eq, w.sig, &w.decls, group) {
                 continue;
             }
             let first = &w.decls[group[0]];
@@ -228,10 +235,8 @@ struct Walker<'a, 'pr> {
     /// The walked parse is of the file transcoded to UTF-8, so values are
     /// already as Parser has them.
     utf8: bool,
-    /// parser_whitequark on a binary source: a literal with a `\u` escape
-    /// is a UTF-8 string, which is not `==` to the binary string of the same
-    /// bytes (Prism's translation makes both binary). See [`enc_sig`].
-    utf8_escapes: bool,
+    /// See [`EncSig`].
+    sig: EncSig,
     stack: Vec<Node<'pr>>,
     decls: Vec<Decl<'pr>>,
     /// Grouping key -> index into `groups`.
@@ -300,7 +305,7 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             if key.starts_with(b"(str ") || key.starts_with(b"(str?") {
                 let name = if let Some(s) = first.as_string_node() {
                     let enc = if self.source.encoding().is_binary()
-                        && !(self.utf8_escapes && s.is_forced_utf8_encoding())
+                        && !(self.sig.utf8_escapes && s.is_forced_utf8_encoding())
                     {
                         Enc::Binary
                     } else {
@@ -316,7 +321,7 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                     // `__FILE__`: the buffer name.
                     (self.eq.file_path.unwrap_or_default().to_vec(), Enc::Utf8)
                 };
-                key.extend(enc_sig(self.utf8_escapes, [first]));
+                key.extend(self.sig.of([first]));
                 let i = self.decls.len();
                 self.decls.push(Decl {
                     call: node.as_node().as_call_node().expect("call"),
@@ -388,7 +393,7 @@ fn branches<'pr>(root: &Node<'pr>, out: &mut Vec<Branch<'pr>>) {
 /// `conditional_declaration?(nodes)`.
 fn conditional_declaration(
     eq: &ParserEq<'_>,
-    utf8_escapes: bool,
+    sig: EncSig,
     decls: &[Decl<'_>],
     group: &[usize],
 ) -> bool {
@@ -397,7 +402,7 @@ fn conditional_declaration(
     };
     let mut bs = vec![];
     branches(root, &mut bs);
-    let send_sexp = |c: &CallNode<'_>| send_sexp(eq, utf8_escapes, c);
+    let send_sexp = |c: &CallNode<'_>| send_sexp(eq, sig, c);
     let as_send = |n: &Node<'_>| {
         n.as_call_node()
             .filter(|c| literal_block(c).is_none())
@@ -417,46 +422,67 @@ fn conditional_declaration(
     })
 }
 
-/// What tells apart, when `utf8_escapes`, nodes that `ParserEq` renders
-/// alike but Parser does not find `==`: for each string or symbol literal
-/// (or part of one) in `nodes` with non-ASCII bytes, in order, whether its
-/// value is UTF-8 (a `\u` escape) or binary. Structurally equal nodes have
-/// their literals in the same order, so equal signatures mean equal
-/// encodings.
-fn enc_sig<'pr>(utf8_escapes: bool, nodes: impl IntoIterator<Item = Node<'pr>>) -> Vec<u8> {
-    struct Sig(Vec<u8>);
-    impl<'pr> Visit<'pr> for Sig {
-        fn visit_string_node(&mut self, n: &StringNode<'pr>) {
-            if !n.unescaped().is_ascii() {
-                self.0.push(if n.is_forced_utf8_encoding() {
-                    b'u'
-                } else {
-                    b'b'
-                });
+/// The encodings of the values `ParserEq` leaves out. In a binary source
+/// a literal's value is a binary string, except that parser_whitequark
+/// keeps one with a `\u` escape UTF-8 (Prism's translation makes it binary
+/// too), while `__FILE__`'s value, the buffer name, is the path as a UTF-8
+/// string under both parsers. A non-ASCII UTF-8 string is not `==` to a
+/// binary one of the same bytes, so nodes `ParserEq` renders alike can
+/// differ for Parser. (In any other source every value is UTF-8.)
+#[derive(Clone, Copy)]
+struct EncSig {
+    /// The source is binary: the signature is on.
+    binary: bool,
+    /// parser_whitequark: a literal with a `\u` escape is UTF-8.
+    utf8_escapes: bool,
+    /// `__FILE__`'s value is ASCII, so comparable to anything.
+    path_ascii: bool,
+}
+
+impl EncSig {
+    /// For each value in `nodes` (strings, string parts, `?c`, `%w`
+    /// elements, symbols, `__FILE__`) with non-ASCII bytes, in order,
+    /// whether it is UTF-8 or binary. Structurally equal nodes have their
+    /// values in the same order, so equal signatures mean equal encodings.
+    fn of<'pr>(self, nodes: impl IntoIterator<Item = Node<'pr>>) -> Vec<u8> {
+        struct Sig(EncSig, Vec<u8>);
+        impl Sig {
+            fn push(&mut self, value: &[u8], forced_utf8: bool) {
+                if !value.is_ascii() {
+                    let utf8 = self.0.utf8_escapes && forced_utf8;
+                    self.1.push(if utf8 { b'u' } else { b'b' });
+                }
             }
         }
-        fn visit_symbol_node(&mut self, n: &SymbolNode<'pr>) {
-            if !n.unescaped().is_ascii() {
-                self.0.push(if n.is_forced_utf8_encoding() {
-                    b'u'
-                } else {
-                    b'b'
-                });
+        impl<'pr> Visit<'pr> for Sig {
+            fn visit_string_node(&mut self, n: &StringNode<'pr>) {
+                self.push(n.unescaped(), n.is_forced_utf8_encoding());
+            }
+            fn visit_x_string_node(&mut self, n: &XStringNode<'pr>) {
+                self.push(n.unescaped(), n.is_forced_utf8_encoding());
+            }
+            fn visit_symbol_node(&mut self, n: &SymbolNode<'pr>) {
+                self.push(n.unescaped(), n.is_forced_utf8_encoding());
+            }
+            fn visit_source_file_node(&mut self, _: &SourceFileNode<'pr>) {
+                if !self.0.path_ascii {
+                    self.1.push(b'u');
+                }
             }
         }
-    }
-    let mut sig = Sig(vec![]);
-    if utf8_escapes {
-        for n in nodes {
-            sig.visit(&n);
+        let mut sig = Sig(self, vec![]);
+        if self.binary {
+            for n in nodes {
+                sig.visit(&n);
+            }
         }
+        sig.1
     }
-    sig.0
 }
 
 /// The Parser `send`/`csend` rendering of a call, without its literal block
-/// (and its [`enc_sig`]).
-fn send_sexp(eq: &ParserEq<'_>, utf8_escapes: bool, call: &CallNode<'_>) -> Vec<u8> {
+/// (and its [`EncSig`]).
+fn send_sexp(eq: &ParserEq<'_>, sig: EncSig, call: &CallNode<'_>) -> Vec<u8> {
     let mut out: Vec<u8> = if call.is_safe_navigation() {
         b"(csend".to_vec()
     } else {
@@ -479,10 +505,7 @@ fn send_sexp(eq: &ParserEq<'_>, utf8_escapes: bool, call: &CallNode<'_>) -> Vec<
         out.extend(eq.sexp(a));
     }
     out.push(b')');
-    out.extend(enc_sig(
-        utf8_escapes,
-        call.receiver().into_iter().chain(args),
-    ));
+    out.extend(sig.of(call.receiver().into_iter().chain(args)));
     out
 }
 
