@@ -75,6 +75,10 @@ impl super::NativeCop for IndentationStyle {
             width: width as usize,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 /// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
