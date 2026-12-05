@@ -545,7 +545,8 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
 /// although Prism accepts it. Only a doubt is needed here, since the file
 /// then goes to the bridge and upstream's parser decides: escapes Ruby
 /// preprocesses before Onigmo sees the source (`\M-`, `\C-`, `\c`, bytes
-/// over 0x7F, an escaped multibyte character) and non-ASCII under the
+/// over 0x7F, octal escapes from `\200` up, which include the invalid
+/// `\400`-`\777`, an escaped multibyte character) and non-ASCII under the
 /// `n`, `e` or `s` flags count as doubts.
 struct RegexpCheck {
     ok: bool,
@@ -577,7 +578,7 @@ fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool
                 {
                     return false;
                 }
-                Some(b'2'..=b'3')
+                Some(b'2'..=b'7')
                     if content.get(i + 2).is_some_and(|d| matches!(d, b'0'..=b'7'))
                         && content.get(i + 3).is_some_and(|d| matches!(d, b'0'..=b'7')) =>
                 {
