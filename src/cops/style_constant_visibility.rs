@@ -149,6 +149,10 @@ impl Walker {
     }
 
     fn check(&mut self, node: &Node<'_>, siblings: &[&Node<'_>]) {
+        // `# shareable_constant_value:` wraps the write; Parser has a plain casgn.
+        if let Some(w) = node.as_shareable_constant_node() {
+            return self.check(&w.write(), siblings);
+        }
         let (name, value) = if let Some(w) = node.as_constant_write_node() {
             (w.name().as_slice().to_vec(), w.value())
         } else if let Some(w) = node.as_constant_path_write_node() {
@@ -182,6 +186,9 @@ impl Walker {
 }
 
 fn is_casgn(n: &Node<'_>) -> bool {
+    if let Some(w) = n.as_shareable_constant_node() {
+        return is_casgn(&w.write());
+    }
     n.as_constant_write_node().is_some() || n.as_constant_path_write_node().is_some()
 }
 
