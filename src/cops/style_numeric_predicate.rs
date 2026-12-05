@@ -17,8 +17,11 @@
 //!   (`BlockArgumentNode`, Prism's `block`).
 //! * `(int 0)` is an `IntegerNode` of value 0 (`0`, `-0`, `0x0`, ...), or
 //!   `- 0`/`+ 0` (a sign, whitespace, a literal), which Prism parses as a
-//!   `-@`/`+@` call and Parser as one literal ([`signed_numeric`]); such a
-//!   call is no Parser `send` either.
+//!   `-@`/`+@` call and parser_whitequark as one literal
+//!   ([`signed_numeric`]); such a call is no Parser `send` either there.
+//!   parser_whitequark also folds the sign below postfix calls (`- 1.abs`
+//!   is `(send (int -1) :abs)`, `signed_numeric_operand`): that operand is
+//!   the Parser `send`. parser_prism keeps the `-@` send.
 //! * `gvar` is `GlobalVariableReadNode` (`$1` and `$&` are `nth_ref` and
 //!   `back_ref`, Prism's numbered and back reference reads).
 //! * `(begin ...)` around the `&` of `bitwise_predicate_candidate?` is a
@@ -44,7 +47,9 @@
 //!   otherwise (`ignore_node`).
 
 use super::mixins::allowed_methods::AllowedMethods;
-use super::util::{literal_block, operator_method, send_range, signed_numeric};
+use super::util::{
+    literal_block, operator_method, send_range, signed_numeric, signed_numeric_operand,
+};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::HashSet;
@@ -75,6 +80,8 @@ pub struct Config {
     /// `config.for_cop('Style/BitwisePredicate').fetch('Enabled')` and
     /// `BitwisePredicate.support_target_ruby_version?` (2.5+).
     bitwise: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for NumericPredicate {
@@ -117,6 +124,7 @@ impl super::NativeCop for NumericPredicate {
             allowed,
             ruby23: ruby >= 2.3,
             bitwise: enabled.truthy() && ruby >= 2.5,
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 }
@@ -183,27 +191,32 @@ fn id(node: &Node<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-/// `(int 0)`.
-fn int_zero(node: &Node<'_>) -> bool {
+/// `(int 0)`; `wq` (parser_whitequark) folds a spaced sign into it.
+fn int_zero(node: &Node<'_>, wq: bool) -> bool {
     if let Some(i) = node.as_integer_node() {
         let value = i.value();
         let (_, digits) = value.to_u32_digits();
         return digits.iter().all(|&d| d == 0);
     }
-    node.as_call_node()
+    wq && node
+        .as_call_node()
         .and_then(|c| signed_numeric(&c))
-        .is_some_and(|n| n.as_integer_node().is_some() && int_zero(&n))
+        .is_some_and(|n| n.as_integer_node().is_some() && int_zero(&n, wq))
 }
 
 fn gvar(node: &Node<'_>) -> bool {
     node.as_global_variable_read_node().is_some()
 }
 
-/// A Parser `send` (not `csend`, `block`, or a signed literal).
-fn parser_send<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
-    let c = node.as_call_node()?;
-    (!c.is_safe_navigation() && literal_block(&c).is_none() && signed_numeric(&c).is_none())
-        .then_some(c)
+/// A Parser `send` (not `csend`, `block`, or a signed literal). Under
+/// parser_whitequark (`wq`) a sign folded below postfix calls stands for
+/// its operand.
+fn parser_send<'pr>(node: &Node<'pr>, wq: bool) -> Option<CallNode<'pr>> {
+    let mut c = node.as_call_node()?;
+    if wq && let Some((operand, _)) = signed_numeric_operand(&c) {
+        c = operand.as_call_node()?;
+    }
+    (!c.is_safe_navigation() && literal_block(&c).is_none()).then_some(c)
 }
 
 /// Parser's arguments: Prism's, then the block-pass.
@@ -222,13 +235,13 @@ fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
 }
 
 /// `(send _ :& _)`.
-fn bitwise_and(node: &Node<'_>) -> bool {
-    parser_send(node).is_some_and(|c| c.name().as_slice() == b"&" && parser_args(&c).len() == 1)
+fn bitwise_and(node: &Node<'_>, wq: bool) -> bool {
+    parser_send(node, wq).is_some_and(|c| c.name().as_slice() == b"&" && parser_args(&c).len() == 1)
 }
 
 /// `{(begin (send _ :& _)) (send _ :& _)}`.
-fn bitwise_receiver(node: &Node<'_>) -> bool {
-    if bitwise_and(node) {
+fn bitwise_receiver(node: &Node<'_>, wq: bool) -> bool {
+    if bitwise_and(node, wq) {
         return true;
     }
     let Some(p) = node.as_parentheses_node() else {
@@ -238,30 +251,30 @@ fn bitwise_receiver(node: &Node<'_>) -> bool {
         Some(b) => match b.as_statements_node() {
             Some(s) => {
                 let body: Vec<Node<'_>> = s.body().iter().collect();
-                body.len() == 1 && bitwise_and(&body[0])
+                body.len() == 1 && bitwise_and(&body[0], wq)
             }
-            None => bitwise_and(&b),
+            None => bitwise_and(&b, wq),
         },
         None => false,
     }
 }
 
 /// `bitwise_predicate_candidate?`.
-fn bitwise_predicate_candidate(call: &CallNode<'_>) -> bool {
-    if !call.receiver().is_some_and(|r| bitwise_receiver(&r)) {
+fn bitwise_predicate_candidate(call: &CallNode<'_>, wq: bool) -> bool {
+    if !call.receiver().is_some_and(|r| bitwise_receiver(&r, wq)) {
         return false;
     }
     let args = parser_args(call);
     match call.name().as_slice() {
         b"positive?" | b"zero?" => args.is_empty(),
-        b">" | b"==" => args.len() == 1 && int_zero(&args[0]),
+        b">" | b"==" => args.len() == 1 && int_zero(&args[0], wq),
         _ => false,
     }
 }
 
 /// `require_parentheses?`: `send_type? && operator_method? && !parenthesized?`.
-fn require_parentheses(node: &Node<'_>) -> bool {
-    parser_send(node).is_some_and(|c| {
+fn require_parentheses(node: &Node<'_>, wq: bool) -> bool {
+    parser_send(node, wq).is_some_and(|c| {
         operator_method(c.name().as_slice())
             && !c.closing_loc().is_some_and(|l| l.as_slice() == b")")
     })
@@ -284,9 +297,10 @@ impl<'pr> Checker<'_, 'pr> {
                 if args.len() != 1 {
                     return None;
                 }
-                if !gvar(&recv) && int_zero(&args[0]) {
+                let wq = self.cfg.whitequark;
+                if !gvar(&recv) && int_zero(&args[0], wq) {
                     (recv, op)
-                } else if int_zero(&recv) && !gvar(&args[0]) {
+                } else if int_zero(&recv, wq) && !gvar(&args[0]) {
                     let inverted: &'static [u8] = match op {
                         b">" => b"<",
                         b"<" => b">",
@@ -331,7 +345,7 @@ impl<'pr> Checker<'_, 'pr> {
                     b">" => "positive?",
                     _ => "negative?",
                 };
-                if require_parentheses(numeric) {
+                if require_parentheses(numeric, self.cfg.whitequark) {
                     format!("({src}).{pred}")
                 } else {
                     format!("{src}.{pred}")
@@ -377,7 +391,7 @@ impl<'pr> Checker<'_, 'pr> {
         let Some((numeric, op)) = self.check(call) else {
             return;
         };
-        if self.cfg.bitwise && bitwise_predicate_candidate(call) {
+        if self.cfg.bitwise && bitwise_predicate_candidate(call, self.cfg.whitequark) {
             return;
         }
         if self.allowed(name) || self.anc.iter().any(|a| a.allowed && self.allowed(a.name)) {
@@ -472,7 +486,7 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         let rel = self.cur;
-        if signed_numeric(node).is_some() {
+        if self.cfg.whitequark && signed_numeric(node).is_some() {
             // Parser's numeric literal.
             return;
         }
@@ -635,6 +649,7 @@ mod tests {
             allowed: AllowedMethods::from_config(&cc).unwrap(),
             ruby23: true,
             bitwise: true,
+            whitequark: false,
         }
     }
 
@@ -673,6 +688,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn spaced_signs_fold_only_under_whitequark() {
+        let prism = cfg(Style::Predicate, &[], &[]);
+        let wq = Config {
+            whitequark: true,
+            ..cfg(Style::Predicate, &[], &[])
+        };
+        assert_eq!(run("x == - 0", &wq)[0].2.as_deref(), Some("x.zero?"));
+        assert_eq!(run("x > + 0", &wq)[0].2.as_deref(), Some("x.positive?"));
+        assert!(run("x == - 0", &prism).is_empty());
+        assert_eq!(
+            run("- 1.abs > 0", &wq)[0].2.as_deref(),
+            Some("- 1.abs.positive?")
+        );
+        assert_eq!(
+            run("- 1.abs > 0", &prism)[0].2.as_deref(),
+            Some("(- 1.abs).positive?")
+        );
     }
 
     #[test]
