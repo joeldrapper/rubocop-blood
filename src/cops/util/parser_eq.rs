@@ -5,7 +5,8 @@
 //!
 //! Parser shapes reproduced: a call with a literal block (or a `->`
 //! lambda, as `(send nil :lambda)`) is a `block`/`numblock`, opaque for
-//! `it` parameters, `rescue` bodies and destructuring with a splat, `&blk` is a Parser argument, parentheses are `begin`, a
+//! `it` parameters, `rescue` bodies and destructuring with a splat; `if`,
+//! `unless`, ternaries and modifiers are `(if cond then else)`, `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
@@ -260,6 +261,27 @@ impl ParserEq<'_> {
             } else {
                 self.call(&n, out);
             }
+        } else if let Some(n) = node.as_if_node() {
+            // `if`/`elsif`/ternary/modifier: `(if cond then else)`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.stmts(out, n.statements());
+            match n.subsequent() {
+                None => out.extend_from_slice(b" nil"),
+                Some(e) => match e.as_else_node() {
+                    Some(e) => self.stmts(out, e.statements()),
+                    None => self.opt(out, Some(e)),
+                },
+            }
+        } else if let Some(n) = node.as_unless_node() {
+            // `unless c; a; else b; end` is `(if c b a)`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            match n.else_clause() {
+                None => out.extend_from_slice(b" nil"),
+                Some(e) => self.stmts(out, e.statements()),
+            }
+            self.stmts(out, n.statements());
         } else if let Some(n) = node.as_lambda_node() {
             // RuboCop's builder: `->` is `(send nil :lambda)`.
             if !self.block(
@@ -391,16 +413,7 @@ impl ParserEq<'_> {
                 let Some(st) = b.as_statements_node() else {
                     return false;
                 };
-                let body: Vec<_> = st.body().iter().collect();
-                if body.len() == 1 {
-                    self.opt(&mut buf, body.into_iter().next());
-                } else {
-                    buf.extend_from_slice(b" (begin");
-                    for c in body {
-                        self.opt(&mut buf, Some(c));
-                    }
-                    buf.push(b')');
-                }
+                self.stmts(&mut buf, Some(st));
             }
         }
         buf.push(b')');
@@ -506,6 +519,20 @@ impl ParserEq<'_> {
             true
         } else {
             false
+        }
+    }
+
+    /// A statement list as one Parser child: `nil`, the statement, or `begin`.
+    fn stmts(&self, out: &mut Vec<u8>, st: Option<ruby_prism::StatementsNode<'_>>) {
+        let body: Vec<_> = st.map(|s| s.body().iter().collect()).unwrap_or_default();
+        if body.len() <= 1 {
+            self.opt(out, body.into_iter().next());
+        } else {
+            out.extend_from_slice(b" (begin");
+            for c in body {
+                self.opt(out, Some(c));
+            }
+            out.push(b')');
         }
     }
 
