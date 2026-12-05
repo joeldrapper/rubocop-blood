@@ -49,6 +49,8 @@ struct Configured {
     /// `Prism::Translation::Parser` for target Ruby 3.4+ (Prism parses it
     /// as an `ItLocalVariableReadNode` regardless).
     it_send: bool,
+    /// `parser_whitequark` lexes `- 1` as one numeric literal, not a send.
+    fold_signed_numeric: bool,
 }
 
 pub mod method_preference {
@@ -127,6 +129,7 @@ impl super::NativeCop for StringMethods {
             pre33: config.target_ruby_version() < 3.3,
             it_send: config.parser_engine() == "parser_whitequark"
                 || config.target_ruby_version() < 3.4,
+            fold_signed_numeric: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -253,7 +256,9 @@ impl<'pr> Visit<'pr> for Finder<'_> {
             && node
                 .receiver()
                 .is_some_and(|r| static_regexp(&r, self.cfg.pre33));
-        if !match_op {
+        // Under `parser_whitequark`, `- 1` is a numeric literal.
+        let folded = self.cfg.fold_signed_numeric && super::util::signed_numeric(node).is_some();
+        if !match_op && !folded {
             self.on_send(
                 node.name().as_slice(),
                 node.location().start() as usize,
