@@ -227,8 +227,8 @@ impl ParserEq<'_> {
             };
             self.parts(&n.parts(), kind, out);
         } else if let Some(n) = node.as_symbol_node() {
-            open(out, b"sym");
-            bytes(out, n.unescaped());
+            self.symbol(&n, out);
+            return;
         } else if let Some(n) = node.as_interpolated_symbol_node() {
             open(out, b"dsym");
             self.parts(&n.parts(), Lit::Interp, out);
@@ -812,6 +812,36 @@ impl ParserEq<'_> {
             open(out, b"?");
             bytes(out, node.location().as_slice());
         }
+        out.push(b')');
+    }
+
+    /// A symbol literal: a `sym`, or the `dsym` Parser makes of a quoted
+    /// symbol or label (`:"a` newline `b"`, `%s(a` newline `b)`, `"a` newline
+    /// `b":`) whose content spans source lines: one `str` per line, as for
+    /// strings.
+    fn symbol(&self, n: &ruby_prism::SymbolNode<'_>, out: &mut Vec<u8>) {
+        let open_ = n.opening_loc().map(|l| l.as_slice());
+        let close = n.closing_loc().map(|l| l.as_slice());
+        let quote = |q: &[u8]| q.contains(&b'"') || q.contains(&b'\'');
+        let kind = match (open_, close) {
+            (Some(o), _) if o.starts_with(b"%s") || o.ends_with(b"'") => Some(Lit::Plain),
+            (Some(o), _) if o.ends_with(b"\"") => Some(Lit::Interp),
+            (None, Some(c)) if quote(c) && c.starts_with(b"'") => Some(Lit::Plain),
+            (_, Some(c)) if quote(c) && c.starts_with(b"\"") => Some(Lit::Interp),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let value = n.content_loc();
+            let mut parts = vec![];
+            if self.str_parts(value.as_slice(), n.unescaped(), kind, &mut parts) > 1 {
+                out.extend_from_slice(b"(dsym");
+                out.extend_from_slice(&parts);
+                out.push(b')');
+                return;
+            }
+        }
+        out.extend_from_slice(b"(sym");
+        bytes(out, n.unescaped());
         out.push(b')');
     }
 
@@ -1421,5 +1451,56 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Parser makes a `dsym` (one `str` per source line) of a quoted symbol
+    /// or label spanning lines; checked against upstream under both engines.
+    #[test]
+    fn multi_line_symbols_are_dsym() {
+        let sexp = |src: &str| {
+            let parse = ruby_prism::parse(src.as_bytes());
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let stmt = program.statements().body().iter().next().unwrap();
+            let node = match stmt.as_hash_node() {
+                Some(h) => h
+                    .elements()
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .as_assoc_node()
+                    .unwrap()
+                    .key(),
+                None => stmt,
+            };
+            String::from_utf8(super::parser_sexp(src.as_bytes(), &node)).unwrap()
+        };
+        for src in [
+            ":\"a\nb\"",
+            ":'a\nb'",
+            "%s(a\nb)",
+            ":\"\na\"",
+            "{\"a\nb\": 1}",
+            "{'a\nb': 1}",
+        ] {
+            assert!(
+                sexp(src).starts_with("(dsym (str"),
+                "{src:?}: {}",
+                sexp(src)
+            );
+        }
+        for src in [
+            "%s(a\n)",
+            ":\"a\\nb\"",
+            ":\"a\\\nb\"",
+            ":a",
+            "{a: 1}",
+            "{\"a\": 1}",
+        ] {
+            assert!(sexp(src).starts_with("(sym "), "{src:?}: {}", sexp(src));
+        }
+        assert_eq!(sexp(":\"a\nb\""), sexp("%s(a\nb)"));
+        assert_eq!(sexp(":\"a\nb\""), sexp("{\"a\nb\": 1}"));
+        assert_ne!(sexp(":\"a\nb\""), sexp(":\"a\\nb\""));
     }
 }
