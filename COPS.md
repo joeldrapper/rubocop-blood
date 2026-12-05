@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 19 | 0 | 146 | 229 | 394 |
 | pending | 23 | 0 | 63 | 77 | 163 |
-| false | 8 | 0 | 16 | 32 | 56 |
+| false | 8 | 0 | 15 | 33 | 56 |
 
 ## All cops
 
@@ -625,7 +625,7 @@ Default-enabled first, then by cost.
 | Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | ported |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
-| Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
+| Style/StringHashKeys | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures for every env-hash method (IO.popen, Open3.*, pipeline grandchildren, spawn/system, Kernel, ::cbase, csend, gsub/gsub!), str shapes (heredoc, dstr, %q()/%(), ?a, __FILE__, multiline), Symbol#inspect (bare names, control chars, US-ASCII vs UTF-8 escapes, astral), Latin-1/binary/US-ASCII/Shift_JIS/invalid UTF-8, CRLF, _1/it at Ruby 2.6 and 3.4, directives, Enabled/Safe config with -a/-A |
 | Style/StringMethods | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A difftests (corpus + spec mini corpus), fixtures with -a/-A for PreferredMethods default/override (to_sym: intern)/many keys (operators, unary, index []/[]=, setters, lambda, it, _1/_2/_9, non-ASCII names)/nil and false values/empty/integer value (cop error)/symbol key/non-hash, Safe and SafeAutoCorrect false, `call` with `a.()` (cop error), TargetRubyVersion 2.6/2.7/3.2/3.3/3.4 under parser_whitequark and parser_prism, csend, op-asgn/masgn/rescue/for targets, static-regexp `=~`, heredocs, dstr/xstr/dsym, CRLF, magic encoding and invalid UTF-8, disable directives; pre-2.7 `_1` as send fixed |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run) |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
