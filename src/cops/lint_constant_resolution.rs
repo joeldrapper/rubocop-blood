@@ -200,7 +200,13 @@ impl<'pr> Visit<'pr> for Walker<'_> {
 
     fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
         let loc = node.location();
-        let (begin, end) = (loc.start() as usize, loc.end() as usize);
+        let (begin, mut end) = (loc.start() as usize, loc.end() as usize);
+        // The value of a `{Foo:}` / `call(Foo:)` shorthand pair: Prism's
+        // implicit `ConstantReadNode` includes the label's colon, Parser's
+        // `const` does not.
+        if end > begin && self.source.raw[end - 1] == b':' {
+            end -= 1;
+        }
         if self.skip.contains(&begin)
             || (self.cfg.ascii_constants && self.source.raw[begin] >= 0x80)
         {
@@ -269,6 +275,14 @@ mod tests {
             run("A, B::C = 1, 2\nx = __ENCODING__\n", &[], &[], 3.4),
             ["B@3"]
         );
+    }
+
+    #[test]
+    fn shorthand_pair_values_drop_the_colon() {
+        let src = "x = {Foo:}\ncall(Bar:)\ny = {Baz: 1}\n";
+        assert_eq!(run(src, &[], &[], 3.4), ["Foo@5", "Bar@16"]);
+        assert_eq!(run(src, &[], &["Foo"], 3.4), ["Bar@16"]);
+        assert_eq!(run(src, &["Foo"], &[], 3.4), ["Foo@5"]);
     }
 
     #[test]
