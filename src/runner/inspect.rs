@@ -761,6 +761,14 @@ fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool
                 // Ruby 3.3's, so it knows property names Ruby rejects.
                 Some(b'M' | b'C' | b'c' | b'p' | b'P') => return false,
                 Some(&b) if !b.is_ascii() => return false,
+                // A char-type escape as a range end (`[\d-a]`, `[#-\w]`):
+                // Oniguruma accepts some Onigmo rejects.
+                Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H')
+                    if content.get(i + 2) == Some(&b'-')
+                        || (i > 0 && content[i - 1] == b'-') =>
+                {
+                    return false;
+                }
                 Some(b'x')
                     if content
                         .get(i + 2)
@@ -1650,6 +1658,23 @@ mod syntax_check_tests {
         let mut check = RegexpCheck { ok: true };
         ruby_prism::Visit::visit(&mut check, &result.node());
         check.ok
+    }
+
+    #[test]
+    fn doubts_char_type_escapes_as_range_ends() {
+        for src in [
+            br"/[\s-a]/".as_slice(),
+            br"/[\d-a]/",
+            br"/[\s-\#]/",
+            br"/[\d-\h]/",
+            br"/[\t-\d]/",
+            br"/[)-\d]/",
+            br"/[#-\w]/",
+            br"/[aa-\d]/",
+        ] {
+            assert!(!ok(src), "{}", String::from_utf8_lossy(src));
+        }
+        assert!(ok(br"/[a-z\d]/"));
     }
 
     #[test]
