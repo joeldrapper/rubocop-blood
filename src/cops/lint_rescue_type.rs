@@ -25,12 +25,18 @@
 //!   InterpolatedSymbolNode, which is `dsym`), `nil`/`true`/`false` =
 //!   Nil/True/FalseNode. A parenthesized literal is a `begin`
 //!   (ParenthesesNode) and a splat is a `splat`: both valid.
+//! * Under parser_whitequark (any engine but parser_prism), Parser lexes a
+//!   unary sign followed by whitespace and an unsigned numeric literal
+//!   (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) as one `int`/`float`/`rational`/
+//!   `complex` whose range starts at the sign; Prism keeps a `-@`/`+@`
+//!   CallNode with the same range (`util::signed_numeric`). parser_prism
+//!   keeps the `send`, which is valid.
 //! * A node's `source` is its Prism location (a heredoc's is its opening,
 //!   as in Parser): read with `SourceFile::text` for the message and
 //!   copied with `SourceFile::buffer_bytes` into the correction. The
 //!   correction is one `replace`, hence `edits`.
 
-use super::util::offense;
+use super::util::{offense, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Node, RescueNode, Visit};
@@ -40,12 +46,15 @@ pub const COP_NAME: &str = "Lint/RescueType";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&RescueType),
-    notes: "0 diffs: spec corpus (72), 10 repo runs (0 offenses), -a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus (73 corrected), edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and binary corrections; no options. One diff: a binary (ASCII-8BIT) file's message keeps raw non-UTF-8 bytes upstream, U+FFFD here (Offense::message is a String).",
+    notes: "0 diffs: spec corpus (72), 10 repo runs (0 offenses), -a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus (73 corrected), spaced signed numerics (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) at 2.7, 3.3/3.4 parser_whitequark and 3.4 parser_prism; edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and binary corrections; no options. One diff: a binary (ASCII-8BIT) file's message keeps raw non-UTF-8 bytes upstream, U+FFFD here (Offense::message is a String).",
 };
 
 pub struct RescueType;
 
-pub struct Cfg;
+pub struct Cfg {
+    /// Parser (not parser_prism) folds a spaced sign into a numeric literal.
+    whitequark: bool,
+}
 
 impl super::NativeCop for RescueType {
     fn name(&self) -> &'static str {
@@ -55,9 +64,11 @@ impl super::NativeCop for RescueType {
     fn configure(
         &self,
         _cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        Ok(Box::new(Cfg))
+        Ok(Box::new(Cfg {
+            whitequark: config.parser_engine() != "parser_prism",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -69,6 +80,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: file.source,
+            whitequark: self.whitequark,
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -78,11 +90,21 @@ impl super::ConfiguredCop for Cfg {
 
 struct Walker<'s> {
     src: &'s crate::source::SourceFile,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
-/// Whether the exception's Parser type is in `INVALID_TYPES`.
-fn invalid_type(node: &Node<'_>) -> bool {
+/// Whether the exception's Parser type is in `INVALID_TYPES`. Under
+/// Parser, `- 1`/`+ 1.5` (a Prism unary CallNode) is one numeric literal
+/// spanning the sign, so it is invalid too.
+fn invalid_type(node: &Node<'_>, whitequark: bool) -> bool {
+    if whitequark
+        && node
+            .as_call_node()
+            .is_some_and(|c| signed_numeric(&c).is_some())
+    {
+        return true;
+    }
     matches!(
         node,
         Node::ArrayNode { .. }
@@ -113,8 +135,9 @@ impl Walker<'_> {
         let Some(last) = exceptions.last() else {
             return;
         };
-        let (invalid, valid): (Vec<&Node<'_>>, Vec<&Node<'_>>) =
-            exceptions.iter().partition(|e| invalid_type(e));
+        let (invalid, valid): (Vec<&Node<'_>>, Vec<&Node<'_>>) = exceptions
+            .iter()
+            .partition(|e| invalid_type(e, self.whitequark));
         if invalid.is_empty() {
             return;
         }
