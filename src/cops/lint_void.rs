@@ -19,7 +19,12 @@
 //!   (`Next::Body`); a single-statement body hands it on to a parenthesised
 //!   or `begin ... end` statement, since Parser drops the one-statement
 //!   wrapper. Upstream compares children with structural `==`, so a `begin`
-//!   equal to the last child would count too; that is not reproduced.
+//!   that is not the last child but equals it counts too. Of those parents
+//!   only two can hold a `begin` before their last child: a `for` whose
+//!   collection is a `begin` (parentheses or `begin ... end`) and an
+//!   `ensure` whose body is a `begin` (no `rescue`). Those compare the two
+//!   children with `parser_sexp` (`slot_sexp`) and pass the void context on
+//!   when they are equal.
 //! * `inside_each_block`: the nearest enclosing Parser `any_block`, i.e. a
 //!   call with a literal block (its receiver and arguments included), a
 //!   lambda, or `super`/`zsuper` with a block, is an `each` call.
@@ -38,7 +43,8 @@
 //!   line break.
 
 use super::util::{
-    BlockKind, block_kind, has_parser_args, is_global_const, literal_block, offense, send_range,
+    BlockKind, block_kind, has_parser_args, is_global_const, literal_block, offense, parser_sexp,
+    send_range,
 };
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
@@ -53,9 +59,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/Void";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Void),
-    notes: "0 diffs (spec corpus, harness); structural `==` in `in_void_context?` not reproduced",
+    notes: "0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` reproduced (for collection, ensure body)",
 };
 
 const BINARY: &[&[u8]] = &[
@@ -137,7 +143,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
-            source: &file.source,
+            source: file.source,
             cfg: self,
             next: Next::None,
             blocks: vec![],
@@ -228,6 +234,61 @@ fn is_kwbegin(n: &Node<'_>) -> bool {
     n.as_begin_node()
         .is_some_and(|b| b.begin_keyword_loc().is_some())
 }
+
+/// Parser `==` key of the Parser node a body slot holds: its single
+/// statement, a `begin` of two or more, or `nil` (`None`).
+fn slot_sexp(src: &[u8], slot: Option<Node<'_>>) -> Option<Vec<u8>> {
+    let slot = slot?;
+    let Some(s) = slot.as_statements_node() else {
+        return Some(node_sexp(src, &slot));
+    };
+    let list: Vec<Node<'_>> = s.body().iter().collect();
+    match list.as_slice() {
+        [] => None,
+        [one] => Some(node_sexp(src, one)),
+        many => Some(children_sexp(src, b"(begin", many)),
+    }
+}
+
+/// `parser_sexp`, with `begin ... end` (no `rescue`/`ensure`) as `kwbegin`
+/// (also inside parentheses, so both sides of a comparison agree).
+fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
+    if let Some(p) = n.as_parentheses_node() {
+        let list: Vec<Node<'_>> = match p.body() {
+            None => vec![],
+            Some(b) => match b.as_statements_node() {
+                Some(s) => s.body().iter().collect(),
+                None => vec![b],
+            },
+        };
+        return children_sexp(src, b"(begin", &list);
+    }
+    if let Some(b) = n.as_begin_node()
+        && b.begin_keyword_loc().is_some()
+        && b.rescue_clause().is_none()
+        && b.ensure_clause().is_none()
+        && b.else_clause().is_none()
+    {
+        let list: Vec<Node<'_>> = b.statements().map_or(vec![], |s| s.body().iter().collect());
+        return children_sexp(src, b"(kwbegin", &list);
+    }
+    parser_sexp(src, n)
+}
+
+fn children_sexp(src: &[u8], tag: &[u8], list: &[Node<'_>]) -> Vec<u8> {
+    let mut out = tag.to_vec();
+    for c in list {
+        out.push(b' ');
+        out.extend(node_sexp(src, c));
+    }
+    out.push(b')');
+    out
+}
+
+const VOID: Ctx = Ctx {
+    void: true,
+    setter: false,
+};
 
 fn assignment_method(name: &[u8]) -> bool {
     name.ends_with(b"=") && !COMPARISON.contains(&name)
@@ -746,6 +807,16 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 self.check_begin(&list, Self::ctx_of(next));
                 self.visit_with(&s.as_node(), Next::Transparent);
             } else {
+                // `(ensure (begin ...) ...)`: void when the body `==` the
+                // ensure clause's body.
+                if node.rescue_clause().is_none()
+                    && node.else_clause().is_none()
+                    && let Some(e) = node.ensure_clause()
+                    && let Some(body) = slot_sexp(self.src, Some(s.as_node()))
+                    && slot_sexp(self.src, e.statements().map(|s| s.as_node())) == Some(body)
+                {
+                    self.next = Next::Body(VOID);
+                }
                 self.visit_statements_node(&s);
             }
         }
@@ -768,11 +839,7 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             {
                 self.check_expression(&b, Parent::Other);
             }
-            let ctx = Ctx {
-                void: true,
-                setter: false,
-            };
-            self.visit_with(&s.as_node(), Next::Body(ctx));
+            self.visit_with(&s.as_node(), Next::Body(VOID));
         }
     }
 
@@ -800,13 +867,18 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_for_node(&mut self, node: &ForNode<'pr>) {
         self.next = Next::None;
         self.visit(&node.index());
-        self.visit(&node.collection());
+        let coll = node.collection();
+        // A `begin` collection `==` the body is in void context too.
+        if (is_parens(&coll) || is_kwbegin(&coll))
+            && slot_sexp(self.src, node.statements().map(|s| s.as_node()))
+                == Some(node_sexp(self.src, &coll))
+        {
+            self.visit_with(&coll, Next::Body(VOID));
+        } else {
+            self.visit(&coll);
+        }
         if let Some(s) = node.statements() {
-            let ctx = Ctx {
-                void: true,
-                setter: false,
-            };
-            self.visit_with(&s.as_node(), Next::Body(ctx));
+            self.visit_with(&s.as_node(), Next::Body(VOID));
         }
     }
 
