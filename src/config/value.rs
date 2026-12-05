@@ -625,6 +625,11 @@ mod tests {
         assert!(!re.is_match("xyz"));
         assert!(!re.is_match("\u{e9}"));
         assert!(!re.is_match("a\u{e9}"));
+        // Bytes have no multi-character folds: `/\xDF/in` doesn't match `ss`.
+        let ci = |s: &str| Regexp::new(s.into(), both | Regexp::IGNORECASE);
+        assert!(!ci("\\xDF").is_match("ss.rb"));
+        assert!(!ci("[\\x80-\\xFF]").is_match("ss"));
+        assert!(ci("[\\x80-\\xFF]|A").is_match("a"));
     }
 
     #[test]

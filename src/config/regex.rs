@@ -66,9 +66,11 @@ pub fn high_byte_escape(rest: &str) -> Option<(u8, usize)> {
 }
 
 /// A binary (`/n`, ASCII-8BIT) regexp's source with each escaped byte above
-/// 0x7F written as the code point of the same number. Upstream matches a
-/// binary regexp only against binary or ASCII-only text (anything else
-/// raises), and on ASCII-only text neither form can match.
+/// 0x7F written as the private-use character `RAW_BYTE_BASE + byte`.
+/// Upstream matches a binary regexp only against binary or ASCII-only text
+/// (anything else raises). On ASCII-only text neither form can match, and
+/// private-use characters have no case folds, so under `/i` no byte comes to
+/// match ASCII (U+00DF would match `ss`), while ranges keep their order.
 pub fn binary_source(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.char_indices();
@@ -79,7 +81,10 @@ pub fn binary_source(source: &str) -> String {
         }
         match high_byte_escape(&source[i + 1..]) {
             Some((v, n)) => {
-                out.push_str(&format!("\\x{{{v:X}}}"));
+                out.push_str(&format!(
+                    "\\x{{{:X}}}",
+                    crate::rstring::RAW_BYTE_BASE + v as u32
+                ));
                 for _ in 0..n {
                     chars.next();
                 }
