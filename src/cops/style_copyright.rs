@@ -36,7 +36,7 @@ use crate::offense::{Offense, Severity};
 pub const COP_NAME: &str = "Style/Copyright";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Copyright),
     notes: "0 diffs: spec corpus, corpus (own/default config, --only), stress (Notice variants, AutocorrectNotice, TargetRubyVersion 2.7/3.4), autocorrect -a/-A (forced native). Corrects in the bridge: upstream raises a Warning when correcting with an AutocorrectNotice that is empty (the default) or doesn't match Notice, which the runner can't report natively.",
 };

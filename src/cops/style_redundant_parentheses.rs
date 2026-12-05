@@ -3145,6 +3145,7 @@ mod tests {
         let wq = Parser {
             version: ruby_prism::Version::CRuby3_3,
             whitequark: true,
+            target: 3.3,
         };
         let t = |s: &str, p: Parser| tree(s.as_bytes(), p, false, false);
         assert_eq!(t("(- 1).abs\n", wq), t("- 1.abs\n", wq));
