@@ -54,11 +54,9 @@ pub struct Cfg {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ItBlockParameter),
-    notes: "0 diffs: spec corpus (4 styles), --only corpus, src corpus at Ruby 3.4 with always (57k offenses) and disallow, -a/-A by hand; \
-            quirk: a block body that is a lone variable is not its own descendant, \
-            so `foo { _1 }` is not reported",
+    notes: "verified 0 diffs: spec corpus (4 styles, 3.3/3.4), 5 default repos, 4 styles at Ruby 3.4 (+parser_prism) on rails/mastodon/discourse (56k offenses with always), 3.3/2.7, -a/-A spec+repos+3.4 variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, &., numbered/it blocks, lambdas); quirk kept: a lone-variable body like `foo { _1 }` is not reported",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

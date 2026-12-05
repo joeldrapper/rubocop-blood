@@ -56,9 +56,9 @@ pub const COP_NAME: &str = "Style/AccessorGrouping";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AccessorGrouping),
-    notes: "both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle separated on default repos; autocorrect native (-a/-A, both styles, 0 diffs). Parser sibling lists and comment association rebuilt on Prism; upstream's NoMethodError when an accessor's left sibling is a Symbol/Integer child (`x = attr_reader :a`, numblock/itblock bodies, csend args) reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction up to a trailing argument comment swallows a closing `)`/`]`/`end` between them, as upstream",
+    notes: "verified 12-05, both EnforcedStyles native, 0 diffs: spec corpus + default/* + src/* copdiff, 5-repo difftest, spec suite (37), autocorrect -a/-A on repos + mini corpus, separated on src/* (offenses and -a/-A), Ruby 2.7/3.4 + parser_prism, edge files (visibility, comments/YARD, `#:` annotations, sigs, sclass, Struct.new/Class.new blocks, splat/string args, modifier if, CRLF, Shift_JIS). Upstream NoMethodError when an accessor's left sibling is a Symbol/Integer child reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction to a trailing argument comment swallows a closing `)`/`]`/`end`, as upstream",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

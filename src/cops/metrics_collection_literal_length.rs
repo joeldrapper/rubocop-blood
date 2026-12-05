@@ -32,10 +32,13 @@ pub const COP_NAME: &str = "Metrics/CollectionLiteralLength";
 const MSG: &str = "Avoid hard coding large quantities of data in code. Prefer reading the data from an external source.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CollectionLiteralLength),
-    notes: "0 diffs: spec corpus, 10 corpus variants, Max 0/1/1.5/2 stress (Ruby 2.7, 3.4); \
-            rescue lists, implicit arrays, keyword hashes, Set[] in op-assign",
+    notes: "0 diffs vs 1.92.3: spec corpus (6) and full spec-suite difftest --only (8); 5 repos own+default \
+            config (8); default repos + edge files at Max 0/1/2 x Ruby 2.7/3.4, Max 0 parser_prism, \
+            Max 0/1/2/3/250/1.5/-1/.inf/nil/\"3\" (bridged), LengthThreshold 1 and 0+Max 2 (ignored); \
+            edge shapes: rescue lists, implicit/splat arrays, keyword hashes, anonymous forwarding, \
+            patterns, Set[]/::Set[] incl. op-assign, csend/[]= and Hash[]/Array[] not counted",
 };
 
 pub struct CollectionLiteralLength;

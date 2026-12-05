@@ -27,9 +27,9 @@ pub const COP_NAME: &str = "Style/HashLikeCase";
 const MSG: &str = "Consider replacing `case-when` with a hash lookup.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashLikeCase),
-    notes: "",
+    notes: "0 diffs: spec corpus, 10 corpus dirs (src + default), MinBranchesCount 1/2/3/4/10/nil/false/0x2/1_0 and invalid values (0, -1, 2.0, true, '3': bridge, as upstream raises) on edge files + 2 repos, TargetRubyVersion 2.7/3.3/3.4 (Parser vs Prism translation: signed numerics `- 1`, `+3.0`, `- 2i`), str/dstr/sym/dsym conditions and bodies (multi-line, adjacent, heredocs, `__FILE__`, `?a`, `%s`, line continuations), composite and operator bodies (`!`/`not`, `==`/`<=>`/`*`, `&.`, literal blocks, `and`/`or`, ranges, regexp/xstr/dsym interpolation, splats, `**`, shorthand hash), empty/comment-only/`nil` else, numbered params/`it`/safe navigation, disable directives, CRLF, BOM, tabs, multibyte, `__END__`, Shift_JIS/ISO-8859-1/binary; no autocorrect upstream",
 };
 
 pub struct HashLikeCase;

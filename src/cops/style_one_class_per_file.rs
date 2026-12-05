@@ -31,9 +31,11 @@ const MSG: &str = "Do not define multiple classes/modules at the top level in a 
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&OneClassPerFile),
-    notes: "zero diffs: spec corpus and real-world corpus, `AllowedClasses` exercised",
+    notes: "0 diffs: spec corpus (122), 5 repos src/default, default repos with a non-empty `AllowedClasses` \
+            (-c); edge cases (parenthesized programs, nested parens, kwbegin, modifiers, `self::`/`::` paths, \
+            `__END__`, Latin-1 names, Ruby 2.7/3.4) match upstream; no autocorrect",
 };
 
 pub struct OneClassPerFile;

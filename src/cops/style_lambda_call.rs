@@ -35,8 +35,8 @@ pub const COP_NAME: &str = "Style/LambdaCall";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&LambdaCall),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff specs+default+src (152), braces on default (4992), difftest default/specs (68), -a/-A default, braces -a/-A default, mini spec corpus; edge file (heredocs, comments, CRLF, iso-8859-1, op-asgn, &., ::, numblock/itblock, nested) under call/braces x 2.7/3.4 x whitequark/prism and Safe/SafeAutoCorrect/AutoCorrect variants",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

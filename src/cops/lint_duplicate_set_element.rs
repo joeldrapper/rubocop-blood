@@ -87,6 +87,7 @@ impl super::ConfiguredCop for Cfg {
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: whitequark,
+                legacy_static_regexp: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             it_lvar,

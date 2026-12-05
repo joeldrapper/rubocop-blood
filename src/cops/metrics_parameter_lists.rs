@@ -30,8 +30,8 @@ pub const COP_NAME: &str = "Metrics/ParameterLists";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&ParameterLists),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 10 corpus variants, Max/MaxOptionalParameters 0 stress (CountKeywordArgs true/false, Ruby 2.7, 3.4)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus (6), spec-suite difftest --only (14), 5 repos own+default (988), edge files at 2.7/3.3 parser_prism/3.4, Max/MaxOptionalParameters 0 x CountKeywordArgs true/false at 2.7/3.4/parser_prism, Max 2, default 3.4/parser_prism. Negative Max goes to the bridge; since #273 its whole-run abort (exit 2, same stdout) matches upstream on all 10 corpus variants (the stderr backtrace is shorter)",
 };
 
 pub struct ParameterLists;

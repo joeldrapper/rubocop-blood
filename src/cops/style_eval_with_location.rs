@@ -37,7 +37,8 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::SourceFile;
+use crate::rstring::State;
+use crate::source::{Quote, SourceFile};
 use ruby_prism::{CallNode, Node, Visit};
 
 use super::util;
@@ -46,9 +47,9 @@ pub const COP_NAME: &str = "Style/EvalWithLocation";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EvalWithLocation),
-    notes: "0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted)",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -270,21 +271,32 @@ impl Checker<'_> {
         self.offenses.push(offense);
     }
 
-    fn replace_offense(&mut self, message: String, node: &Node<'_>, replacement: &str) {
+    /// Adds the offense for `node`, whose message `format` built with
+    /// `quote`.
+    fn replace_offense(
+        &mut self,
+        message: String,
+        quote: &Quote,
+        node: &Node<'_>,
+        replacement: &str,
+    ) {
         let (b, e) = range(node);
-        self.push(util::offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            b,
-            e,
-            Some(vec![Edit {
-                begin: b,
-                end: e,
-                replacement: replacement.as_bytes().to_vec(),
-                replacement_json: None,
-            }]),
-        ));
+        self.push(
+            util::offense(
+                COP_NAME,
+                Severity::Convention,
+                message,
+                b,
+                e,
+                Some(vec![Edit {
+                    begin: b,
+                    end: e,
+                    replacement: replacement.as_bytes().to_vec(),
+                    replacement_json: None,
+                }]),
+            )
+            .with_message_state(quote.state(State::FORMATTED_BINARY)),
+        );
     }
 
     fn on_send(&mut self, node: &CallNode<'_>) {
@@ -382,11 +394,12 @@ impl Checker<'_> {
             return;
         }
         let (b, e) = range(file_node);
+        let quote = self.source.quote(b, e);
         let message = format!(
             "Incorrect file for `{method_name}`; use `__FILE__` instead of `{}`.",
-            self.source.text(b, e)
+            quote.text
         );
-        self.replace_offense(message, file_node, "__FILE__");
+        self.replace_offense(message, &quote, file_node, "__FILE__");
     }
 
     fn check_line(&mut self, method_name: &str, line_node: &Node<'_>, code: &Node<'_>) {
@@ -428,11 +441,12 @@ impl Checker<'_> {
     ) {
         let expected = expected_line(sign, line_diff);
         let (b, e) = range(line_node);
+        let quote = self.source.quote(b, e);
         let message = format!(
             "Incorrect line number for `{method_name}`; use `{expected}` instead of `{}`.",
-            self.source.text(b, e)
+            quote.text
         );
-        self.replace_offense(message, line_node, &expected);
+        self.replace_offense(message, &quote, line_node, &expected);
     }
 
     /// `missing_line(node, code)`.

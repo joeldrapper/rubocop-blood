@@ -55,12 +55,14 @@ const OPERATOR_METHODS: &[&str] = &[
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantBegin),
-    notes: "zero diffs: spec corpus, 5 repos (default + src), LineLength/SpaceInsideParens/\
-            MultilineMemoization/TargetRuby 2.4 variants, autocorrect -a/-A (repos + rubocop specs); \
-            reproduces setter csend parents counting as `assignment?` and the ClobberingError \
-            of a modifier-if `end` sharing its statement's line",
+    notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos (default + src), rubocop spec suite, \
+            autocorrect -a/-A (repos + mini corpus), edge files (def/defs/blocks incl. numbered/it, \
+            assignments, post-loops, ternaries, heredocs, comments, CRLF, Shift_JIS) on Ruby \
+            2.4/2.5/2.7/3.4, Prism, LineLength/SpaceInsideParens/MultilineMemoization variants; \
+            reproduces setter csend parents counting as `assignment?` and the ClobberingError of a \
+            modifier-if `end` sharing its statement's line",
 };
 
 pub struct RedundantBegin;

@@ -7,10 +7,12 @@
 //! ranges in the same (hash) order. Each range remembers the directive that
 //! opened it, which gives the offense's comment and the `push`/`pop` wording.
 //!
-//! What the cop cannot see natively is the run's options (`--only`,
-//! `--except`, `--safe`, `--enable-pending-cops`, `--preview`), which upstream
-//! uses for `registry.disabled_names(config)` (the synthetic ranges of
-//! config-disabled cops) and `registry.enabled?`. Both are computed here for
+//! The ranges come from the runner's `comment_config` when there is one, so
+//! the synthetic ranges of config-disabled cops follow the run's mobilized
+//! registry (`--only` leaves none). What the cop cannot see natively is the
+//! run's options (`--only`, `--except`, `--safe`, `--enable-pending-cops`,
+//! `--preview`), which upstream uses for `registry.enabled?`, and, without a
+//! runner, `registry.disabled_names(config)`. Both are computed here for
 //! default options: the whole registry, filtered as `mobilized_cop_classes`
 //! filters it without `--only`/`--except`. With `MaxRangeSize: .inf` (the
 //! default) the result does not depend on the config-disabled list (every
@@ -37,8 +39,10 @@ const STYLE_DIRECTIVE_COP: &str = "Style/DisableCopsWithinSourceCodeDirective";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&MissingCopEnableDirective),
-    notes: "0 diffs: spec corpus, corpus (own/default config). Assumes default run options \
-            (--only/--except/--safe/pending/preview flags) for config-disabled cops",
+    notes: "0 diffs: spec corpus, corpus own config, MaxRangeSize 0/1/2/5/3.0 stress, Prism 3.4, \
+            adversarial. Uses the runner's comment_config (run's mobilized registry). Gap: \
+            `registry.enabled?` assumes default run options, so --only naming a config-disabled \
+            cop (and --safe/pending/preview flags) differ. Non-numeric MaxRangeSize -> bridge",
 };
 
 pub struct MissingCopEnableDirective;
@@ -173,17 +177,28 @@ impl ConfiguredCop for Cfg {
         if !src.windows(7).any(|w| w == b"rubocop") {
             return vec![];
         }
-        let comments = directives::comments(file.parse);
-        let path = file.path.to_string_lossy();
-        let Ok(cc) = CommentConfig::new(
-            src,
-            file.parse,
-            &comments,
-            &path,
-            &self.index,
-            &DirCfg(self),
-        ) else {
-            return vec![];
+        // The runner's `processed_source.comment_config`, built with the
+        // run's mobilized registry (`--only` changes its config-disabled
+        // cops); a fresh one with default options otherwise.
+        let own;
+        let cc = match file.comment_config {
+            Some(cc) => cc,
+            None => {
+                let comments = directives::comments(file.parse);
+                let path = file.path.to_string_lossy();
+                let Ok(cc) = CommentConfig::new(
+                    src,
+                    file.parse,
+                    &comments,
+                    &path,
+                    &self.index,
+                    &DirCfg(self),
+                ) else {
+                    return vec![];
+                };
+                own = cc;
+                &own
+            }
         };
         let mut seen = HashSet::new();
         let mut out = vec![];

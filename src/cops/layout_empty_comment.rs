@@ -61,6 +61,10 @@ impl super::NativeCop for EmptyComment {
             allow_margin: flag("AllowMarginComment"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

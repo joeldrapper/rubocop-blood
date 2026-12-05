@@ -74,6 +74,7 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             file_path: Some(file.path.as_os_str().as_bytes()),
             fold_signed_numeric: whitequark,
+            legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
         };
@@ -214,8 +215,8 @@ impl Checker<'_> {
         }
         .or_else(|| {
             (name == b"==" && in_begin && args.len() == 1 && {
-                let flags = self.eq.sexp_structural(&args[0]);
-                self.eq.sexp_structural(&rhs) == flags || self.eq.sexp_structural(&lhs) == flags
+                let flags = self.eq.sexp(&args[0]);
+                self.eq.sexp(&rhs) == flags || self.eq.sexp(&lhs) == flags
             })
             .then_some("allbits?")
         })
@@ -271,6 +272,7 @@ mod tests {
             src: src.as_bytes(),
             file_path: None,
             fold_signed_numeric: true,
+            legacy_static_regexp: false,
             stale_heredoc_hash: false,
             transcoded: false,
         };

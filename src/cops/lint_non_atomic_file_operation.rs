@@ -228,6 +228,7 @@ impl Walker<'_, '_> {
             file_path: Some(self.file.path.as_os_str().as_bytes()),
             fold_signed_numeric: self.file.config.parser_engine() != "parser_prism",
             stale_heredoc_hash: false,
+            legacy_static_regexp: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
         }
     }

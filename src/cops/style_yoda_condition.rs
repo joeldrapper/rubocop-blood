@@ -41,9 +41,9 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/YodaCondition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&YodaCondition),
-    notes: "0 diffs: spec corpus (all styles), corpus (own/default config), adversarial inputs under every style and both parser engines",
+    notes: "0 diffs (offenses, -a, -A): spec corpus (all 4 styles), full corpus, default repos under each non-default style, edge file (heredoc, CRLF, multibyte, &., numblock/itblock, block pass) under all styles at 2.7/3.4 and parser_prism",
 };
 
 /// `RESTRICT_ON_SEND` (`COMPARISON_OPERATORS`) less `===`
@@ -97,6 +97,10 @@ impl super::NativeCop for YodaCondition {
             equality_only: EQUALITY_ONLY_STYLES.contains(&style),
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

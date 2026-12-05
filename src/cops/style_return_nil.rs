@@ -24,8 +24,10 @@
 //!   never stops nor suppresses (only counts as an ancestor).
 //! * `-> {}` is `(block (lambda) ...)`: Prism's LambdaNode.
 //! * A numblock (`_1`/`it` params with target Ruby >= 2.7) and an itblock
-//!   (`it`, target >= 3.4) are transparent to the first walk (even a lambda
-//!   or `define_method` one) but count as ancestors for the top-level check.
+//!   (`it`, target >= 3.4 under `parser_prism` only: `parser_whitequark`
+//!   reads `it` as a method call at any version) are transparent to the
+//!   first walk (even a lambda or `define_method` one) but count as
+//!   ancestors for the top-level check.
 //!   Below those versions Parser reads `_1`/`it` as method calls, so the
 //!   block is a plain `block` without arguments.
 //! * `args_node.children.empty?`: shadow args (`|;x|`) and `**nil` count as
@@ -47,9 +49,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/ReturnNil";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ReturnNil),
-    notes: "",
+    notes: "0 diffs: copdiff/difftest repos+full rubocop spec suite, -a/-A on repos+minicorpus, EnforcedStyle return+return_nil on repos and an edge file (&., numblock/itblock, lambda/define_method, ternary/&&/or, heredoc, CRLF, multibyte) at Ruby 2.6/2.7/3.3/3.4 x parser_whitequark/parser_prism, enabled without --only; itblock only under parser_prism",
 };
 
 const RETURN_MSG: &str = "Use `return` instead of `return nil`.";
@@ -101,7 +103,8 @@ impl super::NativeCop for ReturnNil {
         Ok(Box::new(Cfg {
             style,
             ruby27: v >= 2.7,
-            ruby34: v >= 3.4,
+            // parser_whitequark never builds an `itblock`, even at 3.4.
+            ruby34: v >= 3.4 && config.parser_engine() == "parser_prism",
         }))
     }
 

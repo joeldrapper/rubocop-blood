@@ -14,7 +14,7 @@
 //! * Attribute writes (`foo.send = x`) are sends of `send=`, and op-assigns
 //!   (`foo.send ||= x`) read `send` without arguments: neither is reported.
 //!
-//! No options and no autocorrection.
+//! No options and no autocorrection (upstream has no corrector).
 
 use super::util::{has_parser_args, offense};
 use crate::config::{Config, CopConfig};
@@ -27,9 +27,9 @@ const MSG: &str = "Prefer `Object#__send__` or `Object#public_send` to `send`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StyleSend),
-    notes: "0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect.",
+    notes: "0 diffs: spec corpus, 10 corpus variants, TargetRubyVersion 2.7/3.2/3.4 (Parser gem and Prism translation), fixtures for receiver/no receiver, `&.send`, `::send`, empty parens, block-pass (`&b`, anonymous `&`), `...`/`*`/`**` forwarding, keyword/splat/heredoc args, literal/numbered/`it` blocks, `send=`/op-assign/masgn/rescue/for targets, index on `send`, nested sends, interpolation, `=~` match-with-lvasgn, multi-line dot chains, disable directives, CRLF, BOM, tabs, multibyte, `__END__`, ISO-8859-1, Shift_JIS. No options; no autocorrect upstream.",
 };
 
 pub struct StyleSend;

@@ -83,6 +83,7 @@ impl super::ConfiguredCop for Configured {
                 fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
                 // Node `==` compares children after Parser's dedent.
                 stale_heredoc_hash: false,
+                legacy_static_regexp: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             offenses: vec![],
