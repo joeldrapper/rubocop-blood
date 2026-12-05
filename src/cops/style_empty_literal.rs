@@ -88,6 +88,10 @@ impl super::NativeCop for EmptyLiteral {
                 .cop_enabled_in_config("Style/FrozenStringLiteralComment"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Cfg {

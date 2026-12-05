@@ -133,6 +133,10 @@ impl super::NativeCop for TrivialAccessors {
             allowed,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Config {

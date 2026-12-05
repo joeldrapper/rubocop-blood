@@ -48,6 +48,10 @@ impl super::NativeCop for GlobalStdStream {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

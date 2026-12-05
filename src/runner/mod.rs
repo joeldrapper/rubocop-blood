@@ -126,6 +126,12 @@ pub struct RunCtx {
     pub editor_mode: bool,
     pub color: bool,
     pub env: Env,
+    /// Upstream's `Runner#run_in_parallel?`, set once the target files are
+    /// known: `-P` (given or by default) and more than one file. Its
+    /// `Parallel.each` loads `concurrent-ruby` (and with it `timeout`) in
+    /// the parent before forking, which `Lint/ShadowedException`'s
+    /// `const_get` can see.
+    pub parallel: bool,
 }
 
 impl RunCtx {
@@ -470,7 +476,7 @@ fn execute_runner(
         cwd: Some(env.cwd.clone()),
         ..PoolOptions::default()
     });
-    let ctx = RunCtx {
+    let mut ctx = RunCtx {
         store,
         sel,
         plans: Plans::default(),
@@ -486,6 +492,7 @@ fn execute_runner(
             cwd: env.cwd.to_string_lossy().into_owned(),
             home: std::env::var("HOME").ok(),
         },
+        parallel: false,
     };
 
     // Pre-warm one worker as soon as we know the bridge will be needed, so
@@ -545,6 +552,12 @@ fn execute_runner(
         let _ = out.flush();
         return status::STATUS_SUCCESS;
     }
+    // `run_in_parallel?` (`--diff` and `--auto-gen-config` are refused
+    // above). `Parallel.processor_count` skips `concurrent-ruby` when
+    // `PARALLEL_PROCESSOR_COUNT` is set.
+    ctx.parallel = opts.parallel == Some(true)
+        && files.len() > 1
+        && std::env::var_os("PARALLEL_PROCESSOR_COUNT").is_none();
     let discovery_s = t_discovery.elapsed().as_secs_f64();
     let startup_s = t_start.elapsed().as_secs_f64();
     if needs_bridge {

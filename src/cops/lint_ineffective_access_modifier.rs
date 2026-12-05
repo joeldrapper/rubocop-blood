@@ -32,9 +32,12 @@ use ruby_prism::{CallNode, ClassNode, ModuleNode, Node, Visit};
 pub const COP_NAME: &str = "Lint/IneffectiveAccessModifier";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IneffectiveAccessModifier),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases \
+            (kwbegin nesting/rescue/ensure, lone paren body, private_class_method \
+            names and nil/true/false error, blocks, nested classes); no options, \
+            no autocorrect",
 };
 
 pub struct IneffectiveAccessModifier;
