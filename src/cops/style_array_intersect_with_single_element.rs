@@ -19,7 +19,17 @@
 //!   is a `dsym`, a plain node with no `value`: the corrector block raises
 //!   `NoMethodError` (reported as upstream's cop error at the `send`, and no
 //!   offense is added), unless a directive disables the offense's lines
-//!   (the block is not run then).
+//!   (the block is not run then). Likewise `DstrNode#value`'s `join`
+//!   raises `Encoding::CompatibilityError` on a binary source's word whose
+//!   parts mix a `\u` escape's UTF-8 with other non-ASCII bytes
+//!   (`%W[\u{e9}#{x}\xE9]`) under the Parser gem.
+//! * A value's bytes and encoding are Parser's: in a source in another
+//!   encoding than UTF-8 (Parser lexes the buffer re-encoded to UTF-8),
+//!   literal characters come out transcoded while escape bytes (`\xE9`,
+//!   `\351`, `\M-a`, and a `\u` escape's UTF-8 bytes) stay as they are in
+//!   a UTF-8 string. In a binary source a value is ASCII-8BIT, except that
+//!   the Parser gem (not the Prism engine) makes one with a `\u` escape
+//!   UTF-8.
 
 use super::style_string_hash_keys::symbol;
 use super::style_string_literals::ValueEncoding;
@@ -37,7 +47,9 @@ pub const COP: super::Cop = super::Cop {
             pattern says `send`); `[*]` (a forwarded rest argument) counts as a single \
             element; a `%I` word with interpolation (a `dsym`, no `value`) raises \
             `NoMethodError` in the corrector block, reported as upstream's cop error \
-            with no offense.",
+            with no offense; so does the `Encoding::CompatibilityError` of a binary \
+            source's `%W` word mixing a `\\u` escape with other non-ASCII parts \
+            (Parser gem only).",
 };
 
 const MSG: &str = "Use `include?(element)` instead of `intersect?([element])`.";
@@ -53,11 +65,13 @@ impl super::NativeCop for ArrayIntersectWithSingleElement {
     fn configure(
         &self,
         _cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // No parameters; `Severity`, `AutoCorrect` and `Safe` (the JSON
         // `correction.safe`) are applied by the runner.
-        Ok(Box::new(Configured))
+        Ok(Box::new(Configured {
+            whitequark: config.parser_engine() == "parser_whitequark",
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -65,7 +79,10 @@ impl super::NativeCop for ArrayIntersectWithSingleElement {
     }
 }
 
-struct Configured;
+struct Configured {
+    /// Upstream parses with the Parser gem (not Prism's translation).
+    whitequark: bool,
+}
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
@@ -73,6 +90,7 @@ impl super::ConfiguredCop for Configured {
             file,
             source: file.source,
             enc: ValueEncoding::of(file.source),
+            whitequark: self.whitequark,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -84,6 +102,7 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     source: &'a SourceFile,
     enc: ValueEncoding<'a>,
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -94,11 +113,18 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
     }
 }
 
+/// A `str`/`sym` value as upstream's Ruby string holds it.
+struct Value {
+    bytes: Vec<u8>,
+    /// ASCII-8BIT (else UTF-8).
+    binary: bool,
+}
+
 /// What the correction puts in place of the array.
 enum Replacement {
     Text(Vec<u8>),
-    /// `element.value` on a `dsym`.
-    NoMethod,
+    /// The corrector block raises this (class, message).
+    Raise(&'static str, String),
 }
 
 impl Checker<'_, '_> {
@@ -145,12 +171,12 @@ impl Checker<'_, '_> {
         );
         let replacement = match self.replacement(&array, &element) {
             Replacement::Text(t) => t,
-            Replacement::NoMethod if !self.file.enabled_lines(COP_NAME, begin, end) => {
+            Replacement::Raise(..) if !self.file.enabled_lines(COP_NAME, begin, end) => {
                 // `:disabled`: the corrector block, which raises, is not run.
                 self.push(begin, end, Some(vec![]));
                 return;
             }
-            Replacement::NoMethod => {
+            Replacement::Raise(class, message) => {
                 let (line, column) = self
                     .source
                     .line_index()
@@ -159,9 +185,8 @@ impl Checker<'_, '_> {
                     cop: COP_NAME,
                     line: Some(line as u64),
                     column: Some(column as u64),
-                    class: "NoMethodError".into(),
-                    message: "undefined method `value' for an instance of RuboCop::AST::Node"
-                        .into(),
+                    class: class.into(),
+                    message,
                 });
                 return;
             }
@@ -204,32 +229,68 @@ impl Checker<'_, '_> {
             return Replacement::Text(self.buffer_text(b, e));
         }
         if let Some(sym) = element.as_symbol_node() {
-            let name = self.value_bytes(sym.unescaped(), Some(sym.content_loc()));
+            let name = self.value(
+                sym.unescaped(),
+                sym.is_forced_utf8_encoding(),
+                sym.content_loc(),
+                array,
+            );
             return Replacement::Text(self.symbol_inspect(&name).into_bytes());
         }
         if let Some(s) = element.as_string_node() {
-            let value = self.value_bytes(s.unescaped(), Some(s.content_loc()));
-            return Replacement::Text(self.inspect(&value).into_bytes());
+            let value = self.value(
+                s.unescaped(),
+                s.is_forced_utf8_encoding(),
+                s.content_loc(),
+                array,
+            );
+            return Replacement::Text(inspect(&value).into_bytes());
         }
         if let Some(d) = element.as_interpolated_string_node() {
             // `DstrNode#value`: each child's `value` if it has one (`str`),
-            // else its source.
-            let mut value = vec![];
+            // else its source (in the buffer's encoding), `join`ed.
+            let mut value: Option<Value> = None;
             for part in d.parts().iter() {
-                if let Some(s) = part.as_string_node() {
-                    value.extend(self.value_bytes(s.unescaped(), Some(s.content_loc())));
-                } else if let Some(v) = part.as_embedded_variable_node() {
-                    // Parser's child is the variable itself (`@x`, not `#@x`).
-                    let (b, e) = range(&v.variable().location());
-                    value.extend(self.buffer_text(b, e));
+                let v = if let Some(s) = part.as_string_node() {
+                    self.value(
+                        s.unescaped(),
+                        s.is_forced_utf8_encoding(),
+                        s.content_loc(),
+                        array,
+                    )
                 } else {
-                    let (b, e) = range(&part.location());
-                    value.extend(self.buffer_text(b, e));
-                }
+                    // Parser's child is the variable itself (`@x`, not `#@x`).
+                    let loc = match part.as_embedded_variable_node() {
+                        Some(v) => v.variable().location(),
+                        None => part.location(),
+                    };
+                    let (b, e) = range(&loc);
+                    Value {
+                        bytes: self.buffer_text(b, e),
+                        binary: self.binary(),
+                    }
+                };
+                value = Some(match value {
+                    None => v,
+                    Some(acc) => match join(acc, v) {
+                        Ok(joined) => joined,
+                        Err(message) => {
+                            return Replacement::Raise("Encoding::CompatibilityError", message);
+                        }
+                    },
+                });
             }
-            return Replacement::Text(self.inspect(&value).into_bytes());
+            let value = value.unwrap_or(Value {
+                bytes: vec![],
+                binary: self.binary(),
+            });
+            return Replacement::Text(inspect(&value).into_bytes());
         }
-        Replacement::NoMethod
+        // `element.value` on a `dsym`.
+        Replacement::Raise(
+            "NoMethodError",
+            "undefined method `value' for an instance of RuboCop::AST::Node".into(),
+        )
     }
 
     /// `Range#source` as upstream's buffer holds it.
@@ -239,46 +300,116 @@ impl Checker<'_, '_> {
         out
     }
 
-    /// A `str`/`sym` value as upstream's Ruby string holds it: re-encoded to
-    /// UTF-8 for a source in another encoding (bytes as they are for UTF-8
-    /// and binary sources).
-    fn value_bytes(&self, value: &[u8], content: Option<ruby_prism::Location<'_>>) -> Vec<u8> {
-        if let ValueEncoding::Transcoded(source) = self.enc
-            && !value.is_ascii()
-        {
-            if let Some(c) = content {
-                let (cb, ce) = range(&c);
-                if &self.source.raw[cb..ce] == value {
-                    return source.text(cb, ce).into_owned().into_bytes();
-                }
-            }
-            return source.decode_bytes(value).into_owned().into_bytes();
+    /// A `str`/`sym` value (Prism's `unescaped`, from `content` of a word
+    /// of `array`) as upstream's Ruby string holds it.
+    fn value(
+        &self,
+        unescaped: &[u8],
+        forced_utf8: bool,
+        content: ruby_prism::Location<'_>,
+        array: &ArrayNode<'_>,
+    ) -> Value {
+        let bytes = unescaped.to_vec();
+        if unescaped.is_ascii() {
+            let binary = self.binary();
+            return Value { bytes, binary };
         }
-        value.to_vec()
+        let source = match self.enc {
+            ValueEncoding::Utf8 => {
+                return Value {
+                    bytes,
+                    binary: false,
+                };
+            }
+            ValueEncoding::Binary => {
+                // The Parser gem's `\u` escape appends a UTF-8 string to
+                // the (so far ASCII-only) binary buffer.
+                let binary = !(self.whitequark && forced_utf8);
+                return Value { bytes, binary };
+            }
+            ValueEncoding::Transcoded(source) => source,
+        };
+        let (cb, ce) = range(&content);
+        let raw = &self.source.raw[cb..ce];
+        let bytes = if raw == unescaped {
+            // No escapes: the characters, transcoded.
+            source.text(cb, ce).into_owned().into_bytes()
+        } else if forced_utf8 || raw.is_ascii() {
+            // Every non-ASCII byte is an escape's (Ruby allows a `\u`
+            // escape only beside ASCII characters here).
+            bytes
+        } else {
+            self.reparse(array, &source.text(cb, ce))
+                .unwrap_or_else(|| source.decode_bytes(unescaped).into_owned().into_bytes())
+        };
+        Value {
+            bytes,
+            binary: false,
+        }
     }
 
-    /// `String#inspect`. In a binary source every value is ASCII-8BIT,
-    /// `\u` escapes included (Parser's `str`/`sym` values keep the source
-    /// encoding).
-    fn inspect(&self, value: &[u8]) -> String {
-        if self.binary() {
-            symbol::binary_inspect(value)
-        } else {
-            symbol::utf8_inspect(value, symbol::utf8_external())
+    /// The value of a word with both literal non-ASCII characters and
+    /// byte escapes (`%W[é\xE9]` in ISO-8859-1): Parser unescapes the
+    /// word's UTF-8 buffer text, as Prism does that text in the array's
+    /// delimiters, parsed as UTF-8.
+    fn reparse(&self, array: &ArrayNode<'_>, text: &str) -> Option<Vec<u8>> {
+        let mut src = array.opening_loc()?.as_slice().to_vec();
+        src.extend_from_slice(text.as_bytes());
+        src.extend_from_slice(array.closing_loc()?.as_slice());
+        let result = ruby_prism::parse(&src);
+        let program = result.node();
+        let statements = program.as_program_node()?.statements();
+        let node = statements.body().iter().next()?;
+        let elements = node.as_array_node()?.elements();
+        if elements.len() != 1 {
+            return None;
         }
+        let element = elements.iter().next()?;
+        if let Some(s) = element.as_string_node() {
+            return Some(s.unescaped().to_vec());
+        }
+        element.as_symbol_node().map(|s| s.unescaped().to_vec())
     }
 
     /// `Symbol#inspect`.
-    fn symbol_inspect(&self, name: &[u8]) -> String {
-        if symbol::symname(name, self.binary()) {
-            format!(":{}", String::from_utf8_lossy(name))
+    fn symbol_inspect(&self, name: &Value) -> String {
+        if symbol::symname(&name.bytes, name.binary) {
+            format!(":{}", String::from_utf8_lossy(&name.bytes))
         } else {
-            format!(":{}", self.inspect(name))
+            format!(":{}", inspect(name))
         }
     }
 
     fn binary(&self) -> bool {
         matches!(self.enc, ValueEncoding::Binary)
+    }
+}
+
+/// `acc << v` as `Array#join` appends: the result keeps `acc`'s encoding
+/// unless only `v` has non-ASCII bytes; both having them in different
+/// encodings raises.
+fn join(mut acc: Value, v: Value) -> Result<Value, String> {
+    if acc.binary != v.binary && !v.bytes.is_ascii() {
+        if !acc.bytes.is_ascii() {
+            let name = |binary| if binary { "ASCII-8BIT" } else { "UTF-8" };
+            return Err(format!(
+                "incompatible character encodings: {} and {}",
+                name(acc.binary),
+                name(v.binary)
+            ));
+        }
+        acc.binary = v.binary;
+    }
+    acc.bytes.extend(v.bytes);
+    Ok(acc)
+}
+
+/// `String#inspect`.
+fn inspect(value: &Value) -> String {
+    if value.binary {
+        symbol::binary_inspect(&value.bytes)
+    } else {
+        symbol::utf8_inspect(&value.bytes, symbol::utf8_external())
     }
 }
 
