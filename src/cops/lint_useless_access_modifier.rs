@@ -24,9 +24,11 @@
 //! `bare_access_modifier?`) is tracked alongside: whether the children of
 //! the node being visited are in macro scope.
 //!
-//! Not reproduced: a numbered-parameter or `it` `included` block reached by
-//! a scan is both scanned in place and checked in body mode upstream; here it
-//! is only scanned in place.
+//! A numbered-parameter or `it` `included` block (a Parser `numblock`/
+//! `itblock`: Prism's numbered/`it` parameters, from target Ruby 2.7/3.4 on;
+//! below, a plain `block`) reached by a scan is both
+//! scanned in place and checked in body mode, as upstream (its body is
+//! walked twice; duplicate offense ranges are dropped, as `add_offense` does).
 
 use super::util::{
     BlockKind, block_kind, has_parser_args, is_bare_access_modifier_declaration,
@@ -47,9 +49,12 @@ pub const COP_NAME: &str = "Lint/UselessAccessModifier";
 const ATTRS: &[&[u8]] = &[b"attr", b"attr_reader", b"attr_writer", b"attr_accessor"];
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&UselessAccessModifier),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, corpus (own/default config), \
+            ContextCreatingMethods/MethodCreatingMethods (incl. `included`, \
+            ActiveSupportExtensionsEnabled), numblock/itblock `included` by \
+            target Ruby; -a/-A difftest (repos and specs)",
 };
 
 pub struct UselessAccessModifier;
@@ -58,6 +63,10 @@ pub struct Cfg {
     active_support: bool,
     context_creating: Vec<Vec<u8>>,
     method_creating: Vec<Vec<u8>>,
+    /// Target Ruby >= 2.7: Parser builds `numblock`s.
+    numblock: bool,
+    /// Target Ruby >= 3.4: Parser builds `itblock`s.
+    itblock: bool,
 }
 
 fn method_list(cop_config: &CopConfig, key: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -89,7 +98,10 @@ impl super::NativeCop for UselessAccessModifier {
         cop_config: &CopConfig,
         config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
+            numblock: ruby >= 2.7,
+            itblock: ruby >= 3.4,
             active_support: config
                 .all_cops("ActiveSupportExtensionsEnabled")
                 .is_some_and(Value::truthy),
@@ -372,8 +384,14 @@ impl<'a> Walker<'a> {
         let included = self.cfg.active_support && name == b"included";
         let child_macro = in_macro || ctor;
         if self.frame.is_some() {
-            if included && block_kind(block) == BlockKind::Block {
+            if included && self.is_plain_block(block) {
                 self.block_body_mode(call, block, child_macro);
+            } else if included {
+                // A numbered-parameter or `it` `included` block is scanned in
+                // place and, through `on_numblock`/`on_itblock`, also checked
+                // in body mode; offenses at the same range are reported once.
+                self.block_children(call, block, child_macro);
+                self.body_mode(block.body(), child_macro);
             } else if send && call.receiver().is_none() && name == b"define_method" {
                 self.frame.as_mut().unwrap().unused = None;
                 self.unscanned(|w| w.block_children(call, block, child_macro));
@@ -386,6 +404,16 @@ impl<'a> Walker<'a> {
             self.block_body_mode(call, block, child_macro);
         } else {
             self.block_children(call, block, child_macro);
+        }
+    }
+
+    /// Whether Parser builds a plain `block` (not a `numblock`/`itblock`,
+    /// which exist only from target Ruby 2.7/3.4 on).
+    fn is_plain_block(&self, block: &BlockNode<'_>) -> bool {
+        match block_kind(block) {
+            BlockKind::Block => true,
+            BlockKind::Numblock => !self.cfg.numblock,
+            BlockKind::Itblock => !self.cfg.itblock,
         }
     }
 
