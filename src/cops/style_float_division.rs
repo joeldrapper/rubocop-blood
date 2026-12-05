@@ -20,10 +20,16 @@ pub const COP_NAME: &str = "Style/FloatDivision";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FloatDivision),
-    notes: "zero diffs: spec corpus (all four styles) and real-world corpus; \
-            `a./()` raises NoMethodError as upstream does",
+    notes: "zero diffs: spec corpus and 5 repos (src + default) under the default \
+            config and under each EnforcedStyle (left_coerce, right_coerce, \
+            single_coerce, fdiv; fdiv and left_coerce also at TargetRubyVersion 3.4); \
+            an edge corpus (comments incl. =begin, heredocs, CRLF, disable comments, \
+            csend, numblock/itblock, Regexp.last_match/nth_ref forms, block-pass, \
+            splat and `...` arguments, iso-8859-1) under each style; -a and -A \
+            output identical under each style, including upstream's unbalanced \
+            `.fdiv(&b))` correction; `a./()` raises NoMethodError as upstream does",
 };
 
 pub struct FloatDivision;
