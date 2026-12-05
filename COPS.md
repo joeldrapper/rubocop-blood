@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 11 | 0 | 80 | 303 | 394 |
+| true | 11 | 0 | 79 | 304 | 394 |
 | pending | 9 | 0 | 35 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
@@ -106,7 +106,7 @@ Default-enabled first, then by cost.
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | ported | An `IndentationWidth` (or `Layout/IndentationWidth` `Width`) that upstream's corrector raises on (negative, or 0 with `EnforcedStyle: tabs`) or that is not an integer runs in the bridge. |
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | verified | verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, 10 repo runs, rubocop spec suite (17), mini corpus, and scratch configs (Ruby 2.4-3.4, both parser engines, Safe/SafeAutoCorrect, AutoCorrect: false, ActiveSupportExtensionsEnabled; `&.`, numbered/it blocks, CRLF, Shift_JIS/binary, heredocs, comments); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
-| Layout/EndOfLine | true |  | 988 | 0.18% | ported | `native` is `lf`, as upstream on Linux. |
+| Layout/EndOfLine | true |  | 988 | 0.18% | verified | `native` is `lf`, as upstream on Linux. |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | verified | Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as `BlockNode#multiline?`). Native autocorrect. |
 | Style/RedundantParentheses | true | safe | 960 | 0.18% | verified | Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, Ruby 2.5/2.7/3.3/3.4 x whitequark/prism, Ternary/ParenthesesAroundCondition configs, Latin-1/Shift_JIS/CRLF/binary (scope fragments forced to UTF-8); `children.one?` counts non-nil children; reparse emulates whitequark's `- 1` fold; `(Proc.new)` raises NoMethodError as upstream does |
 | Layout/TrailingWhitespace | true | safe | 933 | 0.17% | verified | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). `__END__\r\r\n` matches upstream at TargetRubyVersion 2.7 (Parser: not a data marker) and 3.4 (Prism: a data marker) since PR #111 |
