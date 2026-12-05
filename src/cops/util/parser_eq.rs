@@ -355,11 +355,74 @@ impl ParserEq<'_> {
         } else if let Some(n) = node.as_defined_node() {
             open(out, b"defined?");
             self.opt(out, Some(n.value()));
+        } else if let Some(n) = node.as_begin_node().filter(|n| {
+            STRUCTURAL_BLOCKS.with(std::cell::Cell::get) && n.begin_keyword_loc().is_some()
+        }) {
+            // `begin ... end`: `(kwbegin ...)`, its body wrapped in
+            // `(rescue ...)` and `(ensure ...)` as Parser does.
+            open(out, b"kwbegin");
+            if n.rescue_clause().is_some() || n.ensure_clause().is_some() {
+                out.push(b' ');
+                self.kwbegin_body(&n, out);
+            } else if let Some(s) = n.statements() {
+                for c in &s.body() {
+                    self.opt(out, Some(c));
+                }
+            }
         } else {
             open(out, b"?");
             bytes(out, node.location().as_slice());
         }
         out.push(b')');
+    }
+
+    /// The single child of a `kwbegin` with rescue/ensure:
+    /// `(ensure (rescue body resbody... else) ensure_body)`.
+    fn kwbegin_body(&self, n: &ruby_prism::BeginNode<'_>, out: &mut Vec<u8>) {
+        let ensure = n.ensure_clause();
+        if ensure.is_some() {
+            open(out, b"ensure ");
+        }
+        if let Some(r) = n.rescue_clause() {
+            open(out, b"rescue");
+            self.body(out, n.statements());
+            let mut clause = Some(r);
+            while let Some(c) = clause {
+                out.push(b' ');
+                open(out, b"resbody");
+                let exceptions = c.exceptions();
+                if exceptions.is_empty() {
+                    out.extend_from_slice(b" nil");
+                } else {
+                    out.push(b' ');
+                    open(out, b"array");
+                    for e in &exceptions {
+                        self.opt(out, Some(e));
+                    }
+                    out.push(b')');
+                }
+                match c.reference() {
+                    Some(r) => bytes(out, r.location().as_slice()),
+                    None => out.extend_from_slice(b" nil"),
+                }
+                self.body(out, c.statements());
+                out.push(b')');
+                clause = c.subsequent();
+            }
+            match n.else_clause() {
+                Some(e) => self.body(out, e.statements()),
+                None => out.extend_from_slice(b" nil"),
+            }
+            out.push(b')');
+        } else {
+            let mut body = vec![];
+            self.body(&mut body, n.statements());
+            out.extend_from_slice(body.strip_prefix(b" ").unwrap_or(&body));
+        }
+        if let Some(e) = ensure {
+            self.body(out, e.statements());
+            out.push(b')');
+        }
     }
 
     /// The `send`/`csend` children of a call (its block aside).
