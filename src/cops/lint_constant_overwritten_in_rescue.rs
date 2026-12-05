@@ -16,6 +16,7 @@
 
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{RescueNode, Visit};
 
 pub const COP_NAME: &str = "Lint/ConstantOverwrittenInRescue";
@@ -50,13 +51,13 @@ impl super::NativeCop for ConstantOverwrittenInRescue {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(file.source, &file.parse.node())
     }
 }
 
-pub fn check(src: &[u8], root: &ruby_prism::Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &ruby_prism::Node<'_>) -> Vec<Offense> {
     let mut w = Walker {
-        src,
+        source,
         offenses: vec![],
     };
     w.visit(root);
@@ -64,7 +65,7 @@ pub fn check(src: &[u8], root: &ruby_prism::Node<'_>) -> Vec<Offense> {
 }
 
 struct Walker<'s> {
-    src: &'s [u8],
+    source: &'s SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -92,8 +93,11 @@ impl Walker<'_> {
             return;
         };
         let constant = reference.location();
-        let constant =
-            String::from_utf8_lossy(&self.src[constant.start() as usize..constant.end() as usize]);
+        // The message quotes the constant in Parser's (UTF-8 transcoded)
+        // buffer text, so non-UTF-8 sources decode through the source.
+        let constant = self
+            .source
+            .text(constant.start() as usize, constant.end() as usize);
         let (begin, end) = (assoc.start() as usize, assoc.end() as usize);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
@@ -121,7 +125,8 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node())
+        let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        check(&source, &result.node())
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];
