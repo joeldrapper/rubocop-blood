@@ -22,8 +22,8 @@ use ruby_prism::Node;
 pub const COP_NAME: &str = "Style/TopLevelMethodDefinition";
 pub const COP: super::Cop = super::Cop {
     native: Some(&TopLevelMethodDefinition),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run)",
+    status: super::Status::Verified,
+    notes: "0 diffs (1.92.3): copdiff spec+12 real-world dirs (706 offenses), difftest repos + rubocop specs (4804); no options/autocorrect; edge file (parens/kwbegin roots, csend, block arities, numblock/itblock, endless/heredoc defs, CRLF, multibyte, __END__) at 2.7/3.4/parser_prism, with and without Enabled: true",
 };
 
 const MSG: &str = "Do not define methods at the top-level.";
