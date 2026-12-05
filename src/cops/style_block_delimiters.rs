@@ -180,6 +180,10 @@ impl super::ConfiguredCop for Configured {
             &|b, e| file.enabled_lines(COP_NAME, b, e),
             &|b, e, out| file.source.buffer_bytes(b, e, out),
             file.config.target_ruby_version() >= 3.4,
+            {
+                let enc = file.source.encoding();
+                !enc.is_binary() && enc.name != "UTF-8"
+            },
         )
     }
 }
@@ -194,6 +198,7 @@ pub fn check(
     enabled: &dyn Fn(usize, usize) -> bool,
     buffer: &dyn Fn(usize, usize, &mut Vec<u8>),
     itblocks: bool,
+    transcoded: bool,
 ) -> Vec<Offense> {
     let mut by_line = HashMap::new();
     for c in comments {
@@ -207,6 +212,7 @@ pub fn check(
         buffer,
         comments: by_line,
         itblocks,
+        transcoded,
         stack: vec![],
         ignored: vec![],
         offenses: vec![],
@@ -313,6 +319,8 @@ struct Walker<'a, 'pr> {
     buffer: &'a dyn Fn(usize, usize, &mut Vec<u8>),
     comments: HashMap<usize, Comment>,
     itblocks: bool,
+    /// The source is neither UTF-8 nor binary (Parser sees it transcoded).
+    transcoded: bool,
     stack: Vec<Node<'pr>>,
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -790,12 +798,20 @@ impl<'a, 'pr> Walker<'a, 'pr> {
     /// when the node is no block. Parameters compare by their source without
     /// whitespace; a `rescue`/`ensure` body by its source.
     fn block_sexp(&self, n: &Node<'_>) -> Option<Vec<u8>> {
-        use crate::cops::util::{parser_args, parser_sexp};
+        use crate::cops::util::parser_args;
+        let eq = crate::cops::util::ParserEq {
+            src: self.src,
+            file_path: None,
+            fold_signed_numeric: false,
+            legacy_static_regexp: false,
+            stale_heredoc_hash: false,
+            transcoded: self.transcoded,
+        };
         let mut out: Vec<u8> = vec![];
         let sx = |out: &mut Vec<u8>, n: Option<Node<'_>>| match n {
             Some(n) => {
                 out.push(b' ');
-                out.extend(parser_sexp(self.src, &n));
+                out.extend(eq.sexp(&n));
             }
             None => out.extend_from_slice(b" nil"),
         };
@@ -1570,6 +1586,7 @@ mod tests {
             &cfg(style),
             &|_, _| true,
             &|b, e, out| out.extend_from_slice(&src.as_bytes()[b..e]),
+            false,
             false,
         )
         .into_iter()
