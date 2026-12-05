@@ -22,9 +22,10 @@
 //!   file's `CommentConfig` directly (`processed_source.comment_config`, so
 //!   directives count even under `--ignore-disable-comments`, and a cop
 //!   disabled in the config, `pending` included, is disabled everywhere).
-//!   On a binary line with non-ASCII bytes, an allowed pattern with a fixed
-//!   UTF-8 encoding makes upstream's `match?` raise; that error is reported
-//!   instead of an offense.
+//!   Allowed patterns run natively only when plainly ASCII
+//!   ([`plain_ascii_pattern`]): anything that could give the regexp a fixed
+//!   or non-ASCII encoding (which changes how it matches a binary line, or
+//!   makes `match?` raise) bridges.
 //! * The corrector block calls `ignore_node`, and only runs when the
 //!   offense's lines are not disabled for this cop (`enabled_lines?`, true
 //!   everywhere under `--ignore-disable-comments`), so nested corrections
@@ -61,12 +62,12 @@ pub const COP: super::Cop = super::Cop {
             3.3 and 3.4 with every Layout/LineLength option (Max, disabled/pending, AllowURI, \
             URISchemes, AllowCopDirectives, AllowedPatterns), IndentationStyle/Width and \
             SpaceInsideParens styles. Fixed in verification: binary sources measured in bytes, \
-            and a fixed-UTF-8 AllowedPattern on a non-ASCII binary line raises as upstream. \
-            Review fixes: regexp comments ((?#..), x-mode #) don't make a pattern fixed-UTF-8; \
-            each high byte has its own stand-in (U+40000 + byte, unassigned) in no character \
-            class, as in Ruby's binary match. \
-            A pattern the shared regex compiler rejects (`\\u{41 e9}`), or a regexp with the \
-            `/n` flag (ASCII-8BIT, bytewise), bridges.",
+            each high byte a distinct stand-in (U+40000 + byte, unassigned) in no character \
+            class, as in Ruby's binary match. AllowedPatterns run natively only when plainly \
+            ASCII; one with a non-ASCII character, \\p, \\u, \\o, \\x or octal escape of 0x80+, \
+            \\M-, \\C-, \\c or \\N, a /n regexp, or one the shared regex compiler rejects \
+            bridges (upstream's encoding behaviour, CompatibilityError included, is not \
+            emulated).",
 };
 
 pub struct IfUnlessModifier;
@@ -77,9 +78,8 @@ pub struct Settings {
     pub max: Option<i64>,
     /// `Layout/IndentationStyle` `IndentationWidth` (or the fallbacks).
     pub tab_width: i64,
-    /// Each pattern, and whether Ruby gives it a fixed UTF-8 encoding
-    /// ([`fixed_utf8`]).
-    pub allowed_patterns: Vec<(onig::Regex, bool)>,
+    /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
+    pub allowed_patterns: Vec<onig::Regex>,
     pub allow_cop_directives: bool,
     /// The URI regexp when `AllowURI` is set.
     pub uri: Option<onig::Regex>,
@@ -139,9 +139,12 @@ impl super::NativeCop for IfUnlessModifier {
             None | Some(Value::Nil) | Some(Value::Bool(false)) => {}
             Some(Value::Array(items)) => {
                 for item in items.iter() {
-                    let (re, fixed) = match item {
-                        Value::Str(s) => {
-                            (crate::config::regex::compile(s, 0), fixed_utf8(s, false))
+                    let re = match item {
+                        Value::Str(src) => {
+                            if !plain_ascii_pattern(src) {
+                                return Err(format!("AllowedPatterns {src:?} not plain ASCII"));
+                            }
+                            crate::config::regex::compile(src, 0)
                         }
                         Value::Regexp(r) => {
                             use crate::config::value::Regexp;
@@ -159,15 +162,18 @@ impl super::NativeCop for IfUnlessModifier {
                                     r.options
                                 ));
                             }
-                            (
-                                crate::config::regex::compile(&r.source, r.options),
-                                fixed_utf8(&r.source, r.options & Regexp::EXTENDED != 0),
-                            )
+                            if !plain_ascii_pattern(&r.source) {
+                                return Err(format!(
+                                    "AllowedPatterns /{}/ not plain ASCII",
+                                    r.source
+                                ));
+                            }
+                            crate::config::regex::compile(&r.source, r.options)
                         }
                         v => return Err(format!("AllowedPatterns entry {}", v.inspect())),
                     };
                     let re = re.map_err(|e| format!("AllowedPatterns: {e}"))?;
-                    allowed_patterns.push((re, fixed));
+                    allowed_patterns.push(re);
                 }
             }
             Some(v) => return Err(format!("AllowedPatterns {}", v.inspect())),
@@ -214,23 +220,18 @@ impl super::NativeCop for IfUnlessModifier {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let (offenses, errors) = run(
+        check(
             file.source,
             file.parse,
             self,
             file.comment_config,
             file.ignore_disable_comments,
-        );
-        for e in errors {
-            file.cop_error(e);
-        }
-        offenses
+        )
     }
 }
 
 /// Runs the cop over one parsed file. `cc` is the file's directives,
 /// `ignore_disable_comments` upstream's option of that name.
-#[cfg(test)]
 pub fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
@@ -238,17 +239,6 @@ pub fn check(
     cc: Option<&CommentConfig>,
     ignore_disable_comments: bool,
 ) -> Vec<Offense> {
-    run(source, parse, cfg, cc, ignore_disable_comments).0
-}
-
-/// [`check`], with the errors upstream raises (see [`Walker::errors`]).
-fn run(
-    source: &SourceFile,
-    parse: &ruby_prism::ParseResult<'_>,
-    cfg: &Settings,
-    cc: Option<&CommentConfig>,
-    ignore_disable_comments: bool,
-) -> (Vec<Offense>, Vec<super::CopError>) {
     let comments = crate::directives::comments(parse);
     let mut by_line: Vec<(usize, Comment)> = Vec::with_capacity(comments.len());
     let index = source.line_index();
@@ -274,10 +264,9 @@ fn run(
         ignored: vec![],
         seen: HashSet::new(),
         offenses: vec![],
-        errors: std::cell::RefCell::new(vec![]),
     };
     w.visit(&parse.node());
-    (w.offenses, w.errors.into_inner())
+    w.offenses
 }
 
 // ---------------------------------------------------------------------------
@@ -623,10 +612,6 @@ struct Walker<'a, 'pr> {
     ignored: Vec<(usize, usize)>,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
-    /// Exceptions upstream's `on_if` raises: a fixed-UTF-8 allowed pattern
-    /// matched against a binary source's line with non-ASCII bytes
-    /// (`Encoding::CompatibilityError`), which ends that `on_if`.
-    errors: std::cell::RefCell<Vec<super::CopError>>,
 }
 
 impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
@@ -1442,13 +1427,11 @@ impl<'pr> Walker<'_, 'pr> {
             return false;
         }
         let line = self.measured_line(line0);
-        !self.acceptable_line_length(&line, line0, r.0) && !self.another_statement_on_same_line(k)
+        !self.acceptable_line_length(&line, line0) && !self.another_statement_on_same_line(k)
     }
 
-    /// `acceptable_line_length?` for the line of the `if` at `at`. Where
-    /// upstream raises, records the error and says the line is acceptable,
-    /// so no offense follows.
-    fn acceptable_line_length(&self, line: &str, line0: usize, at: usize) -> bool {
+    /// `acceptable_line_length?`.
+    fn acceptable_line_length(&self, line: &str, line0: usize) -> bool {
         let Some(max) = self.cfg.max else {
             return true;
         };
@@ -1463,26 +1446,15 @@ impl<'pr> Walker<'_, 'pr> {
         {
             return true;
         }
-        // `matches_allowed_pattern?`: a binary line with non-ASCII bytes is
-        // incompatible with a fixed-UTF-8 pattern, and `match?` raises.
-        let high = self.src.encoding().is_binary() && !line.is_ascii();
-        for (re, fixed) in &self.cfg.allowed_patterns {
-            if high && *fixed {
-                let (l, c) = self.src.line_index().line_col(at);
-                self.errors.borrow_mut().push(super::CopError {
-                    cop: COP_NAME,
-                    line: Some(l as u64),
-                    column: Some(c as u64),
-                    class: "Encoding::CompatibilityError".into(),
-                    message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT \
-                              string)"
-                        .into(),
-                });
-                return true;
-            }
-            if re.find(line).is_some() {
-                return true;
-            }
+        // `matches_allowed_pattern?`. The patterns are plain ASCII, so they
+        // match a binary line too (its high bytes as stand-ins).
+        if self
+            .cfg
+            .allowed_patterns
+            .iter()
+            .any(|re| re.find(line).is_some())
+        {
+            return true;
         }
         if self.cfg.allow_cop_directives && self.directive_on_line(line0) {
             let before = before_comment(line.as_bytes());
@@ -1678,120 +1650,64 @@ impl<'pr> Walker<'_, 'pr> {
     }
 }
 
-/// `Regexp.new(source).fixed_encoding?` for a UTF-8 source (`extended`
-/// for the `x` option): whether it holds a non-ASCII character, or, outside
-/// comments (`(?#...)`, and `#` to the end of the line in extended mode), a
-/// `\u` or `\x` escape of a non-ASCII character or a `\p{...}` property.
-fn fixed_utf8(source: &str, extended: bool) -> bool {
+/// Whether an `AllowedPatterns` source is plainly ASCII, so that Ruby
+/// builds a US-ASCII regexp that matches UTF-8 and binary lines alike
+/// without raising. Conservatively false for anything that could give it a
+/// fixed or non-ASCII encoding, or that the matcher may treat differently:
+/// a non-ASCII character, `\p`/`\P`, `\u`, `\x` of 0x80 or more, `\o{..}`,
+/// an octal escape of `\200` or more, `\M-`, `\C-`, `\c` and `\N`. Escapes
+/// are found even inside regexp comments (bridging is always safe).
+fn plain_ascii_pattern(source: &str) -> bool {
     if !source.is_ascii() {
-        return true;
+        return false;
     }
     let b = source.as_bytes();
-    let hex =
-        |s: &[u8]| -> Option<u32> { u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok() };
-    // The extended flag of each open group, innermost last.
-    let mut groups = vec![extended];
-    let mut class_depth = 0usize;
     let mut i = 0;
     while i < b.len() {
-        let x = *groups.last().expect("outermost group");
-        match b[i] {
-            b'\\' => {
-                match b.get(i + 1) {
-                    Some(b'p' | b'P') if b.get(i + 2) == Some(&b'{') => return true,
-                    Some(b'u') if b.get(i + 2) == Some(&b'{') => {
-                        let end = b[i..]
-                            .iter()
-                            .position(|&c| c == b'}')
-                            .map_or(b.len(), |e| i + e);
-                        let body = std::str::from_utf8(&b[i + 3..end]).unwrap_or("");
-                        if body
-                            .split_ascii_whitespace()
-                            .any(|h| hex(h.as_bytes()).is_some_and(|v| v >= 0x80))
-                        {
-                            return true;
-                        }
-                    }
-                    Some(b'u') => {
-                        if b.get(i + 2..i + 6).and_then(hex).is_some_and(|v| v >= 0x80) {
-                            return true;
-                        }
-                    }
-                    Some(b'x') => {
-                        let n = b[i + 2..]
-                            .iter()
-                            .take(2)
-                            .take_while(|c| c.is_ascii_hexdigit())
-                            .count();
-                        if n > 0 && hex(&b[i + 2..i + 2 + n]).is_some_and(|v| v >= 0x80) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 2;
-            }
-            b'[' => {
-                class_depth += 1;
-                i += 1;
-            }
-            b']' if class_depth > 0 => {
-                class_depth -= 1;
-                i += 1;
-            }
-            _ if class_depth > 0 => i += 1,
-            b'(' if b[i..].starts_with(b"(?#") => {
-                // A comment, to the first unescaped `)`.
-                i += 3;
-                while i < b.len() && b[i] != b')' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b'(' => {
-                // `(?imx-imx)` sets the flags for the rest of the group,
-                // `(?imx-imx:...)` for a new group; any other group inherits.
-                let mut new_x = x;
-                let mut j = i + 1;
-                if b.get(j) == Some(&b'?') {
-                    j += 1;
-                    let mut on = true;
-                    while let Some(&c) = b.get(j) {
-                        match c {
-                            b'-' => on = false,
-                            b'x' => new_x = on,
-                            b'i' | b'm' => {}
-                            _ => break,
-                        }
-                        j += 1;
-                    }
-                    if j > i + 2 && b.get(j) == Some(&b')') {
-                        *groups.last_mut().expect("outermost group") = new_x;
-                        i = j + 1;
-                        continue;
-                    }
-                    if b.get(j) != Some(&b':') {
-                        new_x = x;
-                    }
-                }
-                groups.push(new_x);
-                i += 1;
-            }
-            b')' => {
-                if groups.len() > 1 {
-                    groups.pop();
-                }
-                i += 1;
-            }
-            b'#' if x => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
         }
+        let Some(&c) = b.get(i + 1) else {
+            break;
+        };
+        match c {
+            b'p' | b'P' | b'u' | b'o' | b'M' | b'C' | b'c' | b'N' => return false,
+            b'x' => {
+                let digits = b[i + 2..]
+                    .iter()
+                    .take(2)
+                    .take_while(|d| d.is_ascii_hexdigit())
+                    .count();
+                if b.get(i + 2) == Some(&b'{')
+                    || (digits > 0
+                        && std::str::from_utf8(&b[i + 2..i + 2 + digits])
+                            .ok()
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .is_some_and(|v| v >= 0x80))
+                {
+                    return false;
+                }
+            }
+            b'0'..=b'7' => {
+                let digits = b[i + 1..]
+                    .iter()
+                    .take(3)
+                    .take_while(|d| (b'0'..=b'7').contains(d))
+                    .count();
+                let v = std::str::from_utf8(&b[i + 1..i + 1 + digits])
+                    .ok()
+                    .and_then(|o| u32::from_str_radix(o, 8).ok())
+                    .unwrap_or(0);
+                if v >= 0o200 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 2;
     }
-    false
+    true
 }
 
 /// A binary source's bytes as text to measure and match: one character
@@ -2268,45 +2184,40 @@ mod tests {
     }
 
     #[test]
-    fn fixed_encoding_patterns() {
-        // As Ruby 3.3's `Regexp.new(s, x ? Regexp::EXTENDED : 0).fixed_encoding?`.
-        let cases: &[(&str, bool, bool)] = &[
-            ("\u{e9}", false, true),
-            ("\\p{L}", false, true),
-            ("\\P{L}", false, true),
-            ("\\u00e9", false, true),
-            ("\\u{e9}", false, true),
-            ("\\xC3\\xA9", false, true),
-            ("[\\p{L}]", false, true),
-            ("x # \\p{L}", false, true),
-            ("(?#[)\\p{L}", false, true),
-            ("(?x)[#]\\p{L}", false, true),
-            ("(?x)x \\# \\p{L}", false, true),
-            ("(?x)x(?-x) # \\p{L}\n", false, true),
-            ("(?x)(?#a)\\p{L}", false, true),
-            ("(?x) x # c\n \\p{L}", false, true),
-            ("(?x)[a # \\p{L}]", false, true),
-            ("(?-x)x # \\p{L}\n", true, true),
-            ("(?#\u{e9})x", false, true),
-            ("a", false, false),
-            ("\\u0041", false, false),
-            ("\\u{41}", false, false),
-            ("\\x41", false, false),
-            ("\\\\p{L}", false, false),
-            ("[[:alpha:]]", false, false),
-            ("\\h", false, false),
-            ("(?#\\p{L})x", false, false),
-            ("(?#\\)\\p{L})x", false, false),
-            ("x # \\p{L}\n", true, false),
-            ("x # \\xC3\\xA9\n", true, false),
-            ("(?x)x # \\p{L}\n", false, false),
-            ("(?x:x # \\p{L}\n)", false, false),
-            ("(?x)x # \\u00e9", false, false),
-            ("(?ix)x # \\p{L}\n", false, false),
-            ("(?x-i)x # \\p{L}\n", false, false),
-        ];
-        for &(s, x, fixed) in cases {
-            assert_eq!(fixed_utf8(s, x), fixed, "{s:?} x={x}");
+    fn plain_ascii_patterns() {
+        for s in [
+            "a",
+            "^\\s*# .*https?:\\/\\/.+",
+            "\\x41",
+            "\\x7f",
+            "\\177",
+            "\\1",
+            "\\\\p{L}",
+            "\\\\u00e9",
+            "[[:alpha:]]",
+            "\\h\\w\\s\\d\\X\\R",
+            "(?x)a # b",
+        ] {
+            assert!(plain_ascii_pattern(s), "{s}");
+        }
+        for s in [
+            "\u{e9}",
+            "\\p{L}",
+            "\\P{L}",
+            "\\u00e9",
+            "\\u0041",
+            "\\xC3\\xA9",
+            "\\x{e9}",
+            "\\303\\251",
+            "\\200",
+            "\\o{351}",
+            "\\M-a",
+            "\\C-a",
+            "\\ca",
+            "\\N",
+            "(?#\\p{L})x",
+        ] {
+            assert!(!plain_ascii_pattern(s), "{s}");
         }
     }
 
