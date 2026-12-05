@@ -335,11 +335,12 @@ impl State<'_, '_> {
             start: def.location().start() as usize,
         };
         let file = self.file;
-        let src: &[u8] = &file.source.raw;
+        // Upstream matches the names in its decoded (UTF-8) buffer, so a
+        // non-UTF-8 file's parameter is decoded before comparing.
         let redundant = |p: Option<Param>, list: &[Vec<u8>]| -> Option<Param> {
             p.filter(|p| {
-                list.iter()
-                    .any(|n| n.as_slice() == &src[p.range.0..p.range.1])
+                let text = file.source.text(p.range.0, p.range.1);
+                list.iter().any(|n| n.as_slice() == text.as_bytes())
             })
         };
         let rest = redundant(rest, &cfg.rest_names);
