@@ -13,7 +13,10 @@
 //! a `;` that directly follows the condition (the grammar's `then: term`):
 //! Prism only records `then`, so the `;` is found by scanning (spaces, tabs
 //! and backslash-newlines are skipped, as the lexer does; a newline or a
-//! comment ends the term). `Corrector#swap` of two non-adjacent ranges is
+//! comment ends the term). Under the Prism engine (`parser_prism`/`prism`)
+//! the translation finds the `;` with `\A\s*;` instead, which skips
+//! newlines but not backslash-newlines: `unless x\n; a else b end` then has
+//! a `loc.begin`. `Corrector#swap` of two non-adjacent ranges is
 //! two replacements, so the correction is three edits.
 //!
 //! A node inside an offending node (`part_of_ignored_node?`, by position,
@@ -28,8 +31,8 @@ use ruby_prism::{UnlessNode, Visit};
 pub const COP_NAME: &str = "Style/UnlessElse";
 pub const COP: super::Cop = super::Cop {
     native: Some(&UnlessElse),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, -a/-A; `;` after the condition is Parser's `loc.begin`",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); fixtures with -a/-A at TargetRubyVersion 2.6/3.3/3.4 (parser_prism and parser_whitequark), Enabled/AutoCorrect false: `then`/`;`/newline/backslash-newline/comment before the body (engine-specific `loc.begin`), empty bodies, nested and directive-disabled outer nodes, heredocs, xstr/%-literals/dstr, `_1`/`it` blocks, csend, `::Const`, endless def, pattern guards, CRLF, ISO-8859-1, invalid UTF-8, syntax errors",
 };
 
 const MSG: &str = "Do not use `unless` with `else`. Rewrite these with the positive case first.";
@@ -45,10 +48,15 @@ impl super::NativeCop for UnlessElse {
     fn configure(
         &self,
         _cop_config: &crate::config::CopConfig,
-        _config: &crate::config::Config,
+        config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         // No parameters; `Severity` and `AutoCorrect` are the runner's.
-        Ok(Box::new(Configured))
+        let prism = match config.parser_engine().as_str() {
+            "parser_whitequark" => false,
+            "parser_prism" | "prism" => true,
+            e => return Err(format!("unsupported ParserEngine {e}")),
+        };
+        Ok(Box::new(Configured { prism }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -56,18 +64,26 @@ impl super::NativeCop for UnlessElse {
     }
 }
 
-struct Configured;
+struct Configured {
+    /// Whether upstream parses with Prism's Parser translation.
+    prism: bool,
+}
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, &file.parse.node(), self.prism)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &crate::source::SourceFile, root: &ruby_prism::Node<'_>) -> Vec<Offense> {
+pub fn check(
+    source: &crate::source::SourceFile,
+    root: &ruby_prism::Node<'_>,
+    prism: bool,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
+        prism,
         src: &source.raw,
         buffer: std::cell::OnceCell::new(),
         ignored: vec![],
@@ -79,6 +95,8 @@ pub fn check(source: &crate::source::SourceFile, root: &ruby_prism::Node<'_>) ->
 
 struct Checker<'a> {
     source: &'a crate::source::SourceFile,
+    /// Prism engine: `loc.begin` comes from the translation's `\A\s*;`.
+    prism: bool,
     src: &'a [u8],
     /// [`crate::source::SourceFile::buffer_source`], computed on first use.
     buffer: std::cell::OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
@@ -110,8 +128,9 @@ impl Checker<'_> {
         loop {
             match self.src.get(i)? {
                 b' ' | b'\t' | b'\x0c' | b'\x0b' | b'\r' => i += 1,
-                b'\\' if self.src.get(i + 1) == Some(&b'\n') => i += 2,
-                b'\\' if self.src.get(i + 1..i + 3) == Some(b"\r\n") => i += 3,
+                b'\n' if self.prism => i += 1,
+                b'\\' if !self.prism && self.src.get(i + 1) == Some(&b'\n') => i += 2,
+                b'\\' if !self.prism && self.src.get(i + 1..i + 3) == Some(b"\r\n") => i += 3,
                 b';' => return Some(i + 1),
                 _ => return None,
             }
@@ -188,14 +207,22 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 mod tests {
     use crate::source::SourceFile;
 
-    fn run(src: &str) -> Vec<crate::offense::Offense> {
+    fn run_with(src: &str, prism: bool) -> Vec<crate::offense::Offense> {
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
-        super::check(&source, &parse.node())
+        super::check(&source, &parse.node(), prism)
+    }
+
+    fn run(src: &str) -> Vec<crate::offense::Offense> {
+        run_with(src, false)
     }
 
     fn fix(src: &str) -> String {
-        let os = run(src);
+        fix_with(src, false)
+    }
+
+    fn fix_with(src: &str, prism: bool) -> String {
+        let os = run_with(src, prism);
         let mut out = src.as_bytes().to_vec();
         let mut edits: Vec<_> = os.iter().flat_map(|o| o.edits.clone()).collect();
         edits.sort_by_key(|e| std::cmp::Reverse(e.begin));
@@ -223,6 +250,23 @@ mod tests {
         assert_eq!(
             fix("unless x # c\n; a else b end"),
             "if x b else # c\n; a end"
+        );
+    }
+
+    #[test]
+    fn style_unless_else_prism_begin() {
+        // The translation's `\A\s*;` skips newlines, not backslash-newlines.
+        assert_eq!(
+            fix_with("unless x\n; a else b end", true),
+            "if x\n; b else a end"
+        );
+        assert_eq!(
+            fix_with("unless x \\\n ; a else b end", true),
+            "if x b else \\\n ; a end"
+        );
+        assert_eq!(
+            fix_with("unless x ; a; else b end", true),
+            "if x ; b else a; end"
         );
     }
 

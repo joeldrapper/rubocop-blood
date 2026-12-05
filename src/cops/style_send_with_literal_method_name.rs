@@ -33,9 +33,9 @@ pub const COP_NAME: &str = "Style/SendWithLiteralMethodName";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SendWithLiteralMethodName),
-    notes: "0 diffs incl. edits: spec corpus, real-world corpus, AllowSend true/false/absent; string reserved words are reported (upstream quirk).",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus + fixtures); fixtures for AllowSend true/false/nil/0/\"false\"/absent, TargetRubyVersion 2.6/3.4, csend, cbase receiver, block-pass/anonymous &/.../splat/kwargs args, literal/_1/it blocks, sym/dsym/str/%s/%q/?a/escaped/continued/adjacent/heredoc/__FILE__ args, reserved words as sym vs str (str reported, upstream quirk), non-ASCII names, directives, CRLF, encoding binary/iso-8859-1.",
 };
 
 pub struct SendWithLiteralMethodName;

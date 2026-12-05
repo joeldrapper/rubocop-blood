@@ -550,6 +550,7 @@ impl Checker<'_> {
             src: &self.source.raw,
             file_path: Some(&self.path),
             fold_signed_numeric: false,
+            legacy_static_regexp: false,
             stale_heredoc_hash: false,
             transcoded: self.enc == ValueEnc::Transcoded,
         };

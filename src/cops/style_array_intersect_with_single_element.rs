@@ -41,15 +41,13 @@ pub const COP_NAME: &str = "Style/ArrayIntersectWithSingleElement";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArrayIntersectWithSingleElement),
-    notes: "Reproduces upstream quirks: `&.intersect?` is never reported (the \
-            pattern says `send`); `[*]` (a forwarded rest argument) counts as a single \
-            element; a `%I` word with interpolation (a `dsym`, no `value`) raises \
-            `NoMethodError` in the corrector block, reported as upstream's cop error \
-            with no offense; so does the `Encoding::CompatibilityError` of a binary \
-            source's `%W` word mixing a `\\u` escape with other non-ASCII parts \
-            (Parser gem only).",
+    notes: "Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.0/3.4 \
+            and Prism 3.3 variants, -a/-A acdiff (spec, rails, mastodon, sinatra, edge files: \
+            CRLF, BOM, multibyte, ISO-8859-1/binary, tabs, heredocs, comments, `&.`, \
+            numbered/it blocks, `[*]`, `%w`/`%i`/`%I`, nested clobbering); upstream has no \
+            Ruby-version gate, never reports `&.`, raises on an interpolated `%I` word.",
 };
 
 const MSG: &str = "Use `include?(element)` instead of `intersect?([element])`.";
@@ -173,7 +171,7 @@ impl Checker<'_, '_> {
             Replacement::Text(t) => t,
             Replacement::Raise(..) if !self.file.enabled_lines(COP_NAME, begin, end) => {
                 // `:disabled`: the corrector block, which raises, is not run.
-                self.push(begin, end, Some(vec![]));
+                self.push(call, begin, end, Some(vec![]));
                 return;
             }
             Replacement::Raise(class, message) => {
@@ -205,18 +203,23 @@ impl Checker<'_, '_> {
                 replacement_json: None,
             },
         ];
-        self.push(begin, end, Some(edits));
+        self.push(call, begin, end, Some(edits));
     }
 
-    fn push(&mut self, begin: usize, end: usize, edits: Option<Vec<Edit>>) {
-        self.offenses.push(super::util::offense(
+    fn push(&mut self, call: &CallNode<'_>, begin: usize, end: usize, edits: Option<Vec<Edit>>) {
+        let mut offense = super::util::offense(
             COP_NAME,
             Severity::Convention,
             MSG.into(),
             begin,
             end,
             edits,
-        ));
+        );
+        // A `ClobberingError` from this correction (a nested
+        // `intersect?([x.intersect?([y])])`) is reported at the visited
+        // `send`, not at the selector the offense starts at.
+        offense.visited_at = Some(call.location().start() as usize);
+        self.offenses.push(offense);
     }
 
     /// `array.percent_literal? ? element.value.inspect : element.source`.

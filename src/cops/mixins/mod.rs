@@ -16,6 +16,7 @@ pub mod multiline_element_line_breaks;
 pub mod multiline_expression_indentation;
 pub mod multiline_literal_brace_layout;
 pub mod preceding_following_alignment;
+pub mod reparsed_equivalence;
 pub mod space_after_punctuation;
 pub mod space_before_punctuation;
 pub mod surrounding_space;

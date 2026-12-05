@@ -33,8 +33,8 @@ pub const COP_NAME: &str = "Style/RedundantArgument";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantArgument),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs vs 1.92.3: copdiff specs+default+src (199), difftest repos + rubocop specs (26), autocorrect -a/-A repos + minicorpus (47); Methods with custom str/sym/int/float/nil/bool values, [], TargetRubyVersion 2.7/3.4, parser_prism vs parser_whitequark (`- 0`), Enabled: true without --only, heredoc/CRLF/binary/multibyte/&./numblock/itblock edge file",
 };
 
 pub struct RedundantArgument;

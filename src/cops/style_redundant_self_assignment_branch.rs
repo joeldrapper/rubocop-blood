@@ -35,8 +35,8 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/RedundantSelfAssignmentBranch";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantSelfAssignmentBranch),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, -a/-A, scratch cases (statement positions, unless, heredoc, CRLF, Latin-1); `unless` correction inverts the condition as upstream does",
+    status: super::Status::Verified,
+    notes: "0 diffs (no options): copdiff 67/67, difftest repos+specs, -a/-A repos+mini, Enabled: true without --only; edge file (all statement?/parent positions, unless, elsif, (), heredoc/xstr, CRLF, multibyte, &., numblock/itblock) at 2.7/3.3/3.4, parser_prism and parser_whitequark; `unless` correction inverts the condition as upstream does",
 };
 
 const MSG: &str = "Remove the self-assignment branch.";

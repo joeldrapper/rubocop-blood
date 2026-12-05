@@ -70,6 +70,7 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             file_path: Some(file.path.as_os_str().as_bytes()),
             fold_signed_numeric: whitequark,
+            legacy_static_regexp: false,
             // `==` compares the nodes as they are after the dedent.
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
@@ -206,6 +207,7 @@ fn folded_send(node: &Node<'_>, name: &[u8], eq: &ParserEq<'_>) -> Option<Receiv
         file_path: None,
         fold_signed_numeric: true,
         stale_heredoc_hash: false,
+        legacy_static_regexp: false,
         transcoded: false,
     }
     .sexp(&stmt);
@@ -299,6 +301,7 @@ mod tests {
             src: src.as_bytes(),
             file_path: None,
             fold_signed_numeric: true,
+            legacy_static_regexp: false,
             stale_heredoc_hash: false,
             transcoded: false,
         };

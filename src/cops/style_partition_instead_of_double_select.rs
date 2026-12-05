@@ -44,9 +44,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/PartitionInsteadOfDoubleSelect";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&PartitionInsteadOfDoubleSelect),
-    notes: "0 diffs: spec corpus, 5 repos, -a/-A (spec corpus, rails, mastodon, sinatra, discourse), edge/adversarial set at Ruby 2.6/3.3/3.4/parser_prism; one -A diff left: runner orders a ClobberingError before the cop's NoMethodError (anonymous `&`) in one file; no options",
+    notes: "verified 0 diffs: spec corpus, 5 repos, -a/-A (spec corpus, rails, mastodon, sinatra, discourse), edge/adversarial set at Ruby 2.6/3.3/3.4/parser_prism; the -A cop-error vs ClobberingError order matches since the runner fix (#294); no options",
 };
 
 /// `SELECT_METHODS`.
@@ -97,6 +97,7 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: false,
+                legacy_static_regexp: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             kwbegin: HashSet::new(),
