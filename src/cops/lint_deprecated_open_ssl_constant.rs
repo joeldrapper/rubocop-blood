@@ -87,6 +87,7 @@ impl super::ConfiguredCop for Cfg {
                 src: &file.source.raw,
                 file_path: None,
                 fold_signed_numeric: false,
+                legacy_static_regexp: false,
                 stale_heredoc_hash: false,
                 transcoded: false,
             },

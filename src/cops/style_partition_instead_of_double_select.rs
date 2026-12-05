@@ -97,6 +97,7 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 stale_heredoc_hash: false,
+                legacy_static_regexp: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             kwbegin: HashSet::new(),
