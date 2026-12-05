@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 53 | 0 | 187 | 154 | 394 |
 | pending | 89 | 0 | 43 | 31 | 163 |
-| false | 21 | 0 | 17 | 18 | 56 |
+| false | 20 | 0 | 18 | 18 | 56 |
 
 ## All cops
 
@@ -855,7 +855,7 @@ Default-enabled first, then by cost.
 | Style/RequireOrder | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/ReturnNil | false | safe | 0 | 0.00% | bridge |  |
 | Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
-| Style/SingleLineBlockParams | false | safe | 0 | 0.00% | bridge |  |
+| Style/SingleLineBlockParams | false | safe | 0 | 0.00% | ported |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
 | Style/StringMethods | false | safe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, 9 real-world runs, rubocop spec suite (16), scratch configs (overrides, operators, index/op-asgn/masgn sends, static-regexp `=~` and `it` per target Ruby/ParserEngine); `a.()` with `call` configured raises upstream: same cop error |
