@@ -2517,7 +2517,10 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Style/ZeroLengthPredicate").is_none());
+        // Any cop still on the bridge has no native implementation.
+        if let Some((name, _)) = ALL.iter().find(|(_, c)| c.native.is_none()) {
+            assert!(find(name).is_none(), "{name}");
+        }
         assert!(find("Custom/NotACop").is_none());
     }
 }
