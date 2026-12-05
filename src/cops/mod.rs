@@ -2523,4 +2523,43 @@ mod tests {
         }
         assert!(find("Custom/NotACop").is_none());
     }
+
+    /// Every native cop configures with the default configuration (at the
+    /// default target Ruby and at a Prism one). A cop whose `configure`
+    /// fails runs in the bridge without a word, so its port would do
+    /// nothing, and bench/copdiff.rb would compare upstream with upstream.
+    #[test]
+    fn every_native_cop_configures_with_the_default_config() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        let mut failures = vec![];
+        let mut checked = 0;
+        for yml in ["", "AllCops:\n  TargetRubyVersion: 3.4\n"] {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-default-configure-{}-{}",
+                std::process::id(),
+                yml.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            if !yml.is_empty() {
+                std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            }
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            for (name, cop) in ALL {
+                let Some(native) = cop.native else { continue };
+                checked += 1;
+                let cop_config = config.for_badge_owned(name);
+                if let Err(e) = native.configure(&cop_config, &config) {
+                    let target = if yml.is_empty() { "default target" } else { "Ruby 3.4" };
+                    failures.push(format!("{name} ({target}): {e}"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(checked > 400, "{checked}");
+        assert!(failures.is_empty(), "configure failed:\n{}", failures.join("\n"));
+    }
 }
