@@ -104,7 +104,7 @@ fn expect_native_stops_a_bridged_run() {
         .current_dir(&dir)
         .env("RUBOCOP_NATIVE_WORKER", "/nonexistent/worker.rb")
         .env("RUBOCOP_NATIVE_BRIDGE_ONLY", "1")
-        .env("RUBOCOP_NATIVE_EXPECT_NATIVE", "Layout/TrailingWhitespace")
+        .env("RUBOCOP_NATIVE_EXPECT_NATIVE", "TrailingWhitespace")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -115,5 +115,32 @@ fn expect_native_stops_a_bridged_run() {
         ),
         "{stderr}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file the Parser gem reads differently from Prism runs every cop in the
+/// bridge: with `RUBOCOP_NATIVE_EXPECT_NATIVE` the run says so (and goes on).
+#[test]
+fn expect_native_warns_about_a_bridged_file() {
+    let dir = scratch("expect-native-file");
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops:\n  TargetRubyVersion: 3.1\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.rb"), "x.map { _1 [0] }  \n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rubocop-native"))
+        .args(["--only", "Layout/TrailingWhitespace", "a.rb"])
+        .current_dir(&dir)
+        .env("RUBOCOP_NATIVE_EXPECT_NATIVE", "Layout/TrailingWhitespace")
+        .env_remove("RUBOCOP_NATIVE_BRIDGE_ONLY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Layout/TrailingWhitespace ran in the Ruby bridge"),
+        "{stderr}"
+    );
+    assert_ne!(out.status.code(), Some(2), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

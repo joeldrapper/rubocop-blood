@@ -2553,13 +2553,21 @@ mod tests {
                 checked += 1;
                 let cop_config = config.for_badge_owned(name);
                 if let Err(e) = native.configure(&cop_config, &config) {
-                    let target = if yml.is_empty() { "default target" } else { "Ruby 3.4" };
+                    let target = if yml.is_empty() {
+                        "default target"
+                    } else {
+                        "Ruby 3.4"
+                    };
                     failures.push(format!("{name} ({target}): {e}"));
                 }
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
         assert!(checked > 400, "{checked}");
-        assert!(failures.is_empty(), "configure failed:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "configure failed:\n{}",
+            failures.join("\n")
+        );
     }
 }

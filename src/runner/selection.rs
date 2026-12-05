@@ -108,20 +108,29 @@ fn prism_version(config: &Config) -> Option<ruby_prism::Version> {
 /// quietly falls back to the bridge (its `configure` failing, say) would make
 /// the harness compare upstream with upstream and report no diffs, so the run
 /// stops instead.
-fn expect_native() -> Option<std::collections::HashSet<String>> {
-    let v = std::env::var("RUBOCOP_NATIVE_EXPECT_NATIVE").ok()?;
-    let set: std::collections::HashSet<String> = v
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    (!set.is_empty()).then_some(set)
+pub(crate) fn expect_native() -> Option<&'static std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("RUBOCOP_NATIVE_EXPECT_NATIVE").ok()?;
+        let set: std::collections::HashSet<String> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
 }
 
-/// `name` is listed, by itself or by its department.
-fn expects(list: &std::collections::HashSet<String>, name: &str) -> bool {
-    list.contains(name) || name.split_once('/').is_some_and(|(d, _)| list.contains(d))
+/// `name` (qualified) is listed: by itself, by its department, or
+/// unqualified (`--only InclusiveLanguage` selects `Naming/InclusiveLanguage`).
+pub(crate) fn expects(list: &std::collections::HashSet<String>, name: &str) -> bool {
+    list.contains(name)
+        || name
+            .split_once('/')
+            .is_some_and(|(d, c)| list.contains(d) || list.contains(c))
 }
 
 fn expected_native_failed(cop: &str, why: &str, config: &Config) -> ! {
@@ -202,11 +211,11 @@ impl ConfigPlan {
                 } else {
                     "it has no native implementation".to_string()
                 };
-                if expect.as_ref().is_some_and(|x| expects(x, n)) && enabled.contains(n) {
+                if expect.is_some_and(|x| expects(x, n)) && enabled.contains(n) {
                     expected_native_failed(n, &why, &config);
                 }
             }
-        } else if let Some(x) = &expect {
+        } else if let Some(x) = expect {
             if let Some(n) = enabled.iter().find(|n| expects(x, n)) {
                 let why = if sel.bridge_only {
                     "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge"
