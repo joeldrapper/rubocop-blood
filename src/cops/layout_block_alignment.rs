@@ -66,7 +66,7 @@ pub struct Settings {
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&BlockAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g10, all 3 styles, tabs) and all 10 corpus variants",
+    notes: "0 diffs incl. edits: spec corpus (g01-g14, all 3 styles, tabs, 50 offenses) and all 10 corpus variants; native -a/-A 0 diffs",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -75,6 +75,10 @@ pub struct BlockAlignment;
 impl super::NativeCop for BlockAlignment {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
