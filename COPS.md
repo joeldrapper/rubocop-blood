@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 12 | 0 | 84 | 298 | 394 |
-| pending | 11 | 0 | 34 | 118 | 163 |
+| pending | 11 | 0 | 33 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
 ## All cops
@@ -495,7 +495,7 @@ Default-enabled first, then by cost.
 | Style/DataInheritance | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (9 offenses), real repos src+default (6, in discourse), TargetRubyVersion 3.4/3.3+SafeAutoCorrect/3.1 variants, 43 adversarial cases (3.4 and 3.3, incl. -a/-A output); difftest -a, -A and specs -A (9 corrected) |
 | Style/DigChain | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop specs, and comment-relocation fixtures for ~100 parent shapes under -a/-A (no options) |
 | Style/DirEmpty | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos (default + src), Enabled: true at TargetRubyVersion 2.7/3.4/2.3, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), autocorrect -a/-A on rails/mastodon/discourse and spec corpus |
-| Style/DirectiveScope | pending | unsafe | 0 | 0.00% | ported | Reads the runner's CommentConfig. Not reproduced: the stderr 'no department given' warning upstream's `qualified_name` prints again for a bare cop name in an `enable`/`disable` pair |
+| Style/DirectiveScope | pending | unsafe | 0 | 0.00% | verified | Reads the runner's CommentConfig. 0 diffs: spec corpus (6), 5 repos own+default config (76), Enabled: true and TargetRubyVersion 3.4 variants (118 incl. edge fixtures: pairs, push/pop +/-, nesting, all, departments, unknown cops, enable-next, =begin, CRLF, reasons), ISO-8859-1/Shift_JIS/UTF-8 LF+CRLF fixtures (-A byte-identical); difftest -a/-A rails/mastodon/discourse and -A rubocop specs (47) 0 diffs; upstream ClobberingError abort reproduced. Not reproduced: the stderr 'no department given' warning upstream's `qualified_name` prints again for a bare cop name in an `enable`/`disable` pair |
 | Style/DocumentDynamicEvalDefinition | pending |  | 0 | 0.00% | bridge |  |
 | Style/EmptyClassDefinition | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (16), 5 repos own+default (163), default repos with class_new (1041; also TargetRubyVersion 3.4), class_definition (82), AllowedParentClasses array (30) and with class_new (568), string AllowedParentClasses with class_new (602); difftest -a/-A (rails, mastodon, discourse), -A also under class_new and class_new + string AllowedParentClasses, specs -A; ~85 hand-written edge cases incl. -A under every style |
 | Style/EmptyHeredoc | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (21 offenses) and its mini corpus, Style/StringLiterals variants (single, double_quotes, disabled double_quotes) on edge cases (quoted/backtick/dotted/nested/interpolated heredocs, several per line, &., numblock/itblock, `;` on the opener line, no final newline, CRLF, ISO-8859-1, Shift_JIS); the cop has no options of its own |
