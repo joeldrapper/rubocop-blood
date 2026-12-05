@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 35 | 0 | 190 | 169 | 394 |
+| true | 35 | 0 | 188 | 171 | 394 |
 | pending | 39 | 0 | 64 | 60 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
@@ -137,7 +137,7 @@ Default-enabled first, then by cost.
             ReparsedEquivalence emulated by reparsing with Prism and comparing normalized trees; 
             `(Proc.new)` raises NoMethodError as upstream does |
 | Layout/TrailingWhitespace | true | safe | 933 | 0.17% | verified | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). `__END__\r\r\n` matches upstream at TargetRubyVersion 2.7 (Parser: not a data marker) and 3.4 (Prism: a data marker) since PR #111 |
-| Style/TrivialAccessors | true | safe | 927 | 0.17% | ported | zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped |
+| Style/TrivialAccessors | true | safe | 927 | 0.17% | verified | 0 diffs (offenses + -a/-A): spec corpus (7 configs), 5 repos default+src, all options flipped together (ExactNameMatch/AllowPredicates/AllowDSLWriters false, IgnoreClassMethods both, AllowedMethods custom/empty) on repos + edge file (CRLF, multibyte, endless, def (self), send-parent, instance_eval/numblock/itblock, module), Ruby 2.7/3.4, parser_prism |
 | Style/RedundantBegin | true | safe | 921 | 0.17% | ported | zero diffs: spec corpus, 5 repos (default + src), LineLength/SpaceInsideParens/
             MultilineMemoization/TargetRuby 2.4 variants, autocorrect -a/-A (repos + rubocop specs); 
             reproduces setter csend parents counting as `assignment?` and the ClobberingError 
@@ -322,7 +322,7 @@ Default-enabled first, then by cost.
             discourse and the spec corpus; ISO-8859-1/Shift_JIS fixtures (LF, CRLF) and 
             %i/%I control/C1/U+200B/U+FEFF elements, -a/-A byte-identical under US-ASCII 
             and UTF-8 locales; Symbol#inspect swept over every scalar value |
-| Style/VariableInterpolation | true | safe | 154 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A |
+| Style/VariableInterpolation | true | safe | 154 | 0.03% | verified | 0 diffs vs 1.92.3: copdiff (30 offenses), difftest corpus+specs, autocorrect -a/-A (corpus+mini); no options; edge file (heredocs, CRLF, multibyte, %W/%I, dsym, xstr, &., numblock/itblock) at 2.7/3.4/parser_prism |
 | Lint/ToJSON | true | safe | 153 | 0.03% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases |
 | Style/RescueModifier | true | safe | 152 | 0.03% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 10 repo runs (379 offenses), scratch cases (parens, ternary, heredocs, orphaned comma, CRLF, Width 4); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there) |
 | Lint/MixedRegexpCaptureTypes | true |  | 151 | 0.03% | verified | 0 diffs: spec corpus, 5 repos (own and default config), Ruby 2.7/3.4 
