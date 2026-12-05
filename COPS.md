@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 60 | 0 | 188 | 146 | 394 |
-| pending | 107 | 0 | 30 | 26 | 163 |
-| false | 26 | 0 | 13 | 17 | 56 |
+| pending | 103 | 0 | 34 | 26 | 163 |
+| false | 24 | 0 | 15 | 17 | 56 |
 
 ## All cops
 
@@ -737,14 +737,14 @@ Default-enabled first, then by cost.
 | Style/ReturnNilInPredicateMethodDefinition | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ReverseFind | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus with --only (target Ruby 4.0), adversarial -a/-A |
 | Style/SafeNavigationChainLength | pending |  | 0 | 0.00% | bridge |  |
-| Style/SelectByKind | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/SelectByKind | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/SelectByRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/SendWithLiteralMethodName | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/SendWithLiteralMethodName | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, real-world corpus, AllowSend true/false/absent; string reserved words are reported (upstream quirk). |
 | Style/SingleLineDoEndBlock | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 5 repos (default + src), InspectBlocks/LineLength/tab-width scratch configs and repos with InspectBlocks; autocorrect -a/-A (repos + rubocop spec mini corpus); single_line? is do/end on one line (a chained block spanning lines counts) |
-| Style/StringChars | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/StringChars | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus, -a/-A. No options. |
 | Style/SuperArguments | pending | safe | 0 | 0.00% | bridge |  |
-| Style/SuperWithArgsParentheses | pending | safe | 0 | 0.00% | bridge |  |
+| Style/SuperWithArgsParentheses | pending | safe | 0 | 0.00% | ported |  |
 | Style/SwapValues | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/TallyMethod | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/TimeNow | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS) |
@@ -818,7 +818,7 @@ Default-enabled first, then by cost.
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Style/StringHashKeys | false | unsafe | 0 | 0.00% | ported | 0 offense diffs: spec corpus, real-world corpus, scratch cases (env-hash ancestors, Latin-1/binary/CRLF, Enabled via config); one correction diff in the cached rails run (`"\x00"` key: `:"\u0000"` there, `:"\x00"` in every rerun of upstream), upstream symbol-table state |
 | Style/StringMethods | false | safe | 0 | 0.00% | bridge |  |
-| Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | bridge |  |
+| Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run) |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/UnlessLogicalOperators | false |  | 0 | 0.00% | bridge |  |
-| Style/YodaExpression | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/YodaExpression | false | unsafe | 0 | 0.00% | ported |  |
