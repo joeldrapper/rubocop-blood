@@ -71,7 +71,7 @@ fn raw_char(b: u8) -> char {
     char::from_u32(RAW_BYTE_BASE + b as u32).unwrap()
 }
 
-fn is_raw(c: char) -> bool {
+pub(crate) fn is_raw(c: char) -> bool {
     (RAW_BYTE_BASE..=RAW_BYTE_BASE + 0xFF).contains(&(c as u32))
 }
 

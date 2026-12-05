@@ -211,10 +211,18 @@ pub fn is_remote(uri: &str) -> bool {
 
 /// `PathUtil.match_path?`. Patterns other than strings and regexps match
 /// nothing.
+///
+/// `path` is [`crate::rstring::os_text`]-spelled. A pattern holding a
+/// private-use character in U+F700..U+F7FF is spelled the same way to match
+/// it, and a regexp matches the path's own text.
 pub fn match_path(env: &Env, pattern: &Value, path: &str) -> bool {
     match pattern {
         Value::Str(p) => {
-            let mut pattern = p.clone();
+            let mut pattern = if p.chars().any(crate::rstring::is_raw) {
+                crate::rstring::spell(p.as_bytes())
+            } else {
+                p.clone()
+            };
             let matches = if pattern == path {
                 true
             } else if is_glob(&pattern) {
@@ -227,7 +235,10 @@ pub fn match_path(env: &Env, pattern: &Value, path: &str) -> bool {
             };
             matches || hidden_file_in_not_hidden_dir(&pattern, path)
         }
-        Value::Regexp(r) => r.is_match(path),
+        Value::Regexp(r) => match crate::rstring::unspell(path) {
+            std::borrow::Cow::Borrowed(_) => r.is_match(path),
+            std::borrow::Cow::Owned(bytes) => r.is_match(&String::from_utf8_lossy(&bytes)),
+        },
         _ => false,
     }
 }

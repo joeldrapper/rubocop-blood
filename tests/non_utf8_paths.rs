@@ -138,3 +138,31 @@ fn a_raw_directory_has_its_own_config() {
     assert_eq!(stderr, "invalid byte sequence in UTF-8\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A name holding a private-use character in U+F700..U+F7FF (valid UTF-8,
+/// which paths spell as raw bytes) still matches `Exclude` globs and
+/// regexps written with that character.
+#[test]
+fn private_use_names_match_config_patterns() {
+    let dir = scratch("private-use");
+    let name = "icon\u{F701}.rb";
+    std::fs::write(dir.join(name), "x  = 1\n").unwrap();
+    std::fs::write(dir.join("other.rb"), "y  = 1\n").unwrap();
+    let report = |config: &str| {
+        std::fs::write(dir.join(".rubocop.yml"), config).unwrap();
+        let (_, stdout, _) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
+        String::from_utf8(stdout).unwrap()
+    };
+    let unexcluded = report("AllCops: {NewCops: disable}\n");
+    assert!(unexcluded.contains(name), "{unexcluded}");
+    for exclude in [
+        format!("['**/{name}']"),
+        format!("[!ruby/regexp '/icon\u{F701}\\.rb$/']"),
+    ] {
+        let out = report(&format!(
+            "AllCops: {{NewCops: disable, Exclude: {exclude}}}\n"
+        ));
+        assert!(!out.contains(name), "{exclude}: {out}");
+        assert!(out.contains("other.rb"), "{exclude}: {out}");
+    }
+}
