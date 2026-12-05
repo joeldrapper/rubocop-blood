@@ -37,7 +37,7 @@ use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
 use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
-use crate::offense::{Edit, Offense, Severity};
+use crate::offense::{Edit, Effect, Offense, Severity};
 use crate::source::SourceFile;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -363,6 +363,50 @@ fn offense_corrector(o: &Offense, len: usize) -> Option<Corrector> {
     Some(c)
 }
 
+/// Performs the side effects of the correcting cops' offenses
+/// ([`Offense::effect`]). One that fails raises in upstream's corrector
+/// block, inside `add_offense`: the offense is not added, and the cop
+/// error is reported without a location.
+fn apply_effects(ctx: &RunCtx, path: &Path, offenses: &mut Vec<Offense>, rep: &mut FileReport) {
+    let pstr = path_str(path);
+    offenses.retain(|o| match o.effect {
+        None => true,
+        Some(Effect::ChmodPlusX) => match chmod_plus_x(path) {
+            Ok(()) => true,
+            Err((class, message)) => {
+                report_cop_error(ctx, rep, &o.cop_name, &pstr, None, None, &class, &message, &[]);
+                false
+            }
+        },
+    });
+}
+
+/// `FileUtils.chmod('+x', path)`: the mode (`& 07777`) gains 0o111.
+/// `Err` holds the exception's class and message.
+#[cfg(unix)]
+fn chmod_plus_x(path: &Path) -> Result<(), (String, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let fail = |e: std::io::Error| {
+        let class = match e.raw_os_error() {
+            Some(1) => "Errno::EPERM",
+            Some(2) => "Errno::ENOENT",
+            Some(13) => "Errno::EACCES",
+            Some(30) => "Errno::EROFS",
+            _ => "SystemCallError",
+        };
+        let what = e.to_string();
+        let what = what.split(" (os error").next().unwrap_or(&what).to_string();
+        (class.to_string(), format!("{what} @ apply2files - {}", path.display()))
+    };
+    let mode = std::fs::metadata(path).map_err(fail)?.permissions().mode() & 0o7777;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o111)).map_err(fail)
+}
+
+#[cfg(not(unix))]
+fn chmod_plus_x(_path: &Path) -> Result<(), (String, String)> {
+    Ok(())
+}
+
 /// `Offense#corrections` of a corrector.
 fn edits_of(c: &Corrector) -> Vec<Edit> {
     c.as_replacements()
@@ -546,10 +590,14 @@ fn run_native(
                 opts: &ctx.annotate,
             }
             .annotate(&o.message);
+            if !correcting {
+                o.effect = None;
+            }
             if correcting {
                 o.correctable = false;
                 if directive_disabled(ctx, cc, &o) {
                     // `:disabled`: no correction.
+                    o.effect = None;
                 } else if let Some(oc) = offense_corrector(&o, len).filter(|c| !c.is_empty()) {
                     if cop_corrector.merge(&oc).is_err() {
                         let at = fctx
@@ -564,6 +612,19 @@ fn run_native(
                 }
             }
             offenses.push(o);
+        }
+        // `Base#correct` outside `add_offense`: merged in order, as
+        // `merge!` would; a clobbering one ends its visit's corrections.
+        let mut clobbered_visit = None;
+        for c in fctx.corrections.take() {
+            if !correcting || clobbered_visit == Some(c.visited_at) {
+                continue;
+            }
+            if cop_corrector.merge(&c.corrector).is_err() {
+                clobbered_visit = Some(c.visited_at);
+                let at = fctx.source.line_index().line_col(c.visited_at);
+                clobbered(ctx, rep, name, &path.to_string_lossy(), Some(at));
+            }
         }
         let pstr = path_str(path);
         for e in fctx.errors.take() {
@@ -818,6 +879,7 @@ fn pass(
     // offenses otherwise).
     let native_ok = native_tree && valid;
     if native_ok {
+        apply_effects(ctx, path, &mut native_offenses, rep);
         offenses.append(&mut native_offenses);
         corrections.append(&mut native_corrections);
     } else {
