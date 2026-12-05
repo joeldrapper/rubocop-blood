@@ -38,6 +38,8 @@
 //!   (in source order) such assignment, or a static regexp's named capture
 //!   (`match_with_lvasgn`), in the same scope or an enclosing block's (a
 //!   `def`, `class`, `module` or `class <<` body starts a new one).
+//!   "Earlier" is in lexing order: a heredoc body is lexed when its opener
+//!   is reached, before the rest of the opener's line.
 
 use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::configurable_naming::NamingStyle;
@@ -102,6 +104,7 @@ impl super::ConfiguredCop for Cfg {
             scopes: vec![Scope::default()],
             stack: vec![0],
             reads: vec![],
+            heredocs: vec![],
         };
         w.visit(&file.parse.node());
         for (scope, name, begin, end) in std::mem::take(&mut w.reads) {
@@ -125,6 +128,8 @@ struct Walker<'c> {
     /// Non-ASCII constant reads: `(scope, name, begin, end)`, resolved once
     /// every declaration is known.
     reads: Vec<(usize, Vec<u8>, usize, usize)>,
+    /// Heredocs: `(opener start, body start, body end)`.
+    heredocs: Vec<(usize, usize, usize)>,
 }
 
 /// A Parser static environment (only the non-ASCII names it declares).
@@ -183,12 +188,52 @@ impl Walker<'_> {
         let mut cur = Some(scope);
         while let Some(s) = cur {
             let s = &self.scopes[s];
-            if s.decls.iter().any(|(n, off)| n == name && *off < at) {
+            if s.decls
+                .iter()
+                .any(|(n, off)| n == name && self.lex_key(*off) < self.lex_key(at))
+            {
                 return true;
             }
             cur = s.parent;
         }
         false
+    }
+
+    /// Where Parser's lexer reaches offset `p`, as a key ordered like its
+    /// tokens: a heredoc body is lexed when its opener is, before the rest
+    /// of the opener's line, so a body position sorts right after the
+    /// opener's own key.
+    fn lex_key(&self, p: usize) -> Vec<usize> {
+        let body = self
+            .heredocs
+            .iter()
+            .filter(|&&(_, b, e)| b <= p && p < e)
+            .min_by_key(|&&(_, b, e)| e - b);
+        match body {
+            Some(&(opener, _, _)) => {
+                let mut key = self.lex_key(opener);
+                key.push(p);
+                key
+            }
+            None => vec![p],
+        }
+    }
+
+    /// Records a heredoc whose body starts at `body` (`None`: empty).
+    fn heredoc(
+        &mut self,
+        opening: &Location<'_>,
+        body: Option<usize>,
+        closing: Option<Location<'_>>,
+    ) {
+        if !self.cfg.whitequark || !opening.as_slice().starts_with(b"<<") {
+            return;
+        }
+        if let Some(c) = closing {
+            let end = c.end() as usize;
+            let start = body.unwrap_or(c.start() as usize);
+            self.heredocs.push((opening.start() as usize, start, end));
+        }
     }
 
     /// A Prism constant assignment that Parser reads as an `lvasgn`.
@@ -672,6 +717,44 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 }
             }
         }
+    }
+
+    // Heredoc bodies (lexing order).
+    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            let body = node.content_loc().start() as usize;
+            self.heredoc(&o, Some(body), node.closing_loc());
+        }
+    }
+
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        let body = node.content_loc().start() as usize;
+        self.heredoc(&node.opening_loc(), Some(body), Some(node.closing_loc()));
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            let body = node
+                .parts()
+                .iter()
+                .next()
+                .map(|n| n.location().start() as usize);
+            self.heredoc(&o, body, node.closing_loc());
+        }
+        ruby_prism::visit_interpolated_string_node(self, node);
+    }
+
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        let body = node
+            .parts()
+            .iter()
+            .next()
+            .map(|n| n.location().start() as usize);
+        self.heredoc(&node.opening_loc(), body, Some(node.closing_loc()));
+        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 
     // Parser static environments.
