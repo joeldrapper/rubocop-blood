@@ -546,8 +546,9 @@ fn syntax_clean(plan: &ConfigPlan, path: &Path, raw: &[u8]) -> bool {
 /// then goes to the bridge and upstream's parser decides: escapes Ruby
 /// preprocesses before Onigmo sees the source (`\M-`, `\C-`, `\c`, bytes
 /// over 0x7F, octal escapes from `\200` up, which include the invalid
-/// `\400`-`\777`, an escaped multibyte character) and non-ASCII under the
-/// `n`, `e` or `s` flags count as doubts.
+/// `\400`-`\777`, an escaped multibyte character), `\p{...}` properties
+/// and look-behinds (Onigmo's rules and tables differ from Oniguruma's),
+/// and non-ASCII under the `n`, `e` or `s` flags count as doubts.
 struct RegexpCheck {
     ok: bool,
 }
@@ -565,11 +566,18 @@ fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool
     if other_encoding && !content.is_ascii() {
         return false;
     }
+    // Onigmo's look-behind rules differ from Oniguruma's (`(?<=a*)b` is
+    // valid in Oniguruma, an error in Ruby).
+    if has_lookbehind(content) {
+        return false;
+    }
     let mut i = 0;
     while i < content.len() {
         if content[i] == b'\\' {
             match content.get(i + 1) {
-                Some(b'M' | b'C' | b'c') => return false,
+                // `\p{...}`: Oniguruma's Unicode tables are newer than
+                // Ruby 3.3's, so it knows property names Ruby rejects.
+                Some(b'M' | b'C' | b'c' | b'p' | b'P') => return false,
                 Some(&b) if !b.is_ascii() => return false,
                 Some(b'x')
                     if content
@@ -596,6 +604,14 @@ fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool
     };
     !crate::cops::lint_interpolation_check::inverted_interval(content)
         && crate::config::regex::compile(text, if extended { 2 } else { 0 }).is_ok()
+}
+
+/// `(?<=` or `(?<!` anywhere in the source (an escaped `(` included: a
+/// doubt only costs a bridge trip).
+fn has_lookbehind(content: &[u8]) -> bool {
+    content
+        .windows(4)
+        .any(|w| w[..3] == *b"(?<" && matches!(w[3], b'=' | b'!'))
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
