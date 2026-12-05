@@ -48,9 +48,9 @@ pub const COP_NAME: &str = "Lint/ConstantReassignment";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConstantReassignment),
-    notes: "Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge",
+    notes: "Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge. 0 diffs: spec corpus (27), 5 repos own+default (14; src/rubocop-rspec sets UseProjectIndex, so bridged, and also run natively with it off), default repos at Ruby 3.4 and 3.3 parser_prism, ~440 edge files (contexts, op-assign, masgn/splat, ::Const and nested/compact/absolute namespaces, self::, dynamic paths, remove_const sym/str/dstr/heredoc/self/csend/block-pass/blocks, CRLF, BOM, EUC-JP/Shift_JIS/Latin-1) at default 2.7, 2.7, 3.4, 3.4 and 3.3 parser_prism, plus UseProjectIndex bridged; native-confirmed with RUBOCOP_NATIVE_WORKER=/nonexistent.rb",
 };
 
 pub struct ConstantReassignment;
@@ -455,6 +455,63 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// `configure` must succeed natively (no bridge) under the default config
+    /// and the Ruby versions/parser engines that were verified, and still find
+    /// a reassignment; `AllCops: UseProjectIndex` goes to the bridge.
+    #[test]
+    fn configures_natively() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::{FileContext, NativeCop};
+        let variants = [
+            ("", true),
+            ("AllCops: {TargetRubyVersion: 2.7}\n", true),
+            ("AllCops: {TargetRubyVersion: 3.4}\n", true),
+            (
+                "AllCops: {TargetRubyVersion: 3.3, ParserEngine: parser_prism}\n",
+                true,
+            ),
+            ("AllCops: {UseProjectIndex: false}\n", true),
+            ("AllCops: {UseProjectIndex: true}\n", false),
+        ];
+        for (i, (extra, native)) in variants.iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-constant-reassignment-{}-{i}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let yml = format!("AllCops: {{NewCops: disable}}\n{extra}");
+            std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            let cop_config = config.for_badge_owned(COP_NAME);
+            let result = ConstantReassignment.configure(&cop_config, &config);
+            if !native {
+                assert!(result.is_err(), "variant {i} should bridge");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            let cop = result.unwrap_or_else(|e| panic!("variant {i} bridged: {e}"));
+            let path = dir.join("t.rb");
+            let source = SourceFile::from_bytes(path.clone(), b"X = 1\nX = 2\n".to_vec());
+            let parse = ruby_prism::parse(&source.raw);
+            let file = FileContext::new(&path, &source, &parse, &config);
+            let messages: Vec<String> = cop
+                .investigate(&file)
+                .into_iter()
+                .map(|o| o.message)
+                .collect();
+            assert_eq!(
+                messages,
+                ["Constant `X` is already assigned in this namespace."],
+                "variant {i}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn ranges(src: &str) -> Vec<String> {

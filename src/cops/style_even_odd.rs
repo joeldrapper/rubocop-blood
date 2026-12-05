@@ -34,8 +34,8 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/EvenOdd";
 pub const COP: super::Cop = super::Cop {
     native: Some(&EvenOdd),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

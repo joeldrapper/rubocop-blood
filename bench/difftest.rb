@@ -100,6 +100,11 @@ def only_cops(args)
     end
   end.join(',')
 end
+# The runner's note for a file it sends to the bridge whole on purpose (a
+# plugin may preprocess it, or the Parser gem reads it differently from
+# Prism): every cop runs there for that file, as designed, so it is neither
+# a NOT NATIVE failure nor a stderr difference.
+BRIDGED_FILE = /RUBOCOP_NATIVE_EXPECT_NATIVE: \S+ ran in the Ruby bridge for /
 EXPECT_NATIVE = opts[:allow_bridged] ? '' : only_cops(opts[:args])
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
@@ -271,7 +276,7 @@ def native(opts, repo, variant, mode, dir, env)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
-  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).each do |l|
+  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
     warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
   end
   File.write(File.join(ndir, 'progress.txt'), out)
@@ -389,7 +394,7 @@ end
 
 def stderr_lines(dir)
   File.read(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
-      .reject { _1.start_with?('rubocop-native stats:') }.uniq.sort
+      .reject { _1.start_with?('rubocop-native stats:') || BRIDGED_FILE.match?(_1) }.uniq.sort
 rescue Errno::ENOENT
   []
 end

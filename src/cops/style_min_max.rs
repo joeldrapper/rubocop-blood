@@ -71,6 +71,7 @@ impl super::ConfiguredCop for Cfg {
             file_path: Some(file.path.as_os_str().as_bytes()),
             fold_signed_numeric: whitequark,
             legacy_static_regexp: false,
+            it_blocks: crate::cops::util::parser_it_blocks(file.config),
             // `==` compares the nodes as they are after the dedent.
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
@@ -208,6 +209,7 @@ fn folded_send(node: &Node<'_>, name: &[u8], eq: &ParserEq<'_>) -> Option<Receiv
         fold_signed_numeric: true,
         stale_heredoc_hash: false,
         legacy_static_regexp: false,
+        it_blocks: false,
         transcoded: false,
     }
     .sexp(&stmt);
@@ -264,9 +266,10 @@ impl Checker<'_> {
         let (rb, re) = (receiver.begin, receiver.end);
         let message = format!(
             "Use `{}.minmax` instead of `{}`.",
-            self.source.text(rb, re),
-            self.source.text(begin, end)
+            self.source.exact_text(rb, re),
+            self.source.exact_text(begin, end)
         );
+        let message_state = self.source.formatted_state(&message);
         let mut replacement = vec![];
         self.source.buffer_bytes(rb, re, &mut replacement);
         replacement.extend_from_slice(b".minmax");
@@ -274,6 +277,7 @@ impl Checker<'_> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin,
             end,
             correctable: true,
@@ -302,6 +306,7 @@ mod tests {
             file_path: None,
             fold_signed_numeric: true,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
         };

@@ -78,7 +78,7 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn text(&self, start: usize, end: usize) -> String {
-        self.source.text(start, end).into_owned()
+        self.source.exact_text(start, end)
     }
 
     /// `on_def`/`on_defs`.
@@ -112,6 +112,7 @@ impl Checker<'_> {
             self.offenses.push(Offense {
                 cop_name: COP_NAME.to_string(),
                 severity: Severity::Convention,
+                message_state: self.source.formatted_state(&message),
                 message,
                 begin,
                 end,

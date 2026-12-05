@@ -38,8 +38,8 @@ use ruby_prism::{AndNode, Node, Visit};
 pub const COP_NAME: &str = "Style/CombinableDefined";
 pub const COP: super::Cop = super::Cop {
     native: Some(&CombinableDefined),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus (`--only`), `-a`/`-A`; quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error)",
+    status: super::Status::Verified,
+    notes: "zero diffs: spec corpus, 5 repos src/default, full rubocop spec suite, -a/-A on the repos and the mini corpus (cop has no options); adversarial inputs on the Parser (Ruby 2.7) and Prism (Ruby 3.4) paths, offenses, -a/-A output and cop errors (CRLF, Latin-1, Shift_JIS, binary, heredocs, `&.`, `::`, `self::`, block/numblock/itblock and block-pass arguments, nested parenthesized `and`s, disable directives); quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error)",
 };
 
 const MSG: &str = "Combine nested `defined?` calls.";
@@ -86,6 +86,7 @@ impl super::ConfiguredCop for Configured {
                 fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
                 stale_heredoc_hash: false,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             offenses: vec![],

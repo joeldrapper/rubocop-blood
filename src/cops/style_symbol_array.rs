@@ -412,12 +412,13 @@ impl Checker<'_> {
             return;
         }
         let bracketed = self.build_bracketed_array(node, elems);
-        let message = format!(
-            "Use {} for an array of symbols.",
-            percent_array::preferred_array_code(&bracketed)
-        );
+        let (prefer, state) = percent_array::preferred_array_code(&bracketed, self.enc);
+        let message = format!("Use {prefer} for an array of symbols.");
         let (begin, end) = range(&node.as_node());
         self.add(begin, end, message, bracketed);
+        if let Some(o) = self.offenses.last_mut() {
+            o.message_state = state;
+        }
     }
 
     /// `SymbolArray#build_bracketed_array`.
@@ -737,13 +738,21 @@ pub mod percent_array {
         comment_lines.get(i).is_some_and(|&l| l < last_line)
     }
 
-    /// The `%<prefer>s` of `build_message_for_bracketed_array`.
-    pub fn preferred_array_code(code: &[u8]) -> String {
+    /// The `%<prefer>s` of `build_message_for_bracketed_array`, and the
+    /// state of the message `format` makes with it: a binary source's
+    /// code is a binary string.
+    pub fn preferred_array_code(
+        code: &[u8],
+        enc: ValueEnc,
+    ) -> (String, Option<crate::rstring::State>) {
         if code.contains(&b'\n') {
-            "an array literal `[...]`".to_string()
-        } else {
-            format!("`{}`", String::from_utf8_lossy(code))
+            return ("an array literal `[...]`".to_string(), None);
         }
+        let q = crate::source::Quote::of_bytes(code, enc == ValueEnc::Binary);
+        (
+            format!("`{}`", q.text),
+            q.state(crate::rstring::State::FORMATTED_BINARY),
+        )
     }
 
     /// A `dstr`/`dsym` child.

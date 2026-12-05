@@ -35,8 +35,8 @@ use std::collections::{HashMap, HashSet};
 pub const COP_NAME: &str = "Style/Next";
 pub const COP: super::Cop = super::Cop {
     native: Some(&Next),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 10 real-world runs, autocorrect -a/-A (repos and spec mini corpus), scratch configs (always, AllowConsecutiveConditionals, CRLF, nested reindent, heredocs); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec+repos (502), difftest repos and full spec suite, autocorrect -a/-A (repos, spec mini corpus); scratch configs MinBodyLength 1/2/5 (and nil/false/invalid) x EnforcedStyle both x AllowConsecutiveConditionals both, at Ruby 2.7 and 3.4 whitequark/prism, on repos and edge files (&., numblock/itblock, CRLF, multibyte, tabs, heredocs, nested reindent, disable directives); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error",
 };
 
 const MSG: &str = "Use `next` to skip iteration.";

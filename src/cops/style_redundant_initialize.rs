@@ -33,8 +33,8 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/RedundantInitialize";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantInitialize),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world runs, scratch configs (AllowComments true/false/nil, -a/-A, CRLF, Latin-1, Shift_JIS); native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, default/src repos, rubocop spec suite, -a/-A on repos and mini corpus; scratch configs AllowComments true/false/nil, Safe/SafeAutoCorrect/AutoCorrect false, TargetRubyVersion 2.7/3.4, CRLF, Latin-1, Shift_JIS, directives inside/around the def, endless defs, `super` argument shapes (`:a`, `a = 1`, `def a`, `&b`, splats), defs as call/array/hash/ternary/`and` operands; native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count)",
 };
 
 const MSG: &str = "Remove unnecessary `initialize` method.";

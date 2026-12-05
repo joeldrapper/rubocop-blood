@@ -189,8 +189,14 @@ impl ConfigPlan {
         let mut native = HashMap::new();
         let disable_uncorrectable = sel.autocorrect.is_some_and(|a| a.disable_uncorrectable);
         let expect = expect_native();
+        let prism = prism_version(&config);
         if !sel.bridge_only && !disable_uncorrectable {
             for n in &names {
+                // At Prism targets the runner checks syntax itself and only
+                // a file Prism rejects goes to the bridge (`pass`).
+                if n == SYNTAX_COP && prism.is_some() {
+                    continue;
+                }
                 let why = if let Some(cop) = crate::cops::find(n) {
                     // Corrections stay in the bridge until the port's are
                     // verified (`NativeCop::native_autocorrect`).
@@ -247,7 +253,7 @@ impl ConfigPlan {
             }
         }
         ConfigPlan {
-            prism_version: prism_version(&config),
+            prism_version: prism,
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,
@@ -282,6 +288,9 @@ impl ConfigPlan {
     }
 
     pub fn badge_config(&self, cop: &str) -> Arc<CopConfig> {
+        if let Some(c) = self.config.cached_badge(cop) {
+            return c;
+        }
         let mut m = self.badge_configs.lock().unwrap();
         m.entry(cop.to_string())
             .or_insert_with(|| self.config.for_badge_arc(cop))

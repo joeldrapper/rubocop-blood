@@ -26,9 +26,9 @@ const MSG_USE_PERCENT_X: &str = "Use `%x` around command string.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CommandLiteral),
-    notes: "an EnforcedStyle outside SupportedStyles, or a Style/PercentLiteralDelimiters PreferredDelimiters that is not a hash with an ASCII string for `%x`/`default`, goes to the bridge",
+    notes: "verified 12-05, all 3 EnforcedStyles native, 0 diffs: spec corpus + default/* + src/* copdiff, 5-repo difftest, spec suite (79), autocorrect -a/-A on repos + mini corpus, stress of every EnforcedStyle x AllowInnerBackticks (true/false/nil/string) x PreferredDelimiters `%x`/default (brackets, 1/0/3 chars, nil/false `%x`) under Ruby 2.7/3.4 and both parser engines, edge files (CRLF, Shift_JIS backtick trail bytes, binary, heredocs, nested/escaped backticks, interpolation, line continuations, numbered/it blocks, `&.`); an EnforcedStyle outside SupportedStyles, or a Style/PercentLiteralDelimiters PreferredDelimiters that is not a hash with an ASCII string for `%x`/`default`, goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

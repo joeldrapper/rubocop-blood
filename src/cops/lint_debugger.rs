@@ -40,6 +40,7 @@ use super::util::{has_parser_args, literal_block, offense, send_range, signed_nu
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{CallNode, Node, Visit};
 use std::collections::HashSet;
 
@@ -319,12 +320,12 @@ impl Walker<'_> {
             return;
         }
         let (begin, end) = send.range;
-        let msg = format!(
-            "Remove debugger entry point `{}`.",
-            self.src.text(begin, end)
+        let source = self.src.quote(begin, end);
+        let msg = format!("Remove debugger entry point `{}`.", source.text);
+        self.offenses.push(
+            offense(COP_NAME, Severity::Warning, msg, begin, end, None)
+                .with_message_state(source.state(State::FORMATTED_BINARY)),
         );
-        self.offenses
-            .push(offense(COP_NAME, Severity::Warning, msg, begin, end, None));
     }
 
     fn visit_as(&mut self, node: &Node<'_>, parent: Parent) {

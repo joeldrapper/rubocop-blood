@@ -22,24 +22,30 @@
 //! `corrector.replace(nil, ...)` raise `TypeError`: reproduced as a cop
 //! error with no offense.
 //!
-//! Autocorrect is left to the bridge: under rubocop-md, upstream's
-//! `corrector.replace(selector, :sym)` (a Symbol `InverseMethods` value) makes
-//! `Markdown::Document#corrected_source` call `gsub!` on a Symbol, aborting the
-//! whole run (exit 2) at the first such Markdown file; a cop cannot reproduce
-//! that. Everywhere else the native corrections match.
+//! A Symbol `InverseMethods` value (the default config's are all Symbols)
+//! makes upstream's `corrector.replace(selector, :sym)` a Symbol replacement
+//! ([`Corrector::replace_symbol`]): under rubocop-md,
+//! `Markdown::Document#corrected_source` calls `gsub!` on it, and the runner
+//! ends the run (exit 2) at the first such Markdown file, as upstream does
+//! (with `--no-parallel`; in parallel, upstream's workers may already have
+//! corrected other files when the run ends).
+//!
+//! Verified: offenses and corrections (`-a`/`-A`) match upstream on the spec
+//! corpus, the repos, the rubocop spec suite, every `InverseMethods` shape
+//! and adversarial inputs (see `notes`).
 
 use crate::config::value::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/InvertibleUnlessCondition";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&InvertibleUnlessCondition),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, rubocop spec suite, Markdown (rubocop-md); InverseMethods with symbol/string keys and values, `:it` key (Ruby 3.3/3.4), parser_whitequark, Safe/SafeAutoCorrect, Ruby 2.7/3.3/3.4, adversarial inputs (CRLF, Latin-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, `in ... unless` guards). `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the run (`gsub!` on a Symbol), as upstream. Non-symbol/string values and `:it` where `it` is a send go to the bridge",
 };
 
 /// `MethodIdentifierPredicates::OPERATOR_METHODS`.
@@ -66,13 +72,18 @@ impl super::NativeCop for InvertibleUnlessCondition {
             return Err("unsupported InverseMethods".into());
         };
         let mut inverse = HashMap::new();
+        let mut symbol = HashSet::new();
         for (k, v) in hash.iter() {
             // Only a symbol key can equal `node.method_name`.
             let Value::Sym(name) = k else {
                 continue;
             };
             let value = match v {
-                Value::Sym(s) | Value::Str(s) => s.clone(),
+                Value::Sym(s) => {
+                    symbol.insert(name.as_bytes().to_vec());
+                    s.clone()
+                }
+                Value::Str(s) => s.clone(),
                 _ => return Err(format!("unsupported InverseMethods value {}", v.inspect())),
             };
             inverse.insert(name.as_bytes().to_vec(), value);
@@ -89,6 +100,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
         let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
         Ok(Box::new(Configured {
             inverse,
+            symbol,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             pre33: config.target_ruby_version() < 3.3,
             whitequark: config.parser_engine() == "parser_whitequark",
@@ -96,13 +108,15 @@ impl super::NativeCop for InvertibleUnlessCondition {
     }
 
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 }
 
 struct Configured {
     /// `cop_config['InverseMethods']`, by symbol key, values as `to_s`.
     inverse: HashMap<Vec<u8>, String>,
+    /// The keys whose value is a Symbol, not a String.
+    symbol: HashSet<Vec<u8>>,
     safe: bool,
     /// Parser `@parser.version < 33` (static-regexp rule).
     pre33: bool,
@@ -357,7 +371,11 @@ impl Checker<'_, '_> {
                     c.remove(b, e).map_err(|_| ())
                 } else {
                     let inverse = self.cfg.inverse[name].as_bytes().to_vec();
-                    c.replace(b, e, inverse).map_err(|_| ())
+                    if self.cfg.symbol.contains(name) {
+                        c.replace_symbol(b, e, inverse).map_err(|_| ())
+                    } else {
+                        c.replace(b, e, inverse).map_err(|_| ())
+                    }
                 }
             }
             Cond::Logical(is_or, lhs, rhs, op) => {

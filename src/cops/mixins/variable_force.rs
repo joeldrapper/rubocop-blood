@@ -2175,6 +2175,7 @@ impl<'pr> Tree<'pr> {
                 fold_signed_numeric: self.fold_signed_numeric,
                 stale_heredoc_hash: false,
                 legacy_static_regexp: false,
+                it_blocks: false,
                 transcoded: self.transcoded,
             }
             .sexp(p)

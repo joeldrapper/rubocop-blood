@@ -19,6 +19,8 @@
 //!   lines (or a heredoc of several lines) is a `dstr` ([`parser_sexp`]),
 //!   `- 1` is an `int` under parser_whitequark. A regexp or range in a
 //!   condition is `match_current_line`/a flip-flop in both ASTs.
+//! * A pattern guard, an `if`/`unless` around the pattern in Prism, is
+//!   Parser's `if_guard`/`unless_guard`: no `on_if`.
 //! * `elsif` is an `if` whose expression stops before `end` (and has no
 //!   `end` loc); `unless` branches are normalized as `IfNode#if_branch`;
 //!   a body of two or more statements is a `begin`, one statement is itself.
@@ -26,15 +28,17 @@
 //!   Parser does not have (`StatementsNode` of one statement, `ElseNode`,
 //!   `ArgumentsNode`, `BlockNode`); parentheses and `#{}` are `begin`,
 //!   `begin ... end` without `rescue`/`ensure` is `kwbegin`.
-//! * A `case ... in` guard (`in pat if cond`) is an `IfNode`/`UnlessNode`
-//!   as `InNode#pattern` in Prism but Parser's `if_guard`/`unless_guard`,
-//!   so `on_if` skips it.
 //! * `match_var` (case-in): a local variable target inside a pattern (not
 //!   in a guard or a pin).
 //! * `range_with_comments` (the truthy `elsif` correction): the body's
 //!   comments as Parser's associator assigns them: leading comments after
 //!   the condition's line, and a comment after the body on its last line
-//!   unless a descendant node ends on that line (which takes it).
+//!   unless the condition or a descendant node ends on that line (which
+//!   takes it).
+//! * A Parser `then`/resbody `then_t` can be a `;` (parser_whitequark's
+//!   `term`, the Prism translator's `srange_semicolon`), which ends an
+//!   `elsif` or `rescue` without a body; only parser_whitequark keeps a
+//!   resbody's `then`.
 //! * `orphans_loop_control_keyword?`: `next`/`break`/`redo` in the
 //!   do-while body outside any block (a call with a literal block, a
 //!   lambda) or loop.
@@ -51,10 +55,15 @@ pub const COP_NAME: &str = "Lint/LiteralAsCondition";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&LiteralAsCondition),
-    notes: "0 diffs: spec corpus (201), 5 repos own + default config, AutoCorrect \
-            false/true variants, adversarial edge files (case-in guards, CRLF, UTF-8, \
-            heredocs, flip-flops), autocorrect -a/-A on rails/mastodon/discourse and -A \
-            on the full rubocop spec corpus; case-in guards are Parser's if_guard",
+    notes: "0 diffs: spec corpus, 10 corpus variants, configs (TargetRubyVersion 2.7/3.4, \
+            AutoCorrect false/always) on rails+discourse+edge, difftest -a/-A (rubocop specs, \
+            sinatra, rubocop-rspec); edge -a/-A by hand on both engines: if/unless/elsif/else \
+            (empty branches, `;`/`then` ends, comments around the elsif body), ternaries, \
+            modifier and begin..end while/until (rescue/ensure bodies, `then`/`;`, \
+            next/break/redo with blocks/lambdas/loops), case/when, case-in (match vars, pins, \
+            guards), `!`/`not`, &&/|| chains, ranges/flip-flops, regexps, dstr/dsym/heredocs \
+            (multi-line sym is dsym), __FILE__/__LINE__, value-used contexts, directives, \
+            CRLF, BOM, Shift_JIS/ISO-8859-1, __END__; native autocorrect",
 };
 
 pub struct LiteralAsCondition;
@@ -86,7 +95,16 @@ impl super::ConfiguredCop for Cfg {
             .comments()
             .map(|c| {
                 let l = c.location();
-                (l.start() as usize, l.end() as usize)
+                let (b, e) = (l.start() as usize, l.end() as usize);
+                // Parser's buffer has `\r\n` normalized: no `\r` in a comment.
+                (
+                    b,
+                    if file.source.raw.get(e.wrapping_sub(1)) == Some(&b'\r') {
+                        e - 1
+                    } else {
+                        e
+                    },
+                )
             })
             .collect();
         let mut w = Walker {
@@ -129,12 +147,34 @@ fn is_elsif(n: &IfNode<'_>) -> bool {
     n.if_keyword_loc().is_some_and(|l| l.as_slice() == b"elsif")
 }
 
+/// The end of the `;` that is Parser's `begin_t` (`then`) or resbody
+/// `then_t` when no `then` was written: parser_whitequark's `term` (spaces
+/// and line continuations, then `;`; a newline ends it), or the Prism
+/// translator's `srange_semicolon` (`\A\s*;` before `limit`).
+fn semicolon_end(src: &[u8], mut i: usize, limit: usize, whitequark: bool) -> Option<usize> {
+    if whitequark {
+        loop {
+            match src.get(i)? {
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => i += 1,
+                b'\\' if src.get(i + 1) == Some(&b'\n') => i += 2,
+                b'\\' if src.get(i + 1..i + 3) == Some(b"\r\n") => i += 3,
+                b';' => return Some(i + 1),
+                _ => return None,
+            }
+        }
+    }
+    while i < limit && matches!(src.get(i)?, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    (i < limit && src.get(i) == Some(&b';')).then_some(i + 1)
+}
+
 /// The Parser expression of an `elsif` (`condition_map` without `end`).
-fn elsif_range(n: &IfNode<'_>) -> (usize, usize) {
+fn elsif_range(n: &IfNode<'_>, src: &[u8], whitequark: bool) -> (usize, usize) {
     let start = n.location().start() as usize;
     let end = match n.subsequent() {
         Some(s) => match s.as_if_node() {
-            Some(i) => elsif_range(&i).1,
+            Some(i) => elsif_range(&i, src, whitequark).1,
             None => {
                 let e = s.as_else_node().expect("else");
                 e.statements()
@@ -146,16 +186,22 @@ fn elsif_range(n: &IfNode<'_>) -> (usize, usize) {
         None => match (n.statements(), n.then_keyword_loc()) {
             (Some(st), _) => range(&st.as_node()).1,
             (None, Some(t)) => t.end() as usize,
-            (None, None) => range(&n.predicate()).1,
+            (None, None) => {
+                let pred = range(&n.predicate()).1;
+                let limit = n
+                    .end_keyword_loc()
+                    .map_or(src.len(), |l| l.start() as usize);
+                semicolon_end(src, pred, limit, whitequark).unwrap_or(pred)
+            }
         },
     };
     (start, end)
 }
 
 /// The Parser expression of a node.
-fn parser_range(n: &Node<'_>) -> (usize, usize) {
+fn parser_range(n: &Node<'_>, src: &[u8], whitequark: bool) -> (usize, usize) {
     match n.as_if_node() {
-        Some(i) if is_elsif(&i) => elsif_range(&i),
+        Some(i) if is_elsif(&i) => elsif_range(&i, src, whitequark),
         _ => range(n),
     }
 }
@@ -333,7 +379,7 @@ fn removable(path: &[&Node<'_>]) -> bool {
 
 /// The Parser children of a do-while's `kwbegin`: its statements, or the
 /// one `rescue`/`ensure` node (`eh_keyword_map` ranges).
-fn kwbegin_child_ranges(b: &BeginNode<'_>) -> Vec<(usize, usize)> {
+fn kwbegin_child_ranges(b: &BeginNode<'_>, src: &[u8], whitequark: bool) -> Vec<(usize, usize)> {
     let stmts = b.statements().map(|s| range(&s.as_node()));
     if b.rescue_clause().is_none() && b.ensure_clause().is_none() {
         return b
@@ -353,16 +399,27 @@ fn kwbegin_child_ranges(b: &BeginNode<'_>) -> Vec<(usize, usize)> {
                 while let Some(n) = last.subsequent() {
                     last = n;
                 }
-                if let Some(s) = last.statements() {
-                    range(&s.as_node()).1
-                } else if let Some(t) = last.then_keyword_loc() {
-                    t.end() as usize
-                } else if let Some(r) = last.reference() {
+                // `rescue_body_map`: the body, else `then_t` (`then` under
+                // parser_whitequark, a `;` under both), else the variable,
+                // the exceptions or the keyword.
+                let head = if let Some(r) = last.reference() {
                     range(&r).1
                 } else if let Some(x) = last.exceptions().iter().last() {
                     range(&x).1
                 } else {
                     last.keyword_loc().end() as usize
+                };
+                let limit = b
+                    .ensure_clause()
+                    .map(|e| e.location().start() as usize)
+                    .or(b.end_keyword_loc().map(|l| l.start() as usize))
+                    .unwrap_or(head + 1);
+                if let Some(s) = last.statements() {
+                    range(&s.as_node()).1
+                } else if let Some(t) = last.then_keyword_loc().filter(|_| whitequark) {
+                    t.end() as usize
+                } else {
+                    semicolon_end(src, head, limit, whitequark).unwrap_or(head)
                 }
             }
         };
@@ -636,6 +693,15 @@ impl<'pr> Walker<'_, '_, 'pr> {
         match n {
             Node::ArrayNode { .. } => self.primitive_array(n),
             Node::StringNode { .. } => !self.is_dstr(n),
+            // A symbol spanning source lines is a `dsym` (a `str` per line).
+            Node::SymbolNode { .. } => n
+                .as_symbol_node()
+                .unwrap()
+                .content_loc()
+                .as_slice()
+                .split_inclusive(|&b| b == b'\n')
+                .nth(1)
+                .is_none(),
             Node::FalseNode { .. }
             | Node::NilNode { .. }
             | Node::TrueNode { .. }
@@ -644,8 +710,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             | Node::RationalNode { .. }
             | Node::ImaginaryNode { .. }
             | Node::SourceLineNode { .. }
-            | Node::SourceFileNode { .. }
-            | Node::SymbolNode { .. } => true,
+            | Node::SourceFileNode { .. } => true,
             _ => self.signed(n),
         }
     }
@@ -726,6 +791,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
     }
 
     fn on_if(&mut self, node: &Node<'pr>) {
+        let src: &[u8] = &self.file.source.raw;
         let (cond, unless, if_branch, else_branch, elsif, has_else, ternary);
         if let Some(n) = node.as_if_node() {
             cond = n.predicate();
@@ -735,7 +801,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             ternary = n.if_keyword_loc().is_none();
             has_else = n.subsequent().is_some();
             else_branch = n.subsequent().and_then(|s| match s.as_if_node() {
-                Some(i) => Some((elsif_range(&i), true)),
+                Some(i) => Some((elsif_range(&i, src, self.fold), true)),
                 None => s
                     .as_else_node()
                     .and_then(|e| e.statements())
@@ -787,7 +853,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             b"nil".to_vec()
         };
         let k = key(node);
-        let r = parser_range(node);
+        let r = parser_range(node, src, self.fold);
         self.add(range(&cond), |w| w.replace(k, None, r, new));
     }
 
@@ -830,7 +896,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 if o.found {
                     return None;
                 }
-                let t: Vec<Vec<u8>> = kwbegin_child_ranges(&b)
+                let t: Vec<Vec<u8>> = kwbegin_child_ranges(&b, &w.file.source.raw, w.fold)
                     .into_iter()
                     .map(|x| w.bytes(x))
                     .collect();
@@ -873,7 +939,9 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 found: false,
             };
             d.visit(&stmts[0]);
-            if !d.found {
+            // The condition is visited first: ending on that line, it takes
+            // the comment.
+            if !d.found && cond_line != last {
                 e = c.1;
             }
         }

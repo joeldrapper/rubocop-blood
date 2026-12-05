@@ -17,9 +17,16 @@ const MSG: &str = "Use `proc` instead of `Proc.new`.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ProcCop),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "0 diffs: spec corpus (g01 Ruby 2.7, g02 Ruby 3.4 parser_prism) incl. -a/-A; \
+            real-world corpus own + default config, --only Style/Proc, -a and -A with --only \
+            (no options to vary); fixtures at Ruby 2.7/3.3/3.4 for Proc.new/::Proc.new/Proc::new, \
+            do/brace blocks, empty parens, numblock/itblock/|it| param, Proc.new(&blk), \
+            Proc.new &blk, Proc&.new {}, bare Proc.new, Proc.new(1) {}, Foo::Proc/Proc::Proc, \
+            nested, chained .call/.(), receiver and .new on separate lines with comments between, \
+            comment inside parens or after do, CRLF, ISO-8859-1, UTF-8, invalid UTF-8, \
+            disable directives (offenses, edits and -a/-A output)",
 };
 
 pub struct ProcCop;

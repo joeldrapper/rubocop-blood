@@ -32,9 +32,12 @@ pub const COP_NAME: &str = "Style/ReverseFind";
 const MSG: &str = "Use `rfind` instead.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ReverseFind),
-    notes: "0 diffs: spec corpus, corpus with --only (target Ruby 4.0), adversarial -a/-A",
+    notes: "0 diffs: spec corpus; src/default corpus; TargetRubyVersion 3.4/4.0/4.1, \
+            AutoCorrect false + Severity on rails, discourse and edge cases (&., _1/it, \
+            &:sym/&blk/&nil/&, op-assign, CRLF/BOM, tabs, heredocs, multibyte, Latin-1, \
+            __END__); -a/-A difftest and edge cases",
 };
 
 pub struct ReverseFind;
