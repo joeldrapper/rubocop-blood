@@ -10,7 +10,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 |---|---|---|---|---|---|
 | true | 45 | 0 | 185 | 164 | 394 |
 | pending | 64 | 0 | 51 | 48 | 163 |
-| false | 14 | 0 | 19 | 23 | 56 |
+| false | 13 | 0 | 20 | 23 | 56 |
 
 ## All cops
 
@@ -909,5 +909,6 @@ Default-enabled first, then by cost.
 | Style/StringMethods | false | safe | 0 | 0.00% | ported | 0 diffs incl. edits: spec corpus, 9 real-world runs, rubocop spec suite (16), scratch configs (overrides, operators, index/op-asgn/masgn sends, static-regexp `=~` and `it` per target Ruby/ParserEngine); `a.()` with `call` configured raises upstream: same cop error |
 | Style/TopLevelMethodDefinition | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, 12 real-world dirs, scratch cases (parenthesized/kwbegin roots, csend, block arities, endless/heredoc defs, config-enabled run) |
 | Style/TrailingCommaInBlockArgs | false | unsafe | 0 | 0.00% | bridge |  |
-| Style/UnlessLogicalOperators | false |  | 0 | 0.00% | bridge |  |
+| Style/UnlessLogicalOperators | false |  | 0 | 0.00% | ported | both EnforcedStyles native; zero diffs: spec corpus, real-world corpus; 
+            reproduces upstream missing a parenthesized whole condition in the and/or-type checks |
 | Style/YodaExpression | false | unsafe | 0 | 0.00% | ported |  |
