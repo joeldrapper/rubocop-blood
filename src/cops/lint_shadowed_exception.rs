@@ -50,7 +50,10 @@
 //! loading that plugin alone adds or changes. A configuration that loads a
 //! plugin without a section, or `require`s any feature, goes to the bridge
 //! (`configure` returns `Err`): its process can hold constants the table
-//! does not know.
+//! does not know. `@parallel` is what a run on upstream's parallel path
+//! (`FileContext::parallel`) adds: `Parallel.processor_count` requires
+//! `concurrent-ruby` (and with it `timeout`) before the workers fork, so
+//! `Timeout::Error` resolves there and not in a serial run.
 //!
 //! `const_get` itself is reproduced from `rb_mod_const_get` (Ruby 3.3):
 //! `::` splitting and its `NameError`s, the `TypeError` for a path through
@@ -95,7 +98,10 @@ const MSG: &str = "Do not shadow rescued Exceptions.";
 pub struct ShadowedException;
 
 pub struct Cfg {
-    world: Arc<World>,
+    plugins: Vec<String>,
+    /// The process of a serial run, and of a parallel one (`parallel`
+    /// section on top), built on first use.
+    worlds: [OnceLock<Arc<World>>; 2],
     whitequark: bool,
 }
 
@@ -120,8 +126,17 @@ impl super::NativeCop for ShadowedException {
         let mut plugins = config.plugins();
         plugins.sort();
         plugins.dedup();
-        let world = world_for(&plugins)?;
-        Ok(Box::new(Cfg { world, whitequark }))
+        // Every plugin has a section (checked now, so that one without goes
+        // to the bridge).
+        let sections = sections();
+        if let Some(p) = plugins.iter().find(|p| !sections.contains_key(p.as_str())) {
+            return Err(format!("plugin {p} has no constant table"));
+        }
+        Ok(Box::new(Cfg {
+            plugins,
+            worlds: [OnceLock::new(), OnceLock::new()],
+            whitequark,
+        }))
     }
 }
 
@@ -162,7 +177,7 @@ impl Walker<'_, '_> {
             cur = r.subsequent();
             rescues.push(r);
         }
-        let world = &*self.cfg.world;
+        let world = self.cfg.world(self.file.parallel);
         let mut ev = Eval {
             world,
             src: self.src,
@@ -359,24 +374,33 @@ struct World {
     digest: Option<ModId>,
 }
 
-fn world_for(plugins: &[String]) -> Result<Arc<World>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<World>>>> = OnceLock::new();
+impl Cfg {
+    fn world(&self, parallel: bool) -> &World {
+        self.worlds[parallel as usize].get_or_init(|| world_for(&self.plugins, parallel))
+    }
+}
+
+/// The constants of a process that loaded `plugins` and, when `parallel`,
+/// what upstream's `Parallel.each` loads before it forks (`concurrent-ruby`,
+/// which requires `timeout`, through `Parallel.processor_count`).
+fn world_for(plugins: &[String], parallel: bool) -> Arc<World> {
+    type Key = (Vec<String>, bool);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<World>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap();
-    if let Some(w) = cache.get(plugins) {
-        return Ok(w.clone());
+    let key = (plugins.to_vec(), parallel);
+    if let Some(w) = cache.get(&key) {
+        return w.clone();
     }
     let sections = sections();
     let mut texts = vec![sections["base"]];
-    for p in plugins {
-        match sections.get(p.as_str()) {
-            Some(t) => texts.push(t),
-            None => return Err(format!("plugin {p} has no constant table")),
-        }
+    texts.extend(plugins.iter().map(|p| sections[p.as_str()]));
+    if parallel {
+        texts.push(sections["parallel"]);
     }
     let w = Arc::new(World::build(&texts));
-    cache.insert(plugins.to_vec(), w.clone());
-    Ok(w)
+    cache.insert(key, w.clone());
+    w
 }
 
 /// `TABLE`'s sections by name (`base`, or a plugin's name).
@@ -706,7 +730,7 @@ impl Eval<'_, '_> {
                         name_error: true, ..
                     } => return Ok(None),
                     Outcome::Raise { class, message, .. } => {
-                        return Err(Crash::new(class, message.to_string()))
+                        return Err(Crash::new(class, message.to_string()));
                     }
                 },
             };
@@ -997,6 +1021,15 @@ fn cmp_versions(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 //     ruby -r./gen.rb -S rubocop _1.92.3_ --only Lint/ShadowedException --cache false t.rb
 //   SE_OUT=dump-<plugin>.txt SE_TAG=p<N>_ ruby -r./gen.rb -S rubocop _1.92.3_ ...  # per plugin
 //   ruby merge.rb dump-base.txt dump-rubocop-*.txt > table.txt
+//
+// The `@parallel` section is the `@plugin` section `merge.rb` gives
+// `dump-parallel.txt`, renamed: a dump of a run that takes upstream's
+// parallel path (`-P`, a fresh `--cache-root`, two copies of `t.rb`), from
+// the parent only (a copy of `gen.rb` whose `at_exit` returns unless
+// `Process.pid` is the one it was loaded in):
+//
+//   SE_OUT=dump-parallel.txt SE_TAG=par_ ruby -r./gen-par.rb -S rubocop _1.92.3_ //     --only Lint/ShadowedException -P --cache-root cr t.rb t2.rb
+//   ruby merge.rb dump-base.txt dump-parallel.txt
 //
 // `gen.rb`:
 //
@@ -29351,4 +29384,1050 @@ V p13_a240_32 y US-ASCII assert_not_predicate
 V p13_a240_33 y US-ASCII refute_predicate
 V p13_a241_2 y US-ASCII be_valid
 V p13_a241_3 y US-ASCII be_invalid
+@parallel
+M SyntaxError - ScriptError ~par_2,SyntaxError
+M Concurrent - - Concurrent
+M StringIO - Object StringIO,~par_3,~par_4,Enumerable
+M Etc - - Etc
+M Timeout - - Timeout
+M Delegator D BasicObject Delegator,~par_5
+M ~par_2 - - ~par_2
+M Concurrent::IVar - Concurrent::Synchronization::LockableObject Concurrent::IVar,Concurrent::Concern::Observable,Concurrent::Concern::Obligation,Concurrent::Concern::Dereferenceable
+M Concurrent::Promise - Concurrent::IVar Concurrent::Promise
+M Concurrent::PromiseExecutionError - StandardError Concurrent::PromiseExecutionError
+M Concurrent::Error - StandardError Concurrent::Error
+M Concurrent::RubyThreadPoolExecutor - Concurrent::RubyExecutorService Concurrent::RubyThreadPoolExecutor
+M Concurrent::RubyExecutorService - Concurrent::AbstractExecutorService Concurrent::RubyExecutorService
+M Concurrent::Array - Array Concurrent::Array
+M Concurrent::Hash - Hash Concurrent::Hash
+M Concurrent::SynchronizedDelegator D SimpleDelegator Concurrent::SynchronizedDelegator
+M Concurrent::SettableStruct - - Concurrent::SettableStruct,Concurrent::Synchronization::AbstractStruct
+M Concurrent::TimerTask - Concurrent::RubyExecutorService Concurrent::TimerTask,Concurrent::Concern::Observable,Concurrent::Concern::Dereferenceable
+M Concurrent::ConfigurationError - Concurrent::Error Concurrent::ConfigurationError
+M Concurrent::CancelledOperationError - Concurrent::Error Concurrent::CancelledOperationError
+M Concurrent::LifecycleError - Concurrent::Error Concurrent::LifecycleError
+M Concurrent::ImmutabilityError - Concurrent::Error Concurrent::ImmutabilityError
+M Concurrent::IllegalOperationError - Concurrent::Error Concurrent::IllegalOperationError
+M Concurrent::InitializationError - Concurrent::Error Concurrent::InitializationError
+M Concurrent::MaxRestartFrequencyError - Concurrent::Error Concurrent::MaxRestartFrequencyError
+M Concurrent::MultipleAssignmentError - Concurrent::Error Concurrent::MultipleAssignmentError
+M Concurrent::RejectedExecutionError - Concurrent::Error Concurrent::RejectedExecutionError
+M Concurrent::ResourceLimitError - Concurrent::Error Concurrent::ResourceLimitError
+M Concurrent::MultipleErrors - Concurrent::Error Concurrent::MultipleErrors
+M Concurrent::ConcurrentUpdateError - ThreadError Concurrent::ConcurrentUpdateError
+M Concurrent::Concern - - Concurrent::Concern
+M Concurrent::TimerSet - Concurrent::RubyExecutorService Concurrent::TimerSet
+M Concurrent::Options - - Concurrent::Options
+M Concurrent::Collection - - Concurrent::Collection
+M Concurrent::Delay - Concurrent::Synchronization::LockableObject Concurrent::Delay,Concurrent::Concern::Obligation,Concurrent::Concern::Dereferenceable
+M Concurrent::ThreadPoolExecutor - Concurrent::RubyThreadPoolExecutor Concurrent::ThreadPoolExecutor
+M Concurrent::ImmediateExecutor - Concurrent::AbstractExecutorService Concurrent::ImmediateExecutor,Concurrent::SerialExecutorService
+M Concurrent::MutexAtomicBoolean - Object Concurrent::MutexAtomicBoolean
+M Concurrent::Transaction - Object Concurrent::Transaction
+M Concurrent::TVar - Concurrent::Synchronization::Object Concurrent::TVar
+M Concurrent::MutexAtomicFixnum - Object Concurrent::MutexAtomicFixnum
+M Concurrent::AtomicFixnum - Concurrent::MutexAtomicFixnum Concurrent::AtomicFixnum
+M Concurrent::FixedThreadPool - Concurrent::ThreadPoolExecutor Concurrent::FixedThreadPool
+M Concurrent::AtomicBoolean - Concurrent::MutexAtomicBoolean Concurrent::AtomicBoolean
+M Concurrent::Agent - Concurrent::Synchronization::LockableObject Concurrent::Agent,Concurrent::Concern::Observable
+M Concurrent::Map - Concurrent::Collection::MriMapBackend Concurrent::Map
+M Concurrent::CachedThreadPool - Concurrent::ThreadPoolExecutor Concurrent::CachedThreadPool
+M Concurrent::Synchronization - - Concurrent::Synchronization
+M Concurrent::AtomicMarkableReference - Concurrent::Synchronization::Object Concurrent::AtomicMarkableReference
+M Concurrent::Promises - - Concurrent::Promises
+M Concurrent::CyclicBarrier - Concurrent::Synchronization::LockableObject Concurrent::CyclicBarrier
+M Concurrent::ReInclude - - Concurrent::ReInclude
+M Concurrent::MutexCountDownLatch - Concurrent::Synchronization::LockableObject Concurrent::MutexCountDownLatch
+M Concurrent::CountDownLatch - Concurrent::MutexCountDownLatch Concurrent::CountDownLatch
+M Concurrent::Event - Concurrent::Synchronization::LockableObject Concurrent::Event
+M Concurrent::ReadWriteLock - Concurrent::Synchronization::Object Concurrent::ReadWriteLock
+M Concurrent::Atom - Concurrent::Synchronization::Object Concurrent::Atom,Concurrent::Concern::Observable
+M Concurrent::ThreadSafe - - Concurrent::ThreadSafe
+M Concurrent::CRubySet - Set Concurrent::CRubySet
+M Concurrent::ReentrantReadWriteLock - Concurrent::Synchronization::Object Concurrent::ReentrantReadWriteLock
+M Concurrent::Set - Concurrent::CRubySet Concurrent::Set
+M Concurrent::FiberLocalVar - Object Concurrent::FiberLocalVar
+M Concurrent::LockFreeStack - Concurrent::Synchronization::Object Concurrent::LockFreeStack,Enumerable
+M Concurrent::ThreadLocalVar - Object Concurrent::ThreadLocalVar
+M Concurrent::Utility - - Concurrent::Utility
+M Concurrent::TimeoutError - Concurrent::Error Concurrent::TimeoutError
+M Concurrent::Tuple - Object Concurrent::Tuple,Enumerable
+M Concurrent::MutexSemaphore - Concurrent::Synchronization::LockableObject Concurrent::MutexSemaphore
+M Concurrent::Semaphore - Concurrent::MutexSemaphore Concurrent::Semaphore
+M Concurrent::Async - - Concurrent::Async
+M Concurrent::IndirectImmediateExecutor - Concurrent::ImmediateExecutor Concurrent::IndirectImmediateExecutor
+M Concurrent::SimpleExecutorService - Concurrent::RubyExecutorService Concurrent::SimpleExecutorService
+M Concurrent::DependencyCounter - Object Concurrent::DependencyCounter
+M Concurrent::AtomicReference - Concurrent::MutexAtomicReference Concurrent::AtomicReference
+M Concurrent::Future - Concurrent::IVar Concurrent::Future
+M Concurrent::AtomicDirectUpdate - - Concurrent::AtomicDirectUpdate
+M Concurrent::AtomicNumericCompareAndSetWrapper - - Concurrent::AtomicNumericCompareAndSetWrapper
+M Concurrent::AbstractExchanger - Concurrent::Synchronization::Object Concurrent::AbstractExchanger
+M Concurrent::Maybe - Concurrent::Synchronization::Object Concurrent::Maybe,Comparable
+M Concurrent::MutexAtomicReference - Object Concurrent::MutexAtomicReference,Concurrent::AtomicNumericCompareAndSetWrapper,Concurrent::AtomicDirectUpdate
+M Concurrent::RubyExchanger - Concurrent::AbstractExchanger Concurrent::RubyExchanger
+M Concurrent::Exchanger - Concurrent::RubyExchanger Concurrent::Exchanger
+M Concurrent::AbstractExecutorService - Concurrent::Synchronization::LockableObject Concurrent::AbstractExecutorService,Concurrent::Concern::Deprecation,Concurrent::ExecutorService,Concurrent::Concern::Logging
+M Concurrent::SerialExecutorService - - Concurrent::SerialExecutorService,Concurrent::ExecutorService,Concurrent::Concern::Logging
+M Concurrent::ImmutableStruct - - Concurrent::ImmutableStruct,Concurrent::Synchronization::AbstractStruct
+M Concurrent::ExecutorService - - Concurrent::ExecutorService,Concurrent::Concern::Logging
+M Concurrent::SafeTaskExecutor - Concurrent::Synchronization::LockableObject Concurrent::SafeTaskExecutor
+M Concurrent::RubySingleThreadExecutor - Concurrent::RubyThreadPoolExecutor Concurrent::RubySingleThreadExecutor,Concurrent::SerialExecutorService
+M Concurrent::SerializedExecution - Concurrent::Synchronization::LockableObject Concurrent::SerializedExecution,Concurrent::Concern::Logging
+M Concurrent::SerializedExecutionDelegator D SimpleDelegator Concurrent::SerializedExecutionDelegator,Concurrent::SerialExecutorService,Concurrent::ExecutorService,Concurrent::Concern::Logging
+M Concurrent::SingleThreadExecutor - Concurrent::RubySingleThreadExecutor Concurrent::SingleThreadExecutor
+M Concurrent::ScheduledTask - Concurrent::IVar Concurrent::ScheduledTask,Comparable
+M Concurrent::MutableStruct - - Concurrent::MutableStruct,Concurrent::Synchronization::AbstractStruct
+M Concurrent::MVar - Concurrent::Synchronization::Object Concurrent::MVar,Concurrent::Concern::Dereferenceable
+M Concurrent::AbstractLocals - Object Concurrent::AbstractLocals
+M Concurrent::FiberLocals - Concurrent::AbstractLocals Concurrent::FiberLocals
+M Concurrent::ThreadLocals - Concurrent::AbstractLocals Concurrent::ThreadLocals
+M ~par_3 - - ~par_3
+M ~par_4 - - ~par_4
+M Etc::Group - Struct Etc::Group
+M Etc::Passwd - Struct Etc::Passwd
+M Timeout::Error - RuntimeError Timeout::Error
+M Timeout::ExitException - Exception Timeout::ExitException
+M Timeout::Request - Object Timeout::Request
+M ~par_5 - - ~par_5
+M Concurrent::Concern::Observable - - Concurrent::Concern::Observable
+M Concurrent::Concern::Obligation - - Concurrent::Concern::Obligation,Concurrent::Concern::Dereferenceable
+M Concurrent::Concern::Dereferenceable - - Concurrent::Concern::Dereferenceable
+M Concurrent::Synchronization::LockableObject - Concurrent::Synchronization::MutexLockableObject Concurrent::Synchronization::LockableObject
+M Concurrent::Synchronization::MutexLockableObject - Concurrent::Synchronization::AbstractLockableObject Concurrent::Synchronization::MutexLockableObject,Concurrent::Synchronization::ConditionSignalling
+M Concurrent::Synchronization::ConditionSignalling - - Concurrent::Synchronization::ConditionSignalling
+M Concurrent::Synchronization::AbstractLockableObject - Concurrent::Synchronization::Object Concurrent::Synchronization::AbstractLockableObject
+M Concurrent::Synchronization::Object - Concurrent::Synchronization::AbstractObject Concurrent::Synchronization::Object,Concurrent::Synchronization::Volatile
+M Concurrent::Synchronization::Volatile - - Concurrent::Synchronization::Volatile
+M Concurrent::Synchronization::AbstractObject - Object Concurrent::Synchronization::AbstractObject
+M Concurrent::Concern::Deprecation - - Concurrent::Concern::Deprecation,Concurrent::Concern::Logging
+M Concurrent::Concern::Logging - - Concurrent::Concern::Logging
+M Concurrent::RubyThreadPoolExecutor::Worker - Object Concurrent::RubyThreadPoolExecutor::Worker,Concurrent::Concern::Logging
+M Concurrent::Synchronization::AbstractStruct - - Concurrent::Synchronization::AbstractStruct
+M Concurrent::Collection::MriMapBackend - Concurrent::Collection::NonConcurrentMapBackend Concurrent::Collection::MriMapBackend
+M Concurrent::Collection::NonConcurrentMapBackend - Object Concurrent::Collection::NonConcurrentMapBackend
+M Concurrent::Collection::TimeoutQueue - Thread::Queue Concurrent::Collection::TimeoutQueue
+M Concurrent::Collection::CopyOnNotifyObserverSet - Concurrent::Synchronization::LockableObject Concurrent::Collection::CopyOnNotifyObserverSet
+M Concurrent::Collection::CopyOnWriteObserverSet - Concurrent::Synchronization::LockableObject Concurrent::Collection::CopyOnWriteObserverSet
+M Concurrent::Collection::NonConcurrentPriorityQueue - Concurrent::Collection::RubyNonConcurrentPriorityQueue Concurrent::Collection::NonConcurrentPriorityQueue
+M Concurrent::Collection::RubyNonConcurrentPriorityQueue - Object Concurrent::Collection::RubyNonConcurrentPriorityQueue
+M Concurrent::Transaction::AbortError - StandardError Concurrent::Transaction::AbortError
+M Concurrent::Transaction::LeaveError - StandardError Concurrent::Transaction::LeaveError
+M Concurrent::Transaction::OpenEntry - Struct Concurrent::Transaction::OpenEntry
+M Concurrent::Agent::ValidationError - Concurrent::Agent::Error Concurrent::Agent::ValidationError
+M Concurrent::Agent::Error - StandardError Concurrent::Agent::Error
+M Concurrent::Agent::Job - Struct Concurrent::Agent::Job
+M Concurrent::Synchronization::Condition - Concurrent::Synchronization::LockableObject Concurrent::Synchronization::Condition
+M Concurrent::Synchronization::Lock - Concurrent::Synchronization::LockableObject Concurrent::Synchronization::Lock
+M Concurrent::Synchronization::SafeInitialization - - Concurrent::Synchronization::SafeInitialization
+M Concurrent::Synchronization::MonitorLockableObject - Concurrent::Synchronization::AbstractLockableObject Concurrent::Synchronization::MonitorLockableObject,Concurrent::Synchronization::ConditionSignalling
+M Concurrent::Promises::Future - Concurrent::Promises::AbstractEventFuture Concurrent::Promises::Future
+M Concurrent::Promises::FactoryMethods - - Concurrent::Promises::FactoryMethods,Concurrent::Promises::FactoryMethods::Configuration
+M Concurrent::Promises::Resolvable - - Concurrent::Promises::Resolvable,Concurrent::Promises::InternalStates
+M Concurrent::Promises::ResolvableEvent - Concurrent::Promises::Event Concurrent::Promises::ResolvableEvent,Concurrent::Promises::Resolvable
+M Concurrent::Promises::ResolvableFuture - Concurrent::Promises::Future Concurrent::Promises::ResolvableFuture,Concurrent::Promises::Resolvable
+M Concurrent::Promises::AbstractEventFuture - Concurrent::Synchronization::Object Concurrent::Promises::AbstractEventFuture,Concurrent::Promises::InternalStates
+M Concurrent::Promises::Event - Concurrent::Promises::AbstractEventFuture Concurrent::Promises::Event
+M Concurrent::Promises::AbstractAnyPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::AbstractAnyPromise
+M Concurrent::Promises::AbstractFlatPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::AbstractFlatPromise
+M Concurrent::Promises::AbstractPromise - Concurrent::Synchronization::Object Concurrent::Promises::AbstractPromise,Concurrent::Promises::InternalStates
+M Concurrent::Promises::AnyFulfilledFuturePromise - Concurrent::Promises::AnyResolvedFuturePromise Concurrent::Promises::AnyFulfilledFuturePromise
+M Concurrent::Promises::AnyResolvedEventPromise - Concurrent::Promises::AbstractAnyPromise Concurrent::Promises::AnyResolvedEventPromise
+M Concurrent::Promises::AnyResolvedFuturePromise - Concurrent::Promises::AbstractAnyPromise Concurrent::Promises::AnyResolvedFuturePromise
+M Concurrent::Promises::BlockedPromise - Concurrent::Promises::InnerPromise Concurrent::Promises::BlockedPromise
+M Concurrent::Promises::BlockedTaskPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::BlockedTaskPromise
+M Concurrent::Promises::ChainPromise - Concurrent::Promises::BlockedTaskPromise Concurrent::Promises::ChainPromise
+M Concurrent::Promises::DelayPromise - Concurrent::Promises::InnerPromise Concurrent::Promises::DelayPromise
+M Concurrent::Promises::EventWrapperPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::EventWrapperPromise
+M Concurrent::Promises::FlatEventPromise - Concurrent::Promises::AbstractFlatPromise Concurrent::Promises::FlatEventPromise
+M Concurrent::Promises::FlatFuturePromise - Concurrent::Promises::AbstractFlatPromise Concurrent::Promises::FlatFuturePromise
+M Concurrent::Promises::FutureWrapperPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::FutureWrapperPromise
+M Concurrent::Promises::ImmediateEventPromise - Concurrent::Promises::InnerPromise Concurrent::Promises::ImmediateEventPromise
+M Concurrent::Promises::ImmediateFuturePromise - Concurrent::Promises::InnerPromise Concurrent::Promises::ImmediateFuturePromise
+M Concurrent::Promises::InnerPromise - Concurrent::Promises::AbstractPromise Concurrent::Promises::InnerPromise
+M Concurrent::Promises::InternalStates - - Concurrent::Promises::InternalStates
+M Concurrent::Promises::RescuePromise - Concurrent::Promises::BlockedTaskPromise Concurrent::Promises::RescuePromise
+M Concurrent::Promises::ResolvableEventPromise - Concurrent::Promises::AbstractPromise Concurrent::Promises::ResolvableEventPromise
+M Concurrent::Promises::ResolvableFuturePromise - Concurrent::Promises::AbstractPromise Concurrent::Promises::ResolvableFuturePromise
+M Concurrent::Promises::RunFuturePromise - Concurrent::Promises::AbstractFlatPromise Concurrent::Promises::RunFuturePromise
+M Concurrent::Promises::ScheduledPromise - Concurrent::Promises::InnerPromise Concurrent::Promises::ScheduledPromise
+M Concurrent::Promises::ThenPromise - Concurrent::Promises::BlockedTaskPromise Concurrent::Promises::ThenPromise
+M Concurrent::Promises::ZipEventEventPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::ZipEventEventPromise
+M Concurrent::Promises::ZipEventsPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::ZipEventsPromise
+M Concurrent::Promises::ZipFutureEventPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::ZipFutureEventPromise
+M Concurrent::Promises::ZipFuturesPromise - Concurrent::Promises::BlockedPromise Concurrent::Promises::ZipFuturesPromise
+M Concurrent::CyclicBarrier::Generation - Struct Concurrent::CyclicBarrier::Generation
+M Concurrent::ThreadSafe::Util - - Concurrent::ThreadSafe::Util
+M Concurrent::LockFreeStack::Node - Object Concurrent::LockFreeStack::Node
+M Concurrent::Utility::NativeExtensionLoader - - Concurrent::Utility::NativeExtensionLoader
+M Concurrent::Utility::ProcessorCounter - Object Concurrent::Utility::ProcessorCounter
+M Concurrent::Utility::NativeInteger - - Concurrent::Utility::NativeInteger
+M Concurrent::Utility::EngineDetector - - Concurrent::Utility::EngineDetector
+M Concurrent::Async::AsyncDelegator - Concurrent::Synchronization::LockableObject Concurrent::Async::AsyncDelegator
+M Concurrent::Async::AwaitDelegator - Object Concurrent::Async::AwaitDelegator
+M Concurrent::Async::ClassMethods - - Concurrent::Async::ClassMethods
+M Concurrent::RubyExchanger::Node - Concurrent::Synchronization::Object Concurrent::RubyExchanger::Node
+M Concurrent::SerializedExecution::Job - Struct Concurrent::SerializedExecution::Job
+M Psych::Parser::Mark - ~par_12 Psych::Parser::Mark
+M Concurrent::Synchronization::Volatile::ClassMethods - - Concurrent::Synchronization::Volatile::ClassMethods
+M Concurrent::Promises::FactoryMethods::Configuration - - Concurrent::Promises::FactoryMethods::Configuration
+M Concurrent::Promises::InternalStates::State - Object Concurrent::Promises::InternalStates::State
+M Concurrent::Promises::InternalStates::Pending - Concurrent::Promises::InternalStates::State Concurrent::Promises::InternalStates::Pending
+M Concurrent::Promises::InternalStates::Reserved - Concurrent::Promises::InternalStates::Pending Concurrent::Promises::InternalStates::Reserved
+M Concurrent::Promises::InternalStates::ResolvedWithResult - Concurrent::Promises::InternalStates::State Concurrent::Promises::InternalStates::ResolvedWithResult
+M Concurrent::Promises::InternalStates::Fulfilled - Concurrent::Promises::InternalStates::ResolvedWithResult Concurrent::Promises::InternalStates::Fulfilled
+M Concurrent::Promises::InternalStates::FulfilledArray - Concurrent::Promises::InternalStates::Fulfilled Concurrent::Promises::InternalStates::FulfilledArray
+M Concurrent::Promises::InternalStates::Rejected - Concurrent::Promises::InternalStates::ResolvedWithResult Concurrent::Promises::InternalStates::Rejected
+M Concurrent::Promises::InternalStates::PartiallyRejected - Concurrent::Promises::InternalStates::ResolvedWithResult Concurrent::Promises::InternalStates::PartiallyRejected
+M ~par_12 - Struct ~par_12
+M Bundler::Thor::Command - ~par_a61_1 Bundler::Thor::Command
+M ~par_a61_1 - Struct ~par_a61_1
+C Object Concurrent mConcurrent
+C Object Etc mEtc
+C Object Timeout mTimeout
+C Object SE_PID vpar_24
+C Concurrent IVar mConcurrent::IVar
+C Concurrent NULL_LOGGER vpar_401
+C Concurrent Promise mConcurrent::Promise
+C Concurrent PromiseExecutionError mConcurrent::PromiseExecutionError
+C Concurrent Error mConcurrent::Error
+C Concurrent RubyThreadPoolExecutor mConcurrent::RubyThreadPoolExecutor
+C Concurrent RubyExecutorService mConcurrent::RubyExecutorService
+C Concurrent Array mConcurrent::Array
+C Concurrent Hash mConcurrent::Hash
+C Concurrent SynchronizedDelegator mConcurrent::SynchronizedDelegator
+C Concurrent SettableStruct mConcurrent::SettableStruct
+C Concurrent TimerTask mConcurrent::TimerTask
+C Concurrent ConfigurationError mConcurrent::ConfigurationError
+C Concurrent CancelledOperationError mConcurrent::CancelledOperationError
+C Concurrent LifecycleError mConcurrent::LifecycleError
+C Concurrent ImmutabilityError mConcurrent::ImmutabilityError
+C Concurrent IllegalOperationError mConcurrent::IllegalOperationError
+C Concurrent InitializationError mConcurrent::InitializationError
+C Concurrent MaxRestartFrequencyError mConcurrent::MaxRestartFrequencyError
+C Concurrent MultipleAssignmentError mConcurrent::MultipleAssignmentError
+C Concurrent RejectedExecutionError mConcurrent::RejectedExecutionError
+C Concurrent ResourceLimitError mConcurrent::ResourceLimitError
+C Concurrent MultipleErrors mConcurrent::MultipleErrors
+C Concurrent ConcurrentUpdateError mConcurrent::ConcurrentUpdateError
+C Concurrent Concern mConcurrent::Concern
+C Concurrent TimerSet mConcurrent::TimerSet
+C Concurrent Options mConcurrent::Options
+C Concurrent Collection mConcurrent::Collection
+C Concurrent Delay mConcurrent::Delay
+C Concurrent ThreadPoolExecutor mConcurrent::ThreadPoolExecutor
+C Concurrent ImmediateExecutor mConcurrent::ImmediateExecutor
+C Concurrent MutexAtomicBoolean mConcurrent::MutexAtomicBoolean
+C Concurrent Transaction mConcurrent::Transaction
+C Concurrent TVar mConcurrent::TVar
+C Concurrent MutexAtomicFixnum mConcurrent::MutexAtomicFixnum
+C Concurrent AtomicFixnum mConcurrent::AtomicFixnum
+C Concurrent FixedThreadPool mConcurrent::FixedThreadPool
+C Concurrent AtomicBoolean mConcurrent::AtomicBoolean
+C Concurrent Agent mConcurrent::Agent
+C Concurrent Map mConcurrent::Map
+C Concurrent CachedThreadPool mConcurrent::CachedThreadPool
+C Concurrent Synchronization mConcurrent::Synchronization
+C Concurrent AtomicMarkableReference mConcurrent::AtomicMarkableReference
+C Concurrent Promises mConcurrent::Promises
+C Concurrent CyclicBarrier mConcurrent::CyclicBarrier
+C Concurrent ReInclude mConcurrent::ReInclude
+C Concurrent MutexCountDownLatch mConcurrent::MutexCountDownLatch
+C Concurrent CountDownLatch mConcurrent::CountDownLatch
+C Concurrent Event mConcurrent::Event
+C Concurrent ReadWriteLock mConcurrent::ReadWriteLock
+C Concurrent Atom mConcurrent::Atom
+C Concurrent ThreadSafe mConcurrent::ThreadSafe
+C Concurrent CRubySet mConcurrent::CRubySet
+C Concurrent ReentrantReadWriteLock mConcurrent::ReentrantReadWriteLock
+C Concurrent Set mConcurrent::Set
+C Concurrent VERSION vpar_402
+C Concurrent LockLocalVar mConcurrent::FiberLocalVar
+C Concurrent LockFreeStack mConcurrent::LockFreeStack
+C Concurrent ThreadLocalVar mConcurrent::ThreadLocalVar
+C Concurrent FiberLocalVar mConcurrent::FiberLocalVar
+C Concurrent Utility mConcurrent::Utility
+C Concurrent TimeoutError mConcurrent::TimeoutError
+C Concurrent Tuple mConcurrent::Tuple
+C Concurrent MutexSemaphore mConcurrent::MutexSemaphore
+C Concurrent Semaphore mConcurrent::Semaphore
+C Concurrent Async mConcurrent::Async
+C Concurrent IndirectImmediateExecutor mConcurrent::IndirectImmediateExecutor
+C Concurrent SimpleExecutorService mConcurrent::SimpleExecutorService
+C Concurrent DependencyCounter mConcurrent::DependencyCounter
+C Concurrent AtomicReference mConcurrent::AtomicReference
+C Concurrent Future mConcurrent::Future
+C Concurrent NULL vpar_403
+C Concurrent AtomicDirectUpdate mConcurrent::AtomicDirectUpdate
+C Concurrent AtomicNumericCompareAndSetWrapper mConcurrent::AtomicNumericCompareAndSetWrapper
+C Concurrent AbstractExchanger mConcurrent::AbstractExchanger
+C Concurrent Maybe mConcurrent::Maybe
+C Concurrent MutexAtomicReference mConcurrent::MutexAtomicReference
+C Concurrent RubyExchanger mConcurrent::RubyExchanger
+C Concurrent Exchanger mConcurrent::Exchanger
+C Concurrent AbstractExecutorService mConcurrent::AbstractExecutorService
+C Concurrent SerialExecutorService mConcurrent::SerialExecutorService
+C Concurrent ImmutableStruct mConcurrent::ImmutableStruct
+C Concurrent ExecutorService mConcurrent::ExecutorService
+C Concurrent SafeTaskExecutor mConcurrent::SafeTaskExecutor
+C Concurrent RubySingleThreadExecutor mConcurrent::RubySingleThreadExecutor
+C Concurrent SerializedExecution mConcurrent::SerializedExecution
+C Concurrent SerializedExecutionDelegator mConcurrent::SerializedExecutionDelegator
+C Concurrent SingleThreadExecutor mConcurrent::SingleThreadExecutor
+C Concurrent ScheduledTask mConcurrent::ScheduledTask
+C Concurrent MutableStruct mConcurrent::MutableStruct
+C Concurrent MVar mConcurrent::MVar
+C Concurrent AbstractLocals mConcurrent::AbstractLocals
+C Concurrent ArrayImplementation mArray
+C Concurrent AtomicBooleanImplementation mConcurrent::MutexAtomicBoolean
+C Concurrent AtomicFixnumImplementation mConcurrent::MutexAtomicFixnum
+C Concurrent AtomicReferenceImplementation mConcurrent::MutexAtomicReference
+C Concurrent CountDownLatchImplementation mConcurrent::MutexCountDownLatch
+C Concurrent ExchangerImplementation mConcurrent::RubyExchanger
+C Concurrent FiberLocals mConcurrent::FiberLocals
+C Concurrent GLOBAL_FAST_EXECUTOR vpar_404
+C Concurrent GLOBAL_IMMEDIATE_EXECUTOR vpar_405
+C Concurrent GLOBAL_IO_EXECUTOR vpar_406
+C Concurrent GLOBAL_LOGGER vpar_407
+C Concurrent GLOBAL_TIMER_SET vpar_408
+C Concurrent HashImplementation mHash
+C Concurrent SemaphoreImplementation mConcurrent::MutexSemaphore
+C Concurrent SetImplementation mConcurrent::CRubySet
+C Concurrent SingleThreadExecutorImplementation mConcurrent::RubySingleThreadExecutor
+C Concurrent ThreadLocals mConcurrent::ThreadLocals
+C Concurrent ThreadPoolExecutorImplementation mConcurrent::RubyThreadPoolExecutor
+C Etc SC_AIO_LISTIO_MAX vpar_98
+C Etc SC_AIO_MAX vpar_58
+C Etc SC_AIO_PRIO_DELTA_MAX vpar_99
+C Etc SC_ARG_MAX vpar_44
+C Etc SC_ATEXIT_MAX vpar_410
+C Etc SC_BC_BASE_MAX vpar_84
+C Etc SC_BC_DIM_MAX vpar_92
+C Etc SC_BC_SCALE_MAX vpar_64
+C Etc SC_BC_STRING_MAX vpar_93
+C Etc SC_CHILD_MAX vpar_42
+C Etc SC_CLK_TCK vpar_26
+C Etc SC_COLL_WEIGHTS_MAX vpar_65
+C Etc SC_DELAYTIMER_MAX vpar_45
+C Etc SC_EXPR_NEST_MAX vpar_94
+C Etc SC_HOST_NAME_MAX vpar_411
+C Etc SC_IOV_MAX vpar_70
+C Etc SC_LINE_MAX vpar_73
+C Etc SC_LOGIN_NAME_MAX vpar_412
+C Etc SC_NGROUPS_MAX vpar_48
+C Etc SC_GETGR_R_SIZE_MAX vpar_413
+C Etc SC_GETPW_R_SIZE_MAX vpar_414
+C Etc SC_MQ_OPEN_MAX vpar_59
+C Etc SC_MQ_PRIO_MAX vpar_60
+C Etc SC_OPEN_MAX vpar_32
+C Etc SC_ADVISORY_INFO vpar_415
+C Etc SC_BARRIERS vpar_416
+C Etc SC_ASYNCHRONOUS_IO vpar_52
+C Etc SC_CLOCK_SELECTION vpar_417
+C Etc SC_CPUTIME vpar_418
+C Etc SC_FSYNC vpar_56
+C Etc SC_IPV6 vpar_419
+C Etc SC_JOB_CONTROL vpar_81
+C Etc SC_MAPPED_FILES vpar_36
+C Etc SC_MEMLOCK vpar_55
+C Etc SC_MEMLOCK_RANGE vpar_90
+C Etc SC_MEMORY_PROTECTION vpar_91
+C Etc SC_MESSAGE_PASSING vpar_85
+C Etc SC_MONOTONIC_CLOCK vpar_420
+C Etc SC_PRIORITIZED_IO vpar_88
+C Etc SC_PRIORITY_SCHEDULING vpar_43
+C Etc SC_RAW_SOCKETS vpar_421
+C Etc SC_READER_WRITER_LOCKS vpar_422
+C Etc SC_REALTIME_SIGNALS vpar_86
+C Etc SC_REGEXP vpar_423
+C Etc SC_SAVED_IDS vpar_34
+C Etc SC_SEMAPHORES vpar_57
+C Etc SC_SHARED_MEMORY_OBJECTS vpar_51
+C Etc SC_SHELL vpar_424
+C Etc SC_SPAWN vpar_425
+C Etc SC_SPIN_LOCKS vpar_426
+C Etc SC_SPORADIC_SERVER vpar_427
+C Etc SC_SS_REPL_MAX vpar_428
+C Etc SC_SYNCHRONIZED_IO vpar_89
+C Etc SC_THREAD_ATTR_STACKADDR vpar_429
+C Etc SC_THREAD_ATTR_STACKSIZE vpar_430
+C Etc SC_THREAD_CPUTIME vpar_431
+C Etc SC_THREAD_PRIO_INHERIT vpar_432
+C Etc SC_THREAD_PRIO_PROTECT vpar_433
+C Etc SC_THREAD_PRIORITY_SCHEDULING vpar_434
+C Etc SC_THREAD_PROCESS_SHARED vpar_435
+C Etc SC_THREAD_ROBUST_PRIO_INHERIT vpar_436
+C Etc SC_THREAD_ROBUST_PRIO_PROTECT vpar_437
+C Etc SC_THREAD_SAFE_FUNCTIONS vpar_438
+C Etc SC_THREAD_SPORADIC_SERVER vpar_439
+C Etc SC_THREADS vpar_122
+C Etc SC_TIMEOUTS vpar_440
+C Etc SC_TIMERS vpar_87
+C Etc SC_TRACE vpar_441
+C Etc SC_TRACE_EVENT_FILTER vpar_442
+C Etc SC_TRACE_EVENT_NAME_MAX vpar_443
+C Etc SC_TRACE_INHERIT vpar_444
+C Etc SC_TRACE_LOG vpar_445
+C Etc SC_TRACE_NAME_MAX vpar_446
+C Etc SC_TRACE_SYS_MAX vpar_447
+C Etc SC_TRACE_USER_EVENT_MAX vpar_448
+C Etc SC_TYPED_MEMORY_OBJECTS vpar_449
+C Etc SC_VERSION vpar_61
+C Etc SC_V7_ILP32_OFF32 vpar_450
+C Etc SC_V7_ILP32_OFFBIG vpar_451
+C Etc SC_V7_LP64_OFF64 vpar_452
+C Etc SC_V7_LPBIG_OFFBIG vpar_453
+C Etc SC_V6_ILP32_OFF32 vpar_454
+C Etc SC_V6_ILP32_OFFBIG vpar_455
+C Etc SC_V6_LP64_OFF64 vpar_456
+C Etc SC_V6_LPBIG_OFFBIG vpar_457
+C Etc SC_2_C_BIND vpar_96
+C Etc SC_2_C_DEV vpar_97
+C Etc SC_2_CHAR_TERM vpar_458
+C Etc SC_2_FORT_DEV vpar_46
+C Etc SC_2_FORT_RUN vpar_47
+C Etc SC_2_LOCALEDEF vpar_115
+C Etc SC_2_PBS vpar_459
+C Etc SC_2_PBS_ACCOUNTING vpar_460
+C Etc SC_2_PBS_CHECKPOINT vpar_461
+C Etc SC_2_PBS_LOCATE vpar_462
+C Etc SC_2_PBS_MESSAGE vpar_463
+C Etc SC_2_PBS_TRACK vpar_464
+C Etc SC_2_SW_DEV vpar_69
+C Etc SC_2_UPE vpar_465
+C Etc SC_2_VERSION vpar_54
+C Etc SC_PAGE_SIZE vpar_62
+C Etc SC_PAGESIZE vpar_62
+C Etc SC_THREAD_DESTRUCTOR_ITERATIONS vpar_466
+C Etc SC_THREAD_KEYS_MAX vpar_467
+C Etc SC_THREAD_STACK_MIN vpar_468
+C Etc SC_THREAD_THREADS_MAX vpar_469
+C Etc SC_RE_DUP_MAX vpar_66
+C Etc SC_RTSIG_MAX vpar_63
+C Etc SC_SEM_NSEMS_MAX vpar_37
+C Etc SC_SEM_VALUE_MAX vpar_82
+C Etc SC_SIGQUEUE_MAX vpar_53
+C Etc SC_STREAM_MAX vpar_49
+C Etc SC_SYMLOOP_MAX vpar_470
+C Etc SC_TIMER_MAX vpar_83
+C Etc SC_TTY_NAME_MAX vpar_471
+C Etc SC_TZNAME_MAX vpar_68
+C Etc SC_XOPEN_CRYPT vpar_472
+C Etc SC_XOPEN_ENH_I18N vpar_473
+C Etc SC_XOPEN_REALTIME vpar_474
+C Etc SC_XOPEN_REALTIME_THREADS vpar_475
+C Etc SC_XOPEN_SHM vpar_476
+C Etc SC_XOPEN_STREAMS vpar_477
+C Etc SC_XOPEN_UNIX vpar_478
+C Etc SC_XOPEN_VERSION vpar_479
+C Etc SC_PHYS_PAGES vpar_480
+C Etc SC_AVPHYS_PAGES vpar_481
+C Etc SC_NPROCESSORS_CONF vpar_482
+C Etc SC_NPROCESSORS_ONLN vpar_483
+C Etc CS_PATH vpar_44
+C Etc CS_POSIX_V7_ILP32_OFF32_CFLAGS vpar_484
+C Etc CS_POSIX_V7_ILP32_OFF32_LDFLAGS vpar_485
+C Etc CS_POSIX_V7_ILP32_OFF32_LIBS vpar_486
+C Etc CS_POSIX_V7_ILP32_OFFBIG_CFLAGS vpar_487
+C Etc CS_POSIX_V7_ILP32_OFFBIG_LDFLAGS vpar_488
+C Etc CS_POSIX_V7_ILP32_OFFBIG_LIBS vpar_489
+C Etc CS_POSIX_V7_LP64_OFF64_CFLAGS vpar_490
+C Etc CS_POSIX_V7_LP64_OFF64_LDFLAGS vpar_491
+C Etc CS_POSIX_V7_LP64_OFF64_LIBS vpar_492
+C Etc CS_POSIX_V7_LPBIG_OFFBIG_CFLAGS vpar_493
+C Etc CS_POSIX_V7_LPBIG_OFFBIG_LDFLAGS vpar_494
+C Etc CS_POSIX_V7_LPBIG_OFFBIG_LIBS vpar_495
+C Etc CS_POSIX_V7_WIDTH_RESTRICTED_ENVS vpar_49
+C Etc CS_V7_ENV vpar_496
+C Etc CS_POSIX_V6_ILP32_OFF32_CFLAGS vpar_497
+C Etc CS_POSIX_V6_ILP32_OFF32_LDFLAGS vpar_498
+C Etc CS_POSIX_V6_ILP32_OFF32_LIBS vpar_499
+C Etc CS_POSIX_V6_ILP32_OFFBIG_CFLAGS vpar_500
+C Etc CS_POSIX_V6_ILP32_OFFBIG_LDFLAGS vpar_501
+C Etc CS_POSIX_V6_ILP32_OFFBIG_LIBS vpar_502
+C Etc CS_POSIX_V6_LP64_OFF64_CFLAGS vpar_503
+C Etc CS_POSIX_V6_LP64_OFF64_LDFLAGS vpar_504
+C Etc CS_POSIX_V6_LP64_OFF64_LIBS vpar_505
+C Etc CS_POSIX_V6_LPBIG_OFFBIG_CFLAGS vpar_506
+C Etc CS_POSIX_V6_LPBIG_OFFBIG_LDFLAGS vpar_507
+C Etc CS_POSIX_V6_LPBIG_OFFBIG_LIBS vpar_508
+C Etc CS_POSIX_V6_WIDTH_RESTRICTED_ENVS vpar_42
+C Etc CS_V6_ENV vpar_509
+C Etc CS_GNU_LIBC_VERSION vpar_26
+C Etc CS_GNU_LIBPTHREAD_VERSION vpar_48
+C Etc PC_FILESIZEBITS vpar_88
+C Etc PC_LINK_MAX vpar_44
+C Etc PC_MAX_CANON vpar_42
+C Etc PC_MAX_INPUT vpar_26
+C Etc PC_NAME_MAX vpar_48
+C Etc PC_PATH_MAX vpar_32
+C Etc PC_PIPE_BUF vpar_49
+C Etc PC_2_SYMLINKS vpar_85
+C Etc PC_ALLOC_SIZE_MIN vpar_90
+C Etc PC_REC_INCR_XFER_SIZE vpar_89
+C Etc PC_REC_MAX_XFER_SIZE vpar_56
+C Etc PC_REC_MIN_XFER_SIZE vpar_36
+C Etc PC_REC_XFER_ALIGN vpar_55
+C Etc PC_SYMLINK_MAX vpar_91
+C Etc PC_CHOWN_RESTRICTED vpar_68
+C Etc PC_NO_TRUNC vpar_81
+C Etc PC_VDISABLE vpar_34
+C Etc PC_ASYNC_IO vpar_43
+C Etc PC_PRIO_IO vpar_87
+C Etc PC_SYNC_IO vpar_86
+C Etc Group mEtc::Group
+C Etc Passwd mEtc::Passwd
+C Etc VERSION vpar_510
+C Timeout VERSION vpar_511
+C Timeout Error mTimeout::Error
+C Timeout ExitException mTimeout::ExitException
+C Timeout CONDVAR vpar_512
+C Timeout GET_TIME vpar_513
+C Timeout QUEUE vpar_514
+C Timeout QUEUE_MUTEX vpar_515
+C Timeout Request mTimeout::Request
+C Timeout TIMEOUT_THREAD_MUTEX vpar_516
+E Errno::ENOLCK vpar_92
+E Errno::ENOLINK vpar_122
+E Errno::ENOMEDIUM vpar_701
+E Errno::ENOMEM vpar_52
+E Errno::ENOMSG vpar_94
+E Errno::ENONET vpar_41
+E Errno::ENOPKG vpar_702
+E Errno::NOERROR vpar_44
+E Errno::ENOPROTOOPT vpar_472
+E Errno::ENOSPC vpar_60
+E Errno::ENOSR vpar_703
+E Errno::ENOSTR vpar_70
+E Errno::ENOSYS vpar_64
+E Errno::ENOTBLK vpar_56
+E Errno::ENOTCONN vpar_704
+E Errno::ENOTDIR vpar_85
+E Errno::ENOTEMPTY vpar_93
+E Errno::ENOTNAM vpar_705
+E Errno::ENOTRECOVERABLE vpar_475
+E Errno::ENOTSOCK vpar_706
+E Errno::ENOTSUP vpar_458
+E Errno::ENOTTY vpar_99
+E Errno::ENOTUNIQ vpar_469
+E Errno::ENXIO vpar_68
+E Errno::EOVERFLOW vpar_468
+E Errno::EOWNERDEAD vpar_474
+E Errno::EPERM vpar_42
+E Errno::EPFNOSUPPORT vpar_707
+E Errno::EPIPE vpar_37
+E Errno::EPROTO vpar_412
+E Errno::EPROTONOSUPPORT vpar_473
+E Errno::EPROTOTYPE vpar_478
+E Errno::ERANGE vpar_53
+E Errno::EREMCHG vpar_430
+E Errno::EREMOTE vpar_119
+E Errno::EREMOTEIO vpar_708
+E Errno::ERESTART vpar_480
+E Errno::ERFKILL vpar_415
+E Errno::EROFS vpar_62
+E Errno::ESHUTDOWN vpar_5
+E Errno::ESOCKTNOSUPPORT vpar_476
+E Errno::ESPIPE vpar_61
+E Errno::ESRCH vpar_48
+E Errno::ESRMNT vpar_413
+E Errno::ESTALE vpar_709
+E Errno::ESTRPIPE vpar_481
+E Errno::ETIME vpar_114
+E Errno::ETIMEDOUT vpar_710
+E Errno::ETOOMANYREFS vpar_711
+E Errno::ETXTBSY vpar_45
+E Errno::EUCLEAN vpar_712
+E Errno::EUNATCH vpar_46
+E Errno::EUSERS vpar_410
+E Errno::EAGAIN vpar_87
+E Errno::EXDEV vpar_90
+E Errno::EXFULL vpar_116
+E Errno::E2BIG vpar_81
+E Errno::EACCES vpar_88
+E Errno::EADDRINUSE vpar_713
+E Errno::EADDRNOTAVAIL vpar_714
+E Errno::EADV vpar_438
+E Errno::EAFNOSUPPORT vpar_465
+E Errno::EALREADY vpar_715
+E Errno::EBADE vpar_115
+E Errno::EBADF vpar_86
+E Errno::EBADFD vpar_429
+E Errno::EBADMSG vpar_467
+E Errno::EBADR vpar_118
+E Errno::EBADRQC vpar_100
+E Errno::EBADSLT vpar_120
+E Errno::EBFONT vpar_72
+E Errno::EBUSY vpar_36
+E Errno::ECANCELED vpar_716
+E Errno::ECHILD vpar_43
+E Errno::ECHRNG vpar_66
+E Errno::ECOMM vpar_414
+E Errno::ECONNABORTED vpar_717
+E Errno::ECONNREFUSED vpar_718
+E Errno::ECONNRESET vpar_719
+E Errno::EDEADLK vpar_83
+E Errno::EDESTADDRREQ vpar_479
+E Errno::EDOM vpar_82
+E Errno::EDOTDOT vpar_466
+E Errno::EDQUOT vpar_720
+E Errno::EEXIST vpar_55
+E Errno::EFAULT vpar_89
+E Errno::EFBIG vpar_59
+E Errno::EHOSTDOWN vpar_721
+E Errno::EHOSTUNREACH vpar_722
+E Errno::EHWPOISON vpar_416
+E Errno::EIDRM vpar_73
+E Errno::EILSEQ vpar_483
+E Errno::EINPROGRESS vpar_723
+E Errno::EINTR vpar_32
+E Errno::EINVAL vpar_51
+E Errno::EIO vpar_49
+E Errno::EISCONN vpar_724
+E Errno::EISDIR vpar_57
+E Errno::EISNAM vpar_725
+E Errno::EKEYEXPIRED vpar_726
+E Errno::EKEYREJECTED vpar_727
+E Errno::EKEYREVOKED vpar_35
+E Errno::EL2HLT vpar_69
+E Errno::EL2NSYNC vpar_95
+E Errno::EL3HLT vpar_54
+E Errno::EL3RST vpar_96
+E Errno::ELIBACC vpar_434
+E Errno::ELIBBAD vpar_432
+E Errno::ELIBEXEC vpar_482
+E Errno::ELIBMAX vpar_435
+E Errno::ELIBSCN vpar_433
+E Errno::ELNRNG vpar_97
+E Errno::ELOOP vpar_65
+E Errno::EMEDIUMTYPE vpar_728
+E Errno::EMFILE vpar_58
+E Errno::EMLINK vpar_63
+E Errno::EMSGSIZE vpar_729
+E Errno::EMULTIHOP vpar_471
+E Errno::ENAMETOOLONG vpar_84
+E Errno::ENAVAIL vpar_730
+E Errno::ENETDOWN vpar_731
+E Errno::ENETRESET vpar_732
+E Errno::ENETUNREACH vpar_733
+E Errno::ENFILE vpar_98
+E Errno::ENOANO vpar_121
+E Errno::ENOBUFS vpar_734
+E Errno::ENOCSI vpar_47
+E Errno::ENODATA vpar_117
+E Errno::ENODEV vpar_91
+E Errno::ENOENT vpar_26
+E Errno::ENOEXEC vpar_34
+E Errno::ENOKEY vpar_735
+C Concurrent::RubyThreadPoolExecutor DEFAULT_MAX_QUEUE_SIZE vpar_44
+C Concurrent::RubyThreadPoolExecutor DEFAULT_MAX_POOL_SIZE vpar_1046
+C Concurrent::RubyThreadPoolExecutor DEFAULT_MIN_POOL_SIZE vpar_44
+C Concurrent::RubyThreadPoolExecutor DEFAULT_SYNCHRONOUS vpar_530
+C Concurrent::RubyThreadPoolExecutor DEFAULT_THREAD_IDLETIMEOUT vpar_70
+C Concurrent::RubyThreadPoolExecutor Worker mConcurrent::RubyThreadPoolExecutor::Worker
+C Concurrent::SettableStruct FACTORY vpar_1047
+C Concurrent::TimerTask EXECUTION_INTERVAL vpar_70
+C Concurrent::TimerTask FIXED_DELAY vpar_1048
+C Concurrent::TimerTask FIXED_RATE vpar_1049
+C Concurrent::TimerTask DEFAULT_INTERVAL_TYPE vpar_1048
+C Concurrent::ConcurrentUpdateError CONC_UP_ERR_BACKTRACE vpar_1050
+C Concurrent::Concern Deprecation mConcurrent::Concern::Deprecation
+C Concurrent::Concern Obligation mConcurrent::Concern::Obligation
+C Concurrent::Concern Dereferenceable mConcurrent::Concern::Dereferenceable
+C Concurrent::Concern Observable mConcurrent::Concern::Observable
+C Concurrent::Concern Logging mConcurrent::Concern::Logging
+C Concurrent::Collection MriMapBackend mConcurrent::Collection::MriMapBackend
+C Concurrent::Collection NonConcurrentMapBackend mConcurrent::Collection::NonConcurrentMapBackend
+C Concurrent::Collection TimeoutQueue mConcurrent::Collection::TimeoutQueue
+C Concurrent::Collection MapImplementation mConcurrent::Collection::MriMapBackend
+C Concurrent::Collection CopyOnNotifyObserverSet mConcurrent::Collection::CopyOnNotifyObserverSet
+C Concurrent::Collection CopyOnWriteObserverSet mConcurrent::Collection::CopyOnWriteObserverSet
+C Concurrent::Collection NonConcurrentPriorityQueue mConcurrent::Collection::NonConcurrentPriorityQueue
+C Concurrent::Collection RubyNonConcurrentPriorityQueue mConcurrent::Collection::RubyNonConcurrentPriorityQueue
+C Concurrent::Collection NonConcurrentPriorityQueueImplementation mConcurrent::Collection::RubyNonConcurrentPriorityQueue
+C Concurrent::Collection TimeoutQueueImplementation mThread::Queue
+C Concurrent::Transaction AbortError mConcurrent::Transaction::AbortError
+C Concurrent::Transaction ABORTED vpar_1052
+C Concurrent::Transaction LeaveError mConcurrent::Transaction::LeaveError
+C Concurrent::Transaction OpenEntry mConcurrent::Transaction::OpenEntry
+C Concurrent::Agent ValidationError mConcurrent::Agent::ValidationError
+C Concurrent::Agent Error mConcurrent::Agent::Error
+C Concurrent::Agent AWAIT_ACTION vpar_1053
+C Concurrent::Agent AWAIT_FLAG vpar_1054
+C Concurrent::Agent DEFAULT_ERROR_HANDLER vpar_1055
+C Concurrent::Agent DEFAULT_VALIDATOR vpar_1056
+C Concurrent::Agent ERROR_MODES vpar_1057
+C Concurrent::Agent Job mConcurrent::Agent::Job
+C Concurrent::Synchronization AbstractLockableObject mConcurrent::Synchronization::AbstractLockableObject
+C Concurrent::Synchronization AbstractStruct mConcurrent::Synchronization::AbstractStruct
+C Concurrent::Synchronization Condition mConcurrent::Synchronization::Condition
+C Concurrent::Synchronization LockableObject mConcurrent::Synchronization::LockableObject
+C Concurrent::Synchronization AbstractObject mConcurrent::Synchronization::AbstractObject
+C Concurrent::Synchronization Lock mConcurrent::Synchronization::Lock
+C Concurrent::Synchronization Volatile mConcurrent::Synchronization::Volatile
+C Concurrent::Synchronization ConditionSignalling mConcurrent::Synchronization::ConditionSignalling
+C Concurrent::Synchronization SafeInitialization mConcurrent::Synchronization::SafeInitialization
+C Concurrent::Synchronization Object mConcurrent::Synchronization::Object
+C Concurrent::Synchronization MonitorLockableObject mConcurrent::Synchronization::MonitorLockableObject
+C Concurrent::Synchronization MutexLockableObject mConcurrent::Synchronization::MutexLockableObject
+C Concurrent::Synchronization LockableObjectImplementation mConcurrent::Synchronization::MutexLockableObject
+C Concurrent::Promises Future mConcurrent::Promises::Future
+C Concurrent::Promises FactoryMethods mConcurrent::Promises::FactoryMethods
+C Concurrent::Promises Resolvable mConcurrent::Promises::Resolvable
+C Concurrent::Promises ResolvableEvent mConcurrent::Promises::ResolvableEvent
+C Concurrent::Promises ResolvableFuture mConcurrent::Promises::ResolvableFuture
+C Concurrent::Promises AbstractEventFuture mConcurrent::Promises::AbstractEventFuture
+C Concurrent::Promises Event mConcurrent::Promises::Event
+C Concurrent::Promises AbstractAnyPromise mConcurrent::Promises::AbstractAnyPromise
+C Concurrent::Promises AbstractFlatPromise mConcurrent::Promises::AbstractFlatPromise
+C Concurrent::Promises AbstractPromise mConcurrent::Promises::AbstractPromise
+C Concurrent::Promises AnyFulfilledFuturePromise mConcurrent::Promises::AnyFulfilledFuturePromise
+C Concurrent::Promises AnyResolvedEventPromise mConcurrent::Promises::AnyResolvedEventPromise
+C Concurrent::Promises AnyResolvedFuturePromise mConcurrent::Promises::AnyResolvedFuturePromise
+C Concurrent::Promises BlockedPromise mConcurrent::Promises::BlockedPromise
+C Concurrent::Promises BlockedTaskPromise mConcurrent::Promises::BlockedTaskPromise
+C Concurrent::Promises ChainPromise mConcurrent::Promises::ChainPromise
+C Concurrent::Promises DelayPromise mConcurrent::Promises::DelayPromise
+C Concurrent::Promises EventWrapperPromise mConcurrent::Promises::EventWrapperPromise
+C Concurrent::Promises FlatEventPromise mConcurrent::Promises::FlatEventPromise
+C Concurrent::Promises FlatFuturePromise mConcurrent::Promises::FlatFuturePromise
+C Concurrent::Promises FutureWrapperPromise mConcurrent::Promises::FutureWrapperPromise
+C Concurrent::Promises ImmediateEventPromise mConcurrent::Promises::ImmediateEventPromise
+C Concurrent::Promises ImmediateFuturePromise mConcurrent::Promises::ImmediateFuturePromise
+C Concurrent::Promises InnerPromise mConcurrent::Promises::InnerPromise
+C Concurrent::Promises InternalStates mConcurrent::Promises::InternalStates
+C Concurrent::Promises RescuePromise mConcurrent::Promises::RescuePromise
+C Concurrent::Promises ResolvableEventPromise mConcurrent::Promises::ResolvableEventPromise
+C Concurrent::Promises ResolvableFuturePromise mConcurrent::Promises::ResolvableFuturePromise
+C Concurrent::Promises RunFuturePromise mConcurrent::Promises::RunFuturePromise
+C Concurrent::Promises ScheduledPromise mConcurrent::Promises::ScheduledPromise
+C Concurrent::Promises ThenPromise mConcurrent::Promises::ThenPromise
+C Concurrent::Promises ZipEventEventPromise mConcurrent::Promises::ZipEventEventPromise
+C Concurrent::Promises ZipEventsPromise mConcurrent::Promises::ZipEventsPromise
+C Concurrent::Promises ZipFutureEventPromise mConcurrent::Promises::ZipFutureEventPromise
+C Concurrent::Promises ZipFuturesPromise mConcurrent::Promises::ZipFuturesPromise
+C Concurrent::CyclicBarrier Generation mConcurrent::CyclicBarrier::Generation
+C Concurrent::ReadWriteLock WAITING_WRITER vpar_31
+C Concurrent::ReadWriteLock RUNNING_WRITER vpar_67
+C Concurrent::ReadWriteLock MAX_READERS vpar_1060
+C Concurrent::ReadWriteLock MAX_WRITERS vpar_1061
+C Concurrent::ThreadSafe Util mConcurrent::ThreadSafe::Util
+C Concurrent::ReentrantReadWriteLock WAITING_WRITER vpar_31
+C Concurrent::ReentrantReadWriteLock RUNNING_WRITER vpar_67
+C Concurrent::ReentrantReadWriteLock MAX_READERS vpar_1060
+C Concurrent::ReentrantReadWriteLock MAX_WRITERS vpar_1061
+C Concurrent::ReentrantReadWriteLock READER_BITS vpar_56
+C Concurrent::ReentrantReadWriteLock WRITER_BITS vpar_89
+C Concurrent::ReentrantReadWriteLock WRITE_LOCK_HELD vpar_31
+C Concurrent::ReentrantReadWriteLock READ_LOCK_MASK vpar_1060
+C Concurrent::ReentrantReadWriteLock WRITE_LOCK_MASK vpar_1061
+C Concurrent::FiberLocalVar LOCALS vpar_1062
+C Concurrent::LockFreeStack Node mConcurrent::LockFreeStack::Node
+C Concurrent::LockFreeStack EMPTY vpar_1063
+C Concurrent::ThreadLocalVar LOCALS vpar_1064
+C Concurrent::Utility NativeExtensionLoader mConcurrent::Utility::NativeExtensionLoader
+C Concurrent::Utility ProcessorCounter mConcurrent::Utility::ProcessorCounter
+C Concurrent::Utility NativeInteger mConcurrent::Utility::NativeInteger
+C Concurrent::Utility EngineDetector mConcurrent::Utility::EngineDetector
+C Concurrent::Async AsyncDelegator mConcurrent::Async::AsyncDelegator
+C Concurrent::Async AwaitDelegator mConcurrent::Async::AwaitDelegator
+C Concurrent::Async ClassMethods mConcurrent::Async::ClassMethods
+C Concurrent::AbstractExchanger CANCEL vpar_1065
+C Concurrent::Maybe NONE vpar_1066
+C Concurrent::RubyExchanger Node mConcurrent::RubyExchanger::Node
+C Concurrent::AbstractExecutorService FALLBACK_POLICIES vpar_1067
+C Concurrent::ImmutableStruct FACTORY vpar_1071
+C Concurrent::SerializedExecution Job mConcurrent::SerializedExecution::Job
+C Concurrent::MutableStruct FACTORY vpar_1072
+C Concurrent::MVar TIMEOUT vpar_1073
+C Concurrent::MVar EMPTY vpar_1074
+C ~par_5 RUBYGEMS_ACTIVATION_MONITOR vpar_25
+C Concurrent::Synchronization::Volatile ClassMethods mConcurrent::Synchronization::Volatile::ClassMethods
+C Concurrent::Concern::Logging UNKNOWN vpar_49
+C Concurrent::Concern::Logging INFO vpar_42
+C Concurrent::Concern::Logging DEBUG vpar_44
+C Concurrent::Concern::Logging ERROR vpar_48
+C Concurrent::Concern::Logging WARN vpar_26
+C Concurrent::Concern::Logging FATAL vpar_32
+C Concurrent::Concern::Logging SEV_LABEL vpar_1473
+C Concurrent::Promises::Future SET_BACKTRACE_LOCATIONS_SUPPORTED vpar_530
+C Concurrent::Promises::FactoryMethods Configuration mConcurrent::Promises::FactoryMethods::Configuration
+C Concurrent::Promises::InternalStates State mConcurrent::Promises::InternalStates::State
+C Concurrent::Promises::InternalStates Pending mConcurrent::Promises::InternalStates::Pending
+C Concurrent::Promises::InternalStates Reserved mConcurrent::Promises::InternalStates::Reserved
+C Concurrent::Promises::InternalStates ResolvedWithResult mConcurrent::Promises::InternalStates::ResolvedWithResult
+C Concurrent::Promises::InternalStates Fulfilled mConcurrent::Promises::InternalStates::Fulfilled
+C Concurrent::Promises::InternalStates RESERVED vpar_1480
+C Concurrent::Promises::InternalStates FulfilledArray mConcurrent::Promises::InternalStates::FulfilledArray
+C Concurrent::Promises::InternalStates Rejected mConcurrent::Promises::InternalStates::Rejected
+C Concurrent::Promises::InternalStates PartiallyRejected mConcurrent::Promises::InternalStates::PartiallyRejected
+C Concurrent::Promises::InternalStates PENDING vpar_1481
+C Concurrent::Promises::InternalStates RESOLVED vpar_1482
+C Concurrent::ThreadSafe::Util CPU_COUNT vpar_36
+C Concurrent::ThreadSafe::Util FIXNUM_BIT_SIZE vpar_114
+C Concurrent::ThreadSafe::Util MAX_INT vpar_1483
+C Concurrent::Utility::NativeInteger MIN_VALUE vpar_1484
+C Concurrent::Utility::NativeInteger MAX_VALUE vpar_1483
+V par_24 i 2538
+V par_401 o Proc par_168 --
+V par_402 s UTF-8 1.3.8
+V par_403 o Object par_169 --
+V par_404 o Concurrent::Delay par_170 --
+V par_405 o Concurrent::ImmediateExecutor par_171 --
+V par_406 o Concurrent::Delay par_172 --
+V par_407 o Concurrent::AtomicReference par_173 --
+V par_408 o Concurrent::Delay par_174 --
+V par_98 i 23
+V par_58 i 24
+V par_99 i 25
+V par_44 i 0
+V par_410 i 87
+V par_84 i 36
+V par_92 i 37
+V par_64 i 38
+V par_93 i 39
+V par_42 i 1
+V par_26 i 2
+V par_65 i 40
+V par_45 i 26
+V par_94 i 42
+V par_411 i 180
+V par_70 i 60
+V par_73 i 43
+V par_412 i 71
+V par_48 i 3
+V par_413 i 69
+V par_414 i 70
+V par_59 i 27
+V par_60 i 28
+V par_32 i 4
+V par_415 i 132
+V par_416 i 133
+V par_52 i 12
+V par_417 i 137
+V par_418 i 138
+V par_56 i 15
+V par_419 i 235
+V par_81 i 7
+V par_36 i 16
+V par_55 i 17
+V par_90 i 18
+V par_91 i 19
+V par_85 i 20
+V par_420 i 149
+V par_88 i 13
+V par_43 i 10
+V par_421 i 236
+V par_422 i 153
+V par_86 i 9
+V par_423 i 155
+V par_34 i 8
+V par_57 i 21
+V par_51 i 22
+V par_424 i 157
+V par_425 i 159
+V par_426 i 154
+V par_427 i 160
+V par_428 i 241
+V par_89 i 14
+V par_429 i 77
+V par_430 i 78
+V par_431 i 139
+V par_432 i 80
+V par_433 i 81
+V par_434 i 79
+V par_435 i 82
+V par_436 i 247
+V par_437 i 248
+V par_438 i 68
+V par_439 i 161
+V par_122 i 67
+V par_440 i 164
+V par_87 i 11
+V par_441 i 181
+V par_442 i 182
+V par_443 i 242
+V par_444 i 183
+V par_445 i 184
+V par_446 i 243
+V par_447 i 244
+V par_448 i 245
+V par_449 i 165
+V par_61 i 29
+V par_450 i 237
+V par_451 i 238
+V par_452 i 239
+V par_453 i 240
+V par_454 i 176
+V par_455 i 177
+V par_456 i 178
+V par_457 i 179
+V par_96 i 47
+V par_97 i 48
+V par_458 i 95
+V par_46 i 49
+V par_47 i 50
+V par_115 i 52
+V par_459 i 168
+V par_460 i 169
+V par_461 i 175
+V par_462 i 170
+V par_463 i 171
+V par_464 i 172
+V par_69 i 51
+V par_465 i 97
+V par_54 i 46
+V par_62 i 30
+V par_466 i 73
+V par_467 i 74
+V par_468 i 75
+V par_469 i 76
+V par_66 i 44
+V par_63 i 31
+V par_37 i 32
+V par_82 i 33
+V par_53 i 34
+V par_49 i 5
+V par_470 i 173
+V par_83 i 35
+V par_471 i 72
+V par_68 i 6
+V par_472 i 92
+V par_473 i 93
+V par_474 i 130
+V par_475 i 131
+V par_476 i 94
+V par_477 i 246
+V par_478 i 91
+V par_479 i 89
+V par_480 i 85
+V par_481 i 86
+V par_482 i 83
+V par_483 i 84
+V par_484 i 1132
+V par_485 i 1133
+V par_486 i 1134
+V par_487 i 1136
+V par_488 i 1137
+V par_489 i 1138
+V par_490 i 1140
+V par_491 i 1141
+V par_492 i 1142
+V par_493 i 1144
+V par_494 i 1145
+V par_495 i 1146
+V par_496 i 1149
+V par_497 i 1116
+V par_498 i 1117
+V par_499 i 1118
+V par_500 i 1120
+V par_501 i 1121
+V par_502 i 1122
+V par_503 i 1124
+V par_504 i 1125
+V par_505 i 1126
+V par_506 i 1128
+V par_507 i 1129
+V par_508 i 1130
+V par_509 i 1148
+V par_510 s ASCII-8BIT 1.4.3
+V par_511 s UTF-8 0.4.1
+V par_512 o Thread::ConditionVariable par_175 --
+V par_513 o Method par_176 --
+V par_514 o Thread::Queue par_177 --
+V par_515 o Thread::Mutex par_178 --
+V par_516 o Thread::Mutex par_179 --
+V par_701 i 123
+V par_41 i 64
+V par_702 i 65
+V par_703 i 63
+V par_704 i 107
+V par_705 i 118
+V par_706 i 88
+V par_707 i 96
+V par_119 i 66
+V par_708 i 121
+V par_5 i 108
+V par_709 i 116
+V par_114 i 62
+V par_710 i 110
+V par_711 i 109
+V par_712 i 117
+V par_116 i 54
+V par_713 i 98
+V par_714 i 99
+V par_715 i 114
+V par_118 i 53
+V par_100 i 56
+V par_120 i 57
+V par_72 i 59
+V par_716 i 125
+V par_717 i 103
+V par_718 i 111
+V par_719 i 104
+V par_720 i 122
+V par_721 i 112
+V par_722 i 113
+V par_723 i 115
+V par_724 i 106
+V par_725 i 120
+V par_726 i 127
+V par_727 i 129
+V par_35 i 128
+V par_95 i 45
+V par_728 i 124
+V par_729 i 90
+V par_730 i 119
+V par_731 i 100
+V par_732 i 102
+V par_733 i 101
+V par_121 i 55
+V par_734 i 105
+V par_117 i 61
+V par_735 i 126
+V par_1046 i 2147483647
+V par_530 f
+V par_1047 o ~par_9 par_252 --
+V par_1048 y US-ASCII fixed_delay
+V par_1049 y US-ASCII fixed_rate
+V par_1050 a vpar_1051
+V par_1052 o Object par_253 --
+V par_1053 o Proc par_254 --
+V par_1054 o Object par_255 --
+V par_1055 o Proc par_256 --
+V par_1056 o Proc par_257 --
+V par_1057 a vpar_1058,vpar_1059
+V par_31 i 32768
+V par_67 i 536870912
+V par_1060 i 32767
+V par_1061 i 536838144
+V par_1062 o Concurrent::FiberLocals par_258 --
+V par_1063 o Concurrent::LockFreeStack::Node par_259 --
+V par_1064 o Concurrent::ThreadLocals par_260 --
+V par_1065 o Object par_261 --
+V par_1066 o Object par_262 --
+V par_1067 a vpar_1068,vpar_1069,vpar_1070
+V par_1071 o ~par_10 par_263 --
+V par_1072 o ~par_11 par_264 --
+V par_1073 o Object par_265 --
+V par_1074 o Object par_266 --
+V par_25 o Monitor par_6 --
+V par_1473 a vpar_1474,vpar_1475,vpar_1476,vpar_1477,vpar_1478,vpar_1479
+V par_1480 o Concurrent::Promises::InternalStates::Reserved par_306 --
+V par_1481 o Concurrent::Promises::InternalStates::Pending par_307 --
+V par_1482 o Concurrent::Promises::InternalStates::Fulfilled par_308 --
+V par_1483 i 4611686018427387903
+V par_1484 i -4611686018427387904
+V par_1051 s UTF-8 backtrace%20elided;%20set%20verbose%20to%20enable
+V par_1058 y US-ASCII continue
+V par_1059 y US-ASCII fail
+V par_1068 y US-ASCII abort
+V par_1069 y US-ASCII discard
+V par_1070 y US-ASCII caller_runs
+V par_1474 s UTF-8 DEBUG
+V par_1475 s UTF-8 INFO
+V par_1476 s UTF-8 WARN
+V par_1477 s UTF-8 ERROR
+V par_1478 s UTF-8 FATAL
+V par_1479 s UTF-8 ANY
 "####;
