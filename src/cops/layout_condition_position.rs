@@ -27,9 +27,9 @@ use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, UntilNode, 
 pub const COP_NAME: &str = "Layout/ConditionPosition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConditionPosition),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (9 offenses), 75 edge cases (Parser and Prism engines, CRLF, Latin-1) and all 10 corpus variants plain/-a/-A (none offend there); native autocorrect on",
 };
 
 pub struct ConditionPosition;
@@ -39,6 +39,10 @@ struct Settings;
 impl super::NativeCop for ConditionPosition {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -109,6 +113,9 @@ impl Walker<'_, '_> {
             end: ce,
             correctable: true,
             corrector: Some(c),
+            // A clobbered correction (nested offending `if`s) is reported
+            // at the visited node, which starts with the keyword.
+            visited_at: Some(kw_begin),
             ..Default::default()
         });
     }
