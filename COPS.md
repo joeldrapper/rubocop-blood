@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 45 | 0 | 185 | 164 | 394 |
-| pending | 64 | 0 | 51 | 48 | 163 |
+| true | 43 | 0 | 185 | 166 | 394 |
+| pending | 63 | 0 | 51 | 49 | 163 |
 | false | 13 | 0 | 20 | 23 | 56 |
 
 ## All cops
@@ -109,7 +109,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideArrayLiteralBrackets | true | safe | 1325 | 0.25% | verified | Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). 
             Native autocorrect off: difftest `-a`/`-A` is clean except rubocop-md Markdown files 
             (rails src), where no native correction is applied yet (runner gap, any cop). |
-| Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | bridge |  |
+| Layout/SpaceInsideHashLiteralBraces | true | safe | 1320 | 0.25% | verified | Built on `SurroundingSpace` (`src/cops/mixins`). Native autocorrect. Every style and empty-braces style checked on the corpus and edge cases. |
 | Layout/SpaceAfterComma | true | safe | 1288 | 0.24% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); native autocorrect. |
 | Layout/EmptyLinesAroundMethodBody | true | safe | 1195 | 0.22% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/BarePercentLiterals | true | safe | 1195 | 0.22% | ported | zero diffs: spec corpus (both styles) and real-world corpus |
@@ -419,7 +419,9 @@ Default-enabled first, then by cost.
             AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A |
 | Lint/AmbiguousOperator | true | safe | 38 | 0.01% | bridge |  |
 | Layout/SpaceInLambdaLiteral | true | safe | 38 | 0.01% | verified | 0 diffs incl. -a/-A: spec corpus (11 offenses), 5 default repos (125), both EnforcedStyles (require_space: 848 on discourse/mastodon), edge cases (no-paren args, do-end, tabs, numbered/it, nested, CRLF, BOM, multibyte, heredocs) |
-| Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | bridge |  |
+| Layout/EmptyLinesAroundAttributeAccessor | true | safe | 37 | 0.01% | verified | Parser `right_sibling` rebuilt from Prism; upstream's `NoMethodError`s (lone 
+            top-level accessor, block without `|...|`) reproduced. 0 diffs: spec corpus, 10 
+            repo dirs, AllowAliasSyntax/AllowedMethods variants, edge files, autocorrect a/A. |
 | Naming/ConstantName | true |  | 36 | 0.01% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect. |
 | Lint/CircularArgumentReference | true |  | 36 | 0.01% | ported |  |
 | Style/CaseEquality | true | safe | 35 | 0.01% | ported | zero diffs: spec corpus (all options) and real-world corpus |
@@ -662,7 +664,7 @@ Default-enabled first, then by cost.
 | Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
 | Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | bridge |  |
 | Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | bridge |  |
 | Lint/RequireRelativeSelfPath | pending | safe | 0 | 0.00% | bridge |  |
