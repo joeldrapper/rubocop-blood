@@ -29,9 +29,11 @@ use ruby_prism::{CaseNode, Visit};
 pub const COP_NAME: &str = "Lint/EmptyWhen";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyWhen),
-    notes: "",
+    notes: "0 diffs: spec corpus, 5 repos src+default, AllowComments: false variant, \
+            edge cases (then/;/splat, else with comment-only/stmts, disable ranges, \
+            heredoc, CRLF, multibyte, case-in). No autocorrect upstream.",
 };
 
 const MSG: &str = "Avoid `when` branches without a body.";
