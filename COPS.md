@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 43 | 0 | 185 | 166 | 394 |
-| pending | 58 | 0 | 54 | 51 | 163 |
+| pending | 54 | 0 | 58 | 51 | 163 |
 | false | 12 | 0 | 20 | 24 | 56 |
 
 ## All cops
@@ -626,11 +626,19 @@ Default-enabled first, then by cost.
 | Lint/DeprecatedReference | pending |  | 0 | 0.00% | bridge |  |
 | Lint/DuplicateBranch | pending |  | 0 | 0.00% | bridge |  |
 | Lint/DuplicateMagicComment | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/DuplicateMatchPattern | pending |  | 0 | 0.00% | bridge |  |
+| Lint/DuplicateMatchPattern | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), rubocop spec suite; 
+            edge cases (guards, hash/alt ordering, parens, inspect escapes, CRLF, 
+            Latin-1, C and UTF-8 locales) |
 | Lint/DuplicateRegexpCharacterClassElement | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/DuplicateSetElement | pending | safe | 0 | 0.00% | bridge |  |
-| Lint/EmptyBlock | pending |  | 0 | 0.00% | bridge |  |
-| Lint/EmptyClass | pending |  | 0 | 0.00% | bridge |  |
+| Lint/EmptyBlock | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), rubocop spec suite, 
+            AllowComments/AllowEmptyLambdas true/false and non-boolean values, 
+            disable/todo/-next directives on the first line (also with 
+            Lint/RedundantCopDisableDirective), edge cases (Ruby 2.7/3.3/3.4, CRLF); 
+            no autocorrect upstream |
+| Lint/EmptyClass | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus (AllowComments false/true), corpus default/* + src/* 
+            (own config), src/* with AllowComments: true, difftest repos and rubocop spec suite, 
+            scratch cases (AllowComments true/false/~/"false", CRLF, `=begin`, `__END__`) |
 | Lint/EmptyInPattern | pending |  | 0 | 0.00% | ported | a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Lint/HashNewWithKeywordArgumentsAsDefault | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), stress file (capacity keys, 
             kwsplat, `&blk`, `&.`, `::Hash`, `Hash::new`, blocks, multiline); 
@@ -813,7 +821,8 @@ Default-enabled first, then by cost.
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | ported | 0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\M-\xHH` masking quirk), \xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\M-\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages) |
-| Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | ported | 0 diffs: copdiff (spec dir, corpus default/ and src/, scratch edge cases), 
+            difftest native on all repos and the spec suite, -a/-A on all repos and the spec mini corpus |
 | Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 9 real-world runs, -a/-A, scratch cases (statement positions, unless, heredoc, CRLF, Latin-1); `unless` correction inverts the condition as upstream does |
 | Style/RedundantStringEscape | pending | safe | 0 | 0.00% | ported | 0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs. |
 | Style/ReturnNilInPredicateMethodDefinition | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, autocorrect a/A, scratch configs (string/regexp/non-string allow entries, SafeAutoCorrect, Latin-1, CRLF, nested defs, ternaries, `&&`/`and`, rescue/ensure bodies, endless defs) |
