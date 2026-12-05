@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 53 | 0 | 187 | 154 | 394 |
+| true | 51 | 0 | 189 | 154 | 394 |
 | pending | 88 | 0 | 43 | 32 | 163 |
 | false | 20 | 0 | 18 | 18 | 56 |
 
@@ -371,7 +371,7 @@ Default-enabled first, then by cost.
 | Naming/ClassAndModuleCamelCase | true |  | 92 | 0.02% | verified | 0 diffs: spec suite; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with AllowedNames [], a list with regexp syntax, an empty-matching alternative, nil and an integer, and a list with `\d+` patterns; an edge-case file (`::Top`, `module_parent::`, parenthesized and multi-line constant paths, non-ASCII names, nesting) under each variant. Non-array AllowedNames, nested arrays/hashes and regexps that do not compile go to the bridge |
 | Style/IfInsideElse | true | safe | 88 | 0.02% | ported | 0 diffs: spec corpus, corpus (src/default), autocorrect -a/-A; `range_with_comments` association rebuilt for the nested `if` branch only; upstream quirks kept: a trailing comment a descendant takes is dropped (`foo(1) # c`), `else# c` is not a comment between |
 | Layout/InitialIndentation | true | safe | 87 | 0.02% | ported |  |
-| Style/LambdaCall | true | safe | 85 | 0.02% | bridge |  |
+| Style/LambdaCall | true | safe | 85 | 0.02% | ported |  |
 | Style/MutableConstant | true | unsafe | 84 | 0.02% | ported | zero diffs: spec corpus (both styles) and real-world corpus; `Recursive: true` runs in the bridge |
 | Style/MultilineTernaryOperator | true | safe | 83 | 0.02% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Ruby 2.7/3.4, parser_prism, CRLF, multibyte, comments, nested ternaries, every parent kind, disable directives, Safe: false) |
 | Style/NestedTernaryOperator | true | safe | 82 | 0.02% | verified | no options; 0 diffs: spec corpus (16), stress file (34), real repos src+default 
@@ -441,7 +441,7 @@ Default-enabled first, then by cost.
             autocorrect -a/-A (repos and specs); no options |
 | Layout/CaseIndentation | true | safe | 29 | 0.01% | bridge |  |
 | Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | ported | 0 diffs: spec corpus, corpus (both `AllowNamedUnderscoreVariables` values), autocorrect -a/-A; quirks kept: structural `reverse_index` (`a, _, *_, _ = foo` is accepted), doubled parentheses (`a, ((b, _)) = foo`) also remove the inner `)` |
-| Style/EvenOdd | true | safe | 28 | 0.01% | bridge |  |
+| Style/EvenOdd | true | safe | 28 | 0.01% | ported |  |
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser exception equality via util::ParserEq |
