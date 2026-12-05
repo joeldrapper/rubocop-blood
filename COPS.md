@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 29 | 0 | 187 | 178 | 394 |
+| true | 28 | 0 | 188 | 178 | 394 |
 | pending | 30 | 0 | 65 | 68 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -200,7 +200,7 @@ Default-enabled first, then by cost.
 | Style/TrailingBodyOnMethodDefinition | true | safe | 480 | 0.09% | ported | zero diffs (offenses + -a/-A): spec corpus, corpus src/default, IndentationWidth stress and adversarial inputs (rescue/ensure bodies per engine, CRLF, comments, `;` before the def, empty parens cop error) |
 | Naming/HeredocDelimiterCase | true | safe | 478 | 0.09% | verified | 0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; EnforcedStyle lowercase on the default repos (10341 offenses); edge cases (nested, CRLF, xstr, Unicode case mapping, body-line match, binary/Latin-1/Shift_JIS/UTF-8 sources, both styles, report and -A); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop spec suite |
 | Style/EachForSimpleLoop | true | safe | 477 | 0.09% | ported | zero diffs: spec corpus and real-world corpus |
-| Layout/BlockEndNewline | true | safe | 473 | 0.09% | bridge |  |
+| Layout/BlockEndNewline | true | safe | 473 | 0.09% | ported | 0 diffs incl. edits: spec corpus (g01-g02, 27 offenses) and all 10 corpus variants (15 offenses), plain, -a and -A; other ParserEngine values go to the bridge |
 | Style/EmptyLiteral | true | safe | 470 | 0.09% | ported | 0 diffs: spec corpus (11 configs), 5 repos default + 4 src, scratch configs (StringLiterals double_quotes/disabled, StringLiteralsFrozenByDefault, FrozenStringLiteralComment disabled, magic comments) |
 | Lint/NestedMethodDefinition | true |  | 454 | 0.08% | verified | Verified on the spec corpus and real repos (own and default config), 
             with AllowedMethods and AllowedPatterns exercised. |
