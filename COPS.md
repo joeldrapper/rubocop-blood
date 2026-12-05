@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 147 | 228 | 394 |
+| true | 19 | 0 | 146 | 229 | 394 |
 | pending | 23 | 0 | 63 | 77 | 163 |
 | false | 8 | 0 | 16 | 32 | 56 |
 
@@ -186,7 +186,7 @@ Default-enabled first, then by cost.
 | Lint/IneffectiveAccessModifier | true |  | 371 | 0.07% | verified | 0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (kwbegin nesting/rescue/ensure, lone paren body, private_class_method names and nil/true/false error, blocks, nested classes); no options, no autocorrect |
 | Lint/OrderedMagicComments | true | unsafe | 366 | 0.07% | verified | 0 diffs: spec corpus, src/default corpus repos, edge-case files (Emacs/Vim/simple formats, =begin, __END__, CRLF, BOM, target 2.7 and 3.4); autocorrect -a/-A native, 0 diffs |
 | Style/SelfAssignment | true | safe | 362 | 0.07% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite |
-| Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | ported | A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`. |
+| Layout/EmptyLineAfterMagicComment | true | safe | 359 | 0.07% | verified | 0 diffs: spec corpus (19,288), 5 repos x {src, default}, NumberOfEmptyLines 2 and TargetRubyVersion 2.7 on rails/discourse, 102 edge files (BOM, CRLF, `\r\r\n`, shebang, encodings, `=begin`, `__END__`) at Ruby 2.7/3.4 x N 1-3; -a/-A 0 diffs (rails, mastodon, discourse, spec, edge files). A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`. |
 | Style/RedundantSortBy | true | safe | 358 | 0.07% | ported | zero diffs: spec corpus, src + default corpus, adversarial set at Ruby 2.6/2.7/3.3/3.4; autocorrect a/A |
 | Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
