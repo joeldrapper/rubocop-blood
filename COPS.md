@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 12 | 0 | 83 | 299 | 394 |
-| pending | 11 | 0 | 33 | 119 | 163 |
+| pending | 10 | 0 | 34 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
 ## All cops
@@ -420,7 +420,7 @@ Default-enabled first, then by cost.
 | Gemspec/RequireMFA | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives |
 | Layout/EmptyLinesAfterModuleInclusion | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 41 edge-case files (83; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's `NoMethodError`s) |
 | Layout/LineContinuationLeadingSpace | pending | safe | 0 | 0.00% | ported | Checks the juxtaposed-literal `dstr`s (Prism `InterpolatedStringNode` parts as Parser's children). Keeps upstream's CRLF position drift and its `NoMethodError` when the other line does not match. |
-| Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | bridge |  |
+| Layout/LineContinuationSpacing | pending | safe | 0 | 0.00% | ported | Ignored ranges follow the Parser AST: `Prism::Translation::Parser`'s string and heredoc child splitting is ported for `parser_prism`. |
 | Layout/LineEndStringConcatenationIndentation | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (g01-g08, 31 offenses), 5 default repos (479), aligned/indented x IndentationWidth 4/Width 3/tabs on 3 repos (~2.5k), edge cases (parents, numblock/itblock, CRLF, BOM, tabs, heredocs, multibyte) |
 | Layout/SpaceBeforeBrackets | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A: spec corpus (7 offenses), 5 repos, edge cases (62: op-assign, masgn/for/rescue targets, CRLF, BOM) and numbered-param shapes on Ruby 2.7/3.0/3.1/3.3/3.4 |
 | Lint/AmbiguousAssignment | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (44), 10 real-repo dirs default/own config + Enabled variant (no offenses), 80-case edge files (every asgn/op/or/and-asgn shape, masgn, setters/index/&., signed literals, lambdas, heredocs, CRLF/BOM/multibyte/tabs); no options, no autocorrect |
