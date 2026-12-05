@@ -987,7 +987,13 @@ impl<'pr> Builder<'pr> {
                 self.heredoc_node(Some(n.opening_loc()), node, K::Other, slots)
             }
             Node::SymbolNode { .. } => {
-                let multiline = node.location().as_slice().contains(&b'\n');
+                // A quoted symbol split at a newline is a Parser `dsym`; an
+                // escaped newline in `:"..."` does not split it.
+                let sym = node.as_symbol_node().unwrap();
+                let multiline = match sym.opening_loc() {
+                    Some(open) => splits(open.as_slice(), sym.content_loc().as_slice()),
+                    None => node.location().as_slice().contains(&b'\n'),
+                };
                 let kind = if multiline { K::Other } else { K::Sym };
                 let i = self.add(kind, r.0, r.1, vec![Slot::Atom]);
                 self.nodes[i].sym = node.as_symbol_node().unwrap().unescaped().to_vec();
