@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 14 | 0 | 124 | 256 | 394 |
-| pending | 20 | 0 | 53 | 90 | 163 |
+| true | 14 | 0 | 122 | 258 | 394 |
+| pending | 20 | 0 | 52 | 91 | 163 |
 | false | 8 | 0 | 11 | 37 | 56 |
 
 ## All cops
@@ -193,7 +193,7 @@ Default-enabled first, then by cost.
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
 | Style/MixinGrouping | true | safe | 352 | 0.07% | ported | 0 diffs (offenses) on the spec corpus and 10 corpus runs, plus grouped style on the 5 default corpus variants (1885 offenses), CRLF, adversarial inputs; 0 diffs with -a/-A on the spec corpus (both styles), the 10 corpus runs and grouped on the 5 default variants (603 files corrected); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream) |
 | Style/RegexpLiteral | true | safe | 347 | 0.06% | ported |  |
-| Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | ported | zero diffs: spec corpus (SafeForConstants both ways) and real-world corpus |
+| Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | verified | zero diffs: spec corpus, src+default repos, SafeForConstants/Safe/StringLiteralsFrozenByDefault/TargetRubyVersion 3.4 variants, magic-comment, `- 1` (2.7 vs 3.4) and ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A and specs -A |
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
 | Style/TrailingMethodEndStatement | true | safe | 333 | 0.06% | verified | 0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A |
 | Layout/SpaceAfterMethodName | true | safe | 332 | 0.06% | verified | 0 diffs incl. -a/-A: spec corpus (3 offenses), corpus default + Ruby 2.7/3.3/3.4/AutoCorrect-off variants, edge cases (operators, setters, defs, endless, multiline args, CRLF, BOM, multibyte; 52 offenses) |
@@ -296,7 +296,7 @@ Default-enabled first, then by cost.
 | Lint/RedundantSafeNavigation | true | unsafe | 74 | 0.01% | verified | AllowedMethods, InferNonNilReceiver on/off, AdditionalNilMethods, Ruby 3.4 `it`, -a/-A |
 | Style/BlockComments | true | safe | 71 | 0.01% | verified | zero diffs: spec corpus, 5 repos (default + src), -a/-A difftest; EOF/CR/CRLF/multibyte edge cases and their upstream errors under both parser engines |
 | Lint/FloatComparison | true |  | 71 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, whitequark/prism sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options. |
-| Style/MultipleComparison | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, corpus (src/default), AllowMethodComparison false, ComparisonsThreshold 3; autocorrect a/A native. |
+| Style/MultipleComparison | true | safe | 70 | 0.01% | verified | Verified 0 diffs: spec corpus, 5 default repos, AllowMethodComparison false, ComparisonsThreshold 1/3, Ruby 2.7/3.4 (signed literals, it/_1), edge files; acdiff -a/-A incl. variants. |
 | Style/UnlessElse | true | safe | 70 | 0.01% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); fixtures with -a/-A at TargetRubyVersion 2.6/3.3/3.4 (parser_prism and parser_whitequark), Enabled/AutoCorrect false: `then`/`;`/newline/backslash-newline/comment before the body (engine-specific `loc.begin`), empty bodies, nested and directive-disabled outer nodes, heredocs, xstr/%-literals/dstr, `_1`/`it` blocks, csend, `::Const`, endless def, pattern guards, CRLF, ISO-8859-1, invalid UTF-8, syntax errors |
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | verified | 0 diffs: specs, 5 repos (own/default), LeadingUnderscores required/optional, edge files (Ruby 2.6/2.7/3.4, all styles, invalid style); -a/-A on rails/mastodon/discourse and specs -A with native autocorrect |
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.3/3.4 (_1/it blocks), csend, ::Struct, Struct::new, brace/do/empty/one-line bodies, constant definitions (casgn, op-asgn, masgn, rescue/for targets, nested class/module), unparenthesized args (splat, kwargs, &blk, heredoc, xstr, dstr, %-literals), directives, CRLF, no final newline, ISO-8859-1 and Shift_JIS sources |
@@ -518,7 +518,7 @@ Default-enabled first, then by cost.
 | Style/InPatternThen | pending | safe | 0 | 0.00% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, TargetRubyVersion 3.4 and Enabled: true variants, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, ISO-8859-1/Shift_JIS fixtures (LF/CRLF, -A byte-identical), adversarial patterns (guards, `|` chains, parens, trailing commas, `;;`, heredoc bodies) |
 | Style/ItAssignment | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial file (op/or/and-assign, masgn, for, rescue, params of all kinds, patterns, named captures, shadowargs, CRLF, multibyte); no options, no autocorrect |
 | Style/ItBlockParameter | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus (4 styles), --only corpus, src corpus at Ruby 3.4 with always (57k offenses) and disallow, -a/-A by hand; quirk: a block body that is a lone variable is not its own descendant, so `foo { _1 }` is not reported |
-| Style/KeywordArgumentsMerging | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus --only (own/default config), adversarial -a/-A; reproduces the any-sibling-kwsplat correction quirk and the receiverless `merge` NoMethodError |
+| Style/KeywordArgumentsMerging | pending | safe | 0 | 0.00% | verified | verified 0 diffs: spec corpus, 5 default repos, enabled config on 3 repos, -a/-A acdiff (spec + rails/mastodon/sinatra + config), edge files (CRLF/BOM/multibyte/tabs/heredoc/comments/&./_1/it/index forms/directives, Ruby 2.7 + 3.4) |
 | Style/MagicCommentFormat | pending | safe | 0 | 0.00% | bridge |  |
 | Style/MapCompactWithConditionalBlock | pending | unsafe | 0 | 0.00% | verified | verified 0 diffs: spec corpus, 5 default repos, enabled + TargetRubyVersion 3.4 variants, -a/-A acdiff (spec, rails/mastodon/sinatra, edge files: CRLF/BOM, multibyte, tabs, heredoc, comments, `&.`, it/numbered blocks, `next()` guards via `NextNode#arguments` begin-unwrapping); NoMethodError on `if c; else; next; end` guards reproduced |
 | Style/MapIntoArray | pending | unsafe | 0 | 0.00% | verified | on the shared VariableForce port; 0 diffs: spec corpus, real-world corpus own/default config (--only), PreferredMethods variants, -a/-A difftests, adversarial edge files at 2.6/2.7/3.4 (scopes, branches, loops, op-assign, masgn, rescue, patterns, tap/asgn paths, return value use, numbered/it blocks, CRLF, multibyte), binding(...) with childless Parser arguments |
