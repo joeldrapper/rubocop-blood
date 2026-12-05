@@ -217,6 +217,8 @@ pub fn fixed_utf8(source: &str, extended: bool) -> bool {
             b'(' => {
                 // `(?imx-imx)` sets the flags for the rest of the group,
                 // `(?imx-imx:...)` for a new group; any other group inherits.
+                // Ruby's scan also steps over the `a`, `d` and `u` options
+                // (`(?ux)` turns `x` on), as Onigmo accepts them there.
                 let mut new_x = x;
                 let mut j = i + 1;
                 if b.get(j) == Some(&b'?') {
@@ -226,7 +228,7 @@ pub fn fixed_utf8(source: &str, extended: bool) -> bool {
                         match c {
                             b'-' => on = false,
                             b'x' => new_x = on,
-                            b'i' | b'm' => {}
+                            b'i' | b'm' | b'a' | b'd' | b'u' => {}
                             _ => break,
                         }
                         j += 1;
@@ -302,7 +304,7 @@ mod tests {
 
     #[test]
     fn fixed_encoding_patterns() {
-        // As Ruby 3.3's `Regexp.new(s, x ? Regexp::EXTENDED : 0).fixed_encoding?`.
+        // As Ruby 3.3.6's `Regexp.new(s, x ? Regexp::EXTENDED : 0).fixed_encoding?`.
         let cases: &[(&str, bool, bool)] = &[
             ("\u{e9}", false, true),
             ("\\p{L}", false, true),
@@ -337,6 +339,25 @@ mod tests {
             ("(?x)x # \\u00e9", false, false),
             ("(?ix)x # \\p{L}\n", false, false),
             ("(?x-i)x # \\p{L}\n", false, false),
+            // The `a`, `d` and `u` options don't stop the flag scan.
+            ("(?ux)caf # \\p{L}", false, false),
+            ("(?xu)caf # \\p{L}", false, false),
+            ("(?ax)caf # \\p{L}", false, false),
+            ("(?dx)caf # \\p{L}", false, false),
+            ("(?imxadu)caf # \\p{L}", false, false),
+            ("(?ux:caf # \\p{L}\n)", false, false),
+            ("(?ax:x # \\p{L}\n)", true, false),
+            ("(?a:x # \\p{L}\n)", true, false),
+            ("(?a:x # \\p{L}\n)", false, true),
+            ("(?u-x)caf # \\p{L}", true, true),
+            ("(?u-ix)caf # \\p{L}", true, true),
+            ("(?x)(?u-x)a # \\p{L}", false, true),
+            ("(?x)(?u)caf # \\p{L}", false, false),
+            ("(?u)(?x)caf # \\p{L}", false, false),
+            ("(?x)caf # \u{e9}", false, true),
+            ("(?a)\\p{L}", false, true),
+            ("(?u)caf", false, false),
+            ("(?#\\p{L})caf", false, false),
         ];
         for &(s, x, fixed) in cases {
             assert_eq!(fixed_utf8(s, x), fixed, "{s:?} x={x}");

@@ -45,15 +45,16 @@
 //! `handle_method_name` when no `AllowedPatterns`, `ForbiddenIdentifiers`
 //! or `ForbiddenPatterns` come first. A binary name holding a non-ASCII
 //! byte makes a fixed-encoding (UTF-8) `AllowedPatterns` or
-//! `ForbiddenPatterns` regexp (one with a non-ASCII character, a `\u`
-//! escape above U+007F or `\p`) raise `Encoding::CompatibilityError` when
-//! `any?` reaches it.
+//! `ForbiddenPatterns` regexp (one with a non-ASCII character, or a `\u`
+//! or `\x` escape above U+007F or a `\p` outside a `(?#...)` or
+//! extended-mode comment: `util::fixed_utf8`) raise
+//! `Encoding::CompatibilityError` when `any?` reaches it.
 
 use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::configurable_formatting::class_emitter_method;
 use super::mixins::configurable_naming::NamingStyle;
 use super::mixins::forbidden_pattern::ForbiddenPatterns;
-use super::util::{is_global_const, offense, send_range};
+use super::util::{self, is_global_const, offense, send_range};
 use crate::config::value::{Regexp, inspect_str};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
@@ -121,10 +122,12 @@ fn forbidden_regexps(cop_config: &CopConfig) -> Vec<Arc<Regexp>> {
 
 /// Whether Ruby gives the regexp a fixed (UTF-8) encoding, so matching it
 /// against a binary string holding a non-ASCII byte raises
-/// `Encoding::CompatibilityError`.
+/// `Encoding::CompatibilityError`. Decided from the source as Ruby does,
+/// skipping comments (`(?#...)`, and `# ...` in extended mode), rather than
+/// from the loader's `FIXEDENCODING` bit, which doesn't skip them.
 fn fixed_utf8(re: &Regexp) -> bool {
-    re.options & Regexp::FIXEDENCODING != 0
-        || (re.options & Regexp::NOENCODING == 0 && Regexp::fixed_encoding(&re.source))
+    re.options & Regexp::NOENCODING == 0
+        && util::fixed_utf8(&re.source, re.options & Regexp::EXTENDED != 0)
 }
 
 /// `regexps.any? { _1.match?(name) }` on a name whose text is `text`:
@@ -931,6 +934,18 @@ mod tests {
         assert!(fixed_utf8(&re("é")));
         assert!(fixed_utf8(&re(r"\p{Lu}")));
         assert!(!fixed_utf8(&re(r"_v1\z")));
+        // Comments don't fix the encoding (Ruby 3.3.6 `fixed_encoding?`).
+        assert!(!fixed_utf8(&re(r"(?#\p{L})caf")));
+        assert!(!fixed_utf8(&re(r"(?ux)caf # \p{L}")));
+        assert!(!fixed_utf8(&re(r"(?u)caf")));
+        assert!(fixed_utf8(&re("(?x)caf # é")));
+        assert!(fixed_utf8(&re(r"(?a)\p{L}")));
+        let x = |s: &str, o| Arc::new(Regexp::new(s.to_string(), o));
+        assert!(!fixed_utf8(&x("caf # \\p{L}\n", Regexp::EXTENDED)));
+        // The loader's `FIXEDENCODING` bit is not what decides it.
+        let opts = Regexp::FIXEDENCODING;
+        assert!(!fixed_utf8(&x(r"(?#\p{L})caf", opts)));
+        assert!(!fixed_utf8(&x("caf", Regexp::NOENCODING)));
         let pats = [re("caf"), re("é")];
         assert_eq!(any_match(&pats, "caf\u{FFFD}", true), Ok(true));
         assert_eq!(any_match(&pats, "x\u{FFFD}", true), Err(()));
