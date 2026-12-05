@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 57 | 0 | 184 | 153 | 394 |
+| true | 56 | 0 | 185 | 153 | 394 |
 | pending | 90 | 0 | 42 | 31 | 163 |
 | false | 21 | 0 | 18 | 17 | 56 |
 
@@ -206,7 +206,7 @@ Default-enabled first, then by cost.
             the -a/-A difftest runs, cargo test and clippy. `UseProjectIndex` goes to the bridge |
 | Style/TrailingCommaInArrayLiteral | true | safe | 445 | 0.08% | ported | zero diffs (offenses + -a/-A corrections): spec corpus, corpus src/default, 4 styles and adversarial inputs; the put-comma correction is `insert_after(last_item, ',')` |
 | Lint/UselessSetterCall | true | unsafe | 444 | 0.08% | verified | spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs |
-| Layout/EmptyLineAfterGuardClause | true | safe | 443 | 0.08% | bridge |  |
+| Layout/EmptyLineAfterGuardClause | true | safe | 443 | 0.08% | ported | 0 diffs incl. edits: spec corpus (g01-g02, 21 offenses) and all 10 corpus variants (3274 offenses); -a/-A native autocorrect 0 diffs; cargo test and clippy clean |
 | Style/CommentAnnotation | true | safe | 437 | 0.08% | verified | zero diffs: spec corpus, 5 repos (src + default), RequireColon: false and custom/non-ASCII/empty Keywords on default repos and an adversarial set (=begin, CRLF, Latin-1); -a/-A autocorrect on rails/mastodon/discourse and specs; invalid Keywords go to the bridge |
 | Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options. |
 | Style/NumericLiteralPrefix | true | safe | 431 | 0.08% | verified | 0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, 
