@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 49 | 0 | 190 | 155 | 394 |
-| pending | 87 | 0 | 44 | 32 | 163 |
-| false | 20 | 0 | 18 | 18 | 56 |
+| pending | 86 | 0 | 44 | 33 | 163 |
+| false | 19 | 0 | 18 | 19 | 56 |
 
 ## All cops
 
@@ -706,7 +706,7 @@ Default-enabled first, then by cost.
             (block params, splats, anonymous `*`, heredoc restoration), ISO-8859-1/Shift_JIS LF/CRLF; 
             -a/-A byte-identical on rails/mastodon/discourse, spec corpus and fixtures |
 | Style/HashConversion | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/HashExcept | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/HashExcept | pending | unsafe | 0 | 0.00% | verified | 0 diffs (offenses, -a, -A); `hash_subset` (the `HashSubset` mixin) is reusable by Style/HashSlice; reproduces upstream's NoMethodError on a receiverless or `()` receiver |
 | Style/HashFetchChain | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/HashSlice | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (43 offenses), --only corpus src+default (36), adversarial inputs with ActiveSupportExtensionsEnabled/TargetRubyVersion 2.4/3.4 (csend, `not`, parens, %w/%i/%W/%I keys, heredocs, multi-line strings, CRLF) incl. -a/-A by hand; `nil.begin_type?` NoMethodError reproduced |
 | Style/IfWithBooleanLiteralBranches | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), AllowedMethods variants, 
@@ -844,7 +844,7 @@ Default-enabled first, then by cost.
 | Style/ImplicitRuntimeError | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus with `--only` (incl. `__FILE__`, heredocs, adjacent literals, blocks, block-pass). No options, no autocorrect. |
 | Style/InlineComment | false |  | 0 | 0.00% | ported |  |
 | Style/InvertibleUnlessCondition | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. Autocorrect stays in the bridge: with rubocop-md, upstream aborts the whole run (`gsub!` on a Symbol) when correcting a Markdown file with a Symbol `InverseMethods` value |
-| Style/IpAddresses | false |  | 0 | 0.00% | bridge |  |
+| Style/IpAddresses | false |  | 0 | 0.00% | verified | zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream |
 | Style/MethodCallWithArgsParentheses | false | safe | 0 | 0.00% | bridge |  |
 | Style/MethodCalledOnDoEndBlock | false |  | 0 | 0.00% | bridge |  |
 | Style/MissingElse | false | safe | 0 | 0.00% | ported | reads `Style/EmptyElse`, `Style/UnlessElse` and `Style/GuardClause`; 
