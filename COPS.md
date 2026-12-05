@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 43 | 0 | 185 | 166 | 394 |
-| pending | 63 | 0 | 51 | 49 | 163 |
+| pending | 62 | 0 | 51 | 50 | 163 |
 | false | 13 | 0 | 20 | 23 | 56 |
 
 ## All cops
@@ -730,7 +730,11 @@ Default-enabled first, then by cost.
 | Style/EmptyClassDefinition | pending | safe | 0 | 0.00% | bridge |  |
 | Style/EmptyHeredoc | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial -a/-A |
 | Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, --only real corpus (src + default) in both styles, adversarial set (elsif outcomes, heredocs, CRLF, multibyte, command calls, nested interpolation); autocorrect a/A by hand |
-| Style/EndlessMethod | pending | safe | 0 | 0.00% | bridge |  |
+| Style/EndlessMethod | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (29 groups), 5 repos src + default, every EnforcedStyle at 
+            TargetRubyVersion 3.4 and 4.0, IndentationWidth/LineLength/IndentationStyle/
+            SpaceInsideParens variants, ISO-8859-1/Shift_JIS/CRLF fixtures; -a/-A on 
+            rails/mastodon/discourse (default, require_always, require_single_line, 
+            disallow), specs -A |
 | Style/EnvHome | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, full spec suite; Index*WriteNode sends (`ENV['HOME'] ||= x`) reported as upstream |
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), stress (escapes, delimiters, 
             flags, interpolation, Ruby 2.7/3.4), autocorrect -a/-A; regexp_parser's 
