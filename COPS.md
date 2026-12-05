@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 27 | 0 | 189 | 178 | 394 |
-| pending | 30 | 0 | 65 | 68 | 163 |
+| pending | 27 | 0 | 65 | 71 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
 ## All cops
@@ -834,7 +834,7 @@ Default-enabled first, then by cost.
 | Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus src+default (cop forced on, Enabled: true, TargetRubyVersion 3.4; no real-corpus offenses), edge fixtures (guards, endless ranges in array/hash/paren/pin/alternation patterns, heredoc bodies, ISO-8859-1/Shift_JIS LF+CRLF); autocorrect -a/-A and spec -A |
 | Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, rubocop spec suite, scratch cases (unless/ternary/then/`;`, begin unwrapping, block-pass, CRLF, directives, nested corrections); upstream's NoMethodError (`a.!=` without args) and ClobberingError (`if !x then else b end`) reproduced as cop errors |
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (with --only) |
-| Style/NestedFileDirname | pending | safe | 0 | 0.00% | bridge |  |
+| Style/NestedFileDirname | pending | safe | 0 | 0.00% | verified | 0 diffs on the spec corpus, 5 default-config trees, 3 trees at TargetRubyVersion 3.0/3.1/3.4 and adversarial inputs (non-File receivers, &., blocks, block-pass, heredocs, CRLF/BOM, nil first argument error); autocorrect -a/-A 0 diffs |
 | Style/NilLambda | pending | safe | 0 | 0.00% | ported |  |
 | Style/NumberedParameters | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus; src and default corpus with `--only`, both styles; 
             adversarial files (lambdas, `super`, `&.`, CRLF, multibyte, heredocs, `it` 
@@ -849,8 +849,8 @@ Default-enabled first, then by cost.
 | Style/OperatorMethodCall | pending | safe | 0 | 0.00% | ported | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec mini corpus |
 | Style/PartitionInsteadOfDoubleSelect | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/PredicateWithKind | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
-| Style/QuotedSymbols | pending | safe | 0 | 0.00% | bridge |  |
-| Style/ReduceToHash | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/QuotedSymbols | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos default config, 3 EnforcedStyles x 3 StringLiterals settings (single/double/disabled) + Preview on 3 repos, -a/-A on spec corpus + 3 repos + 3 variants, edge cases (CRLF, BOM, binary, Shift_JIS, multibyte, labels, patterns, dsym-shaped multi-line, `{a: :"a"}` hash_key? quirk) |
+| Style/ReduceToHash | pending | unsafe | 0 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), TargetRubyVersion 2.5/2.6/2.7/3.3/3.4, adversarial set incl. CRLF, BOM, ISO-8859-1, tabs, heredocs, numblocks, `&.`; no cop options |
 | Style/RedundantArgument | pending | unsafe | 0 | 0.00% | ported |  |
 | Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, autocorrect included |
 | Style/RedundantArrayFlatten | pending | unsafe | 0 | 0.00% | bridge |  |
