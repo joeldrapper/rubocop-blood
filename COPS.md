@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 53 | 0 | 187 | 154 | 394 |
-| pending | 89 | 0 | 43 | 31 | 163 |
+| pending | 88 | 0 | 43 | 32 | 163 |
 | false | 20 | 0 | 18 | 18 | 56 |
 
 ## All cops
@@ -728,7 +728,7 @@ Default-enabled first, then by cost.
 | Style/MapCompactWithConditionalBlock | pending | unsafe | 0 | 0.00% | ported | first-match pattern semantics, `ignore_node` early return (drops nested and `filter_map { ... }.compact` duplicates) and the NoMethodError on `if c; else; next; end` guards reproduced |
 | Style/MapIntoArray | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, tap/asgn paths, return value use, CRLF, multibyte, numbered/it blocks, PreferredMethods), -a/-A by hand |
 | Style/MapJoin | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/MapToHash | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/MapToHash | pending | unsafe | 0 | 0.00% | verified | 0 diffs: copdiff, repo and spec-suite difftests, -a/-A on repos and mini corpus; edge cases (mlhs unwrap, op-assign, ::, CRLF, line breaks) checked. |
 | Style/MapToSet | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | bridge |  |
