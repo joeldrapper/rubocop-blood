@@ -1851,7 +1851,6 @@ mod tests {
                 legacy_static_regexp: false,
                 it_blocks: false,
                 stale_heredoc_hash: false,
-                it_blocks: false,
                 transcoded: false,
             };
             String::from_utf8(eq.sexp(&node)).unwrap()
