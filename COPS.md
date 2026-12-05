@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 34 | 0 | 185 | 175 | 394 |
+| true | 32 | 0 | 187 | 175 | 394 |
 | pending | 37 | 0 | 64 | 62 | 163 |
 | false | 10 | 0 | 20 | 26 | 56 |
 
@@ -216,7 +216,7 @@ Default-enabled first, then by cost.
 | Lint/UselessMethodDefinition | true | unsafe | 432 | 0.08% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options. |
 | Style/NumericLiteralPrefix | true | safe | 431 | 0.08% | verified | 0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, 
             whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs |
-| Style/AccessorGrouping | true | safe | 427 | 0.08% | bridge |  |
+| Style/AccessorGrouping | true | safe | 427 | 0.08% | ported | both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle separated on default repos; autocorrect native (-a/-A, both styles, 0 diffs). Parser sibling lists and comment association rebuilt on Prism; upstream's NoMethodError when an accessor's left sibling is a Symbol/Integer child (`x = attr_reader :a`, numblock/itblock bodies, csend args) reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction up to a trailing argument comment swallows a closing `)`/`]`/`end` between them, as upstream |
 | Layout/MultilineHashBraceLayout | true | safe | 422 | 0.08% | verified | 0 diffs incl. -a/-A corrections: spec corpus (22 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 3 repos (up to 24,972 offenses), edge cases (CRLF, BOM, tabs, heredocs, double splats, comments, nested, &., clobbering) |
 | Style/Next | true | safe | 419 | 0.08% | ported | 0 diffs: spec corpus, 10 real-world runs, autocorrect -a/-A (repos and spec mini corpus), scratch configs (always, AllowConsecutiveConditionals, CRLF, nested reindent, heredocs); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error |
 | Style/InverseMethods | true | unsafe | 417 | 0.08% | ported | zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors |
@@ -250,7 +250,7 @@ Default-enabled first, then by cost.
 | Layout/FirstParameterIndentation | true | safe | 357 | 0.07% | bridge |  |
 | Style/RedundantAssignment | true | safe | 354 | 0.07% | verified | 0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options |
 | Style/CombinableLoops | true | unsafe | 353 | 0.07% | verified | 0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options |
-| Style/MixinGrouping | true | safe | 352 | 0.07% | bridge |  |
+| Style/MixinGrouping | true | safe | 352 | 0.07% | ported | 0 diffs (offenses) on the spec corpus and 10 corpus runs, plus grouped style on the 5 default corpus variants (1885 offenses), CRLF, adversarial inputs; 0 diffs with -a/-A on the spec corpus (both styles), the 10 corpus runs and grouped on the 5 default variants (603 files corrected); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream) |
 | Style/RegexpLiteral | true | safe | 347 | 0.06% | ported |  |
 | Style/RedundantFetchBlock | true | unsafe | 338 | 0.06% | ported | zero diffs: spec corpus (SafeForConstants both ways) and real-world corpus |
 | Naming/AccessorMethodName | true |  | 338 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge |
