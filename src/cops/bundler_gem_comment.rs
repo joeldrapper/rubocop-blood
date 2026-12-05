@@ -155,11 +155,89 @@ pub mod gem_declaration {
     /// a non-UTF-8 source to UTF-8 before lexing, so literal characters are
     /// UTF-8 there, while Prism's `unescaped` keeps them in the source
     /// encoding; a `\u` escape (Prism's forced-UTF-8 flag) is UTF-8 in both.
+    ///
+    /// Parser transcodes the source before it unescapes, so in a non-UTF-8
+    /// source the bytes an escape spells (`"\xC3\xA9"`) are kept as they are
+    /// rather than transcoded with the literal characters: an interpolating
+    /// literal with a backslash is unescaped again from its transcoded text
+    /// ([`reunescape`]).
     pub fn utf8_value(
         source: &crate::source::SourceFile,
         s: &ruby_prism::StringNode<'_>,
     ) -> Vec<u8> {
+        let open = s.opening_loc().map_or(&b""[..], |l| l.as_slice());
+        let close = s.closing_loc().map_or(&b""[..], |l| l.as_slice());
+        let content = s.content_loc().as_slice();
+        if interpolating_open(open) {
+            let sep: &[u8] = if open.starts_with(b"<<") { b"\n" } else { b"" };
+            if let Some(v) = reunescape(source, content, &[open, sep, content, close]) {
+                return v;
+            }
+        }
         utf8_bytes(source, s.unescaped(), s.is_forced_utf8_encoding())
+    }
+
+    /// [`utf8_value`] for a symbol (`:"a"`, a `"a":` label, `:a`, `%s(a)`).
+    pub fn utf8_symbol_value(
+        source: &crate::source::SourceFile,
+        s: &ruby_prism::SymbolNode<'_>,
+    ) -> Vec<u8> {
+        let open = s.opening_loc().map_or(&b""[..], |l| l.as_slice());
+        let content = s.content_loc().as_slice();
+        if (open == b":\"" || open == b"\"")
+            && let Some(v) = reunescape(source, content, &[b":\"", content, b"\""])
+        {
+            return v;
+        }
+        utf8_bytes(source, s.unescaped(), s.is_forced_utf8_encoding())
+    }
+
+    /// Whether a string literal's opening makes it interpolating (so that it
+    /// unescapes `\x..`, octal, `\M-` and the like).
+    fn interpolating_open(open: &[u8]) -> bool {
+        if let Some(id) = open.strip_prefix(b"<<") {
+            let id = id
+                .strip_prefix(b"~")
+                .or(id.strip_prefix(b"-"))
+                .unwrap_or(id);
+            return !id.starts_with(b"'");
+        }
+        !(open == b"'" || open.starts_with(b"%q"))
+    }
+
+    /// In a source that is neither UTF-8 nor binary, the value Parser gives
+    /// a literal whose `content` holds a backslash: the literal's source
+    /// pieces `lit`, transcoded to UTF-8, unescaped by Prism. `None` when
+    /// no re-unescaping is needed or the rebuilt literal does not parse to a
+    /// single string or symbol.
+    fn reunescape(
+        source: &crate::source::SourceFile,
+        content: &[u8],
+        lit: &[&[u8]],
+    ) -> Option<Vec<u8>> {
+        let enc = source.encoding();
+        if enc.is_binary()
+            || enc.name.eq_ignore_ascii_case("UTF-8")
+            || !source.decode_bytes(content).contains('\\')
+        {
+            return None;
+        }
+        let text: String = lit.iter().map(|p| source.decode_bytes(p)).collect();
+        let parsed = ruby_prism::parse(text.as_bytes());
+        if parsed.errors().next().is_some() {
+            return None;
+        }
+        let program = parsed.node();
+        let body = program.as_program_node()?.statements().body();
+        if body.len() != 1 {
+            return None;
+        }
+        let node = body.iter().next()?;
+        if let Some(s) = node.as_string_node() {
+            Some(s.unescaped().to_vec())
+        } else {
+            node.as_symbol_node().map(|s| s.unescaped().to_vec())
+        }
     }
 
     /// [`utf8_value`] for any literal's unescaped bytes; `forced_utf8` is
@@ -231,7 +309,7 @@ pub mod gem_declaration {
 
 use gem_declaration::{
     StrCtx, broken, is_gem_declaration, is_parser_str, parser_arguments, parser_str_value,
-    utf8_bytes,
+    utf8_symbol_value,
 };
 
 pub struct GemComment;
@@ -350,11 +428,7 @@ fn gem_options<'pr>(args: &[Node<'pr>], path: StrCtx<'_>) -> Vec<Vec<u8>> {
         .filter_map(|e| {
             let key = e.as_assoc_node()?.key();
             if let Some(s) = key.as_symbol_node() {
-                Some(utf8_bytes(
-                    path.source,
-                    s.unescaped(),
-                    s.is_forced_utf8_encoding(),
-                ))
+                Some(utf8_symbol_value(path.source, &s))
             } else if is_parser_str(&key) {
                 parser_str_value(&key, path)
             } else {
