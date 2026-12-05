@@ -85,6 +85,17 @@
 //! predicates are methods on the force taking those indices
 //! (`assignment_used`, `meta_assignment_node`, `operator`,
 //! `multiple_assignment`, `variable_used`, `method_argument`, ...).
+//!
+//! A cop of [`JOINING_COPS`] runs the force with
+//! [`VariableForce::run_joined`] instead of [`VariableForce::run`]: upstream
+//! runs one force for all of them, so `Lint/UselessAssignment`'s hook error
+//! stops the walk for every cop sharing it ([`VariableForce::stop_for`]).
+//! The tables the run returns are then as they were at that point, and a
+//! scope entered before it may never have been left: a cop that reads the
+//! tables after the run takes its scopes from its own `after_leaving_scope`
+//! calls, and one that got none reproduces what upstream's cop does with
+//! its never-set instance variable (`Style/InfiniteLoop`,
+//! `Style/MapIntoArray`: a `NoMethodError` on `nil`).
 
 use crate::cops::util::{ParserEq, signed_numeric};
 use ruby_prism::{Node, Visit};
@@ -2292,6 +2303,7 @@ fn resbody_range(
 // ---------------------------------------------------------------------
 
 /// `VariableForce::Scope`: a context of local variable visibility.
+#[derive(Clone)]
 pub struct Scope<'pr> {
     pub node: NodeId,
     /// The scope's variables in declaration order (`variables.each_value`).
@@ -2311,6 +2323,7 @@ impl<'pr> Scope<'pr> {
 }
 
 /// `VariableForce::Variable`.
+#[derive(Clone)]
 pub struct Variable<'pr> {
     pub name: &'pr [u8],
     pub declaration_node: NodeId,
@@ -2333,6 +2346,7 @@ pub struct Reference {
 
 /// `VariableForce::Assignment`. Its node is an `lvasgn` or a
 /// `match_with_lvasgn`.
+#[derive(Clone)]
 pub struct Assignment {
     pub node: NodeId,
     pub variable: VarId,
@@ -2423,11 +2437,132 @@ pub struct VariableForce<'t, 'pr> {
     /// `VariableTable#scope_stack`.
     pub scope_stack: Vec<ScopeId>,
     scanned: Vec<bool>,
+    /// `after_leaving_scope` calls so far (1-based ordinal of the last).
+    leaves: usize,
+    /// Where the shared force stops ([`Self::run_joined`]).
+    stop: Option<Stop>,
+    /// The force stopped: no more hooks, no more walking.
+    stopped: bool,
+    /// The tables as they were when the force stopped, restored when
+    /// [`Self::run_joined`] returns: upstream's walk ended there, so a cop
+    /// that reads them afterwards (`Style/InfiniteLoop`,
+    /// `Style/MapIntoArray`) must not see what the unwinding records.
+    frozen: Option<Frozen<'pr>>,
+}
+
+type Frozen<'pr> = (Vec<Scope<'pr>>, Vec<Variable<'pr>>, Vec<Assignment>);
+
+/// The cops that join upstream's `VariableForce`, in registry order.
+/// Upstream runs one force for all of them that are in a team (per
+/// `Commissioner`: under `-a`/`-A` the correcting cops and the others each
+/// get their own), so an exception in one cop's hook stops the force for all
+/// of them. The runner keeps them together: all native or all in the bridge
+/// (`ConfigPlan::new`), and tells each native one which of them share its
+/// force on the file ([`crate::cops::FileContext::force_cops`]).
+pub const JOINING_COPS: [&str; 8] = [
+    "Lint/ShadowedArgument",
+    "Lint/ShadowingOuterLocalVariable",
+    "Lint/UnderscorePrefixedVariableName",
+    "Lint/UnusedBlockArgument",
+    "Lint/UnusedMethodArgument",
+    "Lint/UselessAssignment",
+    "Style/InfiniteLoop",
+    "Style/MapIntoArray",
+];
+
+const USELESS_ASSIGNMENT: &str = "Lint/UselessAssignment";
+
+/// Where the shared force stops for one cop: at the `event`-th
+/// `after_leaving_scope` call, which the cop gets (`deliver`) when it comes
+/// before the raising cop in the team, and does not when it comes after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub event: usize,
+    pub deliver: bool,
+}
+
+/// Whether `Lint/UselessAssignment`'s correction of some assignment could
+/// raise (`correction_raises` there): an `lvasgn` without a value that is
+/// not an exception, multiple, rest, `for` or operator assignment
+/// (`for (a, b), c in x`). A cheap superset, so that the force runs that
+/// cop's checker for the abort point only on such files.
+fn useless_assignment_may_raise(tree: &Tree<'_>) -> bool {
+    let probe = VariableForce {
+        tree,
+        scopes: Vec::new(),
+        variables: Vec::new(),
+        assignments: Vec::new(),
+        scope_stack: Vec::new(),
+        scanned: Vec::new(),
+        leaves: 0,
+        stop: None,
+        stopped: false,
+        frozen: None,
+    };
+    (0..tree.nodes.len()).any(|n| {
+        tree.ty(n) == Type::Lvasgn
+            && tree.expression(n).is_none()
+            && !tree.parent(n).is_some_and(|p| tree.ty(p) == Type::Resbody)
+            && probe.meta_node(n).is_none_or(|m| {
+                !(tree.ty(m).is_operator_assignment()
+                    || matches!(tree.ty(m), Type::Masgn | Type::Splat | Type::For))
+            })
+    })
 }
 
 impl<'t, 'pr> VariableForce<'t, 'pr> {
     /// `VariableForce#investigate`: walks the file, calling `hooks`.
     pub fn run<H: Hooks<'pr>>(tree: &'t Tree<'pr>, hooks: &mut H) -> VariableForce<'t, 'pr> {
+        Self::run_until(tree, hooks, None)
+    }
+
+    /// [`Self::run`] for `cop` as one of the cops sharing upstream's force
+    /// on `file`: when `Lint/UselessAssignment` shares it
+    /// ([`crate::cops::FileContext::force_cops`]) and raises its
+    /// `NoMethodError` (a `Force::HookError`, see
+    /// `lint_useless_assignment.rs`), the walk stops where upstream's
+    /// `Force#run_hook` re-raised: cops before it in the team still get that
+    /// `after_leaving_scope`, cops after it do not, and nobody gets any hook
+    /// after it. A cop not in `force_cops` (unit tests) runs the whole walk.
+    pub fn run_joined<H: Hooks<'pr>>(
+        tree: &'t Tree<'pr>,
+        hooks: &mut H,
+        cop: &str,
+        file: &crate::cops::FileContext<'_>,
+    ) -> VariableForce<'t, 'pr> {
+        Self::run_until(tree, hooks, Self::stop_for(tree, cop, file))
+    }
+
+    /// Where the shared force stops for `cop` on `file`, if it does.
+    pub fn stop_for(
+        tree: &Tree<'pr>,
+        cop: &str,
+        file: &crate::cops::FileContext<'_>,
+    ) -> Option<Stop> {
+        let (me, raiser) = {
+            let group = file.force_cops.borrow();
+            let me = group.iter().position(|c| *c == cop)?;
+            let raiser = group.iter().position(|c| *c == USELESS_ASSIGNMENT)?;
+            (me, raiser)
+        };
+        let event = (*file.vf_abort.get_or_init(|| {
+            if useless_assignment_may_raise(tree) {
+                crate::cops::lint_useless_assignment::abort_event(tree, file)
+            } else {
+                None
+            }
+        }))?;
+        Some(Stop {
+            event,
+            deliver: me <= raiser,
+        })
+    }
+
+    fn run_until<H: Hooks<'pr>>(
+        tree: &'t Tree<'pr>,
+        hooks: &mut H,
+        stop: Option<Stop>,
+    ) -> VariableForce<'t, 'pr> {
         let mut vf = VariableForce {
             tree,
             scopes: Vec::new(),
@@ -2435,11 +2570,20 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
             assignments: Vec::new(),
             scope_stack: Vec::new(),
             scanned: vec![false; tree.nodes.len()],
+            leaves: 0,
+            stop,
+            stopped: false,
+            frozen: None,
         };
         if let Some(root) = tree.root {
             vf.push_scope(root, hooks);
             vf.process_node(root, hooks);
             vf.pop_scope(hooks);
+        }
+        if let Some((scopes, variables, assignments)) = vf.frozen.take() {
+            vf.scopes = scopes;
+            vf.variables = variables;
+            vf.assignments = assignments;
         }
         vf
     }
@@ -2456,17 +2600,40 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
             naked_top_level: !t.ty(node).is_scope(),
             ancestors: t.ancestors(node).collect(),
         });
-        hooks.before_entering_scope(self, id);
+        if !self.stopped {
+            hooks.before_entering_scope(self, id);
+        }
         self.scope_stack.push(id);
-        hooks.after_entering_scope(self, id);
+        if !self.stopped {
+            hooks.after_entering_scope(self, id);
+        }
         id
     }
 
     fn pop_scope<H: Hooks<'pr>>(&mut self, hooks: &mut H) {
         let id = *self.scope_stack.last().unwrap();
-        hooks.before_leaving_scope(self, id);
+        if !self.stopped {
+            hooks.before_leaving_scope(self, id);
+        }
         self.scope_stack.pop();
-        hooks.after_leaving_scope(self, id);
+        if self.stopped {
+            return;
+        }
+        self.leaves += 1;
+        match self.stop {
+            Some(s) if s.event == self.leaves => {
+                if s.deliver {
+                    hooks.after_leaving_scope(self, id);
+                }
+                self.stopped = true;
+                self.frozen = Some((
+                    self.scopes.clone(),
+                    self.variables.clone(),
+                    self.assignments.clone(),
+                ));
+            }
+            _ => hooks.after_leaving_scope(self, id),
+        }
     }
 
     /// `VariableTable#current_scope`.
@@ -2490,7 +2657,9 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
             references: Vec::new(),
             captured_by_block: false,
         });
-        hooks.before_declaring_variable(self, id);
+        if !self.stopped {
+            hooks.before_declaring_variable(self, id);
+        }
         let s = &mut self.scopes[scope];
         match s.by_name.get(name) {
             Some(&i) => s.variables[i] = id,
@@ -2499,7 +2668,9 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
                 s.variables.push(id);
             }
         }
-        hooks.after_declaring_variable(self, id);
+        if !self.stopped {
+            hooks.after_declaring_variable(self, id);
+        }
         id
     }
 
@@ -2692,7 +2863,10 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
 
     /// `Assignment#meta_assignment_node`.
     pub fn meta_assignment_node(&self, a: AsgnId) -> Option<NodeId> {
-        let node = self.assignments[a].node;
+        self.meta_node(self.assignments[a].node)
+    }
+
+    fn meta_node(&self, node: NodeId) -> Option<NodeId> {
         self.operator_assignment_node(node)
             .or_else(|| self.multiple_assignment_node(node))
             .or_else(|| self.rest_assignment_node(node))
@@ -3033,6 +3207,9 @@ impl<'t, 'pr> VariableForce<'t, 'pr> {
     // ---- the walk -----------------------------------------------------
 
     fn process_node<H: Hooks<'pr>>(&mut self, node: NodeId, hooks: &mut H) {
+        if self.stopped {
+            return;
+        }
         let skip = match self.tree.ty(node) {
             Type::Lvasgn => self.process_variable_assignment(node, hooks),
             Type::MatchWithLvasgn => self.process_regexp_named_captures(node, hooks),

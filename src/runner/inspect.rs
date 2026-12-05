@@ -35,6 +35,7 @@ use super::processed::LineMap;
 use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
+use crate::cops::mixins::variable_force::JOINING_COPS;
 use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
 use crate::offense::{Edit, Effect, Offense, Severity};
@@ -648,14 +649,22 @@ fn run_native(
     let config = &plan.config;
     let path = fctx.path;
     let len = fctx.source.raw.len();
-    for &name in names {
+    let runs = |name: &str| {
         let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
-        if !config.cop_relevant_file(name, path) {
-            continue;
-        }
-        if !opted_in
-            && !(config.cop_supports_target_ruby(name) && config.cop_supports_target_rails(name))
-        {
+        config.cop_relevant_file(name, path)
+            && (opted_in
+                || (config.cop_supports_target_ruby(name)
+                    && config.cop_supports_target_rails(name)))
+    };
+    // The cops sharing this group's `VariableForce` (upstream's one force
+    // per `Commissioner`), in team order.
+    *fctx.force_cops.borrow_mut() = names
+        .iter()
+        .filter_map(|n| JOINING_COPS.iter().find(|j| **j == *n).copied())
+        .filter(|n| runs(n) && plan.native(n).is_some())
+        .collect();
+    for &name in names {
+        if !runs(name) {
             continue;
         }
         let Some(cop) = plan.native(name) else {

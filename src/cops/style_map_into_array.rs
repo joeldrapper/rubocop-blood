@@ -37,12 +37,17 @@
 //! even when the offense came from an assignment in that block's body (an
 //! upstream quirk, reproduced).
 //!
-//! Known gap: upstream's joined cops share one VariableForce, so a hook
-//! error in another joined cop (`Lint/UselessAssignment`'s NoMethodError
-//! on `for (a, b), c in x`) stops the force and leaves this cop's scope
-//! list partial for that file; here this cop always sees every scope.
+//! Upstream's joined cops share one VariableForce, so a hook error in
+//! another joined cop (`Lint/UselessAssignment`'s NoMethodError on
+//! `for (a, b), c in x`) stops the force and leaves this cop's scope list
+//! partial for that file (`VariableForce::run_joined`); when it stopped
+//! before any scope was left, `@scopes` is nil and every each-with-push
+//! block raises `NoMethodError` in `find_dest_var`, reproduced as a cop
+//! error at the block.
 
-use super::mixins::variable_force::{Child, Hooks, NodeId, Tree, Type, VarId, VariableForce};
+use super::mixins::variable_force::{
+    Child, Hooks, NodeId, ScopeId, Tree, Type, VarId, VariableForce,
+};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
@@ -54,7 +59,7 @@ pub const COP_NAME: &str = "Style/MapIntoArray";
 pub const COP: super::Cop = super::Cop {
     native: Some(&MapIntoArray),
     status: super::Status::Verified,
-    notes: "on the shared VariableForce port; 0 diffs: spec corpus, real-world corpus own/default config (--only), PreferredMethods variants, -a/-A difftests, adversarial edge files at 2.6/2.7/3.4 (scopes, branches, loops, op-assign, masgn, rescue, patterns, tap/asgn paths, return value use, numbered/it blocks, CRLF, multibyte), binding(...) with childless Parser arguments",
+    notes: "on the shared VariableForce port, stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left); 0 diffs: spec corpus, real-world corpus own/default config (--only), PreferredMethods variants, -a/-A difftests, adversarial edge files at 2.6/2.7/3.4 (scopes, branches, loops, op-assign, masgn, rescue, patterns, tap/asgn paths, return value use, numbered/it blocks, CRLF, multibyte), binding(...) with childless Parser arguments",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -105,24 +110,38 @@ impl super::NativeCop for MapIntoArray {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let tree = Tree::for_file(file);
-        check(file.source, &tree, self)
+        check(file.source, &tree, self, Some(file))
     }
 }
 
-/// Upstream's only hook, `after_leaving_scope`, just collects the scopes;
-/// every scope the force enters it also leaves, so `vf.scopes` is that list.
-struct Collect;
+/// Upstream's only hook, `after_leaving_scope`: `(@scopes ||= []) << scope`.
+struct Collect {
+    scopes: Vec<ScopeId>,
+}
 
-impl<'pr> Hooks<'pr> for Collect {}
+impl<'pr> Hooks<'pr> for Collect {
+    fn after_leaving_scope(&mut self, _vf: &VariableForce<'_, 'pr>, scope: ScopeId) {
+        self.scopes.push(scope);
+    }
+}
 
-fn check(source: &SourceFile, tree: &Tree<'_>, cfg: &Configured) -> Vec<Offense> {
-    let vf = VariableForce::run(tree, &mut Collect);
+fn check(
+    source: &SourceFile,
+    tree: &Tree<'_>,
+    cfg: &Configured,
+    file: Option<&super::FileContext<'_>>,
+) -> Vec<Offense> {
+    let mut collect = Collect { scopes: Vec::new() };
+    let vf = match file {
+        Some(file) => VariableForce::run_joined(tree, &mut collect, COP_NAME, file),
+        None => VariableForce::run(tree, &mut collect),
+    };
     // find_dest_var: `@scopes.lazy.filter_map { |s| s.variables[name] }`
     // (the current variable of each name), then the one referenced by the
     // `lvar`.
     let mut by_ref: HashMap<NodeId, VarId> = HashMap::new();
-    for scope in &vf.scopes {
-        for &v in &scope.variables {
+    for &scope in &collect.scopes {
+        for &v in &vf.scopes[scope].variables {
             for r in &vf.variables[v].references {
                 by_ref.entry(r.node).or_insert(v);
             }
@@ -137,9 +156,28 @@ fn check(source: &SourceFile, tree: &Tree<'_>, cfg: &Configured) -> Vec<Offense>
     };
     let mut out = Vec::new();
     for n in 0..tree.nodes.len() {
-        if tree.ty(n).is_any_block()
-            && let Some(o) = c.on_block(n)
+        if !tree.ty(n).is_any_block() {
+            continue;
+        }
+        if collect.scopes.is_empty()
+            && let Some(file) = file
         {
+            // The shared force stopped (`Lint/UselessAssignment`'s
+            // HookError) before this cop left any scope: `@scopes` is still
+            // nil, and `find_dest_var` raises for every each-with-push block.
+            if c.each_block_with_push(n).is_some() {
+                let begin = tree.range(n).0;
+                file.cop_error(super::CopError {
+                    cop: COP_NAME,
+                    line: Some(super::util::line0(source, begin) as u64 + 1),
+                    column: Some(super::util::column(source, begin) as u64),
+                    class: "NoMethodError".into(),
+                    message: "undefined method `lazy' for nil".into(),
+                });
+            }
+            continue;
+        }
+        if let Some(o) = c.on_block(n) {
             out.push(o);
         }
     }
@@ -512,6 +550,7 @@ mod tests {
             &Configured {
                 method: "map".into(),
             },
+            None,
         )
     }
 
