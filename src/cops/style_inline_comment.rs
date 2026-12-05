@@ -26,9 +26,15 @@ pub const COP_NAME: &str = "Style/InlineComment";
 const MSG: &str = "Avoid trailing inline comments.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&InlineComment),
-    notes: "",
+    notes: "0 diffs: spec corpus, 10 corpus variants; edge fixtures under default config, \
+            TargetRubyVersion 2.7 (parser_whitequark) and 3.4 (parser_prism) on edge + 2 repos: \
+            directives (disable/enable/todo, `#rubocop:`, `# rubocop: `, Rubocop), =begin/=end \
+            incl. at EOF without newline, CRLF, lone CR, BOM, tabs, \\v/\\f, heredocs and \
+            interpolation lines, multi-line strings, __END__ in =begin and data, multibyte, \
+            ISO-8859-1, invalid UTF-8, shebang/magic comments, csend, numbered/it params, \
+            endless def; no autocorrect upstream",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
