@@ -11,6 +11,7 @@ pub mod empty_lines_around_body;
 pub mod first_element_line_break;
 pub mod forbidden_pattern;
 pub mod method_complexity;
+pub mod multiline_element_indentation;
 pub mod multiline_element_line_breaks;
 pub mod multiline_expression_indentation;
 pub mod multiline_literal_brace_layout;
