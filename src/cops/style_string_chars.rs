@@ -15,6 +15,10 @@
 //! * Attribute writes and op-assigns (`a.split = x`, `a.split ||= x`) are not
 //!   `split` sends with one argument.
 //!
+//! * The message quotes `range.source` through `format`: in a binary
+//!   source it keeps the bytes and is a formatted binary string
+//!   (`SourceFile::exact_text` and `formatted_state`).
+//!
 //! No options. Autocorrect only replaces, so it is an `edits` correction.
 
 use super::util::send_range;
@@ -29,9 +33,9 @@ const BAD_ARGUMENTS: [&[u8]; 3] = [b"//", b"''", b"\"\""];
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StringChars),
-    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A (corpus and spec mini corpus), fixtures (-a/-A too) for split(//, '', \"\") with/without parens, csend, `::` call, receiverless/self, trailing comma, multiline with comment, blocks/_1/it at Ruby 2.6 and 3.4, block-pass, splat, kwargs, %q, dstr, xstr, heredoc, regexp flags, extra args, directives, CRLF, ISO-8859-1, Shift_JIS. No options. Left Ported: a binary-encoded file with invalid UTF-8 bytes inside the range (e.g. a comment) gives a lossy message, as `Offense::message` is a String.",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A (corpus and spec mini corpus), fixtures (-a/-A too) for split(//, '', \"\") with/without parens, csend, `::` call, receiverless/self, trailing comma, multiline with comment, blocks/_1/it at Ruby 2.6 and 3.4, block-pass, splat, kwargs, %q, dstr, xstr, heredoc, regexp flags, extra args, directives, CRLF. Encodings, byte for byte in the default and JSON formatters and -a/-A, at Ruby 2.7 (Parser) and 3.4 (Prism): ISO-8859-1, Shift_JIS, UTF-8, and `# encoding: binary`/ascii-8bit files whose range holds invalid UTF-8 bytes (the message is a `format`ted binary string with its exact bytes: upstream's text formatter raises `invalid byte sequence in UTF-8` and exits 2, `--format json` prints the raw bytes). No options.",
 };
 
 pub struct StringChars;
@@ -106,12 +110,16 @@ impl Checker<'_> {
         };
         let begin = selector.start() as usize;
         let (_, end) = send_range(node);
-        // `Range#source`: re-encoded to UTF-8, CRLF as LF.
-        let current = self.source.text(begin, end);
+        // `format(MSG, current: range.source)`: the source re-encoded to
+        // UTF-8 (a binary source's bytes kept), CRLF as LF.
+        let current = self.source.exact_text(begin, end);
+        let message = format!("Use `chars` instead of `{current}`.");
+        let message_state = self.source.formatted_state(&message);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message: format!("Use `chars` instead of `{current}`."),
+            message,
+            message_state,
             begin,
             end,
             correctable: true,
@@ -164,6 +172,23 @@ mod tests {
         assert_eq!(
             run("s.split(\r\n'')"),
             vec![(2, 13, "Use `chars` instead of `split(\n'')`.".into())]
+        );
+    }
+
+    #[test]
+    fn binary_source_keeps_its_bytes() {
+        let src = b"# encoding: binary\ns.split( # \xFF\n'')\n";
+        let parse = ruby_prism::parse(src);
+        let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
+        let offenses = check(&source, &parse.node());
+        assert_eq!(offenses.len(), 1);
+        assert_eq!(
+            &offenses[0].message_bytes()[..],
+            b"Use `chars` instead of `split( # \xFF\n'')`."
+        );
+        assert_eq!(
+            offenses[0].message_state,
+            Some(crate::rstring::State::FORMATTED_BINARY)
         );
     }
 
