@@ -442,7 +442,16 @@ impl ParserEq<'_> {
             if b == b'\n' && i + 1 < content.len() && (kind == Lit::Plain || backslashes % 2 == 0) {
                 cuts.push(i + 1);
             }
-            backslashes = if b == b'\\' { backslashes + 1 } else { 0 };
+            // A `\` before CRLF continues the line like one before LF
+            // (Parser reads the buffer with CRLF as LF).
+            let crlf = b == b'\r' && content.get(i + 1) == Some(&b'\n');
+            backslashes = if b == b'\\' {
+                backslashes + 1
+            } else if crlf {
+                backslashes
+            } else {
+                0
+            };
         }
         let piece = |out: &mut Vec<u8>, s: &[u8]| {
             out.extend_from_slice(b" (str");
