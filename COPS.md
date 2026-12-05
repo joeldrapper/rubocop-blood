@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 20 | 0 | 166 | 208 | 394 |
+| true | 20 | 0 | 165 | 209 | 394 |
 | pending | 24 | 0 | 64 | 75 | 163 |
 | false | 8 | 0 | 19 | 29 | 56 |
 
@@ -311,7 +311,10 @@ Default-enabled first, then by cost.
 | Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
 | Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | verified | 0 diffs incl. -a/-A: spec corpus (64 offenses), 5 default repos + 2 config variants (25), edge cases (281: %w %W %i %I x 15 delimiters, multi-line, escaped spaces, interpolation, heredoc, tabs, CRLF, BOM, Latin-1) |
-| Style/EmptyMethod | true | safe | 187 | 0.03% | ported | zero diffs: spec corpus (both styles, LineLength and SingleLineMethods options) and real-world corpus |
+| Style/EmptyMethod | true | safe | 187 | 0.03% | verified | 0 diffs: spec corpus; 5 repos own + default config; variants EnforcedStyle expanded, 
+            SingleLineMethods AllowIfMethodIsEmpty false (enabled/disabled), LineLength Max 40 / 
+            disabled; parser + Prism (3.4) edge fixtures incl. LineLength boundary; ISO-8859-1, 
+            Shift_JIS, binary (LF/CRLF) -A byte-identical; difftest -a/-A repos and -A specs |
 | Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | verified | zero diffs: spec corpus, real-world corpus and edge cases |
 | Lint/LiteralAsCondition | true | safe | 181 | 0.03% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser parents/ranges and 
             comment association rebuilt for the corrections |
