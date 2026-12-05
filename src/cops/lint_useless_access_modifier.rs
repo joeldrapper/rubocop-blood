@@ -125,6 +125,7 @@ impl super::ConfiguredCop for Cfg {
             frame: None,
             offenses: vec![],
             seen: HashSet::new(),
+            done: HashSet::new(),
         };
         let root = file.parse.node();
         w.top_level(&root);
@@ -162,9 +163,36 @@ struct Walker<'a> {
     frame: Option<Frame>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    /// The fresh checks already run: `(kind, begin, end, macro scope)`.
+    /// A fresh check (a new scan, a body-mode check, a walk outside any
+    /// scan) does not depend on the enclosing scan's state, so running it
+    /// again only finds offenses `seen` drops. Without this, nested `it`/
+    /// numbered `included` blocks (each scanned in place and checked in body
+    /// mode) would be walked an exponential number of times.
+    done: HashSet<(Check, usize, usize, bool)>,
+}
+
+/// The kinds of fresh check memoized in `Walker::done`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Check {
+    ScopeScan,
+    ScopeBody,
+    CtorScan,
+    EvalScan,
+    BlockBody,
+    Body,
+    Def,
 }
 
 impl<'a> Walker<'a> {
+    /// Whether the fresh check `kind` of `node` in macro scope `in_macro`
+    /// has not run yet (and records it as run).
+    fn first(&mut self, kind: Check, node: &Node<'_>, in_macro: bool) -> bool {
+        let loc = node.location();
+        self.done
+            .insert((kind, loc.start() as usize, loc.end() as usize, in_macro))
+    }
+
     fn add(&mut self, (begin, end): (usize, usize), current: &[u8]) {
         if !self.seen.insert((begin, end)) {
             return;
@@ -253,36 +281,43 @@ impl<'a> Walker<'a> {
     /// `check_node(body)`: body mode for a scope whose body's statements
     /// are in macro scope `body_macro`.
     fn body_mode(&mut self, body: Option<Node<'_>>, body_macro: bool) {
+        let Some(body) = body else {
+            return;
+        };
+        if !self.first(Check::Body, &body, body_macro) {
+            return;
+        }
         let saved = self.frame.take();
-        if let Some(body) = body {
-            match body.as_statements_node() {
-                // A multi-statement body, or a lone parenthesized one.
-                Some(_) if parser_begin_children(&body).is_some() => {
-                    self.frame = Some(Frame::new());
-                    self.visit_in(&body, body_macro);
-                    let inner = self.frame.take();
-                    self.frame = inner;
-                    self.finish_frame(None);
-                }
-                Some(s) => {
-                    if let Some(call) = s.body().iter().next().and_then(|n| n.as_call_node())
-                        && literal_block(&call).is_none()
-                        && Self::is_bare(&call, body_macro)
-                    {
-                        self.add(send_range(&call), call.name().as_slice());
-                    }
-                    self.visit_in(&body, body_macro);
-                }
-                None => self.visit_in(&body, body_macro),
+        match body.as_statements_node() {
+            // A multi-statement body, or a lone parenthesized one.
+            Some(_) if parser_begin_children(&body).is_some() => {
+                self.frame = Some(Frame::new());
+                self.visit_in(&body, body_macro);
+                let inner = self.frame.take();
+                self.frame = inner;
+                self.finish_frame(None);
             }
+            Some(s) => {
+                if let Some(call) = s.body().iter().next().and_then(|n| n.as_call_node())
+                    && literal_block(&call).is_none()
+                    && Self::is_bare(&call, body_macro)
+                {
+                    self.add(send_range(&call), call.name().as_slice());
+                }
+                self.visit_in(&body, body_macro);
+            }
+            None => self.visit_in(&body, body_macro),
         }
         self.frame = saved;
     }
 
     /// A class-like node: `heads` (name, superclass, `class << expr`) and
     /// its body.
-    fn scope_node(&mut self, heads: &[Node<'_>], body: Option<Node<'_>>) {
+    fn scope_node(&mut self, node: &Node<'_>, heads: &[Node<'_>], body: Option<Node<'_>>) {
         if self.frame.is_some() {
+            if !self.first(Check::ScopeScan, node, true) {
+                return;
+            }
             self.full_scope(|w| {
                 for h in heads {
                     w.visit_in(h, true);
@@ -291,7 +326,7 @@ impl<'a> Walker<'a> {
                     w.visit_in(b, true);
                 }
             });
-        } else {
+        } else if self.first(Check::ScopeBody, node, true) {
             for h in heads {
                 self.visit_in(h, true);
             }
@@ -324,6 +359,9 @@ impl<'a> Walker<'a> {
             self.frame.as_mut().unwrap().unused = None;
             self.unscanned(|w| w.send_children(call));
         } else if is_class_constructor_send(call) {
+            if !self.first(Check::CtorScan, &call.as_node(), in_macro) {
+                return;
+            }
             self.full_scope(|w| w.send_children(call));
         } else {
             self.send_children(call);
@@ -396,6 +434,9 @@ impl<'a> Walker<'a> {
                 self.frame.as_mut().unwrap().unused = None;
                 self.unscanned(|w| w.block_children(call, block, child_macro));
             } else if eval {
+                if !self.first(Check::EvalScan, &call.as_node(), child_macro) {
+                    return;
+                }
                 self.full_scope(|w| w.block_children(call, block, child_macro));
             } else {
                 self.block_children(call, block, child_macro);
@@ -418,6 +459,9 @@ impl<'a> Walker<'a> {
     }
 
     fn block_body_mode(&mut self, call: &CallNode<'_>, block: &BlockNode<'_>, child_macro: bool) {
+        if !self.first(Check::BlockBody, &call.as_node(), child_macro) {
+            return;
+        }
         self.unscanned(|w| {
             w.on_send(call, child_macro);
             if let Some(p) = block.parameters() {
@@ -507,20 +551,22 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         {
             f.unused = None;
         }
-        self.unscanned(|w| ruby_prism::visit_def_node(w, node));
+        if self.first(Check::Def, &node.as_node(), false) {
+            self.unscanned(|w| ruby_prism::visit_def_node(w, node));
+        }
     }
 
     fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
         let mut heads = vec![node.constant_path()];
         heads.extend(node.superclass());
-        self.scope_node(&heads, node.body());
+        self.scope_node(&node.as_node(), &heads, node.body());
     }
 
     fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.scope_node(&[node.constant_path()], node.body());
+        self.scope_node(&node.as_node(), &[node.constant_path()], node.body());
     }
 
     fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        self.scope_node(&[node.expression()], node.body());
+        self.scope_node(&node.as_node(), &[node.expression()], node.body());
     }
 }
