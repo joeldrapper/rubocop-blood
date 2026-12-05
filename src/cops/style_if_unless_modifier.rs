@@ -14,13 +14,17 @@
 //!   parentheses, `#{}` (which are the `begin` themselves) and a plain
 //!   `begin ... end` (`kwbegin` holds the statements). See [`Walker::parent`].
 //! * A `case`/`in` guard is an `IfNode` in Prism but an `if_guard` in Parser.
-//! * Line lengths are in characters, tabs widened as `LineLengthHelp` does;
+//! * Line lengths are in characters (bytes for a binary source, whose
+//!   lines are byte strings), tabs widened as `LineLengthHelp` does;
 //!   `Layout/LineLength`'s exemptions (directives disabling it, allowed
 //!   patterns, cop directives, URIs) apply to existing modifier lines.
 //!   Whether `Layout/LineLength` is disabled at a line is read from the
 //!   file's `CommentConfig` directly (`processed_source.comment_config`, so
 //!   directives count even under `--ignore-disable-comments`, and a cop
 //!   disabled in the config, `pending` included, is disabled everywhere).
+//!   On a binary line with non-ASCII bytes, an allowed pattern with a fixed
+//!   UTF-8 encoding makes upstream's `match?` raise; that error is reported
+//!   instead of an offense.
 //! * The corrector block calls `ignore_node`, and only runs when the
 //!   offense's lines are not disabled for this cop (`enabled_lines?`, true
 //!   everywhere under `--ignore-disable-comments`), so nested corrections
@@ -48,9 +52,17 @@ const MSG_USE_NORMAL: &str = "Modifier form of `%s` makes the line too long.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfUnlessModifier),
-    notes: "zero diffs: spec corpus (all 19 config groups) and real-world corpus",
+    notes: "zero diffs: spec corpus (all 19 config groups) and real-world corpus. Verified: \
+            0 diffs on copdiff (spec + 5 repos src/default), difftest specs, repos and -a/-A; \
+            edge fixtures (CRLF, binary/Latin-1/Shift_JIS, multibyte, tabs, heredocs, \
+            comments, directives, URIs, csend/numblock/itblock, odd parents) under Ruby 2.7, \
+            3.3 and 3.4 with every Layout/LineLength option (Max, disabled/pending, AllowURI, \
+            URISchemes, AllowCopDirectives, AllowedPatterns), IndentationStyle/Width and \
+            SpaceInsideParens styles. Fixed in verification: binary sources measured in bytes, \
+            and a fixed-UTF-8 AllowedPattern on a non-ASCII binary line raises as upstream. \
+            A pattern the shared regex compiler rejects (`\\u{41 e9}`) bridges.",
 };
 
 pub struct IfUnlessModifier;
@@ -61,7 +73,9 @@ pub struct Settings {
     pub max: Option<i64>,
     /// `Layout/IndentationStyle` `IndentationWidth` (or the fallbacks).
     pub tab_width: i64,
-    pub allowed_patterns: Vec<onig::Regex>,
+    /// Each pattern, and whether Ruby gives it a fixed UTF-8 encoding
+    /// ([`fixed_utf8`]).
+    pub allowed_patterns: Vec<(onig::Regex, bool)>,
     pub allow_cop_directives: bool,
     /// The URI regexp when `AllowURI` is set.
     pub uri: Option<onig::Regex>,
@@ -121,12 +135,16 @@ impl super::NativeCop for IfUnlessModifier {
             None | Some(Value::Nil) | Some(Value::Bool(false)) => {}
             Some(Value::Array(items)) => {
                 for item in items.iter() {
-                    let re = match item {
-                        Value::Str(s) => crate::config::regex::compile(s, 0),
-                        Value::Regexp(r) => crate::config::regex::compile(&r.source, r.options),
+                    let (re, fixed) = match item {
+                        Value::Str(s) => (crate::config::regex::compile(s, 0), fixed_utf8(s)),
+                        Value::Regexp(r) => (
+                            crate::config::regex::compile(&r.source, r.options),
+                            fixed_utf8(&r.source),
+                        ),
                         v => return Err(format!("AllowedPatterns entry {}", v.inspect())),
                     };
-                    allowed_patterns.push(re.map_err(|e| format!("AllowedPatterns: {e}"))?);
+                    let re = re.map_err(|e| format!("AllowedPatterns: {e}"))?;
+                    allowed_patterns.push((re, fixed));
                 }
             }
             Some(v) => return Err(format!("AllowedPatterns {}", v.inspect())),
@@ -173,18 +191,23 @@ impl super::NativeCop for IfUnlessModifier {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
+        let (offenses, errors) = run(
             file.source,
             file.parse,
             self,
             file.comment_config,
             file.ignore_disable_comments,
-        )
+        );
+        for e in errors {
+            file.cop_error(e);
+        }
+        offenses
     }
 }
 
 /// Runs the cop over one parsed file. `cc` is the file's directives,
 /// `ignore_disable_comments` upstream's option of that name.
+#[cfg(test)]
 pub fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
@@ -192,6 +215,17 @@ pub fn check(
     cc: Option<&CommentConfig>,
     ignore_disable_comments: bool,
 ) -> Vec<Offense> {
+    run(source, parse, cfg, cc, ignore_disable_comments).0
+}
+
+/// [`check`], with the errors upstream raises (see [`Walker::errors`]).
+fn run(
+    source: &SourceFile,
+    parse: &ruby_prism::ParseResult<'_>,
+    cfg: &Settings,
+    cc: Option<&CommentConfig>,
+    ignore_disable_comments: bool,
+) -> (Vec<Offense>, Vec<super::CopError>) {
     let comments = crate::directives::comments(parse);
     let mut by_line: Vec<(usize, Comment)> = Vec::with_capacity(comments.len());
     let index = source.line_index();
@@ -217,9 +251,10 @@ pub fn check(
         ignored: vec![],
         seen: HashSet::new(),
         offenses: vec![],
+        errors: std::cell::RefCell::new(vec![]),
     };
     w.visit(&parse.node());
-    w.offenses
+    (w.offenses, w.errors.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +600,10 @@ struct Walker<'a, 'pr> {
     ignored: Vec<(usize, usize)>,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
+    /// Exceptions upstream's `on_if` raises: a fixed-UTF-8 allowed pattern
+    /// matched against a binary source's line with non-ASCII bytes
+    /// (`Encoding::CompatibilityError`), which ends that `on_if`.
+    errors: std::cell::RefCell<Vec<super::CopError>>,
 }
 
 impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
@@ -596,6 +635,29 @@ impl<'pr> Walker<'_, 'pr> {
 
     fn text(&self, r: (usize, usize)) -> Cow<'_, str> {
         self.src.text(r.0, r.1)
+    }
+
+    /// Line `line0` as upstream measures it: [`SourceFile::line_text`],
+    /// except that a binary (ASCII-8BIT) source's lines are byte strings,
+    /// so each non-ASCII byte is one character (`'\u{80}'`, which no ASCII
+    /// pattern matches), as in `Layout/LineLength`.
+    fn measured_line(&self, line0: usize) -> Cow<'_, str> {
+        if self.src.encoding().is_binary() {
+            Cow::Owned(bytes_as_chars(&self.src.line_bytes(line0)))
+        } else {
+            self.src.line_text(line0)
+        }
+    }
+
+    /// [`Self::text`], measured as [`Self::measured_line`] measures.
+    fn measured_text(&self, r: (usize, usize)) -> Cow<'_, str> {
+        if self.src.encoding().is_binary() {
+            let mut bytes = vec![];
+            self.src.buffer_bytes(r.0, r.1, &mut bytes);
+            Cow::Owned(bytes_as_chars(&bytes))
+        } else {
+            self.text(r)
+        }
     }
 
     fn comment_at(&self, line0: usize) -> Option<Comment> {
@@ -1105,7 +1167,7 @@ impl<'pr> Walker<'_, 'pr> {
     fn code_after(&self, node: &IfLike<'pr>) -> Option<String> {
         let (_, e) = node.end_loc()?;
         let (line0, col) = (self.line(e), self.col(e));
-        let rest: String = self.src.line_text(line0).chars().skip(col).collect();
+        let rest: String = self.measured_line(line0).chars().skip(col).collect();
         (!rest.is_empty()).then_some(rest)
     }
 
@@ -1261,9 +1323,9 @@ impl<'pr> Walker<'_, 'pr> {
         let parens = self.parenthesize(k);
         let (kb, _) = node.keyword_loc().expect("keyword");
         let (line0, col) = (self.line(kb), self.col(kb));
-        let mut line: String = self.src.line_text(line0).chars().take(col).collect();
+        let mut line: String = self.measured_line(line0).chars().take(col).collect();
         let form = self.to_modifier_form(k, node, body, cond, parens, &|b, e| {
-            self.text((b, e)).as_bytes().to_vec()
+            self.measured_text((b, e)).as_bytes().to_vec()
         });
         line.push_str(&String::from_utf8_lossy(&form));
         if let Some(after) = self.code_after(node) {
@@ -1356,11 +1418,14 @@ impl<'pr> Walker<'_, 'pr> {
         if line0 != self.line(r.1) {
             return false;
         }
-        let line = self.src.line_text(line0);
-        !self.acceptable_line_length(&line, line0) && !self.another_statement_on_same_line(k)
+        let line = self.measured_line(line0);
+        !self.acceptable_line_length(&line, line0, r.0) && !self.another_statement_on_same_line(k)
     }
 
-    fn acceptable_line_length(&self, line: &str, line0: usize) -> bool {
+    /// `acceptable_line_length?` for the line of the `if` at `at`. Where
+    /// upstream raises, records the error and says the line is acceptable,
+    /// so no offense follows.
+    fn acceptable_line_length(&self, line: &str, line0: usize, at: usize) -> bool {
         let Some(max) = self.cfg.max else {
             return true;
         };
@@ -1375,13 +1440,26 @@ impl<'pr> Walker<'_, 'pr> {
         {
             return true;
         }
-        if self
-            .cfg
-            .allowed_patterns
-            .iter()
-            .any(|re| re.find(line).is_some())
-        {
-            return true;
+        // `matches_allowed_pattern?`: a binary line with non-ASCII bytes is
+        // incompatible with a fixed-UTF-8 pattern, and `match?` raises.
+        let high = self.src.encoding().is_binary() && !line.is_ascii();
+        for (re, fixed) in &self.cfg.allowed_patterns {
+            if high && *fixed {
+                let (l, c) = self.src.line_index().line_col(at);
+                self.errors.borrow_mut().push(super::CopError {
+                    cop: COP_NAME,
+                    line: Some(l as u64),
+                    column: Some(c as u64),
+                    class: "Encoding::CompatibilityError".into(),
+                    message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT \
+                              string)"
+                        .into(),
+                });
+                return true;
+            }
+            if re.find(line).is_some() {
+                return true;
+            }
         }
         if self.cfg.allow_cop_directives && self.directive_on_line(line0) {
             let before = before_comment(line.as_bytes());
@@ -1571,10 +1649,71 @@ impl<'pr> Walker<'_, 'pr> {
         let Some(max) = self.cfg.max else {
             return false;
         };
-        let source_length = self.src.line_text(self.line(nr.0)).chars().count() as i64;
-        let comment_length = self.text((c.begin, c.end)).chars().count() as i64;
+        let source_length = self.measured_line(self.line(nr.0)).chars().count() as i64;
+        let comment_length = self.measured_text((c.begin, c.end)).chars().count() as i64;
         source_length - comment_length <= max && max <= source_length
     }
+}
+
+/// `Regexp.new(source).fixed_encoding?` for a UTF-8 source: whether it
+/// holds a non-ASCII character, a `\u` or `\x` escape of a non-ASCII
+/// character, or a `\p{...}` property.
+fn fixed_utf8(source: &str) -> bool {
+    if !source.is_ascii() {
+        return true;
+    }
+    let b = source.as_bytes();
+    let hex =
+        |s: &[u8]| -> Option<u32> { u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok() };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'p' | b'P') if b.get(i + 2) == Some(&b'{') => return true,
+            Some(b'u') if b.get(i + 2) == Some(&b'{') => {
+                let end = b[i..]
+                    .iter()
+                    .position(|&c| c == b'}')
+                    .map_or(b.len(), |e| i + e);
+                let body = std::str::from_utf8(&b[i + 3..end]).unwrap_or("");
+                if body
+                    .split_ascii_whitespace()
+                    .any(|h| hex(h.as_bytes()).is_some_and(|v| v >= 0x80))
+                {
+                    return true;
+                }
+            }
+            Some(b'u') => {
+                if b.get(i + 2..i + 6).and_then(hex).is_some_and(|v| v >= 0x80) {
+                    return true;
+                }
+            }
+            Some(b'x') => {
+                let n = b[i + 2..]
+                    .iter()
+                    .take(2)
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .count();
+                if n > 0 && hex(&b[i + 2..i + 2 + n]).is_some_and(|v| v >= 0x80) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+    false
+}
+
+/// A binary source's bytes as text to measure: one character per byte.
+fn bytes_as_chars(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { '\u{80}' })
+        .collect()
 }
 
 fn edit(begin: usize, end: usize, replacement: Vec<u8>) -> Edit {
@@ -1996,5 +2135,62 @@ mod tests {
             edits_of(raw),
             vec![(19, 41, b"puts \"caf\xe9\" if a".to_vec())]
         );
+    }
+
+    #[test]
+    fn binary_lines_are_measured_in_bytes() {
+        let e = "\u{e9}".repeat(38);
+        // 92 bytes, 54 characters: too long only as a byte string.
+        let modifier = format!("foo(\"{e}\") if cond_x\n");
+        let file = |s: &str, binary: bool| {
+            let mut raw = if binary {
+                b"# encoding: binary\n".to_vec()
+            } else {
+                vec![]
+            };
+            raw.extend_from_slice(s.as_bytes());
+            raw
+        };
+        let offs = |raw: Vec<u8>| {
+            let f = SourceFile::from_bytes(PathBuf::from("t.rb"), raw.clone());
+            check(
+                &f,
+                &ruby_prism::parse(&raw),
+                &settings(Some(80)),
+                None,
+                false,
+            )
+            .len()
+        };
+        assert_eq!(offs(file(&modifier, true)), 1);
+        assert_eq!(offs(file(&modifier, false)), 0);
+        let normal = format!("if cond_x\n  foo(\"{}\")\nend\n", "\u{e9}".repeat(34));
+        assert_eq!(offs(file(&normal, true)), 0);
+        assert_eq!(offs(file(&normal, false)), 1);
+    }
+
+    #[test]
+    fn fixed_encoding_patterns() {
+        for s in [
+            "\u{e9}",
+            "\\p{L}",
+            "\\P{L}",
+            "\\u00e9",
+            "\\u{e9}",
+            "\\xC3\\xA9",
+        ] {
+            assert!(fixed_utf8(s), "{s}");
+        }
+        for s in [
+            "a",
+            "\\u0041",
+            "\\u{41}",
+            "\\x41",
+            "\\\\p{L}",
+            "[[:alpha:]]",
+            "\\h",
+        ] {
+            assert!(!fixed_utf8(s), "{s}");
+        }
     }
 }
