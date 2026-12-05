@@ -37,13 +37,22 @@
 //! * Multi-line strings and heredocs are `dstr`s of one `str` per line in
 //!   Parser; their joined value equals Prism's unescaped content.
 //!
-//! Not reproduced (no corpus hits; would need Parser's `inspect` of a node):
-//! an `xstr` argument whose first child is an interpolation, or that spans
-//! lines, is keyed by its source.
+//! An `xstr`'s value is its first child's `to_s` (Parser's s-expression):
+//! the `str` of its first line (escapes read by parsing that line alone),
+//! an interpolated variable, or the `begin` of an interpolation (an
+//! interpolated back reference, `#$&`, is a `gvar` below target Ruby 3.3).
+//! `Walker::sexp` renders the common node kinds exactly. Not reproduced
+//! (no corpus hits): a child holding another kind (a block with
+//! parameters, `unless`, a heredoc, a quoted symbol, ...) is keyed by
+//! `ParserEq`'s equality serialization instead, so it can only match an
+//! `xstr` whose child has the same Parser node and also takes that path;
+//! a first line that does not parse alone is keyed by its source.
 
 use super::bundler_gem_comment::gem_declaration::utf8_bytes;
+use super::style_string_literals::line_chunks;
 use super::util::{
-    BlockKind, block_kind, column, literal_block, offense, parser_args, send_range, signed_numeric,
+    BlockKind, ParserEq, block_kind, column, literal_block, offense, parser_args, send_range,
+    signed_numeric,
 };
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -52,9 +61,16 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Bundler/DuplicatedGroup";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicatedGroup),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures for Include \
+            (Gemfile, gems.rb, *.gemfile, other .rb), source/git/platforms/path keys, \
+            block/numblock/itblock at TargetRubyVersion 2.6/3.4, cbase/csend receivers, \
+            disable directive, CRLF, magic encoding, hash/kwargs/kwsplat/&blk args, numerics \
+            (signed, rational, complex, under parser_whitequark and parser_prism), \
+            __FILE__/__LINE__, heredocs, dstr, and xstr first-child s-expressions \
+            (multi-line, escapes, interpolated variables, back-refs below/at 3.3, sends, \
+            blocks, if/unless, literals). No autocorrect upstream.",
 };
 
 pub struct DuplicatedGroup;
@@ -64,6 +80,9 @@ struct Cfg {
     numblock: bool,
     /// Target Ruby 3.4+: `it` blocks are `itblock`s.
     itblock: bool,
+    /// Target Ruby before 3.3: parser_whitequark lexes an interpolated
+    /// back reference (`"#$&"`) as a `gvar`.
+    embedded_back_ref_gvar: bool,
 }
 
 impl super::NativeCop for DuplicatedGroup {
@@ -80,6 +99,7 @@ impl super::NativeCop for DuplicatedGroup {
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
+            embedded_back_ref_gvar: ruby < 3.3,
         }))
     }
 }
@@ -231,6 +251,376 @@ impl Walker<'_, '_> {
         self.value(node).unwrap_or_else(|| self.src(node).to_vec())
     }
 
+    /// The value of the first line of a literal's content `begin..end` (the
+    /// first `str` child Parser makes of it), in a literal delimited by
+    /// `open`/`close`. Escapes are read by parsing that line alone as such a
+    /// literal; `None` when that does not parse.
+    fn first_line_value(
+        &self,
+        begin: usize,
+        end: usize,
+        open: &[u8],
+        close: &[u8],
+        forced_utf8: bool,
+    ) -> Option<Vec<u8>> {
+        let raw = &self.file.source.raw;
+        let (s, e) = *line_chunks(raw, begin, end, true).first()?;
+        let chunk = &raw[s..e];
+        let v = if chunk.contains(&b'\\') {
+            let mut lit = open.to_vec();
+            lit.extend_from_slice(chunk);
+            lit.extend_from_slice(close);
+            let parsed = ruby_prism::parse(&lit);
+            if parsed.errors().count() > 0 {
+                return None;
+            }
+            let stmts = parsed.node().as_program_node()?.statements();
+            let first = stmts.body().iter().next()?;
+            first.as_x_string_node()?.unescaped().to_vec()
+        } else {
+            chunk.to_vec()
+        };
+        Some(utf8_bytes(self.file.source, &v, forced_utf8))
+    }
+
+    /// `to_s` of an interpolated `xstr`'s first child: its first line's
+    /// `str`, an interpolated variable, or the `begin` of an interpolation.
+    /// A first line that does not parse alone is keyed by its source, and
+    /// an interpolation [`Walker::sexp`] cannot render by its Parser node
+    /// equality serialization (`ParserEq`), each after a NUL no rendered
+    /// key holds.
+    fn interpolated_xstr_first_child(
+        &self,
+        n: &ruby_prism::InterpolatedXStringNode<'_>,
+    ) -> Option<Vec<u8>> {
+        let part = n.parts().iter().next()?;
+        let fallback = |b: usize, e: usize| {
+            let mut k = b"\0".to_vec();
+            k.extend_from_slice(&self.file.source.raw[b..e]);
+            Some(k)
+        };
+        if let Some(s) = part.as_string_node() {
+            let l = s.location();
+            let (b, e) = (l.start() as usize, l.end() as usize);
+            let Some(line) = self.first_line_value(
+                b,
+                e,
+                n.opening_loc().as_slice(),
+                n.closing_loc().as_slice(),
+                s.is_forced_utf8_encoding(),
+            ) else {
+                let (cb, ce) = *line_chunks(&self.file.source.raw, b, e, true).first()?;
+                return fallback(cb, ce);
+            };
+            return Some(format!("(str {})", ruby_inspect(&line)).into_bytes());
+        }
+        let enc = self.file.source.encoding();
+        let eq = ParserEq {
+            src: &self.file.source.raw,
+            file_path: Some(self.path),
+            fold_signed_numeric: self.fold_signed,
+            stale_heredoc_hash: false,
+            transcoded: !enc.is_binary() && enc.name != "UTF-8",
+        };
+        if let Some(v) = part.as_embedded_variable_node() {
+            let var = v.variable();
+            if self.cfg.embedded_back_ref_gvar
+                && let Some(b) = var.as_back_reference_read_node()
+            {
+                let s = std::str::from_utf8(b.name().as_slice()).ok()?;
+                return Some(format!("(gvar :{s})").into_bytes());
+            }
+            return Some(match self.sexp(&var, 0) {
+                Some(r) => r.into_bytes(),
+                None => [&b"\0"[..], &eq.sexp(&var)].concat(),
+            });
+        }
+        let e = part.as_embedded_statements_node()?;
+        let body = e.statements().map(|s| s.body());
+        if let Some(r) = self.begin_sexp(body, 0) {
+            return Some(r.into_bytes());
+        }
+        let mut k = b"\0(begin".to_vec();
+        for st in e.statements().iter().flat_map(|s| s.body().iter()) {
+            k.push(b' ');
+            k.extend_from_slice(&eq.sexp(&st));
+        }
+        k.push(b')');
+        Some(k)
+    }
+
+    /// Whether literal content `begin..end` is one Parser string token.
+    fn one_line(&self, begin: usize, end: usize, interpolating: bool) -> bool {
+        line_chunks(&self.file.source.raw, begin, end, interpolating).len() == 1
+    }
+
+    /// Parser's `(begin ...)` of statements, at `indent`.
+    fn begin_sexp(&self, body: Option<ruby_prism::NodeList<'_>>, indent: usize) -> Option<String> {
+        let mut out = format!("{}(begin", "  ".repeat(indent));
+        for st in body.iter().flat_map(|b| b.iter()) {
+            out.push('\n');
+            out.push_str(&self.sexp(&st, indent + 1)?);
+        }
+        out.push(')');
+        Some(out)
+    }
+
+    /// A body as Parser makes it: `nil` when empty, the node alone, or a
+    /// `begin` of several (`Err` for the atom `nil`).
+    fn body_sexp(&self, body: Option<Node<'_>>, indent: usize) -> Option<Result<String, ()>> {
+        let Some(body) = body else {
+            return Some(Err(()));
+        };
+        let Some(stmts) = body.as_statements_node() else {
+            return self.sexp(&body, indent).map(Ok);
+        };
+        let list = stmts.body();
+        match list.iter().count() {
+            0 => Some(Err(())),
+            1 => self.sexp(&list.iter().next()?, indent).map(Ok),
+            _ => self.begin_sexp(Some(list), indent).map(Ok),
+        }
+    }
+
+    /// Parser's `to_s` (`to_sexp(indent)`) of a node, for variables,
+    /// constants, sends without block arguments or splats, blocks without
+    /// parameters, `if`, `and`/`or`, parentheses, keyword literals,
+    /// integers, floats, single-line strings, interpolated strings, symbols,
+    /// arrays and braced hashes; `None` for anything else.
+    fn sexp(&self, node: &Node<'_>, indent: usize) -> Option<String> {
+        let ind = "  ".repeat(indent);
+        let atom = |ty: &str, a: String| Some(format!("{ind}({ty} {a})"));
+        let leaf = |ty: &str| Some(format!("{ind}({ty})"));
+        let with = |ty: &str, items: Vec<Option<Result<String, String>>>| {
+            let mut out = format!("{ind}({ty}");
+            for it in items {
+                match it? {
+                    Ok(child) => {
+                        out.push('\n');
+                        out.push_str(&child);
+                    }
+                    Err(a) => {
+                        out.push(' ');
+                        out.push_str(&a);
+                    }
+                }
+            }
+            out.push(')');
+            Some(out)
+        };
+        let child = |n: &Node<'_>| Some(Ok(self.sexp(n, indent + 1)?));
+        let nil_or = |r: Option<Result<String, ()>>| Some(r?.map_err(|()| "nil".to_string()));
+        if let Some(n) = node.as_local_variable_read_node() {
+            let name = n.name().as_slice();
+            if name.first() == Some(&b'_') && name.get(1).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            return atom("lvar", sym_inspect(name)?);
+        }
+        if let Some(n) = node.as_instance_variable_read_node() {
+            return atom("ivar", sym_inspect(n.name().as_slice())?);
+        }
+        if let Some(n) = node.as_class_variable_read_node() {
+            return atom("cvar", sym_inspect(n.name().as_slice())?);
+        }
+        if let Some(n) = node.as_global_variable_read_node() {
+            return atom("gvar", sym_inspect(n.name().as_slice())?);
+        }
+        if let Some(n) = node.as_back_reference_read_node() {
+            let s = std::str::from_utf8(n.name().as_slice()).ok()?;
+            return atom("back-ref", format!(":{s}"));
+        }
+        if let Some(n) = node.as_numbered_reference_read_node() {
+            return atom("nth-ref", n.number().to_string());
+        }
+        if let Some(n) = node.as_constant_read_node() {
+            return with(
+                "const",
+                vec![
+                    Some(Err("nil".into())),
+                    Some(Err(sym_inspect(n.name().as_slice())?)),
+                ],
+            );
+        }
+        if let Some(n) = node.as_constant_path_node() {
+            let scope = match n.parent() {
+                Some(p) => child(&p),
+                None => Some(Ok(format!("{}  (cbase)", ind))),
+            };
+            let name = sym_inspect(n.name()?.as_slice())?;
+            return with("const", vec![scope, Some(Err(name))]);
+        }
+        if let Some(c) = node.as_call_node() {
+            let name = c.name().as_slice();
+            if self.fold_signed
+                && let Some(num) = signed_numeric(&c)
+            {
+                let (ty, v) = numeric_sexp(&num, name == b"-@")?;
+                return atom(ty, v);
+            }
+            let mut items = vec![match c.receiver() {
+                Some(r) => child(&r),
+                None => Some(Err("nil".into())),
+            }];
+            items.push(Some(Err(sym_inspect(name)?)));
+            for a in c.arguments().iter().flat_map(|a| a.arguments().iter()) {
+                if a.as_splat_node().is_some() || a.as_forwarding_arguments_node().is_some() {
+                    return None;
+                }
+                items.push(child(&a));
+            }
+            let ty = if c.is_safe_navigation() {
+                "csend"
+            } else {
+                "send"
+            };
+            let Some(block) = c.block() else {
+                return with(ty, items);
+            };
+            let b = block.as_block_node()?;
+            if b.parameters().is_some() {
+                return None;
+            }
+            let send = with(ty, items)?;
+            let send = format!("  {}", send.replace('\n', "\n  "));
+            let body = self.body_sexp(b.body(), indent + 1);
+            return with(
+                "block",
+                vec![
+                    Some(Ok(send)),
+                    Some(Ok(format!("{ind}  (args)"))),
+                    nil_or(body),
+                ],
+            );
+        }
+        if let Some(n) = node.as_if_node() {
+            if n.if_keyword_loc().is_none() && !n.location().as_slice().contains(&b'?') {
+                return None;
+            }
+            let then = self.body_sexp(n.statements().map(|s| s.as_node()), indent + 1);
+            let els = match n.subsequent() {
+                None => Some(Err(())),
+                Some(s) => match s.as_else_node() {
+                    Some(e) => self.body_sexp(e.statements().map(|s| s.as_node()), indent + 1),
+                    None => self.sexp(&s, indent + 1).map(Ok),
+                },
+            };
+            return with("if", vec![child(&n.predicate()), nil_or(then), nil_or(els)]);
+        }
+        if let Some(n) = node.as_unless_node() {
+            let then = self.body_sexp(n.statements().map(|s| s.as_node()), indent + 1);
+            let els = match n.else_clause() {
+                None => Some(Err(())),
+                Some(e) => self.body_sexp(e.statements().map(|s| s.as_node()), indent + 1),
+            };
+            return with("if", vec![child(&n.predicate()), nil_or(els), nil_or(then)]);
+        }
+        if let Some(n) = node.as_and_node() {
+            return with("and", vec![child(&n.left()), child(&n.right())]);
+        }
+        if let Some(n) = node.as_or_node() {
+            return with("or", vec![child(&n.left()), child(&n.right())]);
+        }
+        if let Some(n) = node.as_parentheses_node() {
+            let body = match n.body() {
+                None => None,
+                Some(b) => match b.as_statements_node() {
+                    Some(s) => Some(s.body()),
+                    None => return with("begin", vec![child(&b)]),
+                },
+            };
+            return self.begin_sexp(body, indent);
+        }
+        if node.as_self_node().is_some() {
+            return leaf("self");
+        }
+        if node.as_nil_node().is_some() {
+            return leaf("nil");
+        }
+        if node.as_true_node().is_some() {
+            return leaf("true");
+        }
+        if node.as_false_node().is_some() {
+            return leaf("false");
+        }
+        if let Some((ty, v)) = numeric_sexp(node, false) {
+            return atom(ty, v);
+        }
+        if node.as_source_file_node().is_some() {
+            return atom("str", str_inspect(self.path)?);
+        }
+        if let Some(n) = node.as_string_node() {
+            // Parser's `str` holds one source line (a heredoc's body);
+            // more make a `dstr`.
+            let c = n.content_loc();
+            let interp = interpolating(n.opening_loc().map(|o| o.as_slice()));
+            if !self.one_line(c.start() as usize, c.end() as usize, interp) {
+                return None;
+            }
+            let v = utf8_bytes(self.file.source, n.unescaped(), n.is_forced_utf8_encoding());
+            return atom("str", str_inspect(&v)?);
+        }
+        if let Some(n) = node.as_symbol_node() {
+            return atom("sym", sym_inspect(n.unescaped())?);
+        }
+        if let Some(n) = node.as_interpolated_string_node() {
+            // An adjacent literal (`"a" "b#{c}"`) has no opening; a string
+            // part spanning lines is several `str`s.
+            if n.opening_loc().is_none()
+                || n.parts().iter().any(|p| {
+                    p.as_string_node().is_some_and(|s| {
+                        let l = s.location();
+                        s.opening_loc().is_some()
+                            || !self.one_line(l.start() as usize, l.end() as usize, true)
+                    })
+                })
+            {
+                return None;
+            }
+            let mut items = vec![];
+            for p in n.parts().iter() {
+                items.push(if let Some(e) = p.as_embedded_statements_node() {
+                    self.begin_sexp(e.statements().map(|s| s.body()), indent + 1)
+                        .map(Ok)
+                } else if let Some(v) = p.as_embedded_variable_node() {
+                    child(&v.variable())
+                } else {
+                    child(&p)
+                });
+            }
+            return with("dstr", items);
+        }
+        if let Some(n) = node.as_array_node() {
+            let mut items = vec![];
+            for e in n.elements().iter() {
+                if e.as_splat_node().is_some() {
+                    return None;
+                }
+                items.push(child(&e));
+            }
+            return with("array", items);
+        }
+        let hash_elements = match node.as_hash_node() {
+            Some(h) => Some(h.elements()),
+            None => node.as_keyword_hash_node().map(|h| h.elements()),
+        };
+        if let Some(elements) = hash_elements {
+            let mut items = vec![];
+            for e in elements.iter() {
+                let a = e.as_assoc_node()?;
+                if a.value().as_implicit_node().is_some() {
+                    return None;
+                }
+                items.push(child(&e));
+            }
+            return with("hash", items);
+        }
+        if let Some(a) = node.as_assoc_node() {
+            return with("pair", vec![child(&a.key()), child(&a.value())]);
+        }
+        None
+    }
+
     /// `node.value.to_s` for nodes that respond to `value`.
     fn value(&self, node: &Node<'_>) -> Option<Vec<u8>> {
         // Values as Parser's UTF-8 buffer holds them.
@@ -270,7 +660,19 @@ impl Walker<'_, '_> {
             if single_line {
                 return Some(format!("(str {})", ruby_inspect(v)).into_bytes());
             }
-            return None;
+            let c = n.content_loc();
+            let (open, close) = (n.opening_loc(), n.closing_loc());
+            let line = self.first_line_value(
+                c.start() as usize,
+                c.end() as usize,
+                open.as_slice(),
+                close.as_slice(),
+                n.is_forced_utf8_encoding(),
+            )?;
+            return Some(format!("(str {})", ruby_inspect(&line)).into_bytes());
+        }
+        if let Some(n) = node.as_interpolated_x_string_node() {
+            return self.interpolated_xstr_first_child(&n);
         }
         if node.as_source_file_node().is_some() {
             return Some(self.path.to_vec());
@@ -324,6 +726,32 @@ fn numeric(node: &Node<'_>, neg: bool) -> Option<String> {
         return Some(format!("0{sign}{abs}{star}i"));
     }
     None
+}
+
+/// Whether a string literal with this opening interpolates (reads
+/// escapes such as a line continuation).
+fn interpolating(opening: Option<&[u8]>) -> bool {
+    let Some(o) = opening else {
+        return true;
+    };
+    let o = o.strip_prefix(b"<<").map_or(o, |h| {
+        h.strip_prefix(b"~").or(h.strip_prefix(b"-")).unwrap_or(h)
+    });
+    !(o.starts_with(b"'") || o.starts_with(b"%q") || o.starts_with(b"%w"))
+}
+
+/// A numeric literal's Parser type and `inspect`ed value, negated if `neg`.
+fn numeric_sexp(node: &Node<'_>, neg: bool) -> Option<(&'static str, String)> {
+    let v = numeric(node, neg)?;
+    Some(if node.as_integer_node().is_some() {
+        ("int", v)
+    } else if node.as_float_node().is_some() {
+        ("float", v)
+    } else if node.as_rational_node().is_some() {
+        ("rational", format!("({v})"))
+    } else {
+        ("complex", format!("({v})"))
+    })
 }
 
 /// `Integer#to_s` of Prism's integer, negated if `negate`.
@@ -395,6 +823,45 @@ fn float_to_s(f: f64) -> String {
         let xs = if x < 0 { '-' } else { '+' };
         format!("{sign}{a}.{b}e{xs}{:02}", x.abs())
     }
+}
+
+/// `Symbol#inspect` of an identifier-like name (with an `@`, `@@` or `$`
+/// sigil, or a `?`, `!` or `=` suffix) or an operator method name; `None`
+/// for names Ruby would quote.
+fn sym_inspect(b: &[u8]) -> Option<String> {
+    const OPS: [&str; 30] = [
+        "+", "-", "*", "/", "%", "**", "==", "!=", "===", "=~", "!~", "<", "<=", ">", ">=", "<=>",
+        "<<", ">>", "&", "|", "^", "~", "!", "[]", "[]=", "+@", "-@", "`", "call", "=",
+    ];
+    let s = std::str::from_utf8(b).ok()?;
+    if OPS.contains(&s) && s != "=" {
+        return Some(format!(":{s}"));
+    }
+    let (sigil, rest) = if let Some(r) = s.strip_prefix("@@") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix(['@', '$']) {
+        (true, r)
+    } else {
+        (false, s)
+    };
+    let ident = if sigil {
+        rest
+    } else {
+        rest.strip_suffix(['?', '!', '=']).unwrap_or(rest)
+    };
+    let simple = !ident.is_empty()
+        && !ident.starts_with(|c: char| c.is_ascii_digit())
+        && ident.chars().all(|c| c == '_' || c.is_alphanumeric());
+    simple.then(|| format!(":{s}"))
+}
+
+/// `String#inspect` of a value whose characters [`ruby_inspect`] renders
+/// as Ruby does (valid UTF-8, non-ASCII only if alphanumeric).
+fn str_inspect(v: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(v).ok()?;
+    s.chars()
+        .all(|c| c.is_ascii() || c.is_alphanumeric())
+        .then(|| ruby_inspect(v))
 }
 
 /// `String#inspect` of a UTF-8 string (printable characters as they are).
