@@ -13,8 +13,14 @@
 //! In Prism terms a Parser `begin` with several children, a lone statement
 //! and a parenthesized expression all come down to "the last statement",
 //! and an implicit or explicit `BeginNode` carries the `rescue`/`ensure`
-//! structure. `return *` (Parser's `forwarded_restarg`) is not a
-//! `splat_argument?`.
+//! structure; a `RescueModifierNode` is Parser's `rescue` with one
+//! `resbody` and no `else`, so both its sides are tail positions.
+//! `return *` (Parser's `forwarded_restarg`) is not a `splat_argument?`.
+//!
+//! Upstream quirks kept: `WrappedArguments#arguments` looks only inside a
+//! leading parenthesized child, so `return (a), *b` is not a
+//! `splat_argument?` and `return()` corrects to `nil`; the splat correction
+//! only strips the `*` of the first argument.
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -29,9 +35,12 @@ const MSG_MULTI: &str = "Redundant `return` detected. To return multiple values,
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantReturn),
-    notes: "zero diffs: spec corpus (both AllowMultipleReturnValues) and real-world corpus",
+    notes: "0 diffs: spec corpus, 5 repos (own + default config), \
+            AllowMultipleReturnValues: true (Ruby 2.7 and 3.4), rescue-modifier/splat/parens \
+            edge fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), \
+            difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec suite",
 };
 
 pub struct RedundantReturn;
@@ -55,6 +64,10 @@ impl super::NativeCop for RedundantReturn {
             .get("AllowMultipleReturnValues")
             .is_some_and(|v| v.truthy());
         Ok(Box::new(Configured { allow_multiple }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 
@@ -99,6 +112,10 @@ impl Checker<'_> {
             self.check_body(p.body());
         } else if let Some(b) = node.as_begin_node() {
             self.check_begin(&b);
+        } else if let Some(r) = node.as_rescue_modifier_node() {
+            // Parser's `(rescue expr (resbody nil nil rescue_expr) nil)`.
+            self.check_branch(&r.rescue_expression());
+            self.check_branch(&r.expression());
         } else if let Some(r) = node.as_return_node() {
             self.check_return(&r);
         } else if let Some(i) = node.as_if_node() {
@@ -349,6 +366,14 @@ mod tests {
             0
         );
         assert_eq!(corrected("def x; begin; return 1; end; end").len(), 1);
+        assert_eq!(
+            corrected("def x; foo rescue return 1; end"),
+            vec!["def x; foo rescue 1; end"]
+        );
+        assert_eq!(
+            corrected("def x; return 1 rescue nil; end"),
+            vec!["def x; 1 rescue nil; end"]
+        );
         assert_eq!(
             corrected("def x; case a; when 1 then return 1; else return 2; end; end").len(),
             2

@@ -81,6 +81,10 @@ impl super::NativeCop for MultilineIfModifier {
         };
         Ok(Box::new(Settings { width }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Settings {

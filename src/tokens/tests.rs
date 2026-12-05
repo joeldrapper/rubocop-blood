@@ -159,3 +159,132 @@ fn whitequark_end_marker_before_cr_is_an_identifier() {
     // Prism reads the data marker, as upstream's Prism lexer does.
     assert_eq!(kinds(src).len(), 4);
 }
+
+#[test]
+fn whitequark_indented_end_marker_ends_the_file() {
+    let wq = |src: &str| -> Vec<&'static str> {
+        let f = file(src);
+        let parse = ruby_prism::parse(src.as_bytes());
+        Tokens::whitequark(&f, &parse.node())
+            .as_slice()
+            .iter()
+            .map(|t| t.kind.name())
+            .collect()
+    };
+    assert_eq!(wq("x\n  __END__\nfoo\n"), ["tIDENTIFIER", "tNL"]);
+    assert_eq!(wq("# c\n\t__END__"), ["tCOMMENT"]);
+    assert_eq!(wq("  __END__\r\nfoo\n"), Vec::<&str>::new());
+    assert_eq!(wq("\u{feff}__END__\nx\n"), Vec::<&str>::new());
+    assert_eq!(
+        wq("x\n \x0c\x0b\r\t__END__\ndata\n"),
+        ["tIDENTIFIER", "tNL"]
+    );
+    // Not at a line start for Parser, or not alone on its line.
+    assert_eq!(wq("[\n  __END__\n]\n").len(), 5);
+    assert_eq!(wq("x\n  __END__ \nfoo\n").len(), 6);
+    // Prism-based tokens read an identifier.
+    assert_eq!(kinds("x\n  __END__\nfoo\n").len(), 6);
+}
+
+fn whitequark_dump(src: &str) -> Vec<(String, usize, usize, String)> {
+    let f = file(src);
+    let parse = ruby_prism::parse(src.as_bytes());
+    let t = Tokens::whitequark(&f, &parse.node());
+    t.as_slice()
+        .iter()
+        .map(|k| {
+            (
+                k.kind.name().to_string(),
+                k.begin,
+                k.end,
+                t.text_str(k).into_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn whitequark_comment_keeps_cr_before_crlf() {
+    // Raw `\r\r\n` is `\r\n` in the buffer source: Parser's comment keeps
+    // the CR, Prism's lexer (via `PrismLexer`) chomps it.
+    let src = "a = 1 # x\r\r\nb\n";
+    let wq = whitequark_dump(src);
+    assert_eq!(wq[3], ("tCOMMENT".into(), 6, 10, "# x\r".into()));
+    assert_eq!(wq[4], ("tNL".into(), 10, 12, "".into()));
+    assert_eq!(dump(src)[3], ("tCOMMENT".into(), 6, 9, "# x".into()));
+    // A lone CR at the end of the file too.
+    assert_eq!(
+        whitequark_dump("# x\r"),
+        [("tCOMMENT".into(), 0, 4, "# x\r".into())]
+    );
+    assert_eq!(dump("# x\r"), [("tCOMMENT".into(), 0, 3, "# x".into())]);
+}
+
+#[test]
+fn whitequark_embdoc_at_end_of_file() {
+    // Without a final newline, Parser's range ends two characters past the
+    // end of the buffer.
+    let wq = whitequark_dump("x\n=begin\nfoo\n=end");
+    assert_eq!(
+        wq[2],
+        ("tCOMMENT".into(), 2, 19, "=begin\nfoo\n=end".into())
+    );
+    assert_eq!(dump("x\n=begin\nfoo\n=end")[2].2, 17);
+    // CRLF: raw offsets, still two past the end.
+    let wq = whitequark_dump("x\r\n=begin\r\nfoo\r\n=end");
+    assert_eq!(
+        wq[2],
+        ("tCOMMENT".into(), 3, 22, "=begin\nfoo\n=end".into())
+    );
+    // With a final newline the range is the comment's.
+    let wq = whitequark_dump("x\n=begin\nfoo\n=end\n");
+    assert_eq!(
+        wq[2],
+        ("tCOMMENT".into(), 2, 18, "=begin\nfoo\n=end\n".into())
+    );
+    let wq = whitequark_dump("x\r\n=begin\r\nfoo\r\n=end\r\n");
+    assert_eq!(wq[2].1..wq[2].2, 3..22);
+}
+
+#[test]
+fn whitequark_newline_before_comment_at_end_of_file() {
+    let kinds = |src: &str| -> Vec<(String, usize)> {
+        whitequark_dump(src)
+            .into_iter()
+            .map(|(k, b, _, _)| (k, b))
+            .collect()
+    };
+    let t = |k: &str, b: usize| (k.to_string(), b);
+    // Parser's lookahead past comment lines needs a newline after each one:
+    // the deferred newline comes out before a comment that ends the file.
+    assert_eq!(
+        kinds("a\n# y"),
+        [t("tIDENTIFIER", 0), t("tNL", 1), t("tCOMMENT", 2)]
+    );
+    assert_eq!(
+        kinds("a\n# y\n  # z"),
+        [
+            t("tIDENTIFIER", 0),
+            t("tCOMMENT", 2),
+            t("tNL", 1),
+            t("tCOMMENT", 8)
+        ]
+    );
+    // ... and before an `=begin` comment.
+    assert_eq!(
+        kinds("a\n# y\n=begin\n=end\n"),
+        [
+            t("tIDENTIFIER", 0),
+            t("tCOMMENT", 2),
+            t("tNL", 1),
+            t("tCOMMENT", 6)
+        ]
+    );
+    // With a final newline it is deferred past the run.
+    assert_eq!(
+        kinds("a\n# y\n"),
+        [t("tIDENTIFIER", 0), t("tCOMMENT", 2), t("tNL", 1)]
+    );
+    // Prism-based tokens defer it past the run either way.
+    assert_eq!(dump("a\n# y")[1].0, "tCOMMENT");
+}

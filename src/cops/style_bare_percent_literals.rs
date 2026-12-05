@@ -53,6 +53,10 @@ impl super::NativeCop for BarePercentLiterals {
         };
         Ok(Box::new(Configured { style }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

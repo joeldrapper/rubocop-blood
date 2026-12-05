@@ -72,6 +72,10 @@ impl super::NativeCop for PercentQLiterals {
             ruby27: config.target_ruby_version() >= 2.7,
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 /// The resolved configuration.
