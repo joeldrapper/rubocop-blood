@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 30 | 0 | 187 | 177 | 394 |
-| pending | 32 | 0 | 65 | 66 | 163 |
+| true | 29 | 0 | 187 | 178 | 394 |
+| pending | 30 | 0 | 65 | 68 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
 ## All cops
@@ -343,7 +343,7 @@ Default-enabled first, then by cost.
 | Style/UnpackFirst | true | safe | 138 | 0.03% | verified | 0 diffs on the spec corpus, 10 real-world trees (own and default config), TargetRubyVersion 2.3 and adversarial inputs (block-pass, op-assign lhs, CRLF, literal blocks); autocorrect -a/-A 0 diffs |
 | Style/MinMax | true | safe | 135 | 0.03% | ported | 0 diffs on the spec corpus and the corpus, autocorrect included; quirk reproduced: a `rescue a.min, a.max` exception list (a Parser `array`) is an offense |
 | Lint/DuplicateElsifCondition | true |  | 134 | 0.02% | verified | structural `==` via a fingerprint of the Prism condition in Parser's shape |
-| Layout/SpaceAroundEqualsInParameterDefault | true | safe | 130 | 0.02% | bridge |  |
+| Layout/SpaceAroundEqualsInParameterDefault | true | safe | 130 | 0.02% | verified | Token-based (`tokens_within` the `optarg`); native autocorrect. Verified: spec corpus, 5 repos src+default, EnforcedStyle space/no_space, edge files. |
 | Lint/ConstantDefinitionInBlock | true |  | 128 | 0.02% | ported |  |
 | Style/AccessModifierDeclarations | true | unsafe | 128 | 0.02% | ported | 0 diffs incl. autocorrect: spec corpus, real-world runs; Parser comment association reproduced for statements only |
 | Lint/BigDecimalNew | true | safe | 127 | 0.02% | verified |  |
@@ -705,8 +705,11 @@ Default-enabled first, then by cost.
 | Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
 | Lint/RefinementImportMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.0/3.1/3.3 on 2 repos, edge files at 3.0-3.4 (it/numblock, CRLF, BOM, heredoc, rescue/ensure bodies); autocorrect a/A 0 diffs |
-| Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | bridge |  |
-| Lint/RequireRelativeSelfPath | pending | safe | 0 | 0.00% | bridge |  |
+| Lint/RequireRangeParentheses | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.2/3.4 and 
+            disabled variants, edge files (CRLF, BOM, tabs, heredoc, multibyte, 
+            __END__, flip-flop conditions, begin/kwbegin parents, defined?, pins); 
+            no upstream autocorrect (difftest a/A 0 diffs) |
+| Lint/RequireRelativeSelfPath | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (default config, AutoCorrect/Severity overrides), edge cases (incl. re-encoded sources mixing non-ASCII characters and escapes, under UTF-8 and C locales); native autocorrect (difftest -a/-A 0 diffs) |
 | Lint/SharedMutableDefault | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus (8), 5 repos own + default config (4+4), edge-case probe (31); no config options, no autocorrect |
 | Lint/SuperArgumentMismatch | pending |  | 0 | 0.00% | verified | native no-op: upstream returns unless `project_index`, which needs rubydex (no 
             native index); 0 diffs: spec corpus, 5 repos (own and default config), 
