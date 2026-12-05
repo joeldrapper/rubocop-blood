@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 64 | 0 | 192 | 138 | 394 |
-| pending | 117 | 0 | 29 | 17 | 163 |
+| true | 64 | 0 | 189 | 141 | 394 |
+| pending | 117 | 0 | 28 | 18 | 163 |
 | false | 30 | 0 | 14 | 12 | 56 |
 
 ## All cops
@@ -505,8 +505,8 @@ Default-enabled first, then by cost.
 | Style/CommandLiteral | true | safe | 3 | 0.00% | bridge |  |
 | Style/FloatDivision | true | unsafe | 3 | 0.00% | ported | zero diffs: spec corpus (all four styles) and real-world corpus; 
             `a./()` raises NoMethodError as upstream does |
-| Security/Open | true |  | 3 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (string shapes, childless-dstr NoMethodError) |
-| Bundler/DuplicatedGem | true |  | 2 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (conditionals, multi-line ranges, CRLF); Parser equality via util::ParserEq |
+| Security/Open | true |  | 3 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; no config options, no autocorrect; fixtures for str/dstr/xstr/%-literals/heredocs (squiggly, dedent, `\`-continuation, empty), `+` receivers, adjacent literals, escapes (\x7C, \174, \u), __FILE__, block-pass, csend, ::URI/Foo::URI, numblock/itblock at Ruby 2.6/3.4, CRLF, directives, Enabled false/Exclude, ISO-8859-1/Shift_JIS/Windows-1252 literals with non-ASCII bytes and escapes, childless-dstr NoMethodError |
+| Bundler/DuplicatedGem | true |  | 2 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM, ISO-8859-1 magic encoding; no autocorrect upstream |
 | Style/WhileUntilDo | true | safe | 2 | 0.00% | bridge |  |
 | Style/SingleArgumentDig | true | unsafe | 2 | 0.00% | ported | 0 diffs: spec corpus, real repos (own and default config), `Style/DigChain` false/true, `NewCops: enable`, `Style` department disabled; autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus (cargo test/clippy not yet run). Reproduces upstream's correction of a call with a literal block (`x.dig(k) { }` to `x[k] { }`) |
 | Gemspec/RequiredRubyVersion | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
@@ -517,7 +517,7 @@ Default-enabled first, then by cost.
             `IndentationWidth`/`Layout/IndentationWidth: Width` variants; 
             difftest -a/-A (repos) and -A (specs). A non-integer or negative 
             width goes to the bridge. |
-| Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (cbase/scoped constants, casgn targets, files without a gemspec block); `gem_specification` without a block is always truthy upstream |
+| Gemspec/RubyVersionGlobalsUsage | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures (rubocop 1.92.3 emacs/copdiff) for RUBY_VERSION/::RUBY_VERSION/Ruby::VERSION/::Ruby::VERSION, scoped non-matches (Foo::, foo::, Foo::Ruby::), nested Ruby::VERSION::X, dstr/heredoc/xstr/%W/regexp/dsym interpolation, class/module/def-self/class << names, casgn targets (=, ||=, +=, &&=, masgn, rescue =>, for), rescue lists, patterns, defined?, csend args, _1/it blocks at TargetRubyVersion 2.6/3.4, disable directive, ISO-8859-1 magic encoding, CRLF + invalid UTF-8, Gemfile/.rb excluded, Include override, Severity override, Enabled false; not correctable; `gem_specification` without a block is always truthy upstream |
 | Lint/RandOne | true |  | 1 | 0.00% | bridge |  |
 | Style/Attr | true | safe | 1 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             edge cases at Ruby 2.7 and 3.4 (numblock/itblock), autocorrect -a/-A 
@@ -542,7 +542,7 @@ Default-enabled first, then by cost.
 | Style/EndBlock | true | safe | 0 | 0.00% | bridge |  |
 | Naming/PredicateMethod | pending |  | 4 | 0.00% | bridge |  |
 | Gemspec/AddRuntimeDependency | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A (specs and corpus) |
-| Gemspec/AttributeAssignment | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (masgn/op-assign targets, `_1`/`it` per target Ruby, literal keys); exports the `GemspecHelp` mixin as `gemspec_help` |
+| Gemspec/AttributeAssignment | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 (every Parser literal? key kind incl. dstr/xstr/dsym/%w/regexp/ranges/rational/imaginary/__FILE__/__ENCODING__/spaced `- 1`, keyword-hash and &blk index args, csend, masgn/for/rescue/splat targets, op-assign reads, comparison methods, disable directives, heredoc key/value, `_1`/`it` blocks and a local named `it`, first-gemspec-block variable only, non-matching block params, `|s,|`), custom Include, CRLF, magic-encoding and invalid UTF-8 (emacs output incl. errors), blank file; no autocorrect upstream; exports the `GemspecHelp` mixin as `gemspec_help` |
 | Gemspec/DeprecatedAttributeAssignment | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives |
 | Gemspec/DevelopmentDependencies | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures for all styles and AllowedGems shapes |
 | Gemspec/RequireMFA | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives |
