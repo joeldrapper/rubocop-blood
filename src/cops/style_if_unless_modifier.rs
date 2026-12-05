@@ -65,7 +65,8 @@ pub const COP: super::Cop = super::Cop {
             Review fixes: regexp comments ((?#..), x-mode #) don't make a pattern fixed-UTF-8; \
             each high byte has its own stand-in (U+40000 + byte, unassigned) in no character \
             class, as in Ruby's binary match. \
-            A pattern the shared regex compiler rejects (`\\u{41 e9}`) bridges.",
+            A pattern the shared regex compiler rejects (`\\u{41 e9}`), or a regexp with the \
+            `/n` flag (ASCII-8BIT, bytewise), bridges.",
 };
 
 pub struct IfUnlessModifier;
@@ -142,13 +143,27 @@ impl super::NativeCop for IfUnlessModifier {
                         Value::Str(s) => {
                             (crate::config::regex::compile(s, 0), fixed_utf8(s, false))
                         }
-                        Value::Regexp(r) => (
-                            crate::config::regex::compile(&r.source, r.options),
-                            fixed_utf8(
-                                &r.source,
-                                r.options & crate::config::value::Regexp::EXTENDED != 0,
-                            ),
-                        ),
+                        Value::Regexp(r) => {
+                            use crate::config::value::Regexp;
+                            // Only the `i`, `x` and `m` flags are modelled
+                            // (plus the fixed encoding the loader derives):
+                            // an `n` regexp is ASCII-8BIT and matches bytewise,
+                            // so it bridges.
+                            let modelled = Regexp::IGNORECASE
+                                | Regexp::EXTENDED
+                                | Regexp::MULTILINE
+                                | Regexp::FIXEDENCODING;
+                            if r.options & !modelled != 0 {
+                                return Err(format!(
+                                    "AllowedPatterns regexp options {} (/n) not modelled",
+                                    r.options
+                                ));
+                            }
+                            (
+                                crate::config::regex::compile(&r.source, r.options),
+                                fixed_utf8(&r.source, r.options & Regexp::EXTENDED != 0),
+                            )
+                        }
                         v => return Err(format!("AllowedPatterns entry {}", v.inspect())),
                     };
                     let re = re.map_err(|e| format!("AllowedPatterns: {e}"))?;
