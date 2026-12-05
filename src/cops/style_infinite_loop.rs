@@ -53,7 +53,7 @@ const MSG: &str = "Use `Kernel#loop` for infinite loops.";
 pub const COP: super::Cop = super::Cop {
     native: Some(&InfiniteLoop),
     status: super::Status::Verified,
-    notes: "Joins the shared VariableForce (after_leaving_scope), stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left). 0 diffs: spec corpus, real-world corpus (src + default, and with the cop's IndentationWidth), 66 gem/stdlib files with infinite loops at Ruby 2.7 and 3.4, adversarial files (scopes, branches, nested loops/blocks/defs, binding, zsuper, op-assign, masgn, rescue, for, named captures, pattern matching, numbered/it blocks, spaced signed numerics, CRLF, Shift_JIS) at 2.7 and 3.4; -a/-A difftests, -A with Layout/IndentationWidth 4 and IndentationWidth 3, -a with SafeAutoCorrect",
+    notes: "Joins the shared VariableForce (after_leaving_scope), stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left). 0 diffs: spec corpus, real-world corpus (src + default, and with the cop's IndentationWidth), 66 gem/stdlib files with infinite loops at Ruby 2.7 and 3.4, adversarial files (scopes, branches, nested loops/blocks/defs, binding, zsuper, op-assign, masgn, rescue, for, named captures, pattern matching, numbered/it blocks, spaced signed numerics, CRLF, Shift_JIS) at 2.7 and 3.4; -a/-A difftests, -A with Layout/IndentationWidth 4 and IndentationWidth 3, -a with SafeAutoCorrect. Modifier correction in `# encoding: binary` files copies the body with buffer_bytes (raw bytes kept, as upstream); upstream's JSON formatter crashes on such non-UTF-8 replacements (#181 area)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -287,10 +287,10 @@ impl LoopFinder<'_> {
     }
 
     fn autocorrect(&self, lp: &LoopParts<'_>) -> Vec<Edit> {
-        let edit = |begin: usize, end: usize, text: String| Edit {
+        let edit = |begin: usize, end: usize, text: Vec<u8>| Edit {
             begin,
             end,
-            replacement: text.into_bytes(),
+            replacement: text,
             replacement_json: None,
         };
         let body = lp.statements.as_ref().and_then(|s| s.body().iter().next());
@@ -307,8 +307,8 @@ impl LoopFinder<'_> {
             let b = range(&b);
             let e = range(&e);
             vec![
-                edit(b.0, b.1, "loop do".into()),
-                edit(e.1, lp.node.1, String::new()),
+                edit(b.0, b.1, b"loop do".to_vec()),
+                edit(e.1, lp.node.1, Vec::new()),
             ]
         } else if lp.end_kw.is_none() {
             // Modifier form: `modifier_replacement`.
@@ -317,10 +317,14 @@ impl LoopFinder<'_> {
             };
             let src = self.source;
             let (bb, be) = range(&body.location());
-            let body_src = src.text(bb, be);
+            // `body.source` as the buffer holds it: UTF-8 (transcoded from
+            // the magic comment's encoding), raw bytes for a binary source,
+            // CRLF as LF.
+            let mut body_src = Vec::new();
+            src.buffer_bytes(bb, be, &mut body_src);
             let idx = src.line_index();
             let text = if idx.line_of(lp.node.0) == idx.line_of(lp.node.1) {
-                format!("loop {{ {body_src} }}")
+                [b"loop { ".as_slice(), &body_src, b" }"].concat()
             } else {
                 let line = src.line_text(idx.line_of(bb));
                 let leading: String = line
@@ -330,20 +334,20 @@ impl LoopFinder<'_> {
                 let indent = " ".repeat(super::util::column(src, lp.node.0) + self.cfg.width);
                 // `body.source.gsub(/^/, indent)`: before every line but an
                 // empty one after a final newline.
-                let mut indented = String::with_capacity(body_src.len() + indent.len());
+                let mut indented = Vec::with_capacity(body_src.len() + indent.len());
                 let mut at_line_start = true;
-                for c in body_src.chars() {
+                for &c in &body_src {
                     if at_line_start {
-                        indented.push_str(&indent);
+                        indented.extend_from_slice(indent.as_bytes());
                     }
                     indented.push(c);
-                    at_line_start = c == '\n';
+                    at_line_start = c == b'\n';
                 }
                 if body_src.is_empty() {
-                    indented.push_str(&indent);
+                    indented.extend_from_slice(indent.as_bytes());
                 }
                 let sep = format!("\n{leading}");
-                ["loop do", &indented, "end"].join(&sep)
+                [b"loop do".as_slice(), &indented, b"end"].join(sep.as_bytes())
             };
             vec![edit(lp.node.0, lp.node.1, text)]
         } else {
