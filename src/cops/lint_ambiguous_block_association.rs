@@ -41,9 +41,12 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/AmbiguousBlockAssociation";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AmbiguousBlockAssociation),
-    notes: "",
+    notes: "0 diffs: spec corpus, corpus (own/default config), AllowedMethods, \
+            AllowedPatterns (strings, regexps), deprecated IgnoredMethods/ExcludedMethods/\
+            IgnoredPatterns, edge cases (Ruby 2.6/2.7/3.4); autocorrect -a/-A on \
+            rails/mastodon/discourse (own/default config) and the spec corpus",
 };
 
 const BLOCK_METHODS: &[&[u8]] = &[

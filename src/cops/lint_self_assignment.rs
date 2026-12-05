@@ -56,9 +56,9 @@ pub const COP_NAME: &str = "Lint/SelfAssignment";
 const MSG: &str = "Self-assignment detected.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SelfAssignment),
-    notes: "0 diffs: spec corpus, corpus (own/default config); RBS comment association replayed over Prism",
+    notes: "0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism",
 };
 
 pub struct SelfAssignment;
