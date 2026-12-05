@@ -3,15 +3,28 @@
 //! serialize alike exactly when the Parser nodes upstream builds for them
 //! are equal.
 //!
-//! Parser shapes reproduced: a call with a literal block is a `block` (kept
-//! opaque), `&blk` is a Parser argument, parentheses are `begin`, a
+//! Parser shapes reproduced: a call with a literal block is a `block` of
+//! the call, its `args` and its body (`numblock` for `_1`), `-> {}` is a
+//! `lambda` block (no `emit_lambda`; `|a|` is `(arg :a)`, no
+//! `emit_procarg0`), `&blk` is a Parser argument, parentheses are `begin`, a
 //! string literal spanning source lines is a `dstr` of one `str` per line
 //! (a line continuation `\` inside an interpolating literal does not split),
 //! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
 //! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
 //! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
 //! them), simple variable and constant assignments are `*asgn` nodes. Node
-//! kinds without a dedicated case fall back to their source text.
+//! kinds without a dedicated case (`if`, `def`, `super`, a `rescue` block
+//! body, ...) fall back to their source text plus what the text leaves out:
+//! the line of each `__LINE__` (Parser's `int`) and each heredoc's body.
+//!
+//! Known gaps: a fallback compares by source text, so formatting
+//! differences inside it (`if a then b end` vs `b if a`) make nodes unequal
+//! that Parser finds equal, and a name read as a local in one place and as a
+//! method call in another (`a`) compares equal. An `it` block is the `block`
+//! with `(send nil :it)` that parser_whitequark (and Parser33 translation)
+//! builds; Prism's translation for Ruby 3.4+ builds an `itblock`, so there
+//! `proc { it }` also equals `proc { || it }`, which Parser does not. `_1`
+//! is a `numblock` whatever the target version.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -20,7 +33,7 @@
 //! both before and after the dedent.
 
 use super::literal_block;
-use ruby_prism::{ArgumentsNode, Node, StringNode};
+use ruby_prism::{ArgumentsNode, Node, StringNode, Visit};
 
 /// How to serialize: the source, the file path `__FILE__` stands for
 /// (`None` compares `__FILE__` by its source text) and the heredoc quirk.
@@ -148,12 +161,8 @@ impl ParserEq<'_> {
             self.numeric(node, false, out);
             return;
         } else if node.as_source_line_node().is_some() {
-            let line = 1 + self.src[..node.location().start() as usize]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
             open(out, b"int +");
-            bytes(out, line.to_string().as_bytes());
+            bytes(out, self.line(node).to_string().as_bytes());
         } else if let (Some(_), Some(path)) = (node.as_source_file_node(), self.file_path) {
             open(out, b"str");
             bytes(out, path);
@@ -224,24 +233,23 @@ impl ParserEq<'_> {
             }
             bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
         } else if let Some(n) = node.as_call_node() {
-            if literal_block(&n).is_some() {
-                open(out, b"block?");
-                bytes(out, node.location().as_slice());
-            } else {
-                open(
-                    out,
-                    if n.is_safe_navigation() {
-                        b"csend"
-                    } else {
-                        b"send"
-                    },
-                );
-                self.opt(out, n.receiver());
-                bytes(out, n.name().as_slice());
-                for a in parser_args(n.arguments(), n.block()) {
-                    self.opt(out, Some(a));
-                }
+            match literal_block(&n) {
+                Some(b) => self.block(b.parameters(), b.body(), out, |out| self.send(&n, out)),
+                None => self.send(&n, out),
             }
+            return;
+        } else if let Some(n) = node.as_lambda_node() {
+            // `-> {}` is `lambda {}` (no `emit_lambda`).
+            self.block(n.parameters(), n.body(), out, |out| {
+                out.extend_from_slice(b"(send nil");
+                bytes(out, b"lambda");
+                out.push(b')');
+            });
+            return;
+        } else if node.as_it_local_variable_read_node().is_some() {
+            // `it` in a parameterless block: a `send` (see the module doc).
+            out.extend_from_slice(b"(send nil");
+            bytes(out, b"it");
         } else if let Some(n) = node.as_block_argument_node() {
             open(out, b"block_pass");
             self.opt(out, n.expression());
@@ -307,8 +315,170 @@ impl ParserEq<'_> {
         } else {
             open(out, b"?");
             bytes(out, node.location().as_slice());
+            self.hidden(node, out);
         }
         out.push(b')');
+    }
+
+    /// The 1-based source line `node` starts on.
+    fn line(&self, node: &Node<'_>) -> usize {
+        1 + self.src[..node.location().start() as usize]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+    }
+
+    /// What a source-text fallback's text leaves out but its Parser node
+    /// holds: the line of each `__LINE__` and each heredoc's body.
+    fn hidden(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        Hidden { eq: self, out }.visit(node);
+    }
+
+    /// A call without its literal block: `send`/`csend`.
+    fn send(&self, n: &ruby_prism::CallNode<'_>, out: &mut Vec<u8>) {
+        open(
+            out,
+            if n.is_safe_navigation() {
+                b"csend"
+            } else {
+                b"send"
+            },
+        );
+        self.opt(out, n.receiver());
+        bytes(out, n.name().as_slice());
+        for a in parser_args(n.arguments(), n.block()) {
+            self.opt(out, Some(a));
+        }
+        out.push(b')');
+    }
+
+    /// A literal block on the call that `call` writes: `(block <call>
+    /// <args> <body>)`, or `(numblock <call> <max> <body>)` for `_1`.
+    fn block(
+        &self,
+        params: Option<Node<'_>>,
+        body: Option<Node<'_>>,
+        out: &mut Vec<u8>,
+        call: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let numbered = params
+            .as_ref()
+            .and_then(|p| p.as_numbered_parameters_node())
+            .map(|p| p.maximum());
+        open(
+            out,
+            if numbered.is_some() {
+                b"numblock"
+            } else {
+                b"block"
+            },
+        );
+        out.push(b' ');
+        call(out);
+        match numbered {
+            Some(max) => bytes(out, max.to_string().as_bytes()),
+            None => self.block_args(params, out),
+        }
+        match body.as_ref().map(|b| b.as_statements_node()) {
+            Some(Some(s)) => {
+                let stmts: Vec<Node<'_>> = s.body().iter().collect();
+                match stmts.len() {
+                    0 => out.extend_from_slice(b" nil"),
+                    1 => self.opt(out, stmts.into_iter().next()),
+                    _ => {
+                        out.extend_from_slice(b" (begin");
+                        for c in stmts {
+                            self.opt(out, Some(c));
+                        }
+                        out.push(b')');
+                    }
+                }
+            }
+            // `do ... rescue ... end`: a source-text fallback.
+            Some(None) => self.opt(out, body),
+            None => out.extend_from_slice(b" nil"),
+        }
+        out.push(b')');
+    }
+
+    /// A block's ` (args ...)` for `|a, b = 1, *c, d, e:, f: 2, **g, &h; i|`.
+    /// An `it` block has none (see the module doc).
+    fn block_args(&self, params: Option<Node<'_>>, out: &mut Vec<u8>) {
+        out.extend_from_slice(b" (args");
+        if let Some(bp) = params.as_ref().and_then(|p| p.as_block_parameters_node()) {
+            if let Some(p) = bp.parameters() {
+                let params = p
+                    .requireds()
+                    .iter()
+                    .chain(p.optionals().iter())
+                    .chain(p.rest())
+                    .chain(p.posts().iter())
+                    .chain(p.keywords().iter())
+                    .chain(p.keyword_rest())
+                    .chain(p.block());
+                for r in params {
+                    self.param(&r, out);
+                }
+            }
+            for l in &bp.locals() {
+                self.param(&l, out);
+            }
+        }
+        out.push(b')');
+    }
+
+    /// The Parser argument node of a block parameter, preceded by a space
+    /// (nothing for the implicit rest of `|a,|`).
+    fn param(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        let named = |out: &mut Vec<u8>, tag: &[u8], name: Option<&[u8]>| {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(tag);
+            if let Some(n) = name {
+                bytes(out, n);
+            }
+            out.push(b')');
+        };
+        let valued = |out: &mut Vec<u8>, tag: &[u8], name: &[u8], value: Node<'_>| {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(tag);
+            bytes(out, name);
+            self.opt(out, Some(value));
+            out.push(b')');
+        };
+        if let Some(n) = node.as_required_parameter_node() {
+            named(out, b"arg", Some(n.name().as_slice()));
+        } else if let Some(n) = node.as_optional_parameter_node() {
+            valued(out, b"optarg", n.name().as_slice(), n.value());
+        } else if let Some(n) = node.as_rest_parameter_node() {
+            named(out, b"restarg", n.name().map(|c| c.as_slice()));
+        } else if node.as_implicit_rest_node().is_some() {
+            // `|a,|` is `|a|`.
+        } else if let Some(n) = node.as_required_keyword_parameter_node() {
+            named(out, b"kwarg", Some(n.name().as_slice()));
+        } else if let Some(n) = node.as_optional_keyword_parameter_node() {
+            valued(out, b"kwoptarg", n.name().as_slice(), n.value());
+        } else if let Some(n) = node.as_keyword_rest_parameter_node() {
+            named(out, b"kwrestarg", n.name().map(|c| c.as_slice()));
+        } else if node.as_no_keywords_parameter_node().is_some() {
+            named(out, b"kwnilarg", None);
+        } else if let Some(n) = node.as_block_parameter_node() {
+            named(out, b"blockarg", n.name().map(|c| c.as_slice()));
+        } else if let Some(n) = node.as_block_local_variable_node() {
+            named(out, b"shadowarg", Some(n.name().as_slice()));
+        } else if let Some(n) = node.as_splat_node() {
+            // The rest of a destructuring `(a, *b)`.
+            let name = n.expression().and_then(|e| e.as_required_parameter_node());
+            named(out, b"restarg", name.as_ref().map(|e| e.name().as_slice()));
+        } else if let Some(n) = node.as_multi_target_node() {
+            out.extend_from_slice(b" (mlhs");
+            for p in n.lefts().iter().chain(n.rest()).chain(n.rights().iter()) {
+                self.param(&p, out);
+            }
+            out.push(b')');
+        } else {
+            out.push(b' ');
+            self.sx(node, out);
+        }
     }
 
     /// A numeric literal, negated if `neg`.
@@ -487,6 +657,54 @@ impl ParserEq<'_> {
     }
 }
 
+/// Collects [`ParserEq::hidden`].
+struct Hidden<'s, 'a> {
+    eq: &'s ParserEq<'a>,
+    out: &'s mut Vec<u8>,
+}
+
+impl<'pr> Visit<'pr> for Hidden<'_, '_> {
+    fn visit_source_line_node(&mut self, node: &ruby_prism::SourceLineNode<'pr>) {
+        self.out.extend_from_slice(b" (line");
+        bytes(
+            self.out,
+            self.eq.line(&node.as_node()).to_string().as_bytes(),
+        );
+        self.out.push(b')');
+    }
+
+    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+        if heredoc_kind(node.opening_loc().map(|l| l.as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        }
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        if heredoc_kind(node.opening_loc().map(|l| l.as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        } else {
+            ruby_prism::visit_interpolated_string_node(self, node);
+        }
+    }
+
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        if heredoc_kind(Some(node.opening_loc().as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        }
+    }
+
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        if heredoc_kind(Some(node.opening_loc().as_slice())).is_some() {
+            self.eq.opt(self.out, Some(node.as_node()));
+        } else {
+            ruby_prism::visit_interpolated_x_string_node(self, node);
+        }
+    }
+}
+
 /// `<<~`, `<<-` or `<<` (as `~`, `-`, `<`) for a heredoc opening.
 fn heredoc_kind(opening: Option<&[u8]>) -> Option<u8> {
     let o = opening?.strip_prefix(b"<<")?;
@@ -549,7 +767,82 @@ fn regopt(out: &mut Vec<u8>, closing: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::signed_numeric;
+    use super::{parser_sexp, signed_numeric};
+
+    /// Whether the two statements of `a`, newline, `b` serialize alike.
+    fn same(a: &str, b: &str) -> bool {
+        let src = format!("{a}\n{b}\n");
+        let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let stmts: Vec<_> = program.statements().body().iter().collect();
+        assert_eq!(stmts.len(), 2, "{src}");
+        parser_sexp(src.as_bytes(), &stmts[0]) == parser_sexp(src.as_bytes(), &stmts[1])
+    }
+
+    #[test]
+    fn compares_literal_blocks_structurally() {
+        // `==` of the two Parser nodes, from `RuboCop::AST::ProcessedSource`
+        // (alike for parser_whitequark 3.3 and parser_prism 3.3/3.4).
+        let pairs = [
+            ("proc { __LINE__ }", "proc { __LINE__ }"),
+            ("proc {1}", "proc { 1 }"),
+            ("proc { 1 }", "proc do 1 end"),
+            ("proc { |a| a }", "proc { |a,| a }"),
+            ("proc { |a| a }", "proc { |b| b }"),
+            ("proc { _1 + _2 }", "proc { _1+_2 }"),
+            ("proc { _2 }", "proc { _1 }"),
+            ("proc { it }", "proc {it}"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> x do x end", "->(x) { x }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("-> { __LINE__ }", "-> { __LINE__ }"),
+            ("a { b { __LINE__ } }", "a { b { __LINE__ } }"),
+            ("a { b { 1 } }", "a {b {1}}"),
+            ("(x ? __LINE__ : 1)", "(x ? __LINE__ : 1)"),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc{|a,b=1,*c,d:,e:2,**f,&g|}",
+            ),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc { |a, b = 1, *c, d:, e: 3, **f, &g| }",
+            ),
+            ("proc { |(a, *b), c; d| }", "proc { |( a, *b ), c;d|}"),
+            ("proc { |(a, *b), c; d| }", "proc { |(a, b), c; d| }"),
+            ("proc { |(a, *), b| }", "proc { |(a, *c), b| }"),
+            ("proc { |a, *b, c| }", "proc { |a, *b, c| nil; }"),
+            ("proc { 1; 2 }", "proc do\n  1\n  2\nend"),
+            ("proc { }", "proc { nil }"),
+            ("proc { |a| }", "proc { || }"),
+            ("proc { }", "proc { || }"),
+            ("proc { |;a| }", "proc { |a| }"),
+            ("a&.b { 1 }", "a.b { 1 }"),
+            ("proc do 1 rescue 2 end", "proc do 1 rescue 2 end"),
+            (
+                "proc do __LINE__ rescue 2 end",
+                "proc do __LINE__ rescue 2 end",
+            ),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  bar\nA"),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  foo\nA"),
+            ("proc { |a = __LINE__| }", "proc { |a = __LINE__| }"),
+            ("foo(1) { |x| x }", "foo(1) do |x| x end"),
+            ("foo(1) { |x| x }", "foo(2) { |x| x }"),
+            ("proc { |**nil| }", "proc { |**k| }"),
+            ("proc { |k:| }", "proc { |k: 1| }"),
+            ("proc { |&b| }", "proc { |b| }"),
+            ("{ a: proc { __LINE__ } }", "{ a: proc { __LINE__ } }"),
+            ("{ a: proc { 1 } }", "{a: proc {1}}"),
+            ("proc { proc { _1 } }", "proc { proc { _1 } }"),
+            ("proc { |x| proc { x } }", "proc { |x| proc { x } }"),
+        ];
+        let expected = "FTTTFTFTTTTTFFTFTFTFFFTFFTFFTFFTFTFFFFFTTT";
+        assert_eq!(pairs.len(), expected.len());
+        for ((a, b), e) in pairs.iter().zip(expected.chars()) {
+            assert_eq!(same(a, b), e == 'T', "{a:?} vs {b:?}");
+        }
+    }
 
     /// Whether the first statement of `src`, a call, folds as a signed literal.
     fn folds(src: &str) -> bool {
