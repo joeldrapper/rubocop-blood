@@ -17,7 +17,8 @@
 //!   spawn -> ready; with `:COPS`, also time to the first file's result.
 //! - `@framing`: echo large payloads, raw bytes vs JSON-escaped strings.
 //!
-//! `RUBOCOP_NATIVE_RUBY_FLAGS` adds `ruby` flags (e.g. `--yjit`);
+//! `RUBOCOP_NATIVE_RUBY` picks the `ruby` binary (`/bin/false` proves a run
+//! needs no bridge); `RUBOCOP_NATIVE_RUBY_FLAGS` adds `ruby` flags (e.g. `--yjit`);
 //! `RUBOCOP_NATIVE_SOURCE_FRAMING=json` sends sources as JSON strings.
 //!
 //! Output: RuboCop `--format json`-shaped results on stdout (inspect mode),
@@ -130,7 +131,7 @@ impl Config {
             None => {
                 let cwd = std::env::current_dir().expect("cwd");
                 let script = format!("{}/ruby/dump_config.rb", env!("CARGO_MANIFEST_DIR"));
-                let out = std::process::Command::new("ruby")
+                let out = std::process::Command::new(worker::ruby_bin())
                     .arg(&script)
                     .arg(&cwd)
                     .stderr(std::process::Stdio::inherit())
