@@ -475,16 +475,40 @@ impl<'pr> Walker<'_, '_> {
         });
     }
 
-    fn on_send(&mut self, call: &CallNode<'pr>) {
-        let inner_name: &[u8] = match call.name().as_slice() {
+    /// `on_send` for the read `send` of an attribute operator assignment.
+    fn on_write_read(
+        &mut self,
+        name: &[u8],
+        safe_nav: bool,
+        recv: Option<Node<'pr>>,
+        selector: Option<ruby_prism::Location<'pr>>,
+    ) {
+        let (Some(r), Some(sel)) = (&recv, selector) else {
+            return;
+        };
+        let range = (r.location().start() as usize, sel.end() as usize);
+        self.on_send(name, safe_nav, true, recv, range);
+    }
+
+    /// `on_send` for a Parser `send`: `name` called on `recv` (without
+    /// arguments when `no_args`), spanning `range`.
+    fn on_send(
+        &mut self,
+        name: &[u8],
+        safe_nav: bool,
+        no_args: bool,
+        recv: Option<Node<'pr>>,
+        (begin, end): (usize, usize),
+    ) {
+        let inner_name: &[u8] = match name {
             b"min" => b"max",
             b"max" => b"min",
             _ => return,
         };
-        if call.is_safe_navigation() || !parser_args(call.arguments(), call.block()).is_empty() {
+        if safe_nav || !no_args {
             return;
         }
-        let Some(recv) = call.receiver() else {
+        let Some(recv) = recv else {
             return;
         };
         let Some(arr) = recv.as_array_node() else {
@@ -508,7 +532,6 @@ impl<'pr> Walker<'_, '_> {
         if !(is_inner(&elems[0]) || is_inner(&elems[1])) {
             return;
         }
-        let (begin, end) = send_range(call);
         if self
             .offenses
             .iter()
@@ -578,8 +601,47 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
+        let no_args = parser_args(node.arguments(), node.block()).is_empty();
+        self.on_send(
+            node.name().as_slice(),
+            node.is_safe_navigation(),
+            no_args,
+            node.receiver(),
+            send_range(node),
+        );
         ruby_prism::visit_call_node(self, node);
+    }
+
+    // `recv.min ||= v` (`+=`, `&&=`): Parser's `(or_asgn (send recv :min) v)`
+    // holds the read as a `send`, from the receiver to the selector.
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+        self.on_write_read(
+            node.read_name().as_slice(),
+            node.is_safe_navigation(),
+            node.receiver(),
+            node.message_loc(),
+        );
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+        self.on_write_read(
+            node.read_name().as_slice(),
+            node.is_safe_navigation(),
+            node.receiver(),
+            node.message_loc(),
+        );
+        ruby_prism::visit_call_and_write_node(self, node);
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+        self.on_write_read(
+            node.read_name().as_slice(),
+            node.is_safe_navigation(),
+            node.receiver(),
+            node.message_loc(),
+        );
+        ruby_prism::visit_call_operator_write_node(self, node);
     }
 }
 
@@ -704,5 +766,23 @@ mod tests {
             vec!["[[x, low].max, high].min", "[low, [x, high].min].max"]
         );
         assert_eq!(o[0].1, MSG_MIN_MAX);
+    }
+
+    #[test]
+    fn min_max_read_by_operator_assignment() {
+        // Parser: `(or_asgn (send (array ...) :min) ...)`; `&.` is a csend.
+        let (o, _, _) = run(
+            "[[x, low].max, high].min ||= f\n[low, [x, high].min].max &&= f\n\
+             [[x, low].max, high].min += 1\n[[x, low].max, high]&.min ||= f\n",
+        );
+        let got: Vec<&str> = o.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "[[x, low].max, high].min",
+                "[low, [x, high].min].max",
+                "[[x, low].max, high].min"
+            ]
+        );
     }
 }

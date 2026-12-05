@@ -122,26 +122,6 @@ impl ParserEq<'_> {
         }
     }
 
-    /// A branch body: `nil` when empty, the statement when single, else a
-    /// `begin` of them.
-    fn body(&self, out: &mut Vec<u8>, stmts: Option<ruby_prism::StatementsNode<'_>>) {
-        let Some(s) = stmts.filter(|s| !s.body().is_empty()) else {
-            out.extend_from_slice(b" nil");
-            return;
-        };
-        let body = s.body();
-        if body.len() == 1 {
-            self.opt(out, body.iter().next());
-            return;
-        }
-        out.push(b' ');
-        open(out, b"begin");
-        for c in &body {
-            self.opt(out, Some(c));
-        }
-        out.push(b')');
-    }
-
     fn sx(&self, node: &Node<'_>, out: &mut Vec<u8>) {
         if let Some(n) = node.as_local_variable_read_node() {
             open(out, b"lvar");
@@ -481,25 +461,6 @@ impl ParserEq<'_> {
             open(out, b"or");
             self.opt(out, Some(n.left()));
             self.opt(out, Some(n.right()));
-        } else if let Some(n) = node.as_if_node() {
-            // `(if cond then else)`; ternaries and modifiers too. An `elsif`
-            // is the nested `if` in the else slot.
-            open(out, b"if");
-            self.opt(out, Some(n.predicate()));
-            self.body(out, n.statements());
-            match n.subsequent() {
-                Some(e) => match e.as_else_node() {
-                    Some(e) => self.body(out, e.statements()),
-                    None => self.opt(out, Some(e)),
-                },
-                None => out.extend_from_slice(b" nil"),
-            }
-        } else if let Some(n) = node.as_unless_node() {
-            // `(if cond else then)`: Parser swaps the branches.
-            open(out, b"if");
-            self.opt(out, Some(n.predicate()));
-            self.body(out, n.else_clause().and_then(|e| e.statements()));
-            self.body(out, n.statements());
         } else if let Some(n) = node.as_defined_node() {
             open(out, b"defined?");
             self.opt(out, Some(n.value()));
@@ -1020,6 +981,13 @@ mod tests {
             ),
             ("foo { _1 + _2 }", "foo {  _1 + _2 }"),
             ("foo { it }", "foo {  it  }"),
+            ("foo { _1 }", "foo { _1; }"),
+            ("foo { |a| }", "foo { |a,| }"),
+            ("foo do |x|\n  x.bar(1)\nend", "foo { |x| x.bar 1 }"),
+            ("foo { |x| [x, 1] }", "foo {|x|[x,1]}"),
+            // A heredoc body follows the block; `<<~` compares dedented.
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n    a\nT"),
+            ("foo { <<~T }\n  a\nT", "foo do <<~T end\n  a\nT"),
             ("foo { it }", "foo do it end"),
             ("a.b { |x| x }.c", "a.b do |x| x end.c"),
             ("->(x) { x }", "lambda { |x| x }"),
@@ -1064,6 +1032,18 @@ mod tests {
             ("foo { _2 }", "foo { |a, b| }"),
             ("foo { it }", "foo { |it| it }"),
             ("foo { it.a }", "foo { it.b }"),
+            ("foo { |a| }", "foo { |(a)| }"),
+            ("foo { |a,| }", "foo { |(a)| }"),
+            ("foo { |a| }", "foo { |a, b| }"),
+            ("foo { |a,| }", "foo { |a, b| }"),
+            ("foo { _1 }", "foo { |a| a }"),
+            ("foo { it }", "foo { |a| a }"),
+            ("foo { _1 }", "foo { it }"),
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n  b\nT"),
+            (
+                "foo { bar(<<~T) }\n  a\n  #{x}\nT",
+                "foo { bar(<<~T) }\n  a\n  #{y}\nT",
+            ),
             ("a&.b { }", "a.b { }"),
             ("foo { begin; a; end }", "foo { a }"),
             ("super { }", "super() { }"),
