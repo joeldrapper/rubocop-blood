@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 144 | 231 | 394 |
+| true | 19 | 0 | 143 | 232 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -74,7 +74,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideParens | true | safe | 2101 | 0.39% | ported | Token-based (`sorted_tokens`). |
 | Style/NestedParenthesizedCalls | true | safe | 2077 | 0.39% | ported | 0 diffs on the spec corpus, 9 real-world trees and adversarial inputs (AllowedMethods/IgnoredMethods, CRLF, continuations, block-pass, heredocs) |
 | Layout/MultilineOperationIndentation | true | safe | 2038 | 0.38% | verified | 0 diffs: spec corpus (g01-g10, 51 offenses), edge cases (CRLF, BOM, multibyte, tabs, heredocs, =begin, guards, numblock/itblock), all 5 default repos (1,399) and 6 option variants; -a/-A acdiff 0 diffs incl. variants |
-| Metrics/ClassLength | true |  | 2021 | 0.38% | ported | 0 diffs: spec corpus, 10 corpus variants, stress on the 5 default/ repos (Max: 0; CountComments; CountAsOne each type and all four; AllowedMethods/AllowedPatterns; Ruby 2.7 and 3.4). |
+| Metrics/ClassLength | true |  | 2021 | 0.38% | verified | 0 diffs: spec corpus 24, 5 repos own+default 3,778, 15 stress configs on default/ repos (Max 0/5/-1, CountComments, CountAsOne each/all, Ruby 2.7/3.4, parser_prism), edge files x 10 configs; negative Max goes to the bridge (empty assigned Class.new/sclass). |
 | Lint/RequireParentheses | true |  | 1893 | 0.35% | ported |  |
 | Layout/TrailingEmptyLines | true | safe | 1891 | 0.35% | verified | Works on the buffer source (CRLF as LF). Quirk kept: any `__END__` anywhere in the source (string, comment) skips the file. |
 | Style/HashEachMethods | true | unsafe | 1883 | 0.35% | verified | 0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A (repos, mini corpus, edge files); AllowedReceivers as array/[]/non-strings; Ruby 2.7/3.3/3.4, parser_whitequark and parser_prism; Safe/SafeAutoCorrect; a non-array AllowedReceivers (string, hash, nil) goes to the bridge (0 diffs) |
