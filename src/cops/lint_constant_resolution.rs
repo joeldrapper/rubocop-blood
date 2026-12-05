@@ -42,6 +42,9 @@ pub struct ConstantResolution;
 
 struct Cfg {
     only: Vec<String>,
+    /// `Only.empty?` on the original array: `Only: [1]` keeps no string
+    /// names but still matches nothing upstream.
+    only_empty: bool,
     ignore: Vec<String>,
     /// Target Ruby 2.7+: `_1` blocks are `numblock`s.
     numblock: bool,
@@ -86,6 +89,7 @@ impl super::NativeCop for ConstantResolution {
             return Err("AllCops: UseProjectIndex".into());
         }
         let only = names(cop_config.get("Only")).ok_or("Only is not an array")?;
+        let only_empty = matches!(cop_config.get("Only"), Some(Value::Array(a)) if a.is_empty());
         let ignore = names(cop_config.get("Ignore")).ok_or("Ignore is not an array")?;
         let ascii_constants = match config.parser_engine().as_str() {
             "parser_whitequark" => true,
@@ -95,6 +99,7 @@ impl super::NativeCop for ConstantResolution {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             only,
+            only_empty,
             ignore,
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
@@ -172,7 +177,7 @@ impl Walker<'_> {
 
     /// `const_name?`: `(Only.empty? || Only.include?(name)) && !Ignore.include?(name)`.
     fn const_name(&self, name: &str) -> bool {
-        (self.cfg.only.is_empty() || self.cfg.only.iter().any(|n| n == name))
+        (self.cfg.only_empty || self.cfg.only.iter().any(|n| n == name))
             && !self.cfg.ignore.iter().any(|n| n == name)
     }
 }
@@ -212,7 +217,7 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         {
             return;
         }
-        if !(self.cfg.only.is_empty() && self.cfg.ignore.is_empty())
+        if !(self.cfg.only_empty && self.cfg.ignore.is_empty())
             && !self.const_name(&self.source.text(begin, end))
         {
             return;
@@ -247,6 +252,7 @@ mod tests {
         let parse = ruby_prism::parse(src.as_bytes());
         let cfg = Cfg {
             only: only.iter().map(|s| s.to_string()).collect(),
+            only_empty: only.is_empty(),
             ignore: ignore.iter().map(|s| s.to_string()).collect(),
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
@@ -334,5 +340,22 @@ mod tests {
         assert_eq!(run(src, &["Bar"], &[], 3.4), ["Bar@4"]);
         assert_eq!(run(src, &[], &["Foo"], 3.4), ["Bar@4"]);
         assert_eq!(run(src, &["Foo"], &["Foo"], 3.4), NONE);
+    }
+
+    #[test]
+    fn only_without_string_names_matches_nothing() {
+        // `Only: [1]`: no string names survive, but `Only.empty?` is false.
+        let src = "Foo\n";
+        let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(src.as_bytes());
+        let cfg = Cfg {
+            only: vec![],
+            only_empty: false,
+            ignore: vec![],
+            numblock: true,
+            itblock: true,
+            ascii_constants: false,
+        };
+        assert!(check(&source, &parse.node(), &cfg).is_empty());
     }
 }
