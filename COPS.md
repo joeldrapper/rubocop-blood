@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 61 | 0 | 190 | 143 | 394 |
+| true | 61 | 0 | 188 | 145 | 394 |
 | pending | 114 | 0 | 29 | 20 | 163 |
-| false | 29 | 0 | 14 | 13 | 56 |
+| false | 29 | 0 | 13 | 14 | 56 |
 
 ## All cops
 
@@ -501,7 +501,12 @@ Default-enabled first, then by cost.
 | Security/JSONLoad | true | unsafe | 4 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A |
 | Style/NegatedWhile | true | safe | 3 | 0.00% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. `begin...end while !x` and the `while (())` NoMethodError |
 | Style/Dir | true | safe | 3 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (block, `&blk`, `::`, `&.` shapes checked) |
-| Security/Eval | true |  | 3 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures (recursive_literal? shapes) |
+| Security/Eval | true |  | 3 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), fixtures at 
+            TargetRubyVersion 2.6/default/3.4 and ParserEngine parser_prism (recursive_literal? 
+            shapes: operators, csend, !/not on regexp and ranges, flip-flops, xstr, dsym, 
+            %-literals, heredocs, __FILE__/__LINE__/__ENCODING__, splat/kwsplat/block-pass, 
+            binding(&b)/binding(), cbase/scoped Kernel, _1/it, directives), CRLF, magic 
+            encoding, invalid UTF-8; no autocorrect |
 | Style/CommandLiteral | true | safe | 3 | 0.00% | bridge |  |
 | Style/FloatDivision | true | unsafe | 3 | 0.00% | ported | zero diffs: spec corpus (all four styles) and real-world corpus; 
             `a./()` raises NoMethodError as upstream does |
@@ -509,7 +514,14 @@ Default-enabled first, then by cost.
 | Bundler/DuplicatedGem | true |  | 2 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM, ISO-8859-1 magic encoding; no autocorrect upstream |
 | Style/WhileUntilDo | true | safe | 2 | 0.00% | bridge |  |
 | Style/SingleArgumentDig | true | unsafe | 2 | 0.00% | ported | 0 diffs: spec corpus, real repos (own and default config), `Style/DigChain` false/true, `NewCops: enable`, `Style` department disabled; autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus (cargo test/clippy not yet run). Reproduces upstream's correction of a call with a literal block (`x.dig(k) { }` to `x[k] { }`) |
-| Gemspec/RequiredRubyVersion | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Gemspec/RequiredRubyVersion | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), no autocorrect upstream; 
+            fixtures (offenses + error lines, TargetRubyVersion 2.7/3.4, parser_whitequark/parser_prism) for 
+            str/array/%w/Gem::Requirement.new (str+, ::Gem, array arg, .freeze, no args, splat, dstr), 
+            >=/~>/</>/!=/bare/blank/2.10, dstr/xstr/sym/heredoc/escapes/line continuation, consts/cbase/ivar/gvar/cvar/nth_ref, 
+            csend, masgn/for/rescue targets (NoMethodError), _1/it blocks, directives, CRLF, latin1/invalid UTF-8, 
+            missing/empty/comment-only/syntax-error files; TargetRuby detection from .rubocop.yml vs gemspec 
+            (str/array/~>/Gem::Requirement/.freeze/unsatisfiable/unparsable/several/subdir), .ruby-version, 
+            .tool-versions, mise.toml, Gemfile.lock RUBY VERSION, default |
 | Bundler/DuplicatedGroup | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, binding/zsuper references, pattern variables, post-condition and modifier loops, CRLF, multibyte, IndentationWidth), -a/-A |
 | Lint/EachWithObjectArgument | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
@@ -736,9 +748,14 @@ Default-enabled first, then by cost.
             association replayed over Prism |
 | Bundler/GemVersion | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
             (both styles, AllowedGems, str/dstr shapes, commit-reference keys) |
-| Gemspec/DependencyVersion | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
-            (both styles, AllowedGems incl. `~`, multi-line strings/heredocs, 
-            `__FILE__`, commit-reference shapes, no-argument `NoMethodError`) |
+| Gemspec/DependencyVersion | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus g01-g04, 10 corpus variants (copdiff + difftest), 
+            fixtures (emacs output incl. cop errors) for EnforcedStyle required/forbidden, 
+            AllowedGems [] / string scalar / [~] / ~ / mixed [1, true, strs, non-ASCII], 
+            Include override (*.rb, Gemfile), TargetRubyVersion 2.6/3.4 (`_1`/`it` receivers), 
+            csend, `::Const`, dstr/sym/splat/block-pass/`**opts` args, %q/%w/xstr/?1/adjacent 
+            strs, heredocs, `__FILE__`, commit refs (branch/ref/tag, braced, str/sym/dstr values), 
+            second Gem::Specification block, directives, CRLF, ISO-8859-1, 
+            no-argument/`||=` NoMethodError; not correctable |
 | Layout/ClassStructure | false | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus (61), 5 default repos x {default, ExpectedOrder, Categories} (1,125/1,196/1,773) + node-type config (1,785), edge cases; -a/-A 0 diffs (spec, rails, mastodon, sinatra, edge x 5 configs) incl. upstream IndexError/ClobberingError cop errors; configs naming other Parser node types go to the bridge |
 | Layout/EmptyLineAfterMultilineCondition | false | safe | 0 | 0.00% | bridge |  |
 | Layout/FirstArrayElementLineBreak | false | safe | 0 | 0.00% | bridge |  |
