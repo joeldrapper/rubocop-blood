@@ -134,7 +134,13 @@ fn contains_return(node: &Node<'_>) -> bool {
 }
 
 /// `condition.assignment? || condition.type?(:if, :and, :or, :range)`.
+/// For a send/csend, `assignment?` is `assignment_method?`: a setter or
+/// `[]=` call (name ends in `=` and is not a comparison operator).
 fn needs_parens(node: &Node<'_>) -> bool {
+    if let Some(call) = node.as_call_node() {
+        let name = call.name().as_slice();
+        return name.ends_with(b"=") && !matches!(name, b"==" | b"===" | b"!=" | b"<=" | b">=");
+    }
     matches!(
         node,
         Node::LocalVariableWriteNode { .. }
