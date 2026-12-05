@@ -24,8 +24,8 @@
 //!
 //! Parser node equality (`==`: type and children, not locations) is
 //! reproduced by serializing both sides to a Parser-shaped s-expression
-//! (`util::parser_sexp`); node kinds without a dedicated case fall back to
-//! their source text.
+//! (`util::parser_equal`, `==` rather than `eql?`, so `1i == 1.0i`); node
+//! kinds without a dedicated case fall back to their source text.
 //!
 //! `AllowRBSInlineAnnotation` asks whether a `#:` comment is associated with a
 //! node in `ast_with_comments` (Parser's `Comment::Associator`). That walk is
@@ -40,7 +40,7 @@
 //! multi-line strings into `dstr` parts and the `array` around `rescue`
 //! exception lists in the association walk.
 
-use super::util::{literal_block, offense, parser_args, parser_sexp, send_range};
+use super::util::{literal_block, offense, parser_args, parser_equal, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -887,20 +887,16 @@ impl<'pr> Assoc<'_> {
 // ---------------------------------------------------------------------------
 // Parser node equality.
 
-fn sx_of(src: &[u8], node: &Node<'_>) -> Vec<u8> {
-    parser_sexp(src, node)
-}
-
 fn opt_eq(src: &[u8], a: Option<&Node<'_>>, b: Option<&Node<'_>>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => sx_of(src, a) == sx_of(src, b),
+        (Some(a), Some(b)) => parser_equal(src, a, b),
         _ => false,
     }
 }
 
 fn list_eq(src: &[u8], a: &[Node<'_>], b: &[Node<'_>]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sx_of(src, x) == sx_of(src, y))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| parser_equal(src, x, y))
 }
 
 /// `call_type?`: a `send`/`csend` (a call with a literal block is a `block`).
@@ -946,7 +942,7 @@ fn const_parts<'pr>(node: &Node<'pr>) -> Option<(Ns<'pr>, Vec<u8>)> {
 fn ns_eq(src: &[u8], a: &Ns<'_>, b: &Ns<'_>) -> bool {
     match (a, b) {
         (Ns::Nil, Ns::Nil) | (Ns::Cbase, Ns::Cbase) => true,
-        (Ns::Node(a), Ns::Node(b)) => sx_of(src, a) == sx_of(src, b),
+        (Ns::Node(a), Ns::Node(b)) => parser_equal(src, a, b),
         _ => false,
     }
 }

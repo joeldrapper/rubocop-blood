@@ -40,6 +40,19 @@ pub struct ParserEq<'a> {
     pub transcoded: bool,
 }
 
+/// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
+/// [`ParserEq::equal`].
+pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
+    ParserEq {
+        src,
+        file_path: None,
+        fold_signed_numeric: false,
+        stale_heredoc_hash: false,
+        transcoded: false,
+    }
+    .equal(a, b)
+}
+
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
 pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
     ParserEq {
@@ -93,6 +106,17 @@ impl ParserEq<'_> {
         let mut out = vec![];
         self.sx(node, &mut out);
         out
+    }
+
+    /// Parser node `==` (`children == other.children`) of `a` and `b`, where
+    /// [`Self::sexp`] gives `eql?`/`hash` grouping. The two differ only for
+    /// `complex` literals: `Complex#==` compares imaginary parts as doubles
+    /// when either is a Float (`1i == 1.0i`, `0.1ri == 0.1i`), else exactly
+    /// (`1ri == 1i`). That `==` is not transitive, so no serialization
+    /// reproduces it: the sexps are compared pairwise instead.
+    pub fn equal(&self, a: &Node<'_>, b: &Node<'_>) -> bool {
+        let (a, b) = (self.sexp(a), self.sexp(b));
+        a == b || complex_eq_sexps(&a, &b)
     }
 
     fn opt(&self, out: &mut Vec<u8>, n: Option<Node<'_>>) {
@@ -515,6 +539,152 @@ pub fn signed_numeric<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<Node<'pr>
         // `(send (int -1) :-@)`.
         && r.location().as_slice().first().is_some_and(u8::is_ascii_digit))
     .then_some(r)
+}
+
+/// Whether two sexps that differ bytewise are equal under Parser node `==`:
+/// alike but for `complex` literals whose imaginary parts `Complex#==` takes
+/// as equal. Length-prefixed contents (` N:...`) are compared whole, so a
+/// literal's text never reads as a `complex` node.
+fn complex_eq_sexps(a: &[u8], b: &[u8]) -> bool {
+    const COMPLEX: &[u8] = b"(complex ";
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i..].starts_with(COMPLEX) && b[j..].starts_with(COMPLEX) {
+            let (Some((x, ea)), Some((y, eb))) = (
+                imag_part(a, i + COMPLEX.len()),
+                imag_part(b, j + COMPLEX.len()),
+            ) else {
+                return false;
+            };
+            if !x.complex_eq(&y) {
+                return false;
+            }
+            (i, j) = (ea, eb);
+        } else if let Some((_, ea)) = token(a, i) {
+            let eb = j + (ea - i);
+            if b.get(j..eb) != Some(&a[i..ea]) {
+                return false;
+            }
+            (i, j) = (ea, eb);
+        } else if a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+        } else {
+            return false;
+        }
+    }
+    i == a.len() && j == b.len()
+}
+
+/// The length-prefixed token (` N:...`, see `bytes`) at `i` of a sexp: its
+/// contents' start and end.
+fn token(s: &[u8], i: usize) -> Option<(usize, usize)> {
+    let digits = s
+        .get(i + 1..)?
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if s[i] != b' ' || digits == 0 || s.get(i + 1 + digits) != Some(&b':') {
+        return None;
+    }
+    let n: usize = std::str::from_utf8(&s[i + 1..i + 1 + digits])
+        .ok()?
+        .parse()
+        .ok()?;
+    let start = i + 2 + digits;
+    (start + n <= s.len()).then_some((start, start + n))
+}
+
+/// The imaginary part of a `complex` literal, as `numeric` serializes it.
+enum Imag {
+    Float(f64),
+    /// Sign and magnitude (base 2**32 digits, no leading zero digits).
+    Int(bool, Vec<u32>),
+    /// Sign, numerator and denominator magnitudes.
+    Rational(bool, Vec<u32>, Vec<u32>),
+}
+
+impl Imag {
+    /// `f_eqeq_p` in `Complex#==`: by `NUM2DBL` when either is a Float.
+    fn complex_eq(&self, other: &Imag) -> bool {
+        match (self, other) {
+            (Imag::Float(_), _) | (_, Imag::Float(_)) => self.to_f64() == other.to_f64(),
+            (Imag::Int(s, n), Imag::Rational(t, m, d))
+            | (Imag::Rational(t, m, d), Imag::Int(s, n)) => s == t && n == m && d[..] == [1],
+            (Imag::Int(s, n), Imag::Int(t, m)) => s == t && n == m,
+            (Imag::Rational(s, n, d), Imag::Rational(t, m, e)) => s == t && n == m && d == e,
+        }
+    }
+
+    fn to_f64(&self) -> f64 {
+        let (neg, v) = match self {
+            Imag::Float(f) => return *f,
+            Imag::Int(neg, n) => (neg, digits_f64(n)),
+            // `rb_int_fdiv_double` (the operands are reduced).
+            Imag::Rational(neg, n, d) => (neg, digits_f64(n) / digits_f64(d)),
+        };
+        if *neg { -v } else { v }
+    }
+}
+
+/// Parses the numeric sexp at `i` (`(int ...)`, `(float ...)` or
+/// `(rational ...)`): the value and where it ends.
+fn imag_part(s: &[u8], i: usize) -> Option<(Imag, usize)> {
+    // A sign, then the digit tokens.
+    let int = |mut i: usize| -> Option<(bool, Vec<u32>, usize)> {
+        let neg = match s.get(i..i + 2)? {
+            b" -" => true,
+            b" +" => false,
+            _ => return None,
+        };
+        i += 2;
+        let mut digits = vec![];
+        while let Some((start, end)) = token(s, i) {
+            digits.push(std::str::from_utf8(&s[start..end]).ok()?.parse().ok()?);
+            i = end;
+        }
+        Some((neg, digits, i))
+    };
+    let close = |i: usize| (s.get(i) == Some(&b')')).then_some(i + 1);
+    let rest = &s[i..];
+    if rest.starts_with(b"(int") {
+        let (neg, n, end) = int(i + 4)?;
+        Some((Imag::Int(neg, n), close(end)?))
+    } else if rest.starts_with(b"(float") {
+        let (start, end) = token(s, i + 6)?;
+        let bits: u64 = std::str::from_utf8(&s[start..end]).ok()?.parse().ok()?;
+        Some((Imag::Float(f64::from_bits(bits)), close(end)?))
+    } else if rest.starts_with(b"(rational") {
+        let (neg, n, end) = int(i + 9)?;
+        let (_, d, end) = int(end)?;
+        Some((Imag::Rational(neg, n, d), close(end)?))
+    } else {
+        None
+    }
+}
+
+/// A non-negative integer (little-endian base 2**32 digits, no leading zero
+/// digits) as the nearest double, as Ruby converts an Integer to a Float.
+fn digits_f64(d: &[u32]) -> f64 {
+    if d.len() <= 2 {
+        return d.iter().rev().fold(0u64, |a, &x| (a << 32) | u64::from(x)) as f64;
+    }
+    // Decimal digits, then the correctly rounded parse.
+    let mut rest: Vec<u32> = d.to_vec();
+    let mut dec = vec![];
+    while rest.iter().any(|&x| x != 0) {
+        let mut r = 0u64;
+        for x in rest.iter_mut().rev() {
+            let cur = (r << 32) | u64::from(*x);
+            *x = (cur / 10) as u32;
+            r = cur % 10;
+        }
+        dec.push(b'0' + r as u8);
+    }
+    dec.reverse();
+    std::str::from_utf8(&dec)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(f64::INFINITY)
 }
 
 fn int_digits(out: &mut Vec<u8>, v: &ruby_prism::Integer<'_>, negate: bool) {
