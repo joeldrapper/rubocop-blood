@@ -41,6 +41,15 @@
 //!   names under `LANG=C`), so a non-ASCII path such as `ü_stuser.rb` has a
 //!   whole-word `user` only under a UTF-8 locale. Not reproduced: a
 //!   directory argument under `LANG=C`, where upstream's path is UTF-8.
+//! * A file with `# encoding: binary` has ASCII-8BIT tokens, where each
+//!   high byte is a non-word character that folds to nothing, even where
+//!   the bytes would form valid UTF-8 (`\xC3\xA9user` has a `\buser`). The
+//!   text is matched with each high byte as one private-use character
+//!   (`binary_text`) and mapped back for the offense range. A fixed-encoding
+//!   (UTF-8) regexp raises `Encoding::CompatibilityError` on such text
+//!   with a high byte. Not reproduced: a word holding a high byte (a
+//!   `Regex` such as `.use`), whose message upstream prints with the raw
+//!   byte; a message here is UTF-8, so the byte becomes U+FFFD.
 //! * The term a word belongs to is the first flagged term, in configuration
 //!   order (a repeated regexp source keeps its first position and the last
 //!   definition), whose own regexp matches anywhere in the word.
@@ -63,6 +72,7 @@ use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::Kind;
 use onig::{Regex, Region, SearchOptions};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Naming/InclusiveLanguage";
@@ -76,7 +86,8 @@ pub const COP: super::Cop = super::Cop {
             on default repos (WholeWord, Regex, AllowedRegex incl. blank/regexp entries, \
             Suggestions nil/''/[]/non-string, lookarounds, CheckFilepaths), a probe corpus of Ruby's \
             per-Regexp US-ASCII/UTF-8 recompilation (WholeWord `[\\W_]` matching `ss`/`st`/`ff`/\
-            `fi`/`fl` after a non-ASCII token, binary files, non-ASCII paths, clobbering; Ruby 2.7 \
+            `fi`/`fl` after a non-ASCII token, binary files with UTF-8-like high bytes (`\\b`, \
+            `[\\W_]`, `\\w`, POSIX classes, fixed-encoding errors), non-ASCII paths, clobbering; Ruby 2.7 \
             and 3.4, plain/-a/-A); difftest -a/-A \
             (rails, mastodon, discourse; default and correctable terms, incl. in-cop \
             ClobberingError) and rubocop specs -A.",
@@ -112,6 +123,7 @@ pub struct Cfg {
     flagged_u: Option<Regex>,
     flagged_fixed: bool,
     allowed: Option<Regex>,
+    allowed_fixed: bool,
     terms: Vec<Term>,
 }
 
@@ -225,6 +237,7 @@ impl super::NativeCop for InclusiveLanguage {
             flagged,
             flagged_u,
             flagged_fixed: fixed_encoding(&sources.join("|")),
+            allowed_fixed: fixed_encoding(&allowed_strings.join("|")),
             allowed,
             terms,
         }))
@@ -415,9 +428,17 @@ impl Cfg {
 
     /// `scan_for_words`: the words the flagged regexp finds in the masked
     /// input.
-    fn scan_for_words(&self, st: &mut State, enc: Enc, input: &str) -> Vec<String> {
+    fn scan_for_words(
+        &self,
+        st: &mut State,
+        enc: Enc,
+        input: &str,
+    ) -> Result<Vec<String>, super::CopError> {
         let masked = match &self.allowed {
             None => input.to_string(),
+            Some(_) if self.allowed_fixed && incompatible(enc, input) => {
+                return Err(compatibility_error());
+            }
             Some(allowed) => {
                 let mut out = String::with_capacity(input.len());
                 let mut last = 0;
@@ -432,8 +453,11 @@ impl Cfg {
         };
         let mut words = vec![];
         let Some(ascii) = &self.flagged else {
-            return words;
+            return Ok(words);
         };
+        if self.flagged_fixed && incompatible(enc, &masked) {
+            return Err(compatibility_error());
+        }
         let flagged = match &self.flagged_u {
             Some(u) if st.flagged.matching(enc, &masked) => u,
             _ => ascii,
@@ -441,21 +465,25 @@ impl Cfg {
         each_match(flagged, &masked, |b, e| {
             words.push(masked[b..e].to_string())
         });
-        words
+        Ok(words)
     }
 
     /// `find_flagged_term`.
-    fn find_term(&self, st: &mut State, enc: Enc, word: &str) -> Option<&Term> {
-        self.terms
-            .iter()
-            .zip(st.terms.iter_mut())
-            .find_map(|(t, ts)| {
-                let regex = match &t.regex_u {
-                    Some(u) if ts.matching(enc, word) => u,
-                    _ => &t.regex,
-                };
-                regex.find(word).map(|_| t)
-            })
+    /// `None` is upstream's `NoMethodError` (no term matches the word).
+    fn find_term(&self, st: &mut State, enc: Enc, word: &str) -> Result<&Term, super::CopError> {
+        for (t, ts) in self.terms.iter().zip(st.terms.iter_mut()) {
+            if t.fixed && incompatible(enc, word) {
+                return Err(compatibility_error());
+            }
+            let regex = match &t.regex_u {
+                Some(u) if ts.matching(enc, word) => u,
+                _ => &t.regex,
+            };
+            if regex.find(word).is_some() {
+                return Ok(t);
+            }
+        }
+        Err(no_method_error())
     }
 }
 
@@ -490,25 +518,44 @@ impl super::ConfiguredCop for Cfg {
                 .collect(),
         };
         if self.filepaths {
-            let path = file.path.to_string_lossy();
             let path_enc = if utf8_external() {
                 Enc::Utf8
             } else {
                 Enc::Binary
             };
-            let words = self.scan_for_words(&mut st, path_enc, &path);
+            let path = match path_enc {
+                Enc::Binary => binary_text(file.path.as_os_str().as_encoded_bytes()),
+                _ => file.path.to_string_lossy().into_owned(),
+            };
+            let words = match self.scan_for_words(&mut st, path_enc, &path) {
+                Ok(words) => words,
+                Err(e) => {
+                    file.cop_error(e);
+                    return offenses;
+                }
+            };
             let message = match words.len() {
                 0 => None,
                 1 => {
-                    let Some(term) = self.find_term(&mut st, path_enc, &words[0]) else {
-                        file.cop_error(no_method_error());
-                        return offenses;
+                    let term = match self.find_term(&mut st, path_enc, &words[0]) {
+                        Ok(term) => term,
+                        Err(e) => {
+                            file.cop_error(e);
+                            return offenses;
+                        }
                     };
-                    Some(file_message(&words[0], &term.suggestion_string))
+                    Some(file_message(
+                        &display(&words[0], path_enc),
+                        &term.suggestion_string,
+                    ))
                 }
                 _ => Some(format!(
                     "Consider replacing '{}' in file path with other terms.",
-                    words.join("', '")
+                    words
+                        .iter()
+                        .map(|w| display(w, path_enc))
+                        .collect::<Vec<_>>()
+                        .join("', '")
                 )),
             };
             if let Some(message) = message {
@@ -534,8 +581,19 @@ impl super::ConfiguredCop for Cfg {
             if !self.check_token(t.kind) {
                 continue;
             }
-            let text = tokens.text_str(t);
-            let words = self.scan_for_words(&mut st, enc, &text);
+            // Upstream's binary token text is ASCII-8BIT: every high byte
+            // is a character of its own (module docs).
+            let text = match enc {
+                Enc::Binary => Cow::Owned(binary_text(&tokens.text(t))),
+                _ => tokens.text_str(t),
+            };
+            let words = match self.scan_for_words(&mut st, enc, &text) {
+                Ok(words) => words,
+                Err(e) => {
+                    file.cop_error(e);
+                    return offenses;
+                }
+            };
             if words.is_empty() {
                 continue;
             }
@@ -554,7 +612,8 @@ impl super::ConfiguredCop for Cfg {
             };
             let (tb, te) = (to_buf(t.begin), to_buf(t.end));
             for word in &words {
-                let Some(idx) = find_bytes(&buf[tb..te], word.as_bytes()) else {
+                let bytes = raw_bytes(word, enc);
+                let Some(idx) = find_bytes(&buf[tb..te], &bytes) else {
                     file.cop_error(super::CopError {
                         cop: COP_NAME,
                         line: None,
@@ -565,10 +624,13 @@ impl super::ConfiguredCop for Cfg {
                     return offenses;
                 };
                 let start = tb + idx;
-                let (begin, end) = (to_raw(start), to_raw(start + word.len()));
-                let Some(term) = self.find_term(&mut st, enc, word) else {
-                    file.cop_error(no_method_error());
-                    return offenses;
+                let (begin, end) = (to_raw(start), to_raw(start + bytes.len()));
+                let term = match self.find_term(&mut st, enc, word) {
+                    Ok(term) => term,
+                    Err(e) => {
+                        file.cop_error(e);
+                        return offenses;
+                    }
                 };
                 if !seen.insert((begin, end)) {
                     continue;
@@ -612,7 +674,7 @@ impl super::ConfiguredCop for Cfg {
                 offenses.push(Offense {
                     cop_name: COP_NAME.to_string(),
                     severity: Severity::Convention,
-                    message: format!("Consider replacing '{word}'{suffix}."),
+                    message: format!("Consider replacing '{}'{suffix}.", display(word, enc)),
                     begin,
                     end,
                     correctable: !edits.is_empty(),
@@ -622,6 +684,65 @@ impl super::ConfiguredCop for Cfg {
             }
         }
         offenses
+    }
+}
+
+/// The first of the private-use characters that stand for the high bytes
+/// of ASCII-8BIT text: no word, space or case-folding character, so `\b`,
+/// `\w`, `\W`, `[\W_]`, `.` and `i` treat each like Onigmo treats a high
+/// byte in an ASCII-8BIT string.
+const HIGH_BYTE: u32 = 0xE000;
+
+/// ASCII-8BIT text as matched here: ASCII as is, each high byte as one
+/// [`HIGH_BYTE`] character.
+fn binary_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii() {
+                b as char
+            } else {
+                char::from_u32(HIGH_BYTE + u32::from(b)).unwrap()
+            }
+        })
+        .collect()
+}
+
+/// The source bytes of matched text: for `Enc::Binary`, the high bytes
+/// back from [`binary_text`].
+fn raw_bytes(s: &str, enc: Enc) -> Vec<u8> {
+    if enc != Enc::Binary {
+        return s.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        match u32::from(c).checked_sub(HIGH_BYTE + 0x80) {
+            Some(d) if d < 0x80 => out.push((d + 0x80) as u8),
+            _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+/// A word for a message. Upstream's holds the raw high bytes of an
+/// ASCII-8BIT word, which a message can't; they become U+FFFD here.
+fn display(word: &str, enc: Enc) -> String {
+    String::from_utf8_lossy(&raw_bytes(word, enc)).into_owned()
+}
+
+/// Whether matching a fixed-encoding (UTF-8) regexp against the string
+/// raises `Encoding::CompatibilityError`: a non-ASCII ASCII-8BIT string.
+fn incompatible(enc: Enc, s: &str) -> bool {
+    enc == Enc::Binary && !s.is_ascii()
+}
+
+fn compatibility_error() -> super::CopError {
+    super::CopError {
+        cop: COP_NAME,
+        line: None,
+        column: None,
+        class: "Encoding::CompatibilityError".into(),
+        message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)".into(),
     }
 }
 
@@ -666,7 +787,7 @@ mod tests {
 
     /// Configures the cop from `yaml` (a `.rubocop.yml`), which must
     /// succeed, and returns `(line, column, message)` per offense in `src`.
-    fn run(yaml: &str, src: &str) -> Vec<(usize, usize, String)> {
+    fn run(yaml: &str, src: impl AsRef<[u8]>) -> Vec<(usize, usize, String)> {
         run_ac(yaml, src, false).0
     }
 
@@ -674,7 +795,7 @@ mod tests {
     /// errors.
     fn run_ac(
         yaml: &str,
-        src: &str,
+        src: impl AsRef<[u8]>,
         autocorrect: bool,
     ) -> (Vec<(usize, usize, String)>, Vec<String>) {
         let dir = std::env::temp_dir().join(format!(
@@ -695,7 +816,7 @@ mod tests {
             Err(e) => panic!("configure failed: {e}"),
         };
         let path = dir.join("t.rb");
-        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let source = SourceFile::from_bytes(path.clone(), src.as_ref().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         let mut file = super::super::FileContext::new(&path, &source, &parse, &config);
         file.autocorrect = autocorrect;
@@ -778,5 +899,33 @@ mod tests {
         let (got, errors) = run_ac(yaml, src, true);
         assert_eq!(got, vec![(1, 5, msg("administrator"))]);
         assert_eq!(errors, vec!["Parser::ClobberingError".to_string()]);
+    }
+
+    #[test]
+    fn binary_high_bytes_are_non_word_characters() {
+        let yaml = "AllCops: {NewCops: disable}\n\
+                    Naming/InclusiveLanguage:\n  CheckStrings: true\n  FlaggedTerms:\n    \
+                    user: {Regex: '\\buser'}\n    \
+                    slave: {WholeWord: true}\n";
+        let src: &[u8] =
+            b"# encoding: binary\nx = \"\xC3\xA9user \xC3\xA9slave stuser\"\n# \xC3\x9Fuser\n";
+        let user = "Consider replacing 'user' with another term.".to_string();
+        let slave =
+            "Consider replacing 'slave' with 'replica', 'secondary', or 'follower'.".to_string();
+        assert_eq!(
+            run(yaml, src),
+            vec![(2, 7, user.clone()), (2, 14, slave.clone()), (3, 4, user)]
+        );
+        // The same bytes in a UTF-8 file are `é`, a word character for
+        // `\b` (Unicode) but not for `[\W_]` (ASCII).
+        assert_eq!(run(yaml, &src[19..]), vec![(1, 12, slave)]);
+    }
+
+    #[test]
+    fn binary_text_maps_high_bytes_back() {
+        let text = binary_text(b"a\xC3\xA9b");
+        assert_eq!(text.chars().count(), 4);
+        assert_eq!(raw_bytes(&text, Enc::Binary), b"a\xC3\xA9b");
+        assert_eq!(raw_bytes("\u{E0A9}", Enc::Utf8), "\u{E0A9}".as_bytes());
     }
 }
