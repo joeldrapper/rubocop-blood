@@ -24,6 +24,14 @@
 //! every later offset by 3 (offenses can land past the regexp); `#@var`
 //! shifts later offsets back by one; a set holding `&&` has the
 //! intersection as its only child.
+//!
+//! The scanner works on the pattern's bytes and counts positions in
+//! characters of their UTF-8 reading ([`rp::Units`]), while Parser counts a
+//! binary-encoded file's positions in bytes. So in such a file elements
+//! compare as bytes (`\xFF` and `\xFE` differ), offsets after a multi-byte
+//! character drift left (`[éé]` reports and removes the second byte of the
+//! first `é`), a lone non-UTF-8 byte outside a set is a scan error, and so
+//! is a quantified literal run that is not UTF-8.
 
 use super::util::{column, line0};
 use crate::offense::{Edit, Offense, Severity};
@@ -36,8 +44,9 @@ pub const COP: super::Cop = super::Cop {
     notes: "0 diffs: spec corpus (11 offenses), 5 repos own + default config (98+98), rubocop spec suite (18); \
             autocorrect -a/-A 0 diffs on the repos and the spec mini corpus. No options. regexp_parser 2.13.4's \
             set trees and errors reproduced natively (with OutOfRangeRegexpRef's `capture_counts` for errors outside \
-            sets), 0 mismatches against the gem on ~600k random patterns; the IndexError upstream raises when a \
-            shifted offset runs past the end of the file is reproduced.",
+            sets), 0 mismatches against the gem on ~600k random UTF-8 patterns and ~550k with non-UTF-8 bytes \
+            (binary-encoded files: byte identity, byte positions, corrections checked -a/-A); the IndexError \
+            upstream raises when a shifted offset runs past the end of the file is reproduced.",
 };
 
 const MSG: &str = "Duplicate element inside regexp character class";
@@ -129,27 +138,28 @@ impl Checker<'_, '_> {
         let origin = self.to_buf(open_end);
         let close = self.to_buf(close_start);
         let body = &self.buf[origin..close];
-        let text = String::from_utf8_lossy(body);
-        // Char index of each byte position in the body.
-        let mut byte_to_char = vec![0usize; body.len() + 1];
-        let mut chars: Vec<char> = Vec::new();
-        for (ci, (bi, c)) in text.char_indices().enumerate() {
-            for k in bi..bi + c.len_utf8() {
-                if k < byte_to_char.len() {
-                    byte_to_char[k] = ci;
-                }
+        // Parser's characters: bytes in a binary file, else UTF-8
+        // characters (the buffer is UTF-8 then).
+        let binary = self.file.source.encoding().is_binary();
+        let mut starts: Vec<usize> = if binary {
+            (0..body.len()).collect()
+        } else {
+            match std::str::from_utf8(body) {
+                Ok(t) => t.char_indices().map(|(b, _)| b).collect(),
+                Err(_) => return,
             }
-            chars.push(c);
-        }
-        byte_to_char[body.len()] = chars.len();
-        let mut blank = vec![false; chars.len()];
-        let mut drop = vec![false; chars.len()];
+        };
+        let n = starts.len();
+        starts.push(body.len());
+        let char_at = |b: usize| starts.partition_point(|&s| s < b);
+        let mut blank = vec![false; n];
+        let mut drop = vec![false; n];
         let mut interps: Vec<(usize, usize)> = vec![];
         for p in parts {
             match *p {
                 Part::Blank(b, e) => {
                     let (b, e) = (self.to_buf(b) - origin, self.to_buf(e) - origin);
-                    let (cb, ce) = (byte_to_char[b], byte_to_char[e]);
+                    let (cb, ce) = (char_at(b), char_at(e));
                     for x in blank.iter_mut().take(ce).skip(cb) {
                         *x = true;
                     }
@@ -157,46 +167,56 @@ impl Checker<'_, '_> {
                 }
                 Part::Var(b) => {
                     // Parser's `ivar`/`gvar`/... child leaves out the `#`.
-                    let b = self.to_buf(b) - origin;
-                    drop[byte_to_char[b]] = true;
+                    drop[char_at(self.to_buf(b) - origin)] = true;
                 }
             }
         }
-        let pattern: Vec<char> = chars
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !drop[*i])
-            .map(|(i, &c)| if blank[i] { ' ' } else { c })
-            .collect();
+        // `with_interpolations_blanked`: one space per character of an
+        // interpolation (per byte in a binary file).
+        let mut pattern: Vec<u8> = Vec::with_capacity(body.len());
+        for ci in 0..n {
+            if drop[ci] {
+                continue;
+            }
+            if blank[ci] {
+                pattern.push(b' ');
+            } else {
+                pattern.extend_from_slice(&body[starts[ci]..starts[ci + 1]]);
+            }
+        }
+        let Some(units) = rp::Units::new(&pattern) else {
+            return;
+        };
         // `Regexp::Parser.parse` raising leaves no tree. The errors outside
         // character sets (conditionals, group names and the like) are the
         // ones `Lint/OutOfRangeRegexpRef` already reproduces.
-        let source: String = pattern.iter().collect();
+        let source: String = units.chars.iter().collect();
         if super::lint_out_of_range_regexp_ref::capture_counts(&source, extended).is_none() {
             return;
         }
-        let last_byte_ascii = pattern.last().is_none_or(char::is_ascii);
-        let Some(groups) = rp::set_children(&pattern, extended, last_byte_ascii) else {
+        let Some(groups) = rp::set_children(&units, extended) else {
             return;
         };
         let raw_len = self.file.source.raw.len();
         let lines = self.file.source.line_index();
         let origin_char = lines.char_offset(open_end);
         let size = lines.char_offset(raw_len);
-        // Char offsets from the origin -> buffer byte offsets; `None` past
-        // the end of the buffer (shifted offsets can run past the regexp).
-        let mut char_starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-        char_starts.push(body.len());
+        // Character offsets from the origin -> buffer byte offsets; `None`
+        // past the end of the buffer (shifted offsets can run past the
+        // regexp).
         let char_to_buf = |c: usize| -> Option<usize> {
-            if c < char_starts.len() {
-                return Some(origin + char_starts[c]);
+            if c <= n {
+                return Some(origin + starts[c]);
             }
             let rest = &self.buf[close..];
-            let s = String::from_utf8_lossy(rest);
-            s.char_indices()
+            if binary {
+                return (c - n <= rest.len()).then_some(close + c - n);
+            }
+            String::from_utf8_lossy(rest)
+                .char_indices()
                 .map(|(b, _)| b)
                 .chain(std::iter::once(rest.len()))
-                .nth(c - (char_starts.len() - 1))
+                .nth(c - n)
                 .map(|b| close + b)
         };
         for group in groups {
@@ -359,6 +379,127 @@ mod rp {
         pub te: usize,
     }
 
+    /// Where interned units start: each byte sequence that is not UTF-8
+    /// stands for one character from here on (Supplementary Private Use
+    /// Area-A).
+    const INTERNED: u32 = 0xF0000;
+
+    /// A pattern's bytes as `regexp_parser`'s scanner splits them into
+    /// characters. The scanner works on bytes whatever the string's
+    /// encoding: it takes an ASCII byte, or a lead byte `C2`-`DF`, `E0`-`EF`
+    /// or `F0`-`F4` with 1, 2 or 3 continuation bytes, as one character;
+    /// any other byte is a character of its own. Positions count those as
+    /// Ruby's `String#length` does on the UTF-8 text: 1 for a valid UTF-8
+    /// sequence, else one per byte. Text that is not UTF-8 only occurs in
+    /// binary-encoded files.
+    pub struct Units {
+        /// One per unit: the character, or an interned stand-in.
+        pub chars: Vec<char>,
+        /// One per unit: 0 valid UTF-8, 1 a lone byte (the main scanner
+        /// raises on it outside sets), 2 a multi-byte sequence that is not
+        /// UTF-8.
+        pub bad: Vec<u8>,
+        /// The position of each unit, plus the end.
+        pub pos: Vec<usize>,
+        /// The bytes of each interned unit.
+        pub interned: Vec<Vec<u8>>,
+        /// The pattern's last byte is ASCII.
+        pub last_ascii: bool,
+    }
+
+    impl Units {
+        /// `None` when a character of the text itself falls where interned
+        /// units go (only possible in a binary file).
+        pub fn new(b: &[u8]) -> Option<Units> {
+            let mut u = Units {
+                chars: vec![],
+                bad: vec![],
+                pos: vec![0],
+                interned: vec![],
+                last_ascii: b.last().is_none_or(u8::is_ascii),
+            };
+            let mut i = 0;
+            while i < b.len() {
+                let lead = b[i];
+                let tails = match lead {
+                    0xC2..=0xDF => 1,
+                    0xE0..=0xEF => 2,
+                    0xF0..=0xF4 => 3,
+                    _ => 0,
+                };
+                let len = if lead >= 0x80
+                    && tails > 0
+                    && b.len() > i + tails
+                    && b[i + 1..=i + tails]
+                        .iter()
+                        .all(|&t| (0x80..=0xBF).contains(&t))
+                {
+                    tails + 1
+                } else {
+                    1
+                };
+                let seq = &b[i..i + len];
+                match std::str::from_utf8(seq) {
+                    Ok(t) => {
+                        let c = t.chars().next()?;
+                        if (c as u32) >= INTERNED {
+                            return None;
+                        }
+                        u.chars.push(c);
+                        u.bad.push(0);
+                        u.pos.push(u.pos.last()? + 1);
+                    }
+                    Err(_) => {
+                        let k = match u.interned.iter().position(|x| x == seq) {
+                            Some(k) => k,
+                            None => {
+                                u.interned.push(seq.to_vec());
+                                u.interned.len() - 1
+                            }
+                        };
+                        u.chars.push(char::from_u32(INTERNED + k as u32)?);
+                        u.bad.push(if len == 1 { 1 } else { 2 });
+                        u.pos.push(u.pos.last()? + len);
+                    }
+                }
+                i += len;
+            }
+            Some(u)
+        }
+
+        /// `String#length` of `text` (made of units).
+        pub fn width(&self, text: &str) -> usize {
+            text.chars().map(|c| self.unit_width(c)).sum()
+        }
+
+        fn unit_width(&self, c: char) -> usize {
+            match (c as u32).checked_sub(INTERNED) {
+                Some(k) => self.interned.get(k as usize).map_or(1, Vec::len),
+                None => 1,
+            }
+        }
+
+        /// The bytes of `text` (made of units).
+        #[cfg(test)]
+        pub fn bytes(&self, text: &str) -> Vec<u8> {
+            let mut out = vec![];
+            for c in text.chars() {
+                match (c as u32).checked_sub(INTERNED) {
+                    Some(k) => out.extend_from_slice(&self.interned[k as usize]),
+                    None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                }
+            }
+            out
+        }
+
+        /// Whether any of the units `b..e` is not UTF-8.
+        fn any_bad(&self, b: usize, e: usize) -> bool {
+            self.bad[b.min(self.bad.len())..e.min(self.bad.len())]
+                .iter()
+                .any(|&x| x != 0)
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Tok {
         Open,
@@ -513,19 +654,18 @@ mod rp {
                 _ => n.ts,
             }
         }
-        fn elem(&self, id: usize) -> Elem {
+        fn elem(&self, id: usize, u: &Units) -> Elem {
             let mut text = String::new();
             self.to_s(id, &mut text);
             let ts = self.ts_of(id);
-            let te = ts + text.chars().count();
+            let te = ts + u.width(&text);
             Elem { text, ts, te }
         }
-        fn groups(&self) -> Vec<Vec<Elem>> {
+        fn groups(&self, u: &Units) -> Vec<Vec<Elem>> {
             let mut out = vec![];
-            for (id, n) in self.nodes.iter().enumerate() {
-                let _ = id;
+            for n in &self.nodes {
                 if matches!(n.kind, Kind::Set { .. } | Kind::Range) {
-                    out.push(n.children.iter().map(|&c| self.elem(c)).collect());
+                    out.push(n.children.iter().map(|&c| self.elem(c, u)).collect());
                 }
             }
             out
@@ -784,6 +924,10 @@ mod rp {
 
     struct Scanner<'a> {
         s: &'a [char],
+        u: &'a Units,
+        /// The literal run being scanned holds a unit that is not UTF-8:
+        /// a quantifier on it makes the lexer's `break_literal_run` raise.
+        run_bad: bool,
         i: usize,
         shift: usize,
         last_ascii: bool,
@@ -805,16 +949,14 @@ mod rp {
     /// The direct children of every set and range in the parsed tree, or
     /// `None` when `Regexp::Parser.parse` raises. `last_byte_ascii`: the
     /// pattern's last byte is ASCII (see `emit_meta_control_sequence`).
-    pub fn set_children(
-        s: &[char],
-        extended: bool,
-        last_byte_ascii: bool,
-    ) -> Option<Vec<Vec<Elem>>> {
+    pub fn set_children(u: &Units, extended: bool) -> Option<Vec<Vec<Elem>>> {
         let mut sc = Scanner {
-            s,
+            s: &u.chars,
+            u,
+            run_bad: false,
             i: 0,
             shift: 0,
-            last_ascii: last_byte_ascii,
+            last_ascii: u.last_ascii,
             free_spacing: extended,
             spacing_stack: vec![(extended, 0)],
             group_depth: 0,
@@ -835,8 +977,7 @@ mod rp {
         if sc.group_depth > 0 || sc.set_depth > 0 {
             return None;
         }
-        let _ = &sc.tree.roots;
-        Some(sc.tree.groups())
+        Some(sc.tree.groups(u))
     }
 
     impl Scanner<'_> {
@@ -847,7 +988,7 @@ mod rp {
             self.frames.last_mut().unwrap().target = Target::Some;
         }
         fn quantifier(&mut self) -> Option<()> {
-            if self.frames.last().unwrap().target != Target::Some {
+            if self.frames.last().unwrap().target != Target::Some || self.run_bad {
                 return None;
             }
             if self.prev_cp_list_space {
@@ -860,6 +1001,7 @@ mod rp {
             while let Some(c) = self.at(self.i) {
                 let start = self.i;
                 let mut cp_list_space = false;
+                let mut literal = false;
                 match c {
                     '[' => {
                         self.target();
@@ -913,6 +1055,7 @@ mod rp {
                         }
                         self.i += 1;
                         self.target();
+                        literal = true;
                     }
                     '#' if self.free_spacing => {
                         while let Some(c) = self.at(self.i) {
@@ -928,9 +1071,19 @@ mod rp {
                         }
                     }
                     _ => {
+                        match self.u.bad[start] {
+                            // A lone byte is a scan error outside sets.
+                            1 => return None,
+                            2 => self.run_bad = true,
+                            _ => {}
+                        }
                         self.i += 1;
                         self.target();
+                        literal = !matches!(c, '.' | '^' | '$');
                     }
+                }
+                if !literal {
+                    self.run_bad = false;
                 }
                 self.prev_cp_list_space = cp_list_space;
             }
@@ -993,7 +1146,9 @@ mod rp {
                     }
                     self.at(k)?;
                     let cond: String = s[i + 3..k].iter().collect();
-                    if !cond.chars().any(|c| c != '0') {
+                    // Bytes that are not UTF-8 make its regexps raise
+                    // `ArgumentError`, in names as in references.
+                    if !cond.chars().any(|c| c != '0') || self.u.any_bad(i + 3, k) {
                         return None;
                     }
                     self.conditional_stack.push(self.group_depth);
@@ -1015,7 +1170,7 @@ mod rp {
                         k += 1;
                     }
                     self.at(k)?;
-                    if k == i + 3 {
+                    if k == i + 3 || self.u.any_bad(i + 3, k) {
                         return None;
                     }
                     self.i = k + 1;
@@ -1079,7 +1234,7 @@ mod rp {
                     while self.at(k).is_some_and(|c| c != close) {
                         k += 1;
                     }
-                    if self.at(k).is_none() || k == i + 3 {
+                    if self.at(k).is_none() || k == i + 3 || self.u.any_bad(i + 3, k) {
                         return None;
                     }
                     let inner: String = self.s[i + 3..k].iter().collect();
@@ -1234,7 +1389,7 @@ mod rp {
         }
 
         fn set_token(&mut self, tok: Tok, text: &str, b: usize) {
-            let ts = b + self.shift;
+            let ts = self.u.pos[b] + self.shift;
             self.tree.token(tok, text, ts);
             self.prev_was_open = tok == Tok::Open;
             self.prev_set = tok;
@@ -1333,22 +1488,24 @@ mod rp {
 
 #[cfg(test)]
 mod tests {
-    use super::rp::set_children;
+    use super::rp::{Units, set_children};
 
-    type Dups = Option<Vec<(String, usize, usize)>>;
+    type Dups = Option<Vec<(Vec<u8>, usize, usize)>>;
 
     /// The repeated set children `Regexp::Parser.parse(p, options:)` gives
-    /// (`to_s`, `ts`, `ts + full_length`), or `None` when it raises.
-    fn dups(p: &str, x: bool) -> Dups {
-        super::super::lint_out_of_range_regexp_ref::capture_counts(p, x)?;
-        let chars: Vec<char> = p.chars().collect();
-        let groups = set_children(&chars, x, chars.last().is_none_or(char::is_ascii))?;
+    /// for the bytes `p` (`to_s`, `ts`, `ts + full_length`), or `None` when
+    /// it raises.
+    fn dups(p: impl AsRef<[u8]>, x: bool) -> Dups {
+        let u = Units::new(p.as_ref())?;
+        let source: String = u.chars.iter().collect();
+        super::super::lint_out_of_range_regexp_ref::capture_counts(&source, x)?;
+        let groups = set_children(&u, x)?;
         let mut out = vec![];
         for g in groups {
             let mut seen: Vec<String> = vec![];
             for e in g {
                 if seen.contains(&e.text) {
-                    out.push((e.text.clone(), e.ts, e.te));
+                    out.push((u.bytes(&e.text), e.ts, e.te));
                 }
                 seen.push(e.text);
             }
@@ -1358,7 +1515,42 @@ mod tests {
     }
 
     fn some(v: &[(&str, usize, usize)]) -> Dups {
-        Some(v.iter().map(|&(t, b, e)| (t.to_string(), b, e)).collect())
+        Some(
+            v.iter()
+                .map(|&(t, b, e)| (t.as_bytes().to_vec(), b, e))
+                .collect(),
+        )
+    }
+
+    fn some_b(v: &[(&[u8], usize, usize)]) -> Dups {
+        Some(v.iter().map(|&(t, b, e)| (t.to_vec(), b, e)).collect())
+    }
+
+    /// Patterns from binary-encoded files (checked against the gem on
+    /// binary strings).
+    #[test]
+    fn bytes_that_are_not_utf8() {
+        // Distinct lone bytes differ; equal ones repeat.
+        assert_eq!(dups(b"[\xff\xfe]", false), some(&[]));
+        assert_eq!(dups(b"[\xff\xff]a", false), some_b(&[(&b"\xff"[..], 2, 3)]));
+        // A UTF-8 sequence is one character...
+        assert_eq!(
+            dups(b"[\xc3\xa9\xc3\xa9]", false),
+            some_b(&[(&b"\xc3\xa9"[..], 2, 3)])
+        );
+        // ... a scanner character that is not UTF-8 counts its bytes.
+        assert_eq!(
+            dups(b"[\xed\xa0\x80\xed\xa0\x80a]", false),
+            some_b(&[(&b"\xed\xa0\x80"[..], 4, 7)])
+        );
+        // A lone byte outside a set is a scan error.
+        assert_eq!(dups(b"\xff[aa]", false), None);
+        assert_eq!(dups(b"\\\xff[aa]", false), some(&[("a", 4, 5)]));
+        // A quantified literal run that is not UTF-8 raises.
+        assert_eq!(dups(b"\xed\xa0\x80[aa]", false), some(&[("a", 5, 6)]));
+        assert_eq!(dups(b"\xed\xa0\x80*[aa]", false), None);
+        assert_eq!(dups(b"[\\c\xff]", false), None);
+        assert_eq!(dups(b"(?<\xff>a)[aa]", false), None);
     }
 
     #[test]
