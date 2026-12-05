@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 32 | 0 | 187 | 175 | 394 |
-| pending | 34 | 0 | 67 | 62 | 163 |
-| false | 10 | 0 | 20 | 26 | 56 |
+| true | 31 | 0 | 188 | 175 | 394 |
+| pending | 32 | 0 | 65 | 66 | 163 |
+| false | 10 | 0 | 19 | 27 | 56 |
 
 ## All cops
 
@@ -191,7 +191,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceInsideStringInterpolation | true | safe | 557 | 0.10% | verified | Uses `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins`); both styles and 
             autocorrect (-a/-A) diffed. |
 | Lint/NextWithoutAccumulator | true |  | 556 | 0.10% | verified | Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect. |
-| Layout/EmptyComment | true | safe | 551 | 0.10% | bridge |  |
+| Layout/EmptyComment | true | safe | 551 | 0.10% | ported | 0 diffs incl. edits: spec corpus, all corpus repos (src, default), AllowBorderComment/AllowMarginComment false (separately and together) on rails and discourse, TargetRubyVersion 2.7, adversarial files (CRLF, multibyte, BOM, `=begin`, heredocs, directives) |
 | Naming/MethodParameterName | true |  | 544 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, and AllowNamesEndingInNumbers false, MinNameLength 1/6/10, ForbiddenNames, AllowedNames as array and as string (substring include?). |
 | Style/WordArray | true | safe | 534 | 0.10% | verified | zero diffs: spec corpus, 5 repos src/default, 8 option variants (brackets, MinSize 0/5/10, WordRegex regexp/string/case-insensitive, PreferredDelimiters) on the default repos, -a/-A on rails/mastodon/discourse and the spec corpus, adversarial inputs (CRLF, Latin-1, Shift_JIS, binary, __FILE__, heredocs, matrices, block contexts); unknown styles, non-numeric MinSize, non-compiling WordRegex and bad PreferredDelimiters go to the bridge |
 | Naming/BlockParameterName | true |  | 518 | 0.10% | verified | 0 diffs: spec corpus, 5 repos src+default, default repos and Ruby 2.7/3.4 edge files with MinNameLength 2/3/4, AllowNamesEndingInNumbers false, AllowedNames (list or string), ForbiddenNames (incl. overlapping AllowedNames); shadow args, lambdas, mlhs, numbered/it blocks. |
@@ -686,8 +686,11 @@ Default-enabled first, then by cost.
             (op/or/and-asgn, masgn/splat/nested mlhs, for, rescue =>, patterns, 
             named captures, args, `_01`/`_0`/bignum, CRLF, EUC-JP, binary, 
             invalid UTF-8, `_1 = x`) at TargetRubyVersion 2.7, 3.3, 3.4, 4.0 |
-| Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | bridge |  |
-| Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | bridge |  |
+| Lint/NumericOperationWithConstantResult | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own + default config, adversarial edge files 
+            (2.7 whitequark, 3.3 parser_prism, 3.4: `it`, `- 0`, blocks, block-pass, lvar 
+            vs vcall, op-asgn); difftest -a/-A on rails/mastodon/discourse and -A on the 
+            rubocop spec corpus; no config options |
+| Lint/OrAssignmentToConstant | pending | unsafe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own and default config), autocorrect -a/-A on rails/mastodon/discourse and specs. No options. |
 | Lint/RedundantDirGlobSort | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.7/3.0/3.2/3.3/3.4, edge files; autocorrect a/A |
 | Lint/RedundantRegexpQuantifiers | pending | safe | 0 | 0.00% | bridge |  |
 | Lint/RedundantTypeConversion | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs |
@@ -743,7 +746,7 @@ Default-enabled first, then by cost.
             ISO-8859-1/Shift_JIS LF/CRLF fixtures |
 | Style/ArrayIntersectWithSingleElement | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/BitwisePredicate | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
+| Style/CollectionCompact | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (43 offenses; -a/-A on a 9-dir mini corpus), AllowedReceivers variants (plain, dotted, const-qualified, ivar, self., non-array/nil to the bridge), TargetRubyVersion 2.3/2.5/2.6/2.7/3.0/3.1/3.3/3.4, Safe/SafeAutoCorrect, edge cases (&., numblock/itblock, block-arg shapes, to_enum/lazy, grep_v(::NilClass), heredocs, CRLF, ISO-8859-1, Shift_JIS); upstream's NoMethodError on a bare `grep_v(nil)` and an argument-less block reproduced as cop errors |
 | Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF) |
 | Style/CombinableDefined | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (`--only`), `-a`/`-A`; quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error) |
 | Style/ComparableBetween | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
@@ -762,7 +765,7 @@ Default-enabled first, then by cost.
             difftest -a/-A (rails, mastodon, discourse), -A also under class_new and class_new + string 
             AllowedParentClasses, specs -A; ~85 hand-written edge cases 
             incl. -A under every style |
-| Style/EmptyHeredoc | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial -a/-A |
+| Style/EmptyHeredoc | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (21 offenses) and its mini corpus, Style/StringLiterals variants (single, double_quotes, disabled double_quotes) on edge cases (quoted/backtick/dotted/nested/interpolated heredocs, several per line, &., numblock/itblock, `;` on the opener line, no final newline, CRLF, ISO-8859-1, Shift_JIS); the cop has no options of its own |
 | Style/EmptyStringInsideInterpolation | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, --only real corpus (src + default) in both styles, adversarial set (elsif outcomes, heredocs, CRLF, multibyte, command calls, nested interpolation); autocorrect a/A by hand |
 | Style/EndlessMethod | pending | safe | 0 | 0.00% | verified | zero diffs: spec corpus (29 groups), 5 repos src + default, every EnforcedStyle at 
             TargetRubyVersion 3.4 and 4.0, IndentationWidth/LineLength/IndentationStyle/
@@ -939,9 +942,7 @@ Default-enabled first, then by cost.
             super/call keys and non-string keys or values use the bridge |
 | Style/ConstantVisibility | false |  | 0 | 0.00% | bridge |  |
 | Style/Copyright | false | safe | 0 | 0.00% | bridge |  |
-| Style/DateTime | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (--only), AllowCoercion true/false and 
-            adversarial inputs, -a/-A; op-assign and multiple-assignment targets are Parser 
-            sends too |
+| Style/DateTime | false | unsafe | 0 | 0.00% | verified | zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/"no" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument) |
 | Style/DisableCopsWithinSourceCodeDirective | false | safe | 0 | 0.00% | verified | 0 diffs: spec corpus (12 configs), 13 scratch configs (AllowedCops incl. departments/non-strings/scalar, DisallowedCops, AllowedDirectives, AllowWithReason, AllowTrailingComment false/nil), default+src corpora, repos, full spec suite; -a/-A 0 diffs on repos, mini spec corpus and scratch; upstream's `sub` quirk (first occurrence anywhere in the comment) reproduced |
 | Style/DocumentationMethod | false |  | 0 | 0.00% | bridge |  |
 | Style/HashLookupMethod | false | unsafe | 0 | 0.00% | bridge |  |
