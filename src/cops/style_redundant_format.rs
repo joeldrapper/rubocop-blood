@@ -37,7 +37,7 @@
 //! `"1/0r".to_r`, `ArgumentError` from `Complex("1ri")` outside the
 //! rescue, ...) are reported as cop errors at the call.
 
-use super::bundler_gem_comment::gem_declaration::{is_parser_str, utf8_value};
+use super::bundler_gem_comment::gem_declaration::{is_parser_str, utf8_symbol_value, utf8_value};
 use super::style_format_string_token::format_string::{FormatSequence, FormatString};
 use super::util::{is_const, is_global_const, offense, parser_args, send_range, signed_numeric};
 use crate::offense::{Edit, Offense, Severity};
@@ -191,6 +191,7 @@ impl<'pr> Visit<'pr> for DstrFinder {
 /// `find_hash_value_node(hash, name).first`: the value of the first
 /// `(pair (sym name) _)` in pre-order.
 struct PairFinder<'pr, 'n> {
+    source: &'n crate::source::SourceFile,
     name: &'n [u8],
     found: Option<Node<'pr>>,
 }
@@ -202,7 +203,7 @@ impl<'pr> Visit<'pr> for PairFinder<'pr, '_> {
         }
         if let Some(s) = node.key().as_symbol_node()
             && !multiline_symbol(&s)
-            && s.unescaped() == self.name
+            && utf8_symbol_value(self.source, &s) == self.name
         {
             self.found = Some(node.value());
             return;
@@ -247,8 +248,21 @@ impl<'a> Checker<'a> {
         {
             let value = &args[0];
             if !self.string_with_format_sequence(value) {
+                // A binary source's text is `ASCII-8BIT`, which the UTF-8
+                // regexp of `escape_control_chars` refuses once it is not
+                // ASCII.
+                if self.source.encoding().is_binary() && !value.location().as_slice().is_ascii() {
+                    self.errors.push((
+                        send_range(call).0,
+                        Crash::new(
+                            "Encoding::CompatibilityError",
+                            "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)",
+                        ),
+                    ));
+                    return;
+                }
                 let replacement = escape_control_chars(&self.text(value));
-                self.add(call, &method, replacement);
+                self.add(call, &method, replacement.into_bytes());
                 return;
             }
         }
@@ -257,9 +271,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add(&mut self, call: &CallNode<'_>, method: &str, replacement: String) {
+    fn add(&mut self, call: &CallNode<'_>, method: &str, replacement: Vec<u8>) {
         let (begin, end) = send_range(call);
-        let message = format!("Use `{replacement}` directly instead of `{method}`.");
+        // Upstream's message keeps a binary source's bytes as they are.
+        let message = format!(
+            "Use `{}` directly instead of `{method}`.",
+            String::from_utf8_lossy(&replacement)
+        );
         self.offenses.push(offense(
             COP_NAME,
             Severity::Convention,
@@ -269,7 +287,7 @@ impl<'a> Checker<'a> {
             Some(vec![Edit {
                 begin,
                 end,
-                replacement: replacement.into_bytes(),
+                replacement,
                 replacement_json: None,
             }]),
         ));
@@ -410,16 +428,25 @@ impl<'a> Checker<'a> {
         for a in arguments {
             values.push(self.argument_value(a)?);
         }
-        let formatted = match rb::format(string, &values) {
+        let binary = self.source.encoding().is_binary();
+        let formatted = match rb::format_in(string, &values, binary) {
             Ok(s) => s,
             Err(FmtErr::Arg | FmtErr::Unsupported) => return Ok(()),
             Err(FmtErr::Raise(c)) => return Err(c),
         };
-        let Ok(formatted) = String::from_utf8(formatted) else {
-            return Err(Crash::new(
-                "ArgumentError",
-                "invalid byte sequence in UTF-8",
-            ));
+        // A binary source's literals are `ASCII-8BIT`: the result is never
+        // broken, and `escape_control_chars` matches its UTF-8 regexp
+        // against the bytes as they are.
+        let body = if binary {
+            escape_control_chars_binary(&formatted)
+        } else {
+            let Ok(formatted) = String::from_utf8(formatted) else {
+                return Err(Crash::new(
+                    "ArgumentError",
+                    "invalid byte sequence in UTF-8",
+                ));
+            };
+            escape_control_chars(&formatted).into_bytes()
         };
         let Some(first) = first else {
             return Err(Crash::new(
@@ -427,7 +454,7 @@ impl<'a> Checker<'a> {
                 "undefined method `begin' for an instance of Parser::Source::Map",
             ));
         };
-        let replacement = self.quote(&formatted, call, first);
+        let replacement = self.quote(&body, call, first);
         self.add(call, method, replacement);
         Ok(())
     }
@@ -485,7 +512,11 @@ impl<'a> Checker<'a> {
             && (sequence.is_annotated() || sequence.is_template())
         {
             let name = sequence.name.as_deref().unwrap_or_default();
-            let mut f = PairFinder { name, found: None };
+            let mut f = PairFinder {
+                source: self.source,
+                name,
+                found: None,
+            };
             f.visit(&h);
             return f.found;
         }
@@ -636,7 +667,10 @@ impl<'a> Checker<'a> {
         Ok(match self.kind(node) {
             K::Str => Val::Str(self.str_value(node)),
             K::Dstr => Val::Str(self.dstr_value(node)),
-            K::Sym => Val::Sym(node.as_symbol_node().unwrap().unescaped().to_vec()),
+            K::Sym => Val::Sym(utf8_symbol_value(
+                self.source,
+                &node.as_symbol_node().unwrap(),
+            )),
             K::Int => Val::Int(self.int_value(node)),
             K::Float => Val::Float(self.float_value(node)),
             // `node_parts[0]`, a node: not reproduced.
@@ -782,10 +816,10 @@ impl<'a> Checker<'a> {
     /// `quote`.
     fn quote(
         &self,
-        string: &str,
+        body: &[u8],
         call: &CallNode<'_>,
         first: &ruby_prism::StringNode<'_>,
-    ) -> String {
+    ) -> Vec<u8> {
         let text = |l: Option<ruby_prism::Location<'_>>| {
             l.map_or(String::new(), |l| {
                 self.source
@@ -813,7 +847,10 @@ impl<'a> Checker<'a> {
                 start = format!("%Q{c}");
             }
         }
-        format!("{start}{}{end}", escape_control_chars(string))
+        let mut out = start.into_bytes();
+        out.extend_from_slice(body);
+        out.extend_from_slice(end.as_bytes());
+        out
     }
 }
 
@@ -875,6 +912,26 @@ fn to_i(digits: &[u8]) -> u64 {
 }
 
 /// `string.gsub(/\p{Cc}/) { |s| s.dump[1..-2] }`.
+/// `escape_control_chars` of an `ASCII-8BIT` string: the bytes that form
+/// a control character in UTF-8 (`\p{Cc}`) are dumped byte by byte, the
+/// rest (invalid sequences included) kept.
+fn escape_control_chars_binary(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for chunk in s.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            let c = ch as u32;
+            if (0x80..=0x9f).contains(&c) {
+                // `"\u0085".b.dump`: each byte of its UTF-8 form.
+                out.extend(format!("\\xC2\\x{c:02X}").bytes());
+            } else {
+                out.extend(escape_control_chars(ch.encode_utf8(&mut [0; 4])).bytes());
+            }
+        }
+        out.extend_from_slice(chunk.invalid());
+    }
+    out
+}
+
 fn escape_control_chars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -2212,6 +2269,24 @@ pub mod rb {
         Ok(())
     }
 
+    thread_local! {
+        /// The strings are `ASCII-8BIT`: a character is a byte.
+        static BINARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn binary() -> bool {
+        BINARY.with(|b| b.get())
+    }
+
+    /// [`format`] with the strings in `ASCII-8BIT` (a binary source) when
+    /// `binary`, in UTF-8 otherwise.
+    pub fn format_in(f: &[u8], args: &[Val], binary: bool) -> Result<Vec<u8>, FmtErr> {
+        let old = BINARY.with(|b| b.replace(binary));
+        let r = format(f, args);
+        BINARY.with(|b| b.set(old));
+        r
+    }
+
     /// `Kernel#format(fmt, *args)`.
     pub fn format(f: &[u8], args: &[Val]) -> Result<Vec<u8>, FmtErr> {
         let mut st = State {
@@ -2289,7 +2364,11 @@ pub mod rb {
                         let start = p;
                         let term = if c == b'<' { b'>' } else { b'}' };
                         while p < end && f[p] != term {
-                            p += utf8_len(f[p]).min(end - p);
+                            p += if binary() {
+                                1
+                            } else {
+                                utf8_len(f[p]).min(end - p)
+                            };
                         }
                         if p >= end {
                             return Err(FmtErr::Arg);
@@ -2434,7 +2513,11 @@ pub mod rb {
         let s = to_s(v)?;
         let mut len = s.len();
         if flags & (FPREC | FWIDTH) != 0 {
-            let starts = char_starts(&s);
+            let starts = if binary() {
+                (0..s.len()).collect()
+            } else {
+                char_starts(&s)
+            };
             let mut slen = starts.len() as i64;
             if flags & FPREC != 0 && prec < slen {
                 len = starts[prec as usize];
