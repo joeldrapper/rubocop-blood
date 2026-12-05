@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 61 | 0 | 190 | 143 | 394 |
-| pending | 115 | 0 | 28 | 20 | 163 |
+| pending | 114 | 0 | 29 | 20 | 163 |
 | false | 29 | 0 | 14 | 13 | 56 |
 
 ## All cops
@@ -723,7 +723,7 @@ Default-enabled first, then by cost.
 | Style/SelectByRange | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/SelectByRegexp | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/SendWithLiteralMethodName | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/SingleLineDoEndBlock | pending | safe | 0 | 0.00% | bridge |  |
+| Style/SingleLineDoEndBlock | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 5 repos (default + src), InspectBlocks/LineLength/tab-width scratch configs and repos with InspectBlocks; autocorrect -a/-A (repos + rubocop spec mini corpus); single_line? is do/end on one line (a chained block spanning lines counts) |
 | Style/StringChars | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/SuperArguments | pending | safe | 0 | 0.00% | bridge |  |
 | Style/SuperWithArgsParentheses | pending | safe | 0 | 0.00% | bridge |  |
