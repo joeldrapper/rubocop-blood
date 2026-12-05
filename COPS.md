@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 22 | 0 | 174 | 198 | 394 |
+| true | 22 | 0 | 172 | 200 | 394 |
 | pending | 26 | 0 | 64 | 73 | 163 |
 | false | 9 | 0 | 18 | 29 | 56 |
 
@@ -43,7 +43,7 @@ Default-enabled first, then by cost.
 | Lint/CopDirectiveSyntax | true | safe | 4345 | 0.81% | ported | 0 diffs: spec corpus, corpus (own/default config). An ambiguous cop name 
             (upstream raises) ends the investigation silently |
 | Style/BlockDelimiters | true | safe | 4158 | 0.77% | ported | all four styles native; `parent.children.last == node` (semantic) approximated by identity or equal source |
-| Naming/VariableNumber | true |  | 3943 | 0.73% | ported | 0 diffs: spec corpus g01-g10 (53 offenses), 10 corpus variants (7629), stress on 5 default repos: snake_case, non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers/AllowedPatterns/IgnoredPatterns, Ruby 2.7 and 3.4 (3.8k-20k each); class emitter and its NoMethodError reproduced |
+| Naming/VariableNumber | true |  | 3943 | 0.73% | verified | 0 diffs (2026-12-05): spec corpus g01-g10 (53), default/* and src/* (7629), repo difftest, spec-suite difftest (94); stress: normalcase/snake_case/non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers, AllowedPatterns, Ruby 2.7 and 3.4 on rails/rubocop-rspec/mastodon and edge cases (quoted/multiline symbols, setters/operators, ivars/cvars/gvars, pattern captures, numbered params, CRLF, non-ASCII); class emitter and its NoMethodError reproduced; Preview disables it; no autocorrect upstream |
 | Layout/EndAlignment | true | safe | 3927 | 0.73% | ported | 0 diffs incl. edits: spec corpus (g01-g07, all 3 styles) and all 10 corpus variants (251 offenses) |
 | Lint/Void | true | safe | 3874 | 0.72% | ported | 0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` (for collection, ensure body) reproduced except for blocks/`if`s etc. that are equal but laid out differently (`foo { v }` vs `foo {  v  }`) |
 | Metrics/BlockNesting | true |  | 3741 | 0.70% | ported | 0 diffs: spec corpus, 10 corpus variants, Max 0/1 stress (CountBlocks, CountModifierForms, Ruby 2.7, 3.4) |
@@ -57,7 +57,7 @@ Default-enabled first, then by cost.
 | Layout/ElseAlignment | true | safe | 3313 | 0.62% | ported | 0 diffs incl. edits: spec corpus (g01-g05, keyword/variable, tabs) and all 10 corpus variants (237 offenses) |
 | Layout/FirstHashElementIndentation | true | safe | 3286 | 0.61% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 45 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses, -a/-A 0 correction diffs); native autocorrect via the shared MultilineElementIndentation mixin |
 | Layout/FirstArgumentIndentation | true | safe | 3206 | 0.60% | bridge |  |
-| Naming/VariableName | true |  | 3047 | 0.57% | ported | 0 diffs on specs, corpus and option stress (both styles, allowed/forbidden identifiers and patterns, Ruby 2.7/3.4). |
+| Naming/VariableName | true |  | 3047 | 0.57% | verified | 0 diffs (2026-12-05): spec corpus, default/* and src/* copdiff, repo difftest, spec-suite difftest; option stress (snake_case/camelCase, Allowed/Forbidden Identifiers/Patterns, Ruby 2.7/3.4); edge cases (pattern captures, numbered/it params, for, op-assign, masgn, block-locals, kwargs, forwarding, CRLF, non-ASCII). Non-ASCII "constants" (`Ω = 1`) are lvasgn/lvar under parser_whitequark, with Parser scopes and named captures. No autocorrect upstream. |
 | Layout/DefEndAlignment | true | safe | 2967 | 0.55% | ported | 0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses) |
 | Layout/SpaceAroundMethodCallOperator | true | safe | 2949 | 0.55% | ported | 0 diffs incl. edits: spec corpus (51 files, 44 offenses), extra edge cases (op-assign, casgn, CRLF, BOM) and all 10 corpus variants (1 offense) |
 | Layout/HashAlignment | true | safe | 2930 | 0.54% | bridge |  |
