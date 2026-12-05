@@ -143,6 +143,12 @@ fn and_send<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
 impl Checker<'_> {
     /// Whether `node` is Parser's `(int value)`.
     fn int(&self, node: &Node<'_>, value: u32) -> bool {
+        // Parser reads `__LINE__` as `(int line)`.
+        if node.as_source_line_node().is_some() {
+            let start = node.location().start() as usize;
+            let line = 1 + self.eq.src[..start].iter().filter(|&&b| b == b'\n').count();
+            return line == value as usize;
+        }
         let lit = if let Some(i) = node.as_integer_node() {
             Some(i)
         } else if self.whitequark {
