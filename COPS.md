@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 18 | 0 | 132 | 244 | 394 |
+| true | 18 | 0 | 131 | 245 | 394 |
 | pending | 20 | 0 | 61 | 82 | 163 |
 | false | 8 | 0 | 13 | 35 | 56 |
 
@@ -41,7 +41,7 @@ Default-enabled first, then by cost.
 | Naming/VariableNumber | true |  | 3943 | 0.73% | verified | 0 diffs (2026-12-05): spec corpus g01-g10 (53), default/* and src/* (7629), repo difftest, spec-suite difftest (94); stress: normalcase/snake_case/non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers, AllowedPatterns, Ruby 2.7 and 3.4 on rails/rubocop-rspec/mastodon and edge cases (quoted/multiline symbols, setters/operators, ivars/cvars/gvars, pattern captures, numbered params, CRLF, non-ASCII); class emitter and its NoMethodError reproduced; Preview disables it; no autocorrect upstream |
 | Layout/EndAlignment | true | safe | 3927 | 0.73% | ported | 0 diffs incl. edits: spec corpus (g01-g07, all 3 styles) and all 10 corpus variants (251 offenses) |
 | Lint/Void | true | safe | 3874 | 0.72% | ported | 0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` (for collection, ensure body) reproduced except for blocks/`if`s etc. that are equal but laid out differently (`foo { v }` vs `foo {  v  }`) |
-| Metrics/BlockNesting | true |  | 3741 | 0.70% | ported | 0 diffs: spec corpus, 10 corpus variants, Max 0/1 stress (CountBlocks, CountModifierForms, Ruby 2.7, 3.4) |
+| Metrics/BlockNesting | true |  | 3741 | 0.70% | verified | 0 diffs: spec corpus 20, edge files x 60 configs (Max 0/1/2/3/5 x CountBlocks x CountModifierForms x Ruby 2.7/3.4/parser_prism), 5 repos own+default 338, 21 stress variants on default repos (1.16M offenses) |
 | Style/TrailingCommaInArguments | true | safe | 3685 | 0.68% | verified | verified 2026-12-05: 0 diffs offenses + -a/-A on spec corpus, 5 repos default/src, spec suite (mini for -a/-A), 4 styles x Ruby 2.7/3.4 x both parser engines, adversarial inputs |
 | Style/StringLiteralsInInterpolation | true | safe | 3501 | 0.65% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), fixtures for both EnforcedStyles, Preview, bad style, TargetRubyVersion 2.6/3.4 (_1/it blocks), CRLF, latin-1/shift_jis/invalid UTF-8, heredocs, dsym, regexp, %r, %W/%I, xstr nesting, csend, ::Const, directives, escapes and %/?/__FILE__ literals |
 | Metrics/BlockLength | true |  | 3499 | 0.65% | verified | Verified 0 diffs vs RuboCop 1.92.3: spec corpus (13); edge corpus with 3 configs (AllowedMethods incl. Recv.meth/.meth forms, AllowedPatterns, lambda/super/Class.new, Ruby 3.4, default *.gemspec Exclude; 14/17/9); 5 repos own+default config (19820); 18 stress variants on the 5 default/ repos (Max 0/5, CountComments, CountAsOne each type and all four, AllowedMethods, AllowedPatterns, deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns, Ruby 2.7/3.4, parser_prism). |
