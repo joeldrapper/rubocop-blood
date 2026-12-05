@@ -142,6 +142,29 @@ fn parser_gem_dedents_squiggly_xstr_continuations() {
 }
 
 #[test]
+fn parser_gem_dedents_decoded_escapes_in_squiggly_xstr() {
+    let src = |esc: &str| format!("x = <<~`SH`\n  #{{x}}\\\n{esc}\\\n{esc}\\\n  #{{z}}\nSH\nfoo\n");
+    // Each escape decodes to whitespace, so the middle `str` dedents to
+    // nothing and is dropped.
+    for esc in ["\\x20", "\\040", "\\s"] {
+        let src = src(esc);
+        let col = if esc == "\\s" { 3 } else { 5 };
+        assert_eq!(
+            run_with(src.as_bytes(), "space", "2.7").0,
+            [(2, 7, 1), (3, col, 1), (4, col, 1)],
+            "{esc}"
+        );
+        assert_eq!(run(src.as_bytes(), "space").0, [(2, 7, 1)], "{esc}");
+    }
+    // A tab, or a backslash ahead of the line break, keeps the `str`.
+    for esc in ["\\x09", "\\u{20 9}", "\\x5c", "\\cI"] {
+        let src = src(esc);
+        assert_eq!(run_with(src.as_bytes(), "space", "2.7").0, [], "{esc}");
+        assert_eq!(run(src.as_bytes(), "space").0, [(2, 7, 1)], "{esc}");
+    }
+}
+
+#[test]
 fn stops_at_the_last_token_line() {
     let src = b"a = 1 +\\\n  2\n__END__\nfoo\\\n";
     assert_eq!(run(src, "space").0, [(1, 8, 1)]);

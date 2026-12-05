@@ -504,29 +504,139 @@ fn heredoc_children(src: &[u8], opening: &[u8], parts: &[Part<'_>]) -> (Vec<Chil
     (children, indented)
 }
 
-/// A `<<~` heredoc `str` value as the Parser gem's lexer builds it: a line
-/// continuation stays as `\\\n`. Escapes that cannot be whitespace become
-/// `x`, which is all `parser_dedent` needs to tell.
+/// A `<<~` heredoc `str` value as the Parser gem's lexer builds it:
+/// escapes decoded, but a line continuation kept as `\\\n`.
 fn parser_heredoc_value(raw: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(raw.len());
     let mut j = 0;
     while j < raw.len() {
-        if raw[j] == b'\\' && j + 1 < raw.len() {
-            match raw[j + 1] {
-                b'\n' => v.extend_from_slice(b"\\\n"),
-                b'\\' => v.push(b'\\'),
-                b't' => v.push(b'\t'),
-                b's' | b' ' => v.push(b' '),
-                b'n' => v.push(b'\n'),
-                _ => v.push(b'x'),
-            }
+        if raw[j] == b'\\' && raw.get(j + 1) == Some(&b'\n') {
+            v.extend_from_slice(b"\\\n");
             j += 2;
+        } else if raw[j] == b'\\' {
+            j += decode_escape(raw, j, &mut v);
         } else {
             v.push(raw[j]);
             j += 1;
         }
     }
     v
+}
+
+/// Decodes the double-quoted escape at `raw[j]` (a backslash) into `out`,
+/// as Ruby does, and returns its length.
+fn decode_escape(raw: &[u8], j: usize, out: &mut Vec<u8>) -> usize {
+    let Some(&c) = raw.get(j + 1) else {
+        out.push(b'\\');
+        return 1;
+    };
+    // Up to `max` digits in `radix` from `k`: (value, end).
+    let digits = |k: usize, max: usize, radix: u32| {
+        let mut value = 0u32;
+        let mut e = k;
+        while e < raw.len() && e < k + max {
+            let Some(d) = (raw[e] as char).to_digit(radix) else {
+                break;
+            };
+            value = value * radix + d;
+            e += 1;
+        }
+        (value, e)
+    };
+    let push_char = |out: &mut Vec<u8>, cp: u32| {
+        let ch = char::from_u32(cp).unwrap_or('x');
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    };
+    let byte = match c {
+        b'x' => {
+            let (value, e) = digits(j + 2, 2, 16);
+            out.push(value as u8);
+            return e - j;
+        }
+        b'0'..=b'7' => {
+            let (value, e) = digits(j + 1, 3, 8);
+            out.push((value & 0xff) as u8);
+            return e - j;
+        }
+        b'u' if raw.get(j + 2) == Some(&b'{') => {
+            let mut k = j + 3;
+            loop {
+                while matches!(raw.get(k), Some(b' ' | b'\t')) {
+                    k += 1;
+                }
+                if raw.get(k).is_none_or(|&b| b == b'}') {
+                    return (k + 1).min(raw.len()) - j;
+                }
+                let (cp, e) = digits(k, 6, 16);
+                if e == k {
+                    return k - j;
+                }
+                push_char(out, cp);
+                k = e;
+            }
+        }
+        b'u' => {
+            let (cp, e) = digits(j + 2, 4, 16);
+            push_char(out, cp);
+            return e - j;
+        }
+        b'c' => return control(raw, j, j + 2, out),
+        b'C' if raw.get(j + 2) == Some(&b'-') => return control(raw, j, j + 3, out),
+        b'M' if raw.get(j + 2) == Some(&b'-') => {
+            let mut inner = vec![];
+            let n = escaped_target(raw, j + 3, &mut inner);
+            out.push(inner.first().map_or(0x80, |b| b | 0x80));
+            return 3 + n;
+        }
+        b'a' => 7,
+        b'b' => 8,
+        b'e' => 0x1b,
+        b'f' => 0x0c,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b's' => b' ',
+        b't' => b'\t',
+        b'v' => 0x0b,
+        _ => {
+            // Any other character stands for itself.
+            let len = match c {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            }
+            .min(raw.len() - j - 1);
+            out.extend_from_slice(&raw[j + 1..j + 1 + len]);
+            return 1 + len;
+        }
+    };
+    out.push(byte);
+    2
+}
+
+/// The character a control or meta escape applies to, at `k`: decoded into
+/// `out` if it is an escape itself. Returns its length.
+fn escaped_target(raw: &[u8], k: usize, out: &mut Vec<u8>) -> usize {
+    match raw.get(k) {
+        Some(b'\\') => decode_escape(raw, k, out),
+        Some(&b) => {
+            out.push(b);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `\cX` or `\C-X` starting at `j`, its target at `k`.
+fn control(raw: &[u8], j: usize, k: usize, out: &mut Vec<u8>) -> usize {
+    let mut inner = vec![];
+    let n = escaped_target(raw, k, &mut inner);
+    out.push(match inner.first() {
+        Some(b'?') => 0x7f,
+        Some(b) => b & 0x9f,
+        None => 0,
+    });
+    k + n - j
 }
 
 /// `Parser::Lexer::Dedenter#dedent`.
