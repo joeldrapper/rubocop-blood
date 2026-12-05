@@ -70,7 +70,9 @@ impl super::NativeCop for OneClassPerFile {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), &self.allowed_classes)
+        check(&file.parse.node(), &self.allowed_classes, &|b| {
+            file.source.decode_bytes(b).into_owned()
+        })
     }
 }
 
@@ -95,7 +97,14 @@ fn top_level_statements<'pr>(root: &Node<'pr>) -> Vec<Node<'pr>> {
     stmts
 }
 
-pub fn check(root: &Node<'_>, allowed_classes: &[String]) -> Vec<Offense> {
+/// `decode` turns a constant name's source bytes into UTF-8, as Parser's
+/// buffer re-encodes them, so names in non-UTF-8 files compare with the
+/// (UTF-8) `AllowedClasses` entries as upstream's do.
+pub fn check(
+    root: &Node<'_>,
+    allowed_classes: &[String],
+    decode: &dyn Fn(&[u8]) -> String,
+) -> Vec<Offense> {
     let mut offenses = vec![];
     let mut definitions = 0usize;
     for node in top_level_statements(root) {
@@ -114,10 +123,8 @@ pub fn check(root: &Node<'_>, allowed_classes: &[String]) -> Vec<Offense> {
         } else {
             continue;
         };
-        if allowed_classes
-            .iter()
-            .any(|a| a.as_bytes() == short_name.as_slice())
-        {
+        let short_name = decode(short_name.as_slice());
+        if allowed_classes.iter().any(|a| *a == short_name) {
             continue;
         }
         definitions += 1;
@@ -144,10 +151,12 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let allowed: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
-        check(&result.node(), &allowed)
-            .into_iter()
-            .map(|o| src[o.begin..o.end].to_string())
-            .collect()
+        check(&result.node(), &allowed, &|b| {
+            String::from_utf8_lossy(b).into_owned()
+        })
+        .into_iter()
+        .map(|o| src[o.begin..o.end].to_string())
+        .collect()
     }
 
     fn found(src: &str) -> Vec<String> {
