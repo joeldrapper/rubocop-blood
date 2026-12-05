@@ -19,10 +19,14 @@
 //!   joined with the last. The message quotes the min receiver's and the
 //!   offender's `source` (CRLF as LF); the correction replaces the offender
 //!   with `"#{receiver.source}.minmax"`.
+//! * Receivers compare with [`ParserEq::equal`] (Parser node `==`, so
+//!   `1i == 1.0i`).
 //! * parser_whitequark lexes a spaced sign before a numeric literal into the
-//!   literal (`- 1.min` is `(send (int -1) :min)`, receiver source `- 1`),
-//!   where Prism has `-@` around the whole call chain; such an element is
-//!   taken apart as Parser sees it ([`folded_send`]).
+//!   literal (`- 1.min` is `(send (int -1) :min)`, receiver source `- 1`;
+//!   `x(- 1.foo)` is `x(-1.foo)`), where Prism has `-@` around the whole
+//!   operand; elements holding such a sign are matched in a reparse of the
+//!   source with the signs moved onto their literals
+//!   ([`Checker::folded_receiver_range`]).
 
 use super::util::ParserEq;
 use crate::offense::{Edit, Offense, Severity};
@@ -33,9 +37,9 @@ pub const COP_NAME: &str = "Style/MinMax";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MinMax),
-    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, _1/it, rescue lists, whitequark `- 1.min` folding); left Ported: ParserEq compares literal-block receivers by source (`[a.tap {}.min, a.tap { }.max]`) and does not fold `(- 1.foo)` under parser_whitequark",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, 5 default repos, src repos at Ruby 2.7 (parser_whitequark) and 3.4, edge files (CRLF/BOM, tabs, multibyte, Latin-1, heredocs, comments, csend, rescue lists, literal-block receivers incl. _1/it/params/whitespace, complex `1i == 1.0i`, whitequark `- 1` folding at any depth incl. across newlines/comments and with __LINE__)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -148,112 +152,163 @@ fn plain_send<'pr>(node: &Node<'pr>, name: &[u8]) -> Option<Node<'pr>> {
     call.receiver()
 }
 
-/// The `$_receiver` a candidate element captures: its Parser `==` form and
-/// its source range.
-struct Receiver {
-    sexp: Vec<u8>,
-    begin: usize,
-    end: usize,
-}
-
-/// Under parser_whitequark, `- 1.foo.min` (Prism: `-@` around
-/// `1.foo.min`) is `(send (send (int -1) :foo) :min)`: the sign folds into
-/// the chain's leftmost numeric literal. Returns the Parser receiver of
-/// such an element when its call is a plain `name`.
-fn folded_send(node: &Node<'_>, name: &[u8], eq: &ParserEq<'_>) -> Option<Receiver> {
-    let sign = node.as_call_node()?;
-    let call = sign.receiver()?;
-    // The sign as `signed_numeric` takes it: `-`/`+` written before its
-    // operand, no dot, no arguments.
-    if !matches!(sign.name().as_slice(), b"-@" | b"+@")
-        || sign.call_operator_loc().is_some()
-        || sign.arguments().is_some()
-        || sign.block().is_some()
-        || sign.location().start() >= call.location().start()
-    {
-        return None;
+/// Under parser_whitequark, a sign written apart from an unsigned numeric
+/// literal (`- 1.foo`, `x(+ 1)`, even across a newline or comment) lexes as
+/// a signed literal: whitequark reads `- 1<rest>` exactly as `-1<rest>`
+/// (`- 1.foo` is `(send (int -1) :foo)`), where Prism keeps `-@` around
+/// the whole operand. Returns each such sign inside `node` as (sign offset,
+/// literal offset).
+fn folded_signs(node: &Node<'_>, src: &[u8], out: &mut Vec<(usize, usize)>) {
+    struct Signs<'a> {
+        src: &'a [u8],
+        out: &'a mut Vec<(usize, usize)>,
     }
-    let receiver = plain_send(&call, name)?;
-    let mut sexp = eq.sexp(&receiver);
-    let end = receiver.location().end() as usize;
-    // The chain's leftmost node: an unsigned numeric literal.
-    let mut lit = receiver;
-    while let Some(r) = lit.as_call_node().and_then(|c| c.receiver()) {
-        lit = r;
-    }
-    let numeric = lit.as_integer_node().is_some()
-        || lit.as_float_node().is_some()
-        || lit.as_rational_node().is_some()
-        || lit.as_imaginary_node().is_some();
-    let lit_src = lit.location().as_slice();
-    if !numeric || !lit_src.first().is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    // The signed literal as Prism reads `-1`, serialized as `ParserEq` does
-    // any numeric literal, in place of the unsigned one (the leftmost leaf
-    // comes first in the prefix serialization).
-    let mut signed = sign.message_loc()?.as_slice()[..1].to_vec();
-    signed.extend_from_slice(lit_src);
-    let parsed = ruby_prism::parse(&signed);
-    let program = parsed.node();
-    let stmt = program
-        .as_program_node()?
-        .statements()
-        .body()
-        .iter()
-        .next()?;
-    let signed_sexp = ParserEq {
-        src: &signed,
-        file_path: None,
-        fold_signed_numeric: true,
-        stale_heredoc_hash: false,
-        legacy_static_regexp: false,
-        transcoded: false,
-    }
-    .sexp(&stmt);
-    let unsigned_sexp = eq.sexp(&lit);
-    let at = sexp
-        .windows(unsigned_sexp.len())
-        .position(|w| w == unsigned_sexp.as_slice())?;
-    sexp.splice(at..at + unsigned_sexp.len(), signed_sexp);
-    Some(Receiver {
-        sexp,
-        begin: sign.location().start() as usize,
-        end,
-    })
-}
-
-impl Checker<'_> {
-    /// The receiver `(send [$_receiver !nil?] <name>)` captures from an
-    /// element, if it matches.
-    fn receiver(&self, node: &Node<'_>, name: &[u8]) -> Option<Receiver> {
-        if self.eq.fold_signed_numeric
-            && let Some(r) = folded_send(node, name, self.eq)
-        {
-            return Some(r);
+    impl<'pr> Visit<'pr> for Signs<'_> {
+        fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+            // The sign as `signed_numeric` takes it: `-`/`+` written before
+            // its operand, no dot, no arguments, and the operand's first
+            // token a numeric literal written without a sign.
+            if matches!(node.name().as_slice(), b"-@" | b"+@")
+                && node.call_operator_loc().is_none()
+                && node.arguments().is_none()
+                && node.block().is_none()
+                && let Some(r) = node.receiver()
+            {
+                let (sign, lit) = (
+                    node.location().start() as usize,
+                    r.location().start() as usize,
+                );
+                if sign < lit && self.src.get(lit).is_some_and(u8::is_ascii_digit) {
+                    self.out.push((sign, lit));
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
         }
-        let r = plain_send(node, name)?;
-        Some(Receiver {
-            sexp: self.eq.sexp(&r),
-            begin: r.location().start() as usize,
-            end: r.location().end() as usize,
-        })
     }
+    Signs { src, out }.visit(node);
+}
+
+/// The first node (outermost, in source order) that ends at `end` and
+/// starts within `lo..=hi`.
+fn node_at<'pr>(root: &Node<'pr>, lo: usize, hi: usize, end: usize) -> Option<Node<'pr>> {
+    struct Find<'pr> {
+        lo: usize,
+        hi: usize,
+        end: usize,
+        found: Option<Node<'pr>>,
+    }
+    impl<'pr> Find<'pr> {
+        fn enter(&mut self, node: Node<'pr>) {
+            let loc = node.location();
+            let (s, e) = (loc.start() as usize, loc.end() as usize);
+            if self.found.is_none() && e == self.end && (self.lo..=self.hi).contains(&s) {
+                self.found = Some(node);
+            }
+        }
+    }
+    impl<'pr> Visit<'pr> for Find<'pr> {
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            self.enter(node);
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            self.enter(node);
+        }
+    }
+    let mut f = Find {
+        lo,
+        hi,
+        end,
+        found: None,
+    };
+    f.visit(root);
+    f.found
 }
 
 impl Checker<'_> {
+    /// `min_max_candidate`: the min receiver's source range when `min` and
+    /// `max` are `(send [$_receiver !nil?] :min)` and
+    /// `(send [$_receiver !nil?] :max)` on `==` receivers.
+    fn receiver_range(&self, min: &Node<'_>, max: &Node<'_>) -> Option<(usize, usize)> {
+        let mut signs = vec![];
+        if self.eq.fold_signed_numeric {
+            folded_signs(min, self.eq.src, &mut signs);
+            folded_signs(max, self.eq.src, &mut signs);
+        }
+        if signs.is_empty() {
+            let (a, b) = (plain_send(min, b"min")?, plain_send(max, b"max")?);
+            let loc = a.location();
+            return self
+                .eq
+                .equal(&a, &b)
+                .then_some((loc.start() as usize, loc.end() as usize));
+        }
+        self.folded_receiver_range(min, max, &signs)
+    }
+
+    /// [`Self::receiver_range`] for elements holding signs whitequark folds
+    /// ([`folded_signs`]): the source is rewritten with each sign moved onto
+    /// its literal (`- 1.foo` becomes ` -1.foo`, same length, so every other
+    /// offset holds) and parsed again, so Prism reads the signed literal as
+    /// whitequark does, and the elements are matched in that parse.
+    fn folded_receiver_range(
+        &self,
+        min: &Node<'_>,
+        max: &Node<'_>,
+        signs: &[(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let raw = self.eq.src;
+        // The parsed text blanks what lies between a sign and its literal
+        // (whitespace, comments, line continuations); `ParserEq` reads the
+        // text with the gap's line breaks kept, for `__LINE__`.
+        let mut parsed = raw.to_vec();
+        for &(sign, lit) in signs {
+            parsed[sign..lit].fill(b' ');
+            parsed[lit - 1] = raw[sign];
+        }
+        let mut text = parsed.clone();
+        for &(sign, lit) in signs {
+            // As many line breaks as the gap held, ahead of the moved sign.
+            let lines = raw[sign..lit].iter().filter(|&&b| b == b'\n').count();
+            text[sign..sign + lines].fill(b'\n');
+        }
+        let result = ruby_prism::parse(&parsed);
+        let root = result.node();
+        // An element moved right at most by its own leading sign.
+        let moved = |n: &Node<'_>| {
+            let start = n.location().start() as usize;
+            let hi = signs
+                .iter()
+                .find(|&&(sign, _)| sign == start)
+                .map_or(start, |&(_, lit)| lit - 1);
+            node_at(&root, start, hi, n.location().end() as usize)
+        };
+        let (min, max) = (moved(min)?, moved(max)?);
+        let (a, b) = (plain_send(&min, b"min")?, plain_send(&max, b"max")?);
+        let eq = ParserEq {
+            src: &text,
+            ..*self.eq
+        };
+        if !eq.equal(&a, &b) {
+            return None;
+        }
+        // Back to the source: a receiver starting at a moved sign starts
+        // where the sign was written.
+        let loc = a.location();
+        let start = loc.start() as usize;
+        let begin = signs
+            .iter()
+            .find(|&&(_, lit)| lit - 1 == start)
+            .map_or(start, |&(sign, _)| sign);
+        Some((begin, loc.end() as usize))
+    }
+
     fn candidate(&mut self, children: &[Node<'_>], begin: usize, end: usize) {
         let [min, max] = children else {
             return;
         };
-        let (Some(receiver), Some(other)) =
-            (self.receiver(min, b"min"), self.receiver(max, b"max"))
-        else {
+        let Some((rb, re)) = self.receiver_range(min, max) else {
             return;
         };
-        if receiver.sexp != other.sexp {
-            return;
-        }
         if self
             .offenses
             .iter()
@@ -261,7 +316,6 @@ impl Checker<'_> {
         {
             return;
         }
-        let (rb, re) = (receiver.begin, receiver.end);
         let message = format!(
             "Use `{}.minmax` instead of `{}`.",
             self.source.text(rb, re),
@@ -359,8 +413,22 @@ mod tests {
                 "- 1.foo.minmax\n".into()
             )]
         );
+        assert_eq!(
+            run("[x(- 1.foo).min, x(-1.foo).max]\n")[0].1,
+            "Use `x(- 1.foo).minmax` instead of `[x(- 1.foo).min, x(-1.foo).max]`."
+        );
+        assert_eq!(
+            run("return -\n1.foo.min, -1.foo.max\n")[0].2,
+            "return -\n1.foo.minmax\n"
+        );
         assert!(run("[- 1.min, 1.max]\n").is_empty());
         assert!(run("[- -1.min, 1.max]\n").is_empty());
+    }
+
+    #[test]
+    fn complex_eq() {
+        assert_eq!(run("[x(1i).min, x(1.0i).max]\n").len(), 1);
+        assert!(run("[x(1i).min, x(2i).max]\n").is_empty());
     }
 
     #[test]
