@@ -70,6 +70,10 @@ impl super::NativeCop for IfWithSemicolon {
         };
         Ok(Box::new(Configured { prism }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured {

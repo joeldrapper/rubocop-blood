@@ -45,9 +45,11 @@ const MSG_WITHOUT_SAFE: &str =
     "Use `==` if you meant to do a comparison or move the assignment up out of the condition.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AssignmentInCondition),
-    notes: "0 diffs: spec corpus, corpus (own/default config)",
+    notes: "0 diffs: spec corpus, 5 repos own + default config, AllowSafeAssignment: false \
+            on default repos, adversarial edge files (2.7 and 3.4, both option values); \
+            autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop specs",
 };
 
 pub struct AssignmentInCondition;
@@ -71,6 +73,10 @@ impl super::NativeCop for AssignmentInCondition {
                 .get("AllowSafeAssignment")
                 .is_some_and(Value::truthy),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

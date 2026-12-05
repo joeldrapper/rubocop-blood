@@ -36,9 +36,13 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Bundler/InsecureProtocolSource";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&InsecureProtocolSource),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A, AllowHttpProtocol fixtures",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (difftest + spec mini corpus + \
+            fixtures), fixtures for AllowHttpProtocol true/false/nil/0/'no', Include \
+            (Gemfile/gems.rb/*.gemfile/override), TargetRubyVersion 2.6/3.4, sym spellings \
+            (:\"x\", %s, escapes, dsym), str spellings (dq/%q/escapes/continuation/dstr/heredoc), \
+            block/&blk/extra args/splat/receiver/csend, directives, CRLF, non-UTF-8/magic encoding",
 };
 
 const MSG_HTTP_PROTOCOL: &str = "Use `https://rubygems.org` instead of `http://rubygems.org`.";

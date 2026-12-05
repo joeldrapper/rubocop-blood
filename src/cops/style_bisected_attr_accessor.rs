@@ -44,13 +44,31 @@
 //! (`:a`, `"a"` and `'a'` differ), and a macro naming one source twice only
 //! reports the last occurrence (`to_h` keeps the last value).
 //!
-//! The offenses are added without a corrector, so they are not
-//! correctable. Upstream corrects separately in `after_class` with
-//! `Base#correct`, which applies a correction tied to no offense; the native
-//! runner cannot express that, so the cop does not correct natively and runs
-//! in the bridge whenever autocorrect is on.
+//! Autocorrect: the offenses are added without a corrector, so they are
+//! not correctable. Upstream corrects separately in `after_class` (and
+//! `after_sclass`/`after_module`), after the body's nested classes have
+//! been visited, with one `Base#correct(range)` per macro to rewrite
+//! ([`super::FileContext::correct`]: tied to no offense, so no directive
+//! check). The macros come in `@macros_to_rewrite` set order: visibility
+//! groups in order of first appearance, then the group's macros. `range` is
+//! the macro's whole lines with the final newline:
+//!
+//! * a writer naming only bisected attributes: `remove(range)`;
+//! * another writer: `replace(node, "attr_writer <rest>")`;
+//! * a reader naming only bisected attributes:
+//!   `replace(range, "<indent>attr_accessor <bisected>\n")`;
+//! * another reader: `insert_before(node, "attr_accessor <bisected>\n")`,
+//!   then `replace(node, "<indent>attr_reader <rest>")`.
+//!
+//! The names are the arguments' buffer bytes, joined with `, `; `<indent>`
+//! is as many spaces as the macro's column. A clobbering `correct` ends its
+//! class's corrections (a `ClobberingError` at the class node). Parser's
+//! `unless` holds its `else` branch before its body, so the walk visits
+//! them in that order.
 
+use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{BeginNode, CallNode, Node, StatementsNode, Visit};
 use std::collections::HashSet;
 
@@ -59,7 +77,7 @@ pub const COP_NAME: &str = "Style/BisectedAttrAccessor";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&BisectedAttrAccessor),
-    notes: "0 diffs: spec corpus, 5 repos (default + src), adversarial body shapes; no options; corrects in the bridge (upstream corrects in `after_class`, tied to no offense)",
+    notes: "0 diffs: spec corpus, 5 repos (default + src), adversarial body shapes; no options; corrects natively in `after_class` (tied to no offense)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -78,47 +96,87 @@ impl super::NativeCop for BisectedAttrAccessor {
         // The cop reads no parameters.
         Ok(Box::new(Configured))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), &file.source.raw)
+        let source = file.autocorrect.then_some(file.source);
+        let (offenses, corrections) = run(&file.parse.node(), &file.source.raw, source);
+        for (visited_at, c) in corrections {
+            file.correct(visited_at, c);
+        }
+        offenses
     }
 }
 
-/// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
+/// Runs the cop over one parsed file (offenses only).
+#[cfg(test)]
+fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
+    run(root, src, None).0
+}
+
+/// The offenses, and with `source` the corrections `after_class` makes
+/// (each with the start of its class node).
+fn run(
+    root: &Node<'_>,
+    src: &[u8],
+    source: Option<&SourceFile>,
+) -> (Vec<Offense>, Vec<(usize, Corrector)>) {
     let mut v = Checker {
         src,
+        source,
         offenses: vec![],
         seen: HashSet::new(),
+        corrections: vec![],
     };
     v.visit(root);
-    v.offenses
+    (v.offenses, v.corrections)
 }
 
 struct Checker<'s> {
     src: &'s [u8],
+    /// Set when correcting.
+    source: Option<&'s SourceFile>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    corrections: Vec<(usize, Corrector)>,
 }
 
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.on_class(node.body());
+        let rewrites = self.on_class(node.body());
         ruby_prism::visit_class_node(self, node);
+        self.after_class(node.location().start() as usize, rewrites);
     }
 
     fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.on_class(node.body());
+        let rewrites = self.on_class(node.body());
         ruby_prism::visit_module_node(self, node);
+        self.after_class(node.location().start() as usize, rewrites);
     }
 
     fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.on_class(node.body());
+        let rewrites = self.on_class(node.body());
         ruby_prism::visit_singleton_class_node(self, node);
+        self.after_class(node.location().start() as usize, rewrites);
+    }
+
+    /// Parser's `(if cond else_body body)`: the walk (and so the order of
+    /// the classes' `after_class`) takes the `else` branch first.
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.visit(&node.predicate());
+        if let Some(e) = node.else_clause() {
+            self.visit_else_node(&e);
+        }
+        if let Some(s) = node.statements() {
+            self.visit_statements_node(&s);
+        }
     }
 }
 
@@ -138,8 +196,27 @@ struct Macro<'pr> {
     visibility: &'static str,
 }
 
+/// A macro in `@macros_to_rewrite`, as byte ranges.
+struct Rewrite {
+    /// The `send` node.
+    node: (usize, usize),
+    writer: bool,
+    /// `bisection`: the bisected attributes it names, in bisection order.
+    bisected: Vec<(usize, usize)>,
+    /// `rest`: its other attributes (`attr_names - bisected_names`).
+    rest: Vec<(usize, usize)>,
+}
+
+fn range(node: &Node<'_>) -> (usize, usize) {
+    let loc = node.location();
+    (loc.start() as usize, loc.end() as usize)
+}
+
 impl<'s> Checker<'s> {
-    fn on_class(&mut self, body: Option<Node<'_>>) {
+    /// `on_class`: registers the offenses and returns the macros to
+    /// rewrite.
+    fn on_class(&mut self, body: Option<Node<'_>>) -> Vec<Rewrite> {
+        let mut rewrites = vec![];
         let macros = find_macros(body_of(body));
         // `group_by(&:visibility)`: groups in order of first appearance.
         let mut groups: Vec<(&str, Vec<&Macro<'_>>)> = vec![];
@@ -171,13 +248,81 @@ impl<'s> Checker<'s> {
             if bisected.is_empty() {
                 continue;
             }
-            for a in &attrs {
+            for (m, a) in group.iter().zip(&attrs) {
                 // `attrs.slice(*bisected).values`
+                let mut bisection = vec![];
                 for name in &bisected {
                     if let Some((_, node)) = a.iter().find(|(n, _)| n == name) {
                         self.register(node, name);
+                        bisection.push(range(node));
                     }
                 }
+                if bisection.is_empty() {
+                    continue;
+                }
+                let rest = a
+                    .iter()
+                    .filter(|(n, _)| !bisected.contains(n))
+                    .map(|(_, node)| range(node))
+                    .collect();
+                rewrites.push(Rewrite {
+                    node: super::util::send_range(&m.call),
+                    writer: is_writer(&m.call),
+                    bisected: bisection,
+                    rest,
+                });
+            }
+        }
+        rewrites
+    }
+
+    /// `after_class`: one `correct(range)` per macro.
+    fn after_class(&mut self, visited_at: usize, rewrites: Vec<Rewrite>) {
+        let Some(source) = self.source else {
+            return;
+        };
+        let src = self.src;
+        for m in rewrites {
+            let (begin, end) = m.node;
+            let range = whole_lines(src, begin, end);
+            let names = |ranges: &[(usize, usize)]| {
+                let mut out = vec![];
+                for (i, &(b, e)) in ranges.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    source.buffer_bytes(b, e, &mut out);
+                }
+                out
+            };
+            let mut c = Corrector::new(src.len());
+            let ok = if m.writer {
+                if m.rest.is_empty() {
+                    c.remove(range.0, range.1)
+                } else {
+                    let mut text = b"attr_writer ".to_vec();
+                    text.extend(names(&m.rest));
+                    c.replace(begin, end, text)
+                }
+            } else {
+                let indent = " ".repeat(source.line_index().line_col(begin).1);
+                let mut accessor = b"attr_accessor ".to_vec();
+                accessor.extend(names(&m.bisected));
+                accessor.push(b'\n');
+                if m.rest.is_empty() {
+                    let mut text = indent.into_bytes();
+                    text.extend(accessor);
+                    c.replace(range.0, range.1, text)
+                } else {
+                    let mut text = indent.into_bytes();
+                    text.extend_from_slice(b"attr_reader ");
+                    text.extend(names(&m.rest));
+                    c.insert_before(begin, end, accessor)
+                        .and_then(|()| c.replace(begin, end, text))
+                }
+            };
+            if ok.is_ok() {
+                self.corrections.push((visited_at, c));
             }
         }
     }
@@ -201,6 +346,21 @@ impl<'s> Checker<'s> {
             None,
         ));
     }
+}
+
+/// `range_by_whole_lines(range, include_final_newline: true)`: from the
+/// start of `begin`'s line through the newline ending `end`'s line, clipped
+/// to the source (the `\r` of a `\r\n` is inside it).
+fn whole_lines(src: &[u8], begin: usize, end: usize) -> (usize, usize) {
+    let start = src[..begin]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let stop = match src[end..].iter().position(|&b| b == b'\n') {
+        Some(i) => end + i + 1,
+        None => src.len(),
+    };
+    (start, stop)
 }
 
 /// `Macro#attrs`: `node.arguments.to_h { |attr| [attr.source, attr] }`, in
@@ -675,6 +835,44 @@ mod tests {
             ]
         );
         assert_eq!(cols("class Foo\n  attr_reader :a\nend\n"), vec![]);
+    }
+
+    /// The source after merging the corrections in order, as the runner
+    /// does (a clobbering one ends its class's corrections).
+    fn correct(src: &str) -> String {
+        let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        let result = ruby_prism::parse(src.as_bytes());
+        let (_, corrections) = super::run(&result.node(), src.as_bytes(), Some(&file));
+        let mut all = Corrector::new(src.len());
+        let mut clobbered = None;
+        for (at, c) in corrections {
+            if clobbered != Some(at) && all.merge(&c).is_err() {
+                clobbered = Some(at);
+            }
+        }
+        String::from_utf8(all.rewrite(src.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn corrections() {
+        let src = "class Foo\n  attr_reader :bar, :baz\n  attr_writer :bar\nend\n";
+        assert_eq!(
+            correct(src),
+            "class Foo\n  attr_accessor :bar\n  attr_reader :baz\nend\n"
+        );
+        let src = "class Foo\n  attr :a\n  attr_writer :a, :b\nend\n";
+        assert_eq!(
+            correct(src),
+            "class Foo\n  attr_accessor :a\n  attr_writer :b\nend\n"
+        );
+        let src = "class A\n  class << self\n    attr_reader :x\n    attr_writer :x\n  end\n  attr_writer :y\n  attr_reader :y\nend";
+        assert_eq!(
+            correct(src),
+            "class A\n  class << self\n    attr_accessor :x\n  end\n  attr_accessor :y\nend"
+        );
+        // One line: the writer's removal clobbers the reader's replacement.
+        let src = "x\nclass Foo; attr_reader :a; attr_writer :a; end\n";
+        assert_eq!(correct(src), "x\n           attr_accessor :a\n");
     }
 
     #[test]

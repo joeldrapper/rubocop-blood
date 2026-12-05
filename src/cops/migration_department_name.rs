@@ -36,9 +36,12 @@ use std::sync::Arc;
 pub const COP_NAME: &str = "Migration/DepartmentName";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DepartmentName),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), fixtures \
+            (plain/-a/-A, default/plugin configs) for disable/enable/todo, bare/wrongly-qualified/renamed/removed/unknown/\
+            plugin names, departments, all, comma/space/tab lists, -- reasons, trailing and multiple directives, strings/\
+            heredocs/=begin/__END__, CRLF, latin-1 and invalid bytes, disabled offense lines, AmbiguousCopName cop error",
 };
 
 const MSG: &str = "Department name is missing.";
