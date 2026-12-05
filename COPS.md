@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 138 | 237 | 394 |
+| true | 19 | 0 | 137 | 238 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -250,7 +250,7 @@ Default-enabled first, then by cost.
 | Style/RescueStandardError | true | safe | 145 | 0.03% | ported | zero diffs: spec corpus (both styles), real-world corpus, both styles and Preview on corpus copies and adversarial inputs |
 | Style/RedundantConditional | true | safe | 144 | 0.03% | ported | zero diffs: spec corpus, real-world corpus (default and own config), IndentationWidth variants, autocorrect -a/-A (rubocop spec suite: 53 offenses) |
 | Layout/LeadingCommentSpace | true | safe | 143 | 0.03% | verified | 0 diffs incl. -a/-A corrections: spec corpus (28), 10 repo dirs (648), each Allow* option alone, all together and non-boolean truthy values on 2 repos + edge files; edge cases (shebangs and shebang continuations incl. after a disabled offense, config.ru #\, Gemfile vs Gemfile.rb/gems.rb/.gemspec, #: #[..] #| #$ #* #- #-- #++ #=, =begin, heredocs, __END__, CRLF, BOM, Latin-1, multibyte, tabs, \v/\f, it) |
-| Style/YodaCondition | true | unsafe | 143 | 0.03% | ported | 0 diffs: spec corpus (all styles), corpus (own/default config), adversarial inputs under every style and both parser engines |
+| Style/YodaCondition | true | unsafe | 143 | 0.03% | verified | 0 diffs (offenses, -a, -A): spec corpus (all 4 styles), full corpus, default repos under each non-default style, edge file (heredoc, CRLF, multibyte, &., numblock/itblock, block pass) under all styles at 2.7/3.4 and parser_prism |
 | Style/Sample | true | safe | 141 | 0.03% | verified | 0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (op-assign sends, block-pass, literal blocks, `- 1` under both parser engines, `__LINE__`, bignums, CRLF); autocorrect -a/-A 0 diffs |
 | Lint/HashCompareByIdentity | true |  | 141 | 0.03% | verified |  |
 | Style/UnpackFirst | true | safe | 138 | 0.03% | verified | 0 diffs on the spec corpus, 10 real-world trees (own and default config), TargetRubyVersion 2.3 and adversarial inputs (block-pass, op-assign lhs, CRLF, literal blocks); autocorrect -a/-A 0 diffs |
