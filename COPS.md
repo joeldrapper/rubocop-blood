@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 20 | 0 | 157 | 217 | 394 |
+| true | 20 | 0 | 156 | 218 | 394 |
 | pending | 24 | 0 | 64 | 75 | 163 |
 | false | 8 | 0 | 18 | 30 | 56 |
 
@@ -203,7 +203,7 @@ Default-enabled first, then by cost.
 | Style/OptionalBooleanParameter | true |  | 322 | 0.06% | verified | 0 diffs: spec corpus, 5 repos own + default config, AllowedMethods/IgnoredMethods/ExcludedMethods variants; no autocorrect |
 | Style/NegatedIf | true | safe | 321 | 0.06% | verified | zero diffs (offenses + corrections): spec corpus, 5 repos default/src, EnforcedStyle prefix/postfix on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, adversarial inputs incl. the `if (())` NoMethodError |
 | Lint/MissingSuper | true |  | 311 | 0.06% | verified | Verified: spec corpus, 5 repos (own and default config), AllowedParentClasses. No project index (no rubydex). |
-| Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | ported | 0 diffs: spec corpus, real-world corpus, autocorrect -a/-A |
+| Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (src + default), TargetRubyVersion 3.4 variant, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A on rails/mastodon/discourse and -A on specs; no config options |
 | Lint/EmptyInterpolation | true | safe | 307 | 0.06% | verified | 0 diffs: spec corpus (9), 10 real-repo runs (src+default), autocorrect a/A on rails/mastodon/discourse and A on rubocop specs (28), adversarial edges (nil/''/"" mixes, comments, %()/%q(), heredocs, %W/%I and implicit/rescue arrays, &., _1/it, regexp/xstr/dsym, CRLF, multibyte) under parser_whitequark (2.7, 3.3) and parser_prism (3.3, 3.4), incl. `"\<newline>"` kept under Prism's translator |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | ported |  |
