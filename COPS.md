@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 20 | 0 | 156 | 218 | 394 |
+| true | 19 | 0 | 156 | 219 | 394 |
 | pending | 24 | 0 | 64 | 75 | 163 |
 | false | 8 | 0 | 18 | 30 | 56 |
 
@@ -21,7 +21,7 @@ Default-enabled first, then by cost.
 | Layout/LineLength | true | safe | 14708 | 2.73% | verified | 0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI |
 | Style/StringLiterals | true | safe | 13345 | 2.48% | ported | spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness |
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). |
-| Layout/EmptyLines | true | safe | 11760 | 2.19% | ported | Upstream raises `NoMethodError` (reported as a cop error on stderr) when a heredoc on the last token's line holds a `__END__` line before blank lines inside an interpolation; native keeps the offenses found before that point but prints no error. |
+| Layout/EmptyLines | true | safe | 11760 | 2.19% | verified | 0 diffs incl. -a/-A corrections: spec corpus (23 offenses), 10 repo dirs src/default (264), TargetRubyVersion 2.7, 81 edge-case files (121) (CRLF, `\r\r\n`, BOM, multibyte, binary, heredocs, `=begin`, `__END__`, directives, syntax errors), also under 2.7; no options. Upstream's `NoMethodError` (a heredoc on the last token's line holding `__END__` before blank lines in an interpolation) reproduced as a cop error. |
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
 | Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | ported | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | ported | one pass over Prism with the Parser ancestors and parents rebuilt; 0 diffs: spec corpus (409), 10 real-world runs, scratch cases (anonymous Class/Module.new scope ids, sclass, rescue/ensure, numblock/itblock by target Ruby, delegate/DelegatingMethods, `def Const.x` s-expression keys); UseProjectIndex and non-array DelegatingMethods go to the bridge |
@@ -103,7 +103,7 @@ Default-enabled first, then by cost.
 | Lint/InterpolationCheck | true | unsafe | 1144 | 0.21% | ported | 0 diffs: spec corpus, corpus (own/default config); the re-parse emulates Parser below Ruby 3.3 on Prism |
 | Metrics/ParameterLists | true |  | 1121 | 0.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max/MaxOptionalParameters 0 stress (CountKeywordArgs true/false, Ruby 2.7, 3.4) |
 | Naming/FileName | true |  | 1112 | 0.21% | verified | 0 diffs: spec corpus, corpus (own and default config), ExpectMatchingDefinition, CheckDefinitionPathHierarchy(+Roots, empty Roots), Regex (string and regexp), IgnoreExecutableScripts, AllowedAcronyms, AllCops/cop Include/Exclude; NoMethodError on odd namespaces reproduced |
-| Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
+| Layout/IndentationStyle | true | safe | 1099 | 0.20% | ported | An `IndentationWidth` (or `Layout/IndentationWidth` `Width`) that upstream's corrector raises on (negative, or 0 with `EnforcedStyle: tabs`) or that is not an integer runs in the bridge. |
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | ported | 0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
 | Layout/EndOfLine | true |  | 988 | 0.18% | ported | `native` is `lf`, as upstream on Linux. |
