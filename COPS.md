@@ -9,7 +9,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 12 | 0 | 97 | 285 | 394 |
-| pending | 11 | 0 | 44 | 108 | 163 |
+| pending | 11 | 0 | 43 | 109 | 163 |
 | false | 4 | 0 | 9 | 43 | 56 |
 
 ## All cops
@@ -505,7 +505,7 @@ Default-enabled first, then by cost.
 | Style/ExactRegexpMatch | pending | safe | 0 | 0.00% | verified | 0 diffs incl. -a/-A corrections (no config options): spec corpus, 11 corpus dirs (19 offenses), default repos, rubocop spec suite (17), mini corpus, edge cases (csend/`&.===`, numblock/itblock, heredocs, escaped delimiters, quotes/backslashes, quantified anchors, alternation, flags, interpolation, multiline, value-used vs condition contexts, parenthesized replacements, CRLF, ISO-8859-1, Shift_JIS, Ruby 2.7/3.4); regexp_parser's tokenization of `\A literal \z` reproduced |
 | Style/FetchEnvVar | pending | safe | 0 | 0.00% | ported |  |
 | Style/FileEmpty | pending | unsafe | 0 | 0.00% | ported |  |
-| Style/FileNull | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 9 real-world runs, adversarial scratch dirs (multi-line / interpolated / regexp / xstr / dsym `str`s, rescue lists, hash patterns, CRLF, escapes) |
+| Style/FileNull | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A with native_autocorrect true (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.4, csend, ::File, %q/%Q/%w/%W/%i/%I, heredocs, dstr/dsym/regexp/xstr text, escapes, hash/array/rescue/pattern parents, `_1`/`it`, directives, CRLF, `# encoding: binary`/euc-jp, invalid-escape strings, root-only str, __FILE__ |
 | Style/FileOpen | pending |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (--only), adversarial (Parser parents for `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); no autocorrect upstream |
 | Style/FileRead | pending | safe | 0 | 0.00% | verified | no options; zero diffs: spec corpus, default + src copdiff, repos, rubocop spec suite; edge set (&., numblock/itblock, heredoc/escaped modes, op-assign, CRLF, ISO-8859-1/Shift_JIS); native autocorrect a/A 0 diffs (repos + mini corpus) |
 | Style/FileTouch | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial inputs (CRLF, multibyte, heredocs, `::File`, `&.`, numbered/`it` blocks), -a/-A by hand. No options. |
