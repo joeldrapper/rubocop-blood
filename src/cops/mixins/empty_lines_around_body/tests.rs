@@ -1078,3 +1078,53 @@ fn handler_bodies_span_parser_rescue_and_ensure() {
         assert!(matches!(body.shape, Shape::Handler));
     }
 }
+
+/// `access_modifier_send?` matches a bare `private`/`protected`/`public`
+/// only: an argument or a block pass is a third child of the `send`.
+#[test]
+fn access_modifiers_with_arguments_are_not_access_modifier_sends() {
+    let src = "class A\n  private def a; end\nend\n\nclass B\n  x\n  private :y\nend\n\nclass C\n  x\n  private &b\nend\n\nclass D\n  private\nend\n";
+    let expected = &[
+        (
+            3,
+            1,
+            "Empty line missing at class body end.",
+            28,
+            29,
+            "\n\n",
+        ),
+        (
+            8,
+            1,
+            "Empty line missing at class body end.",
+            58,
+            59,
+            "\n\n",
+        ),
+        (
+            13,
+            1,
+            "Empty line missing at class body end.",
+            88,
+            89,
+            "\n\n",
+        ),
+        (
+            16,
+            1,
+            "Empty line missing at class body beginning.",
+            101,
+            102,
+            "\n\n",
+        ),
+        (
+            17,
+            1,
+            "Empty line missing at class body end.",
+            111,
+            112,
+            "\n\n",
+        ),
+    ];
+    assert_eq!(run(src, Style::EmptyLinesSpecial), rows(expected));
+}

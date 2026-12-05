@@ -56,9 +56,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/GuardClause";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&GuardClause),
-    notes: "0 diffs: spec corpus (7 configs), 9 real-world runs, scratch configs (MinBodyLength, AllowConsecutiveConditionals with Parser `==` siblings, Layout/LineLength Max/disabled, Safe/SafeAutoCorrect, Ruby 2.7-3.4, CRLF, multibyte, heredocs); corrector `ClobberingError`s reproduced as cop errors",
+    notes: "Verified 2026-12-05: 0 diffs on spec corpus (7 configs), default/* + src/* (3411 offenses), repo + spec-suite difftests, -a/-A on repos and mini corpus, scratch stress (MinBodyLength 1/2/3/5/nil, 0/-1/'2' raise via bridge, AllowConsecutiveConditionals, Layout/LineLength Max 20/40/80/nil/disabled, Ruby 2.7/3.4, Prism, CRLF, Shift_JIS, heredocs, comments); corrector `ClobberingError`s reproduced as cop errors",
 };
 
 pub struct GuardClause;

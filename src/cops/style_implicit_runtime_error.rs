@@ -28,9 +28,15 @@ pub const COP_NAME: &str = "Style/ImplicitRuntimeError";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StyleImplicitRuntimeError),
-    notes: "0 diffs: spec corpus and real-world corpus with `--only` (incl. `__FILE__`, heredocs, adjacent literals, blocks, block-pass). No options, no autocorrect.",
+    notes: "0 diffs: spec corpus, 10 corpus variants, TargetRubyVersion 2.7/3.3/3.4/4.0 \
+            (Parser and Prism translation) on 2 repos + fixtures: str/dstr/%q/%Q/%()/?c/__FILE__, \
+            plain/squiggly/interpolated/empty heredocs, adjacent and `\\`-continued literals, \
+            parenthesised arg, trailing comma, block-pass incl. anonymous `&`, splat/kwargs/`...` \
+            forwarding, extra args, blocks/numblock/itblock, self./Kernel./Kernel::/csend receivers, \
+            modifiers/rescue modifier, nested raise in interpolation, disable directives, CRLF, BOM, \
+            tabs, __END__, multibyte, binary and ISO-8859-1 encodings; no options, no autocorrect upstream",
 };
 
 pub struct StyleImplicitRuntimeError;

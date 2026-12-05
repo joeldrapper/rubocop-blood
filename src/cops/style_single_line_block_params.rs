@@ -25,8 +25,8 @@ use ruby_prism::{CallNode, ImplicitNode, Location, Visit};
 pub const COP_NAME: &str = "Style/SingleLineBlockParams";
 pub const COP: super::Cop = super::Cop {
     native: Some(&SingleLineBlockParams),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures under default and custom Methods (extra methods, one-name and empty lists) at TargetRubyVersion 2.6/2.7/3.4 with -a/-A: procarg0 and trailing-comma params, csend, ::Const receiver, multi-line receiver, do..end, mlhs/rest/opt/kw/block/shadow params, _1/it blocks, underscore params, nested shadowing blocks, shorthand hash values, op-assign, heredoc/xstr/%w interpolation, disable directive, CRLF, binary and iso-8859-1 encodings.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

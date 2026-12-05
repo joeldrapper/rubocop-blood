@@ -47,9 +47,13 @@ const COUNTING_METHODS: &[&[u8]] = &[b"count", b"size", b"length"];
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TallyMethod),
-    notes: "0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A corpus and \
+            spec mini corpus, fixtures (~110 shapes) at TargetRubyVersion 2.6/2.7/3.3/3.4 for \
+            each_with_object/group_by forms, csend, ::Hash, int spellings, numblock/itblock, \
+            procarg/mlhs/locals/rest params, heredocs, CRLF, iso-8859-1, directives, \
+            Safe: true -a",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

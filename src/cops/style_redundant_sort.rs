@@ -40,9 +40,9 @@ pub const COP_NAME: &str = "Style/RedundantSort";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantSort),
-    notes: "zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine",
+    notes: "zero diffs: spec corpus, real repos (own/default config, TargetRubyVersion 3.4), ParserEngine/TargetRubyVersion 2.7/3.3/3.4 sign-folding fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures; difftest -a/-A real repos and -A spec corpus",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

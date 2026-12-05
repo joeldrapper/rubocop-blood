@@ -24,6 +24,12 @@
 //! The corrections are upstream's replacements, including its quirks:
 //! a setter (`"#{a.b = 1}"`) becomes `a.b(1).to_s`, and a comment or
 //! whitespace inside `#{ }` of a single variable or call is removed.
+//! Safe-navigation and block calls (`"#{a&.b 1}"`, `"#{a.b { }}"`) are not
+//! Parser `send`s, so they get the `(...).to_s` correction, not the
+//! single-call one.
+//! The copied variable name (`"#@ä"`) goes through
+//! [`SourceFile::buffer_bytes`], so a non-UTF-8 source is transcoded like
+//! Parser's range source.
 
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -39,9 +45,9 @@ const MSG: &str = "Prefer `to_s` over string interpolation.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantInterpolation),
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream",
+    notes: "0 diffs: spec corpus (31), 10 real-world runs (1090), SafeAutoCorrect/AutoCorrect/Safe variants, TargetRubyVersion 2.7/3.4 edge cases (void values, setters, line continuations, `%W`, concatenation, heredocs), ISO-8859-1/Shift_JIS/UTF-8 LF+CRLF; difftest -a/-A and spec -A byte-identical",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -294,7 +300,8 @@ impl Checker<'_> {
         let edits = if let Some(var) = part.as_embedded_variable_node() {
             // `autocorrect_variable_interpolation`
             let (vb, ve) = range(&var.variable().location());
-            let mut replacement = self.text(vb, ve);
+            let mut replacement = vec![];
+            self.source.buffer_bytes(vb, ve, &mut replacement);
             replacement.extend_from_slice(b".to_s");
             vec![Edit {
                 begin,
@@ -332,17 +339,6 @@ impl Checker<'_> {
             edits,
             ..Default::default()
         });
-    }
-
-    /// `Range#source` as upstream's Ruby string holds it (UTF-8, or raw
-    /// bytes in a binary source).
-    fn text(&self, begin: usize, end: usize) -> Vec<u8> {
-        let source = self.source;
-        if source.encoding().is_binary() {
-            source.raw[begin..end].to_vec()
-        } else {
-            source.text(begin, end).into_owned().into_bytes()
-        }
     }
 }
 

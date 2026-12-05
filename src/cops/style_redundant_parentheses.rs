@@ -24,7 +24,8 @@
 //!   hang below synthetic `rescue`/`ensure` nodes; `a rescue b` is
 //!   `(rescue a (resbody nil nil b) nil)`; `x.y += z` is an `op_asgn` around
 //!   a bare `send`.
-//! * `it` is an `lvar` from Ruby 3.4 and a `send` before it.
+//! * `it` is an `lvar` from Ruby 3.4 under Prism and a `send` otherwise;
+//!   `_1` is a `send` before Ruby 2.7.
 //! * Under parser_whitequark a spaced sign folds into the numeric literal
 //!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
 //!   (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
@@ -49,11 +50,12 @@ use std::collections::HashMap;
 pub const COP_NAME: &str = "Style/RedundantParentheses";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantParentheses),
-    notes: "0 diffs incl. edits: spec corpus (11 configs, 208 offenses), 10 real-world runs; \
-            ReparsedEquivalence emulated by reparsing with Prism and comparing normalized trees; \
-            `(Proc.new)` raises NoMethodError as upstream does",
+    notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, \
+            Ruby 2.5/2.7/3.3/3.4 x whitequark/prism, Ternary/ParenthesesAroundCondition configs, \
+            Latin-1/Shift_JIS/CRLF; `children.one?` counts non-nil children; reparse emulates \
+            whitequark's `- 1` fold; `(Proc.new)` raises NoMethodError as upstream does",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -65,6 +67,8 @@ struct Configured {
     /// `allow_in_multiline_conditions?`.
     multiline_ok: bool,
     ruby: f64,
+    /// `it` is an `lvar` (Prism from Ruby 3.4); Parser keeps it a `send`.
+    it_lvar: bool,
     parser: Parser,
     safe: bool,
 }
@@ -101,6 +105,8 @@ impl super::NativeCop for RedundantParentheses {
             ternary_required,
             multiline_ok,
             ruby: config.target_ruby_version(),
+            it_lvar: config.target_ruby_version() >= 3.4
+                && config.parser_engine() != "parser_whitequark",
             parser: Parser::for_config(config),
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
@@ -661,7 +667,9 @@ impl<'a, 'pr> Finder<'a, 'pr> {
                 } else {
                     Up::Of(b)
                 };
-                Some(PNode::new(PK::Ensure, 2, up))
+                let n = usize::from(bn.statements().is_some() || bn.rescue_clause().is_some())
+                    + usize::from(bn.ensure_clause().is_some_and(|e| e.statements().is_some()));
+                Some(PNode::new(PK::Ensure, n, up))
             }
             Up::KwBegin(b) => Some(PNode::new(PK::KwBegin, 1, Up::Of(b))),
             Up::Block(c) => Some(PNode::new(PK::Block, 3, Up::Of(c))),
@@ -878,7 +886,13 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         }
         if let Some(i) = p.as_if_node() {
             pn.kind = PK::If;
-            pn.children = 3;
+            // `children.one?` counts the non-nil children: an empty branch
+            // is `nil`.
+            pn.children =
+                1 + usize::from(i.statements().is_some())
+                    + usize::from(i.subsequent().is_some_and(|e| {
+                        e.as_else_node().is_none_or(|e| e.statements().is_some())
+                    }));
             pn.x_is_cond = is(Some(i.predicate()));
             pn.cond = Some(i.predicate());
             if i.if_keyword_loc().is_none()
@@ -891,7 +905,9 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         }
         if let Some(u) = p.as_unless_node() {
             pn.kind = PK::If;
-            pn.children = 3;
+            pn.children = 1
+                + usize::from(u.statements().is_some())
+                + usize::from(u.else_clause().is_some_and(|e| e.statements().is_some()));
             pn.x_is_cond = is(Some(u.predicate()));
             pn.cond = Some(u.predicate());
             return Some(pn);
@@ -902,6 +918,7 @@ impl<'a, 'pr> Finder<'a, 'pr> {
             } else {
                 PK::While
             };
+            pn.children = 1 + usize::from(w.statements().is_some());
             pn.x_is_cond = is(Some(w.predicate()));
             pn.cond = Some(w.predicate());
             return Some(pn);
@@ -912,6 +929,7 @@ impl<'a, 'pr> Finder<'a, 'pr> {
             } else {
                 PK::Until
             };
+            pn.children = 1 + usize::from(w.statements().is_some());
             pn.x_is_cond = is(Some(w.predicate()));
             pn.cond = Some(w.predicate());
             return Some(pn);
@@ -932,7 +950,7 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         }
         if let Some(w) = p.as_when_node() {
             pn.kind = PK::When;
-            pn.children = w.conditions().len() + 1;
+            pn.children = w.conditions().len() + usize::from(w.statements().is_some());
             return Some(pn);
         }
         if p.as_in_node().is_some() {
@@ -1098,6 +1116,10 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         }
         if p.as_module_node().is_some() {
             pn.kind = PK::Module;
+            return Some(pn);
+        }
+        if let Some(c) = p.as_singleton_class_node() {
+            pn.children = 1 + usize::from(c.body().is_some());
             return Some(pn);
         }
         if p.as_for_node().is_some() {
@@ -1309,11 +1331,13 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         if self.keyword_with_redundant_parentheses(node) {
             return Ok(Some(MSG_KEYWORD));
         }
-        let signed_literal = self.cfg.parser.whitequark
+        // parser_whitequark lexes `- 1` (a sign, whitespace, an unsigned
+        // numeric literal) as one literal on every target version.
+        let folded = self.cfg.parser.whitequark
             && node
                 .as_call_node()
                 .is_some_and(|c| super::util::signed_numeric(&c).is_some());
-        if (signed_literal || is_literal(node)) && self.disallowed_literal(x, node) {
+        if (is_literal(node) || folded) && self.disallowed_literal(x, node) {
             return Ok(Some("a literal"));
         }
         if self.is_variable(node) {
@@ -1525,11 +1549,11 @@ impl<'a, 'pr> Finder<'a, 'pr> {
     }
 
     fn is_variable(&self, n: &Node<'pr>) -> bool {
-        n.as_local_variable_read_node().is_some()
+        (n.as_local_variable_read_node().is_some() && !numbered_param_send(n, self.cfg.ruby))
             || n.as_instance_variable_read_node().is_some()
             || n.as_class_variable_read_node().is_some()
             || n.as_global_variable_read_node().is_some()
-            || (n.as_it_local_variable_read_node().is_some() && self.cfg.ruby >= 3.4)
+            || (n.as_it_local_variable_read_node().is_some() && self.cfg.it_lvar)
     }
 
     fn chained(&self, x: &BeginX<'pr>) -> bool {
@@ -1673,12 +1697,13 @@ impl<'a, 'pr> Finder<'a, 'pr> {
     /// `call_type?`: a `send` or `csend`.
     fn call_type(&self, node: &Node<'pr>) -> bool {
         (node.as_call_node().is_some() && literal_block(node).is_none())
-            || (node.as_it_local_variable_read_node().is_some() && self.cfg.ruby < 3.4)
+            || (node.as_it_local_variable_read_node().is_some() && !self.cfg.it_lvar)
+            || numbered_param_send(node, self.cfg.ruby)
     }
 
     fn check_send(&mut self, x: &BeginX<'pr>, node: &Node<'pr>) {
         // `node = node.send_node if node.any_block_type?`
-        let mut s = Send::of(node, true, self.cfg.ruby);
+        let mut s = Send::of(node, true, self.cfg);
         // A spaced sign folded into the literal under a postfix call: Parser's
         // node is the call (`(send (int -1) :abs)`).
         if self.cfg.parser.whitequark
@@ -1686,7 +1711,7 @@ impl<'a, 'pr> Finder<'a, 'pr> {
                 .as_call_node()
                 .and_then(|c| super::util::signed_numeric_operand(&c))
         {
-            s = Send::of(&operand, true, self.cfg.ruby);
+            s = Send::of(&operand, true, self.cfg);
         }
         if s.unary() {
             return self.check_unary(x, &s);
@@ -1707,14 +1732,14 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         if self.chained(x) {
             return;
         }
-        let mut cur = Send::of(&s.node, true, self.cfg.ruby);
+        let mut cur = Send::of(&s.node, true, self.cfg);
         // `node = node.children.first while suspect_unary?(node)`
         while cur.suspect_unary() {
             let recv = cur.node.as_call_node().and_then(|c| c.receiver());
             let Some(r) = recv else {
                 break;
             };
-            cur = Send::of(&r, false, self.cfg.ruby);
+            cur = Send::of(&r, false, self.cfg);
         }
         if self.method_call_with_redundant_parentheses(x, &cur) {
             self.offense(x, "a unary operation");
@@ -1813,20 +1838,32 @@ impl<'a, 'pr> Finder<'a, 'pr> {
 }
 
 /// The send-like node `check_send`/`check_unary` look at.
+/// Before Ruby 2.7 Parser reads a numbered parameter (`_1`..`_9`, which
+/// Prism always parses as a local variable read) as `(send nil :_1)`.
+fn numbered_param_send(node: &Node<'_>, ruby: f64) -> bool {
+    ruby < 2.7
+        && node.as_local_variable_read_node().is_some_and(|l| {
+            let n = l.name().as_slice();
+            n.len() == 2 && n[0] == b'_' && (b'1'..=b'9').contains(&n[1])
+        })
+}
+
 struct Send<'pr> {
     node: Node<'pr>,
     /// The node stands for a `send` (also when it is a call with a literal
     /// block, as the block's `send_node`).
     as_send: bool,
     ruby: f64,
+    it_lvar: bool,
 }
 
 impl<'pr> Send<'pr> {
-    fn of(node: &Node<'pr>, as_send: bool, ruby: f64) -> Send<'pr> {
+    fn of(node: &Node<'pr>, as_send: bool, cfg: &Configured) -> Send<'pr> {
         Send {
             node: dup(node),
             as_send,
-            ruby,
+            ruby: cfg.ruby,
+            it_lvar: cfg.it_lvar,
         }
     }
 
@@ -1870,7 +1907,10 @@ impl<'pr> Send<'pr> {
             return true;
         }
         if self.node.as_it_local_variable_read_node().is_some() {
-            return self.ruby < 3.4;
+            return !self.it_lvar;
+        }
+        if numbered_param_send(&self.node, self.ruby) {
+            return true;
         }
         if let Some(s) = self.node.as_super_node() {
             return self.as_send || s.block().is_none_or(|b| b.as_block_node().is_none());
@@ -2354,6 +2394,7 @@ mod reparse {
                 comments: comment_ranges(&parse),
                 wanted: &wanted,
                 found: HashMap::new(),
+                whitequark: self.parser.whitequark,
             };
             finder.visit(&parse.node());
             let found = finder.found;
@@ -2504,7 +2545,7 @@ mod reparse {
             return None;
         }
         let root = parse.node();
-        let mut b = Builder::new(text, comment_ranges(&parse));
+        let mut b = Builder::new(text, comment_ranges(&parse), parser.whitequark);
         if single {
             let program = root.as_program_node()?;
             let body: Vec<Node<'_>> = program.statements().body().iter().collect();
@@ -2523,6 +2564,7 @@ mod reparse {
         comments: Vec<(usize, usize)>,
         wanted: &'a HashMap<(usize, usize), (usize, usize)>,
         found: HashMap<(usize, usize), Tree>,
+        whitequark: bool,
     }
 
     impl<'pr> Visit<'pr> for ScopeFinder<'_> {
@@ -2536,7 +2578,7 @@ mod reparse {
                     || node.as_module_node().is_some()
                     || node.as_singleton_class_node().is_some())
             {
-                let mut b = Builder::new(self.buffer, self.comments.clone());
+                let mut b = Builder::new(self.buffer, self.comments.clone(), self.whitequark);
                 b.visit(&node);
                 if let Some(t) = b.out {
                     self.found.insert(r, t);
@@ -2553,21 +2595,25 @@ mod reparse {
         covered: Vec<(usize, usize)>,
         extra: Vec<(usize, usize)>,
         children: Vec<Tree>,
+        /// See [`sign_fold_depth`].
+        fold: usize,
     }
 
     struct Builder<'a> {
         src: &'a [u8],
         comments: Vec<(usize, usize)>,
+        whitequark: bool,
         frames: Vec<Frame>,
         hooks: Vec<bool>,
         out: Option<Tree>,
     }
 
     impl<'a> Builder<'a> {
-        fn new(src: &'a [u8], comments: Vec<(usize, usize)>) -> Builder<'a> {
+        fn new(src: &'a [u8], comments: Vec<(usize, usize)>, whitequark: bool) -> Builder<'a> {
             Builder {
                 src,
                 comments,
+                whitequark,
                 frames: vec![],
                 hooks: vec![],
                 out: None,
@@ -2618,6 +2664,11 @@ mod reparse {
             let implicit = node.as_numbered_parameters_node().is_some()
                 || node.as_it_parameters_node().is_some();
             let start = loc.start() as usize;
+            let fold = if self.whitequark {
+                node.as_call_node().map_or(0, |c| sign_fold_depth(&c))
+            } else {
+                0
+            };
             self.frames.push(Frame {
                 start,
                 end: if implicit { start } else { loc.end() as usize },
@@ -2626,6 +2677,7 @@ mod reparse {
                 covered: extra.clone(),
                 extra,
                 children: vec![],
+                fold,
             });
         }
 
@@ -2680,11 +2732,14 @@ mod reparse {
             } else {
                 0
             };
-            let t = normalize(Tree {
+            let mut t = normalize(Tree {
                 kind: f.kind,
                 text,
                 children: std::mem::take(&mut f.children),
             });
+            if f.fold > 0 {
+                t = sink_sign(t, f.fold);
+            }
             match self.frames.last_mut() {
                 Some(parent) => {
                     parent.covered.push((f.start, f.end));
@@ -2698,6 +2753,87 @@ mod reparse {
                 None => self.out = Some(t),
             }
         }
+    }
+
+    /// parser_whitequark lexes `- 1` as one literal also when a call chain
+    /// follows: `- 1.abs` is `(send (int -1) :abs)`, where Prism has
+    /// `-(1.abs)`. For a `-@`/`+@` call over such a chain, the number of
+    /// postfix calls (`.m`, `&.m`, `::m`, `[]`) between the sign and the
+    /// unsigned numeric literal at its root (0: not such a chain).
+    fn sign_fold_depth(call: &ruby_prism::CallNode<'_>) -> usize {
+        if !matches!(call.name().as_slice(), b"-@" | b"+@")
+            || call.call_operator_loc().is_some()
+            || call.arguments().is_some()
+            || call.block().is_some()
+        {
+            return 0;
+        }
+        let Some(mut cur) = call.receiver() else {
+            return 0;
+        };
+        let mut depth = 0;
+        loop {
+            if let Some(c) = cur.as_call_node() {
+                let postfix = c.call_operator_loc().is_some()
+                    || (c.name().as_slice() == b"[]"
+                        && c.opening_loc().is_some_and(|o| o.as_slice() == b"["));
+                match c.receiver() {
+                    Some(r) if postfix => {
+                        depth += 1;
+                        cur = r;
+                    }
+                    _ => return 0,
+                }
+            } else {
+                let numeric = cur.as_integer_node().is_some()
+                    || cur.as_float_node().is_some()
+                    || cur.as_rational_node().is_some()
+                    || cur.as_imaginary_node().is_some();
+                let unsigned = cur
+                    .location()
+                    .as_slice()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit);
+                return if numeric && unsigned { depth } else { 0 };
+            }
+        }
+    }
+
+    /// Moves the sign at the top of `t` down `depth` receivers, onto the
+    /// literal (each call's receiver is its first child).
+    fn sink_sign(t: Tree, depth: usize) -> Tree {
+        let Tree {
+            kind,
+            text,
+            mut children,
+        } = t;
+        if children.len() != 1 {
+            return Tree {
+                kind,
+                text,
+                children,
+            };
+        }
+        let mut chain = children.pop().unwrap();
+        let mut links = vec![];
+        for _ in 0..depth {
+            if chain.children.is_empty() {
+                break;
+            }
+            let recv = chain.children.remove(0);
+            links.push(chain);
+            chain = recv;
+        }
+        let mut out = Tree {
+            kind,
+            text,
+            children: vec![chain],
+        };
+        while let Some(mut link) = links.pop() {
+            link.children.insert(0, out);
+            out = link;
+        }
+        out
     }
 
     /// `normalize_reparsed_ast` on a node whose children are normalized.
@@ -2850,5 +2986,18 @@ mod tests {
         assert!(!same("a || (b && c)\n", "a || b && c && d\n"));
         assert!(!same("x = <<-S\n  foo\nS\n", "x = <<-S\n  bar\nS\n"));
         assert!(!same("a = 1\n", "a = 2\n"));
+    }
+
+    #[test]
+    fn whitequark_folds_a_spaced_sign_into_a_chain_root() {
+        let wq = Parser {
+            version: ruby_prism::Version::CRuby3_3,
+            whitequark: true,
+        };
+        let t = |s: &str, p: Parser| tree(s.as_bytes(), p, false, false);
+        assert_eq!(t("(- 1).abs\n", wq), t("- 1.abs\n", wq));
+        assert_eq!(t("(- 1)[0].x\n", wq), t("- 1[0].x\n", wq));
+        assert_ne!(t("(- 1).abs\n", P34), t("- 1.abs\n", P34));
+        assert_ne!(t("(- a).abs\n", wq), t("- a.abs\n", wq));
     }
 }

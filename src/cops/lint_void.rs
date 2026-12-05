@@ -38,8 +38,9 @@
 //!   is the path through `check_if_expression`/`check_case_*`.
 //! * `if_node.body` is `if_branch`: the `then` branch of an `if` (ternary,
 //!   modifier) and the body of an `unless`.
-//! * `it` reads are Parser `lvar`s from Ruby 3.4 (Prism translation); below
-//!   it they are method calls and `it` blocks are plain blocks (`proc?`).
+//! * `it` reads are Parser `lvar`s from Ruby 3.4 under `parser_prism` (Prism
+//!   translation); below 3.4, and under `parser_whitequark` at any version,
+//!   they are method calls and `it` blocks are plain blocks (`proc?`).
 //! * `__FILE__` is a `str`, `__LINE__` an `int` and `__ENCODING__` a `const`
 //!   whose source is a special keyword (`Variable` message, corrected).
 //! * Under parser_whitequark a spaced sign folds into the numeric literal
@@ -123,7 +124,8 @@ pub struct Void;
 
 pub struct Cfg {
     nonmutating: bool,
-    /// Target Ruby >= 3.4: `it` is a local variable, `it` blocks are `itblock`s.
+    /// Target Ruby >= 3.4 under `parser_prism`: `it` is a local variable,
+    /// `it` blocks are `itblock`s (Parser keeps them a `send` and a `block`).
     ruby34: bool,
     /// parser_whitequark: spaced signs fold into numeric literals.
     whitequark: bool,
@@ -143,7 +145,7 @@ impl super::NativeCop for Void {
             nonmutating: cop_config
                 .get("CheckForMethodsWithNoSideEffects")
                 .is_some_and(Value::truthy),
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.target_ruby_version() >= 3.4 && config.parser_engine() == "parser_prism",
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

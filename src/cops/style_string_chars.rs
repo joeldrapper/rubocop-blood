@@ -20,6 +20,7 @@
 use super::util::send_range;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/StringChars";
@@ -30,7 +31,7 @@ const BAD_ARGUMENTS: [&[u8]; 3] = [b"//", b"''", b"\"\""];
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&StringChars),
-    notes: "0 diffs: spec corpus and real-world corpus, -a/-A. No options.",
+    notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only, -a/-A (corpus and spec mini corpus), fixtures (-a/-A too) for split(//, '', \"\") with/without parens, csend, `::` call, receiverless/self, trailing comma, multiline with comment, blocks/_1/it at Ruby 2.6 and 3.4, block-pass, splat, kwargs, %q, dstr, xstr, heredoc, regexp flags, extra args, directives, CRLF, ISO-8859-1, Shift_JIS. No options. Left Ported: a binary-encoded file with invalid UTF-8 bytes inside the range (e.g. a comment) gives a lossy message, as `Offense::message` is a String.",
 };
 
 pub struct StringChars;
@@ -57,13 +58,14 @@ impl super::NativeCop for StringChars {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(file.source, &file.parse.node())
     }
 }
 
-fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
     let mut v = Checker {
-        src,
+        source,
+        src: &source.raw,
         offenses: vec![],
     };
     v.visit(root);
@@ -71,6 +73,7 @@ fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
 }
 
 struct Checker<'s> {
+    source: &'s SourceFile,
     src: &'s [u8],
     offenses: Vec<Offense>,
 }
@@ -103,7 +106,8 @@ impl Checker<'_> {
         };
         let begin = selector.start() as usize;
         let (_, end) = send_range(node);
-        let current = String::from_utf8_lossy(&self.src[begin..end]);
+        // `Range#source`: re-encoded to UTF-8, CRLF as LF.
+        let current = self.source.text(begin, end);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -136,7 +140,8 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
         assert!(parse.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &parse.node())
+        let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
+        check(&source, &parse.node())
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()
@@ -155,6 +160,10 @@ mod tests {
         assert_eq!(
             run("split(\"\") { }"),
             vec![(0, 9, "Use `chars` instead of `split(\"\")`.".into())]
+        );
+        assert_eq!(
+            run("s.split(\r\n'')"),
+            vec![(2, 13, "Use `chars` instead of `split(\n'')`.".into())]
         );
     }
 

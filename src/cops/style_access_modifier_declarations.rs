@@ -39,8 +39,12 @@ pub const COP_NAME: &str = "Style/AccessModifierDeclarations";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&AccessModifierDeclarations),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect: spec corpus, real-world runs; Parser comment association reproduced for statements only",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 src + 5 default repos, difftest -a/-A (rails, mastodon, discourse, spec corpus); \
+            copdiff and -a/-A file diffs under EnforcedStyle inline, each AllowModifiersOn* false, and inline \
+            with each false (default repos, spec corpus, edge cases at Ruby 3.4 and 4.0: comments, CRLF, heredocs, \
+            blocks, Struct.new, nested classes, attrs, alias_method, disable comments); Parser comment association \
+            reproduced for statements only",
 };
 
 const MODIFIERS: [&[u8]; 4] = [b"private", b"protected", b"public", b"module_function"];

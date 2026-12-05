@@ -38,9 +38,9 @@ use ruby_prism::{Location, Node, Visit};
 pub const COP_NAME: &str = "Style/MultilineIfModifier";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MultilineIfModifier),
-    notes: "0 diffs: spec corpus, real-world corpus and IndentationWidth/Width, CRLF, heredoc, Ruby 2.7/3.4 scratch inputs (edits included); a non-integer or negative width goes to the bridge",
+    notes: "verified 0 diffs: spec corpus, 5 default repos, IndentationWidth 3 / Layout/IndentationWidth Width 0 and 4 on 3 repos, edge cases (CRLF, BOM, multibyte, tabs, heredocs, comments, &., numbered/it blocks, Ruby 2.7/3.4); -a/-A 0 diffs on spec+rails/mastodon/sinatra, Width 4 and edge variants; a non-integer or negative width goes to the bridge",
 };
 
 pub struct MultilineIfModifier;
