@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 46 | 0 | 191 | 157 | 394 |
+| true | 46 | 0 | 189 | 159 | 394 |
 | pending | 72 | 0 | 45 | 46 | 163 |
-| false | 16 | 0 | 18 | 22 | 56 |
+| false | 16 | 0 | 17 | 23 | 56 |
 
 ## All cops
 
@@ -469,7 +469,7 @@ Default-enabled first, then by cost.
             EnforcedStyle: verbose, autocorrect -a/-A (repos and specs) |
 | Lint/DuplicateCaseCondition | true |  | 16 | 0.00% | bridge |  |
 | Style/MultilineWhenThen | true | safe | 16 | 0.00% | ported | 0 diffs: spec corpus, corpus (offenses, -a, -A); endless-range conditions (`when 1.. then`) found anywhere at the condition's end, as `each_node(:range)` does |
-| Bundler/OrderedGems | true | safe | 15 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A; comment association (TreatCommentsAsGroupSeparators: false) replayed over Prism |
+| Bundler/OrderedGems | true | safe | 15 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures (offenses, emacs output, errors, -a/-A corrected files) for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false, Include (Gemfile, gems.rb, *.gemfile, overridden), Preview without --only, leading/trailing/inline/indented comments, shebang+magic+encoding comments, =begin docs, blank lines, multi-line gem calls, heredoc first/later arguments, literal and &blk blocks, modifier if/unless, gems nested in calls/blocks/_1/it (TargetRubyVersion 2.6/3.4)/begin-rescue/def, dstr/xstr/%-literals/symbols/__FILE__, CRLF + ISO-8859-1, non-ASCII and invalid UTF-8 names (ArgumentError), no final newline |
 | Style/HashLikeCase | true |  | 13 | 0.00% | ported |  |
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | ported | zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine |
 | Style/ExponentialNotation | true |  | 12 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), all styles, spaced/commented unary signs |
@@ -551,7 +551,13 @@ Default-enabled first, then by cost.
             on rails/mastodon/discourse and the spec corpus; no options |
 | Style/Strip | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, real repos (own and default config), edge cases (op-assign sends, blocks, block-pass, CRLF); -a/-A autocorrect. No options. |
 | Bundler/GemFilename | true |  | 0 | 0.00% | verified | 0 diffs: 10 corpus variants (default and EnforcedStyle gems.rb), difftest; no spec corpus (specs stub file paths); fixture trees with Gemfile/gems.rb/Gemfile.lock/gems.locked at root, nested, vendor, space/non-ASCII dirs, symlinks, look-alike names, dirs named gems.rb, under both styles, Include (**/*, extra globs, root-relative), Exclude, nested .rubocop.yml style overrides, --parallel; explicit relative/absolute/../ args incl. real lock files and --force-exclusion; --stdin paths; CRLF, BOM, magic encoding, invalid bytes, syntax errors, empty files; disable/todo directives on and off line 1; invalid EnforcedStyle/SupportedStyles/symbol configs error alike |
-| Security/YAMLLoad | true | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A (specs, corpus) |
+| Security/YAMLLoad | true | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (difftest + copdiff), src corpus at 
+            TargetRubyVersion 2.7, -a/-A (corpus, spec mini corpus), fixtures at TargetRubyVersion 
+            2.0/2.2/2.5/2.6/2.7/3.0/3.1/3.2/3.3/3.4 and from .ruby-version (2.7, 3.1) and gemspec 
+            required_ruby_version (2.5), each with -a/-A: cbase, Foo::YAML, csend, YAML::load, 
+            no-args/parens, blocks (_1/it/&blk), op-assigns, setters/masgn, (YAML), multiline 
+            receivers, heredoc/dstr/xstr interpolation, defined?, lambdas, disable/enable 
+            directives (an enable directive reports at 3.1+ like upstream), CRLF, ISO-8859-1 |
 | Bundler/InsecureProtocolSource | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (difftest + spec mini corpus + 
             fixtures), fixtures for AllowHttpProtocol true/false/nil/0/'no', Include 
             (Gemfile/gems.rb/*.gemfile/override), TargetRubyVersion 2.6/3.4, sym spellings 
@@ -815,9 +821,15 @@ Default-enabled first, then by cost.
 | Style/TallyMethod | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial -a/-A |
 | Style/TimeNow | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, real-world corpus, scratch cases (op-asgn, &., ::new, blocks, block-pass, CRLF, Latin-1, Shift_JIS) |
 | Style/YAMLFileRead | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus and autocorrect (`a`/`A`); target Ruby 2.7/3.0 and Shift_JIS/ISO-8859-1 fixtures checked |
-| Bundler/GemComment | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
-            (OnlyFor, AllowedGems, comment association); Parser comment 
-            association replayed over Prism |
+| Bundler/GemComment | false |  | 0 | 0.00% | verified | 0 diffs (offenses and cop errors): spec corpus, 10 corpus variants, 
+            difftest --only; fixtures for OnlyFor ([], version_specifiers, 
+            restrictive_version_specifiers, option names, mixed, non-string/nil 
+            entries, nil/string/hash values), AllowedGems (array, string, 
+            non-string), Gemfile/gems.rb/*.gemfile/*.gemspec, comment association 
+            (blocks, rescue, if, heredocs, =begin, shebang/magic/encoding 
+            comments, directives), _1/it at Ruby 2.6/3.4, CRLF, UTF-8/latin-1/ 
+            windows-1252/binary sources (invalid-byte version strings raise 
+            ArgumentError like upstream, non-ASCII option symbols). No autocorrect. |
 | Bundler/GemVersion | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures 
             (emacs output incl. cop errors) for required/forbidden, invalid 
             EnforcedStyle, AllowedGems (list, scalar, nil, non-str), Include 
