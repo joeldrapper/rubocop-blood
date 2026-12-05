@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 53 | 0 | 188 | 153 | 394 |
+| true | 53 | 0 | 187 | 154 | 394 |
 | pending | 89 | 0 | 43 | 31 | 163 |
-| false | 21 | 0 | 18 | 17 | 56 |
+| false | 21 | 0 | 17 | 18 | 56 |
 
 ## All cops
 
@@ -489,7 +489,7 @@ Default-enabled first, then by cost.
 | Style/EmptyCaseCondition | true | safe | 7 | 0.00% | bridge |  |
 | Style/ArrayJoin | true | safe | 6 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (offenses, and corrections under -a/-A) |
 | Style/WhileUntilModifier | true | safe | 6 | 0.00% | bridge |  |
-| Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A, extra fixtures (ConsiderPunctuation, it/_1/csend receivers); uses the OrderedGemNode mixin from bundler_ordered_gems |
+| Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with -a/-A for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false x TargetRubyVersion 2.6/3.4 (leading/trailing/inline/=begin comments, multiline args, literal blocks, mixed methods, same-line calls, punctuation and Unicode names, dstr/%q/heredoc/__FILE__/symbol args, csend, ivar/cbase/receiverless calls, _1/it receivers, if/else and begin/rescue, CRLF, iso-8859-1, invalid UTF-8, disable directives, non-gemspec Include) |
 | Lint/EmptyWhen | true |  | 6 | 0.00% | ported |  |
 | Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
 | Style/StderrPuts | true | safe | 6 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default and own config), autocorrect -a/-A |
@@ -787,8 +787,14 @@ Default-enabled first, then by cost.
 | Bundler/GemComment | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
             (OnlyFor, AllowedGems, comment association); Parser comment 
             association replayed over Prism |
-| Bundler/GemVersion | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), extra fixtures 
-            (both styles, AllowedGems, str/dstr shapes, commit-reference keys) |
+| Bundler/GemVersion | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures 
+            (emacs output incl. cop errors) for required/forbidden, invalid 
+            EnforcedStyle, AllowedGems (list, scalar, nil, non-str), Include 
+            (*.gemfile/Gemfile/gems.rb vs others), str/dstr/heredoc/%-literal/ 
+            ?c/__FILE__/xstr/sym shapes, multiline values, commit-reference key 
+            and value shapes, csend/receivers, _1/it at 2.6/3.4, directives, CRLF, 
+            broken \x escapes raising ArgumentError in UTF-8, ISO-8859-1, 
+            Shift_JIS and binary sources; no autocorrect upstream |
 | Gemspec/DependencyVersion | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus g01-g04, 10 corpus variants (copdiff + difftest), 
             fixtures (emacs output incl. cop errors) for EnforcedStyle required/forbidden, 
             AllowedGems [] / string scalar / [~] / ~ / mixed [1, true, strs, non-ASCII], 
