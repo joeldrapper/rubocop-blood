@@ -1,6 +1,501 @@
-//! `Style/RedundantEach`: not native yet, so it runs in the Ruby bridge.
+//! `Style/RedundantEach`, matched on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) looks at every Parser `send`/`csend` named
+//! `each`, `each_with_index` or `each_with_object` without a block-pass last
+//! argument, and finds its "redundant node":
+//!
+//! 1. For `each` whose Parser parent is not a block: the nearest `send`/
+//!    `csend` ancestor (any depth) named `each`, `each_with_index`,
+//!    `each_with_object` or `reverse_each` whose receiver is Parser-`==` to
+//!    the node. That is usually the direct parent, but an argument that
+//!    equals the ancestor's receiver also matches (`a.each.each(a.each)`, a
+//!    quirk reproduced).
+//! 2. Otherwise the receiver, when it is a `send`/`csend` (not a block)
+//!    without a block-pass, named `reverse_each`, or (for the two `each_with_*`
+//!    nodes) starting with `each_`.
+//!
+//! The offense is the selector for `each_with_*`. For `each` it is the
+//! selector joined to the parent's dot when the node is its Parser parent's
+//! receiver and that parent has a dot, else the node's dot joined to its
+//! selector (a dot-less `each` raises `NoMethodError` there, reproduced as a
+//! cop error). The correction removes that range (and renames a redundant
+//! `each_with_index`/`each_with_object` to `each.with_index`/
+//! `each.with_object`), or renames the `each_with_*` selector.
+//!
+//! Parser-vs-Prism mapping: a call with a literal block is the send child of
+//! a `block`; the single statement of a block or lambda body has the block as
+//! its parent; the block body is not under the call's send; the send inside
+//! `recv.meth += v` / `||=` / `&&=` (`Call*WriteNode`) is visited too and has
+//! the `op_asgn` as its parent.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use super::util::{ParserEq, column, line0, literal_block, offense};
+use crate::config::{Config, CopConfig};
+use crate::offense::{Edit, Offense, Severity};
+use ruby_prism::{
+    BlockNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, LambdaNode,
+    Location, Node, Visit,
+};
+
+pub const COP_NAME: &str = "Style/RedundantEach";
+
+pub const COP: super::Cop = super::Cop {
+    status: super::Status::Ported,
+    native: Some(&RedundantEach),
+    notes: "0 diffs: spec corpus, real repos; -a/-A autocorrect. No options.",
+};
+
+pub struct RedundantEach;
+
+pub struct Cfg;
+
+impl super::NativeCop for RedundantEach {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+}
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use std::os::unix::ffi::OsStrExt;
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let enc = file.source.encoding();
+        let mut w = Walker {
+            file,
+            eq: ParserEq {
+                src: &file.source.raw,
+                file_path: Some(file.path.as_os_str().as_bytes()),
+                fold_signed_numeric: whitequark,
+                stale_heredoc_hash: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            },
+            stack: vec![],
+            hint: None,
+            offenses: vec![],
+        };
+        w.visit(&file.parse.node());
+        w.offenses
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meth {
+    Each,
+    EachWithIndex,
+    EachWithObject,
+    ReverseEach,
+}
+
+fn meth(name: &[u8]) -> Option<Meth> {
+    match name {
+        b"each" => Some(Meth::Each),
+        b"each_with_index" => Some(Meth::EachWithIndex),
+        b"each_with_object" => Some(Meth::EachWithObject),
+        b"reverse_each" => Some(Meth::ReverseEach),
+        _ => None,
+    }
+}
+
+/// A Parser `send`/`csend` ancestor named like `meth` (the only ones step 1
+/// can pick).
+struct Frame<'pr> {
+    meth: Meth,
+    receiver: Option<Node<'pr>>,
+    selector: (usize, usize),
+}
+
+/// What the Parser parent of the node at `loc` is.
+#[derive(Clone, Copy)]
+enum Parent {
+    Block,
+    /// A send/csend with the node as its receiver; the end of its dot.
+    Recv(Option<usize>),
+}
+
+#[derive(Clone, Copy)]
+struct Hint {
+    loc: (usize, usize),
+    parent: Parent,
+}
+
+struct Walker<'a, 'f, 'pr> {
+    file: &'a super::FileContext<'f>,
+    eq: ParserEq<'a>,
+    stack: Vec<Frame<'pr>>,
+    hint: Option<Hint>,
+    offenses: Vec<Offense>,
+}
+
+/// One Parser send, as `on_send` sees it.
+struct Send<'pr> {
+    start: usize,
+    name: &'pr [u8],
+    receiver: Option<Node<'pr>>,
+    block_pass: bool,
+    selector: Location<'pr>,
+    dot: Option<Location<'pr>>,
+    parent_is_block: bool,
+    /// The parent's dot end when the node is the receiver of a dotted call.
+    parent_dot_end: Option<usize>,
+}
+
+fn range(l: &Location<'_>) -> (usize, usize) {
+    (l.start() as usize, l.end() as usize)
+}
+
+impl<'pr> Walker<'_, '_, 'pr> {
+    fn parent_of(&self, loc: (usize, usize)) -> Option<Parent> {
+        self.hint.filter(|h| h.loc == loc).map(|h| h.parent)
+    }
+
+    fn on_send(&mut self, s: Send<'pr>, sexp: impl FnOnce(&ParserEq<'_>) -> Vec<u8>) {
+        let Some(m) = meth(s.name).filter(|m| *m != Meth::ReverseEach) else {
+            return;
+        };
+        if s.block_pass {
+            return;
+        }
+        let Some(redundant) = self.redundant(&s, m, sexp) else {
+            return;
+        };
+        let sel = range(&s.selector);
+        let (begin, end) = if m != Meth::Each {
+            sel
+        } else if let Some(dot_end) = s.parent_dot_end {
+            (sel.0, dot_end)
+        } else if let Some(dot) = &s.dot {
+            (dot.start() as usize, sel.1)
+        } else {
+            // `nil.join(node.selector)`
+            let src = self.file.source;
+            self.file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line0(src, s.start) as u64 + 1),
+                column: Some(column(src, s.start) as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `join' for nil".into(),
+            });
+            return;
+        };
+        let message = match m {
+            Meth::EachWithIndex => "Use `with_index` to remove redundant `each`.",
+            Meth::EachWithObject => "Use `with_object` to remove redundant `each`.",
+            _ => "Remove redundant `each`.",
+        };
+        let edit = |b: usize, e: usize, r: &[u8]| Edit {
+            begin: b,
+            end: e,
+            replacement: r.to_vec(),
+            replacement_json: None,
+        };
+        let edits = match m {
+            Meth::Each => {
+                let mut v = vec![edit(begin, end, b"")];
+                let (rm, (rb, re)) = redundant;
+                match rm {
+                    Some(Meth::EachWithIndex) => v.push(edit(rb, re, b"each.with_index")),
+                    Some(Meth::EachWithObject) => v.push(edit(rb, re, b"each.with_object")),
+                    _ => {}
+                }
+                v
+            }
+            Meth::EachWithIndex => vec![edit(begin, end, b"with_index")],
+            _ => vec![edit(begin, end, b"with_object")],
+        };
+        if self
+            .offenses
+            .iter()
+            .any(|o| o.begin == begin && o.end == end)
+        {
+            return;
+        }
+        self.offenses.push(offense(
+            COP_NAME,
+            Severity::Convention,
+            message.to_string(),
+            begin,
+            end,
+            Some(edits),
+        ));
+    }
+
+    /// `redundant_each_method`: the redundant node's method and selector.
+    fn redundant(
+        &self,
+        s: &Send<'pr>,
+        m: Meth,
+        sexp: impl FnOnce(&ParserEq<'_>) -> Vec<u8>,
+    ) -> Option<(Option<Meth>, (usize, usize))> {
+        if m == Meth::Each && !s.parent_is_block && !self.stack.is_empty() {
+            let me = sexp(&self.eq);
+            for f in self.stack.iter().rev() {
+                let Some(r) = &f.receiver else { continue };
+                if self.eq.sexp(r) == me {
+                    return Some((Some(f.meth), f.selector));
+                }
+            }
+        }
+        let prev = s.receiver.as_ref()?.as_call_node()?;
+        if literal_block(&prev).is_some()
+            || prev
+                .block()
+                .is_some_and(|b| b.as_block_argument_node().is_some())
+        {
+            return None;
+        }
+        let name = prev.name().as_slice();
+        let detected = m != Meth::Each && name.starts_with(b"each_");
+        if detected || name == b"reverse_each" {
+            return Some((meth(name), range(&prev.message_loc()?)));
+        }
+        None
+    }
+
+    /// Visits a send's receiver (as its Parser parent) and its other
+    /// children, with the send on the ancestor stack when it can matter.
+    fn with_frame(
+        &mut self,
+        name: &[u8],
+        receiver: impl Fn() -> Option<Node<'pr>>,
+        selector: Option<Location<'pr>>,
+        dot: Option<Location<'pr>>,
+        rest: impl FnOnce(&mut Self),
+    ) {
+        let pushed = match (meth(name), selector) {
+            (Some(m), Some(sel)) => {
+                self.stack.push(Frame {
+                    meth: m,
+                    receiver: receiver(),
+                    selector: range(&sel),
+                });
+                true
+            }
+            _ => false,
+        };
+        if let Some(r) = receiver() {
+            let saved = self.hint.take();
+            self.hint = Some(Hint {
+                loc: range(&r.location()),
+                parent: Parent::Recv(dot.map(|d| d.end() as usize)),
+            });
+            self.visit(&r);
+            self.hint = saved;
+        }
+        rest(self);
+        if pushed {
+            self.stack.pop();
+        }
+    }
+
+    fn op_asgn(
+        &mut self,
+        start: usize,
+        name: &'pr [u8],
+        receiver: impl Fn() -> Option<Node<'pr>>,
+        selector: Option<Location<'pr>>,
+        dot: Option<Location<'pr>>,
+        safe: bool,
+    ) {
+        if let Some(sel) = selector {
+            self.on_send(
+                Send {
+                    start,
+                    name,
+                    receiver: receiver(),
+                    block_pass: false,
+                    selector: sel,
+                    dot,
+                    parent_is_block: false,
+                    parent_dot_end: None,
+                },
+                |eq| {
+                    let mut out = if safe {
+                        b"(csend".to_vec()
+                    } else {
+                        b"(send".to_vec()
+                    };
+                    match &receiver() {
+                        Some(r) => {
+                            out.push(b' ');
+                            out.extend(eq.sexp(r));
+                        }
+                        None => out.extend_from_slice(b" nil"),
+                    }
+                    out.extend_from_slice(format!(" {}:", name.len()).as_bytes());
+                    out.extend_from_slice(name);
+                    out.push(b')');
+                    out
+                },
+            );
+        }
+    }
+
+    /// A block or lambda body: a lone statement has the block as its parent.
+    fn block_body(&mut self, body: Option<Node<'pr>>) {
+        let Some(body) = body else { return };
+        let saved = self.hint.take();
+        if let Some(stmts) = body.as_statements_node() {
+            let list = stmts.body();
+            if list.len() == 1 {
+                let only = list.iter().next().unwrap();
+                self.hint = Some(Hint {
+                    loc: range(&only.location()),
+                    parent: Parent::Block,
+                });
+            }
+        }
+        self.visit(&body);
+        self.hint = saved;
+    }
+}
+
+impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        let loc = range(&node.location());
+        let block = literal_block(node);
+        let parent = self.parent_of(loc);
+        self.hint = None;
+        if let Some(sel) = node.message_loc() {
+            let parent_dot_end = match parent {
+                Some(Parent::Recv(d)) if block.is_none() => d,
+                _ => None,
+            };
+            self.on_send(
+                Send {
+                    start: loc.0,
+                    name: node.name().as_slice(),
+                    receiver: node.receiver(),
+                    block_pass: node
+                        .block()
+                        .is_some_and(|b| b.as_block_argument_node().is_some()),
+                    selector: sel,
+                    dot: node.call_operator_loc(),
+                    parent_is_block: block.is_some() || matches!(parent, Some(Parent::Block)),
+                    parent_dot_end,
+                },
+                |eq| eq.sexp(&node.as_node()),
+            );
+        }
+        let args = node.arguments();
+        let block_node = node.block();
+        self.with_frame(
+            node.name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            |w| {
+                if let Some(a) = &args {
+                    w.visit_arguments_node(a);
+                }
+                if let Some(b) = &block_node
+                    && b.as_block_argument_node().is_some()
+                {
+                    w.visit(b);
+                }
+            },
+        );
+        if let Some(b) = block {
+            self.visit_block_node(&b);
+        }
+    }
+
+    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
+        if let Some(p) = node.parameters() {
+            self.visit(&p);
+        }
+        self.block_body(node.body());
+    }
+
+    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+        if let Some(p) = node.parameters() {
+            self.visit(&p);
+        }
+        self.block_body(node.body());
+    }
+
+    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+        // `recv.meth, b = ...`: a `meth=` send with a dot.
+        self.hint = None;
+        self.with_frame(
+            node.name().as_slice(),
+            || Some(node.receiver()),
+            Some(node.message_loc()),
+            Some(node.call_operator_loc()),
+            |_| {},
+        );
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+        self.hint = None;
+        self.op_asgn(
+            node.location().start() as usize,
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            node.is_safe_navigation(),
+        );
+        let value = node.value();
+        self.with_frame(
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            |_| {},
+        );
+        self.visit(&value);
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+        self.hint = None;
+        self.op_asgn(
+            node.location().start() as usize,
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            node.is_safe_navigation(),
+        );
+        let value = node.value();
+        self.with_frame(
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            |_| {},
+        );
+        self.visit(&value);
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+        self.hint = None;
+        self.op_asgn(
+            node.location().start() as usize,
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            node.is_safe_navigation(),
+        );
+        let value = node.value();
+        self.with_frame(
+            node.read_name().as_slice(),
+            || node.receiver(),
+            node.message_loc(),
+            node.call_operator_loc(),
+            |_| {},
+        );
+        self.visit(&value);
+    }
+}
