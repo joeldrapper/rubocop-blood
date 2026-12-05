@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 56 | 0 | 185 | 153 | 394 |
+| true | 53 | 0 | 188 | 153 | 394 |
 | pending | 90 | 0 | 42 | 31 | 163 |
 | false | 21 | 0 | 18 | 17 | 56 |
 
@@ -349,7 +349,7 @@ Default-enabled first, then by cost.
 | Style/ClassMethods | true | safe | 114 | 0.02% | verified | 0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes) |
 | Lint/PercentSymbolArray | true | safe | 113 | 0.02% | verified | zero diffs (offenses + edits, -a/-A) on the spec corpus, 5 repos x default/own config (no offenses there), and adversarial inputs (binary, ISO-8859-1, Shift_JIS, CRLF, escapes, dsym elements, non-ASCII alnum); no config options |
 | Style/TrailingBodyOnClass | true | safe | 112 | 0.02% | bridge |  |
-| Style/StringConcatenation | true | unsafe | 107 | 0.02% | bridge |  |
+| Style/StringConcatenation | true | unsafe | 107 | 0.02% | ported |  |
 | Style/IfUnlessModifierOfIfUnless | true | safe | 106 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/ErbNewArguments | true | safe | 105 | 0.02% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/RedundantRequireStatement | true | safe | 104 | 0.02% | verified | 0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.0/3.2/4.0 
@@ -389,7 +389,7 @@ Default-enabled first, then by cost.
 | Lint/FloatComparison | true |  | 71 | 0.01% | verified | 0 diffs: spec corpus, 5 repos own+default config, whitequark/prism 
             sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options. |
 | Style/MultipleComparison | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, corpus (src/default), AllowMethodComparison false, ComparisonsThreshold 3; autocorrect a/A native. |
-| Style/UnlessElse | true | safe | 70 | 0.01% | bridge |  |
+| Style/UnlessElse | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, real-world corpus, -a/-A; `;` after the condition is Parser's `loc.begin` |
 | Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | bridge |  |
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
@@ -467,7 +467,7 @@ Default-enabled first, then by cost.
 | Lint/DuplicateCaseCondition | true |  | 16 | 0.00% | bridge |  |
 | Style/MultilineWhenThen | true | safe | 16 | 0.00% | ported | 0 diffs: spec corpus, corpus (offenses, -a, -A); endless-range conditions (`when 1.. then`) found anywhere at the condition's end, as `each_node(:range)` does |
 | Bundler/OrderedGems | true | safe | 15 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), -a/-A; comment association (TreatCommentsAsGroupSeparators: false) replayed over Prism |
-| Style/HashLikeCase | true |  | 13 | 0.00% | bridge |  |
+| Style/HashLikeCase | true |  | 13 | 0.00% | ported |  |
 | Style/RedundantSort | true | unsafe | 12 | 0.00% | ported | zero diffs: spec corpus (also -a/-A), real-world corpus; Parser gem `- 1` folding by ParserEngine |
 | Style/ExponentialNotation | true |  | 12 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config), all styles, spaced/commented unary signs |
 | Style/Not | true | safe | 11 | 0.00% | ported |  |
