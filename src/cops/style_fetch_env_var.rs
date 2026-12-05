@@ -36,7 +36,7 @@ pub const COP_NAME: &str = "Style/FetchEnvVar";
 pub const COP: super::Cop = super::Cop {
     native: Some(&FetchEnvVar),
     status: super::Status::Verified,
-    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03), 5 repos src/default, rubocop spec suite; DefaultToNil true/false, AllowedVariables (ASCII, non-ASCII), TargetRubyVersion 2.7/3.2/3.3/3.4 and ParserEngine parser_prism on the default repos; edge cases (||/&&/op-assign, flags in if/unless/ternary/guards, =~ and match_with_lvasgn, &., numblock/itblock, block pass, heredoc keys, CRLF, ISO-8859-1/Shift_JIS keys with escapes, binary files); a non-array AllowedVariables goes to the bridge",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03), 5 repos src/default, rubocop spec suite; DefaultToNil true/false, AllowedVariables (ASCII, non-ASCII), TargetRubyVersion 2.7/3.2/3.3/3.4 and ParserEngine parser_prism on the default repos; edge cases (||/&&/op-assign, flags in if/unless/ternary/guards, =~ and match_with_lvasgn, &., numblock/itblock, block pass, heredoc keys, CRLF, ISO-8859-1/Shift_JIS keys with \\x and \\u escapes, binary files under parser_whitequark and parser_prism); a non-array AllowedVariables goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -282,7 +282,15 @@ impl<'pr> Walker<'_, '_, 'pr> {
         }
         let value = &value[..len];
         // A non-ASCII binary (ASCII-8BIT) string never equals a UTF-8 one.
-        if !value.is_ascii() && self.file.source.encoding().is_binary() {
+        // Parser (not Prism's translation) gives a literal with a non-ASCII
+        // `\u` escape (Prism's `forced_utf8`) a UTF-8 value even there.
+        if !value.is_ascii()
+            && self.file.source.encoding().is_binary()
+            && !(self.file.config.parser_engine() == "parser_whitequark"
+                && key
+                    .as_string_node()
+                    .is_some_and(|n| n.is_forced_utf8_encoding()))
+        {
             return false;
         }
         self.cfg.allowed.iter().any(|a| a == value)
