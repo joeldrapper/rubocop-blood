@@ -26,6 +26,9 @@
 //!   Parser does not have (`StatementsNode` of one statement, `ElseNode`,
 //!   `ArgumentsNode`, `BlockNode`); parentheses and `#{}` are `begin`,
 //!   `begin ... end` without `rescue`/`ensure` is `kwbegin`.
+//! * A `case ... in` guard (`in pat if cond`) is an `IfNode`/`UnlessNode`
+//!   as `InNode#pattern` in Prism but Parser's `if_guard`/`unless_guard`,
+//!   so `on_if` skips it.
 //! * `match_var` (case-in): a local variable target inside a pattern (not
 //!   in a guard or a pin).
 //! * `range_with_comments` (the truthy `elsif` correction): the body's
@@ -46,10 +49,12 @@ use std::mem::Discriminant;
 pub const COP_NAME: &str = "Lint/LiteralAsCondition";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&LiteralAsCondition),
-    notes: "0 diffs: spec corpus, corpus (own/default config); Parser parents/ranges and \
-            comment association rebuilt for the corrections",
+    notes: "0 diffs: spec corpus (201), 5 repos own + default config, AutoCorrect \
+            false/true variants, adversarial edge files (case-in guards, CRLF, UTF-8, \
+            heredocs, flip-flops), autocorrect -a/-A on rails/mastodon/discourse and -A \
+            on the full rubocop spec corpus; case-in guards are Parser's if_guard",
 };
 
 pub struct LiteralAsCondition;
@@ -59,6 +64,10 @@ pub struct Cfg;
 impl super::NativeCop for LiteralAsCondition {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -628,7 +637,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
     fn claim(&mut self, r: (usize, usize)) -> Option<bool> {
         self.seen
             .insert(r)
-            .then(|| self.file.offense_enabled(COP_NAME, r.0, r.1))
+            .then(|| self.file.enabled_lines(COP_NAME, r.0, r.1))
     }
 
     fn push(&mut self, (b, e): (usize, usize), message: String, edits: Option<Vec<Edit>>) {
@@ -937,7 +946,16 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
                 let n = node.as_or_node().unwrap();
                 self.on_and_or(&node, n.left(), n.right(), Lit::Falsey);
             }
-            Node::IfNode { .. } | Node::UnlessNode { .. } => self.on_if(&node),
+            // A guard (`in pattern if cond`) is Parser's `if_guard` /
+            // `unless_guard`, which `on_if` never sees.
+            Node::IfNode { .. } | Node::UnlessNode { .. }
+                if !self.stack.last().is_some_and(|p| {
+                    p.as_in_node()
+                        .is_some_and(|i| i.pattern().location().start() == node.location().start())
+                }) =>
+            {
+                self.on_if(&node)
+            }
             Node::WhileNode { .. } | Node::UntilNode { .. } => self.on_while(&node),
             Node::CaseNode { .. } => self.on_case(&node),
             Node::CaseMatchNode { .. } => self.on_case_match(&node),
