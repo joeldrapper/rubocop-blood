@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 11 | 0 | 81 | 302 | 394 |
+| true | 11 | 0 | 80 | 303 | 394 |
 | pending | 9 | 0 | 35 | 119 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
@@ -25,7 +25,7 @@ Default-enabled first, then by cost.
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
 | Layout/SpaceAroundOperators | true | safe | 9559 | 1.78% | verified | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. Native autocorrect. 0 diffs: spec corpus (offenses and -A), 10 corpus variants, -a/-A on rails, mastodon and discourse, every option (AllowForAlignment: false, EnforcedStyleForExponentOperator/EnforcedStyleForRationalLiterals: space, ExtraSpacing ForceEqualSignAlignment, HashAlignment table) and TargetRubyVersion 2.7/3.0/3.4, adversarial files (CRLF, multibyte, BOM, __END__, binary encoding, tabs, heredocs, comments, line continuations, directives) with -a/-A output byte for byte. |
 | Lint/DuplicateMethods | true |  | 9249 | 1.72% | ported | one pass over Prism with the Parser ancestors and parents rebuilt; 0 diffs: spec corpus (409), 10 real-world runs, scratch cases (anonymous Class/Module.new scope ids, sclass, rescue/ensure, numblock/itblock by target Ruby, delegate/DelegatingMethods, `def Const.x` s-expression keys); UseProjectIndex and non-array DelegatingMethods go to the bridge |
-| Style/ConditionalAssignment | true | safe | 7943 | 1.48% | ported | 0 diffs incl. edits: spec corpus (933 offenses, 7 config groups, both styles) and all 10 corpus variants (342 offenses) |
+| Style/ConditionalAssignment | true | safe | 7943 | 1.48% | verified | 0 diffs (offenses, -a, -A): spec corpus 959, minicorpus 938, 10 corpus variants, real repos under both styles x SingleLineConditionsOnly/IncludeTernaryExpressions/LineLength off+Max 60/EndAlignment, targets 2.7/3.3/3.4, parser_prism; CRLF, latin-1/Shift_JIS/binary, heredoc, rescue-body and void-value edge files |
 | Layout/IndentationConsistency | true | safe | 7870 | 1.46% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs} |
 | Layout/MultilineMethodCallIndentation | true | safe | 6833 | 1.27% | ported | 0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses) |
 | Metrics/AbcSize | true |  | 6499 | 1.21% | ported | 0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4) |
