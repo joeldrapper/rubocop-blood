@@ -3,15 +3,32 @@
 //! serialize alike exactly when the Parser nodes upstream builds for them
 //! are equal.
 //!
-//! Parser shapes reproduced: a call with a literal block is a `block` (kept
-//! opaque), `&blk` is a Parser argument, parentheses are `begin`, a
-//! string literal spanning source lines is a `dstr` of one `str` per line
-//! (a line continuation `\` inside an interpolating literal does not split),
-//! `__FILE__`/`__LINE__` are `str`/`int` literals, `__ENCODING__` is
-//! `Encoding::UTF_8`, `- 1` is `(int -1)` under parser_whitequark
-//! (`fold_signed_numeric`), `-0.0` equals `0.0` (as `Float#eql?`/`#hash` treat
-//! them), simple variable and constant assignments are `*asgn` nodes. Node
-//! kinds without a dedicated case fall back to their source text.
+//! Parser shapes reproduced: a call (`super`, `zsuper`) with a literal block
+//! is a `block` of the call, its `args` (`|a,|` is `|a|`) and body, a
+//! `numblock` with the highest numbered parameter, or an `itblock` (equal
+//! to the `it` blocks of the same structure; the `it` read itself stays
+//! its source text, `(? 2:it)`, as Parser's node for it depends on the
+//! engine and target); `->` is a block of
+//! `(send nil :lambda)`; a body of several statements is a `begin`, an
+//! empty one nil; `if`, `elsif`, `unless` (branches swapped), modifiers and
+//! the ternary are all `if`; `while`/`until` and their modifiers, `case`/
+//! `when`, `begin`/`end` without clauses (`kwbegin`), `yield`, `return`,
+//! `next`, `break`, variable operator assignments (`op_asgn`, `or_asgn`,
+//! `and_asgn`), flip-flops and `match_current_line` (Prism already applies
+//! Parser's `check_condition` rewrites). `&blk` is a Parser argument,
+//! parentheses are `begin`, a string literal spanning source lines is a
+//! `dstr` of one `str` per line (a line continuation `\` inside an
+//! interpolating literal does not split), `__FILE__`/`__LINE__` are
+//! `str`/`int` literals, `__ENCODING__` is `Encoding::UTF_8`, `- 1` is
+//! `(int -1)` under parser_whitequark (`fold_signed_numeric`), `-0.0` equals
+//! `0.0` (as `Float#eql?`/`#hash` treat them), simple variable and constant
+//! assignments are `*asgn` nodes.
+//!
+//! Node kinds without a dedicated case fall back to their source text, so
+//! they only equal the same text: among others block parameters other
+//! than the ones above, a `begin` with `rescue`/`else`/`ensure` (and
+//! such a block body), `begin ... end while`, `case`/`in`, multiple and
+//! constant/attribute operator assignments, `def`, `class`, `module`.
 //!
 //! `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
 //! `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
@@ -244,10 +261,7 @@ impl ParserEq<'_> {
             }
             bytes(out, n.name().map_or(&[][..], |c| c.as_slice()));
         } else if let Some(n) = node.as_call_node() {
-            if literal_block(&n).is_some() {
-                open(out, b"block?");
-                bytes(out, node.location().as_slice());
-            } else {
+            let send = |out: &mut Vec<u8>| {
                 open(
                     out,
                     if n.is_safe_navigation() {
@@ -261,7 +275,153 @@ impl ParserEq<'_> {
                 for a in parser_args(n.arguments(), n.block()) {
                     self.opt(out, Some(a));
                 }
+                out.push(b')');
+            };
+            match literal_block(&n) {
+                Some(b) => self.block(node, send, b.parameters(), b.body(), out),
+                None => send(out),
             }
+            return;
+        } else if let Some(n) = node.as_lambda_node() {
+            // `->` is `(block (send nil :lambda) ...)` (no `emit_lambda`).
+            let send = |out: &mut Vec<u8>| out.extend_from_slice(b"(send nil 6:lambda)");
+            self.block(node, send, n.parameters(), n.body(), out);
+            return;
+        } else if let Some(n) = node.as_super_node() {
+            let send = |out: &mut Vec<u8>| {
+                open(out, b"super");
+                for a in parser_args(n.arguments(), n.block()) {
+                    self.opt(out, Some(a));
+                }
+                out.push(b')');
+            };
+            match n.block().and_then(|b| b.as_block_node()) {
+                Some(b) => self.block(node, send, b.parameters(), b.body(), out),
+                None => send(out),
+            }
+            return;
+        } else if let Some(n) = node.as_forwarding_super_node() {
+            let send = |out: &mut Vec<u8>| out.extend_from_slice(b"(zsuper)");
+            match n.block() {
+                Some(b) => self.block(node, send, b.parameters(), b.body(), out),
+                None => send(out),
+            }
+            return;
+        } else if let Some(n) = node.as_yield_node() {
+            open(out, b"yield");
+            for a in parser_args(n.arguments(), None) {
+                self.opt(out, Some(a));
+            }
+        } else if let Some(n) = node.as_return_node() {
+            open(out, b"return");
+            for a in parser_args(n.arguments(), None) {
+                self.opt(out, Some(a));
+            }
+        } else if let Some(n) = node.as_next_node() {
+            open(out, b"next");
+            for a in parser_args(n.arguments(), None) {
+                self.opt(out, Some(a));
+            }
+        } else if let Some(n) = node.as_break_node() {
+            open(out, b"break");
+            for a in parser_args(n.arguments(), None) {
+                self.opt(out, Some(a));
+            }
+        } else if node.as_redo_node().is_some() {
+            open(out, b"redo");
+        } else if node.as_retry_node().is_some() {
+            open(out, b"retry");
+        } else if let Some(n) = node.as_if_node() {
+            // `if`, `elsif`, modifier `if` and the ternary are all `if`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.body(out, n.statements().map(|s| s.as_node()));
+            match n.subsequent() {
+                Some(s) => match s.as_else_node() {
+                    Some(e) => self.body(out, e.statements().map(|s| s.as_node())),
+                    None => self.opt(out, Some(s)),
+                },
+                None => out.extend_from_slice(b" nil"),
+            }
+        } else if let Some(n) = node.as_unless_node() {
+            // `(if cond else_body body)`.
+            open(out, b"if");
+            self.opt(out, Some(n.predicate()));
+            self.body(
+                out,
+                n.else_clause()
+                    .and_then(|e| e.statements())
+                    .map(|s| s.as_node()),
+            );
+            self.body(out, n.statements().map(|s| s.as_node()));
+        } else if let Some(n) = node.as_case_node() {
+            open(out, b"case");
+            self.opt(out, n.predicate());
+            // A `case`'s conditions are `when`s (`case`/`in` is a
+            // CaseMatchNode).
+            for w in n.conditions().iter().filter_map(|w| w.as_when_node()) {
+                out.extend_from_slice(b" (when");
+                for c in &w.conditions() {
+                    self.opt(out, Some(c));
+                }
+                self.body(out, w.statements().map(|s| s.as_node()));
+                out.push(b')');
+            }
+            self.body(
+                out,
+                n.else_clause()
+                    .and_then(|e| e.statements())
+                    .map(|s| s.as_node()),
+            );
+        } else if let Some(n) = node.as_while_node().filter(|n| !n.is_begin_modifier()) {
+            open(out, b"while");
+            self.opt(out, Some(n.predicate()));
+            self.body(out, n.statements().map(|s| s.as_node()));
+        } else if let Some(n) = node.as_until_node().filter(|n| !n.is_begin_modifier()) {
+            open(out, b"until");
+            self.opt(out, Some(n.predicate()));
+            self.body(out, n.statements().map(|s| s.as_node()));
+        } else if let Some(n) = node.as_begin_node().filter(|n| {
+            n.begin_keyword_loc().is_some()
+                && n.rescue_clause().is_none()
+                && n.else_clause().is_none()
+                && n.ensure_clause().is_none()
+        }) {
+            open(out, b"kwbegin");
+            if let Some(s) = n.statements() {
+                for c in &s.body() {
+                    self.opt(out, Some(c));
+                }
+            }
+        } else if let Some(n) = node.as_flip_flop_node() {
+            open(
+                out,
+                if n.is_exclude_end() {
+                    b"eflipflop"
+                } else {
+                    b"iflipflop"
+                },
+            );
+            self.opt(out, n.left());
+            self.opt(out, n.right());
+        } else if let Some(n) = node.as_match_last_line_node() {
+            open(out, b"match_current_line (regexp");
+            let c = n.content_loc().as_slice();
+            self.str_parts(c, c, Lit::Regexp, out);
+            regopt(out, n.closing_loc().as_slice());
+            out.push(b')');
+        } else if let Some((tag, var, name, op, value)) = var_op_asgn(node) {
+            // `x += 1` is `(op_asgn (lvasgn :x) :+ (int 1))`, `x ||= 1`
+            // `(or_asgn (lvasgn :x) (int 1))`.
+            open(out, tag);
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(var);
+            bytes(out, name);
+            out.push(b')');
+            if let Some(op) = op {
+                bytes(out, op);
+            }
+            self.opt(out, Some(value));
         } else if let Some(n) = node.as_block_argument_node() {
             open(out, b"block_pass");
             self.opt(out, n.expression());
@@ -344,9 +504,175 @@ impl ParserEq<'_> {
             open(out, b"defined?");
             self.opt(out, Some(n.value()));
         } else {
-            open(out, b"?");
-            bytes(out, node.location().as_slice());
+            return self.fallback(node, out);
         }
+        out.push(b')');
+    }
+
+    /// A Parser `block`/`numblock` of the call `send` writes. A block
+    /// reading `it` is an `itblock` to parser_prism from 3.4 and a `block`
+    /// calling the method `it` to the Parser gem; either way it equals the
+    /// `it` blocks of the same structure, which is what its own tag gives
+    /// (the `it` reads stay `(? 2:it)`). Not reproduced: the Parser gem's
+    /// equality with a block calling `it` explicitly (`foo { || it }`).
+    fn block(
+        &self,
+        node: &Node<'_>,
+        send: impl FnOnce(&mut Vec<u8>),
+        params: Option<Node<'_>>,
+        body: Option<Node<'_>>,
+        out: &mut Vec<u8>,
+    ) {
+        if let Some(p) = &params {
+            if p.as_it_parameters_node().is_some() {
+                open(out, b"itblock ");
+                send(out);
+                self.body(out, body);
+                out.push(b')');
+                return;
+            }
+            if let Some(num) = p.as_numbered_parameters_node() {
+                open(out, b"numblock ");
+                send(out);
+                bytes(out, num.maximum().to_string().as_bytes());
+                self.body(out, body);
+                out.push(b')');
+                return;
+            }
+        }
+        let mut args = vec![];
+        if !self.block_args(params, &mut args) {
+            return self.fallback(node, out);
+        }
+        open(out, b"block ");
+        send(out);
+        out.extend_from_slice(&args);
+        self.body(out, body);
+        out.push(b')');
+    }
+
+    /// ` (args ...)` for a block's or lambda's parameters; false for a shape
+    /// not reproduced.
+    fn block_args(&self, params: Option<Node<'_>>, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(b" (args");
+        if let Some(p) = params {
+            let Some(bp) = p.as_block_parameters_node() else {
+                return false;
+            };
+            if let Some(ps) = bp.parameters() {
+                // Source order (Ruby fixes the order of the kinds).
+                let all = ps
+                    .requireds()
+                    .iter()
+                    .chain(&ps.optionals())
+                    .chain(ps.rest())
+                    .chain(&ps.posts())
+                    .chain(&ps.keywords())
+                    .chain(ps.keyword_rest())
+                    .chain(ps.block());
+                for p in all {
+                    // `|a,|` is `|a|` to Parser.
+                    if p.as_implicit_rest_node().is_none() && !self.param(&p, out) {
+                        return false;
+                    }
+                }
+            }
+            for l in &bp.locals() {
+                if !self.param(&l, out) {
+                    return false;
+                }
+            }
+        }
+        out.push(b')');
+        true
+    }
+
+    /// One Parser argument node; false for a shape not reproduced.
+    fn param(&self, n: &Node<'_>, out: &mut Vec<u8>) -> bool {
+        let named = |out: &mut Vec<u8>, tag: &[u8], name: Option<ruby_prism::ConstantId<'_>>| {
+            out.push(b' ');
+            open(out, tag);
+            if let Some(name) = name {
+                bytes(out, name.as_slice());
+            }
+        };
+        if let Some(p) = n.as_required_parameter_node() {
+            named(out, b"arg", Some(p.name()));
+        } else if let Some(p) = n.as_optional_parameter_node() {
+            named(out, b"optarg", Some(p.name()));
+            self.opt(out, Some(p.value()));
+        } else if let Some(p) = n.as_rest_parameter_node() {
+            named(out, b"restarg", p.name());
+        } else if let Some(p) = n.as_required_keyword_parameter_node() {
+            named(out, b"kwarg", Some(p.name()));
+        } else if let Some(p) = n.as_optional_keyword_parameter_node() {
+            named(out, b"kwoptarg", Some(p.name()));
+            self.opt(out, Some(p.value()));
+        } else if let Some(p) = n.as_keyword_rest_parameter_node() {
+            named(out, b"kwrestarg", p.name());
+        } else if n.as_no_keywords_parameter_node().is_some() {
+            named(out, b"kwnilarg", None);
+        } else if let Some(p) = n.as_block_parameter_node() {
+            // `&` is `(blockarg nil)`.
+            named(out, b"blockarg", None);
+            match p.name() {
+                Some(name) => bytes(out, name.as_slice()),
+                None => out.extend_from_slice(b" nil"),
+            }
+        } else if let Some(p) = n.as_block_local_variable_node() {
+            named(out, b"shadowarg", Some(p.name()));
+        } else if let Some(p) = n.as_splat_node() {
+            // `*a` inside `|(...)|`.
+            let name = match p.expression() {
+                None => None,
+                Some(e) => match e.as_required_parameter_node() {
+                    Some(r) => Some(r.name()),
+                    None => return false,
+                },
+            };
+            named(out, b"restarg", name);
+        } else if let Some(m) = n.as_multi_target_node() {
+            named(out, b"mlhs", None);
+            for p in m.lefts().iter().chain(m.rest()).chain(&m.rights()) {
+                // `|(a,)|` does not parse with Parser.
+                if p.as_implicit_rest_node().is_some() || !self.param(&p, out) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        out.push(b')');
+        true
+    }
+
+    /// A Parser body (` ` and a node, or ` nil`): no statements are nil,
+    /// one is that statement, several a `begin`.
+    fn body(&self, out: &mut Vec<u8>, body: Option<Node<'_>>) {
+        let Some(b) = body else {
+            return out.extend_from_slice(b" nil");
+        };
+        let Some(s) = b.as_statements_node() else {
+            return self.opt(out, Some(b));
+        };
+        let stmts = s.body();
+        match stmts.len() {
+            0 => out.extend_from_slice(b" nil"),
+            1 => self.opt(out, stmts.iter().next()),
+            _ => {
+                out.extend_from_slice(b" (begin");
+                for c in &stmts {
+                    self.opt(out, Some(c));
+                }
+                out.push(b')');
+            }
+        }
+    }
+
+    /// A node kind (or shape) without a dedicated case: its source text.
+    fn fallback(&self, node: &Node<'_>, out: &mut Vec<u8>) {
+        open(out, b"?");
+        bytes(out, node.location().as_slice());
         out.push(b')');
     }
 
@@ -526,6 +852,49 @@ impl ParserEq<'_> {
     }
 }
 
+/// A variable's operator assignment: the Parser type, the variable's
+/// assignment type, its name, the operator (`op_asgn` only) and the value.
+type VarOpAsgn<'pr> = (
+    &'static [u8],
+    &'static [u8],
+    &'pr [u8],
+    Option<&'pr [u8]>,
+    Node<'pr>,
+);
+
+fn var_op_asgn<'pr>(node: &Node<'pr>) -> Option<VarOpAsgn<'pr>> {
+    macro_rules! var {
+        ($as:ident, $var:literal, op) => {
+            node.$as().map(|n| {
+                let op = n.binary_operator().as_slice();
+                (
+                    &b"op_asgn"[..],
+                    &$var[..],
+                    n.name().as_slice(),
+                    Some(op),
+                    n.value(),
+                )
+            })
+        };
+        ($as:ident, $var:literal, $tag:literal) => {
+            node.$as()
+                .map(|n| (&$tag[..], &$var[..], n.name().as_slice(), None, n.value()))
+        };
+    }
+    var!(as_local_variable_operator_write_node, b"lvasgn", op)
+        .or_else(|| var!(as_local_variable_or_write_node, b"lvasgn", b"or_asgn"))
+        .or_else(|| var!(as_local_variable_and_write_node, b"lvasgn", b"and_asgn"))
+        .or_else(|| var!(as_instance_variable_operator_write_node, b"ivasgn", op))
+        .or_else(|| var!(as_instance_variable_or_write_node, b"ivasgn", b"or_asgn"))
+        .or_else(|| var!(as_instance_variable_and_write_node, b"ivasgn", b"and_asgn"))
+        .or_else(|| var!(as_class_variable_operator_write_node, b"cvasgn", op))
+        .or_else(|| var!(as_class_variable_or_write_node, b"cvasgn", b"or_asgn"))
+        .or_else(|| var!(as_class_variable_and_write_node, b"cvasgn", b"and_asgn"))
+        .or_else(|| var!(as_global_variable_operator_write_node, b"gvasgn", op))
+        .or_else(|| var!(as_global_variable_or_write_node, b"gvasgn", b"or_asgn"))
+        .or_else(|| var!(as_global_variable_and_write_node, b"gvasgn", b"and_asgn"))
+}
+
 /// `<<~`, `<<-` or `<<` (as `~`, `-`, `<`) for a heredoc opening.
 fn heredoc_kind(opening: Option<&[u8]>) -> Option<u8> {
     let o = opening?.strip_prefix(b"<<")?;
@@ -604,6 +973,110 @@ mod tests {
         assert!(folds("- 1"));
         assert!(folds("+ 1.5"));
         assert!(folds("- 2r"));
+    }
+
+    /// Whether the last two statements of `a` and `b` (one per line, in a
+    /// method, where `yield` is valid) serialize alike.
+    fn same(a: &str, b: &str) -> bool {
+        let src = format!("def m\n{a}\n{b}\nend\n");
+        let parse = ruby_prism::parse(src.as_bytes());
+        assert!(parse.errors().next().is_none(), "{src}");
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let def = program.statements().body().iter().next().unwrap();
+        let def = def.as_def_node().unwrap();
+        let stmts = def.body().unwrap();
+        let body: Vec<_> = stmts.as_statements_node().unwrap().body().iter().collect();
+        let [.., x, y] = &body[..] else {
+            panic!("{src}");
+        };
+        super::parser_sexp(src.as_bytes(), x) == super::parser_sexp(src.as_bytes(), y)
+    }
+
+    /// Expectations from upstream (`==` of the Parser nodes, alike for
+    /// parser_whitequark and parser_prism).
+    #[test]
+    fn structural_equality_matches_parser() {
+        let equal = [
+            ("foo { 1 }", "foo do 1 end"),
+            ("foo { 1 }", "foo {  1  }"),
+            ("foo { |x| x }", "foo do |x| x end"),
+            ("foo { |x| }", "foo { |x,| }"),
+            ("foo { || }", "foo { }"),
+            ("foo { |a; b| }", "foo { |a;b| }"),
+            ("foo { |(a, *b), c| }", "foo {|(a,*b),c|}"),
+            (
+                "foo { |a = 1, *r, k:, o: 2, **kw, &blk| }",
+                "foo {|a=1,*r,k:,o:2,**kw,&blk|}",
+            ),
+            ("foo { _1 + _2 }", "foo {  _1 + _2 }"),
+            ("foo { it }", "foo {  it  }"),
+            ("foo { it }", "foo do it end"),
+            ("a.b { |x| x }.c", "a.b do |x| x end.c"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("-> do 1 end", "-> { 1 }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("super { 1 }", "super do 1 end"),
+            ("super(1) { }", "super(1) do end"),
+            ("a ? b : c", "if a then b else c end"),
+            ("b if a", "if a; b; end"),
+            ("b unless a", "if a; else b; end"),
+            ("unless a; b; else c; end", "if a; c; else b; end"),
+            (
+                "if a; b; elsif c; d; end",
+                "if a; b; else; if c; d; end; end",
+            ),
+            ("x if /x/", "if /x/ then x end"),
+            ("!a", "not a"),
+            ("a && b", "a and b"),
+            ("case x; when 1 then a; b; end", "case x; when 1; a; b; end"),
+            ("case a; when 1; end", "case a; when 1; else; end"),
+            ("while a; b; end", "b while a"),
+            ("until a; b; end", "b until a"),
+            ("begin; a; b; end", "begin a; b end"),
+            ("yield(1)", "yield 1"),
+            ("loop { break 1, 2 }", "loop do break 1, 2 end"),
+            ("return if a", "if a then return end"),
+            ("x = 1; x += 1", "x  +=  1"),
+            ("@x ||= 1", "@x  ||=  1"),
+        ];
+        for (a, b) in equal {
+            assert!(same(a, b), "{a} == {b}");
+        }
+        let different = [
+            ("foo { |x| x }", "foo { |y| y }"),
+            ("foo { |x| }", "foo { |x; y| }"),
+            ("foo { |(a)| }", "foo { |a| }"),
+            ("foo { |a = 1| }", "foo { |a = 2| }"),
+            ("foo { |&| }", "foo { |&b| }"),
+            ("foo { |**nil| }", "foo { |**| }"),
+            ("foo { _1 }", "foo { _2 }"),
+            ("foo { _2 }", "foo { |a, b| }"),
+            ("foo { it }", "foo { |it| it }"),
+            ("foo { it.a }", "foo { it.b }"),
+            ("a&.b { }", "a.b { }"),
+            ("foo { begin; a; end }", "foo { a }"),
+            ("super { }", "super() { }"),
+            ("if a; b; elsif c; d; end", "a ? b : (c ? d : nil)"),
+            ("if a then end", "a ? nil : nil"),
+            ("if a; nil; end", "if a; end"),
+            ("if a...b then end", "if a..b then end"),
+            ("begin; a; b; end", "(a; b)"),
+            ("begin; a; end", "a"),
+            ("begin; b; end while a", "b while a"),
+            ("return 1, 2", "return [1, 2]"),
+            ("return nil", "return"),
+            ("loop { next }", "loop { next() }"),
+            ("yield [1]", "yield 1"),
+            ("super", "super()"),
+            ("x = 1; x += 1", "x -= 1"),
+            ("x = 1; x += 1", "x = x + 1"),
+            ("@x ||= 1", "@x &&= 1"),
+        ];
+        for (a, b) in different {
+            assert!(!same(a, b), "{a} != {b}");
+        }
     }
 
     #[test]
