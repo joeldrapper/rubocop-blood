@@ -184,9 +184,7 @@ impl Checker<'_, '_> {
                 pattern.extend_from_slice(&body[starts[ci]..starts[ci + 1]]);
             }
         }
-        let Some(units) = rp::Units::new(&pattern) else {
-            return;
-        };
+        let units = rp::Units::new(&pattern);
         // `Regexp::Parser.parse` raising leaves no tree. The errors outside
         // character sets (conditionals, group names and the like) are the
         // ones `Lint/OutOfRangeRegexpRef` already reproduces.
@@ -220,12 +218,12 @@ impl Checker<'_, '_> {
                 .map(|b| close + b)
         };
         for group in groups {
-            let mut seen: Vec<&str> = vec![];
+            let mut seen: Vec<&[u8]> = vec![];
             for el in &group {
                 if interps.iter().any(|&(b, e)| el.ts < e && b < el.te) {
                     continue;
                 }
-                if seen.contains(&el.text.as_str()) {
+                if seen.contains(&el.text.as_slice()) {
                     let range = (origin_char + el.ts, origin_char + el.te);
                     if !self.locations.contains(&range) {
                         self.locations.push(range);
@@ -370,19 +368,15 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
 /// A model of `regexp_parser` 2.13.4's scanner and parser, as far as
 /// character sets go.
 mod rp {
-    /// A direct child of a set or range: its `to_s` and char offsets
-    /// (`ts`, `ts + full_length`), shifts included.
+    /// A direct child of a set or range: the bytes of its `to_s` (which
+    /// `Set#include?` compares) and char offsets (`ts`, `ts +
+    /// full_length`), shifts included.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Elem {
-        pub text: String,
+        pub text: Vec<u8>,
         pub ts: usize,
         pub te: usize,
     }
-
-    /// Where interned units start: each byte sequence that is not UTF-8
-    /// stands for one character from here on (Supplementary Private Use
-    /// Area-A).
-    const INTERNED: u32 = 0xF0000;
 
     /// A pattern's bytes as `regexp_parser`'s scanner splits them into
     /// characters. The scanner works on bytes whatever the string's
@@ -393,7 +387,10 @@ mod rp {
     /// sequence, else one per byte. Text that is not UTF-8 only occurs in
     /// binary-encoded files.
     pub struct Units {
-        /// One per unit: the character, or an interned stand-in.
+        /// One per unit, what the scanner looks at: the character, or
+        /// U+FFFD for a unit that is not UTF-8 (only ASCII characters steer
+        /// the scanner, and any non-ASCII one stands for those the same
+        /// way). The unit's identity is its bytes.
         pub chars: Vec<char>,
         /// One per unit: 0 valid UTF-8, 1 a lone byte (the main scanner
         /// raises on it outside sets), 2 a multi-byte sequence that is not
@@ -401,21 +398,21 @@ mod rp {
         pub bad: Vec<u8>,
         /// The position of each unit, plus the end.
         pub pos: Vec<usize>,
-        /// The bytes of each interned unit.
-        pub interned: Vec<Vec<u8>>,
+        /// Where each unit starts in `bytes`, plus the end.
+        starts: Vec<usize>,
+        bytes: Vec<u8>,
         /// The pattern's last byte is ASCII.
         pub last_ascii: bool,
     }
 
     impl Units {
-        /// `None` when a character of the text itself falls where interned
-        /// units go (only possible in a binary file).
-        pub fn new(b: &[u8]) -> Option<Units> {
+        pub fn new(b: &[u8]) -> Units {
             let mut u = Units {
                 chars: vec![],
                 bad: vec![],
                 pos: vec![0],
-                interned: vec![],
+                starts: vec![0],
+                bytes: b.to_vec(),
                 last_ascii: b.last().is_none_or(u8::is_ascii),
             };
             let mut i = 0;
@@ -438,58 +435,22 @@ mod rp {
                 } else {
                     1
                 };
-                let seq = &b[i..i + len];
-                match std::str::from_utf8(seq) {
-                    Ok(t) => {
-                        let c = t.chars().next()?;
-                        if (c as u32) >= INTERNED {
-                            return None;
-                        }
-                        u.chars.push(c);
-                        u.bad.push(0);
-                        u.pos.push(u.pos.last()? + 1);
-                    }
-                    Err(_) => {
-                        let k = match u.interned.iter().position(|x| x == seq) {
-                            Some(k) => k,
-                            None => {
-                                u.interned.push(seq.to_vec());
-                                u.interned.len() - 1
-                            }
-                        };
-                        u.chars.push(char::from_u32(INTERNED + k as u32)?);
-                        u.bad.push(if len == 1 { 1 } else { 2 });
-                        u.pos.push(u.pos.last()? + len);
-                    }
-                }
+                let (c, bad, width) = match std::str::from_utf8(&b[i..i + len]) {
+                    Ok(t) => (t.chars().next().unwrap_or('\u{FFFD}'), 0, 1),
+                    Err(_) => ('\u{FFFD}', if len == 1 { 1 } else { 2 }, len),
+                };
+                u.chars.push(c);
+                u.bad.push(bad);
+                u.pos.push(u.pos[u.pos.len() - 1] + width);
                 i += len;
+                u.starts.push(i);
             }
-            Some(u)
+            u
         }
 
-        /// `String#length` of `text` (made of units).
-        pub fn width(&self, text: &str) -> usize {
-            text.chars().map(|c| self.unit_width(c)).sum()
-        }
-
-        fn unit_width(&self, c: char) -> usize {
-            match (c as u32).checked_sub(INTERNED) {
-                Some(k) => self.interned.get(k as usize).map_or(1, Vec::len),
-                None => 1,
-            }
-        }
-
-        /// The bytes of `text` (made of units).
-        #[cfg(test)]
-        pub fn bytes(&self, text: &str) -> Vec<u8> {
-            let mut out = vec![];
-            for c in text.chars() {
-                match (c as u32).checked_sub(INTERNED) {
-                    Some(k) => out.extend_from_slice(&self.interned[k as usize]),
-                    None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-                }
-            }
-            out
+        /// The bytes of the units `b..e`.
+        fn text(&self, b: usize, e: usize) -> &[u8] {
+            &self.bytes[self.starts[b]..self.starts[e]]
         }
 
         /// Whether any of the units `b..e` is not UTF-8.
@@ -511,10 +472,15 @@ mod rp {
     }
 
     enum Kind {
-        Set { negated: bool },
+        Set {
+            negated: bool,
+        },
         Range,
-        Inter { seqs: Vec<Vec<usize>> },
-        Leaf(String),
+        Inter {
+            seqs: Vec<Vec<usize>>,
+        },
+        /// The token's bytes and `String#length`.
+        Leaf(Vec<u8>, usize),
     }
 
     struct N {
@@ -550,7 +516,7 @@ mod rp {
         fn cur(&self) -> usize {
             *self.nesting.last().unwrap()
         }
-        fn token(&mut self, tok: Tok, text: &str, ts: usize) -> Option<()> {
+        fn token(&mut self, tok: Tok, text: &[u8], width: usize, ts: usize) -> Option<()> {
             match tok {
                 Tok::Open => {
                     let id = self.new_node(Kind::Set { negated: false }, ts);
@@ -595,7 +561,7 @@ mod rp {
                     }
                 }
                 Tok::Other => {
-                    let id = self.new_node(Kind::Leaf(text.to_string()), ts);
+                    let id = self.new_node(Kind::Leaf(text.to_vec(), width), ts);
                     self.add(id);
                 }
             }
@@ -608,37 +574,50 @@ mod rp {
             }
             Some(())
         }
-        fn to_s(&self, id: usize, out: &mut String) {
+        /// Appends the node's `to_s` to `out`; returns its `String#length`.
+        fn to_s(&self, id: usize, out: &mut Vec<u8>) -> usize {
             let n = &self.nodes[id];
             match &n.kind {
-                Kind::Leaf(t) => out.push_str(t),
+                Kind::Leaf(t, w) => {
+                    out.extend_from_slice(t);
+                    *w
+                }
                 Kind::Set { negated } => {
-                    out.push('[');
+                    out.push(b'[');
+                    let mut w = 2;
                     if *negated {
-                        out.push('^');
+                        out.push(b'^');
+                        w += 1;
                     }
                     for &c in &n.children {
-                        self.to_s(c, out);
+                        w += self.to_s(c, out);
                     }
-                    out.push(']');
+                    out.push(b']');
+                    w
                 }
                 Kind::Range => {
+                    let mut w = 0;
                     for (i, &c) in n.children.iter().enumerate() {
                         if i > 0 {
-                            out.push('-');
+                            out.push(b'-');
+                            w += 1;
                         }
-                        self.to_s(c, out);
+                        w += self.to_s(c, out);
                     }
+                    w
                 }
                 Kind::Inter { seqs } => {
+                    let mut w = 0;
                     for (i, s) in seqs.iter().enumerate() {
                         if i > 0 {
-                            out.push_str("&&");
+                            out.extend_from_slice(b"&&");
+                            w += 2;
                         }
                         for &c in s {
-                            self.to_s(c, out);
+                            w += self.to_s(c, out);
                         }
                     }
+                    w
                 }
             }
         }
@@ -654,18 +633,21 @@ mod rp {
                 _ => n.ts,
             }
         }
-        fn elem(&self, id: usize, u: &Units) -> Elem {
-            let mut text = String::new();
-            self.to_s(id, &mut text);
+        fn elem(&self, id: usize) -> Elem {
+            let mut text = vec![];
+            let width = self.to_s(id, &mut text);
             let ts = self.ts_of(id);
-            let te = ts + u.width(&text);
-            Elem { text, ts, te }
+            Elem {
+                text,
+                ts,
+                te: ts + width,
+            }
         }
-        fn groups(&self, u: &Units) -> Vec<Vec<Elem>> {
+        fn groups(&self) -> Vec<Vec<Elem>> {
             let mut out = vec![];
             for n in &self.nodes {
                 if matches!(n.kind, Kind::Set { .. } | Kind::Range) {
-                    out.push(n.children.iter().map(|&c| self.elem(c, u)).collect());
+                    out.push(n.children.iter().map(|&c| self.elem(c)).collect());
                 }
             }
             out
@@ -977,7 +959,7 @@ mod rp {
         if sc.group_depth > 0 || sc.set_depth > 0 {
             return None;
         }
-        Some(sc.tree.groups(u))
+        Some(sc.tree.groups())
     }
 
     impl Scanner<'_> {
@@ -1384,13 +1366,18 @@ mod rp {
         }
 
         fn leaf(&mut self, b: usize, e: usize) {
-            let text: String = self.s[b..e].iter().collect();
-            self.set_token(Tok::Other, &text, b);
+            let u = self.u;
+            self.token(Tok::Other, u.text(b, e), u.pos[e] - u.pos[b], b);
         }
 
+        /// A set token of ASCII `text` at unit `b`.
         fn set_token(&mut self, tok: Tok, text: &str, b: usize) {
+            self.token(tok, text.as_bytes(), text.len(), b);
+        }
+
+        fn token(&mut self, tok: Tok, text: &[u8], width: usize, b: usize) {
             let ts = self.u.pos[b] + self.shift;
-            self.tree.token(tok, text, ts);
+            self.tree.token(tok, text, width, ts);
             self.prev_was_open = tok == Tok::Open;
             self.prev_set = tok;
         }
@@ -1496,16 +1483,16 @@ mod tests {
     /// for the bytes `p` (`to_s`, `ts`, `ts + full_length`), or `None` when
     /// it raises.
     fn dups(p: impl AsRef<[u8]>, x: bool) -> Dups {
-        let u = Units::new(p.as_ref())?;
+        let u = Units::new(p.as_ref());
         let source: String = u.chars.iter().collect();
         super::super::lint_out_of_range_regexp_ref::capture_counts(&source, x)?;
         let groups = set_children(&u, x)?;
         let mut out = vec![];
         for g in groups {
-            let mut seen: Vec<String> = vec![];
+            let mut seen: Vec<Vec<u8>> = vec![];
             for e in g {
                 if seen.contains(&e.text) {
-                    out.push((u.bytes(&e.text), e.ts, e.te));
+                    out.push((e.text.clone(), e.ts, e.te));
                 }
                 seen.push(e.text);
             }
@@ -1551,6 +1538,20 @@ mod tests {
         assert_eq!(dups(b"\xed\xa0\x80*[aa]", false), None);
         assert_eq!(dups(b"[\\c\xff]", false), None);
         assert_eq!(dups(b"(?<\xff>a)[aa]", false), None);
+        // Supplementary-plane characters are characters like any other, and
+        // U+FFFD differs from a byte that is not UTF-8.
+        assert_eq!(dups("[aa]\u{F0000}", false), some(&[("a", 2, 3)]));
+        assert_eq!(
+            dups("[\u{F0000}\u{F0000}]", false),
+            some(&[("\u{F0000}", 2, 3)])
+        );
+        assert_eq!(dups("[\u{F0000}\u{F0001}]", false), some(&[]));
+        assert_eq!(dups("\u{F0000}*[aa]", false), some(&[("a", 4, 5)]));
+        assert_eq!(dups(b"[\xef\xbf\xbd\xff]", false), some(&[]));
+        assert_eq!(
+            dups(b"[\xff\xef\xbf\xbd\xef\xbf\xbd]", false),
+            some(&[("\u{FFFD}", 3, 4)])
+        );
     }
 
     #[test]
