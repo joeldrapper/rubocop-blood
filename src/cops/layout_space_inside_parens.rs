@@ -16,7 +16,7 @@
 //! Corrections are built as a [`Corrector`] the way upstream's are:
 //! `corrector.remove(range)` and `corrector.insert_before(range, ' ')` on
 //! the offense range (so a missing space is an insertion wrapping that
-//! range, not a replacement of an empty one).
+//! range, not a replacement of an empty one). Native autocorrect is on.
 
 use super::FileContext;
 use crate::config::{Config, CopConfig};
@@ -29,7 +29,7 @@ use std::collections::HashSet;
 pub const COP: super::Cop = super::Cop {
     native: Some(&SpaceInsideParens),
     status: super::Status::Ported,
-    notes: "Token-based (`sorted_tokens`).",
+    notes: "Token-based (`sorted_tokens`); native autocorrect: 0 diffs incl. edits on spec corpus (g01-g03, TRV 2.7 and 3.4) and all 10 corpus variants (offenses, -a, -A).",
     ..super::Cop::BRIDGE
 };
 
@@ -55,6 +55,10 @@ pub struct Cfg {
 impl super::NativeCop for SpaceInsideParens {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
