@@ -645,7 +645,7 @@ fn ruby_class(v: &Value) -> &'static str {
         Value::Nil => "nil",
         Value::Bool(true) => "true",
         Value::Bool(false) => "false",
-        Value::Int(_) => "Integer",
+        Value::Int(_) | Value::BigInt(_) => "Integer",
         Value::Float(_) => "Float",
         Value::Str(_) => "String",
         Value::Sym(_) => "Symbol",
@@ -670,6 +670,9 @@ fn to_plain_json(v: &Value) -> serde_json::Value {
         Value::Nil => serde_json::Value::Null,
         Value::Bool(b) => json!(b),
         Value::Int(i) => json!(i),
+        Value::BigInt(s) => {
+            serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+        }
         Value::Float(f) => json!(f),
         Value::Str(s) | Value::Sym(s) => json!(s),
         Value::Regexp(r) => json!(r.source),

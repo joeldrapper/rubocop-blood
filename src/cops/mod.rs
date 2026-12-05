@@ -184,6 +184,28 @@ pub struct FileContext<'a> {
     /// `--stdin` (upstream's `@options.key?(:stdin)`, which
     /// `Lint/ScriptPermission` checks).
     pub stdin: bool,
+    /// Whether upstream inspects this run's files in parallel
+    /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
+    /// process (`Lint/ShadowedException` resolves constants in it).
+    pub parallel: bool,
+    /// The run's registry options (`--only`, `--safe`, pending and preview
+    /// flags), for cops that ask `processed_source.registry.enabled?` about
+    /// another cop. `None` outside a run: default options.
+    pub registry: Option<&'a crate::config::RegistryOptions>,
+    /// Corrections tied to no offense ([`Self::correct`]), drained by the
+    /// runner after each cop.
+    pub corrections: std::cell::RefCell<Vec<CorrectionOnly>>,
+}
+
+/// A correction a cop makes with upstream's `Base#correct(range)` outside
+/// `add_offense` (`Style/BisectedAttrAccessor` corrects in `after_class`).
+#[derive(Debug, Clone)]
+pub struct CorrectionOnly {
+    /// Where the node the cop was visiting starts: a `ClobberingError` is
+    /// reported there, and drops the corrections the same visit makes
+    /// after it.
+    pub visited_at: usize,
+    pub corrector: crate::corrector::Corrector,
 }
 
 /// An exception upstream's cop raises and `Commissioner` rescues.
@@ -219,6 +241,24 @@ impl<'a> FileContext<'a> {
             ignore_disable_comments: false,
             autocorrect: false,
             stdin: false,
+            parallel: false,
+            registry: None,
+            corrections: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Upstream's `Base#correct(range) { |corrector| ... }` outside
+    /// `add_offense`: when the cop autocorrects ([`Self::autocorrect`]),
+    /// `corrector` joins the cop's corrections in the order given, with no
+    /// directive check and no offense. Otherwise it is dropped. An empty
+    /// corrector is dropped too (upstream's `corrector.empty?`).
+    #[allow(dead_code)] // used by cops as they are ported
+    pub fn correct(&self, visited_at: usize, corrector: crate::corrector::Corrector) {
+        if self.autocorrect && !corrector.is_empty() {
+            self.corrections.borrow_mut().push(CorrectionOnly {
+                visited_at,
+                corrector,
+            });
         }
     }
 
@@ -2482,7 +2522,57 @@ mod tests {
             }
         }
         assert!(find("Style/StringLiterals").is_some());
-        assert!(find("Style/ZeroLengthPredicate").is_none());
+        // Any cop still on the bridge has no native implementation.
+        if let Some((name, _)) = ALL.iter().find(|(_, c)| c.native.is_none()) {
+            assert!(find(name).is_none(), "{name}");
+        }
         assert!(find("Custom/NotACop").is_none());
+    }
+
+    /// Every native cop configures with the default configuration (at the
+    /// default target Ruby and at a Prism one). A cop whose `configure`
+    /// fails runs in the bridge without a word, so its port would do
+    /// nothing, and bench/copdiff.rb would compare upstream with upstream.
+    #[test]
+    fn every_native_cop_configures_with_the_default_config() {
+        use crate::config::{ConfigOptions, ConfigStore};
+        let mut failures = vec![];
+        let mut checked = 0;
+        for yml in ["", "AllCops:\n  TargetRubyVersion: 3.4\n"] {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-default-configure-{}-{}",
+                std::process::id(),
+                yml.len()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            if !yml.is_empty() {
+                std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+            }
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            for (name, cop) in ALL {
+                let Some(native) = cop.native else { continue };
+                checked += 1;
+                let cop_config = config.for_badge_owned(name);
+                if let Err(e) = native.configure(&cop_config, &config) {
+                    let target = if yml.is_empty() {
+                        "default target"
+                    } else {
+                        "Ruby 3.4"
+                    };
+                    failures.push(format!("{name} ({target}): {e}"));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(checked > 400, "{checked}");
+        assert!(
+            failures.is_empty(),
+            "configure failed:\n{}",
+            failures.join("\n")
+        );
     }
 }

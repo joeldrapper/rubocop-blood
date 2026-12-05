@@ -37,8 +37,8 @@ const MSG: &str = "Do not use parentheses for method calls with no arguments.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&MethodCallWithoutArgsParentheses),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus (87), 9 real-world runs (264), scratch configs (AllowedMethods/AllowedPatterns/IgnoredMethods, Safe/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1, binary, Shift_JIS, >64KiB); ReparsedEquivalence emulated by reparsing with Prism and comparing trees; an anonymous splat in a masgn crashes upstream: same cop error",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs: spec corpus (87), 5 default repos (151), AllowedMethods/AllowedPatterns/TargetRuby 2.7/3.4 variants (1383), acdiff -a/-A spec+rails/mastodon/sinatra + 2 variants, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., it/numbered blocks, masgn splat, Ruby 2.7/3.4)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

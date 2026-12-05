@@ -60,6 +60,10 @@ impl super::NativeCop for RedundantFetchBlock {
                 .is_some_and(|v| v.truthy()),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

@@ -43,8 +43,8 @@ pub const COP_NAME: &str = "Style/MultilineTernaryOperator";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&MultilineTernaryOperator),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Ruby 2.7/3.4, parser_prism, CRLF, multibyte, comments, nested ternaries, every parent kind, disable directives, Safe: false)",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs: copdiff spec corpus + 5 default repos + Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect/AutoCorrect false variants; acdiff -a/-A spec + rails/mastodon/sinatra + variants; edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it blocks, every parent kind, directives)",
 };
 
 const MSG_IF: &str = "Avoid multi-line ternary operators, use `if` or `unless` instead.";
@@ -70,6 +70,10 @@ impl super::NativeCop for MultilineTernaryOperator {
         Ok(Box::new(Configured {
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

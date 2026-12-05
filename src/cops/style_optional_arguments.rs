@@ -21,8 +21,11 @@ const MSG: &str = "Optional arguments should appear at the end of the argument l
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&OptionalArguments),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, corpus (default and own configs), edge cases (rest, mlhs, kwargs, singleton defs, CRLF, multibyte)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 5 repos own + default config, edge files + sinatra/rails at TargetRubyVersion \
+            2.7/3.2/3.3/3.4 (Parser and Prism engines: rest, mlhs, kwargs, `...`, endless and singleton defs, \
+            nested defs, blocks/lambdas, heredocs, CRLF, BOM, Latin-1, multibyte, tabs, __END__, directives); \
+            no options; no corrector upstream",
 };
 
 pub struct OptionalArguments;

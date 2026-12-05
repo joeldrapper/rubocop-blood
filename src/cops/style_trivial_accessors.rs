@@ -43,9 +43,9 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/TrivialAccessors";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&TrivialAccessors),
-    notes: "zero diffs: spec corpus (7 configs), 5 repos (default + src), adversarial set with every option flipped",
+    notes: "0 diffs (offenses + -a/-A): spec corpus (7 configs), 5 repos default+src, all options flipped together (ExactNameMatch/AllowPredicates/AllowDSLWriters false, IgnoreClassMethods both, AllowedMethods custom/empty) on repos + edge file (CRLF, multibyte, endless, def (self), send-parent, instance_eval/numblock/itblock, module), Ruby 2.7/3.4, parser_prism",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -132,6 +132,10 @@ impl super::NativeCop for TrivialAccessors {
             ignore_class_methods: truthy("IgnoreClassMethods"),
             allowed,
         }))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

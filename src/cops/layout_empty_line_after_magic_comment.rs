@@ -29,8 +29,8 @@ use std::sync::OnceLock;
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLineAfterMagicComment),
-    status: super::Status::Ported,
-    notes: "A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`.",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus (19,288), 5 repos x {src, default}, NumberOfEmptyLines 2 and TargetRubyVersion 2.7 on rails/discourse, 102 edge files (BOM, CRLF, `\\r\\r\\n`, shebang, encodings, `=begin`, `__END__`) at Ruby 2.7/3.4 x N 1-3; -a/-A 0 diffs (rails, mastodon, discourse, spec, edge files). A `NumberOfEmptyLines` that is not a positive integer runs in the bridge, which raises upstream's `ValidationError`.",
 };
 
 pub const COP_NAME: &str = "Layout/EmptyLineAfterMagicComment";

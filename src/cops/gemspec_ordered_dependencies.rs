@@ -16,7 +16,9 @@
 //!
 //! * `send`: a `CallNode` that is not safe navigation (`&.` is `csend`);
 //!   with a literal block it is the `send` inside Parser's `block`;
-//! * `(lvar _)`: a `LocalVariableReadNode` (including `_1`), or an
+//! * `(lvar _)`: a `LocalVariableReadNode` (including a numbered parameter
+//!   `_1` when the target Ruby is 2.7 or later; Parser for older targets
+//!   reads it as `(send nil :_1)`), or an
 //!   `ItLocalVariableReadNode` when the target Ruby is 3.4 or later (Parser
 //!   for older targets reads a bare `it` as `(send nil :it)`);
 //! * `(str _)`: see [`ordered_gem_node::parser_str`].
@@ -37,15 +39,16 @@ const METHODS: [&[u8]; 3] = [
 ];
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&OrderedDependencies),
-    notes: "0 diffs: spec corpus, corpus (own/default config), -a/-A, extra fixtures (ConsiderPunctuation, it/_1/csend receivers); uses the OrderedGemNode mixin from bundler_ordered_gems",
+    notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with -a/-A for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false x TargetRubyVersion 2.6/3.4 (leading/trailing/inline/=begin comments, multiline args, literal blocks, mixed methods, same-line calls, punctuation and Unicode names, dstr/%q/heredoc/__FILE__/symbol args, csend, ivar/cbase/receiverless calls, _1/it receivers, if/else and begin/rescue, CRLF, iso-8859-1, invalid UTF-8, disable directives, non-gemspec Include)",
 };
 
 pub struct OrderedDependencies;
 
 struct Cfg {
     opts: ordered_gem_node::Options,
+    ruby27: bool,
     ruby34: bool,
 }
 
@@ -61,6 +64,7 @@ impl super::NativeCop for OrderedDependencies {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
             opts: ordered_gem_node::Options::from_config(cop_config),
+            ruby27: config.target_ruby_version() >= 2.7,
             ruby34: config.target_ruby_version() >= 3.4,
         }))
     }
@@ -78,7 +82,11 @@ impl Cfg {
             return false;
         }
         match call.receiver() {
-            Some(Node::LocalVariableReadNode { .. }) => true,
+            Some(r @ Node::LocalVariableReadNode { .. }) => {
+                let n = r.location().as_slice();
+                let numbered = n.len() == 2 && n[0] == b'_' && matches!(n[1], b'1'..=b'9');
+                !numbered || self.ruby27
+            }
             Some(Node::ItLocalVariableReadNode { .. }) => self.ruby34,
             _ => false,
         }

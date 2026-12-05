@@ -35,9 +35,11 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/SafeNavigationConsistency";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SafeNavigationConsistency),
-    notes: "nil.methods hardcoded as in Lint/SafeNavigationChain; unknown `require`s go to the bridge",
+    notes: "0 diffs: spec corpus, 5 repos src+default, AllowedMethods/IgnoredMethods/ExcludedMethods \
+            (incl. regexp) variants, -a/-A difftests; nil.methods hardcoded as in \
+            Lint/SafeNavigationChain; unknown `require`s go to the bridge",
 };
 
 const USE_DOT_MSG: &str = "Use `.` instead of unnecessary `&.`.";
