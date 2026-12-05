@@ -8,8 +8,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 22 | 0 | 182 | 190 | 394 |
-| pending | 27 | 0 | 63 | 73 | 163 |
+| true | 22 | 0 | 174 | 198 | 394 |
+| pending | 26 | 0 | 64 | 73 | 163 |
 | false | 9 | 0 | 18 | 29 | 56 |
 
 ## All cops
@@ -267,7 +267,7 @@ Default-enabled first, then by cost.
 | Lint/MissingSuper | true |  | 311 | 0.06% | verified | Verified: spec corpus, 5 repos (own and default config), 
             AllowedParentClasses. No project index (no rubydex). |
 | Style/EmptyLambdaParameter | true | safe | 310 | 0.06% | ported | 0 diffs: spec corpus, real-world corpus, autocorrect -a/-A |
-| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | ported |  |
+| Lint/EmptyInterpolation | true | safe | 307 | 0.06% | verified | 0 diffs: spec corpus (9), 10 real-repo runs (src+default), autocorrect a/A on rails/mastodon/discourse and A on rubocop specs (28), adversarial edges (nil/''/"" mixes, comments, %()/%q(), heredocs, %W/%I and implicit/rescue arrays, &., _1/it, regexp/xstr/dsym, CRLF, multibyte) under parser_whitequark (2.7, 3.3) and parser_prism (3.3, 3.4), incl. `"\<newline>"` kept under Prism's translator |
 | Layout/EmptyLinesAroundClassBody | true | safe | 306 | 0.06% | ported | Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). |
 | Style/RedundantCondition | true | safe | 299 | 0.06% | ported |  |
 | Lint/RedundantCopEnableDirective | true | safe | 296 | 0.06% | verified | 0 diffs: spec corpus, 5 repos (own/default config), -a/-A on 
@@ -278,7 +278,7 @@ Default-enabled first, then by cost.
             AllowMultipleReturnValues: true (Ruby 2.7 and 3.4), rescue-modifier/splat/parens 
             edge fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), 
             difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec suite |
-| Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
+| Lint/EmptyExpression | true |  | 277 | 0.05% | verified | copdiff 0 diffs: spec corpus (12), 5 repos own + default config, adversarial edges (parens/interpolation in every position, heredocs, %W/%I, &., numblock/itblock, CRLF, multibyte) at Ruby 2.7/3.3/3.4; no options, no autocorrect |
 | Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.4, CRLF, multibyte, heredocs); subject-less `case` NoMethodError reproduced; whitequark stale `<<~` hash reproduced |
 | Style/NonNilCheck | true | safe | 266 | 0.05% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
             IncludeSemanticChanges true, NilComparison comparison (enabled/disabled, with and 
@@ -373,7 +373,11 @@ Default-enabled first, then by cost.
 | Style/IfWithSemicolon | true | safe | 103 | 0.02% | ported | zero diffs (offenses and correction edits): spec corpus, real-world corpus, both parser engines and adversarial inputs |
 | Lint/SafeNavigationWithEmpty | true | safe | 101 | 0.02% | verified | Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and specs. No options. |
 | Lint/BinaryOperatorWithIdenticalOperands | true |  | 100 | 0.02% | bridge |  |
-| Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | ported | a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
+| Lint/EmptyConditionalBody | true | safe | 96 | 0.02% | verified | 0 diffs: spec corpus, 5 repos own+default config, AllowComments: false, 
+            parser_prism/Ruby 3.4, edge cases (elsif chains, then/;, parens, &., numblock/itblock, 
+            heredocs, CRLF, multibyte, disable directives), autocorrect -a/-A on rails/mastodon/
+            discourse and the rubocop specs; a `ParserEngine` other than 
+            `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/Alias | true | safe | 95 | 0.02% | verified | 0 diffs: cargo test, clippy, spec corpus (both styles), src+default repos, prefer_alias_method on 
             default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on specs; 
             `alias_method` corrects to `alias :new :old` (a second pass drops the colons), 
@@ -410,7 +414,7 @@ Default-enabled first, then by cost.
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
 | Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite; `__FILE__` (a Parser `str` of the file path) and escaped extensions (`"a.r\u0062"`) are reported on the last three characters before the node's end, as upstream does |
-| Lint/EmptyFile | true |  | 64 | 0.01% | ported |  |
+| Lint/EmptyFile | true |  | 64 | 0.01% | verified | Verified 0 diffs: spec corpus, 5 src + 5 default repos, AllowComments: false on the 5 default repos, 28 edge files (empty, blank, BOM, CRLF, lone CR, NUL, VT/FF, multibyte, NBSP, =begin, __END__ variants, invalid UTF-8) under both AllowComments values. No corrector upstream. |
 | Style/FormatString | true | safe | 61 | 0.01% | ported | zero diffs (offenses + corrections): spec corpus, real-world corpus with --only, 
             EnforcedStyle format/sprintf/percent on corpus copies, adversarial -a/-A 
             (CRLF, multibyte, heredocs, splats, anonymous forwarding, `- 1` per parser 
@@ -461,7 +465,7 @@ Default-enabled first, then by cost.
 | Style/TrailingUnderscoreVariable | true | safe | 28 | 0.01% | verified | 0 diffs: spec corpus, 12-dir corpus, rubocop spec suite (54), AllowNamedUnderscoreVariables true/false on repos (2.7, 3.4) and edge files (2.7, 3.3, 3.4 parser_prism and parser_whitequark, CRLF, multibyte, heredoc, &., numblock/itblock, nested/doubled parens), -a/-A on repos and minicorpus (61); parser_prism keeps nested doubled-paren groups (Prism translator), Parser collapses them (and its correction also removes the inner `)`); structural `reverse_index` kept (`a, _, *_, _ = foo` accepted) |
 | Style/EvenOdd | true | safe | 28 | 0.01% | ported |  |
 | Lint/DeprecatedClassMethods | true | safe | 27 | 0.01% | ported | 0 diffs: spec corpus, corpus (own/default config) |
-| Lint/EnsureReturn | true |  | 26 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/EnsureReturn | true |  | 26 | 0.00% | verified | 0 diffs: spec corpus, 5 repos own+default config, edge cases (lambda/-> forms, &., def/defs, nested ensure, numblock/itblock, CRLF, heredoc, multibyte) at Ruby 2.7 and 3.4; no options, no autocorrect |
 | Lint/DuplicateRescueException | true |  | 24 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser exception equality via util::ParserEq |
 | Style/MultilineMemoization | true | safe | 23 | 0.00% | ported | zero diffs incl. edits: spec corpus (both styles, IndentationWidth) and real-world corpus |
 | Lint/RescueException | true |  | 23 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus dirs, default repos at Ruby 3.4 (parser_prism), resbody-range stress (`;`/`then`/empty bodies/CRLF, Ruby 2.7 and 3.4) |
@@ -500,7 +504,10 @@ Default-enabled first, then by cost.
 | Style/GlobalVars | true |  | 10 | 0.00% | verified | 0 diffs: spec corpus, corpus (own and default config), AllowedVariables as strings, symbols and nil (bridged), edge cases (op/or/and-assign, mlhs, rescue/for targets, interpolation, pin, alias) |
 | Lint/TrailingCommaInAttributeDeclaration | true | safe | 10 | 0.00% | verified | 0 diffs: upstream spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), 
             CRLF, `\` continuation, multibyte and nested-def edge cases; autocorrect -a/-A on repos and specs (no options) |
-| Lint/EmptyEnsure | true | safe | 10 | 0.00% | ported |  |
+| Lint/EmptyEnsure | true | safe | 10 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo runs (own+default config), edge files 
+            (def/defs/begin/rescue+ensure, do/numblock/itblock/lambda/&. blocks, class/module/sclass, 
+            one-line, nested, comment-only, `;`, nil/() bodies, heredoc, CRLF, multibyte, TRV 2.7/3.4); 
+            autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs. No options. |
 | Style/ExplicitBlockArgument | true | safe | 9 | 0.00% | verified | zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options |
 | Lint/MultipleComparison | true | safe | 9 | 0.00% | verified | spec corpus, 5 repos own+default config, autocorrect a/A on repos and specs: 0 diffs |
 | Style/EvalWithLocation | true | safe | 7 | 0.00% | ported | 0 diffs on the spec corpus and the real-world corpus (offenses, -a, -A); block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted) |
@@ -511,7 +518,9 @@ Default-enabled first, then by cost.
             SpaceInsideParens variants, ISO-8859-1/Shift_JIS LF/CRLF fixtures; 
             autocorrect -a/-A on rails, mastodon, discourse and the spec corpus |
 | Gemspec/OrderedDependencies | true | safe | 6 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with -a/-A for TreatCommentsAsGroupSeparators true/false x ConsiderPunctuation true/false x TargetRubyVersion 2.6/3.4 (leading/trailing/inline/=begin comments, multiline args, literal blocks, mixed methods, same-line calls, punctuation and Unicode names, dstr/%q/heredoc/__FILE__/symbol args, csend, ivar/cbase/receiverless calls, _1/it receivers, if/else and begin/rescue, CRLF, iso-8859-1, invalid UTF-8, disable directives, non-gemspec Include) |
-| Lint/EmptyWhen | true |  | 6 | 0.00% | ported |  |
+| Lint/EmptyWhen | true |  | 6 | 0.00% | verified | 0 diffs: spec corpus, 5 repos src+default, AllowComments: false variant, 
+            edge cases (then/;/splat, else with comment-only/stmts, disable ranges, 
+            heredoc, CRLF, multibyte, case-in). No autocorrect upstream. |
 | Lint/UselessTimes | true | unsafe | 6 | 0.00% | verified | 0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced. |
 | Style/StderrPuts | true | safe | 6 | 0.00% | verified | zero diffs: spec corpus, real-world corpus (default and own config), autocorrect -a/-A |
 | Style/ExpandPathArguments | true | safe | 5 | 0.00% | ported | zero diffs: spec corpus and real-world corpus; path taken from the literal's source 
@@ -559,7 +568,7 @@ Default-enabled first, then by cost.
             (multi-line, escapes, <<~ dedent with tabs/blank lines/continuations/interpolation, interpolated variables, back-refs below/at 3.3, sends, 
             blocks, if/unless, literals). No autocorrect upstream. |
 | Style/InfiniteLoop | true | unsafe | 1 | 0.00% | ported | 0 diffs: spec corpus, real-world corpus (--only), adversarial scratch files (VariableForce scoping, binding/zsuper references, pattern variables, post-condition and modifier loops, CRLF, multibyte, IndentationWidth), -a/-A |
-| Lint/EachWithObjectArgument | true |  | 1 | 0.00% | ported | 0 diffs: spec corpus, corpus (own/default config) |
+| Lint/EachWithObjectArgument | true |  | 1 | 0.00% | verified | 0 diffs: spec corpus (4), 5 repos own + default config (0 offenses), adversarial edges at TargetRuby 2.7 and 3.4 (send/csend/::, signed numerics, rational/imaginary, dsym, __LINE__/__FILE__/__ENCODING__, parens, ranges, block-pass, splat, heredoc, CRLF, multibyte, numblock/itblock); no options, no correction |
 | Lint/Loop | true | unsafe | 1 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
             `IndentationWidth`/`Layout/IndentationWidth: Width` variants; 
             difftest -a/-A (repos) and -A (specs). A non-integer or negative 
@@ -774,7 +783,7 @@ Default-enabled first, then by cost.
             BlockForwardingName proc; -a/-A on rails/mastodon/discourse and spec corpus -A. |
 | Security/CompoundHash | pending |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 for def/defs/endless/`def hash()`/parameterized defs, define_method/define_singleton_method blocks (`||`, block-locals, params, `_1`/`it` per version, csend receiver, `&->` arg), every op-assign kind (lvar/ivar/cvar/gvar/const/cbase const/call/index/csend), nested and block-wrapped combinators, `&blk`/splat/multi-arg operator calls, monuple/redundant shapes (splat, kwargs, %w, vcall `hash`, parens, csend, `||=`/`&&=`/`+=` on `[..].hash`), heredocs, disable directives, CRLF, ISO-8859-1 magic encoding; no autocorrect upstream |
 | Security/IoMethods | pending | unsafe | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match) |
-| Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | bridge |  |
+| Style/AmbiguousEndlessMethodDefinition | pending | safe | 0 | 0.00% | ported | zero diffs (offenses + corrections): spec corpus, corpus src/default with --only, IndentationWidth variants, adversarial inputs (defs in conditions / right of and, &&, heredocs, CRLF, multibyte, receivers, operator names) |
 | Style/ArgumentsForwarding | pending | safe | 0 | 0.00% | verified | native; 0 diffs: spec corpus (385), 5 repos own+default config (4879), default repos + edge files 
             at TargetRubyVersion 2.7/3.0/3.1/3.2/3.3/3.4, UseAnonymousForwarding false, AllowOnlyRestArgument 
             false (2.7, 3.1), custom and empty Redundant*ArgumentNames, Naming/BlockForwarding explicit; 
