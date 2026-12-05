@@ -121,13 +121,18 @@ struct Checker<'a, 'f, 'g> {
 /// of `dirname` on `File`/`::File`.
 fn file_dirname<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
     let call = node.as_call_node()?;
-    (!call.is_safe_navigation()
-        && literal_block(&call).is_none()
+    (literal_block(&call).is_none() && is_file_dirname_send(&call)).then_some(call)
+}
+
+/// The `(send (const {cbase nil?} :File) :dirname ...)` shape of the call
+/// itself. A literal block wraps the `send` in a `block` but leaves it the
+/// parent of its arguments, so `file_dirname?(node.parent)` still holds.
+fn is_file_dirname_send(call: &CallNode<'_>) -> bool {
+    !call.is_safe_navigation()
         && call.name().as_slice() == b"dirname"
         && call
             .receiver()
-            .is_some_and(|r| is_global_const(&r, &[b"File"])))
-    .then_some(call)
+            .is_some_and(|r| is_global_const(&r, &[b"File"]))
 }
 
 /// `node.first_argument` of a call's Parser `send`.
@@ -140,7 +145,7 @@ fn first_argument<'pr>(call: &CallNode<'pr>) -> Option<Node<'pr>> {
 impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         // Record which direct Parser children have this send as parent.
-        if file_dirname(&node.as_node()).is_some() {
+        if is_file_dirname_send(node) {
             for arg in parser_args(node.arguments(), node.block()) {
                 let loc = arg.location();
                 self.skip.insert((loc.start() as usize, loc.end() as usize));
