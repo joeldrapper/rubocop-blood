@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 46 | 0 | 185 | 163 | 394 |
-| pending | 69 | 0 | 47 | 47 | 163 |
-| false | 16 | 0 | 17 | 23 | 56 |
+| true | 45 | 0 | 185 | 164 | 394 |
+| pending | 65 | 0 | 51 | 47 | 163 |
+| false | 14 | 0 | 19 | 23 | 56 |
 
 ## All cops
 
@@ -393,7 +393,7 @@ Default-enabled first, then by cost.
             sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options. |
 | Style/MultipleComparison | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, corpus (src/default), AllowMethodComparison false, ComparisonsThreshold 3; autocorrect a/A native. |
 | Style/UnlessElse | true | safe | 70 | 0.01% | ported | 0 diffs: spec corpus, real-world corpus, -a/-A; `;` after the condition is Parser's `loc.begin` |
-| Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | bridge |  |
+| Naming/MemoizedInstanceVariableName | true | unsafe | 68 | 0.01% | verified | 0 diffs: specs, 5 repos (own/default), LeadingUnderscores required/optional, edge files (Ruby 2.6/2.7/3.4, all styles, invalid style); -a/-A on rails/mastodon/discourse and specs -A with native autocorrect |
 | Style/StructInheritance | true | unsafe | 67 | 0.01% | ported | 0 diffs (offenses + edits): spec corpus, real-world corpus |
 | Style/RedundantInterpolation | true | unsafe | 66 | 0.01% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch edge cases (void values, Ruby 2.7/3.3/3.4, line continuations and `\u{}`, `%W`, concatenation, setters, CRLF, Latin-1/binary, Safe/SafeAutoCorrect/AutoCorrect); forced native `-a`/`-A` matched upstream |
 | Style/RedundantFileExtensionInRequire | true | safe | 64 | 0.01% | verified | no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite; `__FILE__` (a Parser `str` of the file path) and escaped extensions (`"a.r\u0062"`) are reported on the last three characters before the node's end, as upstream does |
@@ -796,17 +796,17 @@ Default-enabled first, then by cost.
 | Style/RedundantDoubleSplatHashBraces | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, src+default corpus (--only), adversarial inputs; 
             autocorrect -a/-A 0 diffs on adversarial inputs (receiverless `merge` 
             `NoMethodError` reproduced) |
-| Style/RedundantEach | pending | unsafe | 0 | 0.00% | bridge |  |
-| Style/RedundantFilterChain | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/RedundantEach | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real repos; -a/-A autocorrect. No options. |
+| Style/RedundantFilterChain | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A corrections: spec corpus, default/src repos, ActiveSupportExtensionsEnabled, edge cases (block-pass, anonymous &, numblock/itblock, csend, parenthesized receiver, super). No options. |
 | Style/RedundantFormat | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantHeredocDelimiterQuotes | pending | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, copdiff default/src repos (90 offenses), repo difftest, full spec suite (67), autocorrect -a/-A on repos and mini spec corpus; edge cases (CRLF, Shift_JIS, binary, nested, adjacent heredocs) |
 | Style/RedundantInitialize | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, real-world runs, scratch configs (AllowComments true/false/nil, -a/-A, CRLF, Latin-1, Shift_JIS); native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count) |
-| Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantInterpolationUnfreeze | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantLineContinuation | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantMinMaxBy | pending | safe | 0 | 0.00% | ported |  |
 | Style/RedundantRegexpArgument | pending | safe | 0 | 0.00% | ported | 0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\M-\xHH` masking quirk), \xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\M-\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages) |
 | Style/RedundantRegexpConstructor | pending | safe | 0 | 0.00% | bridge |  |
-| Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantSelfAssignmentBranch | pending | safe | 0 | 0.00% | ported | 0 diffs: spec corpus, 9 real-world runs, -a/-A, scratch cases (statement positions, unless, heredoc, CRLF, Latin-1); `unless` correction inverts the condition as upstream does |
 | Style/RedundantStringEscape | pending | safe | 0 | 0.00% | ported | 0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs. |
 | Style/ReturnNilInPredicateMethodDefinition | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, autocorrect a/A, scratch configs (string/regexp/non-string allow entries, SafeAutoCorrect, Latin-1, CRLF, nested defs, ternaries, `&&`/`and`, rescue/ensure bodies, endless defs) |
 | Style/ReverseFind | pending | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus with --only (target Ruby 4.0), adversarial -a/-A |
@@ -900,8 +900,8 @@ Default-enabled first, then by cost.
 | Style/MultilineMethodSignature | false | safe | 0 | 0.00% | verified | Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending). |
 | Style/OptionHash | false |  | 0 | 0.00% | bridge |  |
 | Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`) |
-| Style/RequireOrder | false | unsafe | 0 | 0.00% | bridge |  |
-| Style/ReturnNil | false | safe | 0 | 0.00% | bridge |  |
+| Style/RequireOrder | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, corpus (src/default), -a/-A; Parser tree and comment association rebuilt over Prism |
+| Style/ReturnNil | false | safe | 0 | 0.00% | ported |  |
 | Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
 | Style/SingleLineBlockParams | false | safe | 0 | 0.00% | ported |  |
 | Style/StaticClass | false | unsafe | 0 | 0.00% | ported | 0 diffs: spec corpus, 10 real-world runs, scratch edge cases (`class << private`, `def (x).y`, paren bodies, CRLF, Latin-1); -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
