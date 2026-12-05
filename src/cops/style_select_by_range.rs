@@ -11,7 +11,8 @@
 //!   `to_h`/`to_hash` call (with or without a receiver), or `ENV`/`::ENV`;
 //! * the block is `(block call (args (arg x)) body)` (one plain argument;
 //!   `|x,|` is the same Parser shape), a numblock using only `_1`
-//!   (Ruby >= 2.7) or an itblock (Ruby >= 3.4), and the body is
+//!   (Ruby >= 2.7) or an itblock (Ruby >= 3.4 under `parser_prism`; the
+//!   Parser gem reads `it` as a method call), and the body is
 //!   `x.between?(a, b)` (`send`, exactly two Parser arguments of any kind)
 //!   or `(range).cover?(x)` / `include?(x)` (the receiver a range or a
 //!   parenthesized range), optionally negated with `!`/`not` (the negated
@@ -20,7 +21,8 @@
 //! * the offense covers the whole block; the correction replaces the
 //!   selector through the block's end with `grep(range)`/`grep_v(range)`,
 //!   plus `.first` for `find`/`detect` (`between?` builds the range from its
-//!   two arguments' sources, joined with `..`).
+//!   two arguments' sources, joined with `..`), its bytes as the buffer
+//!   holds them (a binary file's bytes unchanged).
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
@@ -35,7 +37,8 @@ pub const COP: super::Cop = super::Cop {
     notes: "0 diffs: spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), \
             edge cases (block/numblock/itblock, csend, hash receivers, negations, CRLF, UTF-8, heredocs, nested clobbering) \
             under Ruby 2.6/2.7/3.3/3.4 targets; `between?` accepts any two Parser arguments (splats, block passes, \
-            keyword hashes), whose sources build the corrected range, as upstream",
+            keyword hashes), whose sources build the corrected range, as upstream; `it` blocks are itblocks only for \
+            Ruby >= 3.4 under parser_prism (Parser reads `it` as a call); the correction keeps a binary file's bytes",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -43,6 +46,10 @@ pub struct SelectByRange;
 
 struct Configured {
     ruby: f64,
+    /// `it` blocks are `itblock`s only for Ruby >= 3.4 under Prism; the
+    /// Parser gem reads `it` as a method call, so the block is a plain one
+    /// without arguments.
+    itblock: bool,
 }
 
 impl super::NativeCop for SelectByRange {
@@ -55,8 +62,10 @@ impl super::NativeCop for SelectByRange {
         _cop_config: &crate::config::CopConfig,
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        let ruby = config.target_ruby_version();
         Ok(Box::new(Configured {
-            ruby: config.target_ruby_version(),
+            ruby,
+            itblock: ruby >= 3.4 && config.parser_engine() == "parser_prism",
         }))
     }
 
@@ -184,17 +193,18 @@ impl Checker<'_, '_> {
     fn kind(&self, block: &BlockNode<'_>) -> BlockKind {
         match block_kind(block) {
             BlockKind::Numblock if self.cfg.ruby >= 2.7 => BlockKind::Numblock,
-            BlockKind::Itblock if self.cfg.ruby >= 3.4 => BlockKind::Itblock,
+            BlockKind::Itblock if self.cfg.itblock => BlockKind::Itblock,
             _ => BlockKind::Block,
         }
     }
 
-    fn text(&self, node: &Node<'_>) -> String {
+    /// `node.source` as the bytes upstream writes back: UTF-8 re-encoded,
+    /// CRLF as LF, and a binary file's bytes as they are.
+    fn source_bytes(&self, node: &Node<'_>, out: &mut Vec<u8>) {
         let l = node.location();
         self.file
             .source
-            .text(l.start() as usize, l.end() as usize)
-            .into_owned()
+            .buffer_bytes(l.start() as usize, l.end() as usize, out);
     }
 
     fn on_send(&mut self, node: &CallNode<'_>) {
@@ -233,13 +243,15 @@ impl Checker<'_, '_> {
             "Prefer `{replacement}` to `{}` with a range check.",
             String::from_utf8_lossy(method)
         );
-        let range_literal = self.find_range(&check.inner);
+        let mut corrected = format!("{grep}(").into_bytes();
+        self.find_range(&check.inner, &mut corrected);
+        corrected.extend_from_slice(format!("){suffix}").as_bytes());
         let begin = node.location().start() as usize;
         let end = node.location().end() as usize;
         let edit = Edit {
             begin: sel.start() as usize,
             end: block.location().end() as usize,
-            replacement: format!("{grep}({range_literal}){suffix}").into_bytes(),
+            replacement: corrected,
             replacement_json: None,
         };
         self.offenses.push(super::util::offense(
@@ -326,14 +338,17 @@ impl Checker<'_, '_> {
 
     /// `find_range`: `min..max` from `between?`'s arguments, or the range
     /// receiver's source (parentheses unwrapped).
-    fn find_range(&self, inner: &CallNode<'_>) -> String {
+    fn find_range(&self, inner: &CallNode<'_>, out: &mut Vec<u8>) {
         if inner.name().as_slice() == b"between?" {
             let args = parser_args(inner.arguments(), inner.block());
-            return format!("{}..{}", self.text(&args[0]), self.text(&args[1]));
+            self.source_bytes(&args[0], out);
+            out.extend_from_slice(b"..");
+            self.source_bytes(&args[1], out);
+            return;
         }
         let recv = inner.receiver().expect("matched a range receiver");
         let range = paren_single(&recv).unwrap_or(recv);
-        self.text(&range)
+        self.source_bytes(&range, out);
     }
 }
 
@@ -344,4 +359,88 @@ fn is_hash_const(node: &Node<'_>) -> bool {
     }
     node.as_constant_path_node()
         .is_some_and(|p| p.name().is_some_and(|n| n.as_slice() == b"Hash"))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Spot checks; expectations taken from upstream RuboCop 1.92.3.
+
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// The offenses' start offsets and the source with every edit applied.
+    fn run(src: &[u8], yml: &str) -> (Vec<usize>, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-select-by-range-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".rubocop.yml"), format!("AllCops:\n{yml}")).unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let cop = SelectByRange.configure(&cop_config, &config).unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let mut offenses = cop.investigate(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        offenses.sort_by_key(|o| o.begin);
+        let mut out = src.to_vec();
+        for o in offenses.iter().rev() {
+            for e in o.edits.iter().rev() {
+                out.splice(e.begin..e.end, e.replacement.iter().copied());
+            }
+        }
+        (offenses.iter().map(|o| o.begin).collect(), out)
+    }
+
+    const IT_SRC: &[u8] = b"values.select { it.between?(1, 3) }\n\
+        Hash.new { it }.select { |x| x.between?(1, 2) }\n\
+        values.select { _1.between?(1, 3) }\n";
+
+    #[test]
+    fn it_blocks_only_under_prism() {
+        let (o, out) = run(
+            IT_SRC,
+            "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n",
+        );
+        assert_eq!(o, vec![0, 36, 84]);
+        assert_eq!(
+            out,
+            b"values.grep(1..3)\nHash.new { it }.grep(1..2)\nvalues.grep(1..3)\n"
+        );
+        // The Parser gem reads `it` as a method call: no itblock, and
+        // `Hash.new { it }` is a plain `Hash.new` block.
+        let (o, _) = run(
+            IT_SRC,
+            "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+        );
+        assert_eq!(o, vec![84]);
+    }
+
+    #[test]
+    fn binary_bytes_kept() {
+        let src = b"# encoding: ascii-8bit\n\
+            values.select { |x| x.between?(\"a\xff\", \"z\xfe\") }\n\
+            values.find { |x| !(\"\xe9a\"..\"\xff\").cover?(x) }\n";
+        let (o, out) = run(src, "  TargetRubyVersion: 3.3\n");
+        assert_eq!(o.len(), 2);
+        assert_eq!(
+            out,
+            b"# encoding: ascii-8bit\n\
+            values.grep(\"a\xff\"..\"z\xfe\")\n\
+            values.grep_v(\"\xe9a\"..\"\xff\").first\n"
+        );
+    }
 }
