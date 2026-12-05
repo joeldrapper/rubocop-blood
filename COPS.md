@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 19 | 0 | 135 | 240 | 394 |
+| true | 18 | 0 | 135 | 241 | 394 |
 | pending | 20 | 0 | 65 | 78 | 163 |
 | false | 8 | 0 | 14 | 34 | 56 |
 
@@ -228,7 +228,7 @@ Default-enabled first, then by cost.
 | Lint/NestedPercentLiteral | true |  | 202 | 0.04% | verified | spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect |
 | Style/EmptyElse | true | safe | 199 | 0.04% | verified | 0 diffs: spec corpus (89), 10 real-world runs (148), default repos x EnforcedStyle empty/nil, AllowComments, nil+AllowComments, Style/MissingElse both/if/case, SafeAutoCorrect false; scratch edge cases (unless/elsif/case-in/ternary/modifier, =begin, comment lines, MissingElse pending/department-disabled), ISO-8859-1/Shift_JIS LF/CRLF; difftest -a/-A rails/mastodon/discourse and spec corpus -A |
 | Lint/InheritException | true | unsafe | 195 | 0.04% | verified | Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge |
-| Layout/ConditionPosition | true | safe | 194 | 0.04% | bridge |  |
+| Layout/ConditionPosition | true | safe | 194 | 0.04% | verified | 0 diffs incl. edits: spec corpus (9 offenses), 75 edge cases (Parser and Prism engines, CRLF, Latin-1) and all 10 corpus variants plain/-a/-A (none offend there); native autocorrect on |
 | Layout/SpaceInsideArrayPercentLiteral | true | safe | 190 | 0.04% | verified | 0 diffs incl. -a/-A: spec corpus (64 offenses), 5 default repos + 2 config variants (25), edge cases (281: %w %W %i %I x 15 delimiters, multi-line, escaped spaces, interpolation, heredoc, tabs, CRLF, BOM, Latin-1) |
 | Style/EmptyMethod | true | safe | 187 | 0.03% | verified | 0 diffs: spec corpus; 5 repos own + default config; variants EnforcedStyle expanded, SingleLineMethods AllowIfMethodIsEmpty false (enabled/disabled), LineLength Max 40 / disabled; parser + Prism (3.4) edge fixtures incl. LineLength boundary; ISO-8859-1, Shift_JIS, binary (LF/CRLF) -A byte-identical; difftest -a/-A repos and -A specs |
 | Lint/LiteralInInterpolation | true | safe | 185 | 0.03% | verified | zero diffs: spec corpus, real-world corpus and edge cases |
