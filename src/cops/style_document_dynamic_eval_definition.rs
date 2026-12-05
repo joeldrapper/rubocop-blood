@@ -47,9 +47,9 @@ const METHODS: [&[u8]; 4] = [b"eval", b"class_eval", b"module_eval", b"instance_
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DocumentDynamicEvalDefinition),
-    notes: "zero diffs: spec corpus, real-world corpus (with --only), fuzzed heredocs/strings under parser_prism and parser_whitequark",
+    notes: "verified: copdiff + difftest (repos, rubocop spec corpus) 0 diffs; real-world repos forced on via -c at 2.7 whitequark, 3.4 whitequark, 3.4 prism; edge files (eval/class_eval/module_eval/instance_eval vs *_exec, &., heredoc/string, inline vs block vs comment-only heredoc, nested heredocs, CRLF, multibyte, iso-8859-1) 0 diffs; whitequark lexes nested heredoc bodies as outer text",
 };
 
 pub struct DocumentDynamicEvalDefinition;
@@ -221,7 +221,8 @@ fn parser_children(node: &InterpolatedStringNode<'_>) -> Children {
 /// which then survives an interpolation), and a squiggly heredoc's `str`s go
 /// through `Lexer::Dedenter`, which drops those it empties. `None` for a
 /// shape this does not model (a concatenation, a heredoc inside an
-/// interpolation): the translation's children stand in.
+/// interpolation of a string, see `inner_interps` for a heredoc's): the
+/// translation's children stand in.
 fn whitequark_children(node: &InterpolatedStringNode<'_>, src: &SourceFile) -> Option<Children> {
     // The scan is bytewise: an encoding whose characters can hold a `\`
     // byte is left to the translation children.
@@ -254,7 +255,10 @@ fn whitequark_children(node: &InterpolatedStringNode<'_>, src: &SourceFile) -> O
         let loc = part.location();
         let (b, e) = (loc.start() as usize, loc.end() as usize);
         if let Some(stmts) = part.as_embedded_statements_node() {
-            if contains_heredoc(&stmts.as_node()) {
+            let inner = nested_heredocs(&stmts.as_node());
+            // The lexer scans an inner heredoc's body as the outer
+            // heredoc's text, its interpolations included.
+            if !inner.is_empty() && !(heredoc && inner_interps(&inner, &mut interps)) {
                 return None;
             }
             interps.push((
@@ -279,6 +283,7 @@ fn whitequark_children(node: &InterpolatedStringNode<'_>, src: &SourceFile) -> O
             ));
         }
     }
+    interps.sort_by_key(|&(b, _, _)| b);
     if interps.iter().any(|&(b, e, _)| b < start || e > end) {
         return None;
     }
@@ -543,36 +548,164 @@ fn ruby_split(s: &[u8], sep: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Whether a heredoc starts inside `node` (its body would sit in the text
-/// the lexer scans after the interpolation).
-fn contains_heredoc(node: &Node<'_>) -> bool {
-    struct Finder(bool);
-    impl<'pr> Visit<'pr> for Finder {
+/// The heredocs that start inside `node`, outermost only (their bodies sit
+/// in the text the lexer scans after the interpolation).
+fn nested_heredocs<'pr>(node: &Node<'pr>) -> Vec<Node<'pr>> {
+    struct Finder<'pr>(Vec<Node<'pr>>);
+    fn is_heredoc(opening: Option<ruby_prism::Location<'_>>) -> bool {
+        opening.is_some_and(|o| o.as_slice().starts_with(b"<<"))
+    }
+    impl<'pr> Visit<'pr> for Finder<'pr> {
         fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-            self.0 |= node
-                .opening_loc()
-                .is_some_and(|o| o.as_slice().starts_with(b"<<"));
+            if is_heredoc(node.opening_loc()) {
+                self.0.push(node.as_node());
+            }
         }
         fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-            self.0 |= node
-                .opening_loc()
-                .is_some_and(|o| o.as_slice().starts_with(b"<<"));
-            ruby_prism::visit_interpolated_string_node(self, node);
+            if is_heredoc(node.opening_loc()) {
+                self.0.push(node.as_node());
+            } else {
+                ruby_prism::visit_interpolated_string_node(self, node);
+            }
         }
         fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-            self.0 |= node.opening_loc().as_slice().starts_with(b"<<");
+            if is_heredoc(Some(node.opening_loc())) {
+                self.0.push(node.as_node());
+            }
         }
         fn visit_interpolated_x_string_node(
             &mut self,
             node: &ruby_prism::InterpolatedXStringNode<'pr>,
         ) {
-            self.0 |= node.opening_loc().as_slice().starts_with(b"<<");
-            ruby_prism::visit_interpolated_x_string_node(self, node);
+            if is_heredoc(Some(node.opening_loc())) {
+                self.0.push(node.as_node());
+            } else {
+                ruby_prism::visit_interpolated_x_string_node(self, node);
+            }
         }
     }
-    let mut f = Finder(false);
+    let mut f = Finder(vec![]);
     f.visit(node);
     f.0
+}
+
+/// Adds the interpolations of the inner heredocs' bodies, which the
+/// Parser gem's lexer takes for the outer heredoc's own (and, for a heredoc
+/// inside one of those, its body's too). `false` for a shape this does not
+/// model: a single-quoted body that does not parse double-quoted, or whose
+/// interpolations hold a heredoc.
+fn inner_interps(heredocs: &[Node<'_>], interps: &mut Vec<(usize, usize, Child)>) -> bool {
+    let interp = |b: usize, e: usize| {
+        (
+            b,
+            e,
+            Child {
+                begin: b,
+                end: e,
+                interpolation: true,
+            },
+        )
+    };
+    for h in heredocs {
+        let parts: Vec<Node<'_>> = if let Some(s) = h.as_interpolated_string_node() {
+            s.parts().iter().collect()
+        } else if let Some(s) = h.as_interpolated_x_string_node() {
+            s.parts().iter().collect()
+        } else if let Some(s) = h.as_string_node() {
+            // A single-quoted body is text to Prism, Ruby to the lexer: its
+            // interpolations are those of the same body double-quoted.
+            if s.opening_loc()
+                .is_some_and(|o| o.as_slice().contains(&b'\''))
+            {
+                let body = s.content_loc();
+                if !requoted_interps(body.as_slice(), body.start() as usize, interps) {
+                    return false;
+                }
+            }
+            continue;
+        } else {
+            continue;
+        };
+        for part in &parts {
+            let loc = part.location();
+            let (b, e) = (loc.start() as usize, loc.end() as usize);
+            if let Some(stmts) = part.as_embedded_statements_node() {
+                if !inner_interps(&nested_heredocs(&stmts.as_node()), interps) {
+                    return false;
+                }
+                interps.push(interp(b, e));
+            } else if let Some(var) = part.as_embedded_variable_node() {
+                let v = var.variable().location();
+                interps.push((
+                    b,
+                    e,
+                    Child {
+                        begin: v.start() as usize,
+                        end: v.end() as usize,
+                        interpolation: false,
+                    },
+                ));
+            }
+        }
+    }
+    true
+}
+
+/// The interpolations of `body` (at `base`) read as a double-quoted
+/// heredoc's, by parsing it as one. `false` when that does not parse or
+/// holds a heredoc of its own.
+fn requoted_interps(body: &[u8], base: usize, interps: &mut Vec<(usize, usize, Child)>) -> bool {
+    const OPEN: &[u8] = b"<<RN_REQUOTED\n";
+    let mut code = OPEN.to_vec();
+    code.extend_from_slice(body);
+    if !body.ends_with(b"\n") {
+        code.push(b'\n');
+    }
+    code.extend_from_slice(b"RN_REQUOTED\n");
+    let result = ruby_prism::parse(&code);
+    if result.errors().next().is_some() {
+        return false;
+    }
+    let root = result.node();
+    let Some(node) = root
+        .as_program_node()
+        .and_then(|p| p.statements().body().iter().next())
+    else {
+        return false;
+    };
+    let Some(dstr) = node.as_interpolated_string_node() else {
+        return node.as_string_node().is_some();
+    };
+    let at = |offset: u32| offset as usize - OPEN.len() + base;
+    for part in dstr.parts().iter() {
+        let loc = part.location();
+        if let Some(stmts) = part.as_embedded_statements_node() {
+            if !nested_heredocs(&stmts.as_node()).is_empty() {
+                return false;
+            }
+            interps.push((
+                at(loc.start()),
+                at(loc.end()),
+                Child {
+                    begin: at(loc.start()),
+                    end: at(loc.end()),
+                    interpolation: true,
+                },
+            ));
+        } else if let Some(var) = part.as_embedded_variable_node() {
+            let v = var.variable().location();
+            interps.push((
+                at(loc.start()),
+                at(loc.end()),
+                Child {
+                    begin: at(v.start()),
+                    end: at(v.end()),
+                    interpolation: false,
+                },
+            ));
+        }
+    }
+    true
 }
 
 /// The translation's `visit` of a part that is not split into lines: a
@@ -1192,6 +1325,22 @@ mod tests {
         let src = "eval(\n  # a\n  # b\n  <<~A)\n    \n\\\\\n#{x}\nA\n";
         assert!(offenses_for(src, "3.2").is_empty());
         assert_eq!(offenses_for(src, "3.4"), [(0, 4)]);
+    }
+
+    #[test]
+    fn whitequark_nested_heredoc_bodies() {
+        // Parser's lexer reads an inner heredoc's body as the outer's text,
+        // its interpolations (even a single-quoted body's) included.
+        let src =
+            "class_eval <<~RUBY\n  # a x\n  # end\n  a #{<<~A}\n    in #{y}\n  A\n  end\nRUBY\n";
+        assert_eq!(offenses_for(src, "3.2"), [(0, 10)]);
+        assert!(offenses_for(src, "3.4").is_empty());
+        let src = "class_eval <<~RUBY\n  # a x\n  # in x\n  # A\n  # end\n  a #{<<~'A'}\n    in #{y}\n  A\n  end\nRUBY\n";
+        assert!(offenses_for(src, "3.2").is_empty());
+        assert_eq!(offenses_for(src, "3.4"), [(0, 10)]);
+        let src = "class_eval <<~RUBY\n  a #{<<~A} # doc\n    in #{y}\n  A\nRUBY\n";
+        assert_eq!(offenses_for(src, "3.2"), [(0, 10)]);
+        assert!(offenses_for(src, "3.4").is_empty());
     }
 
     #[test]
