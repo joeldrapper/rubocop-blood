@@ -22,13 +22,15 @@
 //! Environment: `RUBOCOP_NATIVE_BRIDGE_ONLY=1` sends every cop to the
 //! bridge; `RUBOCOP_NATIVE_WORKERS=N` caps the Ruby workers (default: the
 //! number of cores); `RUBOCOP_NATIVE_STATS=1` prints the bridge's share of
-//! wall time and worker boot time on stderr.
+//! wall time and worker boot time on stderr (`=cops` adds the costliest
+//! native cops).
 
 pub mod annotate;
 pub mod commands;
 pub mod correct;
 pub mod inspect;
 mod processed;
+mod profile;
 pub mod selection;
 mod todo;
 
@@ -639,7 +641,8 @@ fn execute_runner(
                         if i >= files.len() {
                             break;
                         }
-                        let rep = inspect::inspect_file(ctx, &files[i]);
+                        let rep =
+                            profile::time(profile::FILE_TOTAL, || inspect::inspect_file(ctx, &files[i]));
                         if tx.send((i, rep)).is_err() {
                             break;
                         }
@@ -768,7 +771,7 @@ fn execute_runner(
     }
     let wall = t_start.elapsed();
     pool.shutdown();
-    if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1") {
+    if std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1" || v == "cops") {
         print_stats(
             &pool,
             wall,
@@ -778,6 +781,7 @@ fn execute_runner(
             (startup_s, discovery_s),
         );
     }
+    profile::print(40);
     // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the
     // backtrace is not reproduced).
     if let Some(e) = formatter_crash.filter(|_| finished_raised || fatal.is_none()) {

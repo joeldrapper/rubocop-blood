@@ -44,9 +44,9 @@ pub const COP_NAME: &str = "Style/MixinGrouping";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MixinGrouping),
-    notes: "0 diffs (offenses) on the spec corpus and 10 corpus runs, plus grouped style on the 5 default corpus variants (1885 offenses), CRLF, adversarial inputs; 0 diffs with -a/-A on the spec corpus (both styles), the 10 corpus runs and grouped on the 5 default variants (603 files corrected); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream)",
+    notes: "Verified on 1.92.3: 0 diffs (offenses) on the spec corpus (28) and the 10 corpus variants, plus EnforcedStyle grouped (-c) on the 5 default variants (1885 offenses); 0 diffs with -a and -A on the spec corpus, the 10 corpus variants and grouped on the 5 default variants (603 files corrected); hand-written edge cases (paren superclass, paren body, &blk, splat, numbered param, block-attached mixin, multi-line args, comments, `;`-joined mixins, non-ASCII columns, CRLF) match upstream offenses and -a/-A output for both styles at the default target (Parser) and TargetRubyVersion 3.4 (Prism); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

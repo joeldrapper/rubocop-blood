@@ -946,7 +946,7 @@ fn special_global_name(rest: &[u8]) -> bool {
 /// literal runs of `src` decoded from the source encoding, escape output
 /// bytes (taken from Prism's `unescaped`) kept as they are. `None` when the
 /// escapes can't be lined up with `unescaped`.
-fn segment_value(
+pub(crate) fn segment_value(
     source: &crate::source::SourceFile,
     src: &[u8],
     unescaped: &[u8],
