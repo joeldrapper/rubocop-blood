@@ -441,7 +441,7 @@ impl Snippet<'_> {
 /// A `{n,m}` quantifier with `n > m` outside a character class, which
 /// Onigmo rejects ("upper is smaller than lower in repeat range") and
 /// Oniguruma accepts.
-fn inverted_interval(re: &[u8]) -> bool {
+pub(crate) fn inverted_interval(re: &[u8]) -> bool {
     fn number(re: &[u8], i: &mut usize) -> Option<u64> {
         let start = *i;
         while *i < re.len() && re[*i].is_ascii_digit() {
