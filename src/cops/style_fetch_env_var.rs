@@ -45,6 +45,8 @@ pub struct FetchEnvVar;
 struct Configured {
     allowed: Vec<Vec<u8>>,
     default_to_nil: bool,
+    /// Parser `@parser.version < 33` (static-regexp rule).
+    pre33: bool,
 }
 
 impl super::NativeCop for FetchEnvVar {
@@ -59,7 +61,7 @@ impl super::NativeCop for FetchEnvVar {
     fn configure(
         &self,
         cop_config: &CopConfig,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         use crate::config::value::Value;
         // `cop_config['AllowedVariables'].include?(value)`: anything but an
@@ -74,6 +76,7 @@ impl super::NativeCop for FetchEnvVar {
         Ok(Box::new(Configured {
             allowed,
             default_to_nil: cop_config.get("DefaultToNil").is_none_or(Value::truthy),
+            pre33: config.target_ruby_version() < 3.3,
         }))
     }
 }
@@ -558,7 +561,16 @@ impl<'pr> Walker<'_, '_, 'pr> {
         let send = condition
             .as_call_node()
             .filter(|c| !c.is_safe_navigation() && literal_block(c).is_none())
-            .filter(|c| !(self.eq.fold_signed_numeric && super::util::signed_numeric(c).is_some()));
+            .filter(|c| !(self.eq.fold_signed_numeric && super::util::signed_numeric(c).is_some()))
+            // `/re/ =~ x` with a static regexp is Parser's `match_with_lvasgn`,
+            // not a `send`.
+            .filter(|c| {
+                !(c.name().as_slice() == b"=~"
+                    && c.call_operator_loc().is_none()
+                    && c.receiver().is_some_and(|r| {
+                        super::style_string_methods::static_regexp(&r, self.cfg.pre33)
+                    }))
+            });
         if let Some(c) = &send {
             let mut kids: Vec<Vec<u8>> = c.receiver().iter().map(|r| self.sexp(r)).collect();
             kids.extend(
