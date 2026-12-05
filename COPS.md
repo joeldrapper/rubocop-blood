@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 28 | 0 | 188 | 178 | 394 |
+| true | 27 | 0 | 189 | 178 | 394 |
 | pending | 30 | 0 | 65 | 68 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -150,7 +150,7 @@ Default-enabled first, then by cost.
             SpaceInsideBlockBraces/SpaceInsideParens style variants, edge cases; 
             native autocorrect a/A 0 diffs. |
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); `;}` follows `Layout/SpaceInsideBlockBraces`' `EnforcedStyle`. |
-| Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | bridge |  |
+| Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | ported | Through the shared `EmptyLinesAroundBody` mixin port. Like upstream, checks a lone modifier `rescue` body. |
 | Style/GlobalStdStream | true | unsafe | 827 | 0.15% | ported | zero diffs: spec corpus and real-world corpus |
 | Lint/DuplicateHashKey | true |  | 827 | 0.15% | ported | 0 diffs: spec corpus, corpus (own/default config); Parser key equality via util::ParserEq |
 | Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | verified | Token-based (`sorted_tokens`); no options of its own (Severity/AutoCorrect overrides and target Ruby 2.5/2.7/3.3/3.4 checked). Native autocorrect (`insert_before` corrector). |
