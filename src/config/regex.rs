@@ -35,6 +35,66 @@ pub fn compile(source: &str, options: i64) -> Result<Regex, onig::Error> {
     Regex::with_options(&source, opts, Syntax::ruby())
 }
 
+/// The byte an escape (the text after its backslash) stands for and the
+/// length of that text, when it is a byte above 0x7F: `\xHH`, a three-digit
+/// octal `\NNN`, or a meta escape (`\M-a`, `\M-\C-a`, `\M-\ca`). In a `/n`
+/// regexp these make Ruby give it the binary encoding.
+pub fn high_byte_escape(rest: &str) -> Option<(u8, usize)> {
+    let b = rest.as_bytes();
+    match *b.first()? {
+        b'x' => {
+            let n = b[1..]
+                .iter()
+                .take(2)
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+            let v = u8::from_str_radix(rest.get(1..1 + n)?, 16).ok()?;
+            (v >= 0x80).then_some((v, 1 + n))
+        }
+        b'2' | b'3' if b.len() >= 3 && b[1..3].iter().all(|c| (b'0'..=b'7').contains(c)) => {
+            let v = u8::from_str_radix(&rest[..3], 8).ok()?;
+            Some((v, 3))
+        }
+        b'M' if b.get(1) == Some(&b'-') => match b.get(2..) {
+            Some([b'\\', b'C', b'-', c, ..]) if c.is_ascii() => Some((0x80 | (c & 0x9f), 6)),
+            Some([b'\\', b'c', c, ..]) if c.is_ascii() => Some((0x80 | (c & 0x9f), 5)),
+            Some([c, ..]) if c.is_ascii() && *c != b'\\' => Some((0x80 | c, 3)),
+            _ => Some((0x80, 2)),
+        },
+        _ => None,
+    }
+}
+
+/// A binary (`/n`, ASCII-8BIT) regexp's source with each escaped byte above
+/// 0x7F written as the code point of the same number. Upstream matches a
+/// binary regexp only against binary or ASCII-only text (anything else
+/// raises), and on ASCII-only text neither form can match.
+pub fn binary_source(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match high_byte_escape(&source[i + 1..]) {
+            Some((v, n)) => {
+                out.push_str(&format!("\\x{{{v:X}}}"));
+                for _ in 0..n {
+                    chars.next();
+                }
+            }
+            None => {
+                out.push('\\');
+                if let Some((_, e)) = chars.next() {
+                    out.push(e);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharSet {
     /// `(?d)`, Ruby's default: ASCII `\w\d\s`, Unicode `\b`.
@@ -333,7 +393,10 @@ fn special_fold(c: char) -> bool {
     !c.is_ascii()
         && (c.to_uppercase().nth(1).is_some()
             || c.to_lowercase().nth(1).is_some()
-            || matches!(c, '\u{1E9E}' | '\u{017F}' | '\u{0131}' | '\u{212A}' | '\u{212B}'))
+            || matches!(
+                c,
+                '\u{1E9E}' | '\u{017F}' | '\u{0131}' | '\u{212A}' | '\u{212B}'
+            ))
 }
 
 /// A regexp compiled once, for patterns that are constants in upstream's

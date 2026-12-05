@@ -48,41 +48,78 @@ impl Regexp {
     pub const FIXEDENCODING: i64 = 16;
     pub const NOENCODING: i64 = 32;
 
-    /// Whether Ruby would give a regexp with this (UTF-8) source a fixed
-    /// encoding (`Regexp::FIXEDENCODING`): a non-ASCII character, a `\u`
-    /// escape above U+007F, or a Unicode property (`\p`, `\P`).
-    pub fn fixed_encoding(source: &str) -> bool {
+    /// Whether Ruby would give a regexp with this (UTF-8) source and these
+    /// options a fixed encoding (`Regexp::FIXEDENCODING`). Without `/n`:
+    /// a non-ASCII character anywhere, or a `\u` escape above U+007F or a
+    /// Unicode property (`\p`, `\P`) outside a comment (`(?#...)`, or `#` to
+    /// the end of the line in extended mode). With `/n`: an escaped byte above
+    /// 0x7F outside a comment, which makes the regexp binary (ASCII-8BIT).
+    pub fn fixed_encoding(source: &str, options: i64) -> bool {
+        if options & Self::NOENCODING != 0 {
+            return source.is_ascii()
+                && Self::escape_outside_comments(source, options, |rest| {
+                    super::regex::high_byte_escape(rest).is_some()
+                });
+        }
+        !source.is_ascii()
+            || Self::escape_outside_comments(source, options, |rest| match rest.as_bytes()[0] {
+                b'p' | b'P' => true,
+                b'u' => unicode_escape_above_ascii(&rest[1..]),
+                _ => false,
+            })
+    }
+
+    /// Whether `pred` holds for an escape (given the ASCII text after its
+    /// backslash) outside the comments of a regexp.
+    fn escape_outside_comments(source: &str, options: i64, pred: impl Fn(&str) -> bool) -> bool {
         let b = source.as_bytes();
+        // Extended mode of each open group, innermost last.
+        let mut stack = vec![options & Self::EXTENDED != 0];
+        let mut class_depth = 0usize;
         let mut i = 0;
         while i < b.len() {
-            if b[i] >= 0x80 {
-                return true;
-            }
-            if b[i] == b'\\' && i + 1 < b.len() {
-                match b[i + 1] {
-                    b'p' | b'P' => return true,
-                    b'u' => {
-                        let rest = &source[i + 2..];
-                        let codes: Vec<&str> = if let Some(body) = rest.strip_prefix('{') {
-                            body.split('}')
-                                .next()
-                                .unwrap_or("")
-                                .split_whitespace()
-                                .collect()
-                        } else {
-                            vec![rest.get(..4).unwrap_or("")]
-                        };
-                        if codes
-                            .iter()
-                            .any(|c| u32::from_str_radix(c, 16).is_ok_and(|v| v >= 0x80))
-                        {
-                            return true;
-                        }
+            let extended = *stack.last().unwrap_or(&false);
+            match b[i] {
+                b'\\' if i + 1 < b.len() => {
+                    if pred(&source[i + 1..]) {
+                        return true;
                     }
-                    _ => {}
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-                continue;
+                b'[' => class_depth += 1,
+                b']' if class_depth > 0 => class_depth -= 1,
+                _ if class_depth > 0 => {}
+                b'#' if extended => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'(' if b[i + 1..].starts_with(b"?#") => {
+                    // Onigmo ends a comment group at the first unescaped `)`.
+                    i += 3;
+                    while i < b.len() && b[i] != b')' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'(' => {
+                    let flags = option_flags(&b[i + 1..]);
+                    match flags {
+                        // `(?x-i)`: changes the rest of the enclosing group.
+                        Some((on, b')')) => {
+                            if let Some(last) = stack.last_mut() {
+                                *last = on.unwrap_or(*last);
+                            }
+                        }
+                        Some((on, _)) => stack.push(on.unwrap_or(extended)),
+                        None => stack.push(extended),
+                    }
+                }
+                b')' if stack.len() > 1 => {
+                    stack.pop();
+                }
+                _ => {}
             }
             i += 1;
         }
@@ -97,20 +134,83 @@ impl Regexp {
         }
     }
 
+    /// Whether this is a binary (ASCII-8BIT) regexp: `/n` with an escaped
+    /// byte above 0x7F.
+    pub fn binary(&self) -> bool {
+        let both = Self::NOENCODING | Self::FIXEDENCODING;
+        self.options & both == both
+    }
+
     /// `Regexp#match?`. A regexp Onigmo would reject (and so would never
-    /// have been loaded upstream) matches nothing.
+    /// have been loaded upstream) matches nothing, and so does a binary one
+    /// on non-ASCII text, which raises upstream.
     pub fn is_match(&self, text: &str) -> bool {
-        match self.compiled() {
+        if self.binary() && !text.is_ascii() {
+            return false;
+        }
+        match self.regex() {
             Some(re) => re.find(text).is_some(),
             None => false,
         }
     }
 
+    /// The compiled regexp for a cop to match with, or `None` when it can't
+    /// match like Ruby's, so the cop runs in the bridge: Onigmo rejects it,
+    /// or it is binary (matching it against non-ASCII text raises upstream).
     pub fn compiled(&self) -> Option<&onig::Regex> {
+        if self.binary() {
+            return None;
+        }
+        self.regex()
+    }
+
+    fn regex(&self) -> Option<&onig::Regex> {
         self.compiled
-            .get_or_init(|| super::regex::compile(&self.source, self.options).ok())
+            .get_or_init(|| {
+                if self.binary() {
+                    super::regex::compile(&super::regex::binary_source(&self.source), self.options)
+                        .ok()
+                } else {
+                    super::regex::compile(&self.source, self.options).ok()
+                }
+            })
             .as_ref()
     }
+}
+
+/// The extended-mode change of an option group (the text after its `(`,
+/// such as `?x-i:` or `?-x)`) and the byte that ends its flags (`:` or `)`),
+/// or `None` when the group is not an option group.
+fn option_flags(rest: &[u8]) -> Option<(Option<bool>, u8)> {
+    let rest = rest.strip_prefix(b"?")?;
+    let mut on = None;
+    let mut negative = false;
+    for &c in rest {
+        match c {
+            b'-' => negative = true,
+            b'x' => on = Some(!negative),
+            b'i' | b'm' => {}
+            b':' | b')' => return Some((on, c)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a `\u` escape (the text after `\u`) names a code point above U+007F.
+fn unicode_escape_above_ascii(rest: &str) -> bool {
+    let codes: Vec<&str> = if let Some(body) = rest.strip_prefix('{') {
+        body.split('}')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect()
+    } else {
+        vec![rest.get(..4).unwrap_or("")]
+    };
+    codes
+        .iter()
+        .any(|c| u32::from_str_radix(c, 16).is_ok_and(|v| v >= 0x80))
 }
 
 impl PartialEq for Regexp {
@@ -472,6 +572,60 @@ pub fn ruby_float_to_s(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_encoding_matches_ruby() {
+        // Each checked against `Regexp.new(source, options).fixed_encoding?`
+        // (Ruby 3.3.6).
+        let (x, n) = (Regexp::EXTENDED, Regexp::NOENCODING);
+        for (source, options, fixed) in [
+            ("never # \\p{L}", x, false),
+            ("a # \u{e9}", x, true),
+            ("a # \\u00e9", x, false),
+            ("[#] \\p{L}", x, true),
+            ("[[#]] \\p{L}", x, true),
+            ("\\# \\p{L}", x, true),
+            ("a # \\p{L}\nb", x, false),
+            ("a # x\n\\p{L}", x, true),
+            ("(?x) a # \\p{L}\n", 0, false),
+            ("(?x: a # \\p{L}\n)", 0, false),
+            ("(?x:a)# \\p{L}", 0, true),
+            ("(?-x) # \\p{L}", x, true),
+            ("(?-x: # \\p{L})", x, true),
+            ("(?x)[a#] # \\p{L}", 0, false),
+            ("(?#\\p{L})", 0, false),
+            ("a(?#\u{e9})", 0, true),
+            ("\\p{L}", 0, true),
+            ("\\u00e9", 0, true),
+            ("\\u007f", 0, false),
+            ("\\xE9", n, true),
+            ("\\351", n, true),
+            ("\\M-a", n, true),
+            ("[\\xE9-\\xFF]", n, true),
+            ("a # \\xE9", x | n, false),
+            ("(?#\\xE9)", n, false),
+            ("\\x7F", n, false),
+            ("a", n, false),
+        ] {
+            assert_eq!(
+                Regexp::fixed_encoding(source, options),
+                fixed,
+                "{source:?} {options}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_regexps_match_only_ascii_text() {
+        let both = Regexp::NOENCODING | Regexp::FIXEDENCODING;
+        let re = Regexp::new("a|\\xE9|[\\xC0-\\xFF]|\\M-b".into(), both);
+        assert!(re.binary());
+        assert!(re.compiled().is_none());
+        assert!(re.is_match("xa"));
+        assert!(!re.is_match("xyz"));
+        assert!(!re.is_match("\u{e9}"));
+        assert!(!re.is_match("a\u{e9}"));
+    }
 
     #[test]
     fn float_to_s_matches_ruby() {

@@ -345,7 +345,9 @@ fn check_map_tag(tag: &str) -> Result<(), YamlError> {
     Ok(())
 }
 
-static REGEXP_LITERAL: Lazy = Lazy::new(r"\A\/(.*)\/([mixn]*)\z");
+/// Psych's `/^\/(.*)\/([mixn]*)$/m`: `.` crosses newlines, and `^`/`$`
+/// match at any line.
+static REGEXP_LITERAL: Lazy = Lazy::new(r"(?m)^\/(.*)\/([mixn]*)$");
 
 fn deserialize(value: &str, quoted: bool, tag: Option<&str>) -> Result<Value, YamlError> {
     if quoted {
@@ -392,10 +394,10 @@ fn deserialize(value: &str, quoted: bool, tag: Option<&str>) -> Result<Value, Ya
                     c.at(1).unwrap_or("").to_string(),
                     c.at(2).unwrap_or("").to_string(),
                 ),
-                // Ruby keeps `$1`/`$2` nil and builds `Regexp.new(nil)`, a TypeError.
+                // Psych compacts the nil source away and calls `Regexp.new(0)`, a TypeError.
                 None => {
                     return Err(YamlError::Other(
-                        "no implicit conversion of nil into String".into(),
+                        "no implicit conversion of Integer into String".into(),
                     ));
                 }
             };
@@ -409,10 +411,16 @@ fn deserialize(value: &str, quoted: bool, tag: Option<&str>) -> Result<Value, Ya
                     _ => {}
                 }
             }
-            if options & Regexp::NOENCODING == 0 && Regexp::fixed_encoding(&source) {
+            if Regexp::fixed_encoding(&source, options) {
                 options |= Regexp::FIXEDENCODING;
             }
-            if let Err(e) = super::regex::compile(&source, options) {
+            let binary = options & Regexp::NOENCODING != 0 && options & Regexp::FIXEDENCODING != 0;
+            let check = if binary {
+                super::regex::binary_source(&source)
+            } else {
+                source.clone()
+            };
+            if let Err(e) = super::regex::compile(&check, options) {
                 return Err(YamlError::Other(format!("{e}: /{source}/")));
             }
             Ok(Value::Regexp(Arc::new(Regexp::new(source, options))))
@@ -722,10 +730,18 @@ mod tests {
             t("-9_223_372_036_854_775_809"),
             Value::BigInt("-9223372036854775809".into())
         );
-        assert_eq!(t("0x10000000000000000"), Value::BigInt("18446744073709551616".into()));
+        assert_eq!(
+            t("0x10000000000000000"),
+            Value::BigInt("18446744073709551616".into())
+        );
         assert_eq!(t("9223372036854775807"), Value::Int(i64::MAX));
         assert_eq!(
-            deserialize("9223372036854775808", false, Some("tag:yaml.org,2002:float")).unwrap(),
+            deserialize(
+                "9223372036854775808",
+                false,
+                Some("tag:yaml.org,2002:float")
+            )
+            .unwrap(),
             Value::Float(9223372036854775808.0)
         );
     }
@@ -788,6 +804,36 @@ mod tests {
         assert_eq!(
             load("a: |\n  x\n").unwrap().0.unwrap().get("a"),
             Some(&Value::str("x\n"))
+        );
+    }
+
+    #[test]
+    fn loads_regexps_like_psych() {
+        // Each checked against `YAML.unsafe_load` (Psych 5.1.2, Ruby 3.3.6).
+        let re = |s: &str| match load(s).unwrap().0.unwrap().get("a") {
+            Some(Value::Regexp(r)) => (r.source.clone(), r.options),
+            v => panic!("{v:?}"),
+        };
+        assert_eq!(
+            re("a: !ruby/regexp '/never # \\p{L}/x'\n"),
+            ("never # \\p{L}".into(), 2)
+        );
+        assert_eq!(re("a: !ruby/regexp /x\\xE9x/n\n"), ("x\\xE9x".into(), 48));
+        assert_eq!(re("a: !ruby/regexp /a\\xE9/ni\n"), ("a\\xE9".into(), 49));
+        assert_eq!(re("a: !ruby/regexp /ab/n\n"), ("ab".into(), 32));
+        assert_eq!(
+            re("a: !ruby/regexp \"/\\\\x01 # \\\\p{L}\\n\\\\x01/x\"\n"),
+            ("\\x01 # \\p{L}\n\\x01".into(), 2)
+        );
+        assert_eq!(re("a: !ruby/regexp \"/a/\\n/b/i\"\n"), ("a/\n/b".into(), 1));
+        assert_eq!(re("a: !ruby/regexp \"x\\n/a/\"\n"), ("a".into(), 0));
+        // A plain scalar ends at ` #`, leaving no `/.../` for Psych to match.
+        let err = load("a: !ruby/regexp /never # x/x\n")
+            .unwrap_err()
+            .message("f");
+        assert!(
+            err.contains("no implicit conversion of Integer into String"),
+            "{err}"
         );
     }
 
