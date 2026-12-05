@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 30 | 0 | 188 | 176 | 394 |
+| true | 30 | 0 | 187 | 177 | 394 |
 | pending | 32 | 0 | 65 | 66 | 163 |
 | false | 10 | 0 | 19 | 27 | 56 |
 
@@ -271,7 +271,10 @@ Default-enabled first, then by cost.
             rails/mastodon/discourse and the rubocop spec corpus, plus hand cases 
             (departments, `all`, comma/space layouts, CRLF, `--` reasons, orphan 
             pops, blank files) with byte-identical -A output. No options |
-| Style/RedundantReturn | true | safe | 283 | 0.05% | ported | zero diffs: spec corpus (both AllowMultipleReturnValues) and real-world corpus |
+| Style/RedundantReturn | true | safe | 283 | 0.05% | verified | 0 diffs: spec corpus, 5 repos (own + default config), 
+            AllowMultipleReturnValues: true (Ruby 2.7 and 3.4), rescue-modifier/splat/parens 
+            edge fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), 
+            difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec suite |
 | Lint/EmptyExpression | true |  | 277 | 0.05% | ported |  |
 | Style/IdenticalConditionalBranches | true | unsafe | 275 | 0.05% | ported | 0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.4, CRLF, multibyte, heredocs); subject-less `case` NoMethodError reproduced; whitequark stale `<<~` hash reproduced |
 | Style/NonNilCheck | true | safe | 266 | 0.05% | verified | zero diffs: spec corpus, real-world corpus (own and default config), 
