@@ -54,7 +54,8 @@ entry = lambda do |name|
   cop = src[/^pub const COP: super::Cop = (.*?);$/m, 1] or abort "#{cop_files[name]}: no `pub const COP`"
   status = cop[/\bStatus::(\w+)/, 1] || 'Bridge'
   notes = cop[/\bnotes:\s*"((?:[^"\\]|\\.)*)"/m, 1]
-  notes = notes&.gsub(/\\(.)/m, '\1')
+  # A Rust string continuation (`\` + newline + indent) adds nothing to the string.
+  notes = notes&.gsub(/\\\n\s*/, '')&.gsub(/\\(.)/m, '\1')
   notes = nil if notes&.empty?
   { 'status' => status.downcase, 'notes' => notes }
 end
