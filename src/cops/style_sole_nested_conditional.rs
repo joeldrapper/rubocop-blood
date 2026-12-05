@@ -93,9 +93,10 @@ impl super::ConfiguredCop for Options {
         let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
         let enc = file.source.encoding();
         // Upstream's corrector works on the buffer's UTF-8 text, which still
-        // carries the magic comment, so the reparse re-decodes it.
-        let reencode = (enc.name != "UTF-8" && !enc.is_binary() && !file.source.raw.is_ascii())
-            .then_some(file.source);
+        // carries the magic comment, so the reparse re-decodes it. Only for
+        // encodings we transcode exactly: others (Big5, ...) keep their raw
+        // bytes rather than a lossy decoding.
+        let reencode = (enc.transcodes() && !file.source.raw.is_ascii()).then_some(file.source);
         check(&file.source.raw, file.parse, *self, &enabled, reencode)
     }
 }
