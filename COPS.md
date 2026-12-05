@@ -8,9 +8,9 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 26 | 0 | 184 | 184 | 394 |
+| true | 22 | 0 | 184 | 188 | 394 |
 | pending | 27 | 0 | 65 | 71 | 163 |
-| false | 10 | 0 | 19 | 27 | 56 |
+| false | 9 | 0 | 19 | 28 | 56 |
 
 ## All cops
 
@@ -585,11 +585,33 @@ Default-enabled first, then by cost.
 | Lint/UriRegexp | true | safe | 0 | 0.00% | verified | spec corpus, 5 repos (own and default config), TargetRubyVersion 3.3/3.4, -a/-A autocorrect |
 | Lint/FlipFlop | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 10 real-repo dirs (no offenses), 16-case edge file (if/unless/while/until/ternary/!/not/&&/||/and/when, nested, beginless/endless, integer literals); no options, no autocorrect |
 | Lint/RegexpAsCondition | true | safe | 0 | 0.00% | verified | Verified: spec corpus, 5 repos (own + default config), edge files at Ruby 2.7 and 3.4 (CRLF, Shift_JIS, binary, UTF-8; offenses and -a/-A output), autocorrect a/A on rails/mastodon/discourse and A on specs. No config options. |
-| Lint/ShadowedArgument | true |  | 0 | 0.00% | bridge |  |
+| Lint/ShadowedArgument | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), 
+            IgnoreImplicitReferences: true on the default repos, all 30k 
+            rubocop spec snippets at Ruby 2.7 and 3.4 (both option values 
+            at 3.4), edge files (2.7/3.4, CRLF, Shift_JIS); on the shared 
+            VariableForce (mixins/variable_force.rs). Gap: a HookError from 
+            another VariableForce cop does not stop this one |
 | Lint/Syntax | true |  | 0 | 0.00% | bridge |  |
-| Lint/UnderscorePrefixedVariableName | true |  | 0 | 0.00% | bridge |  |
-| Lint/UnusedBlockArgument | true | safe | 0 | 0.00% | bridge |  |
-| Lint/UnusedMethodArgument | true | safe | 0 | 0.00% | bridge |  |
+| Lint/UnderscorePrefixedVariableName | true |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), 
+            AllowKeywordBlockArguments: true on the default repos, the 7 other 
+            VariableForce cops' spec snippets at Ruby 2.7 and 3.4, edge files 
+            (2.7/3.4, both option values: all argument kinds, masgn, named 
+            captures, implicit super/binding references, pattern variables, 
+            CRLF, Shift_JIS); on the shared VariableForce 
+            (mixins/variable_force.rs). No autocorrect upstream |
+| Lint/UnusedBlockArgument | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), 
+            IgnoreEmptyBlocks/AllowUnusedKeywordArguments variants, edge 
+            files (2.7/3.4, lambdas, define_method, block locals, 
+            destructuring, binding, CRLF, Shift_JIS), autocorrect -a/-A on 
+            rails/mastodon/discourse and -A on the spec corpus; on the shared 
+            VariableForce (mixins/variable_force.rs) |
+| Lint/UnusedMethodArgument | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), every option 
+            (AllowUnusedKeywordArguments, IgnoreEmptyMethods, 
+            IgnoreNotImplementedMethods, NotImplementedExceptions), edge files 
+            (2.7/3.4, CRLF, Shift_JIS), autocorrect -a/-A on rails/mastodon/
+            discourse and the spec corpus; on the shared VariableForce 
+            (mixins/variable_force.rs). Gap: Lint/UselessAssignment's 
+            HookError does not stop this cop |
 | Lint/UselessAssignment | true | safe | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), all 30k 
             rubocop spec snippets at Ruby 2.7 and 3.4 (offenses and -A), edge 
             files (2.7/3.4, CRLF, Shift_JIS, loop-assignment literal equality 
@@ -939,7 +961,12 @@ Default-enabled first, then by cost.
             AllowedPatterns (strings, regexp, deprecated IgnoredMethods), AllowedClasses 
             (custom, empty) on default repos, edge files (2.7, 3.3, 3.4); autocorrect -a/-A 
             on rails/mastodon/discourse and -A on the rubocop spec corpus |
-| Lint/ShadowingOuterLocalVariable | false |  | 0 | 0.00% | bridge |  |
+| Lint/ShadowingOuterLocalVariable | false |  | 0 | 0.00% | verified | 0 diffs: spec corpus, 5 repos (own/default config), all 1921 
+            rubocop spec-snippet dirs (Ruby 2.7 and 3.4), edge files (2.7/3.4: 
+            all arg kinds, block locals, lambdas, super, _1/it, Ractor.new, 
+            if/unless/elsif/case-when/case-in/loops, CRLF, Shift_JIS); no 
+            options, no autocorrect; on the shared VariableForce 
+            (mixins/variable_force.rs) |
 | Lint/UnusedPrivateMethod | false |  | 0 | 0.00% | bridge |  |
 | Naming/InclusiveLanguage | false | safe | 0 | 0.00% | bridge |  |
 | Style/ArrayCoercion | false | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus, real-world corpus (`--only`), adversarial -a/-A |
