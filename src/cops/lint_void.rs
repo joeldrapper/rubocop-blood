@@ -318,6 +318,13 @@ fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
                     .extend_from_slice(format!("{}:", c.len()).as_bytes());
                 self.out.extend(c);
             }
+            // Parser resolves `__LINE__` to an integer, so equal source text
+            // on different lines gives different nodes.
+            if node.as_source_line_node().is_some() {
+                let start = node.location().start() as usize;
+                let line = self.src[..start].iter().filter(|&&b| b == b'\n').count();
+                self.out.extend_from_slice(format!("L{line};").as_bytes());
+            }
         }
         fn leave(&mut self) {
             if self.opaque_at == Some(self.depth) {
