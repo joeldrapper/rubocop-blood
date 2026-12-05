@@ -965,7 +965,15 @@ impl ParserEq<'_> {
                 return usize::from(!last);
             }
             if whitequark {
-                let decoded = crate::tokens::unescape_string(line, b"\"");
+                // Parser reads the buffer with CRLF as LF (so `\` CRLF continues
+                // the line like `\` LF).
+                let mut lf = Vec::with_capacity(line.len());
+                for (i, &b) in line.iter().enumerate() {
+                    if !(b == b'\r' && line.get(i + 1) == Some(&b'\n')) {
+                        lf.push(b);
+                    }
+                }
+                let decoded = crate::tokens::unescape_string(&lf, b"\"");
                 return decoded.iter().filter(|&&b| b == b'\n').count();
             }
             let mut n = 0;
@@ -1585,6 +1593,11 @@ mod tests {
             ),
             (
                 "\"a\\\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+            (
+                "\"a\\\r\nb\nc\"",
                 "(dstr (str 3:ab\n) (str 1:c))",
                 "(dstr (str 3:ab\n) (str 1:c))",
             ),
