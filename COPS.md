@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 22 | 0 | 167 | 205 | 394 |
+| true | 21 | 0 | 168 | 205 | 394 |
 | pending | 26 | 0 | 62 | 75 | 163 |
 | false | 8 | 0 | 19 | 29 | 56 |
 
@@ -135,7 +135,7 @@ Default-enabled first, then by cost.
 | Layout/IndentationStyle | true | safe | 1099 | 0.20% | bridge |  |
 | Style/RedundantPercentQ | true | safe | 993 | 0.18% | ported | zero offense diffs: spec corpus, real-world corpus (default and own config); no options |
 | Style/HashTransformKeys | true | unsafe | 989 | 0.18% | ported | 0 diffs (offenses + edits): spec corpus, 9 real-world runs, scratch configs (Ruby 2.5/2.6/3.4, Safe/SafeAutoCorrect, CRLF, multibyte, adversarial shapes); `.to_h` in a block body kept by Parser `==` (`parser_eq`) |
-| Layout/EndOfLine | true |  | 988 | 0.18% | bridge |  |
+| Layout/EndOfLine | true |  | 988 | 0.18% | ported | `native` is `lf`, as upstream on Linux. |
 | Layout/SpaceBeforeBlockBraces | true | safe | 984 | 0.18% | verified | Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the 
             `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as 
             `BlockNode#multiline?`). Native autocorrect. |
