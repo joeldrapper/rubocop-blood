@@ -9,8 +9,8 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
 | true | 66 | 0 | 193 | 135 | 394 |
-| pending | 124 | 0 | 24 | 15 | 163 |
-| false | 32 | 0 | 13 | 11 | 56 |
+| pending | 121 | 0 | 27 | 15 | 163 |
+| false | 31 | 0 | 14 | 11 | 56 |
 
 ## All cops
 
@@ -633,7 +633,7 @@ Default-enabled first, then by cost.
 | Style/CollectionCompact | pending | unsafe | 0 | 0.00% | ported | `AllowedReceivers` native (non-array goes to the bridge); upstream's NoMethodError on a bare `grep_v(nil)` and on an argument-less block (`x.reject { y.nil? }` with `y` a local) reproduced as cop errors |
 | Style/CollectionQuerying | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/CombinableDefined | pending | safe | 0 | 0.00% | bridge |  |
-| Style/ComparableBetween | pending | unsafe | 0 | 0.00% | bridge |  |
+| Style/ComparableBetween | pending | unsafe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, spec suite, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7 parser_whitequark/3.3/3.4, CRLF, Latin-1, anonymous forwarding args); `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`) |
 | Style/ComparableClamp | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ConcatArrayLiterals | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/DataInheritance | pending | unsafe | 0 | 0.00% | bridge |  |
@@ -678,7 +678,7 @@ Default-enabled first, then by cost.
 | Style/MinMaxComparison | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/ModuleMemberExistenceCheck | pending | safe | 0 | 0.00% | bridge |  |
 | Style/MultilineInPatternThen | pending | safe | 0 | 0.00% | bridge |  |
-| Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | bridge |  |
+| Style/NegatedIfElseCondition | pending | safe | 0 | 0.00% | ported | 0 diffs incl. -a/-A: spec corpus, 9 real-world runs, rubocop spec suite, scratch cases (unless/ternary/then/`;`, begin unwrapping, block-pass, CRLF, directives, nested corrections); upstream's NoMethodError (`a.!=` without args) and ClobberingError (`if !x then else b end`) reproduced as cop errors |
 | Style/NegativeArrayIndex | pending | unsafe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus (with --only) |
 | Style/NestedFileDirname | pending | safe | 0 | 0.00% | bridge |  |
 | Style/NilLambda | pending | safe | 0 | 0.00% | ported |  |
@@ -695,7 +695,7 @@ Default-enabled first, then by cost.
 | Style/QuotedSymbols | pending | safe | 0 | 0.00% | bridge |  |
 | Style/ReduceToHash | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantArgument | pending | unsafe | 0 | 0.00% | ported |  |
-| Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | bridge |  |
+| Style/RedundantArrayConstructor | pending | safe | 0 | 0.00% | ported | zero diffs: spec corpus and real-world corpus, autocorrect included |
 | Style/RedundantArrayFlatten | pending | unsafe | 0 | 0.00% | bridge |  |
 | Style/RedundantConstantBase | pending | safe | 0 | 0.00% | bridge |  |
 | Style/RedundantCurrentDirectoryInPath | pending | safe | 0 | 0.00% | bridge |  |
@@ -785,7 +785,7 @@ Default-enabled first, then by cost.
             a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge |
 | Style/MultilineMethodSignature | false | safe | 0 | 0.00% | bridge |  |
 | Style/OptionHash | false |  | 0 | 0.00% | bridge |  |
-| Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | bridge |  |
+| Style/RedundantStructKeywordInit | false | unsafe | 0 | 0.00% | ported | 0 diffs incl. autocorrect -a/-A: spec corpus, 9 real-world runs, scratch cases (kwsplats, braced hash, string/quoted-symbol keys, `&blk`, `Struct::new`, `&.`, Ruby 3.1/3.3); upstream's removal ranges reproduced (a kwsplat before the pair is removed, `{keyword_init: true}` leaves a stray `}`) |
 | Style/RequireOrder | false | unsafe | 0 | 0.00% | bridge |  |
 | Style/ReturnNil | false | safe | 0 | 0.00% | bridge |  |
 | Style/Send | false |  | 0 | 0.00% | ported | 0 diffs: spec corpus and real-world corpus (incl. `&.send`, block-pass, forwarding). No options, no autocorrect. |
