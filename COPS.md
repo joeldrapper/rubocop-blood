@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 9 | 0 | 38 | 347 | 394 |
+| true | 8 | 0 | 39 | 347 | 394 |
 | pending | 2 | 0 | 24 | 137 | 163 |
 | false | 0 | 0 | 4 | 52 | 56 |
 
@@ -55,7 +55,7 @@ Default-enabled first, then by cost.
 | Naming/VariableName | true |  | 3047 | 0.57% | verified | 0 diffs (2026-12-05): spec corpus, default/* and src/* copdiff, repo difftest, spec-suite difftest; option stress (snake_case/camelCase, Allowed/Forbidden Identifiers/Patterns, Ruby 2.7/3.4); edge cases (pattern captures, numbered/it params, for, op-assign, masgn, block-locals, kwargs, forwarding, CRLF, non-ASCII). Non-ASCII "constants" (`Ω = 1`) are lvasgn/lvar under parser_whitequark, with Parser scopes and named captures. No autocorrect upstream. |
 | Layout/DefEndAlignment | true | safe | 2967 | 0.55% | verified | Verified 0 diffs: spec corpus (10 offenses), corpus src+default own config (0), corpus src under start_of_line, def (23), Prism 3.4 start_of_line, Prism 3.4 def+tabs+extended SupportedStyles+Severity (23); adversarial (modifier chains, csend/receiver, endless, line continuation, blocks/_1/it, heredocs, directives, CRLF, BOM, multibyte, binary, tabs; Ruby 2.7/3.3/3.4/4.0); -a/-A identical on spec corpus, adversarial, discourse and rails. Bridge: EnforcedStyleAlignWith not in SupportedStylesAlignWith (upstream raises). |
 | Layout/SpaceAroundMethodCallOperator | true | safe | 2949 | 0.55% | verified | Verified 0 diffs vs 1.92.3: spec corpus (44 offenses, at 2.7 and 3.4 Prism), 10 corpus variants, src corpus with Severity and 3.4 Prism stress configs, adversarial set (218 offenses: CRLF, BOM, multibyte, binary, heredoc receivers, foo.(), op-assign/masgn/rescue/for targets, casgn scopes, directives) at Ruby 2.7/3.1/3.3/3.4 Prism, sinatra with 862 injected offenses; -a/-A identical on all. No options; nothing goes to the bridge. |
-| Layout/HashAlignment | true | safe | 2930 | 0.54% | bridge |  |
+| Layout/HashAlignment | true | safe | 2930 | 0.54% | ported | 0 diffs incl. edits: spec corpus (g01-g24, 98 offenses), all 10 corpus variants (2,366 offenses) plain and native -a/-A, edge configs incl. ParserEq pair equality |
 | Style/Semicolon | true | safe | 2892 | 0.54% | verified | 0 diffs on main 2026-12-05: spec corpus, default/src repos, full spec suite (445), -a/-A on repos and mini corpus, AllowAsExpressionSeparator both ways, Ruby 2.7/3.1/3.4, parser_prism, CRLF/Shift_JIS/binary/heredoc/`&.`/numbered-/it-block edge files; reproduces the `return x, a:;` NoMethodError. |
 | Layout/BlockAlignment | true | safe | 2884 | 0.54% | ported | 0 diffs incl. edits: spec corpus (g01-g14, all 3 styles, tabs, 50 offenses) and all 10 corpus variants; native -a/-A 0 diffs |
 | Layout/EmptyLinesAroundArguments | true | safe | 2854 | 0.53% | verified | Verified, 0 diffs: spec corpus (13 offenses, also at 3.4/Prism), corpus src+default with own configs (8), src under stress (Severity: warning), Ruby 2.7 and 3.4/Prism configs (4 each), adversarial set (62: CRLF, multibyte, binary encoding, heredocs, comments, &., numbered/it blocks, index writes, directives, odd whitespace) at default/2.7/3.0/3.3/3.4-Prism; -a/-A identical on specs, adversarial and two repos. No options; nothing goes to the bridge. |
