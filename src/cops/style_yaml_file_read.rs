@@ -142,19 +142,21 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 text(self.source, &arg.location(), &mut prefer);
             }
             prefer.push(b')');
-            let prefer = String::from_utf8_lossy(&prefer).into_owned();
+            // The edit keeps the source's bytes (binary files may hold
+            // non-UTF-8 bytes); only the message is lossy.
+            let message = String::from_utf8_lossy(&prefer).into_owned();
             let begin = selector.start() as usize;
             let end = send_range(node).1;
             self.offenses.push(super::util::offense(
                 COP_NAME,
                 Severity::Convention,
-                format!("Use `{prefer}` instead."),
+                format!("Use `{message}` instead."),
                 begin,
                 end,
                 Some(vec![Edit {
                     begin,
                     end,
-                    replacement: prefer.into_bytes(),
+                    replacement: prefer,
                     replacement_json: None,
                 }]),
             ));
