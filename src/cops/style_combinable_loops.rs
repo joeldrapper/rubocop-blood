@@ -106,6 +106,7 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },

@@ -501,6 +501,7 @@ impl Walker<'_, '_> {
             fold_signed_numeric: self.fold_signed,
             stale_heredoc_hash: false,
             legacy_static_regexp: false,
+            it_blocks: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
         };
         if let Some(v) = part.as_embedded_variable_node() {
