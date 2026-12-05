@@ -38,9 +38,9 @@ use ruby_prism::{BlockNode, CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/HashSlice";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashSlice),
-    notes: "0 diffs: spec corpus (43 offenses), --only corpus src+default (36), adversarial inputs with ActiveSupportExtensionsEnabled/TargetRubyVersion 2.4/3.4 (csend, `not`, parens, %w/%i/%W/%I keys, heredocs, multi-line strings, CRLF) incl. -a/-A by hand; `nil.begin_type?` NoMethodError reproduced",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus, adversarial inputs with ActiveSupportExtensionsEnabled true/false and TargetRubyVersion 2.4/3.4 (csend, `not`, parens, %w/%i/%W/%I keys with escapes, heredocs, multi-line strings, block params/numblock/itblock, CRLF, Latin-1, Shift_JIS); upstream's `nil.begin_type?` NoMethodError reproduced",
 };
 
 pub struct HashSlice;
@@ -387,7 +387,7 @@ impl Walker<'_, '_> {
         }
         if let Some(st) = v.as_string_node() {
             if string_is_str(src, &st) {
-                let value = String::from_utf8_lossy(st.unescaped());
+                let value = self.file.source.decode_bytes(st.unescaped());
                 let mut out = String::from("'");
                 for ch in value.chars() {
                     if ch == '\'' || ch == '\\' {
