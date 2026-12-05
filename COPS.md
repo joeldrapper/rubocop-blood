@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 11 | 0 | 76 | 307 | 394 |
+| true | 11 | 0 | 75 | 308 | 394 |
 | pending | 9 | 0 | 32 | 122 | 163 |
 | false | 4 | 0 | 7 | 45 | 56 |
 
@@ -117,7 +117,7 @@ Default-enabled first, then by cost.
 | Layout/SpaceBeforeSemicolon | true | safe | 854 | 0.16% | verified | Shares `SpaceBeforePunctuation` (`src/cops/mixins`). 0 diffs: spec corpus, rails/discourse/mastodon/sinatra/rubocop-rspec (src+default), SpaceInsideBlockBraces/SpaceInsideParens style variants, edge cases; native autocorrect a/A 0 diffs. |
 | Layout/SpaceAfterSemicolon | true | safe | 847 | 0.16% | verified | Shares `SpaceAfterPunctuation` (`src/cops/mixins`); `;}` follows `Layout/SpaceInsideBlockBraces`' `EnforcedStyle`. |
 | Layout/EmptyLinesAroundExceptionHandlingKeywords | true | safe | 832 | 0.15% | ported | Through the shared `EmptyLinesAroundBody` mixin port. Like upstream, checks a lone modifier `rescue` body. |
-| Style/GlobalStdStream | true | unsafe | 827 | 0.15% | ported | 0 offense diffs: spec corpus, spec suite, 5 repos src/default, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Shift_JIS, binary, heredocs, `{STDOUT:}`). -a 0 diffs; -A 0 diffs except rails src: with rubocop-md, upstream's Symbol replacement (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) on a Markdown file and aborts the whole run (exit 2). Runner gap: bridge corrections differ the same way, so native autocorrect stays on. |
+| Style/GlobalStdStream | true | unsafe | 827 | 0.15% | verified | 0 diffs (offenses, -a, -A): spec corpus, spec suite, 5 repos src/default, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Shift_JIS, binary, heredocs, `{STDOUT:}`). Upstream's Symbol replacement (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) under -A on a Markdown file, aborting the run (exit 2, rails src); reproduced via #375. |
 | Lint/DuplicateHashKey | true |  | 827 | 0.15% | verified | 0 diffs: spec corpus, 10 repos (own/default config), edge cases (empty %q()/heredoc keys, numerics under 2.7/3.4, consts, __FILE__, kwargs); no options, no autocorrect; Parser key equality via util::ParserEq |
 | Layout/SpaceBeforeComment | true | safe | 821 | 0.15% | verified | Token-based (`sorted_tokens`); no options of its own (Severity/AutoCorrect overrides and target Ruby 2.5/2.7/3.3/3.4 checked). Native autocorrect (`insert_before` corrector). |
 | Layout/SpaceAroundBlockParameters | true | safe | 799 | 0.15% | verified | 0 diffs: spec corpus (7 groups), 5 repos src+default, both styles x SpaceInsideParens on/off (rails, mastodon), CRLF/BOM/tabs/multibyte/heredoc/__END__ edge files; autocorrect -a/-A 0 diffs (rubocop specs, sinatra, rubocop-rspec) |
