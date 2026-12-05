@@ -41,6 +41,10 @@ impl super::NativeCop for LineEndConcatenation {
             correction_safe: not_false("Safe") && not_false("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 impl super::ConfiguredCop for Configured {

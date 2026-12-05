@@ -43,6 +43,7 @@ use super::util::{
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{
     BeginNode, CallNode, DefNode, EmbeddedStatementsNode, EnsureNode, ForNode, ForwardingSuperNode,
     LambdaNode, Node, ParenthesesNode, StatementsNode, SuperNode, Visit,
@@ -136,6 +137,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
+            source: &file.source,
             cfg: self,
             next: Next::None,
             blocks: vec![],
@@ -185,6 +187,7 @@ enum Parent {
 
 struct Walker<'a> {
     src: &'a [u8],
+    source: &'a SourceFile,
     cfg: &'a Cfg,
     next: Next,
     /// Enclosing Parser `any_block`s: whether each is an `each` block.
@@ -438,12 +441,15 @@ impl<'a> Walker<'a> {
         let edits = if args.is_empty() {
             call.receiver().map(|r| {
                 let (b, e) = range(node);
+                // `node.receiver.source`, from Parser's buffer (UTF-8, LF).
+                let mut replacement = vec![];
+                let rl = r.location();
+                self.source
+                    .buffer_bytes(rl.start() as usize, rl.end() as usize, &mut replacement);
                 vec![Edit {
                     begin: b,
                     end: e,
-                    replacement: self.src
-                        [r.location().start() as usize..r.location().end() as usize]
-                        .to_vec(),
+                    replacement,
                     replacement_json: None,
                 }]
             })

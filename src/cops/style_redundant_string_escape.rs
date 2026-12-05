@@ -1,6 +1,409 @@
-//! `Style/RedundantStringEscape`: not native yet, so it runs in the Ruby bridge.
+//! `Style/RedundantStringEscape`, matched directly on Prism's AST.
 //!
-//! To port it, replace this file with the native cop and point `COP` at
-//! it (see the guide in `mod.rs` and `style_string_literals.rs`).
+//! Upstream (rubocop 1.92.3) runs `on_str` on every Parser `str` and scans
+//! its source (a heredoc `str`: its body) for `\\.`. Whether an escape is
+//! allowed depends only on the literal that owns the `str`, so this port
+//! works per literal and scans the content of every Prism `StringNode` part
+//! with that literal's context:
+//!
+//! * Parser splits multi-line literals into a `dstr` of per-line `str`s;
+//!   the parts defer to their `dstr` for quotes and delimiters, so the
+//!   split changes nothing (the scan never pairs a `\` across a part
+//!   boundary, since `.` does not match a newline).
+//! * A heredoc is a `str` (`node.heredoc?`, so an escaped space is allowed)
+//!   only when its body is one Parser line (a `\`-newline continuation
+//!   joins lines) without interpolation; otherwise its `str` parts are
+//!   not `heredoc?` and `\ ` is reported (upstream quirk). Prism may split a
+//!   heredoc Parser keeps whole, so this is decided from the source.
+//! * `str` children of `regexp`/`xstr` are skipped; `str` children of a
+//!   `dsym`, or of a `dstr` without `loc.begin` (adjacent literals), make
+//!   `delimiter?` true for every character, so nothing is reported there.
+//! * `'`, `%q`, `%w`, quoted heredocs and any literal whose opening ends or
+//!   closing starts with `'` (`%Q'...'`, `%W'...'`) report nothing
+//!   (`single_quoted?` is `delimiter?(node, "'")`).
+//! * The 3-/4-/5-character windows `allowed_escape?` looks at may reach
+//!   past the literal; they are read from the whole buffer, as upstream's
+//!   `resize`/`adjust` do.
+//!
+//! Offsets are worked out in Parser's buffer (UTF-8, CRLF as LF) and mapped
+//! back to raw bytes.
 
-pub const COP: super::Cop = super::Cop::BRIDGE;
+use crate::config::{Config, CopConfig};
+use crate::offense::{Edit, Offense, Severity};
+use ruby_prism::{
+    ArrayNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
+    InterpolatedStringNode, InterpolatedSymbolNode, InterpolatedXStringNode, NodeList, StringNode,
+    Visit,
+};
+
+pub const COP_NAME: &str = "Style/RedundantStringEscape";
+
+pub const COP: super::Cop = super::Cop {
+    native: Some(&RedundantStringEscape),
+    status: super::Status::Ported,
+    notes: "0 diffs (offenses, -a/-A) on spec corpus, repo corpus and spec suite; Ruby 3.3/3.4 targets, CRLF, ISO-8859-1. Binary-encoded files: message for a non-ASCII escaped byte differs.",
+};
+
+pub struct RedundantStringEscape;
+
+impl super::NativeCop for RedundantStringEscape {
+    fn name(&self) -> &'static str {
+        COP_NAME
+    }
+
+    fn configure(
+        &self,
+        _cop_config: &CopConfig,
+        _config: &Config,
+    ) -> Result<Box<dyn super::ConfiguredCop>, String> {
+        Ok(Box::new(Cfg))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
+}
+
+pub struct Cfg;
+
+impl super::ConfiguredCop for Cfg {
+    fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let raw = &file.source.raw;
+        let owned = file.source.buffer_source();
+        let (buf, map): (&[u8], Option<&[u32]>) = match &owned {
+            Some((b, m)) => (b, Some(m)),
+            None => (raw, None),
+        };
+        let mut v = Checker {
+            raw,
+            buf,
+            map,
+            binary: file.source.encoding().is_binary(),
+            offenses: vec![],
+        };
+        v.visit(&file.parse.node());
+        v.offenses
+    }
+}
+
+/// What the literal owning a `str` allows.
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// `[loc.begin.source[-1], loc.end.source[0]]` of the delimiting node;
+    /// `None` for heredocs (`delimiter?` is false there).
+    delims: Option<(u8, u8)>,
+    /// `\ ` is allowed: a `%W` element, or a heredoc that is a Parser `str`.
+    space_ok: bool,
+}
+
+struct Checker<'a> {
+    raw: &'a [u8],
+    /// Parser's buffer source.
+    buf: &'a [u8],
+    /// Raw offset of every buffer byte (plus the end), when `buf` is not `raw`.
+    map: Option<&'a [u32]>,
+    binary: bool,
+    offenses: Vec<Offense>,
+}
+
+/// The delimiters of a literal, or `None` when one is `'` (the literal is
+/// then `single_quoted?` and nothing in it is reported).
+fn delims(open: &[u8], close: &[u8]) -> Option<(u8, u8)> {
+    let (&o, &c) = (open.last()?, close.first()?);
+    if o == b'\'' || c == b'\'' {
+        return None;
+    }
+    Some((o, c))
+}
+
+/// Whether a heredoc's body (`begin..end`, no interpolation) is one Parser
+/// `str`: one line, with `\`-newline continuations joining lines.
+fn single_line_body(src: &[u8], begin: usize, end: usize) -> bool {
+    super::style_string_literals::line_chunks(src, begin, end, true).len() == 1
+}
+
+impl<'a> Checker<'a> {
+    fn to_buf(&self, raw: usize) -> usize {
+        match self.map {
+            None => raw,
+            Some(m) => m.partition_point(|&r| (r as usize) < raw),
+        }
+    }
+
+    fn to_raw(&self, buf: usize) -> usize {
+        match self.map {
+            None => buf,
+            Some(m) => m[buf] as usize,
+        }
+    }
+
+    /// The character at buffer offset `i` and its length in bytes.
+    fn char_at(&self, i: usize) -> (char, usize) {
+        let b = self.buf[i];
+        if b < 0x80 {
+            return (b as char, 1);
+        }
+        if self.binary {
+            return ('\u{FFFD}', 1);
+        }
+        let len = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        let end = (i + len).min(self.buf.len());
+        match std::str::from_utf8(&self.buf[i..end]) {
+            Ok(s) => (s.chars().next().unwrap_or('\u{FFFD}'), end - i),
+            Err(_) => ('\u{FFFD}', 1),
+        }
+    }
+
+    fn char_after(&self, i: usize) -> Option<(char, usize)> {
+        (i < self.buf.len()).then(|| self.char_at(i))
+    }
+
+    /// `each_match_range(range, /(\\.)/)` over the raw range `begin..end`.
+    fn scan(&mut self, begin: usize, end: usize, ctx: Ctx) {
+        let (b, e) = (self.to_buf(begin), self.to_buf(end));
+        let mut i = b;
+        while i < e {
+            let (c, len) = self.char_at(i);
+            if c == '\\' && i + len < e {
+                let j = i + len;
+                let (c2, l2) = self.char_at(j);
+                if c2 != '\n' {
+                    if !self.allowed_escape(i, c2, j + l2, ctx) {
+                        self.add(i, j + l2, c2);
+                    }
+                    i = j + l2;
+                    continue;
+                }
+            }
+            i += len;
+        }
+    }
+
+    /// `allowed_escape?` for the escape of `c` at buffer offset `pos`, the
+    /// character after it starting at `next`.
+    fn allowed_escape(&self, pos: usize, c: char, next: usize, ctx: Ctx) -> bool {
+        let alnum = if self.binary {
+            c.is_ascii_alphanumeric()
+        } else {
+            crate::unicode::is_alnum(c)
+        };
+        if c == '\\' || alnum {
+            return true;
+        }
+        if c == ' ' && ctx.space_ok {
+            return true;
+        }
+        // disabling_interpolation?
+        let n2 = self.char_after(next);
+        if c == '#' && matches!(n2, Some(('{' | '$' | '@', _))) {
+            return true;
+        }
+        if matches!(c, '{' | '$' | '@')
+            && pos >= 2
+            && self.buf[pos - 1] == b'#'
+            && self.buf[pos - 2] != b'\\'
+        {
+            return true;
+        }
+        if c == '#'
+            && n2.is_some_and(|(n, l)| {
+                n == '\\' && matches!(self.char_after(next + l), Some(('{', _)))
+            })
+        {
+            return true;
+        }
+        // delimiter?
+        ctx.delims
+            .is_some_and(|(o, cl)| c == o as char || c == cl as char)
+    }
+
+    fn add(&mut self, b: usize, e: usize, c: char) {
+        let (begin, end) = (self.to_raw(b), self.to_raw(e));
+        let bs_end = self.to_raw(b + 1);
+        self.offenses.push(Offense {
+            cop_name: COP_NAME.to_string(),
+            severity: Severity::Convention,
+            message: format!("Redundant escape of {c} inside string literal."),
+            begin,
+            end,
+            correctable: true,
+            edits: vec![Edit {
+                begin,
+                end: bs_end,
+                replacement: Vec::new(),
+                replacement_json: None,
+            }],
+            ..Default::default()
+        });
+    }
+
+    /// A `StringNode` that is a literal of its own (not a part).
+    fn standalone(&mut self, node: &StringNode<'_>) {
+        let Some(open) = node.opening_loc() else {
+            return;
+        };
+        let open = open.as_slice();
+        if open.starts_with(b"?") {
+            return;
+        }
+        let content = node.content_loc();
+        let (cb, ce) = (content.start() as usize, content.end() as usize);
+        if open.starts_with(b"<<") {
+            if open.ends_with(b"'") {
+                return;
+            }
+            let ctx = Ctx {
+                delims: None,
+                space_ok: single_line_body(self.raw, cb, ce),
+            };
+            self.scan(cb, ce, ctx);
+            return;
+        }
+        if open.starts_with(b"%q") {
+            return;
+        }
+        let close = node.closing_loc().map_or(&[][..], |c| c.as_slice());
+        let Some(d) = delims(open, close) else {
+            return;
+        };
+        let loc = node.location();
+        let ctx = Ctx {
+            delims: Some(d),
+            space_ok: false,
+        };
+        self.scan(loc.start() as usize, loc.end() as usize, ctx);
+    }
+
+    /// An `InterpolatedStringNode`; `inherited` is the context of a `%W`
+    /// element (`Some(None)` when nothing in it is reported).
+    fn dstr(&mut self, node: &InterpolatedStringNode<'_>, inherited: Option<Option<Ctx>>) {
+        let parts = node.parts();
+        let ctx = match node.opening_loc() {
+            Some(open) => {
+                let open = open.as_slice();
+                if open.starts_with(b"<<") {
+                    if open.ends_with(b"'") {
+                        None
+                    } else {
+                        Some(Ctx {
+                            delims: None,
+                            space_ok: self.heredoc_is_str(&parts),
+                        })
+                    }
+                } else {
+                    let close = node.closing_loc().map_or(&[][..], |c| c.as_slice());
+                    delims(open, close).map(|d| Ctx {
+                        delims: Some(d),
+                        space_ok: false,
+                    })
+                }
+            }
+            // Adjacent literals: a `dstr` without `loc.begin`.
+            None => inherited.flatten(),
+        };
+        for part in parts.iter() {
+            match part.as_string_node() {
+                Some(s) if s.opening_loc().is_none() => {
+                    if let Some(ctx) = ctx {
+                        let c = s.content_loc();
+                        self.scan(c.start() as usize, c.end() as usize, ctx);
+                    }
+                }
+                _ => self.visit(&part),
+            }
+        }
+    }
+
+    /// Whether an interpolated heredoc (by Prism) is a Parser `str`.
+    fn heredoc_is_str(&self, parts: &NodeList<'_>) -> bool {
+        let (mut first, mut last) = (None, 0);
+        for part in parts.iter() {
+            let Some(s) = part.as_string_node() else {
+                return false;
+            };
+            let c = s.content_loc();
+            first.get_or_insert(c.start() as usize);
+            last = c.end() as usize;
+        }
+        first.is_some_and(|f| single_line_body(self.raw, f, last))
+    }
+
+    /// Visits the non-`str` parts of a literal whose `str`s are not checked.
+    fn visit_non_str_parts(&mut self, parts: &NodeList<'_>) {
+        for part in parts.iter() {
+            if part.as_string_node().is_none() {
+                self.visit(&part);
+            }
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Checker<'_> {
+    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+        self.standalone(node);
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+        self.dstr(node, None);
+    }
+
+    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+        let open = node.opening_loc().map(|o| o.as_slice());
+        let percent_w = open.is_some_and(|o| o.starts_with(b"%W"));
+        if !percent_w && !open.is_some_and(|o| o.starts_with(b"%w")) {
+            ruby_prism::visit_array_node(self, node);
+            return;
+        }
+        let ctx = if percent_w {
+            let close = node.closing_loc().map_or(&[][..], |c| c.as_slice());
+            delims(open.unwrap_or_default(), close).map(|d| Ctx {
+                delims: Some(d),
+                space_ok: true,
+            })
+        } else {
+            None
+        };
+        for el in node.elements().iter() {
+            if let Some(s) = el.as_string_node().filter(|s| s.opening_loc().is_none()) {
+                if let Some(ctx) = ctx {
+                    let c = s.content_loc();
+                    self.scan(c.start() as usize, c.end() as usize, ctx);
+                }
+            } else if let Some(d) = el
+                .as_interpolated_string_node()
+                .filter(|d| d.opening_loc().is_none())
+            {
+                self.dstr(&d, Some(ctx));
+            } else {
+                self.visit(&el);
+            }
+        }
+    }
+
+    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
+        self.visit_non_str_parts(&node.parts());
+    }
+
+    fn visit_interpolated_regular_expression_node(
+        &mut self,
+        node: &InterpolatedRegularExpressionNode<'pr>,
+    ) {
+        self.visit_non_str_parts(&node.parts());
+    }
+
+    fn visit_interpolated_match_last_line_node(
+        &mut self,
+        node: &InterpolatedMatchLastLineNode<'pr>,
+    ) {
+        self.visit_non_str_parts(&node.parts());
+    }
+
+    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
+        self.visit_non_str_parts(&node.parts());
+    }
+}
