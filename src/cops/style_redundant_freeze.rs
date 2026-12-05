@@ -51,10 +51,12 @@ pub const COP_NAME: &str = "Style/RedundantFreeze";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantFreeze),
-    status: super::Status::Ported,
-    notes: "0 diffs on the spec corpus and the real-world corpus; magic comments \
-            (simple/Emacs/Vim), StringLiteralsFrozenByDefault, target Ruby 2.7/3.0/3.4 \
-            and both parser engines exercised.",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, src/default corpus repos, edge files (magic comments \
+            true/false/yes/absent/late, Emacs/Vim, BOM, CRLF, tabs, __END__, binary/EUC-JP, \
+            heredocs, signed literals, op-asgn) under target Ruby 2.7/3.0/3.3/3.4, \
+            StringLiteralsFrozenByDefault true/false and ParserEngine \
+            parser_whitequark/parser_prism/prism; -a/-A byte-identical.",
 };
 
 const MSG: &str = "Do not freeze immutable objects, as freezing them has no effect.";
