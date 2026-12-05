@@ -831,6 +831,7 @@ fn pass(
     fctx.ignore_disable_comments = ctx.ignore_disable_comments;
     fctx.stdin = ctx.stdin.is_some();
     fctx.parallel = ctx.parallel;
+    fctx.registry = Some(&ctx.sel.registry);
     // `Base#autocorrect?` is per cop: true only for the correcting ones.
     fctx.autocorrect = true;
 
