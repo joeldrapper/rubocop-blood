@@ -15,11 +15,7 @@
 //!   [`parser_eq`](super::style_redundant_self_assignment::parser_eq),
 //!   compared as `eql?` (a `complex` literal's imaginary part by class too),
 //!   with parser_whitequark's stale `hash` of a dedented `<<~` heredoc
-//!   (`util::ParserEq`'s `stale_heredoc_hash`). A source in another
-//!   encoding is walked as Parser's UTF-8 buffer, so a literal `é` and
-//!   `"\u00e9"` are equal and `"\xE9"` differs from both.
-//!   The Parser gem makes a non-ASCII value with a `\u` escape UTF-8 in a
-//!   binary source, so it is not `eql?` to the same bytes made otherwise.
+//!   (`util::ParserEq`'s `stale_heredoc_hash`).
 //! * The offense: an `else` body is the `else` keyword (of the innermost
 //!   `if`/`elsif`, `unless`, `case`, `rescue`), but a ternary's else branch
 //!   is the branch itself; any other body is its parent: the `if`/`unless`
@@ -49,9 +45,9 @@ pub const COP_NAME: &str = "Lint/DuplicateBranch";
 const MSG: &str = "Duplicate branch body detected.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Verified,
+    status: super::Status::Ported,
     native: Some(&DuplicateBranch),
-    notes: "zero diffs: spec corpus, 5 repos src/default, the rubocop spec suite, each of IgnoreLiteralBranches/IgnoreConstantBranches/IgnoreDuplicateElseBranch and all on the default repos, all 8 option combinations on adversarial inputs under Ruby 2.7 and 3.4 (if/elsif/unless/ternary/case/in/rescue, comments, whitespace, heredocs, literals, consts, __FILE__, &., numblock/itblock, anonymous forwarding, CRLF, Latin-1, Shift_JIS, EUC-JP, binary); no autocorrect upstream",
+    notes: "0 diffs: copdiff spec dir (99/99), corpus default+src (346), scratch configs for all three options (Ruby 2.7/3.4, 183), difftest on repos and on the spec suite (256); no autocorrect upstream",
 };
 
 pub struct DuplicateBranch;
@@ -91,51 +87,28 @@ impl super::ConfiguredCop for Cfg {
         use std::os::unix::ffi::OsStrExt;
         let path = file.path.as_os_str().as_bytes();
         let enc = file.source.encoding();
-        // Parser transcodes a source that is neither UTF-8 nor binary to
-        // UTF-8 before lexing: a literal `é` becomes `"\u00e9"`'s bytes,
-        // while an escape's bytes (`"\xE9"`) stay. Walk Prism's parse of
-        // Parser's buffer (the encoding locked to UTF-8) and map offsets back.
-        let transcoded = enc.transcodes() && !enc.is_binary() && enc.name != "UTF-8";
-        let buffer = transcoded.then(|| file.source.buffer_source()).flatten();
-        let opts = ruby_prism::Options::default()
-            .encoding("UTF-8")
-            .encoding_locked(true)
-            .build();
-        let reparse = buffer
-            .as_ref()
-            .map(|(b, _)| ruby_prism::parse_with_options(b, &opts));
-        let (src, root): (&[u8], _) = match (&buffer, &reparse) {
-            (Some((b, _)), Some(r)) => (b, r.node()),
-            _ => (&file.source.raw, file.parse.node()),
-        };
         let mut w = Walker {
             cfg: self,
-            src,
+            src: &file.source.raw,
             eq: parser_eq::Options {
-                source: src,
+                source: &file.source.raw,
                 path,
                 engine: self.engine,
                 forwarding: 0,
             },
-            stale: self.whitequark.then_some(ParserEq {
-                src,
+            stale: self.whitequark.then(|| ParserEq {
+                src: &file.source.raw,
                 file_path: Some(path),
                 fold_signed_numeric: true,
                 stale_heredoc_hash: true,
                 legacy_static_regexp: false,
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
-                transcoded: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
             }),
-            u_escapes: self.whitequark && enc.is_binary(),
             reported: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&root);
-        if let Some((_, map)) = &buffer {
-            for o in &mut w.offenses {
-                (o.begin, o.end) = (map[o.begin] as usize, map[o.end] as usize);
-            }
-        }
+        w.visit(&file.parse.node());
         w.offenses
     }
 }
@@ -158,10 +131,6 @@ struct Walker<'a> {
     eq: parser_eq::Options<'a>,
     /// parser_whitequark: `Set` sees stale hashes of `<<~` heredocs.
     stale: Option<ParserEq<'a>>,
-    /// parser_whitequark on a binary source: a non-ASCII string value made
-    /// with a `\u` escape is UTF-8, so not `eql?` to the same bytes made
-    /// otherwise (ASCII-8BIT).
-    u_escapes: bool,
     /// `current_offense_locations`.
     reported: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -225,12 +194,6 @@ impl<'a> Walker<'a> {
     fn set_eq(&self, a: &Branch<'_>, b: &Branch<'_>) -> bool {
         if !strict_eq(&a.val, &b.val) {
             return false;
-        }
-        if self.u_escapes {
-            let (ua, ub) = (utf8_strings(&a.node), utf8_strings(&b.node));
-            if (ua.contains(&true) || ub.contains(&true)) && ua != ub {
-                return false;
-            }
         }
         let Some(st) = &self.stale else {
             return true;
@@ -512,39 +475,6 @@ fn all_descendants(v: &Val, f: &dyn Fn(&str) -> bool) -> bool {
         Val::Node(n) => f(n.ty) && all_descendants(c, f),
         _ => true,
     })
-}
-
-/// For each string-like literal (or part) in `n`, in source order, whether
-/// the Parser gem makes its value a non-ASCII UTF-8 string in a binary
-/// source: it has a `\u` escape (Prism's forced UTF-8 flag). `__FILE__`
-/// counts as one (never UTF-8-forced), so positions line up with the `str`s
-/// of the lowering; [`Walker::set_eq`] compares the lists only when one of
-/// them has a forced-UTF-8 value.
-fn utf8_strings(n: &Node<'_>) -> Vec<bool> {
-    struct U {
-        out: Vec<bool>,
-    }
-    impl<'pr> Visit<'pr> for U {
-        fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-            let u = node.is_forced_utf8_encoding() && !node.unescaped().is_ascii();
-            self.out.push(u);
-        }
-        fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-            let u = node.is_forced_utf8_encoding() && !node.unescaped().is_ascii();
-            self.out.push(u);
-        }
-        // `__FILE__` is a `str` too (never forced UTF-8).
-        fn visit_source_file_node(&mut self, _: &ruby_prism::SourceFileNode<'pr>) {
-            self.out.push(false);
-        }
-        fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
-            let u = node.is_forced_utf8_encoding() && !node.unescaped().is_ascii();
-            self.out.push(u);
-        }
-    }
-    let mut u = U { out: vec![] };
-    u.visit(n);
-    u.out
 }
 
 /// The `<<~` heredocs in `n`, in source order.
