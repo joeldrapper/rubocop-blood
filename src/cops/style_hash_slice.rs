@@ -474,16 +474,22 @@ impl Walker<'_, '_> {
             return Some(source.decode_bytes(raw).into_owned().into_bytes());
         }
         // Rebuild the element as a double-quoted literal from the transcoded
-        // source and let Prism unescape it.
-        let decoded = source.decode_bytes(content);
+        // source (CRLF as LF, as Parser's buffer holds it) and let Prism
+        // unescape it. In `%W` an escaped newline stays in the word, where a
+        // double-quoted string drops it as a line continuation: spell it `\n`.
+        let (cb, ce) = (st.content_loc().start(), st.content_loc().end());
+        let mut decoded = Vec::new();
+        source.buffer_bytes(cb as usize, ce as usize, &mut decoded);
         let mut lit = b"\"".to_vec();
-        let mut bytes = decoded.as_bytes().iter();
+        let mut bytes = decoded.iter();
         while let Some(&b) = bytes.next() {
             match b {
                 b'\\' => {
                     lit.push(b);
-                    if let Some(&n) = bytes.next() {
-                        lit.push(n);
+                    match bytes.next() {
+                        Some(b'\n') => lit.push(b'n'),
+                        Some(&n) => lit.push(n),
+                        None => {}
                     }
                 }
                 b'"' => lit.extend_from_slice(b"\\\""),
