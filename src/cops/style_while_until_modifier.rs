@@ -333,7 +333,11 @@ pub mod statement_modifier {
             };
             let next = stack.get(i + 1).unwrap_or(node);
             if range(next) == range(&pattern) {
-                return true;
+                // A pinned expression (`^(x = 1)`) is ordinary code again:
+                // its targets are real `lvasgn`s, not `match_var`s.
+                return !stack[i + 1..]
+                    .iter()
+                    .any(|a| a.as_pinned_expression_node().is_some());
             }
         }
         false
@@ -345,7 +349,7 @@ pub mod statement_modifier {
             Node::LocalVariableWriteNode { .. }
             | Node::LocalVariableOperatorWriteNode { .. }
             | Node::LocalVariableOrWriteNode { .. }
-            | Node::LocalVariableAndWriteNode { .. } => !in_pattern(node, stack),
+            | Node::LocalVariableAndWriteNode { .. } => true,
             Node::LocalVariableTargetNode { .. } => {
                 !matches!(stack.last(), Some(Node::MatchWriteNode { .. }))
                     && !in_pattern(node, stack)
