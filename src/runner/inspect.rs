@@ -560,13 +560,18 @@ fn clobbered(
 /// `A::Ñ`, `rescue => Ñ`, `class Ñ`) is an identifier to Parser, a local
 /// variable or a method call (or a syntax error). See
 /// [`non_ascii_constant`].
+///
+/// The Parser gem's lexer also starts the data section only at an
+/// `__END__` line that no line continuation reaches: after `foo \`, it
+/// reads `__END__` as a method call and keeps parsing, where Prism stops.
 fn parser_reads_differently(
     plan: &ConfigPlan,
     raw: &[u8],
     parse: &ruby_prism::ParseResult<'_>,
 ) -> bool {
     (plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw))
-        || (plan.config.parser_engine() == "parser_whitequark" && non_ascii_constant(raw, parse))
+        || (plan.config.parser_engine() == "parser_whitequark"
+            && (non_ascii_constant(raw, parse) || continued_end_marker(raw)))
 }
 
 /// Whether Prism's tree for `raw` has a constant whose name starts with a
@@ -639,6 +644,25 @@ impl<'pr> ruby_prism::Visit<'pr> for NonAsciiConstant {
             ruby_prism::visit_constant_path_node(self, node);
         }
     }
+}
+
+/// An `__END__` line right after a line ending in a backslash.
+fn continued_end_marker(raw: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(i) = raw[from..]
+        .windows(8)
+        .position(|w| w == b"\n__END__")
+        .map(|i| from + i)
+    {
+        from = i + 1;
+        let rest = &raw[i + 8..];
+        let ends_line = rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
+        let continued = raw[..i].ends_with(b"\\") || raw[..i].ends_with(b"\\\r");
+        if ends_line && continued {
+            return true;
+        }
+    }
+    false
 }
 
 /// `_1`..`_9` (not part of a longer name), then Parser's horizontal
@@ -1716,6 +1740,17 @@ fn disabled_ranges(cc: &CommentConfig) -> serde_json::Value {
 #[cfg(test)]
 mod parser_shape_tests {
     use super::spaced_numbered_param_index as f;
+
+    #[test]
+    fn finds_an_end_marker_after_a_line_continuation() {
+        use super::continued_end_marker as e;
+        assert!(e(b"foo \\\n__END__\nx"));
+        assert!(e(b"foo \\\r\n__END__\r\nx"));
+        assert!(e(b"foo \\\n__END__"));
+        assert!(!e(b"foo\n__END__\nx"));
+        assert!(!e(b"foo \\\n__END__x\n"));
+        assert!(!e(b"__END__\n"));
+    }
 
     #[test]
     fn finds_a_numbered_parameter_indexed_after_a_space() {

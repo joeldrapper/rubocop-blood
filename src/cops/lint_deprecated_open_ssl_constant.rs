@@ -95,6 +95,7 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: false,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: false,
             },

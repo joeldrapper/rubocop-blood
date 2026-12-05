@@ -84,6 +84,7 @@ impl super::ConfiguredCop for Configured {
                 // Node `==` compares children after Parser's dedent.
                 stale_heredoc_hash: false,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
             },
             offenses: vec![],
