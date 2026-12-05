@@ -29,8 +29,8 @@ pub const COP_NAME: &str = "Style/AmbiguousEndlessMethodDefinition";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&AmbiguousEndlessMethodDefinition),
-    status: super::Status::Ported,
-    notes: "zero diffs (offenses + corrections): spec corpus, corpus src/default with --only, IndentationWidth variants, adversarial inputs (defs in conditions / right of and, &&, heredocs, CRLF, multibyte, receivers, operator names)",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs (offenses + -a/-A): spec corpus (13), corpus src/default and repo difftest with --only, spec-suite difftest (13), -a/-A difftests (repos + mini corpus, 26); adversarial (defs in conditions / right of and/or, &&, heredocs, CRLF, multibyte, binary, Shift_JIS, tabs, receivers, operator names, rescue, line continuations, _1/it, &.) at TargetRubyVersion 3.0-3.2 whitequark, 3.3/3.4 prism, 3.4 whitequark, IndentationWidth variants; -a/-A with all default cops x Style/EndlessMethod styles match upstream except where other cops diverge (native == bridged for this cop)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -43,6 +43,10 @@ pub struct Config {
 impl super::NativeCop for AmbiguousEndlessMethodDefinition {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -219,36 +223,43 @@ impl Checker<'_, '_> {
 
     fn correct_to_multiline(&self, def: &DefNode<'_>) -> Edit {
         let src = self.file.source;
-        let text = |b: u32, e: u32| src.text(b as usize, e as usize).into_owned();
+        // Built from the buffer's bytes (`Range#source` of a binary or
+        // re-encoded source), not lossy UTF-8 text.
+        let push =
+            |out: &mut Vec<u8>, b: u32, e: u32| src.buffer_bytes(b as usize, e as usize, out);
         let name = def.name_loc();
-        let receiver = if def.receiver().is_some() {
-            text(def.def_keyword_loc().end(), name.start())
-                .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r', '\0'])
-                .to_string()
-        } else {
-            String::new()
-        };
-        let arguments = match (def.parameters(), def.lparen_loc(), def.rparen_loc()) {
-            (Some(_), Some(l), Some(r)) => text(l.start(), r.end()),
-            (Some(p), _, _) => text(p.location().start(), p.location().end()),
-            _ => String::new(),
-        };
-        let body = def
-            .body()
-            .map(|b| text(b.location().start(), b.location().end()))
-            .unwrap_or_default();
+        let mut out = b"def ".to_vec();
+        if def.receiver().is_some() {
+            let mut receiver = vec![];
+            push(&mut receiver, def.def_keyword_loc().end(), name.start());
+            let lead = receiver
+                .iter()
+                .take_while(|b| {
+                    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b'\0')
+                })
+                .count();
+            out.extend_from_slice(&receiver[lead..]);
+        }
+        push(&mut out, name.start(), name.end());
+        match (def.parameters(), def.lparen_loc(), def.rparen_loc()) {
+            (Some(_), Some(l), Some(r)) => push(&mut out, l.start(), r.end()),
+            (Some(p), _, _) => push(&mut out, p.location().start(), p.location().end()),
+            _ => {}
+        }
         let loc = def.location();
         let column = super::util::column(src, loc.start() as usize);
-        let replacement = format!(
-            "def {receiver}{}{arguments}\n{}{body}\n{}end",
-            text(name.start(), name.end()),
-            " ".repeat(column + self.width),
-            " ".repeat(column),
-        );
+        out.push(b'\n');
+        out.extend(std::iter::repeat_n(b' ', column + self.width));
+        if let Some(b) = def.body() {
+            push(&mut out, b.location().start(), b.location().end());
+        }
+        out.push(b'\n');
+        out.extend(std::iter::repeat_n(b' ', column));
+        out.extend_from_slice(b"end");
         Edit {
             begin: loc.start() as usize,
             end: loc.end() as usize,
-            replacement: replacement.into_bytes(),
+            replacement: out,
             replacement_json: None,
         }
     }
