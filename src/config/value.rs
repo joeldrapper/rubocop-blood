@@ -541,6 +541,12 @@ mod tests {
             ("(?#\\xE9)", n, false),
             ("\\x7F", n, false),
             ("a", n, false),
+            // An option-only group's `)` closes nothing.
+            ("(?-x:(?i)# \\xE9)", x | n, true),
+            ("(?x:(?i)) # \\p{L}", 0, true),
+            // Charset flags ride along with `x`.
+            ("(?ax)a # \\xE9", n, false),
+            ("(?u-x:a) # \\p{L}", x, false),
         ] {
             assert_eq!(
                 Regexp::fixed_encoding(source, options),
@@ -571,6 +577,10 @@ mod tests {
         assert!(!re("[\\M-\\n-\\M-\\r]").is_match("foo.rb"));
         assert!(!re("[\\C-\\M-a-\\M-\\x41]").is_match("foo.rb"));
         assert!(re("\\M-\\C-a|b").is_match("b"));
+        // Comments are left alone: `\M-` there doesn't swallow the newline.
+        let xn = |s: &str| Regexp::new(s.into(), both | Regexp::EXTENDED);
+        assert!(!xn("# \\M-\n a|\\xE9").is_match("foo.rb"));
+        assert!(xn("# \\M-\n a|\\xE9").is_match("a"));
     }
 
     #[test]

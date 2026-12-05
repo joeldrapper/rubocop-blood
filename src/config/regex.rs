@@ -193,7 +193,8 @@ fn option_flags(rest: &[u8]) -> Option<(Option<bool>, u8, usize)> {
         match c {
             b'-' => negative = true,
             b'x' => on = Some(!negative),
-            b'i' | b'm' => {}
+            // Ruby's charset flags (`(?a)`, `(?d)`, `(?u)`) ride along.
+            b'i' | b'm' | b'a' | b'd' | b'u' => {}
             b':' | b')' => return Some((on, c, k + 1)),
             _ => return None,
         }
