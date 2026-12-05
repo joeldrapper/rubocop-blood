@@ -287,8 +287,21 @@ impl<'pr> Finder<'_> {
     ) -> bool {
         // `too_long_as_single_line?`
         if let Some(max) = s.max {
+            // A binary file's lines are `ASCII-8BIT` strings: one byte, one
+            // character (each byte stands in for one char here).
+            let binary = self.source.encoding().is_binary();
             let lines: Vec<String> = (first..=last)
-                .map(|l| self.source.line_text(l).into_owned())
+                .map(|l| {
+                    if binary {
+                        self.source
+                            .line_bytes(l)
+                            .iter()
+                            .map(|&b| b as char)
+                            .collect()
+                    } else {
+                        self.source.line_text(l).into_owned()
+                    }
+                })
                 .collect();
             let single = to_single_line(&lines.join("\n"));
             if line_length(&single, s.tab_width) > max {
