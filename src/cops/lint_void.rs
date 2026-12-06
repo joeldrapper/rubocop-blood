@@ -268,7 +268,29 @@ fn slot_sexp(src: &[u8], slot: Option<Node<'_>>) -> Option<Vec<u8>> {
 }
 
 /// `parser_sexp`, with the parts it compares by source text fingerprinted.
+/// Statement lists (`(a; b)`, and `begin ... end` with no `rescue`/`ensure`)
+/// fingerprint each child, as `children_sexp` does for implicit bodies, so
+/// both sides of a comparison agree.
 fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
+    if let Some(p) = n.as_parentheses_node() {
+        let list: Vec<Node<'_>> = match p.body() {
+            None => vec![],
+            Some(b) => match b.as_statements_node() {
+                Some(s) => s.body().iter().collect(),
+                None => vec![b],
+            },
+        };
+        return children_sexp(src, b"(begin", &list);
+    }
+    if let Some(b) = n.as_begin_node()
+        && b.begin_keyword_loc().is_some()
+        && b.rescue_clause().is_none()
+        && b.ensure_clause().is_none()
+        && b.else_clause().is_none()
+    {
+        let list: Vec<Node<'_>> = b.statements().map_or(vec![], |s| s.body().iter().collect());
+        return children_sexp(src, b"(kwbegin", &list);
+    }
     let mut out = parser_sexp(src, n);
     let fp = opaque_fingerprint(src, n);
     out.extend_from_slice(format!("#{}:", fp.len()).as_bytes());
