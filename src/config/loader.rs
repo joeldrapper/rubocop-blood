@@ -896,8 +896,10 @@ impl Loader<'_> {
         };
         let yaml_code = if contents.contains("<%") {
             let mut req = json!({"op": "erb", "path": path, "text": contents});
-            // A spelled path (raw bytes) goes as its bytes too, for `Dir.chdir`.
-            if let std::borrow::Cow::Owned(bytes) = crate::rstring::path_bytes(path) {
+            // A spelled path (raw bytes) goes as the bytes of the file found too,
+            // for `Dir.chdir`.
+            let bytes = crate::rstring::fs_bytes(path);
+            if bytes != path.as_bytes() {
                 req["path_bytes"] = json!(bytes);
             }
             let resp = helper::call(ctx, req)?;

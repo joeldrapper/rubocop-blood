@@ -185,7 +185,12 @@ fn private_use_project_directory() {
         "AllCops: {NewCops: disable, Exclude: ['skip.rb']}\n",
     )
     .unwrap();
-    std::fs::write(dir.join(".rubocop.yml"), "inherit_from: base\u{F701}.yml\n").unwrap();
+    // ERB, which runs in the config's directory.
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "inherit_from: base\u{F701}.yml\n<% File.read('base\u{F701}.yml') %>\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("skip.rb"), "x  = 1\n").unwrap();
     std::fs::write(dir.join("keep.rb"), "y  = 1\n").unwrap();
     let (status, stdout, stderr) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
