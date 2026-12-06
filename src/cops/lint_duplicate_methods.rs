@@ -37,7 +37,9 @@
 //!
 //! Names are the source's bytes as Parser's UTF-8 buffer holds them
 //! (`SourceFile::decode_bytes`), so a Latin-1 or Shift_JIS file's method
-//! names print and compare as upstream's do. A call with a literal block
+//! names print and compare as upstream's do; a quoted literal's escapes
+//! keep their own bytes there (`\u00e9` UTF-8, `\xE9` a raw byte that
+//! leaves the message broken UTF-8, as upstream's formatters find it). A call with a literal block
 //! (`attr_reader :a do end`) has that block as a Parser ancestor of its own
 //! `send`, so `parent_module_name` is nil and it defines nothing.
 
@@ -47,6 +49,7 @@ use crate::source::SourceFile;
 use ruby_prism::{CallNode, DefNode, Node, Visit};
 use std::collections::{HashMap, HashSet};
 
+use super::lint_symbol_conversion::segment_value;
 use super::style_redundant_self_assignment::parser_eq;
 
 use super::util::{
@@ -328,9 +331,33 @@ pub fn humanize_scope(scope: &str) -> String {
     }
 }
 
-/// A Parser `sym`'s or `str`'s value.
+/// The bytes Parser gives a `str`/`sym` literal whose Prism value is
+/// `unescaped` and whose source text is `content`. In a transcoded source
+/// Parser unescapes the buffer's UTF-8 text: literal characters arrive
+/// transcoded, while escape output (`\u00e9`'s UTF-8, `\xE9`'s raw byte)
+/// stays as it is ([`segment_value`]).
+fn literal_value(src: &SourceFile, unescaped: &[u8], content: &[u8]) -> Vec<u8> {
+    if src.encoding().transcodes() && !unescaped.is_ascii() {
+        if content == unescaped {
+            return src.decode_bytes(content).into_owned().into_bytes();
+        }
+        if let Some(v) = segment_value(src, content, unescaped) {
+            return v;
+        }
+        return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+    }
+    unescaped.to_vec()
+}
+
+fn loc_bytes<'a>(src: &'a SourceFile, l: &ruby_prism::Location<'_>) -> &'a [u8] {
+    &src.raw[l.start() as usize..l.end() as usize]
+}
+
+/// A Parser `sym`'s value, [`crate::rstring::spell`]ed.
 fn sym_value(src: &SourceFile, node: &Node<'_>) -> Option<String> {
-    node.as_symbol_node().map(|s| lossy(src, s.unescaped()))
+    let s = node.as_symbol_node()?;
+    let v = literal_value(src, s.unescaped(), loc_bytes(src, &s.content_loc()));
+    Some(crate::rstring::spell(&v))
 }
 
 impl<'pr> Walker<'pr, '_> {
@@ -780,14 +807,21 @@ impl<'pr> Walker<'pr, '_> {
                 if !self.reported.insert(at) {
                     return;
                 }
-                // The names' bytes, as upstream's `format` quotes them (a
-                // transcoded source's names are UTF-8 text already).
+                // The names' bytes, as upstream's `format` quotes them: a
+                // binary source's bytes as #181 has them; elsewhere UTF-8 text,
+                // which an escape (`"\xE9"`) can leave broken, as upstream's
+                // formatters then find it.
                 let bytes = crate::rstring::unspell(&method_name);
-                let method = if self.src.encoding().transcodes() {
-                    crate::source::Quote::of_bytes(&bytes, false)
-                } else {
+                let method = if self.src.encoding().is_binary() {
                     self.src.quote_bytes(&bytes)
+                } else {
+                    crate::source::Quote {
+                        text: crate::rstring::spell(&bytes),
+                        binary: false,
+                    }
                 };
+                let broken =
+                    !self.src.encoding().is_binary() && std::str::from_utf8(&bytes).is_err();
                 let message = format!(
                     "Method `{}` is defined at both {}:{} and {}:{}.",
                     method.text,
@@ -798,7 +832,14 @@ impl<'pr> Walker<'pr, '_> {
                 );
                 self.offenses.push(
                     offense(COP_NAME, Severity::Warning, message, at.0, at.1, None)
-                        .with_message_state(method.state(crate::rstring::State::FORMATTED_BINARY)),
+                        .with_message_state(if broken {
+                            Some(crate::rstring::State {
+                                enc: crate::rstring::Enc::Utf8,
+                                cr: None,
+                            })
+                        } else {
+                            method.state(crate::rstring::State::FORMATTED_BINARY)
+                        }),
                 );
             }
         }
@@ -847,7 +888,8 @@ impl<'pr> Walker<'pr, '_> {
                         engine: self.cfg.engine,
                         forwarding: 0,
                     };
-                    let text = sexp::sexp(self.src, &o, &d.as_node());
+                    let whitequark = matches!(self.cfg.engine, parser_eq::Engine::Whitequark(_));
+                    let text = sexp::sexp(self.src, &o, &d.as_node(), whitequark);
                     self.found_method(upto, at, start, format!("{text}.{name}"), None);
                 }
             }
@@ -940,9 +982,14 @@ impl<'pr> Walker<'pr, '_> {
         }
         if let Some(s) = node.as_string_node() {
             let sexp = parser_sexp(&self.src.raw, node);
-            return sexp
-                .starts_with(b"(str")
-                .then(|| lossy(self.src, s.unescaped()));
+            return sexp.starts_with(b"(str").then(|| {
+                let v = literal_value(
+                    self.src,
+                    s.unescaped(),
+                    loc_bytes(self.src, &s.content_loc()),
+                );
+                crate::rstring::spell(&v)
+            });
         }
         None
     }
@@ -1176,16 +1223,66 @@ pub mod sexp {
         binary_inspect, sym_inspect, utf8_external, utf8_inspect,
     };
     use crate::source::SourceFile;
-    use ruby_prism::Node;
+    use ruby_prism::{Node, Visit};
+    use std::collections::HashMap;
 
-    pub fn sexp(src: &SourceFile, o: &parser_eq::Options<'_>, node: &Node<'_>) -> String {
+    /// What `inspect` needs besides a value: the source, and what each
+    /// `str`/`sym` literal under the node holds in Parser (by Prism value):
+    /// its bytes and whether a `\u` escape forced them to UTF-8 (which the
+    /// Parser gem, unlike Prism's translation, keeps in a binary source).
+    struct Ctx<'a> {
+        src: &'a SourceFile,
+        values: HashMap<Vec<u8>, (Vec<u8>, bool)>,
+        whitequark: bool,
+    }
+
+    struct Collect<'a> {
+        src: &'a SourceFile,
+        values: HashMap<Vec<u8>, (Vec<u8>, bool)>,
+    }
+
+    impl Collect<'_> {
+        fn add(&mut self, unescaped: &[u8], content: &ruby_prism::Location<'_>, forced: bool) {
+            if unescaped.is_ascii() {
+                return;
+            }
+            let v = super::literal_value(self.src, unescaped, super::loc_bytes(self.src, content));
+            self.values.entry(unescaped.to_vec()).or_insert((v, forced));
+        }
+    }
+
+    impl<'pr> Visit<'pr> for Collect<'_> {
+        fn visit_string_node(&mut self, n: &ruby_prism::StringNode<'pr>) {
+            self.add(n.unescaped(), &n.content_loc(), n.is_forced_utf8_encoding());
+        }
+        fn visit_symbol_node(&mut self, n: &ruby_prism::SymbolNode<'pr>) {
+            self.add(n.unescaped(), &n.content_loc(), n.is_forced_utf8_encoding());
+        }
+    }
+
+    pub fn sexp(
+        src: &SourceFile,
+        o: &parser_eq::Options<'_>,
+        node: &Node<'_>,
+        whitequark: bool,
+    ) -> String {
+        let mut c = Collect {
+            src,
+            values: HashMap::new(),
+        };
+        c.visit(node);
+        let ctx = Ctx {
+            src,
+            values: c.values,
+            whitequark,
+        };
         let v = parser_eq::lower(o, node);
         let mut out = String::new();
-        write(src, &v, 0, &mut out);
+        write(&ctx, &v, 0, &mut out);
         out
     }
 
-    fn write(src: &SourceFile, v: &Val, indent: usize, out: &mut String) {
+    fn write(ctx: &Ctx<'_>, v: &Val, indent: usize, out: &mut String) {
         match v {
             Val::Node(p) => {
                 out.push_str(&"  ".repeat(indent));
@@ -1195,42 +1292,48 @@ pub mod sexp {
                 for c in &p.children {
                     if let Val::Node(_) = c {
                         out.push('\n');
-                        write(src, c, indent + 1, out);
+                        write(ctx, c, indent + 1, out);
                     } else {
                         out.push(' ');
-                        inspect(src, c, out);
+                        inspect(ctx, c, out);
                     }
                 }
                 out.push(')');
             }
-            other => inspect(src, other, out),
+            other => inspect(ctx, other, out),
         }
     }
 
-    /// A value's bytes as Parser holds them (UTF-8, or raw in a binary
-    /// source), with the encoding `inspect` sees.
-    fn decoded<'a>(src: &SourceFile, b: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, bool) {
-        let enc = src.encoding();
+    /// A value's bytes as Parser holds them, and whether they are a binary
+    /// string: a literal's own value when one under the node has these
+    /// Prism bytes, else UTF-8 (transcoded from another source encoding)
+    /// or, in a binary source, raw.
+    fn decoded<'a>(ctx: &'a Ctx<'_>, b: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, bool) {
+        let enc = ctx.src.encoding();
+        if let Some((v, forced)) = ctx.values.get(b) {
+            let binary = enc.is_binary() && !(*forced && ctx.whitequark);
+            return (std::borrow::Cow::Borrowed(v.as_slice()), binary);
+        }
         if enc.is_binary() {
             (std::borrow::Cow::Borrowed(b), true)
         } else if !enc.transcodes() {
             // UTF-8: invalid bytes stay, for `inspect` to print as `\xNN`.
             (std::borrow::Cow::Borrowed(b), false)
         } else {
-            match src.decode_bytes(b) {
+            match ctx.src.decode_bytes(b) {
                 std::borrow::Cow::Borrowed(s) => (std::borrow::Cow::Borrowed(s.as_bytes()), false),
                 std::borrow::Cow::Owned(s) => (std::borrow::Cow::Owned(s.into_bytes()), false),
             }
         }
     }
 
-    fn inspect(src: &SourceFile, v: &Val, out: &mut String) {
+    fn inspect(ctx: &Ctx<'_>, v: &Val, out: &mut String) {
         let float = crate::config::value::ruby_float_to_s;
         match v {
             Val::Nil => out.push_str("nil"),
-            Val::Node(_) => write(src, v, 0, out),
+            Val::Node(_) => write(ctx, v, 0, out),
             Val::Sym(s) => {
-                let (b, binary) = decoded(src, s);
+                let (b, binary) = decoded(ctx, s);
                 let enc = if binary {
                     ValueEncoding::Binary
                 } else {
@@ -1239,7 +1342,7 @@ pub mod sexp {
                 out.push_str(&String::from_utf8_lossy(&sym_inspect(&b, enc)));
             }
             Val::Str(s) => {
-                let (b, binary) = decoded(src, s);
+                let (b, binary) = decoded(ctx, s);
                 if binary {
                     out.push_str(&binary_inspect(&b));
                 } else {
