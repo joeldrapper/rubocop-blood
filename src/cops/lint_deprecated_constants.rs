@@ -29,9 +29,9 @@ pub const COP_NAME: &str = "Lint/DeprecatedConstants";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DeprecatedConstants),
-    notes: "zero diffs: spec corpus and real-world corpus (--only); odd config value types go to the bridge",
+    notes: "zero diffs: spec corpus, 5 repos src/default (default entries and a custom set), rubocop spec suite, -a/-A on the repos and the spec mini corpus; edge files (`::Const`, nested paths, casgn/op-assign/masgn/rescue/for targets, class/module names, pattern matching, `&.`, numblock/itblock, `{NIL:}`, `__ENCODING__`, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary) with default and custom entries (no Alternative, no DeprecatedVersion, neither, empty Alternative, Float/Integer/dotted versions, non-ASCII Alternative, overlapping A::B / A::B::C, inherit_mode override) at TargetRubyVersion 2.0, 2.3-2.6, 2.7, 3.0, 3.3, 3.4, 4.0, offenses and -a/-A; non-hash config, non-hash entries, non-string Alternative and non-numeric versions go to the bridge",
 };
 
 pub struct DeprecatedConstants;
