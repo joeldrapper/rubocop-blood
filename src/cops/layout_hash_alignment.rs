@@ -161,6 +161,7 @@ impl super::ConfiguredCop for Settings {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: whitequark,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             },
             ignored: HashSet::new(),
             parents: HashMap::new(),
