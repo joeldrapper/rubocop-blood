@@ -32,10 +32,11 @@
 //! time with [`super::FileContext::registry`] (default options outside a
 //! run), and only for `ENV.fetch(key)` / `::ENV.fetch(key)`.
 
+use super::util::ParserEq;
 use crate::config::{Config, RegistryOptions, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Node, Visit};
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
@@ -44,7 +45,7 @@ pub const COP_NAME: &str = "Style/HashLookupMethod";
 pub const COP: super::Cop = super::Cop {
     native: Some(&HashLookupMethod),
     status: super::Status::Verified,
-    notes: "both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced; spec and real-world corpus 0 diffs. Verified against 1.92.3: native path (no worker) for brackets/fetch with and without AllowedReceivers; copdiff spec+default+src 2679/2679, difftest spec 37/37 and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments, heredocs, csend/numblock/itblock, nested lookups, `...`/`*`/`**`/`&` forwarding, ENV with FetchEnvVar on/off and --enable-pending-cops) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both styles. Fixed: an `itblock` receiver (`foo.bar { it }.fetch(k)`) has rubocop-ast's `BlockNode#receiver` like `block`/`numblock`, so `AllowedReceivers: [foo.bar]` matches it at 3.4. native_autocorrect off, so no -a/-A runs",
+    notes: "both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced. Verified against 1.92.3: native path (no worker) for brackets/fetch with and without AllowedReceivers; copdiff spec+default+src 2679/2679, difftest spec 37/37 and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments, heredocs, csend/numblock/itblock, nested lookups, `...`/`*`/`**`/`&` forwarding, ENV with FetchEnvVar on/off and --enable-pending-cops) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both styles. Fixed: an `itblock` receiver (`foo.bar { it }.fetch(k)`) has rubocop-ast's `BlockNode#receiver` like `block`/`numblock`, so `AllowedReceivers: [foo.bar]` matches it at 3.4. Fixed: `compound_assignment_target?` compares the op-asgn target with Parser node `==`, so under `fetch` a value equal to its index target (`h[k] ||= h[k]`, `h[k] += h.[](k)`) is skipped like the target (ParserEq, it-blocks per `Config::it_block`). native_autocorrect on: the corrections are upstream's single `replace` each (`edits`, text from `buffer_bytes`); difftest --autocorrect a and A 0 diffs on the spec corpus and all repos for brackets and fetch (`-c` fetch config: spec 1661/1688 offenses, 912 files corrected under -A; repos 0 diffs), offenses spec difftest 0 diffs both styles; edge dir -a/-A files and output identical to upstream at 2.7 (Parser) and 3.4 (Prism) for both styles, also with Style/FetchEnvVar in the run, disabled, pending and with --enable-pending-cops; -A corrects with RUBOCOP_NATIVE_WORKER unset to a missing file",
 };
 
 const BRACKET_MSG: &str = "Use `Hash#[]` instead of `Hash#fetch`.";
@@ -88,6 +89,10 @@ impl super::NativeCop for HashLookupMethod {
             correction_safe: truthy("Safe") && truthy("SafeAutoCorrect"),
         }))
     }
+
+    fn native_autocorrect(&self) -> bool {
+        true
+    }
 }
 
 struct Cfg {
@@ -100,6 +105,9 @@ struct Cfg {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use std::os::unix::ffi::OsStrExt;
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let enc = file.source.encoding();
         let mut comment_lines = HashSet::new();
         for c in file.parse.comments() {
             comment_lines.insert(
@@ -115,6 +123,16 @@ impl super::ConfiguredCop for Cfg {
             registry: file.registry.unwrap_or(&default_opts),
             fetch_env_var_enabled: OnceCell::new(),
             cfg: self,
+            eq: ParserEq {
+                src: &file.source.raw,
+                file_path: Some(file.path.as_os_str().as_bytes()),
+                fold_signed_numeric: whitequark,
+                legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
+                it_blocks: super::util::parser_it_blocks(file.config),
+                stale_heredoc_hash: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            },
+            target_like_values: HashSet::new(),
             comment_lines,
             ignored: vec![],
             offenses: vec![],
@@ -133,6 +151,11 @@ struct Checker<'a> {
     /// `registry.enabled?(Style::FetchEnvVar, config)`, asked once.
     fetch_env_var_enabled: OnceCell<bool>,
     cfg: &'a Cfg,
+    /// Parser node `==`, for `compound_assignment_target?`.
+    eq: ParserEq<'a>,
+    /// Ranges of the `[]` sends that are the value of an index
+    /// `op_asgn`/`or_asgn`/`and_asgn` and `==` its target.
+    target_like_values: HashSet<(usize, usize)>,
     /// 0-based lines on which a comment starts.
     comment_lines: HashSet<usize>,
     /// `ignored_nodes`, as the ranges `part_of_ignored_node?` compares.
@@ -149,9 +172,100 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         }
         ruby_prism::visit_call_node(self, node);
     }
+
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+        self.note_target_like_value(
+            &IndexTarget {
+                receiver: node.receiver(),
+                safe_navigation: node.is_safe_navigation(),
+                arguments: node.arguments(),
+                block: node.block(),
+            },
+            &node.value(),
+        );
+        ruby_prism::visit_index_or_write_node(self, node);
+    }
+
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+        self.note_target_like_value(
+            &IndexTarget {
+                receiver: node.receiver(),
+                safe_navigation: node.is_safe_navigation(),
+                arguments: node.arguments(),
+                block: node.block(),
+            },
+            &node.value(),
+        );
+        ruby_prism::visit_index_and_write_node(self, node);
+    }
+
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+        self.note_target_like_value(
+            &IndexTarget {
+                receiver: node.receiver(),
+                safe_navigation: node.is_safe_navigation(),
+                arguments: node.arguments(),
+                block: node.block(),
+            },
+            &node.value(),
+        );
+        ruby_prism::visit_index_operator_write_node(self, node);
+    }
+}
+
+/// The Parser target of an index `op_asgn`/`or_asgn`/`and_asgn`:
+/// `(send recv :[] args...)` (`csend` after `&.`).
+struct IndexTarget<'pr> {
+    receiver: Option<Node<'pr>>,
+    safe_navigation: bool,
+    arguments: Option<ArgumentsNode<'pr>>,
+    block: Option<BlockArgumentNode<'pr>>,
 }
 
 impl Checker<'_> {
+    /// `compound_assignment_target?` compares `node.parent.children.first
+    /// == node` by Parser node equality, so a value that is a copy of the
+    /// target (`h[k] ||= h[k]`) counts as the target and is skipped too.
+    fn note_target_like_value(&mut self, target: &IndexTarget<'_>, value: &Node<'_>) {
+        let Some(call) = value.as_call_node() else {
+            return;
+        };
+        // A call with a literal block is a `block` node in Parser: its send's
+        // parent is the block.
+        if call.name().as_slice() != b"[]"
+            || call.block().is_some_and(|b| b.as_block_node().is_some())
+            || call.is_safe_navigation() != target.safe_navigation
+        {
+            return;
+        }
+        let receivers_equal = match (call.receiver(), &target.receiver) {
+            (None, None) => true,
+            (Some(a), Some(b)) => self.eq.equal(&a, b),
+            _ => false,
+        };
+        if !receivers_equal {
+            return;
+        }
+        let value_args = parser_arguments(&call);
+        let mut target_args: Vec<Node<'_>> = target
+            .arguments
+            .as_ref()
+            .map(|a| a.arguments().iter().collect())
+            .unwrap_or_default();
+        if let Some(b) = &target.block {
+            target_args.push(b.as_node());
+        }
+        if value_args.len() == target_args.len()
+            && value_args
+                .iter()
+                .zip(&target_args)
+                .all(|(a, b)| self.eq.equal(a, b))
+        {
+            self.target_like_values
+                .insert((call.location().start() as usize, send_end(&call)));
+        }
+    }
+
     fn on_send(&mut self, node: &CallNode<'_>) {
         if let Some(receiver) = node.receiver()
             && self.allowed_receiver(&receiver)
@@ -282,11 +396,17 @@ impl Checker<'_> {
         if !self.cfg.fetch_style || node.name().as_slice() != b"[]" || args.len() != 1 {
             return false;
         }
-        // Compound assignment targets are `Index*WriteNode`s in Prism and
-        // never get here.
-        !node
+        if node
             .receiver()
             .is_some_and(|r| const_named(&r, &[b"Array", b"Hash"]))
+        {
+            return false;
+        }
+        // Compound assignment targets are `Index*WriteNode`s in Prism and
+        // never get here; a value `==` to its target does.
+        !self
+            .target_like_values
+            .contains(&(node.location().start() as usize, send_end(node)))
     }
 
     fn allowed_receiver(&self, receiver: &Node<'_>) -> bool {
