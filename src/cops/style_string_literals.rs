@@ -154,16 +154,17 @@ impl super::ConfiguredCop for Config {
 
 /// Upstream matches its regexps (`double_quotes_required?`, the `\`-newline
 /// split, ...) on the source re-encoded to UTF-8, where no byte of a
-/// non-ASCII character is ASCII. In Shift_JIS, Windows-31J, Big5 or GBK a
+/// non-ASCII character is ASCII. In Shift_JIS, Windows-31J or EUC-JP a
 /// trail byte can be `\`, `{`, `@` or `` ` `` (`"\x83\x5c"` is `"ソ"`), so
 /// every byte of a multibyte character becomes 0x80 here and the byte-wise
 /// scans see only the ASCII characters upstream sees. Positions are kept.
-/// `None` when nothing changes (UTF-8 or a UTF-8 variant such as
-/// UTF8-MAC, binary, or ASCII-only sources).
+/// `None` when nothing changes: ASCII-only sources, and sources native code
+/// does not transcode (UTF-8 and its variants have no ASCII trail bytes;
+/// binary is bytes; for Big5, GBK, eucJP-ms, ... character lengths are not
+/// known here, and guessing them could swallow a real `\`).
 fn mask_multibyte(source: &crate::source::SourceFile) -> Option<Vec<u8>> {
-    let enc = source.encoding();
     let raw = &source.raw;
-    if enc.is_binary() || enc.is_utf8() || raw.is_ascii() {
+    if !source.encoding().transcodes() || raw.is_ascii() {
         return None;
     }
     let mut out = raw.clone();
@@ -173,15 +174,7 @@ fn mask_multibyte(source: &crate::source::SourceFile) -> Option<Vec<u8>> {
             i += 1;
             continue;
         }
-        // Encodings native code does not transcode (Big5, GBK, ...) are
-        // approximated as two bytes per non-ASCII character, as in
-        // `crate::source::encodings`.
-        let len = if enc.transcodes() {
-            source.char_len_at(raw, i)
-        } else {
-            2
-        };
-        let end = (i + len).min(raw.len());
+        let end = (i + source.char_len_at(raw, i)).min(raw.len());
         out[i..end].fill(0x80);
         i = end;
     }

@@ -82,12 +82,6 @@ impl Encoding {
         self.kind == Kind::Binary
     }
 
-    /// Whether this is UTF-8 or a UTF-8 variant (UTF8-MAC, CESU-8, the
-    /// UTF8 carrier encodings): no byte of a non-ASCII character is ASCII.
-    pub fn is_utf8(&self) -> bool {
-        self.kind == Kind::Utf8
-    }
-
     /// Whether native code transcodes this encoding to UTF-8 the way Ruby
     /// does (a single- or multi-byte table), so `decode_bytes` is exact.
     pub fn transcodes(&self) -> bool {
