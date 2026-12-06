@@ -172,7 +172,8 @@ pub fn os_path(s: &str) -> PathBuf {
 /// valid name may hold a character in U+F780..U+F7FF itself, so each
 /// component that holds one is read as the bytes it would stand for when
 /// those name something (below the components resolved so far), else as
-/// its text when that does. (When a directory holds both, say `x\u{F7FF}`
+/// its text when that does, else as the directory entry it spells (a name
+/// holding both such a character and a raw byte). (When a directory holds both, say `x\u{F7FF}`
 /// and `x\xFF`, the two read as one name and the raw-byte one is the one
 /// found: a known limit of keeping valid names as their own text.)
 pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
@@ -199,6 +200,24 @@ pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
                 text.extend_from_slice(part.as_bytes());
                 if to_path(text.clone()).symlink_metadata().is_ok() {
                     out = text;
+                    continue;
+                }
+                // A name mixing both (`x\u{F7FF}\xFE`): the entry that
+                // spells it.
+                let dir = if out.is_empty() {
+                    b".".to_vec()
+                } else {
+                    out.clone()
+                };
+                let found = std::fs::read_dir(to_path(dir)).ok().and_then(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name())
+                        .find(|n| os_text(n) == part)
+                });
+                if let Some(name) = found {
+                    use std::os::unix::ffi::OsStrExt;
+                    out.extend_from_slice(name.as_bytes());
                     continue;
                 }
             }
@@ -662,6 +681,13 @@ mod tests {
         };
         std::fs::write(&bad, "").unwrap();
         assert_eq!(fs_path(&os_text(bad.as_os_str())), bad.as_path());
+        // Both in one name.
+        let mixed = {
+            use std::os::unix::ffi::OsStrExt;
+            sub.join(std::ffi::OsStr::from_bytes(b"icon\xef\x9f\xbf\xfe.rb"))
+        };
+        std::fs::write(&mixed, "").unwrap();
+        assert_eq!(fs_path(&os_text(mixed.as_os_str())), mixed.as_path());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
