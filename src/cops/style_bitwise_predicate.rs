@@ -23,7 +23,8 @@
 //!
 //! The offense is the Parser `send` (without a literal block); the
 //! correction replaces it with the preferred call built from the operands'
-//! sources (`Range#source`: UTF-8, CRLF as LF).
+//! sources (`Range#source`: UTF-8, CRLF as LF; a binary source's bytes
+//! kept, and its message a binary string as upstream's `format`).
 
 use super::util::send_range;
 use super::util::{ParserEq, parser_args, signed_numeric};
@@ -35,9 +36,9 @@ pub const COP_NAME: &str = "Style/BitwisePredicate";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BitwisePredicate),
-    notes: "zero diffs: spec corpus, real-world corpus (--only), adversarial scratch dirs",
+    notes: "zero diffs: copdiff spec+default+src (27), difftest repos and rubocop specs, -a/-A repos+mini; -c runs at 2.4/2.7/3.3/3.4 x parser_whitequark/parser_prism, Safe/SafeAutoCorrect/AutoCorrect false; edge files (signed literals, &., numblock/itblock, CRLF, iso-8859-1, binary); binary source keeps bytes, message binary as upstream",
 };
 
 pub struct BitwisePredicate;
@@ -49,6 +50,10 @@ struct Configured {
 impl super::NativeCop for BitwisePredicate {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -182,13 +187,13 @@ impl Checker<'_> {
         neg != sign_neg
     }
 
-    /// The node's source as upstream reports it: a binary source's raw
-    /// bytes show as U+FFFD in its message and `--format json` edits.
+    /// The node's source as upstream's `Range#source` (UTF-8, CRLF as LF);
+    /// a binary source's non-ASCII bytes are spelled, to come back as bytes
+    /// through `text_bytes`.
     fn src(&self, node: &Node<'_>) -> String {
         let loc = node.location();
         self.source
-            .text(loc.start() as usize, loc.end() as usize)
-            .into_owned()
+            .exact_text(loc.start() as usize, loc.end() as usize)
     }
 
     fn check_call(&mut self, node: &CallNode<'_>) {
@@ -238,17 +243,19 @@ impl Checker<'_> {
             format!("{l}.{method}({r})")
         };
         let (begin, end) = send_range(node);
+        let message = format!("Replace with `{preferred}` for comparison with bit flags.");
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message: format!("Replace with `{preferred}` for comparison with bit flags."),
+            message_state: self.source.formatted_state(&message),
+            message,
             begin,
             end,
             correctable: true,
             edits: vec![Edit {
                 begin,
                 end,
-                replacement: preferred.into_bytes(),
+                replacement: self.source.text_bytes(&preferred),
                 replacement_json: None,
             }],
             ..Offense::default()
