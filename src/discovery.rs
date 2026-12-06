@@ -42,9 +42,33 @@ pub fn find_target_files(
     args: &[PathBuf],
     opts: &DiscoveryOptions,
 ) -> Result<Vec<PathBuf>, ConfigError> {
+    Ok(find_targets(store, args, opts)?.0)
+}
+
+/// [`find_target_files`], and of those that are not valid UTF-8, the ones
+/// upstream holds as binary strings (named on the command line, or found
+/// below a binary base directory, outside a UTF-8 locale): the
+/// `worst` formatter's `Pathname#relative_path_from` takes those, and
+/// raises on the others.
+pub fn find_targets(
+    store: &ConfigStore,
+    args: &[PathBuf],
+    opts: &DiscoveryOptions,
+) -> Result<(Vec<PathBuf>, std::collections::HashSet<PathBuf>), ConfigError> {
     let mut finder = Finder::new(store, opts);
     let files = finder.find(args)?;
-    Ok(files.iter().map(|f| os_path(f)).collect())
+    let mut binary = std::collections::HashSet::new();
+    let files = files
+        .iter()
+        .map(|(f, bin)| {
+            let p = os_path(f);
+            if *bin && path_is_raw(f) {
+                binary.insert(p.clone());
+            }
+            p
+        })
+        .collect();
+    Ok((files, binary))
 }
 
 struct Finder<'a> {
@@ -87,12 +111,16 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn find(&mut self, args: &[PathBuf]) -> Result<Vec<String>, ConfigError> {
+    /// The files, each with whether upstream holds its path as a binary
+    /// string.
+    fn find(&mut self, args: &[PathBuf]) -> Result<Vec<(String, bool)>, ConfigError> {
+        let locale_utf8 = default_external() == External::Utf8;
         if args.is_empty() {
             let cwd = self.env.cwd.clone();
             // `PathUtil.pwd` (`Dir.pwd`) is binary outside a UTF-8 locale.
-            let utf8 = default_external() == External::Utf8;
-            return self.target_files_in_dir(&cwd, utf8);
+            let utf8 = locale_utf8;
+            let files = self.target_files_in_dir(&cwd, utf8)?;
+            return Ok(files.into_iter().map(|f| (f, !utf8)).collect());
         }
         let mut seen_args: Vec<String> = vec![];
         let mut files = vec![];
@@ -108,18 +136,20 @@ impl<'a> Finder<'a> {
                 let chomped = arg.strip_suffix('/').unwrap_or(&arg);
                 let base = self.env.expand(chomped);
                 // `ARGV` is binary outside a UTF-8 locale when not ASCII.
-                let utf8 = default_external() == External::Utf8 || path_bytes(&base).is_ascii();
-                files.extend(self.target_files_in_dir(&base, utf8)?);
+                let utf8 = locale_utf8 || path_bytes(&base).is_ascii();
+                let found = self.target_files_in_dir(&base, utf8)?;
+                files.extend(found.into_iter().map(|f| (f, !utf8)));
             } else {
-                files.extend(self.process_explicit_path(&arg)?);
+                let found = self.process_explicit_path(&arg)?;
+                files.extend(found.into_iter().map(|f| (f, !locale_utf8)));
             }
         }
-        let mut out: Vec<String> = Vec::with_capacity(files.len());
+        let mut out = Vec::with_capacity(files.len());
         let mut seen = std::collections::HashSet::new();
-        for f in files {
+        for (f, binary) in files {
             let f = self.env.expand(&f);
             if seen.insert(f.clone()) {
-                out.push(f);
+                out.push((f, binary));
             }
         }
         Ok(out)

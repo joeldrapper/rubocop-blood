@@ -540,7 +540,7 @@ fn execute_runner(
         debug: opts.debug,
     };
     let t_discovery = Instant::now();
-    let files = match discovery::find_target_files(&ctx.store, &opts.paths, &dopts) {
+    let (files, binary_paths) = match discovery::find_targets(&ctx.store, &opts.paths, &dopts) {
         Ok(f) => f,
         Err(e) => {
             let _ = out.flush();
@@ -597,6 +597,7 @@ fn execute_runner(
         display_style_guide: opts.display_style_guide,
         pwd: env.cwd.clone(),
         metadata: formatter::JsonMetadata::default(),
+        binary_paths: Arc::new(binary_paths),
         minimum_severity_to_fail: min_fail,
         // `OffenseCountFormatter#cop_information`: a fresh cop on the
         // default configuration (`correctable?`, `safe_autocorrect?`).

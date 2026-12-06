@@ -85,6 +85,18 @@ fn discovery_finds_and_reports_raw_names() {
     assert_eq!(status, 2);
     assert_eq!(stdout, b"\n--\n0  Total in 0 files\n\n");
     assert_eq!(stderr, "invalid byte sequence in UTF-8\n");
+    // Outside a UTF-8 locale, `Dir.pwd` (no arguments) and `ARGV` are
+    // binary, and so are the paths found from them: no error.
+    let (status, stdout, stderr) = run(&dir, &["--format".as_ref(), "worst".as_ref()]);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(
+        stdout,
+        b"\n1  a\xff.gemfile\n1  bad\xff.rb\n--\n2  Total in 2 files\n\n"
+    );
+    let bad = OsStr::from_bytes(b"bad\xff.rb");
+    let (status, stdout, stderr) = run(&dir, &["--format".as_ref(), "worst".as_ref(), bad]);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(stdout, b"\n1  bad\xff.rb\n--\n1  Total in 1 file\n\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
