@@ -191,5 +191,13 @@ fn private_use_project_directory() {
     assert_eq!(status, 1, "{stderr}");
     assert!(out.starts_with("keep.rb:1:2:"), "{out}");
     assert!(!out.contains("skip.rb"), "{out}");
-    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    // Walking down into it from an ASCII base is fine too: the name is
+    // valid UTF-8, whatever bytes U+F7FF also spells.
+    let parent = dir.parent().unwrap();
+    std::fs::write(parent.join(".rubocop.yml"), "AllCops: {NewCops: disable}\n").unwrap();
+    let (status, stdout, stderr) = run(parent, &[OsStr::new("--format"), OsStr::new("emacs")]);
+    let out = String::from_utf8(stdout).unwrap();
+    assert_eq!(status, 1, "{stderr}");
+    assert!(out.contains("w\u{F7FF}/keep.rb:1:2:"), "{out}");
+    let _ = std::fs::remove_dir_all(parent);
 }

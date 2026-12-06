@@ -145,9 +145,21 @@ pub fn path_bytes(s: &str) -> Cow<'_, [u8]> {
 }
 
 /// Whether the [`os_text`] spelling `s` stands for bytes that are not
-/// valid UTF-8.
+/// valid UTF-8: the bytes of the path [`fs_path`] finds, so an existing
+/// valid name holding U+F780..U+F7FF is valid.
 pub fn path_is_raw(s: &str) -> bool {
-    s.chars().any(is_path_raw) && std::str::from_utf8(&path_bytes(s)).is_err()
+    if !s.chars().any(is_path_raw) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::str::from_utf8(fs_path(s).as_os_str().as_bytes()).is_err()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// The path an [`os_text`] spelling (or a substring of one) stands for.
@@ -159,6 +171,9 @@ pub fn os_path(s: &str) -> PathBuf {
 /// valid UTF-8 path): for handing a spelled path to the filesystem. A
 /// valid name may hold a character in U+F780..U+F7FF itself, so when the
 /// bytes it would stand for name nothing and the text does, it is the text.
+/// (When a directory holds both, say `x\u{F7FF}` and `x\xFF`, the two read
+/// as one name and the raw-byte one is the one found: a known limit of
+/// keeping valid names as their own text.)
 pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
     if !s.chars().any(is_path_raw) {
         return Cow::Borrowed(std::path::Path::new(s));
@@ -605,6 +620,7 @@ mod tests {
         let text = os_text(name.as_os_str());
         assert_eq!(fs_path(&text), name.as_path());
         assert_eq!(os_path(&text), name);
+        assert!(!path_is_raw(&text));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
