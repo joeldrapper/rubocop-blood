@@ -158,11 +158,12 @@ impl super::ConfiguredCop for Config {
 /// trail byte can be `\`, `{`, `@` or `` ` `` (`"\x83\x5c"` is `"ソ"`), so
 /// every byte of a multibyte character becomes 0x80 here and the byte-wise
 /// scans see only the ASCII characters upstream sees. Positions are kept.
-/// `None` when nothing changes (UTF-8, binary or ASCII-only sources).
+/// `None` when nothing changes (UTF-8 or a UTF-8 variant such as
+/// UTF8-MAC, binary, or ASCII-only sources).
 fn mask_multibyte(source: &crate::source::SourceFile) -> Option<Vec<u8>> {
     let enc = source.encoding();
     let raw = &source.raw;
-    if enc.is_binary() || enc.name == "UTF-8" || raw.is_ascii() {
+    if enc.is_binary() || enc.is_utf8() || raw.is_ascii() {
         return None;
     }
     let mut out = raw.clone();
