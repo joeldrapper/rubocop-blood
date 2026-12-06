@@ -169,11 +169,12 @@ pub fn os_path(s: &str) -> PathBuf {
 
 /// [`os_path`], borrowing when `s` spells no raw bytes (as for every
 /// valid UTF-8 path): for handing a spelled path to the filesystem. A
-/// valid name may hold a character in U+F780..U+F7FF itself, so when the
-/// bytes it would stand for name nothing and the text does, it is the text.
-/// (When a directory holds both, say `x\u{F7FF}` and `x\xFF`, the two read
-/// as one name and the raw-byte one is the one found: a known limit of
-/// keeping valid names as their own text.)
+/// valid name may hold a character in U+F780..U+F7FF itself, so each
+/// component that holds one is read as the bytes it would stand for when
+/// those name something (below the components resolved so far), else as
+/// its text when that does. (When a directory holds both, say `x\u{F7FF}`
+/// and `x\xFF`, the two read as one name and the raw-byte one is the one
+/// found: a known limit of keeping valid names as their own text.)
 pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
     if !s.chars().any(is_path_raw) {
         return Cow::Borrowed(std::path::Path::new(s));
@@ -181,16 +182,47 @@ pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        let raw = PathBuf::from(std::ffi::OsString::from_vec(path_bytes(s).into_owned()));
-        let text = std::path::Path::new(s);
-        if raw.symlink_metadata().is_err() && text.symlink_metadata().is_ok() {
-            return Cow::Borrowed(text);
+        let to_path = |b: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(b));
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        for (i, part) in s.split('/').enumerate() {
+            if i > 0 {
+                out.push(b'/');
+            }
+            if !part.chars().any(is_path_raw) {
+                out.extend_from_slice(part.as_bytes());
+                continue;
+            }
+            let mut raw = out.clone();
+            raw.extend_from_slice(&path_bytes(part));
+            if to_path(raw.clone()).symlink_metadata().is_err() {
+                let mut text = out.clone();
+                text.extend_from_slice(part.as_bytes());
+                if to_path(text.clone()).symlink_metadata().is_ok() {
+                    out = text;
+                    continue;
+                }
+            }
+            out = raw;
         }
-        Cow::Owned(raw)
+        Cow::Owned(to_path(out))
     }
     #[cfg(not(unix))]
     {
         Cow::Borrowed(std::path::Path::new(s))
+    }
+}
+
+/// The bytes of the path [`fs_path`] finds for `s`: for printing a path
+/// that exists (a valid name holding U+F780..U+F7FF prints as itself).
+pub fn fs_bytes(s: &str) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs_path(s).as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        s.as_bytes().to_vec()
     }
 }
 
@@ -621,6 +653,15 @@ mod tests {
         assert_eq!(fs_path(&text), name.as_path());
         assert_eq!(os_path(&text), name);
         assert!(!path_is_raw(&text));
+        // A raw-byte name inside a valid private-use directory.
+        let sub = dir.join("w\u{F7FF}");
+        std::fs::create_dir(&sub).unwrap();
+        let bad = {
+            use std::os::unix::ffi::OsStrExt;
+            sub.join(std::ffi::OsStr::from_bytes(b"bad\xfe.rb"))
+        };
+        std::fs::write(&bad, "").unwrap();
+        assert_eq!(fs_path(&os_text(bad.as_os_str())), bad.as_path());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

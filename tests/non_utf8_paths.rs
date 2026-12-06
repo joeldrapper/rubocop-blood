@@ -156,6 +156,8 @@ fn private_use_names_match_config_patterns() {
         };
         let unexcluded = report("AllCops: {NewCops: disable}\n");
         assert!(unexcluded.contains(&format!("{name}:1:2:")), "{unexcluded}");
+        let (_, listed, _) = run(&dir, &[OsStr::new("-L")]);
+        assert_eq!(listed, format!("{name}\nother.rb\n").as_bytes());
         for exclude in [
             format!("['**/{name}']"),
             "['**/icon?.rb']".to_owned(),
@@ -191,6 +193,24 @@ fn private_use_project_directory() {
     assert_eq!(status, 1, "{stderr}");
     assert!(out.starts_with("keep.rb:1:2:"), "{out}");
     assert!(!out.contains("skip.rb"), "{out}");
+    // A raw-byte name inside it is found and read.
+    std::fs::write(dir.join(raw(b"bad\xfe.rb")), "z  = 1\n").unwrap();
+    let (status, stdout, stderr) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs")]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(
+        stdout.starts_with(b"bad\xfe.rb:1:2:"),
+        "{}",
+        String::from_utf8_lossy(&stdout)
+    );
+    let file = OsStr::from_bytes(b"bad\xfe.rb");
+    let (status, stdout, stderr) = run(&dir, &[OsStr::new("--format"), OsStr::new("emacs"), file]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(
+        stdout.starts_with(b"bad\xfe.rb:1:2:"),
+        "{}",
+        String::from_utf8_lossy(&stdout)
+    );
+    std::fs::remove_file(dir.join(raw(b"bad\xfe.rb"))).unwrap();
     // Walking down into it from an ASCII base is fine too: the name is
     // valid UTF-8, whatever bytes U+F7FF also spells.
     let parent = dir.parent().unwrap();

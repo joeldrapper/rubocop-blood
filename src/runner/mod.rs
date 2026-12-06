@@ -570,7 +570,7 @@ fn execute_runner(
             let rel = ctx
                 .env
                 .relative_path(&crate::rstring::os_text(f.as_os_str()), &ctx.env.cwd);
-            let _ = out.write_all(&crate::rstring::path_bytes(&rel));
+            let _ = out.write_all(&crate::rstring::fs_bytes(&rel));
             let _ = out.write_all(b"\n");
         }
         let _ = out.flush();
