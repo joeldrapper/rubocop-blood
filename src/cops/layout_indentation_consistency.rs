@@ -26,8 +26,9 @@
 //! the cop reproduces the error ([`super::FileContext::cop_error`]) at the
 //! `begin`, keeping the offenses it added before.
 
+use super::mixins::alignment::{Raised, checked_display_column, raise_display_column_error};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{begins_its_line, column, display_column, line0};
+use super::util::{begins_its_line, line0, processed_lines_len};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, Visit};
 use std::collections::HashSet;
@@ -119,7 +120,7 @@ impl super::ConfiguredCop for Config {
             cfg: self,
             file,
             strings,
-            lines_len: lines_len(file),
+            lines_len: processed_lines_len(file),
             stack: vec![],
             heres: vec![],
             scopes: vec![],
@@ -133,26 +134,6 @@ impl super::ConfiguredCop for Config {
     }
 }
 
-/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
-/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
-/// line at an index at or after the last token's (1-based) line.
-fn lines_len(file: &super::FileContext<'_>) -> usize {
-    let src = file.source;
-    let all = src.line_count();
-    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
-    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
-        return all;
-    }
-    let tokens = file.tokens();
-    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
-    (last_token_line..all)
-        .find(|&ix| data_marker(ix))
-        .unwrap_or(all)
-}
-
-/// `display_column` read a line past `processed_source.lines` and raised.
-struct Raised;
-
 /// A child of a Parser `begin`/`kwbegin`.
 #[derive(Clone, Copy)]
 struct Item {
@@ -165,7 +146,7 @@ struct Checker<'a, 'f, 'pr> {
     cfg: &'a Config,
     file: &'a super::FileContext<'f>,
     strings: StringRanges,
-    /// `processed_source.lines.size` (see [`lines_len`]).
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
     lines_len: usize,
     /// Prism nodes entered through `visit`.
     stack: Vec<Node<'pr>>,
@@ -251,23 +232,12 @@ impl<'a, 'f, 'pr> Checker<'a, 'f, 'pr> {
 
     /// Records upstream's `NoMethodError` for the `begin` starting at `at`.
     fn raise(&self, at: usize) {
-        let src = self.file.source;
-        self.file.cop_error(super::CopError {
-            cop: COP_NAME,
-            line: Some(line0(src, at) as u64 + 1),
-            column: Some(column(src, at) as u64),
-            class: "NoMethodError".into(),
-            message: "undefined method `[]' for nil".into(),
-        });
+        raise_display_column_error(self.file, COP_NAME, at);
     }
 
     /// `display_column(range)` of the range starting at `byte`.
     fn display_column(&self, byte: usize) -> Result<usize, Raised> {
-        let src = self.file.source;
-        if line0(src, byte) >= self.lines_len {
-            return Err(Raised);
-        }
-        Ok(display_column(src, byte))
+        checked_display_column(self.file.source, self.lines_len, byte)
     }
 
     fn check_children(

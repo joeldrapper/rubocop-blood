@@ -55,6 +55,29 @@ pub fn begins_its_line(src: &SourceFile, byte: usize) -> bool {
     src.raw[start..byte].iter().all(|&b| is_space(b))
 }
 
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+///
+/// The last token is in Parser's order, where a heredoc's body comes before
+/// the rest of its opening line, so a heredoc opened on the last line of
+/// code whose body holds a line `__END__` cuts `lines` there (and
+/// `Alignment#display_column` raises below it; see
+/// [`crate::cops::mixins::alignment::checked_display_column`]).
+pub fn processed_lines_len(file: &super::FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
+}
+
 /// Ruby's `\s`: space, `\t`, `\n`, `\v`, `\f`, `\r`.
 pub fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
