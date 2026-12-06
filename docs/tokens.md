@@ -35,8 +35,8 @@ Both lex the buffer's source, in which CRLF has become LF.
    - `tFID` is `tIDENTIFIER` for the method names of `def`, `def recv.`,
      `alias` and `undef` (read off the AST);
    - the newline deferred past a run of comments comes out at the first
-     *empty* line in the run (whitespace-only lines do not count), and is
-     also deferred when whitespace-only lines precede the comment; it comes
+     *empty* line in the run (whitespace-only lines, and empty lines in the
+     bodies of the line's heredocs, do not count), and is also deferred when whitespace-only lines precede the comment; it comes
      out before an `=begin` comment, and before a comment that ends the file
      without a newline;
    - the newline of a line that opens a heredoc and ends in a method name or
