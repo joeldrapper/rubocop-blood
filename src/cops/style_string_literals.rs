@@ -98,9 +98,10 @@ impl Config {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&StringLiterals),
-    notes: "spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness",
+    notes: "0 diffs: spec corpus, src+default repos, both styles x ConsistentQuotesInMultiline, Preview, AutoCorrect: false, \
+            CRLF/multibyte/binary/Latin-1 sources; native -a/-A identical (spec corpus, scratch per style, full corpus)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
