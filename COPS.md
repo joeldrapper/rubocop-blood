@@ -8,7 +8,7 @@ Cost is upstream RuboCop's time in each cop's callbacks, summed over the benchma
 
 | Enabled by default | bridge | porting | ported | verified | total |
 |---|---|---|---|---|---|
-| true | 6 | 0 | 28 | 360 | 394 |
+| true | 6 | 0 | 27 | 361 | 394 |
 | pending | 0 | 0 | 8 | 155 | 163 |
 | false | 0 | 0 | 2 | 54 | 56 |
 
@@ -19,7 +19,7 @@ Default-enabled first, then by cost.
 | Cop | Enabled | Autocorrect | Cost ms | Share | Status | Notes |
 |---|---|---|---:|---:|---|---|
 | Layout/LineLength | true | safe | 14708 | 2.73% | verified | 0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI. In a binary source a high byte matches no character class (U+0378 stand-in), and a fixed-UTF-8 AllowedPattern on a long line with high bytes raises Encoding::CompatibilityError, ending the check, as upstream. A heredoc opened on the last code line with a body line `__END__` cuts `processed_source.lines` there (later lines unchecked), and a breakable call/array/hash/def further down the body raises NoMethodError (`nil.length` in `CheckLineBreakable`), as upstream |
-| Style/StringLiterals | true | safe | 13345 | 2.48% | ported | spike: zero diffs on 5 repos x 4 configs (offenses), autocorrect identical on a subset; verify on the milestone 1 harness |
+| Style/StringLiterals | true | safe | 13345 | 2.48% | verified | 0 diffs: spec corpus, src+default repos, both styles x ConsistentQuotesInMultiline, Preview, AutoCorrect: false, CRLF/multibyte/binary/Latin-1 sources; native -a/-A identical (spec corpus, scratch per style, full corpus) |
 | Layout/ExtraSpacing | true | safe | 11770 | 2.19% | verified | Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). 0 diffs incl. -a/-A: spec corpus (325), 5 repos src+default, rails+discourse x {AllowForAlignment: false, AllowBeforeTrailingComments, ForceEqualSignAlignment, all three, TargetRubyVersion 2.7 plain and forced}, -A with ForceEqualSignAlignment (rails+discourse), edge cases (patterns, multibyte, CRLF, tabs, directives, binary) |
 | Layout/EmptyLines | true | safe | 11760 | 2.19% | verified | 0 diffs incl. -a/-A corrections: spec corpus (23 offenses), 10 repo dirs src/default (264), TargetRubyVersion 2.7, 81 edge-case files (121) (CRLF, `\r\r\n`, BOM, multibyte, binary, heredocs, `=begin`, `__END__`, directives, syntax errors), also under 2.7; no options. Upstream's `NoMethodError` (a heredoc on the last token's line holding `__END__` before blank lines in an interpolation) reproduced as a cop error. |
 | Layout/IndentationWidth | true | safe | 9886 | 1.84% | verified | 0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands |
