@@ -9,7 +9,9 @@ use crate::config::fnmatch::{self, FNM_DOTMATCH, FNM_EXTGLOB, FNM_PATHNAME};
 use crate::config::pathutil::{self, Env};
 use crate::config::value::hget;
 use crate::config::{Config, ConfigError, ConfigStore, Value};
-use crate::rstring::{cmp_unspelled, fs_path, os_path, os_text, path_bytes, path_is_raw};
+use crate::rstring::{
+    cmp_unspelled, fs_path, os_path, os_text, path_bytes, path_is_raw, sorted_names,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -536,12 +538,7 @@ fn entries(dir: &str) -> Vec<String> {
     let Ok(rd) = fs::read_dir(fs_path(dir)) else {
         return vec![];
     };
-    let mut names: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| os_text(&e.file_name()))
-        .collect();
-    names.sort_by(|a, b| cmp_unspelled(a, b));
-    names
+    sorted_names(rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
 }
 
 /// `TargetFinder#hidden_dir?`.

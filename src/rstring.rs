@@ -245,10 +245,22 @@ pub fn fs_bytes(s: &str) -> Vec<u8> {
     }
 }
 
-/// Compares two [`os_text`] spellings by the bytes they stand for (Ruby's
-/// bytewise `String#<=>`, as `Dir.glob` and `Array#sort` order paths).
+/// Compares two [`os_text`] spellings of paths by the bytes of the files
+/// they name ([`fs_bytes`]; Ruby's bytewise `String#<=>`, as `Dir.glob` and
+/// `Array#sort` order paths). For bare names in a directory, see
+/// [`sorted_names`].
 pub fn cmp_unspelled(a: &str, b: &str) -> std::cmp::Ordering {
-    path_bytes(a).cmp(&path_bytes(b))
+    if !a.chars().chain(b.chars()).any(is_path_raw) {
+        return a.cmp(b);
+    }
+    fs_bytes(a).cmp(&fs_bytes(b))
+}
+
+/// A directory's entry names, sorted bytewise (as `Dir.glob` lists them),
+/// as [`os_text`] spellings.
+pub fn sorted_names(mut names: Vec<std::ffi::OsString>) -> Vec<String> {
+    names.sort();
+    names.iter().map(|n| os_text(n)).collect()
 }
 
 /// A Ruby string encoding, of the two offense messages come in.
@@ -688,6 +700,15 @@ mod tests {
         };
         std::fs::write(&mixed, "").unwrap();
         assert_eq!(fs_path(&os_text(mixed.as_os_str())), mixed.as_path());
+        // Valid U+F780 (EF 9E 80) sorts after `é` (C3 A9), as its bytes do.
+        let names = sorted_names(vec!["a\u{F780}.yml".into(), "a\u{e9}.yml".into()]);
+        assert_eq!(names, ["a\u{e9}.yml", "a\u{F780}.yml"]);
+        let f780 = sub.join("a\u{F780}.yml");
+        let e9 = sub.join("a\u{e9}.yml");
+        std::fs::write(&f780, "").unwrap();
+        std::fs::write(&e9, "").unwrap();
+        let (f780, e9) = (os_text(f780.as_os_str()), os_text(e9.as_os_str()));
+        assert_eq!(cmp_unspelled(&e9, &f780), std::cmp::Ordering::Less);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
