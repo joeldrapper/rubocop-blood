@@ -12,9 +12,18 @@ static N: AtomicUsize = AtomicUsize::new(0);
 const BEGINNING: &str = "Extra empty line detected at `begin` body beginning.";
 const END: &str = "Extra empty line detected at `begin` body end.";
 
+type Row = (usize, usize, usize, String, usize, usize);
+
 /// Each offense as (line, 1-based column, length, message) and its one edit
 /// as raw byte offsets. Every edit removes exactly the offense's range.
-fn run_raw(src: &[u8]) -> Vec<(usize, usize, usize, String, usize, usize)> {
+fn run_raw(src: &[u8]) -> Vec<Row> {
+    let (offenses, errors) = run_full(src);
+    assert_eq!(errors, vec![]);
+    offenses
+}
+
+/// [`run_raw`]'s rows, and each cop error as (1-based line, 0-based column).
+fn run_full(src: &[u8]) -> (Vec<Row>, Vec<(u64, u64)>) {
     let dir = std::env::temp_dir().join(format!(
         "rubocop-native-elabb-{}-{}",
         std::process::id(),
@@ -42,8 +51,19 @@ fn run_raw(src: &[u8]) -> Vec<(usize, usize, usize, String, usize, usize)> {
     let mut offenses = cop.investigate(&file);
     offenses.sort_by_key(|o| o.begin);
     let _ = std::fs::remove_dir_all(&dir);
+    let errors = file
+        .errors
+        .borrow()
+        .iter()
+        .map(|e| {
+            assert_eq!(e.cop, COP_NAME);
+            assert_eq!(e.class, "NoMethodError");
+            assert_eq!(e.message, "undefined method `empty?' for nil");
+            (e.line.unwrap(), e.column.unwrap())
+        })
+        .collect();
     let idx = source.line_index();
-    offenses
+    let offenses = offenses
         .iter()
         .map(|o| {
             let (l, c) = idx.line_col(o.begin);
@@ -61,7 +81,8 @@ fn run_raw(src: &[u8]) -> Vec<(usize, usize, usize, String, usize, usize)> {
                 e.end,
             )
         })
-        .collect()
+        .collect();
+    (offenses, errors)
 }
 
 fn run(src: &[u8]) -> Vec<(usize, usize, usize, String)> {
@@ -221,4 +242,66 @@ fn no_final_newline() {
         rows(&[(2, BEGINNING), (4, END)])
     );
     assert_eq!(run(b"begin\n\nend"), rows(&[(2, BEGINNING)]));
+}
+
+/// A heredoc opened on the last line of code whose body has a line
+/// `__END__` cuts `processed_source.lines` there; `check_line` then reads
+/// `nil` and raises (expectations from upstream 1.92.3).
+#[test]
+fn heredoc_data_marker_line_raises() {
+    let lines = |src: &[u8]| {
+        let (o, e) = run_full(src);
+        (o.into_iter().map(|r| (r.0, r.3)).collect::<Vec<_>>(), e)
+    };
+    let none: Vec<(usize, String)> = vec![];
+    // The beginning check raises: no offense.
+    assert_eq!(
+        lines(b"x\nfoo(<<~X)\n__END__\n#{begin\n\n  a\n\nend}\nX\n"),
+        (none.clone(), vec![(4, 2)])
+    );
+    assert_eq!(
+        lines(b"foo <<~X\n__END__\n#{begin\n  a\nend}\nX\n"),
+        (none.clone(), vec![(3, 2)])
+    );
+    assert_eq!(
+        lines(b"foo(<<~X)\r\n__END__\r\n#{begin\r\n\r\n  a\r\nend}\r\nX\r\n"),
+        (none.clone(), vec![(3, 2)])
+    );
+    // Each kwbegin raises on its own; a single-line one is not checked.
+    assert_eq!(
+        lines(
+            b"foo(<<~X)\n__END__\n#{begin\n\n  begin\n\n    a\n  end\nend}\n#{begin; b; end}\nX\n"
+        ),
+        (none.clone(), vec![(3, 2), (5, 2)])
+    );
+    assert_eq!(
+        lines("\u{e9} = foo(<<~X)\n__END__\n#{ begin\n  a\nend}\nX\n".as_bytes()),
+        (none.clone(), vec![(3, 3)])
+    );
+    // Only the `end` is past the cut: the beginning offense stays.
+    assert_eq!(
+        lines(b"foo(<<~X)\n#{begin\n\n  bar(<<~Y)\n__END__\nY\n\nend}\nX\n"),
+        (vec![(3, BEGINNING.to_string())], vec![(2, 2)])
+    );
+    // Offenses of earlier begins stay.
+    assert_eq!(
+        lines(b"begin\n\n  x\n\nend\nfoo(<<~X)\n__END__\n#{begin\n\n  a\nend}\nX\n"),
+        (
+            vec![(2, BEGINNING.to_string()), (4, END.to_string())],
+            vec![(8, 2)]
+        )
+    );
+    // Near misses: code after the heredoc, `__END__ `, a begin after it.
+    assert_eq!(
+        lines(b"foo(<<~X)\n__END__\n#{begin\n\n  a\nend}\nX\nbar\n"),
+        (vec![(4, BEGINNING.to_string())], vec![])
+    );
+    assert_eq!(
+        lines(b"foo(<<~X)\n__END__ \n#{begin\n\n  a\nend}\nX\n"),
+        (vec![(4, BEGINNING.to_string())], vec![])
+    );
+    assert_eq!(
+        lines(b"foo(<<~X)\n__END__\nX\nbegin\n\n  a\nend\n"),
+        (vec![(5, BEGINNING.to_string())], vec![])
+    );
 }
