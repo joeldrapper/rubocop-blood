@@ -1,9 +1,15 @@
 //! The production bridge client: a lazily started pool of Ruby workers.
 //!
 //! Any number of runner threads call [`Pool::inspect`] concurrently. A call
-//! takes an idle worker, or starts one if fewer than `max_workers` exist, or
-//! waits for one to come free. No worker is started until the first call (or
-//! [`Pool::prewarm`]), so a run that needs no Ruby cop never starts Ruby.
+//! takes an idle worker or waits for one to come free. With no worker free,
+//! a waiting call starts one when none is booting; while workers boot, it
+//! starts another only when more than four calls wait for each of them (a
+//! worker that is up serves a waiting call in milliseconds, while a new one
+//! takes ~0.5 s to boot and register its config). So a run that sends a
+//! few files to Ruby starts one or two workers, not one per thread, and a
+//! run that sends many still grows to `max_workers`. No worker is started
+//! until the first call (or [`Pool::prewarm`], for runs whose configuration
+//! sends every file), so a run that needs no Ruby cop never starts Ruby.
 //!
 //! Each worker remembers which configs and cop sets it has registered, so a
 //! config document (~150 KB) and a cop list cross the pipe once per worker.
@@ -197,7 +203,13 @@ struct State {
     count: usize,
     /// Workers checked out by `inspect` calls.
     busy: usize,
+    /// `inspect` calls waiting for a worker.
+    waiting: usize,
 }
+
+/// Calls a booting worker is expected to serve soon after it is up: more
+/// waiting calls than this per booting worker start another.
+const WAITERS_PER_BOOT: usize = 4;
 
 pub struct Pool {
     opts: PoolOptions,
@@ -236,6 +248,7 @@ impl Pool {
                 idle: vec![],
                 count: 0,
                 busy: 0,
+                waiting: 0,
             }),
             freed: Condvar::new(),
             spawn_error: Mutex::new(None),
@@ -311,27 +324,43 @@ impl Pool {
 
     fn checkout(&self) -> Result<Slot, String> {
         let mut st = self.state.lock().unwrap();
+        st.waiting += 1;
         loop {
             if let Some(slot) = st.idle.pop() {
+                st.waiting -= 1;
                 st.busy += 1;
                 return Ok(slot);
             }
             if st.count == 0
                 && let Some(e) = self.spawn_error.lock().unwrap().clone()
             {
+                st.waiting -= 1;
                 return Err(e);
             }
-            // Workers still booting (prewarmed) will come free: wait for
-            // them rather than starting more than the run asked for.
+            // No worker is free. Workers still booting (prewarmed or started
+            // by other calls) will each serve several waiting calls within
+            // milliseconds of coming up, so start one more only when more
+            // than `WAITERS_PER_BOOT` calls wait for each of them (with none
+            // booting, any waiting call starts one).
             let booting = st.count - st.busy - st.idle.len();
-            if booting == 0 && st.count < self.opts.max_workers.max(1) {
+            if st.waiting > booting * WAITERS_PER_BOOT && st.count < self.opts.max_workers.max(1) {
+                // Counted as booting (neither busy nor idle) until it is up.
                 st.count += 1;
-                st.busy += 1;
                 drop(st);
-                return self.spawn().inspect_err(|e| {
-                    self.state.lock().unwrap().busy -= 1;
-                    self.spawn_failed(e.clone())
-                });
+                let spawned = self.spawn();
+                st = self.state.lock().unwrap();
+                st.waiting -= 1;
+                return match spawned {
+                    Ok(slot) => {
+                        st.busy += 1;
+                        Ok(slot)
+                    }
+                    Err(e) => {
+                        drop(st);
+                        self.spawn_failed(e.clone());
+                        Err(e)
+                    }
+                };
             }
             st = self.freed.wait(st).unwrap();
         }
