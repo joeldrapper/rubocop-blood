@@ -31,9 +31,9 @@ pub const COP_NAME: &str = "Lint/DataDefineOverride";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DataDefineOverride),
-    notes: "zero diffs: spec corpus, real-world corpus (own/default config and --only)",
+    notes: "0 diffs (offenses and EncodingError cop errors): spec corpus, default/src corpora, repo and rubocop spec-suite difftests, edge files at TargetRubyVersion 2.7/3.1/3.2/3.4 with --only and Enabled: true (Data/::Data.define with and without blocks, numblock/itblock, &., Data::define, every member name as sym and str, %s/%q/%Q/?c/heredoc/escape/line-continuation literals, dsym/dstr, splats, invalid-UTF-8 values, CRLF, ISO-8859-1, Shift_JIS, binary); no options, no autocorrect",
 };
 
 /// `Data.define.instance_methods.sort` in Ruby 4.0.0, as upstream lists it.
