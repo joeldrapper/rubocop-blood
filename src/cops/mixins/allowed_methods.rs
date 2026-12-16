@@ -77,6 +77,11 @@ impl AllowedMethods {
         &self.methods
     }
 
+    /// The patterns `matches_allowed_pattern?` tries, in order.
+    pub fn patterns(&self) -> &[Arc<Regexp>] {
+        &self.patterns
+    }
+
     /// Whether `matches_allowed_pattern?` has any pattern to try.
     pub fn has_patterns(&self) -> bool {
         !self.patterns.is_empty()

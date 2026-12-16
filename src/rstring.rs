@@ -91,8 +91,16 @@ pub fn unspell(s: &str) -> Cow<'_, [u8]> {
     Cow::Owned(bytes)
 }
 
-/// A command-line argument as text: valid UTF-8 as is, otherwise
-/// [`spell`]ed (lossless on Unix, unlike `to_string_lossy`).
+/// A command-line argument or path as text: valid UTF-8 as is, otherwise
+/// with each byte that is not part of valid UTF-8 spelled as
+/// `RAW_BYTE_BASE + byte` (lossless on Unix, unlike `to_string_lossy`).
+///
+/// Unlike [`spell`], a valid character in U+F700..U+F7FF stays as it is,
+/// so a valid name reads exactly as the UTF-8 string upstream holds and
+/// meets configuration strings (`Exclude`, `inherit_from`, ...) as is.
+/// Only bytes 0x80..0xFF can be invalid, so a spelling uses U+F780..U+F7FF;
+/// [`os_path`] reads those back as bytes, and falls back to the text itself
+/// for the rare valid name that holds such a character.
 pub fn os_text(a: &std::ffi::OsStr) -> String {
     if let Some(s) = a.to_str() {
         return s.to_owned();
@@ -100,7 +108,14 @@ pub fn os_text(a: &std::ffi::OsStr) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        spell(a.as_bytes())
+        let mut out = String::with_capacity(a.len());
+        for chunk in a.as_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            for &b in chunk.invalid() {
+                out.push(raw_char(b));
+            }
+        }
+        out
     }
     #[cfg(not(unix))]
     {
@@ -108,17 +123,179 @@ pub fn os_text(a: &std::ffi::OsStr) -> String {
     }
 }
 
-/// The path an [`os_text`] spelling (or a substring of one) stands for.
-pub fn os_path(s: &str) -> PathBuf {
+/// A character an [`os_text`] spelling may use for a raw byte.
+pub fn is_path_raw_char(c: char) -> bool {
+    is_path_raw(c)
+}
+
+fn is_path_raw(c: char) -> bool {
+    (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&(c as u32))
+}
+
+/// The bytes an [`os_text`] spelling (or a substring of one) stands for.
+pub fn path_bytes(s: &str) -> Cow<'_, [u8]> {
+    if !s.chars().any(is_path_raw) {
+        return Cow::Borrowed(s.as_bytes());
+    }
+    let mut bytes = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if is_path_raw(c) {
+            bytes.push((c as u32 - RAW_BYTE_BASE) as u8);
+        } else {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Cow::Owned(bytes)
+}
+
+/// Whether the [`os_text`] spelling `s` stands for bytes that are not
+/// valid UTF-8: the bytes of the path [`fs_path`] finds, so an existing
+/// valid name holding U+F780..U+F7FF is valid.
+pub fn path_is_raw(s: &str) -> bool {
+    if !s.chars().any(is_path_raw) {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt;
-        PathBuf::from(std::ffi::OsString::from_vec(unspell(s).into_owned()))
+        use std::os::unix::ffi::OsStrExt;
+        std::str::from_utf8(fs_path(s).as_os_str().as_bytes()).is_err()
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(s)
+        false
     }
+}
+
+/// The path an [`os_text`] spelling (or a substring of one) stands for.
+pub fn os_path(s: &str) -> PathBuf {
+    fs_path(s).into_owned()
+}
+
+/// [`os_path`], borrowing when `s` spells no raw bytes (as for every
+/// valid UTF-8 path): for handing a spelled path to the filesystem. A
+/// valid name may hold a character in U+F780..U+F7FF itself, so each
+/// component that holds one is read as the bytes it would stand for when
+/// those name something (below the components resolved so far), else as
+/// its text when that does, else as the directory entry it spells (a name
+/// holding both such a character and a raw byte). (When a directory holds both, say `x\u{F7FF}`
+/// and `x\xFF`, the two read as one name and the raw-byte one is the one
+/// found: a known limit of keeping valid names as their own text.)
+pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
+    if !s.chars().any(is_path_raw) {
+        return Cow::Borrowed(std::path::Path::new(s));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Cow::Owned(PathBuf::from(std::ffi::OsString::from_vec(resolve(s).0)))
+    }
+    #[cfg(not(unix))]
+    {
+        Cow::Borrowed(std::path::Path::new(s))
+    }
+}
+
+/// [`fs_path`]'s bytes, and whether a component read as raw bytes names
+/// something that exists (so `s` really spells a path that is not valid
+/// UTF-8, rather than text that happens to hold U+F780..U+F7FF).
+#[cfg(unix)]
+fn resolve(s: &str) -> (Vec<u8>, bool) {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let to_path = |b: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(b));
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut raw_found = false;
+    for (i, part) in s.split('/').enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        if !part.chars().any(is_path_raw) {
+            out.extend_from_slice(part.as_bytes());
+            continue;
+        }
+        let mut raw = out.clone();
+        raw.extend_from_slice(&path_bytes(part));
+        if to_path(raw.clone()).symlink_metadata().is_ok() {
+            raw_found |= std::str::from_utf8(&path_bytes(part)).is_err();
+            out = raw;
+            continue;
+        }
+        let mut text = out.clone();
+        text.extend_from_slice(part.as_bytes());
+        if to_path(text.clone()).symlink_metadata().is_ok() {
+            out = text;
+            continue;
+        }
+        // A name mixing both (`x\u{F7FF}\xFE`): the entry that spells it.
+        let dir = if out.is_empty() {
+            b".".to_vec()
+        } else {
+            out.clone()
+        };
+        let found = std::fs::read_dir(to_path(dir)).ok().and_then(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name())
+                .find(|n| os_text(n) == part)
+        });
+        if let Some(name) = found {
+            raw_found |= std::str::from_utf8(name.as_bytes()).is_err();
+            out.extend_from_slice(name.as_bytes());
+            continue;
+        }
+        out = raw;
+    }
+    (out, raw_found)
+}
+
+/// The bytes `s` stands for when it spells a path that is not valid UTF-8
+/// (a component that exists only as raw bytes; later components, which
+/// may not exist, such as a glob, read as [`fs_path`] reads them). `None`
+/// for text, including text that holds U+F780..U+F7FF itself.
+pub fn raw_path_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.chars().any(is_path_raw) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let (bytes, raw_found) = resolve(s);
+        raw_found.then_some(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The bytes of the path [`fs_path`] finds for `s`: for printing a path
+/// that exists (a valid name holding U+F780..U+F7FF prints as itself).
+pub fn fs_bytes(s: &str) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs_path(s).as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        s.as_bytes().to_vec()
+    }
+}
+
+/// Compares two [`os_text`] spellings of paths by the bytes of the files
+/// they name ([`fs_bytes`]; Ruby's bytewise `String#<=>`, as `Dir.glob` and
+/// `Array#sort` order paths). For bare names in a directory, see
+/// [`sorted_names`].
+pub fn cmp_unspelled(a: &str, b: &str) -> std::cmp::Ordering {
+    if !a.chars().chain(b.chars()).any(is_path_raw) {
+        return a.cmp(b);
+    }
+    fs_bytes(a).cmp(&fs_bytes(b))
+}
+
+/// A directory's entry names, sorted bytewise (as `Dir.glob` lists them),
+/// as [`os_text`] spellings.
+pub fn sorted_names(mut names: Vec<std::ffi::OsString>) -> Vec<String> {
+    names.sort();
+    names.iter().map(|n| os_text(n)).collect()
 }
 
 /// A Ruby string encoding, of the two offense messages come in.
@@ -494,6 +671,92 @@ mod tests {
         // A genuine U+F729 and the raw byte 0x29 spell differently.
         assert_ne!(spell("\u{F729}".as_bytes()), spell(b"\x29"));
         assert_ne!(spell("\u{F729}".as_bytes()), "\u{F729}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_paths_round_trip() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        for bytes in [
+            &b"/a/plain.rb"[..],
+            b"/a/bad\xff.rb",
+            "/a/icon\u{F729}.rb".as_bytes(),
+            "/a/caf\u{e9}.rb".as_bytes(),
+        ] {
+            let os = OsString::from_vec(bytes.to_vec());
+            let text = os_text(&os);
+            assert_eq!(os_path(&text).as_os_str().as_bytes(), bytes);
+            assert_eq!(fs_path(&text).as_os_str().as_bytes(), bytes);
+        }
+        assert_eq!(os_text(std::ffi::OsStr::new("/a/b.rb")), "/a/b.rb");
+        assert!(matches!(fs_path("/a/b.rb"), Cow::Borrowed(_)));
+        // Valid private-use names are their own text, as configs spell them.
+        assert_eq!(
+            os_text(std::ffi::OsStr::new("/a/icon\u{F729}\u{F7FF}.rb")),
+            "/a/icon\u{F729}\u{F7FF}.rb"
+        );
+        assert!(!path_is_raw("/a/icon\u{F729}.rb"));
+        assert!(path_is_raw(&os_text(&OsString::from_vec(
+            b"/a/\xff".to_vec()
+        ))));
+        assert!(!path_is_raw("/a/\u{F7EF}\u{F79F}\u{F7BF}"));
+        // Bytewise, as Ruby sorts: 0xFF after any UTF-8 lead byte.
+        let ff = os_text(&OsString::from_vec(b"a\xff".to_vec()));
+        let emoji = "a\u{1F600}";
+        assert!(ff.as_str() < emoji);
+        assert_eq!(cmp_unspelled(&ff, emoji), std::cmp::Ordering::Greater);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_valid_name_with_a_raw_byte_character_is_found() {
+        let dir = std::env::temp_dir().join(format!("rstring-f7ff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.join("x\u{F7FF}.rb");
+        std::fs::write(&name, "").unwrap();
+        let text = os_text(name.as_os_str());
+        assert_eq!(fs_path(&text), name.as_path());
+        assert_eq!(os_path(&text), name);
+        assert!(!path_is_raw(&text));
+        assert_eq!(raw_path_bytes(&text), None);
+        assert_eq!(raw_path_bytes("not \u{F7FF} a path"), None);
+        // A raw-byte name inside a valid private-use directory.
+        let sub = dir.join("w\u{F7FF}");
+        std::fs::create_dir(&sub).unwrap();
+        let bad = {
+            use std::os::unix::ffi::OsStrExt;
+            sub.join(std::ffi::OsStr::from_bytes(b"bad\xfe.rb"))
+        };
+        std::fs::write(&bad, "").unwrap();
+        assert_eq!(fs_path(&os_text(bad.as_os_str())), bad.as_path());
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let glob = format!(
+                "{}/**/*.rb",
+                os_text(dir.join(std::ffi::OsStr::from_bytes(b"r\xfe")).as_os_str())
+            );
+            std::fs::create_dir(dir.join(std::ffi::OsStr::from_bytes(b"r\xfe"))).unwrap();
+            let want = [dir.as_os_str().as_bytes(), b"/r\xfe/**/*.rb"].concat();
+            assert_eq!(raw_path_bytes(&glob), Some(want));
+        }
+        // Both in one name.
+        let mixed = {
+            use std::os::unix::ffi::OsStrExt;
+            sub.join(std::ffi::OsStr::from_bytes(b"icon\xef\x9f\xbf\xfe.rb"))
+        };
+        std::fs::write(&mixed, "").unwrap();
+        assert_eq!(fs_path(&os_text(mixed.as_os_str())), mixed.as_path());
+        // Valid U+F780 (EF 9E 80) sorts after `é` (C3 A9), as its bytes do.
+        let names = sorted_names(vec!["a\u{F780}.yml".into(), "a\u{e9}.yml".into()]);
+        assert_eq!(names, ["a\u{e9}.yml", "a\u{F780}.yml"]);
+        let f780 = sub.join("a\u{F780}.yml");
+        let e9 = sub.join("a\u{e9}.yml");
+        std::fs::write(&f780, "").unwrap();
+        std::fs::write(&e9, "").unwrap();
+        let (f780, e9) = (os_text(f780.as_os_str()), os_text(e9.as_os_str()));
+        assert_eq!(cmp_unspelled(&e9, &f780), std::cmp::Ordering::Less);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn bin(b: &[u8]) -> RStr {
