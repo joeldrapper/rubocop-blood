@@ -454,8 +454,45 @@ impl ParserEq<'_> {
             self.opt(out, n.expression());
         } else if let Some(n) = node.as_array_node() {
             open(out, b"array");
+            // A `%w`/`%i` element has no opening of its own, so `string`
+            // would read its escapes as a `"..."`'s: in a transcoded file an
+            // escaped non-ASCII one keeps comparing its source text.
+            let words = n
+                .opening_loc()
+                .is_some_and(|o| o.as_slice().starts_with(b"%w") || o.as_slice().starts_with(b"%i"));
             for e in &n.elements() {
-                self.opt(out, Some(e));
+                let raw = e.as_string_node().filter(|s| {
+                    words
+                        && self.transcoded
+                        && !s.unescaped().is_ascii()
+                        && s.content_loc().as_slice().contains(&b'\\')
+                });
+                // A `%I` element interpolates like a `:"..."`.
+                let isym = e.as_symbol_node().filter(|y| {
+                    self.transcoded
+                        && !y.unescaped().is_ascii()
+                        && n.opening_loc().is_some_and(|o| o.as_slice().starts_with(b"%I"))
+                });
+                if let Some(s) = raw {
+                    out.extend_from_slice(b" (str?raw");
+                    bytes(out, s.content_loc().as_slice());
+                    out.push(b')');
+                } else if let Some(y) = isym {
+                    let content = y.content_loc().as_slice();
+                    match self.transcoded_value(content, Lit::Interp) {
+                        Some(v) => {
+                            out.extend_from_slice(b" (sym");
+                            bytes(out, &v);
+                        }
+                        None => {
+                            out.extend_from_slice(b" (sym?raw");
+                            bytes(out, content);
+                        }
+                    }
+                    out.push(b')');
+                } else {
+                    self.opt(out, Some(e));
+                }
             }
         } else if let Some(n) = node.as_hash_node() {
             open(out, b"hash");
@@ -1535,6 +1572,34 @@ impl ParserEq<'_> {
                 return;
             }
         }
+        if self.transcoded && !n.unescaped().is_ascii() {
+            // As for strings (see `str_parts`): Parser's value is the
+            // source re-encoded to UTF-8, then unescaped.
+            let content = n.content_loc().as_slice();
+            let value = match kind {
+                Some(kind) => self.transcoded_value(content, kind),
+                None => None,
+            }
+            .or_else(|| {
+                if content.contains(&b'\\') {
+                    return None;
+                }
+                let enc = crate::source::encodings::recognize_encoding(self.src).ok()??;
+                enc.to_utf8(n.unescaped())
+            });
+            match value {
+                Some(v) => {
+                    out.extend_from_slice(b"(sym");
+                    bytes(out, &v);
+                }
+                None => {
+                    out.extend_from_slice(b"(sym?raw");
+                    bytes(out, content);
+                }
+            }
+            out.push(b')');
+            return;
+        }
         out.extend_from_slice(b"(sym");
         bytes(out, n.unescaped());
         out.push(b')');
@@ -1564,19 +1629,6 @@ impl ParserEq<'_> {
             },
         };
         let content = n.content_loc().as_slice();
-        // A `%w`/`%W` element has no opening, so its escapes can't be told
-        // apart from a `"..."`'s: in a transcoded file it keeps comparing
-        // its source text.
-        if opening.is_none()
-            && self.transcoded
-            && !n.unescaped().is_ascii()
-            && content.contains(&b'\\')
-        {
-            out.extend_from_slice(b"(str?raw");
-            bytes(out, content);
-            out.push(b')');
-            return;
-        }
         let mut parts = vec![];
         let count = self.str_parts(content, n.unescaped(), kind, &mut parts);
         if count == 1 {
@@ -2718,6 +2770,12 @@ mod tests {
         assert!(equal(b"\"\xe9\n\"", b"\"\xe9\n\""));
         assert!(!equal(b"%w(\xe9\\n)", b"[\"\xe9\\n\"]"));
         assert!(equal(b"%w(\xe9\\n)", b"%w(\xe9\\n)"));
+        assert!(equal(b"%W(\xe9\\n)", b"[\"\xe9\\n\"]"));
+        assert!(equal(b":\xe9", b":\"\\u00e9\""));
+        assert!(equal(b"%i(\xe9)", b"[:\"\\u00e9\"]"));
+        assert!(!equal(b":\xe9", b":\"\\xE9\""));
+        assert!(equal(b"%I(\xe9\\n)", b"[:\"\xe9\\n\"]"));
+        assert!(!equal(b"%i(\xe9\\n)", b"[:\"\xe9\\n\"]"));
     }
 
     #[test]
