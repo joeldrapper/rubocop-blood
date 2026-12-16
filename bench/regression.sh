@@ -13,7 +13,7 @@
 # target/release/rubocop-native, built here unless SKIP_BUILD=1), OUT (diff
 # details, default tmp/regression). Upstream outputs are cached in
 # $CORPUS/upstream-cache, so reruns mostly time the native side. On a 4-core
-# box a warm run takes about an hour.
+# box a run takes one to two hours (most of it upstream when its cache is cold).
 #
 # Exit status 1 if any gating step found a diff. The Ruby 2.7 token test
 # (Parser's lexer) only reports: on 2026-12-16 it differed on 4 of 18,184
