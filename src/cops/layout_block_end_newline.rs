@@ -16,8 +16,9 @@
 //! * the end of the body's expression. For a `do` body with `rescue`/
 //!   `ensure` it follows Parser's `eh_keyword_map`/`rescue_body_map`, where
 //!   the engines differ on a `rescue` without statements: parser_whitequark
-//!   ends it at a `then` keyword, or at a `;` that directly follows the
-//!   header; `Prism::Translation::Parser` ignores `then` and ends it at a
+//!   ends it at a `then` keyword, or at a `;` after the header with only
+//!   blanks and escaped line breaks between;
+//!   `Prism::Translation::Parser` ignores `then` and ends it at a
 //!   `;` after any whitespace (`srange_semicolon`). Other engines go to the
 //!   bridge;
 //! * `last_heredoc_argument`: the last `str` heredoc among a `send`'s
@@ -35,7 +36,7 @@
 //! upstream calls `remove` and `insert_after`). No correction when a
 //! descendant block ending on the same line would take the heredoc path.
 
-use super::util::{begins_its_line, column, is_space, line0, line_end_of};
+use super::util::{begins_its_line, column, is_space, line_end_of, line0};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 
@@ -43,9 +44,9 @@ pub const COP_NAME: &str = "Layout/BlockEndNewline";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BlockEndNewline),
-    notes: "0 diffs incl. edits: spec corpus (g01-g02, 27 offenses) and all 10 corpus variants (15 offenses), plain, -a and -A; other ParserEngine values go to the bridge",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 27 offenses), all 10 corpus variants (54), rubocop spec suite (67; -a/-A on a 506-file mini corpus, 94), edge cases (32 files + 2 binary, 224-231 offenses per config) at TargetRubyVersion 2.7/3.3/3.4 and ParserEngine parser_prism on 3.3 (do/brace/lambda/super/zsuper, &., numblock/itblock, empty and `;` bodies incl. upstream NoMethodError, rescue/else/ensure with then/`;`/line continuations, heredoc arguments incl. nested blocks and comments, CRLF, Latin-1, Shift_JIS, binary); other ParserEngine values go to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -298,7 +299,10 @@ impl Walker<'_, '_> {
 
     /// End of a block body's Parser expression.
     fn body_end(&self, body: &Node<'_>) -> usize {
-        let Some(b) = body.as_begin_node().filter(|b| b.begin_keyword_loc().is_none()) else {
+        let Some(b) = body
+            .as_begin_node()
+            .filter(|b| b.begin_keyword_loc().is_none())
+        else {
             return body.location().end() as usize;
         };
         if let Some(e) = b.ensure_clause() {
@@ -357,9 +361,16 @@ impl Walker<'_, '_> {
             {
                 return t.end() as usize;
             }
+            // The lexer skips blanks and escaped line breaks (`\` before
+            // `\n` or `\r\n`).
             let mut i = header;
-            while i < src.len() && matches!(src[i], b' ' | b'\t' | 0x0b | 0x0c | b'\r') {
-                i += 1;
+            while i < src.len() {
+                match src[i] {
+                    b' ' | b'\t' | 0x0b | 0x0c | b'\r' => i += 1,
+                    b'\\' if src.get(i + 1) == Some(&b'\n') => i += 2,
+                    b'\\' if src[i + 1..].starts_with(b"\r\n") => i += 3,
+                    _ => break,
+                }
             }
             if i < src.len() && src[i] == b';' {
                 return i + 1;
@@ -477,7 +488,11 @@ impl Walker<'_, '_> {
             if b == b'\n' {
                 let bs = if i > 0 && body[i - 1] == b'\r' {
                     // `\` before `\r\n`.
-                    body[..i - 1].iter().rev().take_while(|&&c| c == b'\\').count()
+                    body[..i - 1]
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| c == b'\\')
+                        .count()
                 } else {
                     backslashes
                 };
@@ -550,7 +565,11 @@ fn lstrip(s: &[u8]) -> &[u8] {
 
 /// Ruby's `String#rstrip` (whitespace and NUL).
 fn rstrip(s: &[u8]) -> &[u8] {
-    let n = s.iter().rev().take_while(|&&b| b == 0 || is_space(b)).count();
+    let n = s
+        .iter()
+        .rev()
+        .take_while(|&&b| b == 0 || is_space(b))
+        .count();
     &s[..s.len() - n]
 }
 

@@ -98,6 +98,7 @@ impl super::ConfiguredCop for Cfg {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: false,
+                numblock: true,
             },
             offenses: vec![],
             fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",

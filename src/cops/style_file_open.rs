@@ -69,6 +69,7 @@ impl super::ConfiguredCop for Cfg {
             legacy_static_regexp: false,
             it_blocks: crate::cops::util::parser_it_blocks(file.config),
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         let mut w = Walker {
             eq: &eq,

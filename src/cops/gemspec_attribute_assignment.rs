@@ -184,7 +184,7 @@ pub mod gemspec_help {
             let v = config.target_ruby_version();
             Options {
                 numbered_parameters: v >= 2.7,
-                it_parameter: v >= 3.4,
+                it_parameter: config.it_block(),
                 spaced_signed_numbers: v < 3.3,
             }
         }

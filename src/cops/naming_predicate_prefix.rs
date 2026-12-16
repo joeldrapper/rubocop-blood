@@ -183,7 +183,7 @@ impl super::NativeCop for PredicatePrefix {
         let prism = config.parser_engine() == "parser_prism";
         Ok(Box::new(Cfg {
             numblock: prism || ruby >= 2.7,
-            itblock: prism && ruby >= 3.4,
+            itblock: config.it_block(),
             binary_utf8_escapes: !prism,
             prefixes,
             macros,

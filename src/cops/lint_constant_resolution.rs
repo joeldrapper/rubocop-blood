@@ -33,9 +33,9 @@ const MSG: &str = "Fully qualify this constant to avoid possibly ambiguous resol
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConstantResolution),
-    notes: "zero diffs: spec corpus (Only, Ignore, default) and real-world corpus with --only; non-array Only/Ignore and UseProjectIndex go to the bridge",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite; 12 Only/Ignore variants (empty, single, several, overlapping, non-string and non-ASCII entries) at Ruby 2.7 and 3.4 on edge cases (`::Const`, `A::B`, casgn/masgn/op-asgn, class/module names, superclasses and one-statement bodies, `Class.new`/`Module.new` with block/numblock/itblock, `&.`, shorthand pairs, patterns, heredocs, CRLF, ISO-8859-1, Shift_JIS, binary, non-ASCII constants); enabling via config matches --only; no autocorrect upstream; non-array Only/Ignore and UseProjectIndex go to the bridge",
 };
 
 pub struct ConstantResolution;
@@ -102,7 +102,7 @@ impl super::NativeCop for ConstantResolution {
             only_empty,
             ignore,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             ascii_constants,
         }))
     }

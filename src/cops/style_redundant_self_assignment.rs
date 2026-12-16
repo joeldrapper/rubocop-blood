@@ -32,8 +32,8 @@ use ruby_prism::{CallNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantSelfAssignment";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantSelfAssignment),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, CRLF, Latin-1), receivers spelled differently (`parser_eq`); setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, 9 src+default repos, scratch dirs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, parser_whitequark, CRLF, Latin-1, &., numbered/it blocks, heredocs, anonymous forwarding) and native autocorrect -a/-A on specs and scratch dirs, -a and -A on the full corpus; setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -482,7 +482,7 @@ pub mod parser_eq {
                 Engine::Whitequark(version)
             } else {
                 Engine::Translation {
-                    it_blocks: version >= 3.4,
+                    it_blocks: config.it_block(),
                 }
             }
         }
@@ -553,8 +553,71 @@ pub mod parser_eq {
             fwd: o.forwarding,
             pattern: false,
             destructure: false,
+            utf8_tags: false,
         }
         .node(node)
+    }
+
+    /// [`lower`], with each non-ASCII `str`/`sym` value of a literal that
+    /// Prism forces to UTF-8 (it has a `\u` escape) tagged by an extra
+    /// [`UTF8_TAG`] child. The Parser gem gives such a value the UTF-8
+    /// encoding in a binary source, where the same bytes made otherwise are
+    /// ASCII-8BIT, so the two are not `eql?`. A literal's parts all take the
+    /// literal's flag; an interpolated heredoc is tagged as a whole when one
+    /// of its string parts is forced.
+    pub fn lower_utf8_tagged(o: &Options<'_>, node: &Node<'_>) -> Val {
+        Lower {
+            o: *o,
+            fwd: o.forwarding,
+            pattern: false,
+            destructure: false,
+            utf8_tags: true,
+        }
+        .node(node)
+    }
+
+    /// The child [`lower_utf8_tagged`] adds to a UTF-8 `str`/`sym`.
+    pub const UTF8_TAG: &[u8] = b"<utf-8>";
+
+    /// Whether `node` is a non-ASCII string, xstring or symbol literal that
+    /// Prism forces to UTF-8.
+    fn forced_utf8(node: &Node<'_>) -> bool {
+        if let Some(s) = node.as_string_node() {
+            s.is_forced_utf8_encoding() && !s.unescaped().is_ascii()
+        } else if let Some(s) = node.as_x_string_node() {
+            s.is_forced_utf8_encoding() && !s.unescaped().is_ascii()
+        } else if let Some(s) = node.as_symbol_node() {
+            s.is_forced_utf8_encoding() && !s.unescaped().is_ascii()
+        } else {
+            false
+        }
+    }
+
+    /// Tags `v` (a `str`/`sym`) or its direct `str` children with
+    /// [`UTF8_TAG`] where their value is non-ASCII.
+    fn tag_utf8(v: Val) -> Val {
+        fn leaf(p: &mut PNode) {
+            let non_ascii = match p.children.first() {
+                Some(Val::Str(b) | Val::Sym(b)) => !b.is_ascii(),
+                _ => false,
+            };
+            if matches!(p.ty, "str" | "sym") && non_ascii {
+                p.children.push(Val::Sym(UTF8_TAG.to_vec()));
+            }
+        }
+        let Val::Node(mut p) = v else {
+            return v;
+        };
+        if matches!(p.ty, "str" | "sym") {
+            leaf(&mut p);
+        } else {
+            for c in &mut p.children {
+                if let Val::Node(cp) = c {
+                    leaf(cp);
+                }
+            }
+        }
+        Val::Node(p)
     }
 
     /// A Ruby integer.
@@ -1118,6 +1181,8 @@ pub mod parser_eq {
         fwd: u8,
         pattern: bool,
         destructure: bool,
+        /// See [`lower_utf8_tagged`].
+        utf8_tags: bool,
     }
 
     /// A part of a heredoc: a string (unescaped, content) or another node.
@@ -1259,7 +1324,12 @@ pub mod parser_eq {
                 if let Some(s) = part.as_string_node() {
                     let content = s.content_loc().as_slice();
                     if s.opening_loc().is_none() && content.contains(&b'\n') {
-                        out.extend(self.line_continuations(s.unescaped(), content, opening));
+                        let parts = self.line_continuations(s.unescaped(), content, opening);
+                        if self.utf8_tags && forced_utf8(&part) {
+                            out.extend(parts.into_iter().map(tag_utf8));
+                        } else {
+                            out.extend(parts);
+                        }
                         continue;
                     }
                 }
@@ -1791,6 +1861,15 @@ pub mod parser_eq {
         }
 
         fn node(&self, node: &Node<'_>) -> Val {
+            let v = self.node_untagged(node);
+            if self.utf8_tags && forced_utf8(node) {
+                tag_utf8(v)
+            } else {
+                v
+            }
+        }
+
+        fn node_untagged(&self, node: &Node<'_>) -> Val {
             macro_rules! cast {
                 ($f:ident) => {
                     node.$f().unwrap()
@@ -2794,6 +2873,7 @@ pub mod parser_eq {
         }
 
         fn heredoc_parts(&self, opening: &[u8], parts: NodeList<'_>, xstr: bool) -> Val {
+            let forced = self.utf8_tags && parts.iter().any(|p| forced_utf8(&p));
             let prefix = parts
                 .first()
                 .map(|p| self.line_prefix(p.location().start() as usize));
@@ -2804,7 +2884,8 @@ pub mod parser_eq {
                     None => HPart::Node(p),
                 })
                 .collect();
-            self.heredoc(opening, prefix, parts, xstr)
+            let v = self.heredoc(opening, prefix, parts, xstr);
+            if forced { tag_utf8(v) } else { v }
         }
     }
 }

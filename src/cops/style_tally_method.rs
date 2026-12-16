@@ -77,7 +77,7 @@ impl super::NativeCop for TallyMethod {
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

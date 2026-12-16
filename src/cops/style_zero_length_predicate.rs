@@ -33,6 +33,7 @@
 //!   made with `&.` (`x.length&.==(0)`) is corrected to `!x.empty?`
 //!   (upstream bug, reproduced).
 
+use super::util::parser_args;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 
@@ -107,21 +108,6 @@ impl<'pr> Visit<'pr> for Finder<'_, '_> {
     }
 }
 
-/// Parser's arguments of a call: Prism's arguments plus a block-pass.
-fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
-    let mut args: Vec<Node<'pr>> = call
-        .arguments()
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    if let Some(b) = call
-        .block()
-        .filter(|b| b.as_block_argument_node().is_some())
-    {
-        args.push(b);
-    }
-    args
-}
-
 /// A Parser `send`/`csend` node: a call without a literal block (with one,
 /// the node in its place is the `block`).
 fn parser_call<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
@@ -135,7 +121,7 @@ fn length_call<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
     parser_call(node).filter(|c| {
         matches!(c.name().as_slice(), b"length" | b"size")
             && c.receiver().is_some()
-            && parser_args(c).is_empty()
+            && parser_args(c.arguments(), c.block()).is_empty()
     })
 }
 
@@ -181,7 +167,7 @@ impl Finder<'_, '_> {
     }
 
     fn check(&mut self, parent: &CallNode<'_>) {
-        let args = parser_args(parent);
+        let args = parser_args(parent.arguments(), parent.block());
         let recv = parent.receiver();
         let method = parent.name();
         let method = method.as_slice();
@@ -314,7 +300,12 @@ fn non_polymorphic_collection(parent: &CallNode<'_>) -> bool {
         return false;
     };
     match inner.name().as_slice() {
-        b"stat" if is_global_const(&cst, &[b"File"]) && parser_args(&inner).len() == 1 => true,
+        b"stat"
+            if is_global_const(&cst, &[b"File"])
+                && parser_args(inner.arguments(), inner.block()).len() == 1 =>
+        {
+            true
+        }
         b"new" | b"open" if is_global_const(&cst, &[b"File", b"Tempfile", b"StringIO"]) => true,
         b"new" => cst.as_constant_path_node().is_some_and(|p| {
             p.name().is_some_and(|n| n.as_slice() == b"Stat")

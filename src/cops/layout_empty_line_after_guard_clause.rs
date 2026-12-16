@@ -50,9 +50,9 @@ const MSG: &str = "Add empty line after guard clause.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyLineAfterGuardClause),
-    notes: "0 diffs incl. edits: spec corpus (g01-g02, 21 offenses) and all 10 corpus variants (3274 offenses); -a/-A native autocorrect 0 diffs; cargo test and clippy clean",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 21 offenses), 10 corpus variants (6616 offenses), rubocop spec suite (219; -a/-A mini corpus 240), --preview disabling it; edge cases at TargetRubyVersion 2.7 and 3.4 (heredoc guards in args/receivers/blocks/parens/conditions, and/or guards, directive and simplecov comments, ternaries, numblock/itblock, &., __END__, CRLF, ISO-8859-1, Shift_JIS, binary, NoMethodError on a branchless nested if); no options",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

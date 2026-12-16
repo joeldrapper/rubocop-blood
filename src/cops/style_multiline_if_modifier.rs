@@ -159,7 +159,7 @@ impl Walker<'_> {
         let mut edits = vec![];
         let mut heredoc_after = |part: &Node<'_>| -> Option<String> {
             let edit = self.heredoc_after(part, node)?;
-            let text = chomp(&self.src.text(edit.begin, edit.end)).to_string();
+            let text = chomp(&self.src.exact_text(edit.begin, edit.end)).to_string();
             edits.push(edit);
             Some(text)
         };
@@ -170,7 +170,7 @@ impl Walker<'_> {
         let offset = " ".repeat(col);
         let (pb, pe) = range(&predicate.location());
         let lines = [
-            Some(format!("{keyword} {}", self.src.text(pb, pe))),
+            Some(format!("{keyword} {}", self.src.exact_text(pb, pe))),
             condition_heredoc,
             Some(self.indented_body(body, col)),
             body_heredoc,
@@ -180,7 +180,7 @@ impl Walker<'_> {
         edits.push(Edit {
             begin: node.0,
             end: node.1,
-            replacement: replacement.into_bytes(),
+            replacement: self.src.text_bytes(&replacement),
             replacement_json: None,
         });
         edits.sort_by_key(|e| e.begin);
@@ -209,7 +209,7 @@ impl Walker<'_> {
 
     fn indented_body(&self, body: &Node<'_>, col: usize) -> String {
         let (bb, be) = range(&body.location());
-        let body_source = format!("{}{}", " ".repeat(col), self.src.text(bb, be));
+        let body_source = format!("{}{}", " ".repeat(col), self.src.exact_text(bb, be));
         let indentation = " ".repeat(col + self.width);
         let verbatim = self.verbatim_lines_in(body);
         let first_line = line0(self.src, bb);

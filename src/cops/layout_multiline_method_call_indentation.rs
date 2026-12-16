@@ -15,11 +15,14 @@ use super::mixins::multiline_expression_indentation::{
     self as mei, ArgKind, Expr, Id, K, OPERATOR_METHODS, Rg, begins_line, is_any_block, is_call,
     join, within,
 };
+use super::util::alignment_corrector::{self, Indentation, StringRanges};
+use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::{LineIndex, Quote};
 use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node, Visit,
+    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, ParseResult,
+    Visit,
 };
 
 pub const COP_NAME: &str = "Layout/MultilineMethodCallIndentation";
@@ -53,7 +56,7 @@ pub struct Settings {
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&MultilineMethodCallIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles) and all 10 corpus variants (4,310 offenses)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles, Ruby 2.7 and 3.4) and all 10 corpus variants (4,310 offenses); native -a/-A: 0 diffs on all 10 variants and the spec corpus (2.7, 3.4)",
 };
 
 pub struct MultilineMethodCallIndentation;
@@ -61,6 +64,10 @@ pub struct MultilineMethodCallIndentation;
 impl super::NativeCop for MultilineMethodCallIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -98,7 +105,7 @@ impl super::NativeCop for MultilineMethodCallIndentation {
             base_width,
             tabs,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }
@@ -108,7 +115,7 @@ impl super::ConfiguredCop for Settings {
         check(
             &file.source.raw,
             file.source.line_index(),
-            &file.parse.node(),
+            file.parse,
             self,
             file.source.encoding().is_binary(),
         )
@@ -168,7 +175,6 @@ struct Cop<'a, 'pr> {
     /// The tree and the mixin's methods.
     x: Expr<'a, 'pr>,
     cfg: &'a Settings,
-    strings: &'a [Rg],
     /// `@base`
     base: Option<Rg>,
     /// `@column_delta`
@@ -660,74 +666,67 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 
     // -- autocorrect
 
-    fn autocorrect(&self, node: Id, rhs: Rg) -> Vec<Edit> {
-        let mut edits = vec![];
-        if self.cfg.tabs {
-            return edits;
+    /// `autocorrect(corrector, range)`: every `AlignmentCorrector.correct`
+    /// call it makes is on a source range, in upstream's order (the
+    /// selector's line, then the block's lines).
+    fn correction_ranges(&self, node: Id, rhs: Rg) -> Vec<Rg> {
+        let Some(bn) = self.block_node(node) else {
+            return vec![rhs];
+        };
+        // `correct_selector_only`: the whole line of `range.first_line`.
+        let selector_line = self.line(rhs.0);
+        let mut ranges = vec![self.line_range(selector_line)];
+        // `correct_block`: `block_lines(block_node) - [selector_line]`.
+        let mut lines: Vec<usize> = match self.t[bn].body {
+            Some(b) => (self.line(b.0)..=self.line(b.1)).collect(),
+            None => vec![],
+        };
+        let end_line = self.line(self.t[bn].bclose.0);
+        if !lines.contains(&end_line) {
+            lines.push(end_line);
         }
-        let delta = self.column_delta;
-        match self.block_node(node) {
-            Some(bn) => {
-                let selector_line = self.line(rhs.0);
-                self.correct_range(self.line_range(selector_line), delta, &mut edits);
-                let mut lines: Vec<usize> = match self.t[bn].body {
-                    Some(b) => (self.line(b.0)..=self.line(b.1)).collect(),
-                    None => vec![],
-                };
-                let end_line = self.line(self.t[bn].bclose.0);
-                if !lines.contains(&end_line) {
-                    lines.push(end_line);
-                }
-                for l in lines {
-                    if l != selector_line {
-                        self.correct_range(self.line_range(l), delta, &mut edits);
-                    }
-                }
-            }
-            None => self.correct_range(rhs, delta, &mut edits),
-        }
-        edits.sort_by_key(|e| (e.begin, e.end));
-        edits
+        ranges.extend(
+            lines
+                .into_iter()
+                .filter(|&l| l != selector_line)
+                .map(|l| self.line_range(l)),
+        );
+        // `"".each_line` yields nothing: an empty range is no correction.
+        ranges.retain(|r| r.0 < r.1);
+        ranges
     }
 
-    /// `AlignmentCorrector.correct` for a range on one line.
-    fn correct_range(&self, expr: Rg, delta: i64, edits: &mut Vec<Edit>) {
-        if expr.0 >= expr.1 {
-            return; // `"".each_line` yields nothing
-        }
-        let lb = expr.0;
-        let abs = delta.unsigned_abs() as usize;
-        let range = if delta > 0 {
-            (lb, lb)
-        } else if self.src.get(lb) == Some(&b' ') {
-            (lb, (lb + abs).min(self.src.len()))
-        } else {
-            (lb.saturating_sub(abs), lb)
+    /// The flattened edits (`Offense#corrections`) and upstream's
+    /// corrector calls for `autocorrect(corrector, range)`.
+    fn autocorrect(
+        &self,
+        node: Id,
+        rhs: Rg,
+        strings: &StringRanges,
+    ) -> (Vec<Edit>, Option<Corrector>) {
+        let ranges = self.correction_ranges(node, rhs);
+        let delta = self.column_delta;
+        let ind = Indentation {
+            using_tabs: self.cfg.tabs,
+            width: self.cfg.base_width,
         };
-        if self.strings.iter().any(|&t| within(range, t)) {
-            return;
+        let src = self.src;
+        let mut edits: Vec<Edit> = ranges
+            .iter()
+            .flat_map(|&(b, e)| {
+                alignment_corrector::correct_range(src, strings, b, e, delta, false, ind)
+            })
+            .collect();
+        edits.sort_by_key(|e| (e.begin, e.end));
+        if edits.is_empty() {
+            return (edits, None);
         }
-        if delta > 0 {
-            if self.src.get(lb) != Some(&b'\n') {
-                edits.push(Edit {
-                    begin: lb,
-                    end: lb,
-                    replacement: vec![b' '; abs],
-                    replacement_json: None,
-                });
-            }
-        } else if range.0 < range.1
-            && self.src[range.0..range.1]
-                .iter()
-                .all(|&b| b == b' ' || b == b'\t')
-        {
-            edits.push(Edit {
-                begin: range.0,
-                end: range.1,
-                replacement: vec![],
-                replacement_json: None,
-            });
-        }
+        let corrector = alignment_corrector::corrector(src, |c| {
+            ranges.iter().try_for_each(|&(b, e)| {
+                alignment_corrector::correct_range_into(c, src, strings, b, e, delta, false, ind)
+            })
+        });
+        (edits, corrector)
     }
 }
 
@@ -735,16 +734,17 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 pub fn check(
     src: &[u8],
     idx: &LineIndex,
-    root: &Node<'_>,
+    parse: &ParseResult<'_>,
     cfg: &Settings,
     binary: bool,
 ) -> Vec<Offense> {
+    let root = parse.node();
     let mut pre = Precheck { src, found: false };
-    pre.visit(root);
+    pre.visit(&root);
     if !pre.found {
         return vec![];
     }
-    let tree = mei::build(src, root, cfg.numblock, cfg.itblock);
+    let tree = mei::build(src, &root, cfg.numblock, cfg.itblock);
     let mut cop = Cop {
         x: Expr {
             t: &tree.nodes,
@@ -754,12 +754,12 @@ pub fn check(
             base_width: cfg.base_width,
         },
         cfg,
-        strings: &tree.strings,
         base: None,
         column_delta: 0,
         hash_pair_base_column: None,
         binary,
     };
+    let mut strings: Option<StringRanges> = None;
     let mut offenses = vec![];
     for n in 0..cop.t.len() {
         let node = &cop.t[n];
@@ -777,7 +777,8 @@ pub fn check(
             continue;
         };
         let (message, message_state) = cop.message(n, lhs, rhs);
-        let edits = cop.autocorrect(n, range);
+        let strings = strings.get_or_insert_with(|| StringRanges::new(src, parse));
+        let (edits, corrector) = cop.autocorrect(n, range, strings);
         offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -787,6 +788,7 @@ pub fn check(
             end: range.1,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
@@ -811,16 +813,10 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, usize, usize, Vec<Edit>)> {
         let idx = LineIndex::new(src.as_bytes());
         let result = ruby_prism::parse(src.as_bytes());
-        check(
-            src.as_bytes(),
-            &idx,
-            &result.node(),
-            &settings(style),
-            false,
-        )
-        .into_iter()
-        .map(|o| (o.message, o.begin, o.end, o.edits))
-        .collect()
+        check(src.as_bytes(), &idx, &result, &settings(style), false)
+            .into_iter()
+            .map(|o| (o.message, o.begin, o.end, o.edits))
+            .collect()
     }
 
     #[test]
@@ -844,6 +840,37 @@ mod tests {
             "Use 2 (not 6) spaces for indenting an expression in an assignment spanning multiple lines."
         );
         assert!(run("x = a\n  .b\n", Style::Indented).is_empty());
+    }
+
+    #[test]
+    fn corrects_through_alignment_corrector() {
+        let src = "a.b\n    .c do\n      x\n    end\n";
+        let idx = LineIndex::new(src.as_bytes());
+        let result = ruby_prism::parse(src.as_bytes());
+        let offs = check(
+            src.as_bytes(),
+            &idx,
+            &result,
+            &settings(Style::Aligned),
+            false,
+        );
+        assert_eq!(offs.len(), 1);
+        let c = offs[0].corrector.as_ref().unwrap();
+        // `correct_selector_only` and `correct_block` remove from each line.
+        assert_eq!(c.rewrite(src.as_bytes()), b"a.b\n .c do\n   x\n end\n");
+        assert_eq!(offs[0].edits.len(), 3);
+        // A positive shift inserts with `insert_before` on the empty range.
+        let result = ruby_prism::parse(b"a.b\n.c\n");
+        let idx = LineIndex::new(b"a.b\n.c\n");
+        let o = check(
+            b"a.b\n.c\n",
+            &idx,
+            &result,
+            &settings(Style::Aligned),
+            false,
+        );
+        let n = &o[0].corrector.as_ref().unwrap().nodes()[0];
+        assert_eq!((n.begin, n.end, &n.insert_before[..]), (4, 4, &b" "[..]));
     }
 
     #[test]
