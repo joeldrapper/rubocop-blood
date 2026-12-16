@@ -61,8 +61,7 @@ impl super::NativeCop for EachForSimpleLoop {
         let whitequark = config.parser_engine() == "parser_whitequark";
         Ok(Box::new(Configured {
             ruby27: v >= 2.7,
-            // Parser's Ruby34 grammar has no `itblock`: `it` stays a send.
-            ruby34: v >= 3.4 && !whitequark,
+            ruby34: config.it_block(),
             whitequark,
         }))
     }

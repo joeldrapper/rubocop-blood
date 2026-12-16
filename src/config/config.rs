@@ -803,6 +803,20 @@ impl Config {
         }
     }
 
+    /// Whether upstream's AST has Ruby 3.4's `itblock` and `it` lvar: target
+    /// Ruby 3.4 or later under a Prism engine. Parser's `Ruby34` grammar
+    /// (`parser_whitequark`) has neither: there `x.each { it }` is a plain
+    /// `block` with empty args and `it` is `(send nil :it)`, as before 3.4.
+    /// Cheap enough to call per file: at 3.4+ `default` is a Prism engine,
+    /// so only an explicit `parser_whitequark` turns it off.
+    pub fn it_block(&self) -> bool {
+        self.target_ruby_version() >= 3.4
+            && !matches!(
+                self.all_cops("ParserEngine"),
+                Some(Value::Str(s) | Value::Sym(s)) if s == "parser_whitequark"
+            )
+    }
+
     /// `Config#bundler_lock_file_path`.
     pub fn bundler_lock_file_path(&self) -> Option<String> {
         bundler_lock_file_path(
@@ -1051,5 +1065,49 @@ mod tests {
         assert_eq!(string_to_f("3.3.6"), 3.3);
         assert_eq!(string_to_f("abc"), 0.0);
         assert_eq!(string_to_f(" 2"), 2.0);
+    }
+
+    /// `it_block`: Ruby 3.4+ under a Prism engine; never under
+    /// `parser_whitequark`, whose `Ruby34` grammar has no `itblock`.
+    #[test]
+    fn it_block() {
+        let cases = [
+            ("", false),
+            ("  TargetRubyVersion: 3.3\n", false),
+            ("  TargetRubyVersion: 3.4\n", true),
+            ("  TargetRubyVersion: 4.0\n", true),
+            (
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n",
+                true,
+            ),
+            ("  TargetRubyVersion: 3.4\n  ParserEngine: prism\n", true),
+            (
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+                false,
+            ),
+            (
+                "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n",
+                false,
+            ),
+        ];
+        for (i, (all_cops, expected)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-it-block-{}-{i}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".rubocop.yml"),
+                format!("AllCops:\n  SuggestExtensions: false\n{all_cops}"),
+            )
+            .unwrap();
+            let mut opts = super::super::ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = super::super::ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            assert_eq!(config.it_block(), expected, "{all_cops:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

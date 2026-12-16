@@ -37,6 +37,7 @@
 //!   a non-constant namespace gives `::Name` (`"#{nil}::Name"`), anything
 //!   else `nil` (which only a `~` entry in `AllowedCompactTypes` matches).
 
+use super::util::parser_args;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
@@ -231,20 +232,6 @@ fn as_send<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
     Some(call)
 }
 
-/// Parser's `node.arguments`: the arguments plus a `&blk`.
-fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
-    let mut args: Vec<Node<'pr>> = call
-        .arguments()
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    if let Some(b) = call.block()
-        && b.as_block_argument_node().is_some()
-    {
-        args.push(b);
-    }
-    args
-}
-
 /// `use_new_method?`: `(send !nil? :new ...)`.
 fn use_new_method<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
     let call = as_send(node)?;
@@ -389,7 +376,7 @@ impl Walker<'_, '_> {
     /// raise was ignored (`ignore_node`).
     fn check(&mut self, call: &CallNode<'_>, parent: Option<usize>) -> bool {
         let method = String::from_utf8_lossy(call.name().as_slice()).into_owned();
-        let args = parser_args(call);
+        let args = parser_args(call.arguments(), call.block());
         let (begin, end) = super::util::send_range(call);
         if self.cfg.compact {
             if args.len() <= 1 {
@@ -397,9 +384,11 @@ impl Walker<'_, '_> {
             }
             let exception = &args[0];
             if let Some(c) = as_send(exception)
-                && parser_args(&c).first().is_some_and(|a| {
-                    a.as_hash_node().is_some() || a.as_keyword_hash_node().is_some()
-                })
+                && parser_args(c.arguments(), c.block())
+                    .first()
+                    .is_some_and(|a| {
+                        a.as_hash_node().is_some() || a.as_keyword_hash_node().is_some()
+                    })
             {
                 return false;
             }
@@ -419,7 +408,7 @@ impl Walker<'_, '_> {
             let Some(new_call) = use_new_method(&args[0]) else {
                 return false;
             };
-            let new_args = parser_args(&new_call);
+            let new_args = parser_args(new_call.arguments(), new_call.block());
             if acceptable_exploded_args(&new_args) {
                 return false;
             }

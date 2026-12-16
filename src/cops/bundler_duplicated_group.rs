@@ -102,7 +102,7 @@ impl super::NativeCop for DuplicatedGroup {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             embedded_back_ref_gvar: ruby < 3.3,
         }))
     }
@@ -503,6 +503,7 @@ impl Walker<'_, '_> {
             legacy_static_regexp: false,
             it_blocks: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         if let Some(v) = part.as_embedded_variable_node() {
             let var = v.variable();

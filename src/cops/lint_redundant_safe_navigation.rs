@@ -44,15 +44,17 @@
 //!   `defs`, `class`, `module`, `sclass` the scope nodes.
 //! * Other nodes keep their Prism children in Prism's (source) order;
 //!   ArgumentsNode is spliced into its parent.
-//! * Node equality (`==`) is `util::parser_sexp`; a ruby < 3.4 `it` (Prism's
-//!   ItLocalVariableReadNode) compares as `(send nil :it)`. `binding_name`
+//! * Node equality (`==`) is `util::ParserEq`; without itblocks
+//!   (`Config::it_block`: below ruby 3.4 or under parser_whitequark) an `it`
+//!   block is a plain block and its `it` (Prism's ItLocalVariableReadNode) a
+//!   `(send nil :it)` (`it_blocks` off). `binding_name`
 //!   is a local variable, `it` (either parse) or a bare `it` call.
 //! * `NIL_METHODS` is `nil.methods` when the cop's file loads (Ruby 3.3.6,
 //!   with the json and psych RuboCop loads); plugins load later and do not
 //!   change it.
 
 use super::mixins::allowed_methods::AllowedMethods;
-use super::util::{offense, parser_sexp, signed_numeric};
+use super::util::{ParserEq, offense, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -145,7 +147,7 @@ impl super::NativeCop for RedundantSafeNavigation {
             allowed,
             infer,
             additional_nil_methods,
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
             prism_engine: config.parser_engine() == "parser_prism",
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
@@ -561,14 +563,17 @@ impl Tree<'_, '_> {
         self.sexps[i].get_or_init(|| {
             let n = &self.nodes[i];
             match &n.node {
-                Some(node) if node.as_statements_node().is_none() => {
-                    let s = parser_sexp(self.src, node);
-                    if self.ruby34 {
-                        s
-                    } else {
-                        replace_all(&s, b"(? 2:it)", b"(send nil 2:it)")
-                    }
+                Some(node) if node.as_statements_node().is_none() => ParserEq {
+                    src: self.src,
+                    file_path: None,
+                    fold_signed_numeric: false,
+                    legacy_static_regexp: false,
+                    it_blocks: self.ruby34,
+                    stale_heredoc_hash: false,
+                    transcoded: false,
+                    numblock: true,
                 }
+                .sexp(node),
                 Some(_) => {
                     let mut s = b"(begin".to_vec();
                     for &k in &n.kids {
@@ -619,21 +624,6 @@ impl Tree<'_, '_> {
             _ => false,
         }
     }
-}
-
-fn replace_all(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i..].starts_with(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else {
-            out.push(s[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------

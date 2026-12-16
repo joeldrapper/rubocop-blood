@@ -75,7 +75,7 @@ impl super::NativeCop for RedundantTypeConversion {
         let v = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: v >= 2.7,
-            itblock: v >= 3.4,
+            itblock: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

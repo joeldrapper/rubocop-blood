@@ -84,7 +84,7 @@ impl super::NativeCop for EmptyLinesAroundAttributeAccessor {
             allow_alias_syntax: cop_config.get("AllowAliasSyntax").is_none_or(Value::truthy),
             allowed: AllowedMethods::from_config(cop_config)?,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

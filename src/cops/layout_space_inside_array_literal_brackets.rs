@@ -23,6 +23,19 @@
 //! correction and later ones none (`ignore_node`), so they are
 //! uncorrectable; a bracket-less array pattern (`in a, [ b ]`) is checked
 //! with the first `[` and last `]` among its tokens.
+//!
+//! `end_has_own_line?` reads `processed_source.lines[line][0..col]`, and
+//! `lines` stops at the first `__END__` line at or after the last token's
+//! line. The last token is in Parser's order, where a heredoc's body comes
+//! before the rest of its opening line, so a heredoc opened on the last line
+//! of code whose body holds a line `__END__` cuts `lines` there. An array in
+//! an interpolation further down the body whose `]` is past the cut and not
+//! at column 0 then raises `NoMethodError` (`nil[]`): for a multiline array
+//! (`end_ok`), and in the `compact` style for any array
+//! (`closing_bracket_kept_apart?`, also called by the corrector block, which
+//! raises out of `add_offense` so that offense is lost). The cop reproduces
+//! the error ([`super::FileContext::cop_error`]) at the callback's node,
+//! keeping the offenses added before it.
 
 use super::FileContext;
 use super::mixins::surrounding_space::{self as ss, NO_SPACE_COMMAND, Side, SurroundingSpace};
@@ -31,6 +44,7 @@ use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use crate::tokens::{Token, Tokens};
 use ruby_prism::{ArrayNode, ArrayPatternNode, FindPatternNode, HashPatternNode, Visit};
+use std::cell::Cell;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -38,7 +52,8 @@ pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     notes: "Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.rs`). \
             Native autocorrect: difftest `-a`/`-A` clean on the spec suites and the full corpus \
-            (rubocop-md Markdown files in rails src included).",
+            (rubocop-md Markdown files in rails src included). Reproduces upstream's \
+            `end_has_own_line?` NoMethodError on arrays after a heredoc `__END__` line.",
     ..super::Cop::BRIDGE
 };
 
@@ -106,6 +121,8 @@ impl super::ConfiguredCop for Cfg {
             file,
             cfg: self,
             tokens: file.tokens(),
+            lines_len: lines_len(file),
+            raised: Cell::new(false),
         };
         let mut v = Checker {
             ctx: &ctx,
@@ -116,6 +133,27 @@ impl super::ConfiguredCop for Cfg {
         v.ss.offenses
     }
 }
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line. (The
+/// helper of `Layout/IndentationConsistency`.)
+fn lines_len(file: &FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
+}
+
+/// `end_has_own_line?` read a line past `processed_source.lines` and raised.
+struct Raised;
 
 /// The node upstream's callback works on (after `find_node_with_brackets`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +176,11 @@ struct Ctx<'a, 'c> {
     file: &'a FileContext<'c>,
     cfg: &'a Cfg,
     tokens: &'a Tokens<'c>,
+    /// `processed_source.lines.size` (see [`lines_len`]).
+    lines_len: usize,
+    /// Set when `end_has_own_line?` raised in the current callback (also
+    /// from inside a corrector block, whose error is a [`CorrectorError`]).
+    raised: Cell<bool>,
 }
 
 /// `array_brackets(node)`: the node's tokens and the indices of its first
@@ -216,24 +259,48 @@ impl<'a, 'c> Ctx<'a, 'c> {
     }
 
     /// `end_has_own_line?(token)`: only whitespace precedes it on its line.
-    fn end_has_own_line(&self, token: &Token) -> bool {
-        super::util::begins_its_line(self.file.source, token.begin)
+    /// A token at column 0 is `true` without reading `lines`; otherwise a
+    /// line past `processed_source.lines` raises.
+    fn end_has_own_line(&self, token: &Token) -> Result<bool, Raised> {
+        let src = self.file.source;
+        if super::util::column(src, token.begin) == 0 {
+            return Ok(true);
+        }
+        if self.line(token.begin) >= self.lines_len {
+            return Err(Raised);
+        }
+        Ok(super::util::begins_its_line(src, token.begin))
+    }
+
+    /// Records that the callback raised; the error to return from a
+    /// corrector block (or `check`), which ends the callback.
+    fn raise(&self) -> CorrectorError {
+        self.raised.set(true);
+        CorrectorError::OutOfBounds
     }
 
     /// `closing_bracket_kept_apart?(node, tokens, left, right)`.
-    fn closing_bracket_kept_apart(&self, node: &NodeInfo, b: &Brackets<'_>) -> bool {
-        if !self.end_has_own_line(b.right()) {
-            return false;
+    fn closing_bracket_kept_apart(
+        &self,
+        node: &NodeInfo,
+        b: &Brackets<'_>,
+    ) -> Result<bool, CorrectorError> {
+        if !self
+            .end_has_own_line(b.right())
+            .map_err(|Raised| self.raise())?
+        {
+            return Ok(false);
         }
         if node.array && self.cfg.closing_on_new_line {
-            return true;
+            return Ok(true);
         }
         if b.multi_dimensional(true) {
-            return false;
+            return Ok(false);
         }
         // `!same_line?(left, node.children.first)`.
-        node.first_child
-            .is_none_or(|c| self.line(c) != self.line(b.left().begin))
+        Ok(node
+            .first_child
+            .is_none_or(|c| self.line(c) != self.line(b.left().begin)))
     }
 
     /// `autocorrect(corrector, node)`.
@@ -279,7 +346,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
         } else if !ss::space_after(src, left) {
             corrector.insert_after(left.begin, left.end, " ")?;
         }
-        if self.closing_bracket_kept_apart(node, b) {
+        if self.closing_bracket_kept_apart(node, b)? {
             return Ok(());
         }
         if b.multi_dimensional(false) {
@@ -300,14 +367,25 @@ struct Checker<'x, 'a, 'c> {
 }
 
 impl Checker<'_, '_, '_> {
-    /// `on_array`/`on_array_pattern`, with `node` the array itself; the
-    /// `square_brackets?` check is the caller's.
-    fn on_array(&mut self, own: NodeInfo) {
+    /// `on_array`/`on_array_pattern`, with `node` the array itself and
+    /// `at` where Parser's callback node begins; the `square_brackets?`
+    /// check is the caller's.
+    fn on_array(&mut self, own: NodeInfo, at: usize) {
         // `find_node_with_brackets`.
         let node = self.const_patterns.last().copied().unwrap_or(own);
         // A clobbering correction raises out of `add_offense` upstream and
         // ends the callback; none of this cop's corrections can clobber.
         let _ = self.check(node);
+        if self.ctx.raised.replace(false) {
+            let src = self.ctx.file.source;
+            self.ctx.file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(self.ctx.line(at) as u64 + 1),
+                column: Some(super::util::column(src, at) as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `[]' for nil".into(),
+            });
+        }
     }
 
     fn check(&mut self, node: NodeInfo) -> Result<(), CorrectorError> {
@@ -333,7 +411,7 @@ impl Checker<'_, '_, '_> {
         let end_ok = if ctx.line(node.begin) == ctx.line(node.end) {
             false
         } else {
-            ctx.end_has_own_line(right)
+            ctx.end_has_own_line(right).map_err(|Raised| ctx.raise())?
         };
         match ctx.cfg.style {
             Style::NoSpace => {
@@ -390,7 +468,7 @@ impl Checker<'_, '_, '_> {
             self.ss
                 .space_offenses(key, Some(left), None, MSG, start_ok, true, autocorrect)?;
         }
-        if self.ctx.closing_bracket_kept_apart(node, b) {
+        if self.ctx.closing_bracket_kept_apart(node, b)? {
             return Ok(());
         }
         if b.multi_dimensional(false) {
@@ -430,11 +508,11 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
         // `square_brackets?`.
         if node.opening_loc().is_some_and(|o| o.as_slice() == b"[") {
             let first = node.elements().iter().next();
-            self.on_array(info(
-                &node.location(),
-                true,
-                first.map(|e| e.location().start() as usize),
-            ));
+            let loc = node.location();
+            self.on_array(
+                info(&loc, true, first.map(|e| e.location().start() as usize)),
+                loc.start() as usize,
+            );
         }
         ruby_prism::visit_array_node(self, node);
     }
@@ -444,28 +522,30 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
         // `array_pattern_with_tail` when the rest is implicit.
         let rest = node.rest().filter(|r| r.as_implicit_rest_node().is_none());
         let checked = node.rest().is_none() || rest.is_some();
+        let first = node
+            .requireds()
+            .iter()
+            .next()
+            .or(rest)
+            .or_else(|| node.posts().iter().next());
         if let Some(constant) = node.constant() {
             let cp = const_pattern(&loc, &constant);
             self.const_patterns.push(cp);
+            // Parser's `array_pattern` inside `Foo[...]` spans the elements
+            // (`Foo[]`, which has none, never raises).
             if checked {
-                self.on_array(cp);
+                let at = first.map_or(cp.begin, |e| e.location().start() as usize);
+                self.on_array(cp, at);
             }
             ruby_prism::visit_array_pattern_node(self, node);
             self.const_patterns.pop();
             return;
         }
         if checked {
-            let first = node
-                .requireds()
-                .iter()
-                .next()
-                .or(rest)
-                .or_else(|| node.posts().iter().next());
-            self.on_array(info(
-                &loc,
-                false,
-                first.map(|e| e.location().start() as usize),
-            ));
+            self.on_array(
+                info(&loc, false, first.map(|e| e.location().start() as usize)),
+                loc.start() as usize,
+            );
         }
         ruby_prism::visit_array_pattern_node(self, node);
     }
@@ -490,3 +570,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
         self.const_patterns.pop();
     }
 }
+
+#[cfg(test)]
+mod tests;

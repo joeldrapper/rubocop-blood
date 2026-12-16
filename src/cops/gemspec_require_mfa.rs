@@ -59,7 +59,7 @@
 use super::bundler_gem_comment::gem_declaration::{is_parser_str, utf8_bytes};
 use super::gemspec_attribute_assignment::gemspec_help::{self, gem_specifications};
 use super::style_percent_literal_delimiters::percent_literal::line_chunks;
-use super::util::{BlockKind, block_kind, send_range};
+use super::util::{BlockKind, block_kind, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -249,17 +249,6 @@ impl<'pr> MetadataSearch<'_, 'pr> {
             });
         }
     }
-}
-
-fn parser_args<'pr>(
-    arguments: Option<ruby_prism::ArgumentsNode<'pr>>,
-    block: Option<Node<'pr>>,
-) -> Vec<Node<'pr>> {
-    let mut args: Vec<Node<'pr>> = arguments
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    args.extend(block.filter(|b| b.as_block_argument_node().is_some()));
-    args
 }
 
 impl<'pr> Visit<'pr> for MetadataSearch<'_, 'pr> {

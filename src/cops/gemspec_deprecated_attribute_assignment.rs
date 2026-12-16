@@ -81,7 +81,7 @@ impl super::NativeCop for DeprecatedAttributeAssignment {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

@@ -24,12 +24,13 @@
 //!   match `s` and `k` (case folds of U+017F and U+212A), so `users` would
 //!   be a whole-word `user`. The hash key keeps upstream's source.
 //! * Ruby compiles each of these regexps (no fixed encoding unless its
-//!   source has a non-ASCII character, `\u` or `\p`) for US-ASCII first,
-//!   and recompiles it for a string's encoding when that string is not
-//!   ASCII-only, keeping the recompiled pattern from then on (`re.c`
-//!   swaps it into the `Regexp`), so a 7-bit UTF-8 string matched later
-//!   uses it too. Compiled for UTF-8, `[\W_]` under `i` also matches the
-//!   ASCII sequences that are the full case folds of a non-word character
+//!   source has a non-ASCII character, or a `\u`/`\p` escape outside a
+//!   comment: `fixed_encoding`) for US-ASCII first, and recompiles it
+//!   for a string's encoding when that string is not ASCII-only, keeping
+//!   the recompiled pattern from then on (`re.c` swaps it into the
+//!   `Regexp`), so a 7-bit UTF-8 string matched later uses it too.
+//!   Compiled for UTF-8, `[\W_]` under `i` also matches the ASCII
+//!   sequences that are the full case folds of a non-word character
 //!   (`ss`, `st`, `ff`, `fi`, `fl` from `ß`/`ﬆ`/`ﬀ`/`ﬁ`/`ﬂ`, `ʼn`, and
 //!   `i̇`/`ǰ`/`ẖ`/`ẗ`/`ẘ`/`ẙ`/`aʾ` ahead), so after the first non-ASCII
 //!   checked token in a file `testuser` contains a whole-word `user`. Each
@@ -93,7 +94,10 @@ pub const COP: super::Cop = super::Cop {
             ClobberingError) and rubocop specs -A. Bridged: custom patterns whose case-insensitive \
             matching config::regex can't reproduce (check_faithful: letter, negated, nested or \
             POSIX bracket classes, word/hex/property escapes, {n,m}, (?:...) and other (? groups \
-            but lookarounds, back-references, \\x/\\u/octal escapes).",
+            but lookarounds, back-references, \\x/\\u/octal escapes). fixed_encoding follows \
+            re.c's scan (comments, (?x) scoping, classes, escapes; unit table + 280k fuzzed \
+            sources vs Ruby 3.3.6); 0 diffs on bridged edge configs hiding \\u/\\p in comments \
+            (UTF-8/binary/Latin-1, 2.7/3.4, plain/-a/-A).",
 };
 
 pub struct InclusiveLanguage;
@@ -265,22 +269,261 @@ const FOLD_BEHIND: &str = "(?<=(?-i:[\\W_]))|(?<=(?-i:[sSſ][sSſtT]|[fF][fFiIlL
 const FOLD_AHEAD: &str = "(?-i:[\\W_]|[sSſ][sSſtT]|[fF][fFiIlL]|[iI]\u{307}|[jJ]\u{30C}|\
                           [hH]\u{331}|[tT]\u{308}|[wW]\u{30A}|[yY]\u{30A}|[aA]\u{2BE})";
 
-/// `Regexp#fixed_encoding?` of `Regexp.new(source)`: a non-ASCII
-/// character, or a `\u` or `\p`/`\P` escape.
+/// `Regexp#fixed_encoding?` of `Regexp.new(source, Regexp::IGNORECASE)`
+/// (upstream never passes `Regexp::EXTENDED`), as Ruby 3.3's
+/// `unescape_nonascii0` (`re.c`) decides it: a non-ASCII character (in a
+/// comment too, unless escaped in a `(?#...)` one), or, outside comments, a
+/// `\u` escape of a non-ASCII code point, a `\p`/`\P` property, or a
+/// `\x`/octal/`\M-` escape of a high byte. Comments are `(?#...)` (where
+/// `\)` does not close it) and, in extended mode, `#` to the end of the
+/// line, both only outside a character class (a bare `[`/`]` depth
+/// counter, so `[]#]` closes at the first `]`). Extended mode follows
+/// `(?x)`/`(?-x)` (`(?x-x)` is off), which outside a scoped group lasts to
+/// the end of the source, past the enclosing group's `)`; a `(?x:` or
+/// `(?-x:` that changes the mode scans its body recursively, counting
+/// parentheses, and a nested one leaves its caller's count one too high, so
+/// the caller's mode then lasts past its own `)`.
 fn fixed_encoding(source: &str) -> bool {
-    let mut chars = source.chars();
-    while let Some(c) = chars.next() {
+    fixed_scan(source.as_bytes(), &mut 0, false, false)
+}
+
+/// `unescape_nonascii0` over a UTF-8 source from `*p`: whether it fixes
+/// the encoding. `recurse` scans one scoped group's body, returning after
+/// its `)`; Ruby's errors (an invalid regexp) end the scan.
+fn fixed_scan(b: &[u8], p: &mut usize, mut extended: bool, recurse: bool) -> bool {
+    let mut in_class = 0usize;
+    let mut parens = 1usize;
+    while let Some(&c) = b.get(*p) {
+        *p += 1;
         match c {
-            '\\' => {
-                if matches!(chars.next(), Some('u' | 'p' | 'P')) {
-                    return true;
+            0x80.. => return true,
+            b'\\' => {
+                let Some(&e) = b.get(*p) else { return false };
+                *p += 1;
+                match e {
+                    0x80.. => return true,
+                    // A back-reference or 7-bit octal is kept as written.
+                    b'1'..=b'7' if octal(&b[*p - 1..]).0 <= 0o177 => {}
+                    b'0'..=b'7' | b'x' | b'c' | b'C' | b'M' => {
+                        *p -= 2;
+                        match escaped_byte(b, p) {
+                            Some(byte) if byte >= 0x80 => return true,
+                            Some(_) => {}
+                            None => return false,
+                        }
+                    }
+                    b'u' => match unicode_escape(b, p) {
+                        Some(true) => return true,
+                        Some(false) => {}
+                        None => return false,
+                    },
+                    b'p' | b'P' => return true,
+                    _ => {}
                 }
             }
-            c if !c.is_ascii() => return true,
+            b'#' if extended && in_class == 0 => {
+                while let Some(&c) = b.get(*p) {
+                    *p += 1;
+                    match c {
+                        0x80.. => return true,
+                        b'\n' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'[' => in_class += 1,
+            b']' => in_class = in_class.saturating_sub(1),
+            b')' if in_class == 0 && recurse => {
+                parens -= 1;
+                if parens == 0 {
+                    return false;
+                }
+            }
+            b'(' if in_class == 0 && *p + 1 < b.len() && b[*p] == b'?' => {
+                if b[*p + 1] == b'#' {
+                    // Unterminated, the comment is scanned as pattern (and
+                    // Ruby then raises).
+                    let mut q = *p;
+                    while let Some(&c) = b.get(q) {
+                        q += 1;
+                        match c {
+                            // An escaped character is skipped whole, even
+                            // a non-ASCII one.
+                            b'\\' => q += b.get(q).map_or(1, |&c| utf8_len(c)),
+                            0x80.. => return true,
+                            b')' => {
+                                *p = q;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if recurse {
+                    parens += 1;
+                }
+                let (mut invert, mut local) = (false, 0i8);
+                for &s in &b[*p + 1..] {
+                    match s {
+                        b'x' => local = if invert { -1 } else { 1 },
+                        b'-' => invert = true,
+                        b'i' | b'm' | b'a' | b'd' | b'u' => {}
+                        b':' | b')' => {
+                            let changes = (local == 1 && !extended) || (local == -1 && extended);
+                            if changes && s == b':' {
+                                if fixed_scan(b, p, local == 1, true) {
+                                    return true;
+                                }
+                            } else if changes {
+                                extended = local == 1;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            b'(' if in_class == 0 && recurse => parens += 1,
             _ => {}
         }
     }
     false
+}
+
+/// The length of the UTF-8 character with lead byte `c`.
+fn utf8_len(c: u8) -> usize {
+    match c {
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    }
+}
+
+/// Ruby's `scan_oct` of up to three digits: the value and the length.
+fn octal(b: &[u8]) -> (u32, usize) {
+    let n = b
+        .iter()
+        .take(3)
+        .take_while(|c| (b'0'..=b'7').contains(c))
+        .count();
+    let v = b[..n].iter().fold(0, |v, c| v * 8 + u32::from(c - b'0'));
+    (v, n)
+}
+
+/// `read_escaped_byte` from the backslash at `*p`: the byte, or `None` for
+/// Ruby's error.
+fn escaped_byte(b: &[u8], p: &mut usize) -> Option<u32> {
+    if b.get(*p) != Some(&b'\\') {
+        return None;
+    }
+    *p += 1;
+    let (mut meta, mut ctrl) = (false, false);
+    let code = loop {
+        let c = *b.get(*p)?;
+        *p += 1;
+        match c {
+            b'\\' => break u32::from(b'\\'),
+            b'n' | b't' | b'r' | b'f' | b'v' | b'a' | b'e' => break 0,
+            b'0'..=b'7' => {
+                let (v, n) = octal(&b[*p - 1..]);
+                *p += n - 1;
+                break v;
+            }
+            b'x' => {
+                let n = b[*p..]
+                    .iter()
+                    .take(2)
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .count();
+                if n == 0 {
+                    return None;
+                }
+                let v = u32::from_str_radix(std::str::from_utf8(&b[*p..*p + n]).ok()?, 16).ok()?;
+                *p += n;
+                break v;
+            }
+            b'M' => {
+                if meta || b.get(*p) != Some(&b'-') || *p + 1 >= b.len() {
+                    return None;
+                }
+                meta = true;
+                *p += 1;
+            }
+            b'C' | b'c' => {
+                if c == b'C' {
+                    if b.get(*p) != Some(&b'-') {
+                        return None;
+                    }
+                    *p += 1;
+                }
+                if ctrl || *p >= b.len() {
+                    return None;
+                }
+                ctrl = true;
+            }
+            _ => return None,
+        }
+        // After `\M-`, `\C-` or `\c`: another escape, or the character.
+        if b.get(*p) == Some(&b'\\') {
+            *p += 1;
+        } else {
+            let c = *b.get(*p)?;
+            *p += 1;
+            break u32::from(c);
+        }
+    };
+    if code > 0xff {
+        return None;
+    }
+    let code = if ctrl { code & 0x1f } else { code };
+    Some(if meta { code | 0x80 } else { code })
+}
+
+/// A `\u` escape after its `u`: whether it is of a non-ASCII code point
+/// (`append_utf8` fixes the encoding only then), or `None` for Ruby's error.
+fn unicode_escape(b: &[u8], p: &mut usize) -> Option<bool> {
+    let hex = |b: &[u8]| b.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    let value = |d: &[u8]| u32::from_str_radix(std::str::from_utf8(d).ok()?, 16).ok();
+    let valid = |v: u32| !(0xd800..=0xdfff).contains(&v) && v <= 0x10ffff;
+    if b.get(*p) != Some(&b'{') {
+        let n = hex(&b[*p..]).min(4);
+        if n < 4 {
+            return None;
+        }
+        let v = value(&b[*p..*p + 4])?;
+        *p += 4;
+        return valid(v).then_some(v >= 0x80);
+    }
+    *p += 1;
+    let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+    let mut non_ascii = false;
+    let mut any = false;
+    loop {
+        while b.get(*p).is_some_and(space) {
+            *p += 1;
+        }
+        let n = hex(&b[*p..]);
+        if n == 0 {
+            break;
+        }
+        if n > 6 {
+            return None;
+        }
+        let v = value(&b[*p..*p + n])?;
+        if !valid(v) {
+            return None;
+        }
+        non_ascii |= v >= 0x80;
+        any = true;
+        *p += n;
+    }
+    if !any || b.get(*p) != Some(&b'}') {
+        return None;
+    }
+    *p += 1;
+    Some(non_ascii)
 }
 
 /// The encoding a non-fixed `Regexp` is currently compiled for (see the
@@ -936,7 +1179,9 @@ mod tests {
             Ok(cop) => cop,
             Err(e) => panic!("configure failed: {e}"),
         };
-        let path = dir.join("t.rb");
+        // A relative path: `CheckFilepaths` scans what the cop is given, and
+        // the temporary directory's path may hold a flagged term (`user`).
+        let path = std::path::PathBuf::from("t.rb");
         let source = SourceFile::from_bytes(path.clone(), src.as_ref().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         let mut file = super::super::FileContext::new(&path, &source, &parse, &config);
@@ -1048,6 +1293,90 @@ mod tests {
         assert_eq!(text.chars().count(), 4);
         assert_eq!(raw_bytes(&text, Enc::Binary), b"a\xC3\xA9b");
         assert_eq!(raw_bytes("\u{E0A9}", Enc::Utf8), "\u{E0A9}".as_bytes());
+    }
+
+    /// `Regexp.new(source, Regexp::IGNORECASE).fixed_encoding?`, as Ruby
+    /// 3.3.6 answers it (also checked against 280,000 random sources of
+    /// option groups, comments, classes and escapes).
+    #[test]
+    fn fixed_encoding_follows_ruby() {
+        for (source, fixed) in [
+            ("a(?#é)", true),
+            ("a(?#\\u00e9)", false),
+            ("(?x)a # \\u00e9\n", false),
+            ("a(?#\\p{L})", false),
+            ("a(?#\\)\\u00e9)", false),
+            ("(?:(?x)a)b # \\u00e9\n", false),
+            ("(?x)(?-x)a # \\u00e9\n", true),
+            ("(?x)[#]\\u00e9", true),
+            ("[(?#]\\u00e9", true),
+            ("(?x:a)#\\u00e9", true),
+            ("(?x)a\\# \\u00e9", true),
+            ("(?ix)a # \\u00e9\n", false),
+            ("(?x)a # x\n\\u00e9", true),
+            ("(?x)\\\\# \\u00e9\n", false),
+            ("(?x:(?-x:a # \\u00e9\n))", true),
+            ("\\u0041", false),
+            ("\\u{41}", false),
+            ("\\u{41 e9}", true),
+            ("\\u00e9", true),
+            ("\\p{L}", true),
+            ("\\P{L}", true),
+            ("\\pL", true),
+            ("\\xC3\\xA9", true),
+            ("\\x41", false),
+            ("\\303\\251", true),
+            ("\\101", false),
+            ("\\ca", false),
+            ("\\\\u00e9", false),
+            ("[\\u00e9]", true),
+            ("[\\p{L}]", true),
+            ("(?x)a(?#\n)\\u00e9", true),
+            ("(?x:(?-x:a)) # \\u00e9\n", false),
+            ("(?x:(?-x:a)b # \\u00e9\n)", false),
+            ("(?x:(?-x:a)) b # \\u00e9\n", false),
+            ("(?x:a) # \\u00e9", true),
+            ("(?x:[)]) # \\u00e9", true),
+            ("(?x)[[#]]# \\u00e9", false),
+            ("(?x)[]# \\u00e9\n]", false),
+            ("(?x)[\\]# \\u00e9\n]", true),
+            ("(?x-x)a # \\u00e9", true),
+            ("(?-x)a # \\u00e9", true),
+            ("(?x)(?-x:a) # \\u00e9", false),
+            ("(?mx)a # \\u00e9", false),
+            ("(?x)a # é", true),
+            ("(?x)a # \\p{L}", false),
+            ("(?x)a # \\xC3\\xA9", false),
+            ("a(?#\\xC3\\xA9)", false),
+            ("(?x)a|b # \\u00e9\n", false),
+            ("(?x)foo|bar # \\u00e9", false),
+            ("((?x)a) # \\u00e9", false),
+            ("(?x)a\\\n# \\u00e9", false),
+            ("(?x)[a[b]]# \\u00e9", false),
+            ("(?x)[[:alpha:]]# \\u00e9", false),
+            ("(?x)(?<=[\\W_])# \\u00e9", false),
+            ("(?:\\b|(?<=[\\W_]))\\u00e9", true),
+            ("(?x:(?#\\))) # \\u00e9", true),
+            ("(?x:a(?-x:b(?x:c))) # \\u00e9", false),
+            ("(?x:a(?-x:b)c) d # \\u00e9", false),
+            ("(?x:a(?-x:b)c)(?-x) # \\u00e9", true),
+            ("(?x:a(?-x:b)(?-x)c) # \\u00e9", true),
+            ("(?x)a # (\n\\u00e9", true),
+            ("(?x:[)] # \\u00e9\n)", false),
+            ("[\\(?#]\\u00e9", true),
+            ("[a](?#\\u00e9)", false),
+            ("\\u{ 41 }", false),
+            ("\\u{ e9 }", true),
+            ("(?#\\p{L})\\p{L}", true),
+            ("(?i:a(?x)b) # \\u00e9", false),
+            ("(?i:a(?x:b)c) # \\u00e9", true),
+            ("(?x:(?x-x:a) # \\u00e9\n)", false),
+            ("(?x)(?-x:(?x:a) # \\u00e9\n)", true),
+            ("(?#\\é)", false),
+            ("(?x)a # \\é", true),
+        ] {
+            assert_eq!(fixed_encoding(source), fixed, "{source:?}");
+        }
     }
 
     /// Whether the cop configures natively for `terms` (YAML lines under

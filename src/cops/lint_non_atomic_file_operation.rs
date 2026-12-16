@@ -231,6 +231,7 @@ impl Walker<'_, '_> {
             legacy_static_regexp: false,
             it_blocks: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         }
     }
 

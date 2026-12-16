@@ -10,8 +10,23 @@
 //! A `nil` body is never a valid body under `no_empty_lines`, and the body
 //! is never read otherwise, so the begin's contents do not matter: the
 //! line after `begin` and the line before `end` are checked for emptiness.
+//!
+//! Upstream's `check_line` reads `processed_source.lines[line]`, which
+//! stops at the first `__END__` line at or after the last token's line. The
+//! last token is in Parser's order, where a heredoc's body comes before the
+//! rest of its opening line, so a heredoc opened on the last line of code
+//! whose body holds a line `__END__` cuts `lines` there. A `begin` in an
+//! interpolation further down the body then reads `nil` and raises
+//! `NoMethodError` (`nil.empty?`): at the beginning check (no offense), or
+//! at the end check after the beginning one, when only the `end` is past the
+//! cut (a nested heredoc holds the `__END__`). The cop reproduces the error
+//! ([`super::FileContext::cop_error`]) at the `begin`, keeping the offense
+//! it added before.
 
-use super::mixins::empty_lines_around_body::{Checker, Style, Target, first_line, last_line};
+use super::mixins::empty_lines_around_body::{
+    Checker, MSG_EXTRA, Style, Target, first_line, last_line,
+};
+use super::util::column;
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use ruby_prism::{BeginNode, Visit};
@@ -24,7 +39,7 @@ const KIND: &str = "`begin`";
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundBeginBody),
     status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`).",
+    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`); reproduces upstream's `check_line` NoMethodError on a `begin` past a heredoc `__END__` line",
     ..super::Cop::BRIDGE
 };
 
@@ -54,7 +69,9 @@ impl super::NativeCop for EmptyLinesAroundBeginBody {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Visitor {
+            file,
             src: file.source,
+            lines_len: lines_len(file),
             checker: Checker::new(file, COP_NAME, KIND, Style::NoEmptyLines),
         };
         v.visit(&file.parse.node());
@@ -62,9 +79,65 @@ impl super::ConfiguredCop for Settings {
     }
 }
 
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line. (As in
+/// `Layout/IndentationConsistency`.)
+fn lines_len(file: &super::FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
+}
+
 struct Visitor<'a, 'f> {
+    file: &'a super::FileContext<'f>,
     src: &'a SourceFile,
+    /// `processed_source.lines.size` (see [`lines_len`]).
+    lines_len: usize,
     checker: Checker<'a, 'f>,
+}
+
+impl Visitor<'_, '_> {
+    /// `check(node, nil)` for the `kwbegin` starting at byte `at`. Under
+    /// `no_empty_lines` with a `nil` body it reads `lines[first_line]` and
+    /// then `lines[last_line - 2]`; a read past [`lines_len`] raises.
+    fn check(&mut self, target: Target, at: usize) {
+        if target.single_line || target.first_line >= target.last_line {
+            return;
+        }
+        if target.first_line >= self.lines_len {
+            return self.raise(at);
+        }
+        if target.last_line - 2 < self.lines_len {
+            return self.checker.check(target, None, None);
+        }
+        // `check_beginning` runs; `check_ending` raises.
+        let msg = self.checker.message(MSG_EXTRA, "beginning");
+        self.checker
+            .check_line(Style::NoEmptyLines, target.first_line, &msg, |l| {
+                l.is_empty()
+            });
+        self.raise(at);
+    }
+
+    /// Records upstream's `NoMethodError` for the `kwbegin` at byte `at`.
+    fn raise(&self, at: usize) {
+        self.file.cop_error(super::CopError {
+            cop: COP_NAME,
+            line: Some(self.src.line_index().line_of(at) as u64 + 1),
+            column: Some(column(self.src, at) as u64),
+            class: "NoMethodError".into(),
+            message: "undefined method `empty?' for nil".into(),
+        });
+    }
 }
 
 impl<'pr> Visit<'pr> for Visitor<'_, '_> {
@@ -79,7 +152,7 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
                 last_line: last,
                 single_line: first == last,
             };
-            self.checker.check(target, None, None);
+            self.check(target, loc.start() as usize);
         }
         ruby_prism::visit_begin_node(self, node);
     }

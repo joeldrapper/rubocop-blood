@@ -62,7 +62,7 @@ impl super::NativeCop for NumericOperationWithConstantResult {
         let whitequark = config.parser_engine() == "parser_whitequark";
         Ok(Box::new(Cfg {
             whitequark,
-            it_lvar: !whitequark && config.target_ruby_version() >= 3.4,
+            it_lvar: config.it_block(),
         }))
     }
 
