@@ -12,12 +12,22 @@
 //! The cop keeps the file's offenses: a parameter inside an earlier offense
 //! (a `def` in a default value) is reported without a correction, so defs
 //! are inspected in Parser's pre-order.
+//!
+//! `display_column` reads `processed_source.lines`, which a heredoc opened
+//! on the last line of code can cut at a body line `__END__`
+//! ([`super::util::processed_lines_len`]). A def in an interpolation below
+//! that line raises `NoMethodError` (`nil[]`) when the cop measures one of
+//! its parameters there: the first parameter's column
+//! (`with_first_parameter`, even on one line) or any parameter that begins
+//! its line. The cop reproduces the error ([`super::FileContext::cop_error`])
+//! at the def, keeping the offenses (and corrections) it added before.
 
 use super::mixins::alignment::{
-    configured_indentation_width, each_bad_alignment, line_indentation, using_tabs,
+    Raised, checked_display_column, configured_indentation_width, line_indentation,
+    raise_display_column_error, try_each_bad_alignment, using_tabs,
 };
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::display_column;
+use super::util::processed_lines_len;
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, Visit};
@@ -34,7 +44,7 @@ pub struct ParameterAlignment;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&ParameterAlignment),
-    notes: "0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses)",
+    notes: "0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses); reproduces upstream's `display_column` NoMethodError on defs in interpolations after a heredoc `__END__` line",
 };
 
 #[derive(Debug)]
@@ -91,6 +101,7 @@ impl super::ConfiguredCop for Settings {
             cfg: self,
             file,
             strings: StringRanges::new(&file.source.raw, file.parse),
+            lines_len: processed_lines_len(file),
             offenses: vec![],
             seen: HashSet::new(),
         };
@@ -118,6 +129,8 @@ struct Checker<'a, 'f> {
     cfg: &'a Settings,
     file: &'a super::FileContext<'f>,
     strings: StringRanges,
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
+    lines_len: usize,
     /// `@current_offenses`.
     offenses: Vec<Offense>,
     /// `current_offense_locations`.
@@ -134,29 +147,36 @@ impl Checker<'_, '_> {
         if args.len() < 2 {
             return;
         }
-        let base = self.base_column(node, args[0].0);
-        self.check_alignment(&args, base);
+        let checked = self
+            .base_column(node, args[0].0)
+            .and_then(|base| self.check_alignment(&args, base));
+        if checked.is_err() {
+            raise_display_column_error(self.file, COP_NAME, node.location().start() as usize);
+        }
     }
 
     /// `base_column`: one indentation width past the indentation of the
     /// `def` keyword's line (`target_method_lineno`), or the display column
     /// of the first parameter.
-    fn base_column(&self, node: &ruby_prism::DefNode<'_>, first: usize) -> i64 {
+    /// The keyword's line is read from the buffer, never past
+    /// `processed_source.lines`.
+    fn base_column(&self, node: &ruby_prism::DefNode<'_>, first: usize) -> Result<i64, Raised> {
         let src = self.file.source;
         if self.cfg.fixed {
             let keyword = node.def_keyword_loc().start() as usize;
-            line_indentation(src, keyword) as i64 + self.cfg.width
+            Ok(line_indentation(src, keyword) as i64 + self.cfg.width)
         } else {
-            display_column(src, first) as i64
+            Ok(checked_display_column(src, self.lines_len, first)? as i64)
         }
     }
 
     /// `check_alignment` with `each_bad_alignment`.
-    fn check_alignment(&mut self, items: &[(usize, usize)], base: i64) {
+    fn check_alignment(&mut self, items: &[(usize, usize)], base: i64) -> Result<(), Raised> {
         let src = self.file.source;
-        each_bad_alignment(src, items, base, |begin, end, delta| {
+        let lines_len = self.lines_len;
+        try_each_bad_alignment(src, lines_len, items, base, |begin, end, delta| {
             self.register(begin, end, delta)
-        });
+        })
     }
 
     /// `check_alignment`'s `@current_offenses` test, then `register_offense`
@@ -220,5 +240,109 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
     fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         self.on_def(node);
         ruby_prism::visit_def_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Expectations taken from upstream RuboCop 1.92.3.
+
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// The (1-based line, 0-based column) of each offense and each error.
+    type Run = (Vec<(usize, usize)>, Vec<(u64, u64)>);
+
+    fn run(style: &str, src: &str) -> Run {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-parameter-alignment-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!(
+                "AllCops:\n  TargetRubyVersion: 3.4\nLayout/ParameterAlignment:\n  EnforcedStyle: {style}\n"
+            ),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let cop = ParameterAlignment.configure(&cop_config, &config).unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let offenses = cop.investigate(&file);
+        let idx = source.line_index();
+        let offenses = offenses.iter().map(|o| idx.line_col(o.begin)).collect();
+        let errors = file
+            .errors
+            .borrow()
+            .iter()
+            .map(|e| {
+                assert_eq!(e.cop, COP_NAME);
+                assert_eq!(e.class, "NoMethodError");
+                assert_eq!(e.message, "undefined method `[]' for nil");
+                (e.line.unwrap(), e.column.unwrap())
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (offenses, errors)
+    }
+
+    const FIRST: &str = "with_first_parameter";
+    const FIXED: &str = "with_fixed_indentation";
+
+    #[test]
+    fn heredoc_data_marker_line_raises() {
+        // `with_first_parameter` measures the first parameter even on one line.
+        let src = "foo(<<~X)\n__END__\n#{def bar(a, b); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![], vec![(3, 2)]));
+        assert_eq!(run(FIXED, src), (vec![], vec![]));
+        // A parameter that begins its line.
+        let src = "foo(<<~X)\n__END__\n#{def bar(a,\n  b); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![], vec![(3, 2)]));
+        assert_eq!(run(FIXED, src), (vec![], vec![(3, 2)]));
+        // At the def, mid-line.
+        let src = "foo(<<~X)\n__END__\n#{\"x\"}#{def bar(a, b)\n end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![], vec![(3, 8)]));
+        // A real `__END__` later cuts at the heredoc's line all the same.
+        let src = "foo(<<~X)\n__END__\n#{def bar(a, b); end}\nX\n__END__\ndef baz(a,\n  b); end\n";
+        assert_eq!(run(FIRST, src), (vec![], vec![(3, 2)]));
+    }
+
+    #[test]
+    fn heredoc_data_marker_line_keeps_earlier_offenses() {
+        // An earlier def.
+        let src = "foo(<<~X)\n#{def bar(a,\n  b); end}\n__END__\n#{def baz(a,\n    b); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![(3, 2)], vec![(5, 2)]));
+        assert_eq!(run(FIXED, src), (vec![], vec![(5, 2)]));
+        // A parameter of the same def above the cut.
+        let src = "foo(<<~X)\n#{def bar(a,\n    b = \"\n__END__\n\",\n c); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![(3, 4)], vec![(2, 2)]));
+        let src = "foo(<<~X)\n#{def bar(a,\n    b = \"\n__END__\n\", c); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![(3, 4)], vec![]));
+    }
+
+    #[test]
+    fn heredoc_data_marker_line_without_cut() {
+        // Code after the heredoc: the last token is past `__END__`.
+        let src = "foo(<<~X)\n__END__\n#{def bar(a,\n  b); end}\nX\ndef baz(a,\n  b); end\n";
+        assert_eq!(run(FIRST, src), (vec![(4, 2), (7, 2)], vec![]));
+        // Not exactly `__END__`.
+        let src = "foo(<<~X)\n__END__ \n#{def bar(a,\n  b); end}\nX\n";
+        assert_eq!(run(FIRST, src), (vec![(4, 2)], vec![]));
+        assert_eq!(run(FIXED, src), (vec![], vec![]));
     }
 }
