@@ -21,8 +21,8 @@ use crate::tokens::Tokens;
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&LeadingEmptyLines),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world runs, autocorrect `-a`/`-A`; scratch cases (comment-only, `=begin`, `__END__`, empty/blank, CRLF, BOM, leading `\\` continuation, Ruby 2.7/3.4) except the Parser-gem token gap for `=begin`/`=end` at the very end of a file (target < 3.3: range ends 2 chars early)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus (14), 5 repos x {src, default} (none offend), no options; 56 edge files (code/comment/`=begin`/`__END__` after blank and whitespace-only lines, `=begin`/`=end` ending the file, CRLF, `\\r\\r\\n`, BOM, empty/blank-only, shebang/magic comments, leading `\\` continuation, directives, multibyte) at Ruby 2.7/3.4; -a/-A 0 diffs (spec, rails, mastodon, discourse, edge files alone and with EmptyLines + InitialIndentation); native autocorrect on",
 };
 
 pub const COP_NAME: &str = "Layout/LeadingEmptyLines";

@@ -41,9 +41,19 @@
 //!   `parser_context`): a StatementsNode of two or more statements is a
 //!   Parser body sequence, one with a single statement is transparent, and
 //!   each other parent lists the Parser children after the `kwbegin`.
+//!
+//! Names: Prism's are bytes in the source encoding, while Parser's buffer
+//! transcodes a non-UTF-8 source to UTF-8 first, so the message shows the
+//! name transcoded (`decode_bytes`) and the comparisons with
+//! `PreferredName` (UTF-8 from the config) transcode it too. In a binary
+//! (`# encoding: binary`) source Parser's names are binary, so a non-ASCII
+//! one never equals `PreferredName`, and the message keeps its bytes;
+//! with a non-ASCII `PreferredName` too, upstream's `format` raises
+//! `Encoding::CompatibilityError` (reproduced as a cop error).
 
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{Node, Visit};
 
 pub const COP_NAME: &str = "Naming/RescuedExceptionsVariableName";
@@ -52,8 +62,11 @@ pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&RescuedExceptionsVariableName),
     notes: "0 diffs: spec corpus, real repos (own and default config), PreferredName \
-            err/error/ex/exception on default repos, Ruby 3.4 implicit `it` edge cases, \
-            difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus",
+            err/error/ex/exception/_err/\u{e9} on default repos, Ruby 3.4 implicit `it` edge cases, \
+            non-UTF-8 sources (ISO-8859-1, Windows-1252, Shift_JIS, binary, CRLF, BOM) at no \
+            target, 2.7, 3.4, 3.4 parser_prism and 3.4 parser_whitequark incl. -a/-A (with a \
+            non-ASCII PreferredName: offenses, and -a/-A on UTF-8 sources only), difftest \
+            -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus",
 };
 
 pub struct RescuedExceptionsVariableName;
@@ -94,11 +107,26 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             cfg: self,
+            src: file.source,
             stack: vec![],
             depth: 0,
             offenses: vec![],
+            errors: vec![],
         };
         w.visit(&file.parse.node());
+        if !w.errors.is_empty() {
+            let idx = file.source.line_index();
+            for begin in w.errors {
+                let (line, column) = idx.line_col(begin);
+                file.cop_error(super::CopError {
+                    cop: COP_NAME,
+                    line: Some(line as u64),
+                    column: Some(column as u64),
+                    class: "Encoding::CompatibilityError".into(),
+                    message: "incompatible character encodings: UTF-8 and ASCII-8BIT".into(),
+                });
+            }
+        }
         w.offenses
     }
 }
@@ -620,6 +648,7 @@ fn parser_context<'pr>(stack: &[Node<'pr>], k: usize) -> (bool, Vec<Node<'pr>>) 
 
 struct Walker<'a, 'pr> {
     cfg: &'a Cfg,
+    src: &'a SourceFile,
     /// Prism ancestors of the node being visited: pushed by the branch hooks,
     /// and by the overrides below for the children Prism's default visitors
     /// visit by type (which bypasses the hooks).
@@ -627,6 +656,8 @@ struct Walker<'a, 'pr> {
     /// How many Parser `resbody` nodes enclose the node being visited.
     depth: usize,
     offenses: Vec<Offense>,
+    /// Where upstream's `message` raised (the `resbody`'s start).
+    errors: Vec<usize>,
 }
 
 impl<'pr> Walker<'_, 'pr> {
@@ -636,6 +667,18 @@ impl<'pr> Walker<'_, 'pr> {
         }
         self.stack.push(node);
         true
+    }
+
+    /// Whether a name (Prism's bytes, in the source encoding) equals `text`
+    /// (UTF-8, from the config) as upstream compares them: Parser's names
+    /// are transcoded to UTF-8 from a non-UTF-8 source, and are binary
+    /// strings in a binary one, where a non-ASCII name never equals a UTF-8
+    /// string or symbol.
+    fn is_named(&self, name: &[u8], text: &str) -> bool {
+        if name.is_ascii() {
+            return name == text.as_bytes();
+        }
+        !self.src.encoding().is_binary() && self.src.decode_bytes(name) == text
     }
 
     fn on_resbody(&mut self, node: &ruby_prism::RescueNode<'pr>) {
@@ -681,7 +724,7 @@ impl<'pr> Walker<'_, 'pr> {
         } else {
             pref.to_string()
         };
-        if preferred.as_bytes() == name {
+        if self.is_named(name, &preferred) {
             return;
         }
 
@@ -698,16 +741,21 @@ impl<'pr> Walker<'_, 'pr> {
             .ev
             .iter()
             .chain(body.ev.iter())
-            .any(|e| matches!(e, Ev::Lvar { name, .. } if *name == pref.as_bytes()));
+            .any(|e| matches!(e, Ev::Lvar { name, .. } if self.is_named(name, pref)));
         if shadowed {
             return;
         }
 
+        if self.src.encoding().is_binary() && !name.is_ascii() && !preferred.is_ascii() {
+            // `format` raises on the binary name after the UTF-8 one.
+            self.errors.push(node.location().start() as usize);
+            return;
+        }
         let loc = var.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let message = format!(
             "Use `{preferred}` instead of `{}`.",
-            String::from_utf8_lossy(name)
+            self.src.decode_bytes(name)
         );
 
         let kwbegin = self.stack.iter().rposition(|n| {
@@ -875,7 +923,7 @@ mod tests {
 
     /// The messages for `src` under `.rubocop.yml` `options` (which must
     /// configure natively, or the runner would bridge the cop).
-    fn messages(options: &str, src: &str) -> Vec<String> {
+    fn messages(options: &str, src: impl AsRef<[u8]>) -> Vec<String> {
         let dir = std::env::temp_dir().join(format!(
             "rubocop-native-rescued-exceptions-variable-name-{}-{}",
             std::process::id(),
@@ -896,7 +944,7 @@ mod tests {
             .configure(&config.for_badge_owned(COP_NAME), &config)
             .expect("configures natively");
         let path = dir.join("t.rb");
-        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let source = SourceFile::from_bytes(path.clone(), src.as_ref().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         let file = FileContext::new(&path, &source, &parse, &config);
         let out = cop
@@ -924,5 +972,60 @@ mod tests {
                 [format!("Use `{name}` instead of `zzz`.")]
             );
         }
+    }
+
+    /// `begin; x; rescue => {var}; {body}; end` in an ISO-8859-1 source.
+    fn latin1(var: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut src = b"# encoding: iso-8859-1\nbegin\n  x\nrescue => ".to_vec();
+        src.extend_from_slice(var);
+        src.extend_from_slice(b"\n  ");
+        src.extend_from_slice(body);
+        src.extend_from_slice(b"\nend\n");
+        src
+    }
+
+    #[test]
+    fn transcodes_a_non_utf8_name_for_the_message() {
+        assert_eq!(
+            messages("", latin1(b"caf\xe9", b"caf\xe9")),
+            ["Use `e` instead of `caf\u{e9}`."]
+        );
+        assert_eq!(
+            messages("", latin1(b"A::Na\xefve", b"x")),
+            ["Use `e` instead of `Na\u{ef}ve`."]
+        );
+        assert_eq!(
+            messages("", latin1(b"@na\xefve", b"x")),
+            ["Use `e` instead of `@na\u{ef}ve`."]
+        );
+        let sjis = b"# encoding: shift_jis\nbegin\n  x\nrescue => a\x93\xfa\n  a\x93\xfa\nend\n";
+        assert_eq!(messages("", sjis), ["Use `e` instead of `a\u{65e5}`."]);
+    }
+
+    #[test]
+    fn compares_a_non_utf8_name_with_preferred_name_transcoded() {
+        let options = format!("{COP_NAME}:\n  PreferredName: \u{e9}\n");
+        // The variable is the preferred name.
+        assert!(messages(&options, latin1(b"\xe9", b"\xe9")).is_empty());
+        // A local variable named like the preferred name shadows it.
+        assert!(messages(&options, latin1(b"ex", b"\xe9 = 1; \xe9")).is_empty());
+        assert_eq!(
+            messages(&options, latin1(b"ex", b"ex")),
+            ["Use `\u{e9}` instead of `ex`."]
+        );
+    }
+
+    #[test]
+    fn keeps_a_binary_name_unequal_to_preferred_name() {
+        let options = format!("{COP_NAME}:\n  PreferredName: \u{e9}\n");
+        // The non-ASCII binary name is no match, and the message raises.
+        let src = "# encoding: binary\nbegin\n  x\nrescue => \u{e9}\n  \u{e9}\nend\n";
+        assert!(messages(&options, src).is_empty());
+        // A binary local variable does not shadow the preferred name.
+        let src = "# encoding: binary\nbegin\n  x\nrescue => ex\n  \u{e9} = 1; \u{e9}\nend\n";
+        assert_eq!(messages(&options, src), ["Use `\u{e9}` instead of `ex`."]);
+        // An ASCII preferred name: the message keeps the name's bytes.
+        let src = "# encoding: binary\nbegin\n  x\nrescue => caf\u{e9}\nend\n";
+        assert_eq!(messages("", src), ["Use `e` instead of `caf\u{e9}`."]);
     }
 }
