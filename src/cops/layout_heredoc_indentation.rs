@@ -33,7 +33,7 @@ pub const COP_NAME: &str = "Layout/HeredocIndentation";
 pub struct HeredocIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HeredocIndentation),
     notes: "0 diffs incl. edits: spec corpus (g01-g08) and all 10 corpus variants (1431 offenses), -a/-A clean",
 };
