@@ -36,9 +36,9 @@ use ruby_prism::{Location, Node, Visit};
 pub const COP_NAME: &str = "Layout/ClosingHeredocIndentation";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ClosingHeredocIndentation),
-    notes: "",
+    notes: "0 diffs incl. edits: spec corpus (11 files, 2 offenses), 4 edge files (43 offenses incl. CRLF, Latin-1, op-assign/csend/match_with_lvasgn parents) and all 10 corpus variants (858 offenses); -a/-A native autocorrect 0 diffs (edge and corpus)",
 };
 
 pub struct ClosingHeredocIndentation;
@@ -48,6 +48,10 @@ pub struct Cfg;
 impl super::NativeCop for ClosingHeredocIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
