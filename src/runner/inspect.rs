@@ -743,16 +743,16 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
         return SyntaxVerdict::Unknown;
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and
-    // then Prism parses with that encoding; leave those to the bridge.
-    // `Parser::Source::Buffer.recognize_encoding` only reads a comment line
-    // (the first, or the second after a shebang), so code that merely
-    // mentions `Encoding::UTF_8` stays native.
+    // then Prism parses with that encoding; leave those to the bridge. A
+    // comment naming UTF-8 itself (`# encoding: utf-8`, a BOM) changes
+    // nothing: the buffer stays the same bytes and Prism gets the same
+    // options. `recognize_encoding` is Parser's own reading (first line, or
+    // the second after a shebang), so `UTF8-MAC` and unknown names still go
+    // to the bridge.
     let raw = &src.raw;
-    let head = raw
-        .split(|&b| b == b'\n')
-        .take(2)
-        .any(|l| l.first() == Some(&b'#') && l.windows(6).any(|w| w == b"coding"));
-    if head || src.encoding() != crate::source::encodings::Encoding::UTF_8 {
+    let utf8 = crate::source::encodings::Encoding::UTF_8;
+    let named = crate::source::encodings::recognize_encoding(raw);
+    if !matches!(named, Ok(None)) && named != Ok(Some(utf8)) || src.encoding() != utf8 {
         return SyntaxVerdict::Unknown;
     }
     // Prism parses Parser's `Buffer#source`, with CRLF turned into LF.
@@ -1344,7 +1344,7 @@ fn pass(
                     if bridged.iter().any(|b| b != SYNTAX_COP) {
                         "the file goes to Ruby for other cops, so its syntax check runs there too"
                     } else {
-                        "the runner leaves this file's syntax check to Ruby (an encoding magic comment or a non-UTF-8 source)"
+                        "the runner leaves this file's syntax check to Ruby (its magic comment names an encoding other than UTF-8)"
                     }
                 } else {
                     plan.bridge_reasons

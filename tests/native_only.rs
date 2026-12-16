@@ -144,3 +144,33 @@ fn expect_native_warns_about_a_bridged_file() {
     assert_ne!(out.status.code(), Some(2), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A magic comment naming UTF-8 leaves Parser's buffer as it is, so the
+/// syntax check stays native at Prism targets, offense included.
+#[test]
+fn utf8_magic_comment_keeps_the_syntax_check_native() {
+    let dir = scratch("utf8-magic");
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 4.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("a.rb"),
+        "# encoding: utf-8\n# frozen_string_literal: true\n\nputs 'é'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.rb"),
+        "#!/usr/bin/env ruby\n# -*- coding: UTF-8 -*-\ndef foo(\n  bar\nend\n",
+    )
+    .unwrap();
+    let (status, stdout, stderr) = run(&dir, &["--format", "emacs", "--only", "Lint/Syntax"]);
+    assert_no_bridge(status, &stdout, &stderr);
+    assert!(
+        stdout.contains("b.rb:5:1: F: Lint/Syntax: unexpected 'end'"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("a.rb"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
