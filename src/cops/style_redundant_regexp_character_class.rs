@@ -24,10 +24,15 @@ pub const COP_NAME: &str = "Style/RedundantRegexpCharacterClass";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpCharacterClass),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus and real-world corpus; reuses \
-            style_redundant_regexp_escape::regexp_tree (regexp_parser 2.13.4) and its \
-            offset quirks.",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: copdiff spec corpus + 5 repos src/default (88 offenses), \
+            difftest 5 repos src/default, rubocop spec suite (102), -a/-A on the repos and the mini corpus; \
+            edge dirs at Ruby 2.7 and 3.4 (single-char classes incl. `[\\\\]`, `[.]`, `[#]` before \
+            `{`/`$`/`@`, `[ ]` with/without x and `(?x)`, interpolation incl. `#@var`/`#$var` offset \
+            quirk, `%r` delimiters, multiline/`\\`-newline, POSIX, `\\p{}`, `\\h`, `\\R`, \
+            octal/hex/unicode escapes and `\\u{..}` lists, multibyte, quantifiers, CRLF, ISO-8859-1, \
+            Shift_JIS, binary incl. the invalid-UTF-8 ArgumentError cop error); reuses \
+            style_redundant_regexp_escape::regexp_tree (regexp_parser 2.13.4) and its offset quirks.",
 };
 
 pub struct RedundantRegexpCharacterClass;
@@ -35,6 +40,10 @@ pub struct RedundantRegexpCharacterClass;
 impl super::NativeCop for RedundantRegexpCharacterClass {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
