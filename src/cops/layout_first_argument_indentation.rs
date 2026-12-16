@@ -52,9 +52,9 @@ const OPERATOR_METHODS: [&[u8]; 30] = [
 pub struct FirstArgumentIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FirstArgumentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), 23 style/config/`==` edge variants and all 10 corpus variants (334 offenses); -a/-A corpus difftest not run yet; `find_top_level_send` `==` via util::ParserEq",
+    notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), spec corpus also at Ruby 3.4 (Prism), 20 style/config edge variants x Ruby 2.7/3.3/3.4/3.4+parser_whitequark incl. `it`-block `==` climbs, plain/-a/-A, and all 10 corpus variants (334 offenses), plain/-a/-A; `find_top_level_send` `==` via util::ParserEq",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,10 @@ fn enforce_hash_argument_with_separator(config: &crate::config::Config) -> Resul
 impl super::NativeCop for FirstArgumentIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -208,6 +212,9 @@ impl super::ConfiguredCop for Settings {
                 src: &src.raw,
                 file_path: Some(file.path.as_os_str().as_bytes()),
                 fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
+                legacy_static_regexp: file.config.parser_engine() == "parser_whitequark"
+                    && file.config.target_ruby_version() < 3.3,
+                it_blocks: super::util::parser_it_blocks(file.config),
                 // Only `eql?`/`hash` see the stale heredoc hash; this is `==`.
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
