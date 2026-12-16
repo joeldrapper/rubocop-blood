@@ -34,7 +34,7 @@ pub const COP_NAME: &str = "Layout/CommentIndentation";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&CommentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense); native -a/-A 0 diffs on all 10 variants and on the spec corpus under TargetRubyVersion 2.7 and 3.4",
 };
 
 pub struct CommentIndentation;
@@ -69,7 +69,7 @@ impl super::NativeCop for CommentIndentation {
     }
 
     fn native_autocorrect(&self) -> bool {
-        false
+        true
     }
 
     fn configure(
@@ -515,7 +515,10 @@ mod tests {
         }
     }
 
-    fn run(src: &str, s: &Settings) -> Vec<(String, usize, Vec<(usize, usize, Vec<u8>)>)> {
+    /// An offense's message, start and edits.
+    type Found = (String, usize, Vec<(usize, usize, Vec<u8>)>);
+
+    fn run(src: &str, s: &Settings) -> Vec<Found> {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(src.as_bytes());
         check(&file, &parse, s)
