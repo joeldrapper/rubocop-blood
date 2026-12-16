@@ -19,6 +19,7 @@
 //! * `(str "HOME")` is a non-interpolated `StringNode` whose value is
 //!   `HOME` (escapes resolved); adjacent literals (`"HO" "ME"`) are `dstr`.
 
+use super::util::parser_args;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
 
@@ -127,17 +128,6 @@ fn offense_at(
         return false;
     }
     !literal_block
-}
-
-fn parser_args<'pr>(
-    arguments: Option<ruby_prism::ArgumentsNode<'pr>>,
-    block: Option<Node<'pr>>,
-) -> Vec<Node<'pr>> {
-    let mut v: Vec<Node<'pr>> = arguments
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    v.extend(block.filter(|b| b.as_block_argument_node().is_some()));
-    v
 }
 
 impl Finder {

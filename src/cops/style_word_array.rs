@@ -555,6 +555,7 @@ impl Checker<'_> {
             it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: self.enc == ValueEnc::Transcoded,
+            numblock: true,
         };
         eq.sexp(a) == eq.sexp(b)
     }

@@ -75,6 +75,7 @@ impl super::ConfiguredCop for Cfg {
             // `==` compares the nodes as they are after the dedent.
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         check(file.source, &file.parse.node(), &eq)
     }
@@ -211,6 +212,7 @@ fn folded_send(node: &Node<'_>, name: &[u8], eq: &ParserEq<'_>) -> Option<Receiv
         legacy_static_regexp: false,
         it_blocks: false,
         transcoded: false,
+        numblock: true,
     }
     .sexp(&stmt);
     let unsigned_sexp = eq.sexp(&lit);
@@ -309,6 +311,7 @@ mod tests {
             it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let mut offs = check(&file, &result.node(), &eq);
         offs.sort_by_key(|o| o.begin);

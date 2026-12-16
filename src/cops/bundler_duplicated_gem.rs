@@ -145,6 +145,7 @@ impl super::ConfiguredCop for Cfg {
             it_blocks: crate::cops::util::parser_it_blocks(file.config),
             stale_heredoc_hash: whitequark,
             transcoded: false,
+            numblock: true,
         };
         let eq = ParserEq {
             stale_heredoc_hash: false,
