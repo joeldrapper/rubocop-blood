@@ -8,7 +8,7 @@ pub const COP_NAME: &str = "Metrics/PerceivedComplexity";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&PerceivedComplexity),
-    notes: "0 diffs (native-confirmed under every config): spec corpus (26), 5 repos own+default (5849), default repos at Max 0 Ruby 2.7/3.4/parser_prism, AllowedMethods, AllowedPatterns (string+regexp), Max 3, deprecated IgnoredMethods/IgnoredPatterns, plus edge files (__ENCODING__/__FILE__ patterns, define_method names, numblock/itblock) under all variants",
+    notes: "0 diffs (native-confirmed under every config): spec corpus (26), 5 repos own+default (5849), default repos at Max 0 Ruby 2.7/3.4/parser_prism, AllowedMethods, AllowedPatterns (string+regexp), Max 3, deprecated IgnoredMethods/IgnoredPatterns, plus edge files (__ENCODING__/__FILE__ patterns, define_method names, numblock/itblock) under all variants; also edge files at Ruby 2.7/3.4 for Max 0-8, Float Max (printed truncated), non-numeric Max (ArgumentError per method), case/when/in, &., ||=, iterating/numblock/it blocks, define_method, and CRLF/Latin-1/Shift_JIS/binary/broken-UTF-8 names against ASCII and non-ASCII AllowedMethods/AllowedPatterns (CompatibilityError/ArgumentError like upstream), full formatter output compared",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

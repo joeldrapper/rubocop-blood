@@ -334,12 +334,14 @@ fn inspect_one(
     src: &[u8],
 ) -> std::io::Result<(Stat, Vec<Value>, Vec<String>)> {
     let abs: PathBuf = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let abs = abs.to_string_lossy();
-    let header = match mode {
-        Mode::Inspect(_) => json!({"path": abs, "config": CONFIG_ID, "cops": COP_SET_ID}),
-        Mode::Parse => json!({"path": abs, "config": CONFIG_ID}),
+    let mut header = match mode {
+        Mode::Inspect(_) => json!({"config": CONFIG_ID, "cops": COP_SET_ID}),
+        Mode::Parse => json!({"config": CONFIG_ID}),
         Mode::Echo => json!({}),
     };
+    if !matches!(mode, Mode::Echo) {
+        protocol::set_path(&mut header, &abs);
+    }
     let tq = Instant::now();
     let resp = w.request(mode.op(), header, Some(src))?;
     let rtt = tq.elapsed();

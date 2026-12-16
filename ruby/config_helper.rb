@@ -120,7 +120,8 @@ module RuboCopNativeConfigHelper
       loader.preview = req['preview']
       {}
     when 'erb'
-      text = Dir.chdir(File.dirname(req['path'])) { ERB.new(req['text']).result }
+      path = req['path_bytes'] ? req['path_bytes'].pack('C*').force_encoding(Encoding::UTF_8) : req['path']
+      text = Dir.chdir(File.dirname(path)) { ERB.new(req['text']).result }
       { 'text' => text }
     when 'gem_path'
       { 'path' => gem_path(req['gem']) }

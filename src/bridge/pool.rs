@@ -414,8 +414,8 @@ impl Pool {
                 slot.sets.insert((config.id, cops.id));
             }
             let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            let mut header =
-                json!({"path": abs.to_string_lossy(), "config": config.id, "cops": cops.id});
+            let mut header = json!({"config": config.id, "cops": cops.id});
+            super::protocol::set_path(&mut header, &abs);
             if let Some(d) = disabled {
                 header["disabled"] = d;
             }

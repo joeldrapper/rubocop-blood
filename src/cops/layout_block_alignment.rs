@@ -65,9 +65,9 @@ pub struct Settings {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BlockAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g14, all 3 styles, tabs, 50 offenses) and all 10 corpus variants; native -a/-A 0 diffs",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g14, 50 offenses), full spec suite (88), 10 corpus variants (218), start_of_block/start_of_line and TargetRubyVersion 3.4 on the default repos, edge cases under all 3 styles x Ruby 2.7/3.4 x IndentationStyle spaces/tabs (do/end and braces, chains, end.method, blocks as args/in brackets, every assignment/op-assign/masgn form, &., numblock/itblock, lambdas, super/zsuper, heredoc args, rescue/ensure, endless defs, CRLF, ISO-8859-1, Shift_JIS, binary, multibyte before the block)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

@@ -117,6 +117,9 @@ pub struct ParseEnv {
     /// Rainbow's global default: stdout and stderr are terminals and
     /// `$TERM` is not `dumb`, or `$CLICOLOR_FORCE` is `1`.
     pub color: bool,
+    /// The locale is UTF-8 (`Encoding.default_external`), so `ARGV` holds
+    /// UTF-8 strings.
+    pub utf8_locale: bool,
 }
 
 impl ParseEnv {
@@ -130,6 +133,7 @@ impl ParseEnv {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             posixly_correct: std::env::var_os("POSIXLY_CORRECT").is_some(),
             color: (tty && !dumb) || force,
+            utf8_locale: crate::discovery::locale_is_utf8(),
         }
     }
 }
@@ -175,12 +179,27 @@ pub fn parse_with(args: &[OsString], env: &ParseEnv) -> Result<Options, CliExit>
     let mut argv: Vec<String> = Vec::with_capacity(args.len());
     for a in args {
         let s = arg_text(a);
-        if a.to_str().is_none() {
+        if a.to_str() != Some(s.as_str()) {
             originals.entry(s.clone()).or_insert_with(|| a.clone());
         }
         argv.push(s);
     }
     let any_invalid = !originals.is_empty();
+    // In a UTF-8 locale `ARGV` holds UTF-8 strings, and OptionParser's
+    // option regexps raise on one that is not valid (up to `--`).
+    if any_invalid
+        && env.utf8_locale
+        && args
+            .iter()
+            .take_while(|a| a.as_os_str() != "--")
+            .any(|a| a.to_str().is_none())
+    {
+        return Err(CliExit {
+            stdout: String::new(),
+            stderr: "invalid byte sequence in UTF-8\n".into(),
+            status: 2,
+        });
+    }
     let to_path = |s: &str| match originals.get(s) {
         Some(o) => PathBuf::from(o),
         None if any_invalid => arg_path(s),
@@ -237,6 +256,7 @@ mod tests {
             cwd: PathBuf::from("/nonexistent-rubocop-native-cwd"),
             posixly_correct: false,
             color: false,
+            utf8_locale: false,
         }
     }
 
@@ -412,7 +432,18 @@ mod tests {
         let raw = OsString::from_vec(b"caf\xe9.rb".to_vec());
         let o = parse_with(&[raw.clone(), "-c".into(), raw.clone()], &env()).unwrap();
         assert_eq!(o.paths, vec![PathBuf::from(raw.clone())]);
-        assert_eq!(o.config, Some(PathBuf::from(raw)));
+        assert_eq!(o.config, Some(PathBuf::from(raw.clone())));
+        // In a UTF-8 locale OptionParser raises on it (not after `--`).
+        let utf8 = ParseEnv {
+            utf8_locale: true,
+            ..env()
+        };
+        let e = parse_with(std::slice::from_ref(&raw), &utf8).unwrap_err();
+        assert_eq!(
+            (e.status, e.stderr.as_str()),
+            (2, "invalid byte sequence in UTF-8\n")
+        );
+        assert!(parse_with(&["--".into(), raw], &utf8).is_ok());
     }
 
     #[test]
