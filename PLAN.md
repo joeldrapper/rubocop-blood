@@ -15,6 +15,7 @@ None.
 | No Ruby process with default config | CLI in place; Ruby still starts (one native cop, and Lint/Syntax is always on) |
 | Cold runs ≥ 20× faster on the benchmark corpus (≤ 5.4 s vs 109.0 s) | spike projection 30-70× |
 | Zero unexplained diffs (offenses + autocorrect) | offenses: 0 diffs on the corpus (5 repos × 2 configs × 2 modes) and on the spec corpus (4 suites); autocorrect `-a` and `-A`: 0 diffs on the same corpus and spec suites (offenses, output, every corrected file byte for byte) |
+| Clean full regression run on the release commit (`bench/regression.sh`, or the manual `regression.yml` workflow: whole corpus, own and default config, the 4 spec suites, offenses, `-a`, `-A` and the token stream) | script added; first full run pending |
 
 ## Milestone 0: spike (done)
 
@@ -120,6 +121,7 @@ Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
 | M3: native autocorrect per cop. In `-a`/`-A` runs a native cop that supports autocorrect still corrects in the bridge until its port returns `true` from `NativeCop::native_autocorrect` (verify with `RUBOCOP_NATIVE_AUTOCORRECT=Dept/Cop bench/difftest.rb --autocorrect a` and `A`). Corrections that upstream makes with `insert_before`/`insert_after` must set `Offense::corrector` (empty-range `edits` clobber or dedupe where upstream's combine). `util::alignment_corrector` has `correct_into`/`correct_range_into`/`align_end_into` for this; its users (ElseAlignment, IndentationWidth, ClosingParenthesisIndentation, AccessModifierIndentation, IndentationConsistency, ArgumentAlignment, EndAlignment, DefEndAlignment) correct natively | porting threads | open |
 | M3 shared helper: Parser-compatible token stream on Prism (needed by ExtraSpacing, SpaceAroundOperators and most Layout cops) | unassigned | next, before token-based ports |
 | M3: native Lint/Syntax + old-target version gate (DECISIONS.md option A) | unassigned | needed for "no Ruby with default config" |
+| Full regression (`bench/regression.sh`; `regression.yml` runs it on demand, never on a schedule, to save Actions minutes): reruns each cop's one-time verification, because PR CI only covers sinatra. Run it before a release and after large merges. A diff means a regression outside sinatra: fix it or record it in DIVERGENCES.md before release | runner thread | added; release gate |
 | Result cache, `-V` without Ruby, remote `inherit_from`, `--changed`. The cache must reproduce what `CachedData` does to offenses: replacements serialized with `to_s` (DIVERGENCES.md, Lint/UselessTimes) and byte messages (issue #181) scrubbed to U+FFFD, so a warm upstream cache prints a `# encoding: binary` message that crashes a cold run. Native runs always match upstream's cold runs until then | later | open |
 
 ## Risks

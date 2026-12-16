@@ -4,6 +4,10 @@
 //! (see `runner` for what is not supported yet). The milestone 0 spike
 //! commands live in `spike` and run with `RUBOCOP_NATIVE_SPIKE=1`.
 
+// Cop checkers mirror upstream's argument lists, and test helpers return
+// plain tuples; neither reads better split up.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 mod bridge;
 mod cli;
 mod config;

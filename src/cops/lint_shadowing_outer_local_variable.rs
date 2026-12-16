@@ -79,10 +79,10 @@ impl super::ConfiguredCop for Cfg {
         let tree = file.variable_force_tree();
         let mut checker = Checker {
             file,
-            tree: &tree,
+            tree,
             offenses: Vec::new(),
         };
-        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
+        VariableForce::run_joined(tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

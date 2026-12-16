@@ -253,7 +253,7 @@ impl<'a, 'c, K: Eq + Hash + Copy> SurroundingSpace<'a, 'c, K> {
             return Ok(false);
         }
         let mut corrector = None;
-        if self.file.offense_enabled(self.cop_name, begin, end) {
+        if self.file.enabled_lines(self.cop_name, begin, end) {
             let mut c = Corrector::new(self.file.source.raw.len());
             block(self, &mut c)?;
             if !c.is_empty() {

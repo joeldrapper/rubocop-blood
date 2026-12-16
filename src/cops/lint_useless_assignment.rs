@@ -89,8 +89,8 @@ impl super::NativeCop for UselessAssignment {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let tree = file.variable_force_tree();
-        let mut checker = Checker::new(file, &tree, false);
-        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
+        let mut checker = Checker::new(file, tree, false);
+        VariableForce::run_joined(tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

@@ -130,7 +130,7 @@ impl super::NativeCop for OneLineConditional {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         check(file.source, &file.parse.node(), *self, &|b, e| {
-            file.offense_enabled(COP_NAME, b, e)
+            file.enabled_lines(COP_NAME, b, e)
         })
     }
 }

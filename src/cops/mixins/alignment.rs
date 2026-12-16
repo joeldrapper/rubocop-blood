@@ -86,19 +86,8 @@ pub fn raise_display_column_error(file: &FileContext<'_>, cop: &'static str, at:
 /// `each_bad_alignment(items, base_column)`: for every item (a
 /// `(begin, end)` range, in order) that starts a new line and begins it,
 /// with a `column_delta` (`base_column - display_column`) that is not 0,
-/// calls `bad(begin, end, column_delta)`. Never raises; see
-/// [`try_each_bad_alignment`].
-pub fn each_bad_alignment(
-    src: &SourceFile,
-    items: &[(usize, usize)],
-    base_column: i64,
-    bad: impl FnMut(usize, usize, i64),
-) {
-    let _ = try_each_bad_alignment(src, usize::MAX, items, base_column, bad);
-}
-
-/// [`each_bad_alignment`] with `processed_source.lines` holding `lines_len`
-/// lines: stops with [`Raised`] at the first item it measures past them,
+/// calls `bad(begin, end, column_delta)`. With `processed_source.lines`
+/// holding `lines_len` lines, it stops with [`Raised`] at the first item it measures past them,
 /// after calling `bad` for the items before.
 pub fn try_each_bad_alignment(
     src: &SourceFile,

@@ -317,13 +317,13 @@ impl Checker<'_, '_> {
     /// `(args (arg $_))`: exactly one plain argument (`|x|` or `|x,|`).
     fn single_arg(&self, block: &BlockNode<'_>) -> Option<Vec<u8>> {
         let bp = block.parameters()?.as_block_parameters_node()?;
-        if bp.locals().len() != 0 {
+        if !bp.locals().is_empty() {
             return None;
         }
         let p = bp.parameters()?;
-        if p.optionals().len() != 0
-            || p.posts().len() != 0
-            || p.keywords().len() != 0
+        if !p.optionals().is_empty()
+            || !p.posts().is_empty()
+            || !p.keywords().is_empty()
             || p.keyword_rest().is_some()
             || p.block().is_some()
             || p.rest()

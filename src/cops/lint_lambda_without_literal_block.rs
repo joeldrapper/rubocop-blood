@@ -86,7 +86,7 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             cfg: self,
             src: &file.source.raw,
-            source: &file.source,
+            source: file.source,
             block_bodies: vec![],
             offenses: vec![],
         };

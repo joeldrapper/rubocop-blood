@@ -271,7 +271,7 @@ impl<'a, 'f> Walker<'a, 'f> {
                 self.push(o);
             }
             Correction::RangeError(message) => {
-                if self.file.offense_enabled(COP_NAME, begin, end) {
+                if self.file.enabled_lines(COP_NAME, begin, end) {
                     let (line, col) = self.src().line_index().line_col(begin);
                     self.file.cop_error(super::CopError {
                         cop: COP_NAME,
