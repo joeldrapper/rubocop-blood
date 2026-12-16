@@ -1639,28 +1639,40 @@ impl ParserEq<'_> {
             // Parser lexes the source re-encoded to UTF-8, so a literal
             // character changes bytes and an escape's bytes do not
             // (`"é" == "\u00e9"`, `"é" != "\xE9"`). A one-line string
-            // gets that value; other shapes with escapes keep comparing
-            // their source text.
+            // gets that value, as does one without escapes (whose value is
+            // its source); others keep comparing their source text, under
+            // a tag of their own so it can't match a re-encoded value.
             if let Some(v) = self.transcoded_value(content, kind) {
                 out.extend_from_slice(b" (str");
                 bytes(out, &v);
                 out.push(b')');
                 return 1;
             }
+            let enc = (kind != Lit::Regexp && !content.contains(&b'\\'))
+                .then(|| crate::source::encodings::recognize_encoding(self.src).ok().flatten())
+                .flatten();
+            let utf8 = enc.and_then(|e| Some((e.to_utf8(content)?, e.to_utf8(unescaped)?)));
+            let Some((c, u)) = utf8 else {
+                out.extend_from_slice(b" (str?raw");
+                bytes(out, content);
+                out.push(b')');
+                return 1;
+            };
+            return self.str_parts_utf8(&c, &u, kind, out);
         }
-        if self.transcoded && !unescaped.is_ascii() && content.contains(&b'\\') {
-            out.extend_from_slice(b" (str?raw");
-            bytes(out, content);
-            out.push(b')');
-            return 1;
-        }
+        self.str_parts_utf8(content, unescaped, kind, out)
+    }
+
+    /// [`Self::str_parts`] for a value Parser sees as is (UTF-8, binary,
+    /// or already re-encoded).
+    fn str_parts_utf8(&self, content: &[u8], unescaped: &[u8], kind: Lit, out: &mut Vec<u8>) -> usize {
         if kind == Lit::Squiggly {
             let lines = |s: &[u8]| s.split_inclusive(|&b| b == b'\n').count();
             if lines(content) > 1 && lines(content) == lines(unescaped) {
                 let pairs = content
                     .split_inclusive(|&b| b == b'\n')
                     .zip(unescaped.split_inclusive(|&b| b == b'\n'));
-                return pairs.map(|(c, u)| self.str_parts(c, u, kind, out)).sum();
+                return pairs.map(|(c, u)| self.str_parts_utf8(c, u, kind, out)).sum();
             }
             let pre;
             let pre = if self.stale_heredoc_hash {
@@ -2719,6 +2731,9 @@ mod tests {
         assert!(!equal(b"\"\xe9\"", b"\"\\351\""));
         assert!(equal(b"\"\\xE9\"", b"\"\\351\""));
         assert!(!equal(b"\"\xe9\\M-\\n\"", b"\"\xe9\\n\""));
+        // Source bytes that happen to spell the re-encoded value.
+        assert!(!equal(b"\"\xe9\\n\"", b"\"\xc3\xa9\n\""));
+        assert!(equal(b"\"\xe9\n\"", b"\"\xe9\n\""));
     }
 
     #[test]
