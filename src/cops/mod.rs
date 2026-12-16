@@ -116,6 +116,9 @@
 //! cop stops where upstream's callback stopped. When the exception comes
 //! from a corrector block, ask [`FileContext::enabled_lines`] first:
 //! upstream does not run the block for an offense a directive disables.
+//! An exception from `on_investigation_end`, which has no node, goes to
+//! [`FileContext::cop_error_at_end`] instead: upstream reports it after the
+//! walk's.
 //!
 //! # Directives
 //!
@@ -182,6 +185,8 @@ pub struct FileContext<'a> {
     /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
     /// drained by the runner after each cop.
     pub errors: std::cell::RefCell<Vec<CopError>>,
+    /// Those raised in `on_investigation_end` ([`Self::cop_error_at_end`]).
+    pub end_errors: std::cell::RefCell<Vec<CopError>>,
     /// The file's directives (`processed_source.comment_config`), even with
     /// `--ignore-disable-comments`. Cops that ask whether a cop is enabled
     /// use [`Self::enabled_line`], [`Self::enabled_lines`] or
@@ -260,6 +265,7 @@ impl<'a> FileContext<'a> {
             tokens: std::cell::OnceCell::new(),
             variable_force_tree: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
+            end_errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
             autocorrect: false,
@@ -310,6 +316,13 @@ impl<'a> FileContext<'a> {
     #[allow(dead_code)] // used by cops that reproduce upstream exceptions
     pub fn cop_error(&self, error: CopError) {
         self.errors.borrow_mut().push(error);
+    }
+
+    /// [`Self::cop_error`] for an exception raised in
+    /// `on_investigation_end`, which upstream reports after every error of
+    /// the walk (`Commissioner#investigate` runs the callbacks in order).
+    pub fn cop_error_at_end(&self, error: CopError) {
+        self.end_errors.borrow_mut().push(error);
     }
 
     /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:

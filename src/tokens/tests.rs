@@ -288,3 +288,28 @@ fn whitequark_newline_before_comment_at_end_of_file() {
     // Prism-based tokens defer it past the run either way.
     assert_eq!(dump("a\n# y")[1].0, "tCOMMENT");
 }
+
+#[test]
+fn whitequark_heredoc_empty_lines_do_not_stop_the_comment_lookahead() {
+    let kinds = |src: &str| -> Vec<String> {
+        whitequark_dump(src)
+            .into_iter()
+            .skip_while(|(k, _, _, _)| k != "tRPAREN")
+            .map(|(k, _, _, _)| k)
+            .collect()
+    };
+    // The lexer resumes after the heredoc's body: an empty line inside it
+    // (in its text or in an interpolation) is not between the newline and
+    // the comment, so the newline still follows the comment.
+    for src in [
+        "foo(<<~X)\nx\n\ny\nX\n# c\n",
+        "foo(<<~X)\n#{a\n\n}\nX\n# c\n",
+    ] {
+        assert_eq!(kinds(src), ["tRPAREN", "tCOMMENT", "tNL"], "{src:?}");
+    }
+    // An empty line after the body does stop it.
+    assert_eq!(
+        kinds("foo(<<~X)\nx\n\nX\n\n# c\n"),
+        ["tRPAREN", "tNL", "tCOMMENT"]
+    );
+}

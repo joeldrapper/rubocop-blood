@@ -440,7 +440,7 @@ impl super::ConfiguredCop for Config {
             let mut allowed = false;
             for (re, fixed) in &self.patterns {
                 if high && *fixed {
-                    file.cop_error(super::CopError {
+                    file.cop_error_at_end(super::CopError {
                         cop: COP_NAME,
                         line: None,
                         column: None,
@@ -2155,6 +2155,7 @@ mod tests {
             .errors
             .borrow()
             .iter()
+            .chain(file.end_errors.borrow().iter())
             .map(|e| (e.class.clone(), e.line.unwrap_or(0), e.column.unwrap_or(0)))
             .collect();
         std::fs::remove_dir_all(&dir).ok();

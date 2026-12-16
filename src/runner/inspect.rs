@@ -989,6 +989,7 @@ fn run_native(
     // and those of its walk, in team order.
     let mut before_walk = vec![];
     let mut walks = vec![];
+    let mut after_walk = vec![];
     for &name in names {
         if !super::profile::time("(cop selection)", || runs(name)) {
             continue;
@@ -1073,6 +1074,7 @@ fn run_native(
         }
         walk.extend(clobbers.map(|c| (c, Raised::Clobber(name))));
         walks.push(walk);
+        after_walk.extend(fctx.end_errors.take().into_iter().map(Raised::Error));
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
                 order: order.get(name).copied().unwrap_or(usize::MAX),
@@ -1082,7 +1084,7 @@ fn run_native(
             });
         }
     }
-    report_raised(ctx, rep, &path_str(path), before_walk, walks);
+    report_raised(ctx, rep, &path_str(path), before_walk, walks, after_walk);
 }
 
 /// An error a native cop's investigation raised.
@@ -1099,14 +1101,15 @@ enum Raised<'a> {
 /// errors without a node of the cops that join it), then the walk's, where
 /// cops take turns at each node, in team order. A node is placed by where
 /// it starts, which is where the error is reported: each cop's own errors
-/// stay in its visit order. (No native cop raises in
-/// `on_investigation_end`.)
+/// stay in its visit order. Last, those of `on_investigation_end`, in
+/// team order.
 fn report_raised(
     ctx: &RunCtx,
     rep: &mut FileReport,
     pstr: &str,
     mut before_walk: Vec<(bool, Raised<'_>)>,
     walks: Vec<Vec<((usize, usize), Raised<'_>)>>,
+    after_walk: Vec<Raised<'_>>,
 ) {
     let report = |rep: &mut FileReport, r: Raised<'_>, at: Option<(usize, usize)>| match r {
         Raised::Error(e) => report_cop_error(
@@ -1140,6 +1143,9 @@ fn report_raised(
         let Some((at, i)) = next else { break };
         let (_, r) = walks[i].next().unwrap();
         report(rep, r, Some(at));
+    }
+    for r in after_walk {
+        report(rep, r, None);
     }
 }
 

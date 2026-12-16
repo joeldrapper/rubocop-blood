@@ -17,6 +17,11 @@ fn scratch(name: &str) -> PathBuf {
 fn stderr(dir: &Path, config: &str, source: &str, args: &[&str]) -> String {
     std::fs::write(dir.join(".rubocop.yml"), config).unwrap();
     std::fs::write(dir.join("a.rb"), source).unwrap();
+    stderr_of(dir, args)
+}
+
+/// [`stderr`] with `.rubocop.yml` and `a.rb` already written.
+fn stderr_of(dir: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_rubocop-native"))
         .args(["--cache", "false", "--format", "emacs"])
         .args(args)
@@ -90,6 +95,41 @@ fn infinite_loop_names_the_cops_in_team_order() {
             "Infinite loop detected in DIR/a.rb and caused by \
              Layout/EmptyLines -> Layout/EmptyLineBetweenDefs, Layout/LineLength\n"
         ),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An error from `on_investigation_end` (no node) comes after the walk's:
+/// `Layout/LineLength`'s binary-line `Encoding::CompatibilityError` after
+/// its `NoMethodError` past the `__END__` cut.
+#[test]
+fn investigation_end_errors_come_after_the_walk() {
+    let dir = scratch("end-error-order");
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\nLayout/LineLength:\n  Max: 20\n  \
+         AllowedPatterns: [!ruby/regexp \"/\u{e9}/\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("a.rb"),
+        &b"# encoding: binary\nx = \"\xff aaaaaaaaaaaaaaaaaaaaaaaaaa\"\nfoo(<<~X)\n__END__\n\
+           #{bar(aaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)}\nX\n"[..],
+    )
+    .unwrap();
+    let err = stderr_of(&dir, &["--only", "Layout/LineLength"]);
+    let errors: Vec<&str> = err
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .filter(|l| l.starts_with("An error occurred while Layout"))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "An error occurred while Layout/LineLength cop was inspecting DIR/a.rb:5:2.",
+            "An error occurred while Layout/LineLength cop was inspecting DIR/a.rb.",
+        ],
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

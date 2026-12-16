@@ -366,8 +366,15 @@ pub fn translate(src: &[u8], lexed: &[PTok], whitequark: Option<&Whitequark>) ->
             // Parser's lexer emits the newline at the first empty line in a
             // run of comments.
             let empty_line_before = || {
+                // The lexer resumes after the bodies of the newline's
+                // heredocs, whose empty lines do not count.
                 let prev_end = tokens.last().map_or(0, |t| t.end);
-                src[prev_end.min(token.start as usize)..token.start as usize]
+                let from = if last_heredoc_end as usize > prev_end {
+                    last_heredoc_end as usize - 1
+                } else {
+                    prev_end
+                };
+                src[from.min(token.start as usize)..token.start as usize]
                     .windows(2)
                     .any(|w| w == b"\n\n")
             };
