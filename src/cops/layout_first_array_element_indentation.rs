@@ -41,9 +41,9 @@ pub const COP_NAME: &str = "Layout/FirstArrayElementIndentation";
 pub struct FirstArrayElementIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FirstArrayElementIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g19, 33 offenses), 10 edge configs (1276 offenses, -a/-A identical) and all 10 corpus variants (358 offenses, -a/-A 0 correction diffs); cargo test and clippy clean",
+    notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 56 spec examples, 699 corpus offenses, 12 edge configs covering all three styles, fixed array alignment, tabs and widths 0/4/7.",
 };
 
 #[derive(Debug)]

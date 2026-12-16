@@ -43,9 +43,9 @@ const MSG_KWSPLAT: &str =
 pub struct HashAlignment;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g24, 98 offenses), all 10 corpus variants (2,366 offenses) plain and native -a/-A, edge configs incl. ParserEq pair equality",
+    notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 157 spec examples, 4026 corpus offenses, 12 edge configs covering key, separator, table, multiple styles and all last-argument modes.",
 };
 
 /// The alignment classes of `HashAlignmentStyles`.
