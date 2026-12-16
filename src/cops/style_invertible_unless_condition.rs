@@ -101,7 +101,8 @@ impl super::NativeCop for InvertibleUnlessCondition {
             inverse,
             symbol,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
-            pre33: config.target_ruby_version() < 3.3,
+            legacy_static_regexp: config.parser_engine() == "parser_whitequark"
+                && config.target_ruby_version() < 3.3,
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
@@ -118,7 +119,7 @@ struct Configured {
     symbol: HashSet<Vec<u8>>,
     safe: bool,
     /// Parser `@parser.version < 33` (static-regexp rule).
-    pre33: bool,
+    legacy_static_regexp: bool,
     /// `ParserEngine: parser_whitequark` (non-ASCII constant names).
     whitequark: bool,
 }
@@ -154,7 +155,7 @@ fn range(node: &Node<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-fn classify<'pr>(node: &Node<'pr>, pre33: bool, whitequark: bool) -> Cond<'pr> {
+fn classify<'pr>(node: &Node<'pr>, legacy_static_regexp: bool, whitequark: bool) -> Cond<'pr> {
     if let Some(p) = node.as_parentheses_node() {
         return match p.body() {
             None => Cond::OtherBegin,
@@ -184,7 +185,7 @@ fn classify<'pr>(node: &Node<'pr>, pre33: bool, whitequark: bool) -> Cond<'pr> {
         if c.name().as_slice() == b"=~"
             && c.call_operator_loc().is_none()
             && c.receiver()
-                .is_some_and(|r| super::style_string_methods::static_regexp(&r, pre33))
+                .is_some_and(|r| super::util::static_regexp(&r, legacy_static_regexp))
         {
             return Cond::Other;
         }
@@ -251,18 +252,20 @@ impl Checker<'_, '_> {
     }
 
     fn invertible(&self, node: &Node<'_>) -> Result<bool, Raise> {
-        Ok(match classify(node, self.cfg.pre33, self.cfg.whitequark) {
-            Cond::Begin(child) => self.invertible(&child)?,
-            Cond::OtherBegin | Cond::Other => false,
-            Cond::Send(call) => {
-                if self.inheritance_check(&call)? {
-                    return Ok(false);
+        Ok(
+            match classify(node, self.cfg.legacy_static_regexp, self.cfg.whitequark) {
+                Cond::Begin(child) => self.invertible(&child)?,
+                Cond::OtherBegin | Cond::Other => false,
+                Cond::Send(call) => {
+                    if self.inheritance_check(&call)? {
+                        return Ok(false);
+                    }
+                    let name = call.name().as_slice();
+                    name == b"!" || self.cfg.inverse.contains_key(name)
                 }
-                let name = call.name().as_slice();
-                name == b"!" || self.cfg.inverse.contains_key(name)
-            }
-            Cond::Logical(_, lhs, rhs, _) => self.invertible(&lhs)? && self.invertible(&rhs)?,
-        })
+                Cond::Logical(_, lhs, rhs, _) => self.invertible(&lhs)? && self.invertible(&rhs)?,
+            },
+        )
     }
 
     fn inheritance_check(&self, call: &CallNode<'_>) -> Result<bool, Raise> {
@@ -286,7 +289,7 @@ impl Checker<'_, '_> {
     }
 
     fn preferred(&self, node: &Node<'_>) -> String {
-        match classify(node, self.cfg.pre33, self.cfg.whitequark) {
+        match classify(node, self.cfg.legacy_static_regexp, self.cfg.whitequark) {
             Cond::Begin(child) => format!("({})", self.preferred(&child)),
             Cond::Send(call) => self.preferred_send(&call),
             Cond::Logical(is_or, lhs, rhs, op) => {
@@ -346,7 +349,7 @@ impl Checker<'_, '_> {
     /// Upstream's `autocorrect`; `Err` where `corrector.replace(nil, ...)`
     /// raises.
     fn autocorrect(&self, c: &mut Corrector, node: &Node<'_>) -> Result<(), ()> {
-        match classify(node, self.cfg.pre33, self.cfg.whitequark) {
+        match classify(node, self.cfg.legacy_static_regexp, self.cfg.whitequark) {
             Cond::Begin(child) => self.autocorrect(c, &child),
             Cond::Send(call) => {
                 let Some(sel) = call.message_loc() else {

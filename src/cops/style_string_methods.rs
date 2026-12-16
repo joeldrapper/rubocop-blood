@@ -23,6 +23,7 @@
 //! * `a.()` is a `send` of `call` without a selector: `add_offense(nil)`
 //!   raises `RuntimeError`, reported as the same cop error.
 
+use super::util::static_regexp;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::Visit;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ struct Configured {
     preferred: HashMap<Vec<u8>, String>,
     safe: bool,
     /// The Parser version is below 33 (target Ruby < 3.3).
-    pre33: bool,
+    legacy_static_regexp: bool,
     /// A parameterless block's `it` is `(send nil :it)`: anything but
     /// `Prism::Translation::Parser` for target Ruby 3.4+ (Prism parses it
     /// as an `ItLocalVariableReadNode` regardless).
@@ -131,7 +132,8 @@ impl super::NativeCop for StringMethods {
         Ok(Box::new(Configured {
             preferred,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
-            pre33: config.target_ruby_version() < 3.3,
+            legacy_static_regexp: config.parser_engine() == "parser_whitequark"
+                && config.target_ruby_version() < 3.3,
             it_send: !config.it_block(),
             numparam_send: config.target_ruby_version() < 2.7,
             fold_signed_numeric: config.parser_engine() == "parser_whitequark",
@@ -169,39 +171,6 @@ impl super::ConfiguredCop for Configured {
         }
         finder.offenses
     }
-}
-
-/// Parser's `static_regexp_node`: a regexp literal without interpolation;
-/// before Ruby 3.3 (`@parser.version < 33`) also one whose interpolations
-/// hold only string literals (`static_string`). `Regexp.new` raising on the
-/// static source is not reproduced.
-pub fn static_regexp(node: &ruby_prism::Node<'_>, pre33: bool) -> bool {
-    if node.as_regular_expression_node().is_some() {
-        return true;
-    }
-    let Some(re) = node.as_interpolated_regular_expression_node() else {
-        return false;
-    };
-    pre33 && re.parts().iter().all(|p| static_string(&p))
-}
-
-/// Parser's `static_string` for one part: `str`, or a `begin` of them.
-fn static_string(node: &ruby_prism::Node<'_>) -> bool {
-    if node.as_string_node().is_some() || node.as_source_file_node().is_some() {
-        return true;
-    }
-    if let Some(e) = node.as_embedded_statements_node() {
-        return e
-            .statements()
-            .is_none_or(|s| s.body().iter().all(|n| static_string(&n)));
-    }
-    if let Some(p) = node.as_parentheses_node() {
-        return p.body().is_none_or(|b| match b.as_statements_node() {
-            Some(s) => s.body().iter().all(|n| static_string(&n)),
-            None => static_string(&b),
-        });
-    }
-    false
 }
 
 struct Finder<'a> {
@@ -260,7 +229,7 @@ impl<'pr> Visit<'pr> for Finder<'_> {
             && node.call_operator_loc().is_none()
             && node
                 .receiver()
-                .is_some_and(|r| static_regexp(&r, self.cfg.pre33));
+                .is_some_and(|r| static_regexp(&r, self.cfg.legacy_static_regexp));
         // Under `parser_whitequark`, `- 1` is a numeric literal.
         let folded = self.cfg.fold_signed_numeric && super::util::signed_numeric(node).is_some();
         if !match_op && !folded {

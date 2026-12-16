@@ -24,7 +24,7 @@
 //!
 //! Parser node equality (`==`: type and children, not locations) is
 //! reproduced by serializing both sides to a Parser-shaped s-expression
-//! (`util::parser_equal`, `==` rather than `eql?`, so `1i == 1.0i`); node
+//! (`util::ParserEq::equal`, `==` rather than `eql?`, so `1i == 1.0i`); node
 //! kinds without a dedicated case fall back to their source text.
 //!
 //! `AllowRBSInlineAnnotation` asks whether a `#:` comment is associated with a
@@ -40,7 +40,7 @@
 //! multi-line strings into `dstr` parts and the `array` around `rescue`
 //! exception lists in the association walk.
 
-use super::util::{literal_block, offense, parser_args, parser_equal, send_range};
+use super::util::{ParserEq, literal_block, offense, parser_args, send_range, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -94,8 +94,20 @@ impl super::ConfiguredCop for Cfg {
         } else {
             None
         };
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let version = file.config.target_ruby_version();
+        let enc = file.source.encoding();
         let mut c = Checker {
-            src,
+            eq: ParserEq {
+                src,
+                file_path: Some(file.path.as_os_str().as_encoded_bytes()),
+                fold_signed_numeric: whitequark,
+                legacy_static_regexp: whitequark && version < 3.3,
+                it_blocks: file.config.it_block(),
+                stale_heredoc_hash: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: version >= 2.7,
+            },
             annotated,
             offenses: vec![],
             seen: HashSet::new(),
@@ -887,22 +899,16 @@ impl<'pr> Assoc<'_> {
 // ---------------------------------------------------------------------------
 // Parser node equality.
 
-fn opt_eq(src: &[u8], a: Option<&Node<'_>>, b: Option<&Node<'_>>) -> bool {
+fn opt_eq(eq: &ParserEq<'_>, a: Option<&Node<'_>>, b: Option<&Node<'_>>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => parser_equal(src, a, b),
+        (Some(a), Some(b)) => eq.equal(a, b),
         _ => false,
     }
 }
 
-fn list_eq(src: &[u8], a: &[Node<'_>], b: &[Node<'_>]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| parser_equal(src, x, y))
-}
-
-/// `call_type?`: a `send`/`csend` (a call with a literal block is a `block`).
-fn is_call(node: &Node<'_>) -> bool {
-    node.as_call_node()
-        .is_some_and(|c| literal_block(&c).is_none())
+fn list_eq(eq: &ParserEq<'_>, a: &[Node<'_>], b: &[Node<'_>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eq.equal(x, y))
 }
 
 /// A Parser `send`/`csend` reader for `reader_self_assignment?`.
@@ -939,24 +945,24 @@ fn const_parts<'pr>(node: &Node<'pr>) -> Option<(Ns<'pr>, Vec<u8>)> {
     Some((ns, p.name().map_or(vec![], |n| n.as_slice().to_vec())))
 }
 
-fn ns_eq(src: &[u8], a: &Ns<'_>, b: &Ns<'_>) -> bool {
+fn ns_eq(eq: &ParserEq<'_>, a: &Ns<'_>, b: &Ns<'_>) -> bool {
     match (a, b) {
         (Ns::Nil, Ns::Nil) | (Ns::Cbase, Ns::Cbase) => true,
-        (Ns::Node(a), Ns::Node(b)) => parser_equal(src, a, b),
+        (Ns::Node(a), Ns::Node(b)) => eq.equal(a, b),
         _ => false,
     }
 }
 
 /// `node.namespace == rhs.namespace && node.short_name == rhs.short_name`.
-fn casgn_self(src: &[u8], ns: Ns<'_>, name: &[u8], rhs: &Node<'_>) -> bool {
-    const_parts(rhs).is_some_and(|(rns, rname)| ns_eq(src, &ns, &rns) && name == rname)
+fn casgn_self(eq: &ParserEq<'_>, ns: Ns<'_>, name: &[u8], rhs: &Node<'_>) -> bool {
+    const_parts(rhs).is_some_and(|(rns, rname)| ns_eq(eq, &ns, &rns) && name == rname)
 }
 
 // ---------------------------------------------------------------------------
 // The cop.
 
 struct Checker<'a> {
-    src: &'a [u8],
+    eq: ParserEq<'a>,
     /// With `AllowRBSInlineAnnotation`: the nodes a `#:` comment belongs to.
     annotated: Option<HashSet<Key>>,
     offenses: Vec<Offense>,
@@ -990,6 +996,25 @@ impl Checker<'_> {
         self.add((l.start() as usize, l.end() as usize));
     }
 
+    fn is_call(&self, node: &Node<'_>) -> bool {
+        if let Some(local) = node.as_local_variable_read_node() {
+            return !self.eq.numblock && matches!(local.name().as_slice(), [b'_', b'1'..=b'9']);
+        }
+        if node.as_it_local_variable_read_node().is_some() {
+            return !self.eq.it_blocks;
+        }
+        node.as_call_node().is_some_and(|c| {
+            literal_block(&c).is_none()
+                && !(self.eq.fold_signed_numeric && signed_numeric(&c).is_some())
+                // `/re/ =~ s` on a static regexp is `match_with_lvasgn`.
+                && !(c.name().as_slice() == b"=~"
+                    && c.call_operator_loc().is_none()
+                    && c.receiver().is_some_and(|r| {
+                        super::util::static_regexp(&r, self.eq.legacy_static_regexp)
+                    }))
+        })
+    }
+
     /// `on_send` for a `[]=` send: `handle_key_assignment`.
     fn key_assignment(&self, receiver: Option<Node<'_>>, args: &[Node<'_>]) -> bool {
         let Some((value, keys)) = args.split_last() else {
@@ -1002,10 +1027,10 @@ impl Checker<'_> {
         if literal_block(&value).is_some() || value.name().as_slice() != b"[]" {
             return false;
         }
-        opt_eq(self.src, receiver.as_ref(), value.receiver().as_ref())
-            && !keys.iter().any(is_call)
+        opt_eq(&self.eq, receiver.as_ref(), value.receiver().as_ref())
+            && !keys.iter().any(|key| self.is_call(key))
             && list_eq(
-                self.src,
+                &self.eq,
                 keys,
                 &parser_args(value.arguments(), value.block()),
             )
@@ -1023,7 +1048,7 @@ impl Checker<'_> {
             // `handle_attribute_assignment`.
             reader(&args[0]).is_some_and(|r| {
                 r.args.is_empty()
-                    && opt_eq(self.src, call.receiver().as_ref(), r.receiver.as_ref())
+                    && opt_eq(&self.eq, call.receiver().as_ref(), r.receiver.as_ref())
                     && r.name == name[..name.len() - 1]
             })
         } else {
@@ -1103,15 +1128,15 @@ impl Checker<'_> {
         } else if let Some(n) = node.as_global_variable_and_write_node() {
             gvar_read(value, n.name().as_slice())
         } else if let Some(n) = node.as_constant_or_write_node() {
-            casgn_self(self.src, Ns::Nil, n.name().as_slice(), value)
+            casgn_self(&self.eq, Ns::Nil, n.name().as_slice(), value)
         } else if let Some(n) = node.as_constant_and_write_node() {
-            casgn_self(self.src, Ns::Nil, n.name().as_slice(), value)
+            casgn_self(&self.eq, Ns::Nil, n.name().as_slice(), value)
         } else if let Some(n) = node.as_constant_path_or_write_node() {
             let (ns, name) = const_parts(&n.target().as_node()).expect("const");
-            casgn_self(self.src, ns, &name, value)
+            casgn_self(&self.eq, ns, &name, value)
         } else if let Some(n) = node.as_constant_path_and_write_node() {
             let (ns, name) = const_parts(&n.target().as_node()).expect("const");
-            casgn_self(self.src, ns, &name, value)
+            casgn_self(&self.eq, ns, &name, value)
         } else if let Some(n) = node.as_call_or_write_node() {
             let lhs = Reader {
                 csend: n.is_safe_navigation(),
@@ -1159,9 +1184,9 @@ impl Checker<'_> {
         };
         rhs.csend == lhs.csend
             && rhs.name == lhs.name
-            && opt_eq(self.src, lhs.receiver.as_ref(), rhs.receiver.as_ref())
-            && list_eq(self.src, &lhs.args, &rhs.args)
-            && !lhs.args.iter().any(is_call)
+            && opt_eq(&self.eq, lhs.receiver.as_ref(), rhs.receiver.as_ref())
+            && list_eq(&self.eq, &lhs.args, &rhs.args)
+            && !lhs.args.iter().any(|key| self.is_call(key))
     }
 }
 
@@ -1267,7 +1292,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let value = node.value();
-        if casgn_self(self.src, Ns::Nil, node.name().as_slice(), &value)
+        if casgn_self(&self.eq, Ns::Nil, node.name().as_slice(), &value)
             && !self.annotated(Some(real_key(&value)))
         {
             self.add_node(&node.as_node());
@@ -1278,7 +1303,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
         let value = node.value();
         let (ns, name) = const_parts(&node.target().as_node()).expect("const");
-        if casgn_self(self.src, ns, &name, &value) && !self.annotated(Some(real_key(&value))) {
+        if casgn_self(&self.eq, ns, &name, &value) && !self.annotated(Some(real_key(&value))) {
             self.add_node(&node.as_node());
         }
         ruby_prism::visit_constant_path_write_node(self, node);
@@ -1323,4 +1348,81 @@ fn or_asgn_value<'pr>(node: &Node<'pr>) -> Node<'pr> {
         as_index_and_write_node
     );
     unreachable!("or_asgn_value on a non-or_asgn node")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+
+    #[test]
+    fn compares_receivers_namespaces_and_keys_under_the_configured_parser() {
+        let src = "a[- 1] = a[-1]
+a[- 1] ||= a[- 1]
+a[+ 1] &&= a[1]
+foo(- 1).x = foo(-1).x
+foo(- 1)::X = foo(-1)::X
+a[proc { it }] = a[proc { it() }]
+proc { a[it] = a[it] }
+proc { a[it] ||= a[it] }
+proc { it }.x = proc { it() }.x
+a[f] = a[f]
+proc { a[_1] = a[_1()] }
+proc { a[_1] = a[_1] }
+proc { a[_9] ||= a[_9] }
+a[/x/ =~ s] = a[/x/ =~ s]
+a[/#{\"x\"}/ =~ s] = a[/#{\"x\"}/ =~ s]
+";
+        for (engine, version, expected) in [
+            (
+                "parser_whitequark",
+                "2.6",
+                &[1, 2, 3, 4, 5, 6, 9, 14, 15][..],
+            ),
+            (
+                "parser_whitequark",
+                "2.7",
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 15][..],
+            ),
+            (
+                "parser_whitequark",
+                "3.4",
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13, 14][..],
+            ),
+            ("parser_prism", "3.3", &[6, 9, 12, 13, 14][..]),
+            ("parser_prism", "3.4", &[7, 8, 12, 13, 14][..]),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-self-assignment-{}-{engine}-{version}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".rubocop.yml"),
+                format!("AllCops:\n  TargetRubyVersion: {version}\n  ParserEngine: {engine}\n"),
+            )
+            .unwrap();
+            let mut opts = ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            let cop = SelfAssignment
+                .configure(&config.for_badge_owned(COP_NAME), &config)
+                .unwrap();
+            let path = dir.join("t.rb");
+            let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+            let parse = ruby_prism::parse(&source.raw);
+            let file = FileContext::new(&path, &source, &parse, &config);
+            let lines: Vec<_> = cop
+                .investigate(&file)
+                .iter()
+                .map(|o| source.line_index().line_of(o.begin) + 1)
+                .collect();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(lines, expected, "{engine} {version}");
+        }
+    }
 }

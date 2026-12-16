@@ -83,9 +83,10 @@ pub struct ParserEq<'a> {
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
     /// escape (`"\xE9"`) does not. Prism's values hold both as source bytes,
-    /// so a non-ASCII value whose source has an escape is compared by its
-    /// source text instead. (This misses `"\u00e9" == "é"`-style equalities
-    /// in such files.)
+    /// so a one-line `"..."`/`'...'` value is rebuilt from its source
+    /// re-encoded to UTF-8 (`"é" == "\u00e9"`, `"é" != "\xE9"`), and other
+    /// non-ASCII values whose source has an escape are compared by their
+    /// source text.
     pub transcoded: bool,
     /// A block reading `_1` is a `numblock` (Ruby 2.7 on); else it is a
     /// `block` with empty `(args)` and its `_1` a method call.
@@ -109,22 +110,6 @@ pub enum BlockParams {
 /// [`Config::it_block`]: crate::config::Config::it_block
 pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
     config.it_block()
-}
-
-/// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
-/// [`ParserEq::equal`].
-pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
-    ParserEq {
-        src,
-        file_path: None,
-        fold_signed_numeric: false,
-        legacy_static_regexp: false,
-        it_blocks: false,
-        stale_heredoc_hash: false,
-        transcoded: false,
-        numblock: true,
-    }
-    .equal(a, b)
 }
 
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
@@ -469,8 +454,47 @@ impl ParserEq<'_> {
             self.opt(out, n.expression());
         } else if let Some(n) = node.as_array_node() {
             open(out, b"array");
+            // A `%w`/`%i` element has no opening of its own, so `string`
+            // would read its escapes as a `"..."`'s: in a transcoded file an
+            // escaped non-ASCII one keeps comparing its source text.
+            let words = n
+                .opening_loc()
+                .is_some_and(|o| o.as_slice().starts_with(b"%w") || o.as_slice().starts_with(b"%i"));
             for e in &n.elements() {
-                self.opt(out, Some(e));
+                let raw = e.as_string_node().filter(|s| {
+                    words
+                        && self.transcoded
+                        && !s.unescaped().is_ascii()
+                        && s.content_loc().as_slice().contains(&b'\\')
+                });
+                // A `%I` element interpolates like a `:"..."`.
+                let isym = e.as_symbol_node().filter(|y| {
+                    self.transcoded
+                        && !y.unescaped().is_ascii()
+                        && n.opening_loc().is_some_and(|o| o.as_slice().starts_with(b"%I"))
+                });
+                if let Some(s) = raw {
+                    out.extend_from_slice(b" (str?raw");
+                    bytes(out, s.content_loc().as_slice());
+                    bytes(out, s.unescaped());
+                    out.push(b')');
+                } else if let Some(y) = isym {
+                    let content = y.content_loc().as_slice();
+                    match self.transcoded_value(content, Lit::Interp) {
+                        Some(v) => {
+                            out.extend_from_slice(b" (sym");
+                            bytes(out, &v);
+                        }
+                        None => {
+                            out.extend_from_slice(b" (sym?raw");
+                            bytes(out, content);
+                            bytes(out, y.unescaped());
+                        }
+                    }
+                    out.push(b')');
+                } else {
+                    self.opt(out, Some(e));
+                }
             }
         } else if let Some(n) = node.as_hash_node() {
             open(out, b"hash");
@@ -1432,24 +1456,8 @@ impl ParserEq<'_> {
         if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
             return false;
         }
-        match call.receiver() {
-            Some(r) if r.as_regular_expression_node().is_some() => true,
-            Some(r) => {
-                self.legacy_static_regexp
-                    && r.as_interpolated_regular_expression_node()
-                        .is_some_and(|re| {
-                            re.parts().iter().all(|p| {
-                                p.as_string_node().is_some()
-                                    || p.as_embedded_statements_node().is_some_and(|e| {
-                                        e.statements().is_none_or(|s| {
-                                            s.body().iter().all(|b| b.as_string_node().is_some())
-                                        })
-                                    })
-                            })
-                        })
-            }
-            None => false,
-        }
+        call.receiver()
+            .is_some_and(|r| super::static_regexp(&r, self.legacy_static_regexp))
     }
 
     /// Arguments as separate Parser children (`yield`, `return`, ...).
@@ -1566,6 +1574,35 @@ impl ParserEq<'_> {
                 return;
             }
         }
+        if self.transcoded && !n.unescaped().is_ascii() {
+            // As for strings (see `str_parts`): Parser's value is the
+            // source re-encoded to UTF-8, then unescaped.
+            let content = n.content_loc().as_slice();
+            let value = match kind {
+                Some(kind) => self.transcoded_value(content, kind),
+                None => None,
+            }
+            .or_else(|| {
+                if content.contains(&b'\\') {
+                    return None;
+                }
+                let enc = crate::source::encodings::recognize_encoding(self.src).ok()??;
+                enc.to_utf8(n.unescaped())
+            });
+            match value {
+                Some(v) => {
+                    out.extend_from_slice(b"(sym");
+                    bytes(out, &v);
+                }
+                None => {
+                    out.extend_from_slice(b"(sym?raw");
+                    bytes(out, content);
+                    bytes(out, n.unescaped());
+                }
+            }
+            out.push(b')');
+            return;
+        }
         out.extend_from_slice(b"(sym");
         bytes(out, n.unescaped());
         out.push(b')');
@@ -1594,8 +1631,9 @@ impl ParserEq<'_> {
                 _ => Lit::Interp,
             },
         };
+        let content = n.content_loc().as_slice();
         let mut parts = vec![];
-        let count = self.str_parts(n.content_loc().as_slice(), n.unescaped(), kind, &mut parts);
+        let count = self.str_parts(content, n.unescaped(), kind, &mut parts);
         if count == 1 {
             out.extend_from_slice(&parts[1..]);
         } else {
@@ -1605,6 +1643,28 @@ impl ParserEq<'_> {
         }
     }
 
+    /// Parser's value of a one-line `"..."` or `'...'` literal in a
+    /// transcoded file: its source re-encoded to UTF-8, then unescaped.
+    fn transcoded_value(&self, content: &[u8], kind: Lit) -> Option<Vec<u8>> {
+        let quote: &[u8] = match kind {
+            Lit::Interp => b"\"",
+            // `%q` may escape its own delimiter, which `'` doesn't know.
+            Lit::Plain if !content.contains(&b'\\') => b"'",
+            _ => return None,
+        };
+        // `unescape_string` drops the meta/control flag of a simple escape
+        // (`"\M-\n"`), so those keep the source-text comparison.
+        let meta_or_control = content
+            .windows(2)
+            .any(|w| w[0] == b'\\' && matches!(w[1], b'M' | b'C' | b'c'));
+        if content.contains(&b'\n') || meta_or_control {
+            return None;
+        }
+        let enc = crate::source::encodings::recognize_encoding(self.src).ok()??;
+        let utf8 = enc.to_utf8(content)?;
+        Some(crate::tokens::unescape_string(&utf8, quote))
+    }
+
     /// The `str` children (each preceded by a space) for a literal's
     /// `content` (raw source) and its `unescaped` value: one per source
     /// line (a `<<~` line keeps its pre-dedent value too, see the module doc).
@@ -1612,19 +1672,46 @@ impl ParserEq<'_> {
         if kind == Lit::Regexp && content.is_empty() {
             return 0;
         }
-        if self.transcoded && !unescaped.is_ascii() && content.contains(&b'\\') {
-            out.extend_from_slice(b" (str?raw");
-            bytes(out, content);
-            out.push(b')');
-            return 1;
+        if self.transcoded && !unescaped.is_ascii() {
+            // Parser lexes the source re-encoded to UTF-8, so a literal
+            // character changes bytes and an escape's bytes do not
+            // (`"é" == "\u00e9"`, `"é" != "\xE9"`). A one-line string
+            // gets that value, as does one without escapes (whose value is
+            // its source); others keep comparing their source text, under
+            // a tag of their own so it can't match a re-encoded value (and
+            // with their value, which tells `%q(\))` from `'\)'`).
+            if let Some(v) = self.transcoded_value(content, kind) {
+                out.extend_from_slice(b" (str");
+                bytes(out, &v);
+                out.push(b')');
+                return 1;
+            }
+            let enc = (kind != Lit::Regexp && !content.contains(&b'\\'))
+                .then(|| crate::source::encodings::recognize_encoding(self.src).ok().flatten())
+                .flatten();
+            let utf8 = enc.and_then(|e| Some((e.to_utf8(content)?, e.to_utf8(unescaped)?)));
+            let Some((c, u)) = utf8 else {
+                out.extend_from_slice(b" (str?raw");
+                bytes(out, content);
+                bytes(out, unescaped);
+                out.push(b')');
+                return 1;
+            };
+            return self.str_parts_utf8(&c, &u, kind, out);
         }
+        self.str_parts_utf8(content, unescaped, kind, out)
+    }
+
+    /// [`Self::str_parts`] for a value Parser sees as is (UTF-8, binary,
+    /// or already re-encoded).
+    fn str_parts_utf8(&self, content: &[u8], unescaped: &[u8], kind: Lit, out: &mut Vec<u8>) -> usize {
         if kind == Lit::Squiggly {
             let lines = |s: &[u8]| s.split_inclusive(|&b| b == b'\n').count();
             if lines(content) > 1 && lines(content) == lines(unescaped) {
                 let pairs = content
                     .split_inclusive(|&b| b == b'\n')
                     .zip(unescaped.split_inclusive(|&b| b == b'\n'));
-                return pairs.map(|(c, u)| self.str_parts(c, u, kind, out)).sum();
+                return pairs.map(|(c, u)| self.str_parts_utf8(c, u, kind, out)).sum();
             }
             let pre;
             let pre = if self.stale_heredoc_hash {
@@ -2655,6 +2742,49 @@ mod tests {
     /// Prism's translation counts only `\n` (and drops the unescaped lines
     /// its count leaves over). Upstream under each engine:
     /// `"\x0a⏎b"` is `(dstr (str "\n\n") (str "b"))` / `(dstr (str "\n") (str "\n"))`.
+    #[test]
+    fn transcoded_strings_compare_as_parser_reencodes_them() {
+        // `a` and `b` are the two statements of an ISO-8859-1 source.
+        let equal = |a: &[u8], b: &[u8]| {
+            let src = [b"# encoding: iso-8859-1\n" as &[u8], a, b"\n", b, b"\n"].concat();
+            let parse = ruby_prism::parse(&src);
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let nodes: Vec<_> = program.statements().body().iter().collect();
+            super::ParserEq {
+                src: &src,
+                file_path: None,
+                fold_signed_numeric: true,
+                legacy_static_regexp: false,
+                it_blocks: false,
+                stale_heredoc_hash: false,
+                transcoded: true,
+                numblock: true,
+            }
+            .equal(&nodes[0], &nodes[1])
+        };
+        assert!(equal(b"\"\xe9\"", b"\"\\u00e9\""));
+        assert!(equal(b"'\xe9'", b"\"\\u{e9}\""));
+        assert!(equal(b"\"\xe9\"", b"\"\\xC3\\xA9\""));
+        assert!(!equal(b"\"\xe9\"", b"\"\\xE9\""));
+        assert!(!equal(b"\"\xe9\"", b"\"\\351\""));
+        assert!(equal(b"\"\\xE9\"", b"\"\\351\""));
+        assert!(!equal(b"\"\xe9\\M-\\n\"", b"\"\xe9\\n\""));
+        // Source bytes that happen to spell the re-encoded value.
+        assert!(!equal(b"\"\xe9\\n\"", b"\"\xc3\xa9\n\""));
+        assert!(equal(b"\"\xe9\n\"", b"\"\xe9\n\""));
+        assert!(!equal(b"%w(\xe9\\n)", b"[\"\xe9\\n\"]"));
+        assert!(equal(b"%w(\xe9\\n)", b"%w(\xe9\\n)"));
+        assert!(equal(b"%W(\xe9\\n)", b"[\"\xe9\\n\"]"));
+        assert!(equal(b":\xe9", b":\"\\u00e9\""));
+        assert!(equal(b"%i(\xe9)", b"[:\"\\u00e9\"]"));
+        assert!(!equal(b":\xe9", b":\"\\xE9\""));
+        assert!(equal(b"%I(\xe9\\n)", b"[:\"\xe9\\n\"]"));
+        assert!(!equal(b"%i(\xe9\\n)", b"[:\"\xe9\\n\"]"));
+        assert!(!equal(b"%s(\xe9\\))", b":'\xe9\\)'"));
+        assert!(!equal(b"%q(\xe9\\)\n)", b"'\xe9\\)\n'"));
+    }
+
     #[test]
     fn line_end_escapes_split_by_engine() {
         let sexp = |src: &str, whitequark: bool| {

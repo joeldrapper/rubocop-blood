@@ -46,9 +46,9 @@ const MSG: &str = "Indent the first line of the right-hand-side of a multi-line 
 pub struct AssignmentIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AssignmentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g05, 5 offenses) and all 10 corpus variants (6 offenses) plain and native -a/-A; edge cases (setter/op/masgn chains, heredocs, =begin, tabs, Width 0/4/7, CRLF, BOM, wide chars) match at default target and Ruby 3.4; reproduces upstream's `display_column` NoMethodError on assignments in interpolations after a heredoc `__END__` line",
+    notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 10 spec examples, 12 corpus offenses, 12 edge configs covering chained assignments, heredocs, tabs and widths 0/4/7. Reproduces upstream's `display_column` NoMethodError on assignments in interpolations after a heredoc `__END__` line.",
 };
 
 #[derive(Debug)]
