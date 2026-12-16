@@ -1006,6 +1006,12 @@ impl Checker<'_> {
         node.as_call_node().is_some_and(|c| {
             literal_block(&c).is_none()
                 && !(self.eq.fold_signed_numeric && signed_numeric(&c).is_some())
+                // `/re/ =~ s` on a static regexp is `match_with_lvasgn`.
+                && !(c.name().as_slice() == b"=~"
+                    && c.call_operator_loc().is_none()
+                    && c.receiver().is_some_and(|r| {
+                        super::util::static_regexp(&r, self.eq.legacy_static_regexp)
+                    }))
         })
     }
 
@@ -1366,24 +1372,30 @@ a[f] = a[f]
 proc { a[_1] = a[_1()] }
 proc { a[_1] = a[_1] }
 proc { a[_9] ||= a[_9] }
+a[/x/ =~ s] = a[/x/ =~ s]
+a[/#{\"x\"}/ =~ s] = a[/#{\"x\"}/ =~ s]
 ";
         for (engine, version, expected) in [
-            ("parser_whitequark", "2.6", &[1, 2, 3, 4, 5, 6, 9][..]),
+            (
+                "parser_whitequark",
+                "2.6",
+                &[1, 2, 3, 4, 5, 6, 9, 14, 15][..],
+            ),
             (
                 "parser_whitequark",
                 "2.7",
-                &[1, 2, 3, 4, 5, 6, 9, 12, 13][..],
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 15][..],
             ),
             (
                 "parser_whitequark",
                 "3.4",
-                &[1, 2, 3, 4, 5, 6, 9, 12, 13][..],
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13, 14][..],
             ),
-            ("parser_prism", "3.3", &[6, 9, 12, 13][..]),
-            ("parser_prism", "3.4", &[7, 8, 12, 13][..]),
+            ("parser_prism", "3.3", &[6, 9, 12, 13, 14][..]),
+            ("parser_prism", "3.4", &[7, 8, 12, 13, 14][..]),
         ] {
             let dir = std::env::temp_dir().join(format!(
-                "rubocop-native-self-assignment-{}-{engine}",
+                "rubocop-native-self-assignment-{}-{engine}-{version}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
