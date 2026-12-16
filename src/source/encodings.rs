@@ -202,6 +202,25 @@ pub(super) enum Char {
 }
 
 impl Encoding {
+    /// `bytes` in this (single or multi-byte, transcoding) encoding as UTF-8,
+    /// as Parser's buffer re-encodes the source; `None` where a byte
+    /// sequence is invalid or has no UTF-8 equivalent.
+    pub fn to_utf8(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.char_at(bytes, i) {
+                Char::Ok { len, cp: Some(cp) } => {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(char::from_u32(cp)?.encode_utf8(&mut buf).as_bytes());
+                    i += len;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     /// Decodes the character at `src[i]` (a byte >= 0x80 for the single and
     /// multi-byte kinds; ASCII is always itself).
     pub(super) fn char_at(&self, src: &[u8], i: usize) -> Char {

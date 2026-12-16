@@ -22,9 +22,18 @@
 //!
 //! An offense whose range lies inside one this cop already reported in the
 //! file is reported without a correction (`Alignment#check_alignment`).
+//!
+//! `display_column` reads `processed_source.lines`, which a heredoc opened
+//! on the last line of code can cut at a body line `__END__`
+//! ([`super::util::processed_lines_len`]). A multi-line assignment in an
+//! interpolation measured below that line (its leftmost assignment, or a
+//! right-hand side that begins its line) raises `NoMethodError` (`nil[]`);
+//! the cop reproduces the error ([`super::FileContext::cop_error`]) at the
+//! assignment, keeping the offenses it added before.
 
+use super::mixins::alignment::{checked_display_column, raise_display_column_error};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{begins_its_line, display_column, line0};
+use super::util::{begins_its_line, line0, processed_lines_len};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{Location, Node, ParseResult, Visit};
@@ -39,7 +48,7 @@ pub struct AssignmentIndentation;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&AssignmentIndentation),
-    notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 10 spec examples, 12 corpus offenses, 12 edge configs covering chained assignments, heredocs, tabs and widths 0/4/7.",
+    notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 10 spec examples, 12 corpus offenses, 12 edge configs covering chained assignments, heredocs, tabs and widths 0/4/7. Reproduces upstream's `display_column` NoMethodError on assignments in interpolations after a heredoc `__END__` line.",
 };
 
 #[derive(Debug)]
@@ -91,22 +100,37 @@ impl super::NativeCop for AssignmentIndentation {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check_file(self, file.source, file.parse)
+        let (offenses, raised) =
+            check_file(self, file.source, file.parse, processed_lines_len(file));
+        for at in raised {
+            raise_display_column_error(file, COP_NAME, at);
+        }
+        offenses
     }
 }
 
-fn check_file(cfg: &Config, source: &SourceFile, parse: &ParseResult<'_>) -> Vec<Offense> {
+/// The file's offenses, and the start of each assignment whose callback
+/// raised (see the module docs), with `processed_source.lines` holding
+/// `lines_len` lines.
+fn check_file(
+    cfg: &Config,
+    source: &SourceFile,
+    parse: &ParseResult<'_>,
+    lines_len: usize,
+) -> (Vec<Offense>, Vec<usize>) {
     let mut c = Checker {
         cfg,
         source,
         parse,
+        lines_len,
         strings: None,
         parents: HashMap::new(),
         seen: HashSet::new(),
         offenses: vec![],
+        raised: vec![],
     };
     c.visit(&parse.node());
-    c.offenses
+    (c.offenses, c.raised)
 }
 
 /// A node upstream's `CheckAssignment` checks: its operator, its
@@ -236,6 +260,8 @@ struct Checker<'a, 'p> {
     cfg: &'a Config,
     source: &'a SourceFile,
     parse: &'a ParseResult<'p>,
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
+    lines_len: usize,
     /// The file's string ranges, built on the first correction.
     strings: Option<StringRanges>,
     /// `node.parent` when it is `assignment?`: a right-hand side's range
@@ -243,6 +269,8 @@ struct Checker<'a, 'p> {
     parents: HashMap<(usize, usize), usize>,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
+    /// Starts of the assignments whose `display_column` raised.
+    raised: Vec<usize>,
 }
 
 impl Checker<'_, '_> {
@@ -263,12 +291,19 @@ impl Checker<'_, '_> {
             Some(&p) if line0(src, p) == line0(src, start) => p,
             _ => start,
         };
-        let base = display_column(src, leftmost) as i64;
+        let Ok(base) = checked_display_column(src, self.lines_len, leftmost) else {
+            self.raised.push(start);
+            return;
+        };
         // `check_alignment([rhs], base + configured_indentation_width)`.
         if !begins_its_line(src, rb) {
             return;
         }
-        let delta = base + self.cfg.width - display_column(src, rb) as i64;
+        let Ok(rhs_column) = checked_display_column(src, self.lines_len, rb) else {
+            self.raised.push(start);
+            return;
+        };
+        let delta = base as i64 + self.cfg.width - rhs_column as i64;
         if delta == 0 {
             return;
         }
@@ -345,7 +380,9 @@ mod tests {
             width: 2,
             using_tabs: false,
         };
-        let mut v: Vec<Found> = check_file(&cfg, &file, &parse)
+        let (offenses, raised) = check_file(&cfg, &file, &parse, usize::MAX);
+        assert!(raised.is_empty());
+        let mut v: Vec<Found> = offenses
             .into_iter()
             .map(|o| {
                 assert_eq!(o.message, MSG);
@@ -398,5 +435,91 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(!r[0].2.is_empty());
         assert!(r[1].2.is_empty());
+    }
+
+    /// The (1-based line, 0-based column) of each offense and each error.
+    type Run = (Vec<(usize, usize)>, Vec<(u64, u64)>);
+
+    /// [`Run`] through a real `FileContext`.
+    fn run_file(src: &str) -> Run {
+        use crate::config::{ConfigOptions, ConfigStore};
+        use crate::cops::{FileContext, NativeCop};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-assignment-indentation-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            "AllCops:\n  TargetRubyVersion: 3.4\n",
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let cop = AssignmentIndentation
+            .configure(&cop_config, &config)
+            .unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let offenses = cop.investigate(&file);
+        let idx = source.line_index();
+        let offenses = offenses.iter().map(|o| idx.line_col(o.begin)).collect();
+        let errors = file
+            .errors
+            .borrow()
+            .iter()
+            .map(|e| {
+                assert_eq!(e.cop, COP_NAME);
+                assert_eq!(e.class, "NoMethodError");
+                assert_eq!(e.message, "undefined method `[]' for nil");
+                (e.line.unwrap(), e.column.unwrap())
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (offenses, errors)
+    }
+
+    // Expectations taken from upstream RuboCop 1.92.3.
+    #[test]
+    fn heredoc_data_marker_line_raises() {
+        // Whether or not the right-hand side is indented.
+        let src = "foo(<<~X)\n__END__\n#{a =\n  1}\n#{b =\n1}\nX\n";
+        assert_eq!(run_file(src), (vec![], vec![(3, 2), (5, 2)]));
+        // One line: never measured.
+        assert_eq!(
+            run_file("foo(<<~X)\n__END__\n#{a = 1}\nX\n"),
+            (vec![], vec![])
+        );
+        // A base above the cut and a right-hand side below it.
+        let src = "foo(<<~X)\n#{y = x[\"\n__END__\n\"] =\n  1}\nX\n";
+        assert_eq!(run_file(src), (vec![], vec![(2, 6)]));
+        // `&.` setters are not checked; chains raise at the inner assignment.
+        let src = "foo(<<~X)\n__END__\n#{m&.n =\n9}\n#{a = b =\n  1}\nX\n";
+        assert_eq!(run_file(src), (vec![], vec![(5, 6)]));
+    }
+
+    #[test]
+    fn heredoc_data_marker_line_keeps_earlier_offenses() {
+        let src = "foo(<<~X)\n#{a =\n1}\n__END__\n#{b =\n1}\nX\n";
+        assert_eq!(run_file(src), (vec![(3, 0)], vec![(5, 2)]));
+    }
+
+    #[test]
+    fn heredoc_data_marker_line_without_cut() {
+        // Code after the heredoc: the last token is past `__END__`.
+        let src = "foo(<<~X)\n__END__\n#{a =\n1}\nX\nbar\n";
+        assert_eq!(run_file(src), (vec![(4, 0)], vec![]));
+        // Not exactly `__END__`.
+        let src = "foo(<<~X)\n__END__ \n#{a =\n1}\nX\n";
+        assert_eq!(run_file(src), (vec![(4, 0)], vec![]));
     }
 }

@@ -37,9 +37,11 @@ pub const COP_NAME: &str = "Style/ComparableClamp";
 const MSG_MIN_MAX: &str = "Use `Comparable#clamp` instead.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ComparableClamp),
-    notes: "0 diffs: spec corpus, real-world corpus (also with --only). \
+    notes: "0 diffs: spec corpus, real-world corpus (also with --only), \
+            edge cases at 2.7, 3.3 (both engines) and 3.4, incl. ISO-8859-1 and \
+            Shift_JIS string operands (`\"é\" == \"\\u00e9\"`) with -a/-A. \
             NoMethodError for ternary/unless/nested-if shapes reproduced; \
             operands unified by util::ParserEq (structural, blocks included). \
             Non-integer indentation widths go to the bridge.",
