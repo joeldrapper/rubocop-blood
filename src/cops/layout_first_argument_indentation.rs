@@ -218,6 +218,7 @@ impl super::ConfiguredCop for Settings {
                 // Only `eql?`/`hash` see the stale heredoc hash; this is `==`.
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: file.config.target_ruby_version() >= 2.7,
             },
         };
         v.visit(&file.parse.node());
