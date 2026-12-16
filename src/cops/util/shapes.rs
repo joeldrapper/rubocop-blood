@@ -16,7 +16,7 @@ pub fn static_regexp(n: &Node<'_>, legacy: bool) -> bool {
             .expect("regexp")
             .parts()
             .iter()
-            .all(|p| static_part(&p)),
+            .all(|p| p.as_string_node().is_some() || static_part(&p)),
         _ => false,
     }
 }
@@ -271,6 +271,8 @@ fn static_regexp_parts() {
         ("/abc/", true, true),
         ("/#{}/", true, false),
         ("/#{__FILE__}/", true, false),
+        ("/a\nb#{\"x\"}/", true, false),
+        ("/#{\"x\"}a\nb/", true, false),
         (r#"/#{("a"; "b")}/"#, true, false),
         (r#"/#{"a" "b"}/"#, false, false),
         ("/#{\"a\nb\"}/", false, false),
