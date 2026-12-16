@@ -41,7 +41,7 @@
 //!   cop errors, with no offense.
 
 use super::allowed_methods::AllowedMethods;
-use super::method_complexity::{opening_interpolates, splits_lines, static_regexp};
+use super::method_complexity::{opening_interpolates, splits_lines};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::cops::util as shapes;
@@ -157,6 +157,8 @@ impl crate::cops::ConfiguredCop for Configured {
             count_comments: self.count_comments,
             fold: self.fold,
             prism: file.config.parser_engine() == "parser_prism",
+            legacy_static_regexp: file.config.parser_engine() == "parser_whitequark"
+                && file.config.target_ruby_version() < 3.3,
         };
         let mut finder = Finder {
             cop: self,
@@ -857,6 +859,7 @@ struct Calc<'a> {
     count_comments: bool,
     fold: Fold,
     prism: bool,
+    legacy_static_regexp: bool,
 }
 
 /// What the cops measure (`@node`).
@@ -1271,7 +1274,7 @@ impl<'pr> Visit<'pr> for Folder<'_, '_> {
             && node
                 .receiver()
                 .as_ref()
-                .is_some_and(|r| static_regexp(r, self.calc.prism))
+                .is_some_and(|r| shapes::static_regexp(r, self.calc.legacy_static_regexp))
         {
             // (match_with_lvasgn (regexp ...) value): not a send.
             visit_call_node(self, node);

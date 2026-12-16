@@ -112,22 +112,6 @@ pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
     config.it_block()
 }
 
-/// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
-/// [`ParserEq::equal`].
-pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
-    ParserEq {
-        src,
-        file_path: None,
-        fold_signed_numeric: false,
-        legacy_static_regexp: false,
-        it_blocks: false,
-        stale_heredoc_hash: false,
-        transcoded: false,
-        numblock: true,
-    }
-    .equal(a, b)
-}
-
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
 pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
     ParserEq {
@@ -1433,24 +1417,8 @@ impl ParserEq<'_> {
         if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
             return false;
         }
-        match call.receiver() {
-            Some(r) if r.as_regular_expression_node().is_some() => true,
-            Some(r) => {
-                self.legacy_static_regexp
-                    && r.as_interpolated_regular_expression_node()
-                        .is_some_and(|re| {
-                            re.parts().iter().all(|p| {
-                                p.as_string_node().is_some()
-                                    || p.as_embedded_statements_node().is_some_and(|e| {
-                                        e.statements().is_none_or(|s| {
-                                            s.body().iter().all(|b| b.as_string_node().is_some())
-                                        })
-                                    })
-                            })
-                        })
-            }
-            None => false,
-        }
+        call.receiver()
+            .is_some_and(|r| super::static_regexp(&r, self.legacy_static_regexp))
     }
 
     /// Arguments as separate Parser children (`yield`, `return`, ...).

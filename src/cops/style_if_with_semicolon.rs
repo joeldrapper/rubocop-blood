@@ -264,7 +264,7 @@ fn match_with_lvasgn(c: &CallNode<'_>, legacy: bool) -> bool {
     c.name().as_slice() == b"=~"
         && c.call_operator_loc().is_none()
         && c.receiver()
-            .is_some_and(|r| super::mixins::method_complexity::static_regexp(&r, !legacy))
+            .is_some_and(|r| super::util::static_regexp(&r, legacy))
 }
 
 /// A `send` node (not `&.`).
