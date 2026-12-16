@@ -45,12 +45,19 @@ const OMIT_MSG: &str = "Omit parentheses for method calls with arguments.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&MethodCallWithArgsParentheses),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus (21 configs, 88 offenses), 10 real-world runs (448,986 offenses); \
-            require_parentheses stress (IgnoreMacros off, AllowedMethods/AllowedPatterns, IncludedMacros/IncludedMacroPatterns, \
-            Ruby 2.7/3.4: up to 354,690 offenses), omit_parentheses stress (Ruby 2.7/3.3/3.4, every AllowParenthesesIn* option, \
-            SafeAutoCorrect: false: up to 216,408 offenses), edge cases (heredocs, CRLF, Latin-1, >64KiB scopes); \
-            ReparsedEquivalence emulated with Prism trees",
+    status: super::Status::Verified,
+    notes: "Verified 0 diffs incl. -a/-A: spec corpus (21 configs, 88 offenses, 72 files corrected); 10 real-world runs \
+            own+default config (716,580 offenses, all cops) and --only (448,986 offenses, 27,209 files corrected); \
+            -c variants on the 5 default repos, offenses/-a/-A each: require_parentheses (227,819), TargetRubyVersion 3.4 \
+            (require and omit), omit_parentheses (216,408), AllowParenthesesInMultilineCall/Chaining/CamelCaseMethod/\
+            StringInterpolation (212,669/204,423/187,592/212,921), AllowedMethods+AllowedPatterns (58,029), IgnoreMacros \
+            false (421,731), IncludedMacros+IncludedMacroPatterns (313,025); edge cases (macros, yield/super, forwarding, \
+            operators/setters, &., chains, interpolation, default args, when/ternary/range/&&, heredocs, endless defs, \
+            it/numbered blocks, multi-line calls, comments, CRLF, Latin-1, binary, invalid UTF-8, BOM, directives) at \
+            Ruby 2.7 and 3.4; `it` blocks at 2.7/3.3/3.4/4.0 with default, parser_whitequark and parser_prism engines \
+            (an `it` read is `(send nil :it)` unless Config#it_block); bridged (configure Err): IncludedMacros or \
+            IncludedMacroPatterns not an array of strings, a pattern that does not compile, AllowedPatterns entries that \
+            are not strings/regexps or do not compile",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -74,6 +81,9 @@ struct Configured {
     interpolation: bool,
     safe: bool,
     parser: re::Parser,
+    /// `Config#it_block`: whether an `it` read is an `lvar` (in an
+    /// `itblock`) rather than Parser's `(send nil :it)`.
+    it_block: bool,
 }
 
 impl super::NativeCop for MethodCallWithArgsParentheses {
@@ -142,6 +152,7 @@ impl super::NativeCop for MethodCallWithArgsParentheses {
             interpolation: truthy("AllowParenthesesInStringInterpolation"),
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             parser: re::Parser::for_config(config),
+            it_block: config.it_block(),
         }))
     }
 
@@ -1267,12 +1278,14 @@ impl<'pr> Finder<'_, '_, 'pr> {
             d.visit(a);
         }
         // hash_literal_in_arguments?
+        // Without `Config#it_block`, an `it` read is `(send nil :it)`.
         let hash_arg = args.iter().any(|n| {
             n.as_hash_node().is_some()
-                || (n.as_call_node().is_some_and(|c| {
+                || ((n.as_call_node().is_some_and(|c| {
                     !c.is_safe_navigation()
                         && !c.block().is_some_and(|b| b.as_block_node().is_some())
-                }) && d.braced_hash)
+                }) || (!self.cfg.it_block && n.as_it_local_variable_read_node().is_some()))
+                    && d.braced_hash)
         });
         if hash_arg {
             return true;
@@ -1864,5 +1877,137 @@ impl<'pr> Visit<'pr> for Finder<'_, '_, 'pr> {
     fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
         self.visit_subject(Subject::Yield(node));
         ruby_prism::visit_yield_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// Calls `f` with the cop's config from `cop_yaml` (its indented keys;
+    /// `ALLCOPS---\nCOP` gives the `AllCops` keys too).
+    fn with_config<T>(
+        cop_yaml: &str,
+        f: impl FnOnce(&crate::config::CopConfig, &crate::config::Config) -> T,
+    ) -> T {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-mcwap-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            match cop_yaml.split_once("---\n") {
+                Some((all, cop)) => {
+                    format!("AllCops:\n{all}{COP_NAME}:\n  Enabled: true\n{cop}")
+                }
+                None => format!(
+                    "AllCops:\n  TargetRubyVersion: 3.4\n{COP_NAME}:\n  Enabled: true\n{cop_yaml}"
+                ),
+            },
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let out = f(&cop_config, &config);
+        std::fs::remove_dir_all(&dir).ok();
+        out
+    }
+
+    /// (begin, end, message, correctable) per offense, in source order.
+    fn run(src: &str, cop_yaml: &str) -> Vec<(usize, usize, String, bool)> {
+        with_config(cop_yaml, |cop_config, config| {
+            let cop = MethodCallWithArgsParentheses
+                .configure(cop_config, config)
+                .unwrap();
+            let path = std::path::PathBuf::from("/t.rb");
+            let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+            let parse = ruby_prism::parse(&source.raw);
+            let file = FileContext::new(&path, &source, &parse, config);
+            let mut offenses = cop.investigate(&file);
+            offenses.sort_by_key(|o| o.begin);
+            offenses
+                .into_iter()
+                .map(|o| (o.begin, o.end, o.message, o.correctable))
+                .collect()
+        })
+    }
+
+    // The expected ranges are upstream 1.92.3's, from its JSON output.
+    #[test]
+    fn require_parentheses() {
+        let src =
+            "def m\n  foo 1, 2\n  a&.bar x\n  yield 1\n  x.y = 2\n  attr_reader :a\nend\nputs 1\n";
+        let req = |b, e| (b, e, REQUIRE_MSG.to_string(), true);
+        assert_eq!(
+            run(src, ""),
+            vec![req(8, 16), req(19, 27), req(30, 37), req(50, 64)]
+        );
+        // `IgnoreMacros: false` adds the top-level `puts 1`.
+        assert_eq!(run(src, "  IgnoreMacros: false\n").len(), 5);
+        assert_eq!(run(src, "  AllowedMethods: [foo, bar]\n").len(), 2);
+        assert_eq!(run(src, "  AllowedPatterns: ['\\Ay']\n").len(), 3);
+    }
+
+    #[test]
+    fn omit_parentheses() {
+        let src = "foo(1, 2)\nx = bar(1)\n[baz(1)]\nqux(1).y\nfoo(\n  1\n)\n\"#{foo(1)}\"\n";
+        let omit = |b, e| (b, e, OMIT_MSG.to_string(), true);
+        let style = "  EnforcedStyle: omit_parentheses\n";
+        assert_eq!(
+            run(src, style),
+            vec![omit(3, 9), omit(17, 20), omit(42, 49), omit(56, 59)]
+        );
+        let allow = format!(
+            "{style}  AllowParenthesesInMultilineCall: true\n  AllowParenthesesInStringInterpolation: true\n"
+        );
+        assert_eq!(run(src, &allow), vec![omit(3, 9), omit(17, 20)]);
+    }
+
+    #[test]
+    fn it_reads_are_sends_without_it_blocks() {
+        // `hash_literal_in_arguments?`: `(send nil :it)` is a send argument.
+        let src = "[1].each { foo(it, [{ a: 1 }]) }\n";
+        let omit = "  EnforcedStyle: omit_parentheses\n";
+        let flagged = vec![(14, 30, OMIT_MSG.to_string(), true)];
+        assert_eq!(run(src, omit), flagged);
+        for all in [
+            "  TargetRubyVersion: 3.3\n",
+            "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+            "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n",
+        ] {
+            assert!(run(src, &format!("{all}---\n{omit}")).is_empty(), "{all}");
+        }
+        let prism = format!("  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n---\n{omit}");
+        assert_eq!(run(src, &prism), flagged);
+    }
+
+    #[test]
+    fn unsupported_config_goes_to_the_bridge() {
+        for yaml in [
+            "  IncludedMacros: foo\n",
+            "  IncludedMacros: [1]\n",
+            "  IncludedMacroPatterns: ['(']\n",
+            "  IncludedMacroPatterns: '^foo'\n",
+            "  AllowedPatterns: ['(']\n",
+        ] {
+            let err = with_config(yaml, |cop_config, config| {
+                MethodCallWithArgsParentheses
+                    .configure(cop_config, config)
+                    .is_err()
+            });
+            assert!(err, "{yaml}");
+        }
     }
 }

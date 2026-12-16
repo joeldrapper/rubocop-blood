@@ -38,7 +38,7 @@ const MSG: &str = "Do not use parentheses for method calls with no arguments.";
 pub const COP: super::Cop = super::Cop {
     native: Some(&MethodCallWithoutArgsParentheses),
     status: super::Status::Verified,
-    notes: "Verified 0 diffs: spec corpus (87), 5 default repos (151), AllowedMethods/AllowedPatterns/TargetRuby 2.7/3.4 variants (1383), acdiff -a/-A spec+rails/mastodon/sinatra + 2 variants, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., it/numbered blocks, masgn splat, Ruby 2.7/3.4)",
+    notes: "Verified 0 diffs: spec corpus (87), 5 default repos (151), AllowedMethods/AllowedPatterns/TargetRuby 2.7/3.4 variants (1383), acdiff -a/-A spec+rails/mastodon/sinatra + 2 variants, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., it/numbered blocks, masgn splat, Ruby 2.7/3.4); re-checked on Shift_JIS/Windows-31J/EUC-JP/ISO-8859-1/binary/UTF-8 fixtures (LF/CRLF, def/class/sclass/endless/top-level, escapes, __LINE__), copdiff + acdiff -a/-A 0 diffs after matching binary files' UTF-8 fragment reparse",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -568,6 +568,88 @@ mod tests {
         ] {
             assert!(sig(a).is_some() && sig(a) == sig(b), "{a:?}");
         }
+    }
+
+    /// Whether removing the `()` of the first `foo()` in `raw` verifies,
+    /// with its scope the `def` around it (or the whole file without one).
+    fn verifies(raw: &[u8]) -> bool {
+        use super::reparsed_equivalence::{Item, verified_by_reparse};
+        let find = |pat: &[u8]| raw.windows(pat.len()).position(|w| w == pat);
+        let call = find(b"foo()").unwrap() + 3;
+        let scope = find(b"def ").map(|b| (b, find(b"\nend").unwrap() + 4));
+        let file = crate::source::SourceFile::from_bytes("t.rb".into(), raw.to_vec());
+        let item = Item {
+            begin: call,
+            end: call + 2,
+            scope,
+        };
+        verified_by_reparse(&file, P34, &[item]) == [item]
+    }
+
+    /// `text` in Shift_JIS (ASCII plus two kanji).
+    fn sjis(text: &str) -> Vec<u8> {
+        let mut out = vec![];
+        for c in text.chars() {
+            match c as u32 {
+                0x65e5 => out.extend_from_slice(&[0x93, 0xfa]),
+                0x672c => out.extend_from_slice(&[0x96, 0x7b]),
+                n if n < 0x80 => out.push(n as u8),
+                _ => panic!("{c:?}"),
+            }
+        }
+        out
+    }
+
+    /// Upstream reparses a scope's fragment as UTF-8 text, and the whole
+    /// file with its magic comment applied to that text again.
+    #[test]
+    fn reparse_follows_parser_encodings() {
+        let bin = |body: &[u8]| {
+            let mut v = b"# encoding: binary\ndef m(x)\n  foo()\n  ".to_vec();
+            v.extend_from_slice(body);
+            v.extend_from_slice(b"\nend\n");
+            verifies(&v)
+        };
+        let bs = '\\';
+        // Binary strings and symbols never equal the fragment's UTF-8 ones.
+        assert!(!bin("\"\u{3042}\"".as_bytes()));
+        assert!(!bin("\u{3042} = 1".as_bytes()));
+        assert!(!bin(format!("\"{bs}xE3\"").as_bytes()));
+        assert!(!bin(format!("?{bs}M-a").as_bytes()));
+        assert!(!bin(format!(":\"{bs}u3042\"").as_bytes()));
+        assert!(!bin(format!("\"#{{x}}{bs}u{{3042}}\"").as_bytes()));
+        assert!(bin(format!("'{bs}xE3'").as_bytes()));
+        assert!(bin(format!("%q({bs}xE3)").as_bytes()));
+        assert!(bin(format!("\"{bs}x41\"").as_bytes()));
+        assert!(bin(format!("/{bs}u3042/").as_bytes()));
+        assert!(bin(format!("/#{{x}}{bs}u3042/").as_bytes()));
+        assert!(bin("1 # \u{3042}".as_bytes()));
+        // Invalid UTF-8 anywhere in the fragment raises `EncodingError`.
+        assert!(!bin(b"1 # \xE3\x81"));
+        // With `__LINE__` the original side is reparsed as UTF-8 too.
+        assert!(bin("\"\u{3042}\"; __LINE__".as_bytes()));
+        assert!(!bin(b"\"\xE3\"; __LINE__"));
+        // Outside the scope (top level), the magic comment applies again.
+        assert!(verifies(
+            "# encoding: binary\nx = '\u{3042}'\nfoo()\n".as_bytes()
+        ));
+
+        // Shift_JIS: the buffer and the fragment are UTF-8.
+        let head = "# encoding: Shift_JIS\n";
+        assert!(verifies(&sjis(&format!(
+            "{head}def m\n  x = '\u{65e5}\u{672c}'\n  foo()\nend\n"
+        ))));
+        // CRLF: the cut fragment loses a character per CR (`en`).
+        assert!(!verifies(&sjis(&format!(
+            "{head}def m\r\n  x = '\u{65e5}'\r\n  foo()\r\nend\r\n"
+        ))));
+        // At top level the UTF-8 text is decoded as Shift_JIS once more.
+        assert!(!verifies(&sjis(&format!(
+            "{head}x = '\u{65e5}\u{672c}'\nfoo()\n"
+        ))));
+        assert!(verifies(&sjis(&format!(
+            "{head}# \u{65e5}\u{672c}\nfoo()\n"
+        ))));
     }
 
     /// (candidate starts, raising call starts) for `src`.

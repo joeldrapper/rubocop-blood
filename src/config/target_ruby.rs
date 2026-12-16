@@ -122,8 +122,8 @@ pub fn find(
         (".tool-versions", &TOOL_VERSIONS),
     ] {
         if let Some(file) = ctx.find_file_upwards(name, base_dir, None)
-            && std::path::Path::new(&file).is_file()
-            && let Ok(bytes) = std::fs::read(&file)
+            && crate::rstring::fs_path(&file).is_file()
+            && let Ok(bytes) = std::fs::read(crate::rstring::fs_path(&file))
         {
             let text = String::from_utf8_lossy(&bytes);
             if let Some(c) = re.get().captures(&text)
@@ -137,7 +137,7 @@ pub fn find(
         }
     }
     if let Some(lock) = bundler_lock_file_path(ctx, loaded_path, base_dir)
-        && let Ok(bytes) = std::fs::read(&lock)
+        && let Ok(bytes) = std::fs::read(crate::rstring::fs_path(&lock))
     {
         let text = String::from_utf8_lossy(&bytes);
         let mut in_section = false;
@@ -174,10 +174,10 @@ fn gemspec_version(ctx: &Ctx, base_dir: &str) -> Result<Option<(f64, String)>, C
     let Some(file) = gemspec else {
         return Ok(None);
     };
-    if !std::path::Path::new(&file).is_file() {
+    if !crate::rstring::fs_path(&file).is_file() {
         return Ok(None);
     }
-    let Ok(source) = std::fs::read(&file) else {
+    let Ok(source) = std::fs::read(crate::rstring::fs_path(&file)) else {
         return Ok(None);
     };
     let Some(versions) = required_ruby_version(&source) else {

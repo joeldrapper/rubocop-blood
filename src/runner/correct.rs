@@ -134,17 +134,18 @@ pub fn replace_file_contents(path: &Path, contents: &[u8]) -> std::io::Result<()
     if !writable {
         return std::fs::write(&real, contents);
     }
-    let name = real
+    let mut name = real
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| n.to_os_string())
         .unwrap_or_default();
-    let tmp = real.with_file_name(format!(
-        "{name}.{}.{}.rubocop.tmp",
+    name.push(format!(
+        ".{}.{}.rubocop.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())
     ));
+    let tmp = real.with_file_name(name);
     let via_tmp = (|| {
         std::fs::write(&tmp, contents)?;
         if let Ok(m) = &meta {
