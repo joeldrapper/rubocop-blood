@@ -1319,7 +1319,7 @@ fn pass(
             _ => {}
         }
     }
-    if with_redundant && !bridged.is_empty() && super::profile::stats_on() {
+    if !bridged.is_empty() && super::profile::stats_on() {
         let file_why = if !decodable {
             Some("the file can't be decoded")
         } else if !prism_ok {
@@ -1331,12 +1331,21 @@ fn pass(
         } else {
             None
         };
-        super::profile::note_bridged(bridged.iter().map(|n| {
+        // Only cops whose Include/Exclude select this file: the worker
+        // drops the others (`CopSet#cops_for`).
+        let relevant = bridged
+            .iter()
+            .filter(|n| plan.config.cop_relevant_file(n, path));
+        super::profile::note_bridged(path, relevant.map(|n| {
             let why = file_why.unwrap_or_else(|| {
                 if plan.native(n).is_some() {
                     "the cop sends this file to the bridge"
-                } else if n == super::selection::SYNTAX_COP && plan.prism_version.is_some() {
-                    "the runner leaves this file's syntax check to Ruby (an encoding magic comment or a non-UTF-8 source)"
+                } else if n == SYNTAX_COP && plan.prism_version.is_some() {
+                    if bridged.iter().any(|b| b != SYNTAX_COP) {
+                        "the file goes to Ruby for other cops, so its syntax check runs there too"
+                    } else {
+                        "the runner leaves this file's syntax check to Ruby (an encoding magic comment or a non-UTF-8 source)"
+                    }
                 } else {
                     plan.bridge_reasons
                         .get(n.as_str())
