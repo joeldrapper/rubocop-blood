@@ -23,15 +23,15 @@ fn write_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// A string that may be a path: one whose [`crate::rstring::os_text`]
-/// spelling stands for bytes that are not valid UTF-8 (a directory or
-/// config path, or a pattern made absolute under one) goes as
-/// `{"!bytes": [...]}`, which the worker decodes to those bytes.
+/// A string that may be a path: one that spells a path that is not valid
+/// UTF-8 ([`crate::rstring::raw_path_bytes`]: a directory or config path,
+/// or a pattern made absolute under one) goes as `{"!bytes": [...]}`, which
+/// the worker decodes to those bytes. Other text, including text that
+/// holds U+F780..U+F7FF itself, goes as is.
 fn write_path_str(out: &mut String, s: &str) {
-    let bytes = crate::rstring::path_bytes(s);
-    if std::str::from_utf8(&bytes).is_ok() {
+    let Some(bytes) = crate::rstring::raw_path_bytes(s) else {
         return write_str(out, s);
-    }
+    };
     out.push_str("{\"!bytes\":[");
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 {

@@ -183,51 +183,82 @@ pub fn fs_path(s: &str) -> Cow<'_, std::path::Path> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        let to_path = |b: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(b));
-        let mut out: Vec<u8> = Vec::with_capacity(s.len());
-        for (i, part) in s.split('/').enumerate() {
-            if i > 0 {
-                out.push(b'/');
-            }
-            if !part.chars().any(is_path_raw) {
-                out.extend_from_slice(part.as_bytes());
-                continue;
-            }
-            let mut raw = out.clone();
-            raw.extend_from_slice(&path_bytes(part));
-            if to_path(raw.clone()).symlink_metadata().is_err() {
-                let mut text = out.clone();
-                text.extend_from_slice(part.as_bytes());
-                if to_path(text.clone()).symlink_metadata().is_ok() {
-                    out = text;
-                    continue;
-                }
-                // A name mixing both (`x\u{F7FF}\xFE`): the entry that
-                // spells it.
-                let dir = if out.is_empty() {
-                    b".".to_vec()
-                } else {
-                    out.clone()
-                };
-                let found = std::fs::read_dir(to_path(dir)).ok().and_then(|entries| {
-                    entries
-                        .flatten()
-                        .map(|e| e.file_name())
-                        .find(|n| os_text(n) == part)
-                });
-                if let Some(name) = found {
-                    use std::os::unix::ffi::OsStrExt;
-                    out.extend_from_slice(name.as_bytes());
-                    continue;
-                }
-            }
-            out = raw;
-        }
-        Cow::Owned(to_path(out))
+        Cow::Owned(PathBuf::from(std::ffi::OsString::from_vec(resolve(s).0)))
     }
     #[cfg(not(unix))]
     {
         Cow::Borrowed(std::path::Path::new(s))
+    }
+}
+
+/// [`fs_path`]'s bytes, and whether a component read as raw bytes names
+/// something that exists (so `s` really spells a path that is not valid
+/// UTF-8, rather than text that happens to hold U+F780..U+F7FF).
+#[cfg(unix)]
+fn resolve(s: &str) -> (Vec<u8>, bool) {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let to_path = |b: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(b));
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut raw_found = false;
+    for (i, part) in s.split('/').enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        if !part.chars().any(is_path_raw) {
+            out.extend_from_slice(part.as_bytes());
+            continue;
+        }
+        let mut raw = out.clone();
+        raw.extend_from_slice(&path_bytes(part));
+        if to_path(raw.clone()).symlink_metadata().is_ok() {
+            raw_found |= std::str::from_utf8(&path_bytes(part)).is_err();
+            out = raw;
+            continue;
+        }
+        let mut text = out.clone();
+        text.extend_from_slice(part.as_bytes());
+        if to_path(text.clone()).symlink_metadata().is_ok() {
+            out = text;
+            continue;
+        }
+        // A name mixing both (`x\u{F7FF}\xFE`): the entry that spells it.
+        let dir = if out.is_empty() {
+            b".".to_vec()
+        } else {
+            out.clone()
+        };
+        let found = std::fs::read_dir(to_path(dir)).ok().and_then(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name())
+                .find(|n| os_text(n) == part)
+        });
+        if let Some(name) = found {
+            raw_found |= std::str::from_utf8(name.as_bytes()).is_err();
+            out.extend_from_slice(name.as_bytes());
+            continue;
+        }
+        out = raw;
+    }
+    (out, raw_found)
+}
+
+/// The bytes `s` stands for when it spells a path that is not valid UTF-8
+/// (a component that exists only as raw bytes; later components, which
+/// may not exist, such as a glob, read as [`fs_path`] reads them). `None`
+/// for text, including text that holds U+F780..U+F7FF itself.
+pub fn raw_path_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.chars().any(is_path_raw) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let (bytes, raw_found) = resolve(s);
+        raw_found.then_some(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -684,6 +715,8 @@ mod tests {
         assert_eq!(fs_path(&text), name.as_path());
         assert_eq!(os_path(&text), name);
         assert!(!path_is_raw(&text));
+        assert_eq!(raw_path_bytes(&text), None);
+        assert_eq!(raw_path_bytes("not \u{F7FF} a path"), None);
         // A raw-byte name inside a valid private-use directory.
         let sub = dir.join("w\u{F7FF}");
         std::fs::create_dir(&sub).unwrap();
@@ -693,6 +726,16 @@ mod tests {
         };
         std::fs::write(&bad, "").unwrap();
         assert_eq!(fs_path(&os_text(bad.as_os_str())), bad.as_path());
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let glob = format!(
+                "{}/**/*.rb",
+                os_text(dir.join(std::ffi::OsStr::from_bytes(b"r\xfe")).as_os_str())
+            );
+            std::fs::create_dir(dir.join(std::ffi::OsStr::from_bytes(b"r\xfe"))).unwrap();
+            let want = [dir.as_os_str().as_bytes(), b"/r\xfe/**/*.rb"].concat();
+            assert_eq!(raw_path_bytes(&glob), Some(want));
+        }
         // Both in one name.
         let mixed = {
             use std::os::unix::ffi::OsStrExt;
