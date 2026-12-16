@@ -104,37 +104,37 @@ struct Checker<'a> {
 
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"join" {
-            if let Some(recv) = node.receiver() {
-                self.on_join(recv, node.call_operator_loc());
-            }
+        if node.name().as_slice() == b"join"
+            && let Some(recv) = node.receiver()
+        {
+            self.on_join(recv, node.call_operator_loc());
         }
         ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join" {
-            if let Some(recv) = node.receiver() {
-                self.on_join(recv, node.call_operator_loc());
-            }
+        if node.read_name().as_slice() == b"join"
+            && let Some(recv) = node.receiver()
+        {
+            self.on_join(recv, node.call_operator_loc());
         }
         ruby_prism::visit_call_operator_write_node(self, node);
     }
 
     fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join" {
-            if let Some(recv) = node.receiver() {
-                self.on_join(recv, node.call_operator_loc());
-            }
+        if node.read_name().as_slice() == b"join"
+            && let Some(recv) = node.receiver()
+        {
+            self.on_join(recv, node.call_operator_loc());
         }
         ruby_prism::visit_call_or_write_node(self, node);
     }
 
     fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join" {
-            if let Some(recv) = node.receiver() {
-                self.on_join(recv, node.call_operator_loc());
-            }
+        if node.read_name().as_slice() == b"join"
+            && let Some(recv) = node.receiver()
+        {
+            self.on_join(recv, node.call_operator_loc());
         }
         ruby_prism::visit_call_and_write_node(self, node);
     }

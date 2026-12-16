@@ -52,7 +52,7 @@ pub(crate) fn print(top: usize) {
         );
     }
     let mut rows: Vec<_> = t.iter().filter(|(k, _)| *k != FILE_TOTAL).collect();
-    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1.0));
     let total: Duration = rows.iter().map(|r| r.1.0).sum();
     eprintln!(
         "rubocop-native stats: native time {:.3}s over {} entries (thread time, summed)",

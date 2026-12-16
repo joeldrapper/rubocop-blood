@@ -183,10 +183,10 @@ fn call_args<'pr>(
     let mut args: Vec<Node<'pr>> = arguments
         .map(|a| a.arguments().iter().collect())
         .unwrap_or_default();
-    if let Some(b) = block {
-        if b.as_block_argument_node().is_some() {
-            args.push(b);
-        }
+    if let Some(b) = block
+        && b.as_block_argument_node().is_some()
+    {
+        args.push(b);
     }
     args
 }
@@ -213,11 +213,11 @@ impl Anc {
                 end = end.max(r.end() as usize);
             }
             let mut has_args = s.arguments().is_some();
-            if let Some(b) = s.block() {
-                if b.as_block_argument_node().is_some() {
-                    end = end.max(b.location().end() as usize);
-                    has_args = true;
-                }
+            if let Some(b) = s.block()
+                && b.as_block_argument_node().is_some()
+            {
+                end = end.max(b.location().end() as usize);
+                has_args = true;
             }
             AncKind::Keyword {
                 parenthesized: s.rparen_loc().is_some(),
@@ -364,15 +364,17 @@ impl<'pr> Checker<'_, '_, 'pr> {
         match parent.kind {
             AncKind::Call {
                 skip: false,
-                selector_end,
+                selector_end: Some(sel),
                 has_args,
                 end,
-            } => match selector_end {
-                Some(sel) => self.add_parentheses(c, sel, has_args, end),
-                // No selector: `loc.selector.end` raises upstream. Only
-                // `foo.()`, which is parenthesized.
-                None => true,
-            },
+            } => self.add_parentheses(c, sel, has_args, end),
+            // No selector: `loc.selector.end` raises upstream. Only
+            // `foo.()`, which is parenthesized.
+            AncKind::Call {
+                skip: false,
+                selector_end: None,
+                ..
+            } => true,
             AncKind::Keyword {
                 parenthesized: false,
                 keyword_end,

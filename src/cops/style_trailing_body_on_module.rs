@@ -101,7 +101,7 @@ impl Checker<'_, '_> {
 mod tests {
     use super::*;
     use crate::config::{ConfigOptions, ConfigStore};
-    use crate::cops::{ConfiguredCop, FileContext, NativeCop};
+    use crate::cops::{FileContext, NativeCop};
     use crate::source::SourceFile;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

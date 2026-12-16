@@ -122,11 +122,11 @@ impl super::ConfiguredCop for Cfg {
         let mut checker = Checker {
             cfg: self,
             file,
-            tree: &tree,
+            tree,
             offenses: Vec::new(),
             locations: HashSet::new(),
         };
-        VariableForce::run_joined(&tree, &mut checker, COP_NAME, file);
+        VariableForce::run_joined(tree, &mut checker, COP_NAME, file);
         checker.offenses
     }
 }

@@ -632,10 +632,8 @@ impl NonAsciiConstant {
             Some(n.name())
         } else if let Some(n) = node.as_constant_and_write_node() {
             Some(n.name())
-        } else if let Some(n) = node.as_constant_or_write_node() {
-            Some(n.name())
         } else {
-            None
+            node.as_constant_or_write_node().map(|n| n.name())
         };
         self.check(name);
     }

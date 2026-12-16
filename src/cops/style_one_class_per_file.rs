@@ -126,7 +126,7 @@ pub fn check(
             continue;
         };
         let short_name = decode(short_name.as_slice());
-        if allowed_classes.iter().any(|a| *a == short_name) {
+        if allowed_classes.contains(&short_name) {
             continue;
         }
         definitions += 1;

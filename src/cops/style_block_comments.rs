@@ -118,7 +118,7 @@ impl super::ConfiguredCop for Configured {
                 correctable: true,
                 ..Default::default()
             };
-            if !file.offense_enabled(COP_NAME, off_begin, off_end) {
+            if !file.enabled_lines(COP_NAME, off_begin, off_end) {
                 // `enabled_lines?` is false: the corrector block never runs.
                 offense.correctable = false;
                 offenses.push(offense);

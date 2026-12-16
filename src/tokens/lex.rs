@@ -545,19 +545,20 @@ pub fn translate(src: &[u8], lexed: &[PTok], whitequark: Option<&Whitequark>) ->
                     || value.starts_with(b"\"")
                     || value.starts_with(b"%")
                 {
-                    if let (Some(n), Some(nn)) = (next, next_next) {
-                        if n.t == pt::STRING_CONTENT && nn.t == pt::STRING_END {
-                            let string_value = &src[val(src, &n)];
-                            if simplify_string(string_value, value) {
-                                let v = if percent_array(value) {
-                                    percent_array_unescape(string_value)
-                                } else {
-                                    unescape_string(string_value, value)
-                                };
-                                index += 2;
-                                push(&mut tokens, Kind::tSTRING, owned(v), (token.start, nn.end));
-                                continue;
-                            }
+                    if let (Some(n), Some(nn)) = (next, next_next)
+                        && n.t == pt::STRING_CONTENT
+                        && nn.t == pt::STRING_END
+                    {
+                        let string_value = &src[val(src, &n)];
+                        if simplify_string(string_value, value) {
+                            let v = if percent_array(value) {
+                                percent_array_unescape(string_value)
+                            } else {
+                                unescape_string(string_value, value)
+                            };
+                            index += 2;
+                            push(&mut tokens, Kind::tSTRING, owned(v), (token.start, nn.end));
+                            continue;
                         }
                     }
                     quote_stack.push(value.to_vec());
@@ -660,20 +661,20 @@ pub fn translate(src: &[u8], lexed: &[PTok], whitequark: Option<&Whitequark>) ->
                         let chomped = chomp(line);
                         let backslash_count =
                             chomped.iter().rev().take_while(|&&b| b == b'\\').count();
-                        let emit;
-                        if backslash_count % 2 == 1 && (is_interpolation || is_percent_array) {
-                            if is_percent_array {
-                                current_line.extend(percent_array_unescape(line));
-                                adjustment += 1;
+                        let emit =
+                            if backslash_count % 2 == 1 && (is_interpolation || is_percent_array) {
+                                if is_percent_array {
+                                    current_line.extend(percent_array_unescape(line));
+                                    adjustment += 1;
+                                } else {
+                                    current_line.extend_from_slice(&chomped[..chomped.len() - 1]);
+                                    adjustment += 2;
+                                }
+                                i == n_lines - 1
                             } else {
-                                current_line.extend_from_slice(&chomped[..chomped.len() - 1]);
-                                adjustment += 2;
-                            }
-                            emit = i == n_lines - 1;
-                        } else {
-                            current_line.extend_from_slice(line);
-                            emit = true;
-                        }
+                                current_line.extend_from_slice(line);
+                                true
+                            };
                         if emit {
                             let end_offset = start_offset + current_line.len() as u32 + adjustment;
                             push(

@@ -2211,7 +2211,7 @@ mod tests {
     /// The messages of `kind` under `yml` for `src`.
     fn messages(kind: Kind, name: &'static str, yml: &str, src: &[u8]) -> Vec<String> {
         use crate::config::{ConfigOptions, ConfigStore};
-        use crate::cops::{ConfiguredCop, FileContext};
+        use crate::cops::FileContext;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
