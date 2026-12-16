@@ -476,6 +476,7 @@ impl ParserEq<'_> {
                 if let Some(s) = raw {
                     out.extend_from_slice(b" (str?raw");
                     bytes(out, s.content_loc().as_slice());
+                    bytes(out, s.unescaped());
                     out.push(b')');
                 } else if let Some(y) = isym {
                     let content = y.content_loc().as_slice();
@@ -487,6 +488,7 @@ impl ParserEq<'_> {
                         None => {
                             out.extend_from_slice(b" (sym?raw");
                             bytes(out, content);
+                            bytes(out, y.unescaped());
                         }
                     }
                     out.push(b')');
@@ -1595,6 +1597,7 @@ impl ParserEq<'_> {
                 None => {
                     out.extend_from_slice(b"(sym?raw");
                     bytes(out, content);
+                    bytes(out, n.unescaped());
                 }
             }
             out.push(b')');
@@ -1675,7 +1678,8 @@ impl ParserEq<'_> {
             // (`"é" == "\u00e9"`, `"é" != "\xE9"`). A one-line string
             // gets that value, as does one without escapes (whose value is
             // its source); others keep comparing their source text, under
-            // a tag of their own so it can't match a re-encoded value.
+            // a tag of their own so it can't match a re-encoded value (and
+            // with their value, which tells `%q(\))` from `'\)'`).
             if let Some(v) = self.transcoded_value(content, kind) {
                 out.extend_from_slice(b" (str");
                 bytes(out, &v);
@@ -1689,6 +1693,7 @@ impl ParserEq<'_> {
             let Some((c, u)) = utf8 else {
                 out.extend_from_slice(b" (str?raw");
                 bytes(out, content);
+                bytes(out, unescaped);
                 out.push(b')');
                 return 1;
             };
@@ -2776,6 +2781,8 @@ mod tests {
         assert!(!equal(b":\xe9", b":\"\\xE9\""));
         assert!(equal(b"%I(\xe9\\n)", b"[:\"\xe9\\n\"]"));
         assert!(!equal(b"%i(\xe9\\n)", b"[:\"\xe9\\n\"]"));
+        assert!(!equal(b"%s(\xe9\\))", b":'\xe9\\)'"));
+        assert!(!equal(b"%q(\xe9\\)\n)", b"'\xe9\\)\n'"));
     }
 
     #[test]
