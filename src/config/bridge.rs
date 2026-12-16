@@ -23,6 +23,25 @@ fn write_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// A string that may be a path: one that spells a path that is not valid
+/// UTF-8 ([`crate::rstring::raw_path_bytes`]: a directory or config path,
+/// or a pattern made absolute under one) goes as `{"!bytes": [...]}`, which
+/// the worker decodes to those bytes. Other text, including text that
+/// holds U+F780..U+F7FF itself, goes as is.
+fn write_path_str(out: &mut String, s: &str) {
+    let Some(bytes) = crate::rstring::raw_path_bytes(s) else {
+        return write_str(out, s);
+    };
+    out.push_str("{\"!bytes\":[");
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&b.to_string());
+    }
+    out.push_str("]}");
+}
+
 fn write_float(out: &mut String, f: f64) {
     out.push_str(&ruby_float_to_s(f));
 }
@@ -44,7 +63,7 @@ fn write_value(out: &mut String, v: &Value) {
                 out.push('}');
             }
         }
-        Value::Str(s) => write_str(out, s),
+        Value::Str(s) => write_path_str(out, s),
         Value::Sym(s) => {
             out.push_str("{\"!sym\":");
             write_str(out, s);
@@ -125,14 +144,14 @@ impl Config {
         let parser_engine = self.parser_engine();
         let mut out = String::with_capacity(200_000);
         out.push_str("{\"rubocop_native_config\":0,\"rubocop_version\":\"1.92.3\",\"dir\":");
-        write_str(&mut out, &self.env().cwd);
+        write_path_str(&mut out, &self.env().cwd);
         out.push_str(",\"loaded_path\":");
         match self.loaded_path() {
-            Some(p) => write_str(&mut out, p),
+            Some(p) => write_path_str(&mut out, p),
             None => out.push_str("null"),
         }
         out.push_str(",\"pinned\":{\"base_dir_for_path_parameters\":");
-        write_str(&mut out, self.base_dir_for_path_parameters());
+        write_path_str(&mut out, self.base_dir_for_path_parameters());
         out.push_str(",\"target_ruby_version\":");
         write_float(&mut out, ruby_version);
         out.push_str(",\"parser_engine\":");
