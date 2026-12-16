@@ -41,6 +41,7 @@
 //!   modifier are `rescue` nodes.
 
 use super::allowed_methods::AllowedMethods;
+use crate::config::value::Regexp;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::*;
@@ -1617,11 +1618,13 @@ pub enum Kind {
     Perceived,
 }
 
-/// The `Max` of a cop: an Integer, or for AbcSize also a Float.
+/// The `Max` of a cop: an Integer or a Float, or a value `complexity >
+/// max` raises on (`ArgumentError`, named as its message names it).
 #[derive(Clone, Copy, Debug)]
 enum Max {
     Int(i64),
     Float(f64),
+    Bad(&'static str),
 }
 
 impl Max {
@@ -1629,6 +1632,7 @@ impl Max {
         match self {
             Max::Int(i) => i as f64,
             Max::Float(f) => f,
+            Max::Bad(_) => unreachable!("checked before scoring"),
         }
     }
 }
@@ -1652,6 +1656,14 @@ pub fn configure(
     let max = match cop_config.get("Max") {
         Some(Value::Int(i)) => Max::Int(*i),
         Some(Value::Float(f)) if kind == Kind::AbcSize && f.is_finite() => Max::Float(*f),
+        // The cyclomatic cops print a Float `Max` with `%d` (truncated).
+        Some(Value::Float(f)) if f.is_finite() && f.abs() < 1e15 => Max::Float(*f),
+        None | Some(Value::Nil) => Max::Bad("nil"),
+        Some(Value::Bool(true)) => Max::Bad("true"),
+        Some(Value::Bool(false)) => Max::Bad("false"),
+        Some(Value::Str(_)) => Max::Bad("String"),
+        Some(Value::Array(_)) => Max::Bad("Array"),
+        Some(Value::Hash(_)) => Max::Bad("Hash"),
         other => return Err(format!("unsupported Max {other:?}")),
     };
     let allowed = AllowedMethods::from_config(cop_config)?;
@@ -1681,8 +1693,20 @@ impl crate::cops::ConfiguredCop for Configured {
             source: file.source,
             offenses: vec![],
             seen: HashSet::new(),
+            errors: vec![],
         };
         finder.visit(&file.parse.node());
+        let idx = file.source.line_index();
+        for (at, class, message) in finder.errors {
+            let (line, column) = idx.line_col(at);
+            file.cop_error(crate::cops::CopError {
+                cop: self.name,
+                line: Some(line as u64),
+                column: Some(column as u64),
+                class: class.into(),
+                message,
+            });
+        }
         finder.offenses
     }
 }
@@ -1696,23 +1720,133 @@ struct Finder<'a> {
     source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    /// Upstream's exceptions from `on_def`/`on_block`: the node's offset,
+    /// the exception class and message.
+    errors: Vec<(usize, &'static str, String)>,
+}
+
+/// A method name as upstream's Ruby string: Parser's value, and whether it
+/// is `ASCII-8BIT` (else UTF-8, possibly broken: an escape such as
+/// `"\xE9"` keeps its byte in a transcoded or UTF-8 file).
+struct Name {
+    bytes: Vec<u8>,
+    binary: bool,
+}
+
+/// What `allowed_method?(name) || matches_allowed_pattern?(name)` gives.
+enum Allowed {
+    Yes,
+    No,
+    Raises(&'static str, &'static str),
+}
+
+impl Name {
+    /// `allowed_method?(name) || matches_allowed_pattern?(name)` with
+    /// Ruby's string semantics: a binary or broken name with non-ASCII bytes
+    /// equals no (UTF-8) entry; matching a broken UTF-8 name raises, and so
+    /// does matching a binary one against a fixed-encoding (non-ASCII)
+    /// pattern, while an ASCII pattern matches a binary name byte by byte.
+    fn allowed(&self, allowed: &AllowedMethods) -> Allowed {
+        let yes = |b: bool| if b { Allowed::Yes } else { Allowed::No };
+        if self.bytes.is_ascii() {
+            let text = std::str::from_utf8(&self.bytes).expect("ASCII");
+            return yes(allowed.allowed(text));
+        }
+        if !self.binary {
+            return match std::str::from_utf8(&self.bytes) {
+                Ok(text) => yes(allowed.allowed(text)),
+                Err(_) if allowed.has_patterns() => {
+                    Allowed::Raises("ArgumentError", "invalid byte sequence in UTF-8")
+                }
+                Err(_) => Allowed::No,
+            };
+        }
+        // Each non-ASCII byte is its own character (a distinct private-use
+        // code point, U+F780 + byte) that no ASCII pattern names, so `.`
+        // and backreferences see one character per byte, as Ruby does on
+        // an ASCII-8BIT string.
+        let text: String = self
+            .bytes
+            .iter()
+            .map(|&b| {
+                if b < 0x80 {
+                    b as char
+                } else {
+                    char::from_u32(0xF700 + b as u32).expect("private use")
+                }
+            })
+            .collect();
+        for re in allowed.patterns() {
+            // A UTF-8 fixed-encoding regexp; a `/n` one is binary itself.
+            let utf8_fixed = re.options & Regexp::NOENCODING == 0
+                && (re.options & Regexp::FIXEDENCODING != 0
+                    || Regexp::fixed_encoding(&re.source, re.options));
+            if utf8_fixed {
+                return Allowed::Raises(
+                    "Encoding::CompatibilityError",
+                    "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)",
+                );
+            }
+            if re.is_match(&text) {
+                return Allowed::Yes;
+            }
+        }
+        Allowed::No
+    }
+
+    /// The name as the message quotes it, with the message's state.
+    fn quote(&self) -> (String, Option<crate::rstring::State>) {
+        if self.binary && !self.bytes.is_ascii() {
+            return (
+                crate::rstring::spell(&self.bytes),
+                Some(crate::rstring::State::FORMATTED_BINARY),
+            );
+        }
+        match std::str::from_utf8(&self.bytes) {
+            Ok(text) => (text.to_string(), None),
+            Err(_) => (
+                crate::rstring::spell(&self.bytes),
+                Some(crate::rstring::State {
+                    enc: crate::rstring::Enc::Utf8,
+                    cr: None,
+                }),
+            ),
+        }
+    }
 }
 
 impl Finder<'_> {
-    /// Scores the method `name` (as `AllowedMethods` sees it), quoted in
-    /// the message as `quote`.
-    fn check(
-        &mut self,
-        name: &str,
-        quote: crate::source::Quote,
-        body: &Node<'_>,
-        begin: usize,
-        end: usize,
-    ) {
-        if self.cop.allowed.allowed(name) {
+    /// `on_def` / `on_block`: the allowed check comes first (it can raise,
+    /// for an empty method too), then `check_complexity`.
+    fn check(&mut self, name: Name, body: Option<Node<'_>>, begin: usize, end: usize) {
+        match name.allowed(&self.cop.allowed) {
+            Allowed::Yes => return,
+            Allowed::No => {}
+            Allowed::Raises(class, message) => {
+                self.errors.push((begin, class, message.to_string()));
+                return;
+            }
+        }
+        let Some(body) = body else {
+            return;
+        };
+        if let Max::Bad(other) = self.cop.max {
+            // AbcSize's score is a Float, the cyclomatic cops' an Integer.
+            let class = if self.cop.kind == Kind::AbcSize {
+                "Float"
+            } else {
+                "Integer"
+            };
+            self.errors.push((
+                begin,
+                "ArgumentError",
+                format!("comparison of {class} with {other} failed"),
+            ));
             return;
         }
-        let name = &quote.text;
+        let body = &body;
+        let (name, message_state) = name.quote();
+        let name = &name;
         let ruby34 = self.ctx.ruby34;
         let message = match self.cop.kind {
             Kind::AbcSize => {
@@ -1738,12 +1872,13 @@ impl Finder<'_> {
                     csend: CsendMemo::default(),
                 };
                 Walker::new(&mut score, self.ctx).visit(body);
-                let Max::Int(max) = self.cop.max else {
-                    return;
+                let max = match self.cop.max {
+                    Max::Int(max) if (score.score as i64) <= max => return,
+                    Max::Int(max) => max,
+                    Max::Float(max) if score.score as f64 <= max => return,
+                    Max::Float(max) => max.trunc() as i64,
+                    Max::Bad(_) => unreachable!("checked before scoring"),
                 };
-                if (score.score as i64) <= max {
-                    return;
-                }
                 let label = if perceived { "Perceived" } else { "Cyclomatic" };
                 format!(
                     "{label} complexity for `{name}` is too high. [{}/{max}]",
@@ -1758,7 +1893,7 @@ impl Finder<'_> {
             cop_name: self.cop.name.to_string(),
             severity: Severity::Refactor,
             message,
-            message_state: quote.state(crate::rstring::State::FORMATTED_BINARY),
+            message_state,
             begin,
             end,
             ..Default::default()
@@ -1768,39 +1903,31 @@ impl Finder<'_> {
 
 impl<'pr> Visit<'pr> for Finder<'_> {
     fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        if let Some(body) = node.body() {
-            let loc = node.location();
-            // Parser's name is the token (`def ~@` is `:~@`, not `:~`), in
-            // its UTF-8 buffer; a binary source's bytes stay as they are.
-            let name = node.name_loc().as_slice();
-            self.check(
-                &self.source.decode_bytes(name),
-                self.source.quote_bytes(name),
-                &body,
-                loc.start() as usize,
-                loc.end() as usize,
-            );
-        }
+        let loc = node.location();
+        // Parser's name is the token (`def ~@` is `:~@`, not `:~`), in
+        // its UTF-8 buffer; a binary source's bytes stay as they are.
+        let token = node.name_loc().as_slice();
+        let binary = self.source.encoding().is_binary();
+        let bytes = if binary {
+            token.to_vec()
+        } else {
+            self.source.decode_bytes(token).into_owned().into_bytes()
+        };
+        self.check(
+            Name { bytes, binary },
+            node.body(),
+            loc.start() as usize,
+            loc.end() as usize,
+        );
         visit_def_node(self, node);
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(name) = define_method_name(node, self.source, self.ctx.src, self.ctx.path)
-            && let Some(body) = node
-                .block()
-                .and_then(|b| b.as_block_node())
-                .and_then(|b| b.body())
+        if let Some(name) = define_method_name(node, self.source, self.ctx)
+            && let Some(block) = node.block().and_then(|b| b.as_block_node())
         {
             let loc = node.location();
-            // Already Parser's value: not decoded again.
-            let quote = crate::source::Quote::of_bytes(&name, self.source.encoding().is_binary());
-            self.check(
-                &String::from_utf8_lossy(&name),
-                quote,
-                &body,
-                loc.start() as usize,
-                loc.end() as usize,
-            );
+            self.check(name, block.body(), loc.start() as usize, loc.end() as usize);
         }
         visit_call_node(self, node);
     }
@@ -1810,12 +1937,16 @@ impl<'pr> Visit<'pr> for Finder<'_> {
 /// of a `define_method` call with a block and one plain symbol or
 /// single-line string argument (`__FILE__` included: Parser has it as a
 /// `str` of the file's path), as Parser has it: see [`literal_value`].
+/// In a binary source the value is `ASCII-8BIT`, except that the Parser
+/// gem makes a literal with a `\u` escape UTF-8 (Prism's translation does
+/// not).
 fn define_method_name(
     node: &CallNode<'_>,
     source: &crate::source::SourceFile,
-    src: &[u8],
-    path: &[u8],
-) -> Option<Vec<u8>> {
+    ctx: &Ctx<'_>,
+) -> Option<Name> {
+    let (src, path) = (ctx.src, ctx.path);
+    let binary = |forced_utf8: bool| source.encoding().is_binary() && (ctx.prism || !forced_utf8);
     if node.receiver().is_some()
         || node.name().as_slice() != b"define_method"
         || !matches!(node.block(), Some(Node::BlockNode { .. }))
@@ -1839,7 +1970,10 @@ fn define_method_name(
             ) {
                 return None;
             }
-            Some(literal_value(source, src, &arg, s.unescaped()))
+            Some(Name {
+                bytes: literal_value(source, src, &arg, s.unescaped()),
+                binary: binary(s.is_forced_utf8_encoding()),
+            })
         }
         Node::StringNode { .. } => {
             let s = arg.as_string_node().unwrap();
@@ -1852,9 +1986,15 @@ fn define_method_name(
             ) {
                 return None;
             }
-            Some(literal_value(source, src, &arg, s.unescaped()))
+            Some(Name {
+                bytes: literal_value(source, src, &arg, s.unescaped()),
+                binary: binary(s.is_forced_utf8_encoding()),
+            })
         }
-        Node::SourceFileNode { .. } => Some(path.to_vec()),
+        Node::SourceFileNode { .. } => Some(Name {
+            bytes: path.to_vec(),
+            binary: false,
+        }),
         _ => None,
     }
 }

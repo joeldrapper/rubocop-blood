@@ -176,8 +176,11 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(opts: ConfigOptions) -> Ctx {
         let env = Env {
-            cwd: opts.cwd.to_string_lossy().into_owned(),
-            home: opts.home.as_ref().map(|h| h.to_string_lossy().into_owned()),
+            cwd: crate::rstring::os_text(opts.cwd.as_os_str()),
+            home: opts
+                .home
+                .as_ref()
+                .map(|h| crate::rstring::os_text(h.as_os_str())),
         };
         Ctx {
             opts,
@@ -262,7 +265,7 @@ impl Ctx {
         self.ascend(start, stop)
             .into_iter()
             .map(|d| super::pathutil::join(&d, name))
-            .find(|f| std::path::Path::new(f).exists())
+            .find(|f| crate::rstring::fs_path(f).exists())
     }
 
     /// `FileFinder#find_last_file_upwards`.
@@ -275,7 +278,7 @@ impl Ctx {
         self.ascend(start, stop)
             .into_iter()
             .map(|d| super::pathutil::join(&d, name))
-            .rfind(|f| std::path::Path::new(f).exists())
+            .rfind(|f| crate::rstring::fs_path(f).exists())
     }
 
     /// `ConfigFinder.project_root`: the directory of the topmost `Gemfile`
@@ -296,7 +299,7 @@ impl Ctx {
         cache
             .entry(path.to_string())
             .or_insert_with(|| {
-                let text = std::fs::read(path).ok()?;
+                let text = std::fs::read(crate::rstring::fs_path(path)).ok()?;
                 let text = String::from_utf8_lossy(&text);
                 Some(super::lockfile::parse(&text).unwrap_or_default())
             })

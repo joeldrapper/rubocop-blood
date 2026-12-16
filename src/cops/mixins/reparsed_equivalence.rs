@@ -39,6 +39,11 @@
 //!   blank line + `)`) must hold a single statement followed by at most one
 //!   newline token, or Parser fails to parse the reparse
 //!   ([`ParenArgCheck`]).
+//! * A scope fragment of a binary (`# encoding: binary`) file is parsed
+//!   as UTF-8 (it has no magic comment): invalid UTF-8 anywhere in it
+//!   raises `EncodingError`, and its non-ASCII strings and symbols are
+//!   UTF-8 where the original tree's are binary, so they never compare
+//!   equal (unless the original side is reparsed too, for `__LINE__`).
 //! * With `parser_whitequark`, an identifier starting with a non-ASCII
 //!   capital is a method name (Prism: a constant), so a `ConstantReadNode`
 //!   so named compares as a call.
@@ -223,7 +228,7 @@ impl<'a> Verifier<'a> {
         for it in items {
             if let Some((b, e)) = it.scope {
                 let (bb, be) = (self.pos(b), self.pos(e));
-                if !self.buffer[bb..be].windows(8).any(|w| w == b"__LINE__") {
+                if !self.has_line((b, e)) {
                     wanted.insert((bb, be), (b, e));
                 }
             }
@@ -247,6 +252,13 @@ impl<'a> Verifier<'a> {
         for (bufr, rawr) in &wanted {
             self.originals.insert(Some(*rawr), found.get(bufr).cloned());
         }
+    }
+
+    /// Whether the scope's source contains `__LINE__` (its original side
+    /// is reparsed standalone).
+    fn has_line(&self, (b, e): (usize, usize)) -> bool {
+        let (bb, be) = (self.pos(b), self.pos(e));
+        self.buffer[bb..be].windows(8).any(|w| w == b"__LINE__")
     }
 
     fn binary(&self) -> bool {
@@ -351,6 +363,11 @@ impl<'a> Verifier<'a> {
                 at(end as usize)
             };
             corrected = corrected[from..to].to_vec();
+            // `parse` forces the fragment (no magic comment) to UTF-8;
+            // `Buffer#source=` raises `EncodingError` on invalid bytes.
+            if binary && std::str::from_utf8(&corrected).is_err() {
+                return false;
+            }
         } else if self.source.encoding() != crate::source::encodings::Encoding::UTF_8 {
             // The magic comment makes Parser decode the UTF-8 text again.
             let again = SourceFile::from_bytes(self.source.path.clone(), corrected);
@@ -366,12 +383,17 @@ impl<'a> Verifier<'a> {
             return false;
         };
         let magic = scope.is_none() && self.binary();
-        signature_with(
+        // A binary file's tree holds binary strings and symbols; the
+        // fragment's are UTF-8, so non-ASCII ones never compare equal,
+        // unless the original side was reparsed (`__LINE__`) as UTF-8 too.
+        let utf8_values = self.binary() && scope.is_some_and(|s| !self.has_line(s));
+        signature_checked(
             &corrected,
             self.parser,
             scope.is_some(),
             magic,
             self.opts.ignore_layout,
+            utf8_values,
         )
         .is_some_and(|sig| sig == original)
     }
@@ -391,15 +413,15 @@ impl<'a> Verifier<'a> {
             ),
             Some((b, e)) => {
                 let (bb, be) = (self.pos(b), self.pos(e));
+                let text = &self.buffer[bb..be];
                 // Only reached with `__LINE__` (see `precompute`): reparsed
-                // standalone, so fragment lines cancel out.
-                signature_with(
-                    &self.buffer[bb..be],
-                    self.parser,
-                    true,
-                    false,
-                    self.opts.ignore_layout,
-                )
+                // standalone, so fragment lines cancel out; as UTF-8, so a
+                // binary file's invalid bytes raise `EncodingError`.
+                if self.binary() && std::str::from_utf8(text).is_err() {
+                    None
+                } else {
+                    signature_with(text, self.parser, true, false, self.opts.ignore_layout)
+                }
             }
         };
         self.originals.insert(scope, sig.clone());
@@ -448,6 +470,19 @@ pub fn signature_with(
     magic: bool,
     ignore_layout: bool,
 ) -> Option<Vec<u64>> {
+    signature_checked(text, parser, single, magic, ignore_layout, false)
+}
+
+/// [`signature_with`]; with `utf8_values`, `None` too when a string or
+/// symbol value is non-ASCII (see [`non_ascii_value`]).
+fn signature_checked(
+    text: &[u8],
+    parser: Parser,
+    single: bool,
+    magic: bool,
+    ignore_layout: bool,
+    utf8_values: bool,
+) -> Option<Vec<u64>> {
     let opts = options(parser, magic);
     let fixed = whitequark_leading_dots(text, parser, &opts);
     let text = fixed.as_deref().unwrap_or(text);
@@ -467,7 +502,11 @@ pub fn signature_with(
             return None;
         }
     }
-    let mut sig = Sig::new(text, comment_ranges(&parse), parser.whitequark);
+    let comments = comment_ranges(&parse);
+    if utf8_values && non_ascii_value(text, &comments, &root) {
+        return None;
+    }
+    let mut sig = Sig::new(text, comments, parser.whitequark);
     sig.ignore_layout = ignore_layout;
     if single {
         let program = root.as_program_node()?;
@@ -813,6 +852,77 @@ fn skip_whitespace_lines(text: &mut [u8], dot: usize) -> bool {
         text[m] = b'#';
     }
     !marked.is_empty()
+}
+
+/// Whether Parser's tree of `text` holds a non-ASCII string or symbol: a
+/// non-ASCII byte outside comments (it ends up in a literal, an identifier
+/// or a regexp's source), or a string, xstring or symbol whose escapes make
+/// one (`"\xE3"`, `?\M-a`). A regexp's `str` parts keep its source,
+/// escapes included, so only their bytes count.
+fn non_ascii_value(text: &[u8], comments: &[(usize, usize)], root: &Node<'_>) -> bool {
+    let mut cursor = 0;
+    for &(s, e) in comments
+        .iter()
+        .chain(std::iter::once(&(text.len(), text.len())))
+    {
+        if s > cursor && !text[cursor..s].is_ascii() {
+            return true;
+        }
+        cursor = cursor.max(e);
+    }
+    let mut v = NonAsciiValue {
+        regexp: 0,
+        found: false,
+    };
+    v.visit(root);
+    v.found
+}
+
+struct NonAsciiValue {
+    /// Depth inside interpolated regexps.
+    regexp: usize,
+    found: bool,
+}
+
+impl<'pr> Visit<'pr> for NonAsciiValue {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        self.check(&node);
+    }
+
+    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+        self.check(&node);
+    }
+
+    fn visit_interpolated_regular_expression_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+    ) {
+        self.regexp += 1;
+        ruby_prism::visit_interpolated_regular_expression_node(self, node);
+        self.regexp -= 1;
+    }
+
+    fn visit_interpolated_match_last_line_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
+    ) {
+        self.regexp += 1;
+        ruby_prism::visit_interpolated_match_last_line_node(self, node);
+        self.regexp -= 1;
+    }
+}
+
+impl NonAsciiValue {
+    fn check(&mut self, node: &Node<'_>) {
+        let non_ascii = |v: &[u8]| !v.is_ascii();
+        if let Some(s) = node.as_string_node() {
+            self.found |= self.regexp == 0 && non_ascii(s.unescaped());
+        } else if let Some(s) = node.as_x_string_node() {
+            self.found |= non_ascii(s.unescaped());
+        } else if let Some(s) = node.as_symbol_node() {
+            self.found |= non_ascii(s.unescaped());
+        }
+    }
 }
 
 /// Collects the trees of the scope nodes at the wanted buffer ranges
