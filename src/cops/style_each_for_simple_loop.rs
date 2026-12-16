@@ -8,8 +8,9 @@
 //! body is one `RangeNode` with `IntegerNode` (or `__LINE__`, an `int` in
 //! Parser) ends. "No arguments" is Parser's empty `args`: no parameters
 //! and no block-locals (`||` is empty). A Prism block with numbered
-//! parameters is a `block` below Ruby 2.7 and one using `it` below 3.4, as
-//! the Parser grammar for those targets sees no parameters there.
+//! parameters is a `block` below Ruby 2.7 and one using `it` below 3.4 or
+//! under parser_whitequark (whose Ruby34 grammar has no `itblock`), as the
+//! Parser grammar there sees no parameters.
 //!
 //! The offense is on the send (receiver to `each`, or to `)` of `each()`)
 //! and the correction replaces it with `"#{max - min}.times"` (`max + 1`
@@ -28,9 +29,10 @@ const MSG: &str = "Use `Integer#times` for a simple loop which iterates a fixed 
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EachForSimpleLoop),
-    notes: "zero diffs: spec corpus and real-world corpus",
+    notes: "zero diffs (2026-12-05): spec corpus, repos, spec suite, -a/-A, edge files \
+            (CRLF, SJIS/binary, `&.`, numbered/it blocks, signs, bignums) on Ruby 2.0-3.5, both engines",
 };
 
 pub struct EachForSimpleLoop;
@@ -38,7 +40,8 @@ pub struct EachForSimpleLoop;
 struct Configured {
     /// Target Ruby 2.7 or later: `_1` makes a `numblock`.
     ruby27: bool,
-    /// Target Ruby 3.4 or later: `it` makes an `itblock`.
+    /// Target Ruby 3.4 or later under parser_prism: `it` makes an
+    /// `itblock`.
     ruby34: bool,
     /// parser_whitequark: spaced signs fold into numeric literals.
     whitequark: bool,
@@ -55,10 +58,11 @@ impl super::NativeCop for EachForSimpleLoop {
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         let v = config.target_ruby_version();
+        let whitequark = config.parser_engine() == "parser_whitequark";
         Ok(Box::new(Configured {
             ruby27: v >= 2.7,
-            ruby34: v >= 3.4,
-            whitequark: config.parser_engine() == "parser_whitequark",
+            ruby34: config.it_block(),
+            whitequark,
         }))
     }
 

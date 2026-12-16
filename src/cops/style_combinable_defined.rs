@@ -86,7 +86,9 @@ impl super::ConfiguredCop for Configured {
                 fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
                 stale_heredoc_hash: false,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             },
             offenses: vec![],
         };

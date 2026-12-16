@@ -229,7 +229,9 @@ impl Walker<'_, '_> {
             fold_signed_numeric: self.file.config.parser_engine() != "parser_prism",
             stale_heredoc_hash: false,
             legacy_static_regexp: false,
+            it_blocks: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         }
     }
 

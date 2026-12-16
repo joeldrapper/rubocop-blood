@@ -176,6 +176,9 @@ pub struct FileContext<'a> {
     pub config: &'a Config,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
+    /// The Parser-shaped tree the `VariableForce` cops share, built on
+    /// first use by [`Self::variable_force_tree`].
+    pub variable_force_tree: std::cell::OnceCell<mixins::variable_force::Tree<'a>>,
     /// Upstream cop errors reproduced by native cops ([`Self::cop_error`]),
     /// drained by the runner after each cop.
     pub errors: std::cell::RefCell<Vec<CopError>>,
@@ -255,6 +258,7 @@ impl<'a> FileContext<'a> {
             parse,
             config,
             tokens: std::cell::OnceCell::new(),
+            variable_force_tree: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
             comment_config: None,
             ignore_disable_comments: false,
@@ -337,6 +341,12 @@ impl<'a> FileContext<'a> {
             crate::tokens::Tokens::for_file(self.source, &self.parse.node(), self.config)
         })
     }
+
+    /// [`mixins::variable_force::Tree::for_file`], built once per file.
+    pub fn variable_force_tree(&self) -> &mixins::variable_force::Tree<'a> {
+        self.variable_force_tree
+            .get_or_init(|| mixins::variable_force::Tree::for_file(self))
+    }
 }
 
 /// A native cop (stateless; referenced from its file's [`Cop`]).
@@ -384,6 +394,15 @@ pub fn native_autocorrect(cop: &dyn NativeCop) -> bool {
 /// A native cop with its configuration read, shared by the runner's threads.
 pub trait ConfiguredCop: Send + Sync {
     fn investigate(&self, file: &FileContext<'_>) -> Vec<Offense>;
+
+    /// Whether this cop runs in the bridge for a file with this source,
+    /// where its native answer may differ from upstream's (case-insensitive
+    /// patterns on text with special case folds:
+    /// [`crate::config::regex::has_special_fold`]). Not for the
+    /// `VariableForce` cops, which share one force.
+    fn bridges_file(&self, _raw: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Where a cop's port stands, as `COPS.md` reports it.
@@ -2551,15 +2570,20 @@ mod tests {
     }
 
     /// Every native cop configures with the default configuration (at the
-    /// default target Ruby and at a Prism one). A cop whose `configure`
-    /// fails runs in the bridge without a word, so its port would do
-    /// nothing, and bench/copdiff.rb would compare upstream with upstream.
+    /// default target Ruby, at a Prism one, and at 3.4 under
+    /// parser_whitequark). A cop whose `configure` fails runs in the bridge
+    /// without a word, so its port would do nothing, and bench/copdiff.rb
+    /// would compare upstream with upstream.
     #[test]
     fn every_native_cop_configures_with_the_default_config() {
         use crate::config::{ConfigOptions, ConfigStore};
         let mut failures = vec![];
         let mut checked = 0;
-        for yml in ["", "AllCops:\n  TargetRubyVersion: 3.4\n"] {
+        for yml in [
+            "",
+            "AllCops:\n  TargetRubyVersion: 3.4\n",
+            "AllCops:\n  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+        ] {
             let dir = std::env::temp_dir().join(format!(
                 "rubocop-native-default-configure-{}-{}",
                 std::process::id(),
@@ -2581,6 +2605,8 @@ mod tests {
                 if let Err(e) = native.configure(&cop_config, &config) {
                     let target = if yml.is_empty() {
                         "default target"
+                    } else if yml.contains("parser_whitequark") {
+                        "Ruby 3.4, parser_whitequark"
                     } else {
                         "Ruby 3.4"
                     };

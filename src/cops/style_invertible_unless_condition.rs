@@ -26,8 +26,15 @@
 //! makes upstream's `corrector.replace(selector, :sym)` a Symbol replacement
 //! ([`Corrector::replace_symbol`]): under rubocop-md,
 //! `Markdown::Document#corrected_source` calls `gsub!` on it, and the runner
-//! ends the run (exit 2) at the first such Markdown file, as upstream does.
+//! ends the run (exit 2) at the first such Markdown file, as upstream does
+//! (with `--no-parallel`; in parallel, upstream's workers may already have
+//! corrected other files when the run ends).
+//!
+//! Verified: offenses and corrections (`-a`/`-A`) match upstream on the spec
+//! corpus, the repos, the rubocop spec suite, every `InverseMethods` shape
+//! and adversarial inputs (see `notes`).
 
+use super::util::parser_args;
 use crate::config::value::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -38,8 +45,8 @@ pub const COP_NAME: &str = "Style/InvertibleUnlessCondition";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&InvertibleUnlessCondition),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, scratch configs; `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the whole run (`gsub!` on a Symbol), as upstream",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, rubocop spec suite, Markdown (rubocop-md); InverseMethods with symbol/string keys and values, `:it` key (Ruby 3.3/3.4), parser_whitequark, Safe/SafeAutoCorrect, Ruby 2.7/3.3/3.4, adversarial inputs (CRLF, Latin-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, `in ... unless` guards). `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the run (`gsub!` on a Symbol), as upstream. Non-symbol/string values and `:it` where `it` is a send go to the bridge",
 };
 
 /// `MethodIdentifierPredicates::OPERATOR_METHODS`.
@@ -86,9 +93,7 @@ impl super::NativeCop for InvertibleUnlessCondition {
         // Parser gem, or Prism below Ruby 3.4), an `:it` entry would make it
         // invertible; that shape is not modelled natively, so the bridge
         // runs such a configuration.
-        if inverse.contains_key(&b"it"[..])
-            && (config.parser_engine() == "parser_whitequark" || config.target_ruby_version() < 3.4)
-        {
+        if inverse.contains_key(&b"it"[..]) && !config.it_block() {
             return Err("InverseMethods with :it (implicit it as a send)".into());
         }
         let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
@@ -210,21 +215,6 @@ fn is_and(node: &Node<'_>) -> bool {
     node.as_and_node().is_some()
 }
 
-/// Parser's arguments of a send: Prism's arguments and a `&blk`.
-fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
-    let mut args: Vec<Node<'pr>> = call
-        .arguments()
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    if let Some(b) = call
-        .block()
-        .filter(|b| b.as_block_argument_node().is_some())
-    {
-        args.push(b);
-    }
-    args
-}
-
 /// The name of a Parser `const` node, if `node` is one.
 fn parser_const_name<'a>(node: &Node<'a>, whitequark: bool) -> Option<&'a [u8]> {
     let name = match node.as_constant_read_node() {
@@ -279,7 +269,10 @@ impl Checker<'_, '_> {
         if call.name().as_slice() != b"<" {
             return Ok(false);
         }
-        let Some(arg) = parser_args(call).into_iter().next() else {
+        let Some(arg) = parser_args(call.arguments(), call.block())
+            .into_iter()
+            .next()
+        else {
             return Err(Raise(
                 "NoMethodError",
                 "undefined method `const_type?' for nil",
@@ -331,7 +324,7 @@ impl Checker<'_, '_> {
         }
         let dotted = receiver.as_ref().map_or(String::new(), |r| format!("{r}."));
         let inverse = &self.cfg.inverse[name];
-        let args = parser_args(call);
+        let args = parser_args(call.arguments(), call.block());
         if args.is_empty() {
             return format!("{dotted}{inverse}");
         }

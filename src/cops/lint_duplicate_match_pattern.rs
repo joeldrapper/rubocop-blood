@@ -49,11 +49,14 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/DuplicateMatchPattern";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DuplicateMatchPattern),
-    notes: "0 diffs: spec corpus, corpus (own/default config), rubocop spec suite; \
-            edge cases (guards, hash/alt ordering, parens, inspect escapes, CRLF, \
-            Latin-1, C and UTF-8 locales)",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite; no options, \
+            no autocorrect upstream; adversarial inputs at TargetRubyVersion 2.7 and 3.4 \
+            (hash/alt order and braces, 3-way alternation, {} vs [] and A | B vs [\"A\", \"B\"] \
+            identity collisions, guards incl. multi-line, pins ^x/^(e)/^@iv, find/array/const \
+            patterns, ranges, lambdas, `in`/`=>` one-liners, nested case, numblock/itblock, \
+            &., heredocs, CRLF, Latin-1, Shift_JIS, C and UTF-8 locales)",
 };
 
 const MSG: &str = "Duplicate `in` pattern detected.";

@@ -27,14 +27,13 @@ pub const COP_NAME: &str = "Style/GlobalStdStream";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&GlobalStdStream),
-    notes: "0 offense diffs: spec corpus, spec suite, 5 repos src/default, Ruby 2.7/3.4, \
-            parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Shift_JIS, binary, \
-            heredocs, `{STDOUT:}`). -a 0 diffs; -A 0 diffs except rails src: with rubocop-md, \
-            upstream's Symbol replacement (`gvar_name.to_sym`) makes rubocop-md's `rewrite` \
-            raise (`gsub!` on a Symbol) on a Markdown file and aborts the whole run (exit 2). \
-            Runner gap: bridge corrections differ the same way, so native autocorrect stays on.",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, spec suite, 5 repos src/default, \
+            Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, \
+            Shift_JIS, binary, heredocs, `{STDOUT:}`). Upstream's Symbol replacement \
+            (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) under \
+            -A on a Markdown file, aborting the run (exit 2, rails src); reproduced via #375.",
 };
 
 pub struct GlobalStdStream;

@@ -103,8 +103,7 @@ impl super::NativeCop for ReturnNil {
         Ok(Box::new(Cfg {
             style,
             ruby27: v >= 2.7,
-            // parser_whitequark never builds an `itblock`, even at 3.4.
-            ruby34: v >= 3.4 && config.parser_engine() == "parser_prism",
+            ruby34: config.it_block(),
         }))
     }
 

@@ -59,8 +59,8 @@ use super::util::{byte_at_char, has_parser_args, is_global_const, operator_metho
 pub const COP_NAME: &str = "Style/HashConversion";
 pub const COP: super::Cop = super::Cop {
     native: Some(&HashConversion),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A corrections: spec corpus (94 offenses), 5 repos src/default (rails 41, discourse 17, sinatra 1), edge cases (AllowSplatArgument true/false/nil, Ruby 2.7/3.3/3.4, CRLF, Latin-1, Shift_JIS, binary, op-assign `Hash[x] += 1`, super/yield/setter/operator parents, block-pass, anonymous `*`/`**`/`&`); `a.+Hash[x, y]` raises ClobberingError upstream: same cop error",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (94 offenses), 5 repos src/default (rails 41, discourse 17, sinatra 1), edge cases (AllowSplatArgument true/false/nil, Ruby 2.7/3.3/3.4, CRLF, Latin-1, Shift_JIS, binary, op-assign `Hash[x] += 1`, super/yield/setter/operator parents, block-pass, anonymous `*`/`**`/`&`); `a.+Hash[x, y]` raises ClobberingError upstream: same cop error. Verified: native under RUBOCOP_NATIVE_EXPECT_NATIVE for AllowSplatArgument true/false/nil; copdiff spec+default+src 158/158 0 diffs; difftest specs 94/94 and 5 repos src/default 0 diffs, -a/-A 0 correction diffs; edge dir (9 configs: AllowSplatArgument x Ruby 2.7/3.3/3.4; CRLF, Latin-1, Shift_JIS, multibyte idents, comment/heredoc args, csend, numblock/itblock receivers, nested Hash[], op-assign, super/yield/setter/operator/block-pass parents, `.==Hash[...]`/`a.+Hash[...]` ClobberingError) 0 diffs incl. -a/-A; binary source compared via emacs output and corrected bytes (upstream JSON formatter fails on invalid UTF-8)",
 };
 
 const MSG_TO_H: &str = "Prefer `ary.to_h` to `Hash[ary]`.";

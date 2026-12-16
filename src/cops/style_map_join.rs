@@ -45,9 +45,9 @@ pub const COP_NAME: &str = "Style/MapJoin";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MapJoin),
-    notes: "0 diffs (offenses, -a, -A): spec corpus, real-world corpus (`--only`, pending, unsafe), ~100 adversarial inputs at Ruby 2.6/3.3/3.4/4.0 and both parser engines (numblock by target Ruby; itblock only on parser_prism >= 3.4; `|x,|`; op-assign `join`; multiline receivers). Quirk kept: a receiver ending on an earlier line is cut from its end, so a comment between it and `.map` is removed too",
+    notes: "Verified against 1.92.3: 0 diffs (offenses, -a, -A) on spec corpus and full corpus (src+default); native without the bridge. Earlier: ~100 adversarial inputs at Ruby 2.6/3.3/3.4/4.0 and both parser engines (numblock by target Ruby; itblock only on parser_prism >= 3.4; `|x,|`; op-assign `join`; multiline receivers). Quirk kept: a receiver ending on an earlier line is cut from its end, so a comment between it and `.map` is removed too",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -75,7 +75,7 @@ impl super::NativeCop for MapJoin {
         let v = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: v >= 2.7,
-            itblock: v >= 3.4 && config.parser_engine() == "parser_prism",
+            itblock: config.it_block(),
         }))
     }
 

@@ -132,8 +132,7 @@ impl super::NativeCop for StringMethods {
             preferred,
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
             pre33: config.target_ruby_version() < 3.3,
-            it_send: config.parser_engine() == "parser_whitequark"
-                || config.target_ruby_version() < 3.4,
+            it_send: !config.it_block(),
             numparam_send: config.target_ruby_version() < 2.7,
             fold_signed_numeric: config.parser_engine() == "parser_whitequark",
         }))

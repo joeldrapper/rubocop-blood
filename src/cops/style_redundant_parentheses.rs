@@ -106,8 +106,7 @@ impl super::NativeCop for RedundantParentheses {
             ternary_required,
             multiline_ok,
             ruby: config.target_ruby_version(),
-            it_lvar: config.target_ruby_version() >= 3.4
-                && config.parser_engine() != "parser_whitequark",
+            it_lvar: config.it_block() && config.parser_engine() != "parser_whitequark",
             parser: Parser::for_config(config),
             safe: fetch("Safe") && fetch("SafeAutoCorrect"),
         }))
@@ -765,11 +764,13 @@ impl<'a, 'pr> Finder<'a, 'pr> {
             return self.node_parent(pi - 1, None);
         }
         if let Some(r) = p.as_rescue_node() {
-            if r.statements().is_some_and(|s| same(&s.as_node(), child)) {
+            // The body and the `=> target` (`lvasgn`, `casgn`, `send :x=`,
+            // ...) are children of the `resbody` itself, so parentheses in
+            // the target (`rescue => (foo)::Err`) match `^^resbody`.
+            if r.statements().is_some_and(|s| same(&s.as_node(), child))
+                || r.reference().is_some_and(|x| same(&x, child))
+            {
                 return self.resolve(Up::Resbody(pi));
-            }
-            if r.reference().is_some_and(|x| same(&x, child)) {
-                return Some(PNode::new(PK::Other, 2, Up::Resbody(pi)));
             }
             return Some(PNode::new(PK::Array, r.exceptions().len(), Up::Resbody(pi)));
         }
@@ -3105,6 +3106,7 @@ mod tests {
     const P34: Parser = Parser {
         version: ruby_prism::Version::CRuby3_4,
         whitequark: false,
+        target: 3.4,
     };
 
     fn same(a: &str, b: &str) -> bool {
@@ -3144,6 +3146,7 @@ mod tests {
         let wq = Parser {
             version: ruby_prism::Version::CRuby3_3,
             whitequark: true,
+            target: 3.3,
         };
         let t = |s: &str, p: Parser| tree(s.as_bytes(), p, false, false);
         assert_eq!(t("(- 1).abs\n", wq), t("- 1.abs\n", wq));

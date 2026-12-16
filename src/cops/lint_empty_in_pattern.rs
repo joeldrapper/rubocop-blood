@@ -27,9 +27,16 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/EmptyInPattern";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyInPattern),
-    notes: "a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge",
+    notes: "0 diffs (native-confirmed) on the spec corpus, the 5 repos (own and default config), \
+            `AllowComments: false` on the default repos, and edge files (guards, `then`, \
+            unbracketed array/hash/find patterns, trailing comma, `else` with and without \
+            body, `=begin` comments, disable directives, one-line `case`, CRLF, BOM, \
+            ISO-8859-1 magic encoding) at TargetRubyVersion 2.7 (also the fallback) and 3.4 \
+            and with `ParserEngine: parser_prism`, under both `AllowComments` values; \
+            never corrects; a `ParserEngine` other than `parser_whitequark`/`parser_prism` \
+            goes to the bridge",
 };
 
 pub struct EmptyInPattern;
@@ -159,5 +166,66 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
     fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
         self.on_case_match(node);
         ruby_prism::visit_case_match_node(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+    use crate::source::SourceFile;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// The offense lines (1-based) for `src` under `.rubocop.yml` `options`
+    /// (which must configure natively, or the runner would bridge the cop).
+    fn lines(all_cops: &str, options: &str, src: &str) -> Vec<usize> {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-empty-in-pattern-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!("AllCops:\n  NewCops: disable\n{all_cops}{options}"),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = EmptyInPattern
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .expect("configures natively");
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let out = cop
+            .investigate(&file)
+            .into_iter()
+            .map(|o| line0(&source, o.begin) + 1)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    const SRC: &str = "case x\nin 1\n  # noop\nin 2\nend\n";
+
+    #[test]
+    fn configures_natively() {
+        let v27 = "  TargetRubyVersion: 2.7\n";
+        let prism = "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n";
+        let on = "Lint/EmptyInPattern:\n  AllowComments: true\n";
+        let off = "Lint/EmptyInPattern:\n  AllowComments: false\n";
+        for all_cops in [v27, prism] {
+            assert_eq!(lines(all_cops, "", SRC), [4]);
+            assert_eq!(lines(all_cops, on, SRC), [4]);
+            assert_eq!(lines(all_cops, off, SRC), [2, 4]);
+        }
     }
 }

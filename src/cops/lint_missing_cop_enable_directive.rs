@@ -7,20 +7,21 @@
 //! ranges in the same (hash) order. Each range remembers the directive that
 //! opened it, which gives the offense's comment and the `push`/`pop` wording.
 //!
-//! What the cop cannot see natively is the run's options (`--only`,
-//! `--except`, `--safe`, `--enable-pending-cops`, `--preview`), which upstream
-//! uses for `registry.disabled_names(config)` (the synthetic ranges of
-//! config-disabled cops) and `registry.enabled?`. Both are computed here for
-//! default options: the whole registry, filtered as `mobilized_cop_classes`
-//! filters it without `--only`/`--except`. With `MaxRangeSize: .inf` (the
-//! default) the result does not depend on the config-disabled list (every
-//! open range of a cop that is not enabled is accepted either way); with a
-//! finite size it only matters for `push`/`pop` or `enable-next` on a cop the
-//! configuration disables. A range opened by a config-disabled cop's
-//! synthetic directive that has to be reported (finite size only, after a
-//! `pop` or `enable-next` reopened it) makes upstream's cop raise (that
-//! directive has no source range): the offenses found before it are
-//! reported, as upstream keeps them, but not the error.
+//! The ranges come from the runner's `comment_config` when there is one, so
+//! the synthetic ranges of config-disabled cops follow the run's mobilized
+//! registry (`--only` leaves none). `expected_open_range?` asks
+//! `processed_source.registry.enabled?(cop, config)`, which depends on the
+//! run's options (`--only`, `--safe`, `--enable-pending-cops`,
+//! `--disable-pending-cops`, `--preview`): that is `Config::cop_enabled` with
+//! the runner's `file.registry`. Without a runner (no `comment_config` or
+//! `registry`), both that and `registry.disabled_names(config)` are computed
+//! here for default options: the whole registry, filtered as
+//! `mobilized_cop_classes` filters it without `--only`/`--except`. A range
+//! opened by a config-disabled cop's synthetic directive that has to be
+//! reported (finite size only, after a `pop` or `enable-next` reopened it)
+//! makes upstream's cop raise (that directive has no source range): the
+//! offenses found before it are reported, as upstream keeps them, but not
+//! the error.
 
 use crate::config::value::hget;
 use crate::config::{Config, CopConfig, RegistryOptions, Value};
@@ -35,10 +36,13 @@ pub const COP_NAME: &str = "Lint/MissingCopEnableDirective";
 const STYLE_DIRECTIVE_COP: &str = "Style/DisableCopsWithinSourceCodeDirective";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MissingCopEnableDirective),
-    notes: "0 diffs: spec corpus, corpus (own/default config). Assumes default run options \
-            (--only/--except/--safe/pending/preview flags) for config-disabled cops",
+    notes: "Verified 0 diffs: spec corpus, corpus own config, MaxRangeSize 0/1/2/2.0/3.0/5 \
+            stress, Prism 3.4, adversarial (CRLF, binary, push/pop, enable-next, departments), \
+            multi-cop --only lists x --safe/--enable-pending-cops/--disable-pending-cops/\
+            --preview. `registry.enabled?` uses the run's options (file.registry). No autocorrect. \
+            Non-numeric MaxRangeSize -> bridge",
 };
 
 pub struct MissingCopEnableDirective;
@@ -173,17 +177,28 @@ impl ConfiguredCop for Cfg {
         if !src.windows(7).any(|w| w == b"rubocop") {
             return vec![];
         }
-        let comments = directives::comments(file.parse);
-        let path = file.path.to_string_lossy();
-        let Ok(cc) = CommentConfig::new(
-            src,
-            file.parse,
-            &comments,
-            &path,
-            &self.index,
-            &DirCfg(self),
-        ) else {
-            return vec![];
+        // The runner's `processed_source.comment_config`, built with the
+        // run's mobilized registry (`--only` changes its config-disabled
+        // cops); a fresh one with default options otherwise.
+        let own;
+        let cc = match file.comment_config {
+            Some(cc) => cc,
+            None => {
+                let comments = directives::comments(file.parse);
+                let path = file.path.to_string_lossy();
+                let Ok(cc) = CommentConfig::new(
+                    src,
+                    file.parse,
+                    &comments,
+                    &path,
+                    &self.index,
+                    &DirCfg(self),
+                ) else {
+                    return vec![];
+                };
+                own = cc;
+                &own
+            }
         };
         let mut seen = HashSet::new();
         let mut out = vec![];
@@ -194,7 +209,7 @@ impl ConfiguredCop for Cfg {
                 if d.disable_next() || d.next() {
                     continue;
                 }
-                if self.acceptable(cop, r.begin, r.end) {
+                if self.acceptable(file, cop, r.begin, r.end) {
                     continue;
                 }
                 let (DirRef::Comment(_), Some(comment)) = (r.directive, d.comment) else {
@@ -241,7 +256,7 @@ impl ConfiguredCop for Cfg {
 
 impl Cfg {
     /// `acceptable_range?`
-    fn acceptable(&self, cop: &str, min: i64, max: i64) -> bool {
+    fn acceptable(&self, file: &FileContext<'_>, cop: &str, min: i64, max: i64) -> bool {
         let size = if min == NEG_INF || max == POS_INF {
             f64::INFINITY
         } else {
@@ -254,6 +269,15 @@ impl Cfg {
             return true;
         }
         // `expected_open_range?`
-        min == NEG_INF || (self.not_enabled.contains(cop) && max == POS_INF)
+        min == NEG_INF || (max == POS_INF && !self.registry_enabled(file, cop))
+    }
+
+    /// `processed_source.registry.enabled?(cop_class, config)`: the run's
+    /// options when the runner gives them, default options otherwise.
+    fn registry_enabled(&self, file: &FileContext<'_>, cop: &str) -> bool {
+        match file.registry {
+            Some(opts) => file.config.cop_enabled(cop, opts),
+            None => !self.not_enabled.contains(cop),
+        }
     }
 }

@@ -31,7 +31,15 @@ pub const COP: super::Cop = super::Cop {
     native: Some(&ConcatArrayLiterals),
     notes: "zero offense and `-a`/`-A` diffs: spec corpus, real-world corpus (default and own config), \
             stress corpus (percent literals, safe navigation, multi-line calls, comments, heredocs; \
-            Ruby 2.7 and 3.4); no options",
+            Ruby 2.7 and 3.4); no options. Re-verified: spec corpus (offenses, -a, -A), real-world \
+            corpus own+default config and `--only` (offenses, -a, -A) all 0 diffs; edge cases \
+            (one/several literals, %w/%i/%W/%I, splats, nested, mixed args, &., no receiver, empty \
+            arrays, multi-line with/without parens and trailing commas, comments, =begin, \
+            heredocs, blocks/numblock/itblock, CRLF, BOM, ISO-8859-1, Shift_JIS, US-ASCII, \
+            invalid UTF-8, directives) at Ruby 2.7, 3.3 parser_whitequark and 3.4 match upstream \
+            JSON and -a/-A. Not Verified: under `# encoding: binary` a message holding non-UTF-8 \
+            source bytes differs (upstream keeps the raw bytes and its text formatters then \
+            crash; native's String message has U+FFFD); locations and corrections match",
 };
 
 pub struct ConcatArrayLiterals;

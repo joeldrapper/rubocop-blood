@@ -25,7 +25,10 @@
 //!   cop corrects in the bridge (`native_autocorrect` is false); without
 //!   autocorrect no warning is raised and the cop runs natively.
 //!   [`Copyright::configure`] returns `Err` for a `Notice` that is not a
-//!   string or that Onigmo rejects (upstream raises on every file).
+//!   string or nil, that Onigmo rejects (upstream raises on every file), or
+//!   that has an escape Ruby's regexp preprocessing reads differently from
+//!   `crate::config::regex` ([`unsupported_escape`]). A nil `Notice` gets
+//!   upstream's `NoMethodError` (`notice.empty?`) on every file.
 
 use crate::config::regex::{Lazy, compile};
 use crate::config::value::Value;
@@ -36,9 +39,9 @@ use crate::offense::{Offense, Severity};
 pub const COP_NAME: &str = "Style/Copyright";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Copyright),
-    notes: "0 diffs: spec corpus, corpus (own/default config, --only), stress (Notice variants, AutocorrectNotice, TargetRubyVersion 2.7/3.4), autocorrect -a/-A (forced native). Corrects in the bridge: upstream raises a Warning when correcting with an AutocorrectNotice that is empty (the default) or doesn't match Notice, which the runner can't report natively.",
+    notes: "zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, Notice variants on the default repos, 72 Notice/AutocorrectNotice configs at TargetRubyVersion 2.7 and 3.4 on adversarial inputs (shebang/encoding placement, CRLF, BOM, blank/comment-only/__END__ files, =begin, multiline notices, ISO-8859-1, Shift_JIS), nil Notice (upstream's NoMethodError); forced-native -a/-A match upstream's corrections byte for byte when AutocorrectNotice matches Notice. Non-string Notice, Notice Onigmo rejects, or Notice with escapes Ruby reads differently (\\x{}, \\M-, \\o{}, \\y, high octal) go to the bridge. Corrects in the bridge: upstream raises RuboCop::Warning when correcting with an empty (default) or non-matching AutocorrectNotice, which the runner can't report natively",
 };
 
 pub struct Copyright;
@@ -57,6 +60,8 @@ struct Cfg {
     /// `normalized_autocorrect_notice` and its newline; `None` when
     /// `verify_autocorrect_notice!` would raise.
     insertion: Option<String>,
+    /// `Notice` is nil: `notice.empty?` raises.
+    nil_notice: bool,
 }
 
 impl super::NativeCop for Copyright {
@@ -69,20 +74,34 @@ impl super::NativeCop for Copyright {
         cop_config: &CopConfig,
         _config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
-        let Some(Value::Str(notice)) = cop_config.get("Notice") else {
-            return Err("Notice is not a string".into());
+        let notice = match cop_config.get("Notice") {
+            Some(Value::Str(notice)) => notice,
+            // `notice.empty?` raises `NoMethodError` on every file.
+            None | Some(Value::Nil) => {
+                return Ok(Box::new(Cfg {
+                    notice: String::new(),
+                    regexp: None,
+                    insertion: None,
+                    nil_notice: true,
+                }));
+            }
+            Some(_) => return Err("Notice is not a string".into()),
         };
         if notice.is_empty() {
             return Ok(Box::new(Cfg {
                 notice: String::new(),
                 regexp: None,
                 insertion: None,
+                nil_notice: false,
             }));
         }
         let stripped = match NOTICE_PREFIX.get().find(notice) {
             Some((b, e)) => format!("{}{}", &notice[..b], &notice[e..]),
             None => notice.clone(),
         };
+        if let Some(esc) = unsupported_escape(&stripped) {
+            return Err(format!("Notice: Ruby reads the escape `{esc}` differently"));
+        }
         let regexp = compile(&stripped, 0).map_err(|e| format!("Notice: {e}"))?;
         // `verify_autocorrect_notice!`: `None` where it raises
         // `RuboCop::Warning` (such runs correct in the bridge).
@@ -101,9 +120,40 @@ impl super::NativeCop for Copyright {
             notice: notice.clone(),
             regexp: Some(regexp),
             insertion,
+            nil_notice: false,
         }))
     }
+}
 
+/// An escape in a regexp source that Ruby's regexp preprocessing reads
+/// differently from Oniguruma's Ruby syntax (`crate::config::regex`), so
+/// that `Regexp.new` raises, builds a binary regexp that raises on a UTF-8
+/// match, or matches something else: `\x{..}` and `\x` without a hex digit
+/// (invalid hex escape), `\M-` meta escapes and octal escapes of 0o200 and
+/// up (binary), `\o{..}` and `\y` (literal letters in Ruby).
+fn unsupported_escape(source: &str) -> Option<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            i += 1;
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        let bad = match next {
+            Some('x') => chars.get(i + 2).is_none_or(|c| !c.is_ascii_hexdigit()),
+            Some('M' | 'o' | 'y') => true,
+            Some('2' | '3') => chars
+                .get(i + 2..i + 4)
+                .is_some_and(|d| d.iter().all(|c| ('0'..='7').contains(c))),
+            _ => false,
+        };
+        if bad {
+            return Some(chars[i..(i + 2).min(chars.len())].iter().collect());
+        }
+        i += 2;
+    }
+    None
 }
 
 /// `normalized_autocorrect_notice`.
@@ -130,6 +180,16 @@ fn normalize(notice: &str) -> String {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        if self.nil_notice {
+            file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: None,
+                column: None,
+                class: "NoMethodError".into(),
+                message: "undefined method `empty?' for nil".into(),
+            });
+            return vec![];
+        }
         let Some(regexp) = &self.regexp else {
             return vec![];
         };
@@ -243,5 +303,34 @@ mod tests {
         assert_eq!(strip(r"\A#\s+Copyright"), "Copyright");
         assert_eq!(strip(r"#\s*\s?  Copyright"), "Copyright");
         assert!(NOTICE_PREFIX.get().find("Copyright #").is_none());
+    }
+
+    #[test]
+    fn bridges_escapes_ruby_reads_differently() {
+        for bad in [
+            r"\x{A9}",
+            r"\xZ",
+            r"\M-a",
+            r"\C-\M-a",
+            r"\o{101}",
+            r"\y",
+            r"\377",
+            r"[\x{80}-\x{ff}]",
+        ] {
+            assert!(unsupported_escape(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            r"\x41",
+            r"\xC2\xA9",
+            r"\\y",
+            r"\101",
+            r"\177",
+            r"\u{a9}",
+            r"\C-a",
+            r"\h",
+            r"\2",
+        ] {
+            assert!(unsupported_escape(ok).is_none(), "{ok}");
+        }
     }
 }

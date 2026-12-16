@@ -26,7 +26,7 @@
 //!   (with one it is a Parser `block`, so the negation holds). A
 //!   parenthesized `(Marshal.dump(x))` is a `begin`, so it is reported too.
 
-use super::util::{is_global_const, literal_block, offense};
+use super::util::{is_global_const, literal_block, offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
@@ -78,19 +78,6 @@ fn marshal_send(call: &CallNode<'_>, names: &[&[u8]]) -> bool {
             .is_some_and(|r| is_global_const(&r, &[b"Marshal"]))
 }
 
-/// Parser's arguments of the `send`: Prism's plus a `&blk`.
-fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
-    let mut out: Vec<Node<'pr>> = call
-        .arguments()
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    out.extend(
-        call.block()
-            .filter(|b| b.as_block_argument_node().is_some()),
-    );
-    out
-}
-
 /// The first argument is the Parser `send` `Marshal.dump(...)`.
 fn is_marshal_dump(node: &Node<'_>) -> bool {
     node.as_call_node()
@@ -100,7 +87,7 @@ fn is_marshal_dump(node: &Node<'_>) -> bool {
 impl<'pr> Visit<'pr> for Walker {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if marshal_send(node, &[b"load", b"restore"]) {
-            let args = parser_args(node);
+            let args = parser_args(node.arguments(), node.block());
             if matches!(args.len(), 1 | 2)
                 && !is_marshal_dump(&args[0])
                 && let Some(sel) = node.message_loc()

@@ -27,7 +27,7 @@
 //! * `RangeHelp` positions run on `buffer.source`, where `\r\n` is `\n`: on
 //!   the raw bytes a CRLF is one newline.
 
-use super::util::{offense, ParserEq};
+use super::util::{ParserEq, offense};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, ParametersNode, Visit};
@@ -38,8 +38,11 @@ const MSG: &str = "Place optional keyword parameters at the end of the parameter
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&KeywordParametersOrder),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. -a/-A: spec corpus, real-world repos, scratch cases (CRLF, Latin-1, lambdas, block locals, `_`-duplicated kwoptargs, comments, no-paren defs)",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A: spec corpus, 5 repos own + default config, \
+            TargetRubyVersion 2.7/3.2/3.4, Severity, AutoCorrect: false, edge cases \
+            (CRLF, BOM, Latin-1, `__END__`, heredoc/multibyte defaults, lambdas, \
+            block locals, `_`-duplicated kwoptargs, comments, no-paren defs)",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -82,8 +85,10 @@ impl super::ConfiguredCop for Configured {
                 file_path: Some(file.path.as_os_str().as_encoded_bytes()),
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             },
             comment_lines,
             out: vec![],

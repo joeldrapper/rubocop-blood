@@ -51,6 +51,8 @@ pub struct Cfg {
     pub strict: bool,
     /// `target_ruby_version`.
     pub ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    pub itblock: bool,
     /// `AllCops: StringLiteralsFrozenByDefault` (truthy).
     pub frozen_by_default: bool,
     /// `safe_autocorrect?`.
@@ -88,6 +90,7 @@ impl super::NativeCop for MutableConstant {
         Ok(Box::new(Cfg {
             strict,
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
             frozen_by_default: config
                 .all_cops("StringLiteralsFrozenByDefault")
                 .is_some_and(|v| v.truthy()),
@@ -475,7 +478,7 @@ impl<'a> Checker<'a> {
                         super::util::BlockKind::Numblock if self.ruby() < 2.7 => {
                             super::util::BlockKind::Block
                         }
-                        super::util::BlockKind::Itblock if self.ruby() < 3.4 => {
+                        super::util::BlockKind::Itblock if !self.cfg.itblock => {
                             super::util::BlockKind::Block
                         }
                         k => k,
@@ -850,6 +853,7 @@ mod tests {
         Cfg {
             strict,
             ruby,
+            itblock: ruby >= 3.4,
             frozen_by_default: false,
             safe: false,
             whitequark: false,
@@ -880,6 +884,21 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// Parser's `Ruby34` grammar has no `itblock`: under parser_whitequark
+    /// `Struct.new { it }` is a plain `block`, an immutable class.
+    #[test]
+    fn it_block_under_whitequark_34() {
+        let src = "X = Struct.new(:a) { it }";
+        assert_eq!(run(src, cfg(true, 3.4)).len(), 1);
+        assert_eq!(run(src, cfg(true, 3.3)).len(), 0);
+        let wq = Cfg {
+            whitequark: true,
+            itblock: false,
+            ..cfg(true, 3.4)
+        };
+        assert!(run(src, wq).is_empty());
     }
 
     #[test]

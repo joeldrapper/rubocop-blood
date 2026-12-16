@@ -1,19 +1,24 @@
-//! `ReparsedEquivalence`: verifies that corrections (here: removals) leave
-//! the AST unchanged, by reparsing. Only `verified_by_reparse` with the
-//! default hooks (no `normalize_reparsed_ast`/`preprocess_reparsed_source`)
-//! and removal corrections is ported so far, with `oversized: :report`
-//! ([`verified_by_reparse`]) or `:verify` ([`Options::oversized_verify`]).
-//! Used by `Style/MethodCallWithoutArgsParentheses` (removing `()`) and
+//! `ReparsedEquivalence`: verifies that corrections leave the AST
+//! unchanged, by reparsing. Only `verified_by_reparse` with the default
+//! hooks (no `normalize_reparsed_ast`/`preprocess_reparsed_source`) is
+//! ported so far, with `oversized: :report` ([`verified_by_reparse`]) or
+//! `:verify` ([`Options::oversized_verify`]), for removals ([`Item`]) or
+//! replacements ([`Correction`], [`verified_corrections`]).
+//! Used by `Style/MethodCallWithoutArgsParentheses` (removing `()`),
 //! `Style/RedundantLineContinuation` (removing a `\`, with
-//! [`Options::ignore_layout`]).
+//! [`Options::ignore_layout`]) and `Style/MethodCallWithArgsParentheses`
+//! (`foo(a)` to `foo a`, with [`Options::ignore_layout`]).
 //!
 //! Upstream compares Parser ASTs (`==`: types and children, no locations).
 //! This port reparses with Prism (with the target Ruby's syntax version, so
 //! that `it` resolves as upstream's parser would) and compares the trees
 //! node by node: kind, shape, and each node's own source text (what its
 //! children and comments do not cover: names, operators, keywords, literal
-//! text), with a call's parentheses left out (Parser does not record them)
-//! and `__LINE__` standing for its line number (Parser's `int`). The
+//! text), with the parentheses of a call or `yield` left out (Parser does
+//! not record them), a heredoc's body and terminator compared with the
+//! heredoc (not with the node whose range happens to hold them), a numbered
+//! parameters node compared by its count (Prism locates it at the whole
+//! block), and `__LINE__` standing for its line number (Parser's `int`). The
 //! removed `()` only ever belong to the call's own text, so identical trees
 //! compare equal, and a reparse that Parser would see differently (a call
 //! becoming a local variable, a following operator becoming an argument)
@@ -29,9 +34,18 @@
 //! * The whole corrected file is the buffer's UTF-8 text, still carrying
 //!   the file's encoding magic comment, so Parser decodes it a second time:
 //!   non-ASCII text in a non-UTF-8 file no longer compares equal.
+//! * Below Ruby 3.3 (Parser's grammar), a command's first argument in
+//!   parentheses after a space (`foo (a; b)`, `foo (a;)`, `foo (a` +
+//!   blank line + `)`) must hold a single statement followed by at most one
+//!   newline token, or Parser fails to parse the reparse
+//!   ([`ParenArgCheck`]).
 //! * With `parser_whitequark`, an identifier starting with a non-ASCII
 //!   capital is a method name (Prism: a constant), so a `ConstantReadNode`
 //!   so named compares as a call.
+//! * With `parser_whitequark`, a leading-dot (`.`/`&.`) line continues the
+//!   previous expression across lines holding only whitespace (and comment
+//!   lines), as long as no line is empty; Prism rejects that. Such
+//!   whitespace lines are reparsed as comments ([`whitequark_leading_dots`]).
 
 use crate::source::SourceFile;
 use ruby_prism::{Node, Visit};
@@ -56,6 +70,9 @@ pub struct Item {
 pub struct Parser {
     pub version: ruby_prism::Version,
     pub whitequark: bool,
+    /// The target Ruby version (`Config#target_ruby_version`): the Parser
+    /// gem's grammar below 3.3 ([`ParenArgCheck`]).
+    pub target: f64,
 }
 
 impl Parser {
@@ -63,7 +80,10 @@ impl Parser {
     /// `Config#parser_engine`).
     pub fn for_config(config: &crate::config::Config) -> Parser {
         let target = config.target_ruby_version();
-        let version = if target < 3.4 {
+        // Parser's `Ruby34` grammar (parser_whitequark) has no implicit `it`
+        // parameter (`Config#it_block`): `it` stays a method call, as in
+        // Prism's 3.3 syntax (a 3.4 reparse rejects `{ |a| it() }` -> `it`).
+        let version = if target < 3.4 || !config.it_block() {
             ruby_prism::Version::CRuby3_3
         } else if target < 3.5 {
             ruby_prism::Version::CRuby3_4
@@ -75,6 +95,7 @@ impl Parser {
         Parser {
             version,
             whitequark: config.parser_engine() == "parser_whitequark",
+            target,
         }
     }
 }
@@ -94,6 +115,15 @@ pub struct Options {
     pub ignore_layout: bool,
 }
 
+/// A correction to verify: replacing each raw byte range `begin..end` with
+/// its text (UTF-8, as upstream's corrector writes it), inside `scope` (as
+/// [`Item::scope`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Correction {
+    pub edits: Vec<(usize, usize, Vec<u8>)>,
+    pub scope: Option<(usize, usize)>,
+}
+
 /// `verified_by_reparse(items)` (`oversized: :report`), for removals.
 pub fn verified_by_reparse(source: &SourceFile, parser: Parser, items: &[Item]) -> Vec<Item> {
     verified_by_reparse_with(source, parser, items, Options::default())
@@ -109,19 +139,41 @@ pub fn verified_by_reparse_with(
     items: &[Item],
     opts: Options,
 ) -> Vec<Item> {
+    let corrections: Vec<Correction> = items
+        .iter()
+        .map(|i| Correction {
+            edits: vec![(i.begin, i.end, vec![])],
+            scope: i.scope,
+        })
+        .collect();
+    verified_corrections(source, parser, &corrections, opts)
+        .into_iter()
+        .map(|k| items[k])
+        .collect()
+}
+
+/// `verified_by_reparse(items, oversized:)` for corrections made of
+/// replacements: the indices of the verified ones, in upstream's order
+/// (scope groups in first-seen order).
+pub fn verified_corrections(
+    source: &SourceFile,
+    parser: Parser,
+    items: &[Correction],
+    opts: Options,
+) -> Vec<usize> {
     let mut v = Verifier::new(source, parser, opts);
     v.precompute(items);
     // scope_groups, in first-seen order.
     let mut order: Vec<Option<(usize, usize)>> = vec![];
-    let mut groups: HashMap<Option<(usize, usize)>, Vec<Item>> = HashMap::new();
-    for it in items {
+    let mut groups: HashMap<Option<(usize, usize)>, Vec<usize>> = HashMap::new();
+    for (k, it) in items.iter().enumerate() {
         groups
             .entry(it.scope)
             .or_insert_with(|| {
                 order.push(it.scope);
                 vec![]
             })
-            .push(*it);
+            .push(k);
     }
     let mut out = vec![];
     for scope in order {
@@ -129,7 +181,7 @@ pub fn verified_by_reparse_with(
         if !opts.oversized_verify && v.too_large(scope) {
             out.extend_from_slice(group);
         } else {
-            out.extend(v.verified_subset(scope, group));
+            out.extend(v.verified_subset(scope, items, group));
         }
     }
     out
@@ -166,7 +218,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// The in-context trees of the scopes that need them, from one parse.
-    fn precompute(&mut self, items: &[Item]) {
+    fn precompute(&mut self, items: &[Correction]) {
         let mut wanted = HashMap::new();
         for it in items {
             if let Some((b, e)) = it.scope {
@@ -180,7 +232,8 @@ impl<'a> Verifier<'a> {
             return;
         }
         let opts = options(self.parser, self.binary());
-        let parse = ruby_prism::parse_with_options(&self.buffer, &opts);
+        let fixed = whitequark_leading_dots(&self.buffer, self.parser, &opts);
+        let parse = ruby_prism::parse_with_options(fixed.as_deref().unwrap_or(&self.buffer), &opts);
         let mut finder = ScopeFinder {
             buffer: &self.buffer,
             comments: comment_ranges(&parse),
@@ -217,32 +270,45 @@ impl<'a> Verifier<'a> {
         size > MAX_VERIFICATION_FRAGMENT_SIZE
     }
 
-    fn verified_subset(&mut self, scope: Option<(usize, usize)>, group: &[Item]) -> Vec<Item> {
-        if self.corrections_verify(scope, group) {
+    fn verified_subset(
+        &mut self,
+        scope: Option<(usize, usize)>,
+        items: &[Correction],
+        group: &[usize],
+    ) -> Vec<usize> {
+        if self.corrections_verify(scope, items, group) {
             return group.to_vec();
         }
         if group.len() == 1 {
             return vec![];
         }
         let half = group.len() / 2;
-        let mut out = self.verified_subset(scope, &group[..half]);
-        out.extend(self.verified_subset(scope, &group[half..]));
+        let mut out = self.verified_subset(scope, items, &group[..half]);
+        out.extend(self.verified_subset(scope, items, &group[half..]));
         out
     }
 
-    fn corrections_verify(&mut self, scope: Option<(usize, usize)>, items: &[Item]) -> bool {
-        let mut ranges: Vec<(usize, usize)> = items
+    fn corrections_verify(
+        &mut self,
+        scope: Option<(usize, usize)>,
+        items: &[Correction],
+        group: &[usize],
+    ) -> bool {
+        let mut edits: Vec<(usize, usize, &[u8])> = group
             .iter()
-            .map(|i| (self.pos(i.begin), self.pos(i.end)))
+            .flat_map(|&k| items[k].edits.iter())
+            .map(|(b, e, t)| (self.pos(*b), self.pos(*e), t.as_slice()))
             .collect();
-        ranges.sort_unstable();
-        if ranges.windows(2).any(|w| w[1].0 < w[0].1) {
+        edits.sort_unstable();
+        edits.dedup();
+        if edits.windows(2).any(|w| w[1].0 < w[0].1) {
             return false; // Parser::ClobberingError
         }
         let mut corrected = Vec::with_capacity(self.buffer.len());
         let mut cursor = 0;
-        for &(b, e) in &ranges {
+        for &(b, e, t) in &edits {
             corrected.extend_from_slice(&self.buffer[cursor..b]);
+            corrected.extend_from_slice(t);
             cursor = e;
         }
         corrected.extend_from_slice(&self.buffer[cursor..]);
@@ -383,11 +449,24 @@ pub fn signature_with(
     ignore_layout: bool,
 ) -> Option<Vec<u64>> {
     let opts = options(parser, magic);
+    let fixed = whitequark_leading_dots(text, parser, &opts);
+    let text = fixed.as_deref().unwrap_or(text);
     let parse = ruby_prism::parse_with_options(text, &opts);
     if parse.errors().next().is_some() {
         return None;
     }
     let root = parse.node();
+    if parser.whitequark && parser.target < 3.3 {
+        let mut check = ParenArgCheck {
+            text,
+            skips_blank_lines: parser.target >= 2.7,
+            rejected: false,
+        };
+        check.visit(&root);
+        if check.rejected {
+            return None;
+        }
+    }
     let mut sig = Sig::new(text, comment_ranges(&parse), parser.whitequark);
     sig.ignore_layout = ignore_layout;
     if single {
@@ -401,6 +480,339 @@ pub fn signature_with(
         sig.visit(&root);
     }
     Some(sig.out)
+}
+
+/// Syntax that Prism accepts and the Parser gem below Ruby 3.3 does not: a
+/// command's first argument in parentheses after a space (`foo (a)`,
+/// Parser's `tLPAREN_ARG stmt rparen`, `rparen: opt_nl ')'`) holds one
+/// statement and at most one newline token after it, so `foo (a; b)`,
+/// `foo (a;)`, `foo (;)`, `foo (a<newline>b)` and `foo (a<newline>
+/// <newline>)` are syntax errors there. Which newlines make a token follows
+/// Parser's lexer: the one ending the statement's line (after a heredoc's
+/// body, when that line opens one) does, and the lexer then skips (Ruby 2.7
+/// and later) the lines made of whitespace, a comment or a `\` that the
+/// leading-dot lookahead matches (`(c_space* w_space_comment '\n')+`);
+/// after them it is in `expr_endarg`, where whitespace, `\` + newline and
+/// comments are skipped, and anything but `)` (another newline, an
+/// `=begin`) is an error.
+struct ParenArgCheck<'a> {
+    text: &'a [u8],
+    /// Target Ruby 2.7 or later (the lookahead skips whitespace lines).
+    skips_blank_lines: bool,
+    rejected: bool,
+}
+
+impl ParenArgCheck<'_> {
+    /// `selector_end`: where the command's name ends; `first`: its first
+    /// argument.
+    fn check(&mut self, selector_end: usize, first: Option<Node<'_>>) {
+        let Some(paren) = first.and_then(|f| f.as_parentheses_node()) else {
+            return;
+        };
+        let open = paren.opening_loc().start() as usize;
+        let close = paren.closing_loc().start() as usize;
+        let gap = &self.text[selector_end.min(open)..open];
+        if gap.is_empty() || !gap.iter().all(|&c| c == b' ' || c == b'\t') {
+            return;
+        }
+        let Some(body) = paren.body() else {
+            // `foo ()` is a call without arguments; `foo (;)` an error.
+            if self.semicolon(open + 1, close) {
+                self.rejected = true;
+            }
+            return;
+        };
+        let (bs, be) = match body.as_statements_node() {
+            Some(s) => {
+                let stmts: Vec<Node<'_>> = s.body().iter().collect();
+                if stmts.len() != 1 {
+                    self.rejected = true;
+                    return;
+                }
+                let l = stmts[0].location();
+                (l.start() as usize, l.end() as usize)
+            }
+            None => {
+                let l = body.location();
+                (l.start() as usize, l.end() as usize)
+            }
+        };
+        if self.semicolon(open + 1, bs.max(open + 1)) || self.after_statement(&body, be, close) {
+            self.rejected = true;
+        }
+    }
+
+    /// A `;` in `a..b` (outside comments).
+    fn semicolon(&self, a: usize, b: usize) -> bool {
+        let mut in_comment = false;
+        self.text[a..b.max(a)].iter().any(|&c| {
+            match c {
+                b'#' => in_comment = true,
+                b'\n' => in_comment = false,
+                b';' if !in_comment => return true,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    /// Whether the text between the statement's end `be` and the `)` at
+    /// `close` makes Parser fail (see [`ParenArgCheck`]).
+    fn after_statement(&self, body: &Node<'_>, be: usize, close: usize) -> bool {
+        let t = &self.text[..close];
+        let mut i = skip_trivia(t, be);
+        match t.get(i) {
+            Some(b'\n') => i += 1,
+            Some(b';') => return true,
+            _ => return false,
+        }
+        // The bodies of the heredocs opened on the statement's line.
+        let mut heredocs = Heredocs { spans: vec![] };
+        heredocs.visit(body);
+        loop {
+            let next = heredocs
+                .spans
+                .iter()
+                .filter(|&&(o, cs, _)| o < i && cs >= i)
+                .map(|&(_, _, ce)| ce)
+                .max();
+            match next {
+                Some(end) if end > i => i = end,
+                _ => break,
+            }
+        }
+        if self.skips_blank_lines {
+            while let Some(j) = lookahead_line(t, i) {
+                i = j;
+            }
+        }
+        i = skip_trivia(t, i);
+        matches!(t.get(i), Some(b'\n' | b';' | b'='))
+    }
+}
+
+/// Parser's `c_space` (`[ \t\r\f\v]`).
+fn c_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | 0x0c | 0x0b)
+}
+
+/// A `\` + newline at `i`: the index after it.
+fn continuation(t: &[u8], i: usize) -> Option<usize> {
+    if t.get(i) != Some(&b'\\') {
+        return None;
+    }
+    match t.get(i + 1) {
+        Some(b'\n') => Some(i + 2),
+        Some(b'\r') if t.get(i + 2) == Some(&b'\n') => Some(i + 3),
+        _ => None,
+    }
+}
+
+/// Skips Parser's `w_space_comment`s (spaces, `\` + newline, a comment up
+/// to its newline) from `i`.
+fn skip_trivia(t: &[u8], mut i: usize) -> usize {
+    loop {
+        match t.get(i) {
+            Some(&c) if c_space(c) => i += 1,
+            Some(b'#') => {
+                while t.get(i).is_some_and(|&c| c != b'\n') {
+                    i += 1;
+                }
+            }
+            Some(b'\\') => match continuation(t, i) {
+                Some(j) => i = j,
+                None => return i,
+            },
+            _ => return i,
+        }
+    }
+}
+
+/// One line of the leading-dot lookahead, `c_space* w_space_comment '\n'`
+/// at `i`: the index after its newline.
+fn lookahead_line(t: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    while t.get(j).is_some_and(|&c| c_space(c)) {
+        j += 1;
+    }
+    match t.get(j) {
+        Some(b'\n') if j > i => Some(j + 1),
+        Some(b'#') => {
+            while t.get(j).is_some_and(|&c| c != b'\n') {
+                j += 1;
+            }
+            (j < t.len()).then_some(j + 1)
+        }
+        Some(b'\\') => {
+            let k = continuation(t, j)?;
+            (t.get(k) == Some(&b'\n')).then_some(k + 1)
+        }
+        _ => None,
+    }
+}
+
+/// The heredocs under a node: (opening start, closing start, closing end).
+struct Heredocs {
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl Heredocs {
+    fn add(&mut self, open: ruby_prism::Location<'_>, close: Option<ruby_prism::Location<'_>>) {
+        if let Some(c) = close
+            && open.as_slice().starts_with(b"<<")
+        {
+            self.spans
+                .push((open.start() as usize, c.start() as usize, c.end() as usize));
+        }
+    }
+}
+
+impl<'pr> Visit<'pr> for Heredocs {
+    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            self.add(o, node.closing_loc());
+        }
+    }
+
+    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+        if let Some(o) = node.opening_loc() {
+            self.add(o, node.closing_loc());
+        }
+        ruby_prism::visit_interpolated_string_node(self, node);
+    }
+
+    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
+        self.add(node.opening_loc(), Some(node.closing_loc()));
+    }
+
+    fn visit_interpolated_x_string_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedXStringNode<'pr>,
+    ) {
+        self.add(node.opening_loc(), Some(node.closing_loc()));
+        ruby_prism::visit_interpolated_x_string_node(self, node);
+    }
+}
+
+/// Whether a call's name is an identifier (the lexer then reads a `(`
+/// after a space as `tLPAREN_ARG`).
+fn identifier_name(name: &[u8]) -> bool {
+    name.first()
+        .is_some_and(|&c| c == b'_' || c.is_ascii_alphabetic() || c >= 0x80)
+}
+
+impl<'pr> Visit<'pr> for ParenArgCheck<'_> {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if node.opening_loc().is_none()
+            && let Some(m) = node.message_loc()
+            && identifier_name(m.as_slice())
+        {
+            let first = node.arguments().and_then(|a| a.arguments().iter().next());
+            self.check(m.end() as usize, first);
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+        if node.lparen_loc().is_none() {
+            let first = node.arguments().and_then(|a| a.arguments().iter().next());
+            self.check(node.keyword_loc().end() as usize, first);
+        }
+        ruby_prism::visit_super_node(self, node);
+    }
+
+    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+        if node.lparen_loc().is_none() {
+            let first = node.arguments().and_then(|a| a.arguments().iter().next());
+            self.check(node.keyword_loc().end() as usize, first);
+        }
+        ruby_prism::visit_yield_node(self, node);
+    }
+}
+
+/// Under `parser_whitequark`, `text` with the whitespace-only lines that
+/// the Parser gem lets a leading-dot line skip turned into comments (their
+/// first byte becomes `#`, so offsets stay put), for each leading `.`/`&.`
+/// Prism rejects; `None` when nothing changes. The Parser gem continues a
+/// call chain across non-empty lines of whitespace (space, tab, VT, FF, CR)
+/// and comment lines, but not across an empty line (Ruby 2.7 and later
+/// only).
+pub fn whitequark_leading_dots(
+    text: &[u8],
+    parser: Parser,
+    opts: &ruby_prism::ParseOptions,
+) -> Option<Vec<u8>> {
+    // Ruby 2.7's leading-dot lookahead; earlier Parser versions differ.
+    if !parser.whitequark || parser.target < 2.7 {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    loop {
+        let cur = out.as_deref().unwrap_or(text);
+        let parse = ruby_prism::parse_with_options(cur, opts);
+        let dots: Vec<usize> = parse
+            .errors()
+            .map(|e| e.location().start() as usize)
+            .collect();
+        drop(parse);
+        let mut next = cur.to_vec();
+        let mut changed = false;
+        for dot in dots {
+            changed |= skip_whitespace_lines(&mut next, dot);
+        }
+        if !changed {
+            return out;
+        }
+        out = Some(next);
+    }
+}
+
+/// [`whitequark_leading_dots`] for one error at `dot`.
+fn skip_whitespace_lines(text: &mut [u8], dot: usize) -> bool {
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r');
+    let rest = &text[dot..];
+    let leading =
+        (rest.first() == Some(&b'.') && rest.get(1) != Some(&b'.')) || rest.starts_with(b"&.");
+    if !leading {
+        return false;
+    }
+    let mut line_start = text[..dot]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map_or(0, |i| i + 1);
+    if line_start == 0 || !text[line_start..dot].iter().all(|&c| ws(c)) {
+        return false;
+    }
+    let mut marked = vec![];
+    let mut code = false;
+    // The lines before, back to one with code.
+    while line_start > 0 {
+        let end = line_start - 1;
+        let start = text[..end]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |i| i + 1);
+        let line = &text[start..end];
+        match line.iter().position(|&c| !ws(c)) {
+            _ if line.is_empty() => return false,
+            None => marked.push(start),
+            Some(i) if line[i] == b'#' => {}
+            // `=begin`...`=end` ends the chain for the Parser gem.
+            Some(_) if line.starts_with(b"=end") => return false,
+            Some(_) => {
+                code = true;
+                break;
+            }
+        }
+        line_start = start;
+    }
+    if !code {
+        return false;
+    }
+    for &m in &marked {
+        text[m] = b'#';
+    }
+    !marked.is_empty()
 }
 
 /// Collects the trees of the scope nodes at the wanted buffer ranges
@@ -480,9 +892,28 @@ impl<'a> Sig<'a> {
             if let (Some(o), Some(cl)) = (c.opening_loc(), c.closing_loc())
                 && o.as_slice() == b"("
             {
-                covered.push((o.start() as usize, cl.end() as usize));
+                cover_parens(&mut covered, o, cl, c.arguments().is_some());
             }
             CALL_KIND
+        } else if let Some(y) = node.as_yield_node() {
+            if let (Some(o), Some(cl)) = (y.lparen_loc(), y.rparen_loc()) {
+                cover_parens(&mut covered, o, cl, y.arguments().is_some());
+            }
+            let mut h = DefaultHasher::new();
+            std::mem::discriminant(&node).hash(&mut h);
+            h.finish() | 2
+        } else if node.as_numbered_parameters_node().is_some()
+            || node.as_it_parameters_node().is_some()
+        {
+            // Located at the whole block: no own text (Parser's numblock
+            // records only the count).
+            covered.push((loc.start() as usize, loc.end() as usize));
+            let mut h = DefaultHasher::new();
+            std::mem::discriminant(&node).hash(&mut h);
+            if let Some(n) = node.as_numbered_parameters_node() {
+                n.maximum().hash(&mut h);
+            }
+            h.finish() | 2
         } else if self.whitequark
             && node
                 .as_constant_read_node()
@@ -576,6 +1007,9 @@ impl<'a> Sig<'a> {
         if let Some((s, e)) = f.body {
             h.write_u8(0);
             self.hash_text(&mut h, s, e, true);
+            // Not the own text of the node whose range holds it (which a
+            // correction can change: `foo(<<~A\n..A\n)` to `foo <<~A`).
+            f.covered.push((s, e));
         }
         self.out[f.idx] = h.finish();
         if let Some(parent) = self.frames.last_mut() {
@@ -607,6 +1041,24 @@ impl<'pr> Visit<'pr> for Sig<'_> {
     }
 }
 
+/// Leaves a call's (or `yield`'s) parentheses out of its own text: the
+/// whole `(...)` when it has no arguments (`foo( )` and `foo` are the same
+/// call), else only `(` and `)`, so that the commas between arguments
+/// (the call's own text either way) still count.
+fn cover_parens(
+    covered: &mut Vec<(usize, usize)>,
+    open: ruby_prism::Location<'_>,
+    close: ruby_prism::Location<'_>,
+    has_args: bool,
+) {
+    if has_args {
+        covered.push((open.start() as usize, open.end() as usize));
+        covered.push((close.start() as usize, close.end() as usize));
+    } else {
+        covered.push((open.start() as usize, close.end() as usize));
+    }
+}
+
 /// Whether `node` is a literal whose own text is its content (compared
 /// exactly under [`Options::ignore_layout`]), and a heredoc's body, which
 /// lies outside the node's location.
@@ -635,6 +1087,21 @@ fn literal_text(node: &Node<'_>) -> (bool, Option<(usize, usize)>) {
             ),
         );
     }
+    // An interpolated heredoc: its parts are its children, its terminator
+    // line is its own (outside its location too).
+    let terminator = |open: ruby_prism::Location<'_>, close: ruby_prism::Location<'_>| {
+        open.as_slice()
+            .starts_with(b"<<")
+            .then(|| (close.start() as usize, close.end() as usize))
+    };
+    if let Some(d) = node.as_interpolated_string_node()
+        && let (Some(o), Some(c)) = (d.opening_loc(), d.closing_loc())
+    {
+        return (false, terminator(o, c));
+    }
+    if let Some(d) = node.as_interpolated_x_string_node() {
+        return (false, terminator(d.opening_loc(), d.closing_loc()));
+    }
     (
         node.as_symbol_node().is_some() || node.as_regular_expression_node().is_some(),
         None,
@@ -643,11 +1110,53 @@ fn literal_text(node: &Node<'_>) -> (bool, Option<(usize, usize)>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whitequark_leading_dots_cases() {
+        let wq = super::Parser {
+            version: ruby_prism::Version::CRuby3_3,
+            whitequark: true,
+            target: 2.7,
+        };
+        let opts = super::options(wq, false);
+        let fix = |s: &str| {
+            super::whitequark_leading_dots(s.as_bytes(), wq, &opts)
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(fix("foo\n \n.bar\n").as_deref(), Some("foo\n#\n.bar\n"));
+        assert_eq!(
+            fix("foo\n  \n# c\n\t\n  &.bar\n").as_deref(),
+            Some("foo\n# \n# c\n#\n  &.bar\n")
+        );
+        assert_eq!(
+            fix("foo\n  \n  .bar\n  \n  .baz\n").as_deref(),
+            Some("foo\n# \n  .bar\n# \n  .baz\n")
+        );
+        assert_eq!(fix("foo\n \n\n.bar\n"), None);
+        assert_eq!(fix("foo\n\n \n.bar\n"), None);
+        assert_eq!(fix("foo\n \n..bar\n"), None);
+        assert_eq!(fix(" \n.bar\n"), None);
+        assert_eq!(fix("foo\n \n=begin\n=end\n.bar\n"), None);
+        let prism = super::Parser {
+            whitequark: false,
+            ..wq
+        };
+        assert_eq!(
+            super::whitequark_leading_dots(b"foo\n \n.bar\n", prism, &opts),
+            None
+        );
+        let old = super::Parser { target: 2.6, ..wq };
+        assert_eq!(
+            super::whitequark_leading_dots(b"foo\n \n.bar\n", old, &opts),
+            None
+        );
+    }
+
     use super::{Parser, signature_with};
 
     const P33: Parser = Parser {
         version: ruby_prism::Version::CRuby3_3,
         whitequark: true,
+        target: 3.3,
     };
 
     fn same_layout(a: &str, b: &str) -> bool {
@@ -665,5 +1174,84 @@ mod tests {
         assert!(!same_layout("super \\\n  \"s\"\n", "super \n  \"s\"\n"));
         assert!(!same_layout("foo \\\n  (a)\n", "foo \n  (a)\n"));
         assert!(!same_layout("x = <<~A\n  a\nA\n", "x = <<~A\n  b\nA\n"));
+        assert!(same_layout(
+            "foo(\n  <<~A.x\n    a\n  A\n)\n",
+            "foo \\\n  <<~A.x\n    a\n  A\n\n"
+        ));
+        assert!(same_layout(
+            "foo(\n  1,\n  <<~A\n    #{a}\n  A\n)\n",
+            "foo \\\n  1,\n  <<~A\n    #{a}\n  A\n\n"
+        ));
+        assert!(!same_layout(
+            "foo(<<~A)\n  #{a}\nA\n",
+            "foo(<<~A)\n  #{a}\nB\nA\n"
+        ));
+    }
+
+    #[test]
+    fn omitted_call_parentheses() {
+        assert!(same_layout("x = bar(1, 2)\n", "x = bar 1, 2\n"));
+        assert!(same_layout("foo(2.., 1)\n", "foo 2.., 1\n"));
+        assert!(same_layout(
+            "def m\n  yield(a, b)\nend\n",
+            "def m\n  yield a, b\nend\n"
+        ));
+        assert!(same_layout("foo(\n  a,\n  b\n)\n", "foo \\\n  a,\n  b\n\n"));
+        assert!(!same_layout("foo(a).b\n", "foo a.b\n"));
+        assert!(!same_layout("puts(a) + 1\n", "puts a + 1\n"));
+    }
+
+    #[test]
+    fn parser_rejects_multi_statement_paren_args() {
+        let at = |target: f64, t: &str| {
+            let p = Parser { target, ..P33 };
+            signature_with(t.as_bytes(), p, false, false, true).is_some()
+        };
+        let wq = |t: &str| at(2.7, t);
+        assert!(!wq("foo (a; b)\n"));
+        assert!(!wq("foo (a;)\n"));
+        assert!(!wq("foo (;)\n"));
+        assert!(!wq("foo (a\nb)\n"));
+        assert!(!wq("foo.bar (a; b), c\n"));
+        assert!(wq("foo ()\n"));
+        assert!(wq("foo (\n\n)\n"));
+        assert!(wq("foo (a), (b; c)\n"));
+        assert!(wq("foo x, (a; b)\n"));
+        assert!(wq("foo (a # ;\n)\n"));
+        assert!(wq("foo ((a; b))\n"));
+        // At most one newline token after the statement.
+        assert!(wq("foo (a\n)\n"));
+        assert!(!wq("foo (a\n\n)\n"));
+        assert!(!wq("foo (a # c\n\n)\n"));
+        assert!(!wq("foo (a\n;)\n"));
+        assert!(!wq("foo (a\n=begin\n=end\n)\n"));
+        assert!(wq("foo (\n\na\n)\n"));
+        assert!(wq("foo (a \\\n\n)\n"));
+        assert!(wq("foo (a\n \n  \t\n)\n"));
+        assert!(!wq("foo (a\n \n\n)\n"));
+        assert!(wq("foo (a\n  # c\n#\n  )\n"));
+        assert!(!wq("foo (a\n# c\n\n)\n"));
+        assert!(wq("foo (a\n \\\n\n)\n"));
+        assert!(wq("foo (a\n \\\n \\\n)\n"));
+        assert!(!wq("foo (a\n \\\n \\\n\n)\n"));
+        assert!(!wq("foo (a\n#\\\n\n)\n"));
+        assert!(wq("foo (<<~A\n\n  x\nA\n)\n"));
+        assert!(wq("foo (<<~A # c\nA\n \n)\n"));
+        assert!(!wq("foo (<<~A\n  #{x}\nA\n\n)\n"));
+        assert!(wq("foo (<<~A + <<~B\nA\n\nB\n)\n"));
+        // Before 2.7 the lexer skips no line after the newline token.
+        assert!(at(2.6, "foo (a\n)\n"));
+        assert!(!at(2.6, "foo (a\n \n)\n"));
+        assert!(!at(2.6, "foo (a\n# c\n)\n"));
+        assert!(at(2.6, "foo (a\n  )\n"));
+        // Parser's 3.3 grammar takes a `compstmt`.
+        assert!(at(3.3, "foo (a; b)\n"));
+        assert!(at(3.4, "foo (a\n\n)\n"));
+        let prism = Parser {
+            whitequark: false,
+            target: 2.7,
+            ..P33
+        };
+        assert!(signature_with(b"foo (a; b)\n", prism, false, false, true).is_some());
     }
 }

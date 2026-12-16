@@ -35,6 +35,8 @@ pub struct CollectionCompact;
 struct Configured {
     allowed: Vec<Vec<u8>>,
     ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool,
     safe: bool,
 }
 
@@ -64,6 +66,7 @@ impl super::NativeCop for CollectionCompact {
         Ok(Box::new(Configured {
             allowed,
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
             safe: truthy("Safe") && truthy("SafeAutoCorrect"),
         }))
     }
@@ -361,7 +364,7 @@ impl Checker<'_, '_> {
             } else {
                 None
             };
-            let ok = self.cfg.ruby >= 3.4 && found.is_some();
+            let ok = self.cfg.itblock && found.is_some();
             return if ok { BlockMatch::Yes } else { BlockMatch::No };
         }
         let Some(lvar) = lvar else {

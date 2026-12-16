@@ -71,9 +71,11 @@ impl super::ConfiguredCop for Cfg {
             file_path: Some(file.path.as_os_str().as_bytes()),
             fold_signed_numeric: whitequark,
             legacy_static_regexp: false,
+            it_blocks: crate::cops::util::parser_it_blocks(file.config),
             // `==` compares the nodes as they are after the dedent.
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         check(file.source, &file.parse.node(), &eq)
     }
@@ -208,7 +210,9 @@ fn folded_send(node: &Node<'_>, name: &[u8], eq: &ParserEq<'_>) -> Option<Receiv
         fold_signed_numeric: true,
         stale_heredoc_hash: false,
         legacy_static_regexp: false,
+        it_blocks: false,
         transcoded: false,
+        numblock: true,
     }
     .sexp(&stmt);
     let unsigned_sexp = eq.sexp(&lit);
@@ -304,8 +308,10 @@ mod tests {
             file_path: None,
             fold_signed_numeric: true,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let mut offs = check(&file, &result.node(), &eq);
         offs.sort_by_key(|o| o.begin);

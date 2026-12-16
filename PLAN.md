@@ -120,7 +120,7 @@ Milestone 1 is done (PRs #2, #3, #4); its module contract and glue are in
 | M3: native autocorrect per cop. In `-a`/`-A` runs a native cop that supports autocorrect still corrects in the bridge until its port returns `true` from `NativeCop::native_autocorrect` (verify with `RUBOCOP_NATIVE_AUTOCORRECT=Dept/Cop bench/difftest.rb --autocorrect a` and `A`). Corrections that upstream makes with `insert_before`/`insert_after` must set `Offense::corrector` (empty-range `edits` clobber or dedupe where upstream's combine). `util::alignment_corrector` has `correct_into`/`correct_range_into`/`align_end_into` for this; its users (ElseAlignment, IndentationWidth, ClosingParenthesisIndentation, AccessModifierIndentation, IndentationConsistency, ArgumentAlignment, EndAlignment, DefEndAlignment) correct natively | porting threads | open |
 | M3 shared helper: Parser-compatible token stream on Prism (needed by ExtraSpacing, SpaceAroundOperators and most Layout cops) | unassigned | next, before token-based ports |
 | M3: native Lint/Syntax + old-target version gate (DECISIONS.md option A) | unassigned | needed for "no Ruby with default config" |
-| Result cache, `-V` without Ruby, remote `inherit_from`, `--changed` | later | open |
+| Result cache, `-V` without Ruby, remote `inherit_from`, `--changed`. The cache must reproduce what `CachedData` does to offenses: replacements serialized with `to_s` (DIVERGENCES.md, Lint/UselessTimes) and byte messages (issue #181) scrubbed to U+FFFD, so a warm upstream cache prints a `# encoding: binary` message that crashes a cold run. Native runs always match upstream's cold runs until then | later | open |
 
 ## Risks
 
