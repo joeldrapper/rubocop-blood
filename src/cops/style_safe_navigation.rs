@@ -107,7 +107,7 @@ impl super::NativeCop for SafeNavigation {
             nil_methods,
             chain_cop: config.cop_enabled_in_config("Lint/SafeNavigationChain"),
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
+            itblock: config.it_block(),
             engine: parser_eq::Engine::from_config(config),
         }))
     }

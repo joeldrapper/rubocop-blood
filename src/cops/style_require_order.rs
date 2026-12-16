@@ -55,7 +55,7 @@ impl super::NativeCop for RequireOrder {
         config: &Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Cfg {
-            ruby34: config.target_ruby_version() >= 3.4,
+            ruby34: config.it_block(),
         }))
     }
 

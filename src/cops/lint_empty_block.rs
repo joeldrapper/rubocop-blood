@@ -31,13 +31,15 @@ pub const COP_NAME: &str = "Lint/EmptyBlock";
 const MSG: &str = "Empty block detected.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyBlock),
-    notes: "0 diffs: spec corpus, corpus (own/default config), rubocop spec suite, \
-            AllowComments/AllowEmptyLambdas true/false and non-boolean values, \
-            disable/todo/-next directives on the first line (also with \
-            Lint/RedundantCopDisableDirective), edge cases (Ruby 2.7/3.3/3.4, CRLF); \
-            no autocorrect upstream",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, \
+            AllowComments/AllowEmptyLambdas true/false/non-boolean on the default repos \
+            and on adversarial inputs under Ruby 2.7 and 3.4 (disable/todo/enable \
+            directives on the first/last line, with Lint/RedundantCopDisableDirective, \
+            =begin comments, heredocs, &., super, stabby/lambda/proc/Proc.new shapes, \
+            numblock/itblock, CRLF, Latin-1, Shift_JIS); no autocorrect upstream \
+            (-A leaves files unchanged on both sides)",
 };
 
 pub struct EmptyBlock;

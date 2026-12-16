@@ -31,8 +31,10 @@ const MSG: &str = "Omit pipes for the empty block parameters.";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyBlockParameter),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, real-world corpus, edge cases (super, safe navigation, lambda, `| |`, block locals, CRLF, multibyte)",
+    status: super::Status::Verified,
+    notes: "0 diffs: spec corpus, src+default repos, edge cases (super, &., lambda, `| |`, block locals, \
+            it/numbered blocks, heredocs, comments, CRLF, multibyte) at Ruby 2.7, 3.4 and parser_prism; \
+            native autocorrect -a/-A on specs, full corpus and edge-case dirs",
 };
 
 /// The `EmptyParameter` mixin (shared with `Style/EmptyLambdaParameter`).

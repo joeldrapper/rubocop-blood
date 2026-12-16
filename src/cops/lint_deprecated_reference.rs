@@ -37,10 +37,15 @@ pub const COP_NAME: &str = "Lint/DeprecatedReference";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&DeprecatedReference),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     notes: "native no-op: upstream returns unless `project_index`, which needs rubydex; \
-            UseProjectIndex goes to the bridge; 0 diffs: spec corpus, real-world corpus \
-            (own/default config and --only), UseProjectIndex: true",
+            UseProjectIndex goes to the bridge; no options, no autocorrect. Verified: \
+            copdiff spec+default+src 0 diffs; difftest 5 repos src/default and rubocop \
+            spec suite (31234 files) 0 diffs (rubocop-rspec src sets UseProjectIndex: \
+            bridged, 0 diffs); edge dirs at Ruby 2.7 and 3.4 (enabled, unknown options, \
+            UseProjectIndex: true) with @deprecated defs/consts, implicit/self/const/`::Const` \
+            receivers, `&.`, numblock/itblock, `class << self`, op-assign, heredoc, CRLF, \
+            Latin-1, Shift_JIS, binary: 0 diffs, native under RUBOCOP_NATIVE_EXPECT_NATIVE",
 };
 
 pub struct DeprecatedReference;

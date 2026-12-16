@@ -179,7 +179,7 @@ impl super::ConfiguredCop for Configured {
             self,
             &|b, e| file.enabled_lines(COP_NAME, b, e),
             &|b, e, out| file.source.buffer_bytes(b, e, out),
-            file.config.target_ruby_version() >= 3.4,
+            file.config.it_block(),
             {
                 let enc = file.source.encoding();
                 !enc.is_binary() && enc.name != "UTF-8"
@@ -804,8 +804,10 @@ impl<'a, 'pr> Walker<'a, 'pr> {
             file_path: None,
             fold_signed_numeric: false,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: self.transcoded,
+            numblock: true,
         };
         let mut out: Vec<u8> = vec![];
         let sx = |out: &mut Vec<u8>, n: Option<Node<'_>>| match n {

@@ -41,11 +41,9 @@ pub const COP_NAME: &str = "Style/CollectionMethods";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CollectionMethods),
-    notes: "zero diffs: spec corpus, real-world corpus (own and default config); \
-            option variants and autocorrect not yet verified; operator/setter/lambda/\
-            super/call keys and non-string keys or values use the bridge",
+    notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; PreferredMethods and MethodsAcceptingSymbol variants (custom map, list, string, nil) on the default repos and spec corpus; operator/setter/lambda/super/call keys, non-string keys or values and a nil PreferredMethods use the bridge",
 };
 
 /// `ConfigLoader.default_configuration['Style/CollectionMethods']['PreferredMethods']`

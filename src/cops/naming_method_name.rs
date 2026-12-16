@@ -43,13 +43,18 @@
 //! makes upstream raise: `ArgumentError` from the first regexp match or
 //! `String#delete`, or `EncodingError` from `to_sym` in
 //! `handle_method_name` when no `AllowedPatterns`, `ForbiddenIdentifiers`
-//! or `ForbiddenPatterns` come first.
+//! or `ForbiddenPatterns` come first. A binary name holding a non-ASCII
+//! byte makes a fixed-encoding (UTF-8) `AllowedPatterns` or
+//! `ForbiddenPatterns` regexp (one with a non-ASCII character, or a `\u`
+//! or `\x` escape above U+007F or a `\p` outside a `(?#...)` or
+//! extended-mode comment: `util::fixed_utf8`) raise
+//! `Encoding::CompatibilityError` when `any?` reaches it.
 
 use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::configurable_formatting::class_emitter_method;
 use super::mixins::configurable_naming::NamingStyle;
 use super::mixins::forbidden_pattern::ForbiddenPatterns;
-use super::util::{is_global_const, offense, send_range};
+use super::util::{self, is_global_const, offense, send_range};
 use crate::config::value::{Regexp, inspect_str};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
@@ -67,7 +72,10 @@ pub const COP: super::Cop = super::Cop {
     notes: "0 diffs: copdiff spec corpus (152/152) and 5 repos x 2 configs (744/744), difftest repos and \
             spec suite (157/157); -c camelCase, AllowedPatterns+IgnoredPatterns+ForbiddenIdentifiers+\
             ForbiddenPatterns and camelCase+AllowedPatterns on spec corpus + repos; edge cases (encodings, \
-            Parser shapes) at TargetRubyVersion 2.7/3.3/4.0. Known divergence: in a binary-encoded file a \
+            Parser shapes) at TargetRubyVersion 2.7/3.3/4.0. Verify pass: spec corpus (157/157), 5 repos x \
+            src,default, camelCase/patterns/TRV 2.7/TRV 3.4 configs on rails+discourse and adversarial \
+            files x 12 configs all 0 diffs, after matching Encoding::CompatibilityError from a \
+            non-ASCII config regexp on a binary name. Known divergence (#181, why this stays Ported): in a binary-encoded file a \
             forbidden name holding a non-UTF-8 byte is shown with U+FFFD (upstream writes the raw byte).",
 };
 
@@ -85,6 +93,8 @@ pub struct Cfg {
     allowed_patterns: Vec<Arc<Regexp>>,
     forbidden_identifiers: Identifiers,
     forbidden_patterns: ForbiddenPatterns,
+    /// `ForbiddenPatterns` as regexps, in order (for [`fixed_utf8`]).
+    forbidden_regexps: Vec<Arc<Regexp>>,
     /// Whether `handle_method_name` runs a string operation on the name
     /// before `name.to_sym`: a regexp of `AllowedPatterns` or
     /// `ForbiddenPatterns`, or `ForbiddenIdentifiers`' `delete` (each only
@@ -92,6 +102,47 @@ pub struct Cfg {
     string_op_first: bool,
     /// `TargetRubyVersion` is below 3.3 (see [`Walker::literal`]).
     binary_utf8_escapes: bool,
+}
+
+/// `ForbiddenPatterns`' entries as regexps (`ForbiddenPatterns::from_config`
+/// has already rejected anything else).
+fn forbidden_regexps(cop_config: &CopConfig) -> Vec<Arc<Regexp>> {
+    let Some(Value::Array(values)) = cop_config.get("ForbiddenPatterns") else {
+        return Vec::new();
+    };
+    values
+        .iter()
+        .filter_map(|v| match v {
+            Value::Str(s) => Some(Arc::new(Regexp::new(s.clone(), 0))),
+            Value::Regexp(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether Ruby gives the regexp a fixed (UTF-8) encoding, so matching it
+/// against a binary string holding a non-ASCII byte raises
+/// `Encoding::CompatibilityError`. Decided from the source as Ruby does,
+/// skipping comments (`(?#...)`, and `# ...` in extended mode), rather than
+/// from the loader's `FIXEDENCODING` bit, which doesn't skip them.
+fn fixed_utf8(re: &Regexp) -> bool {
+    re.options & Regexp::NOENCODING == 0
+        && util::fixed_utf8(&re.source, re.options & Regexp::EXTENDED != 0)
+}
+
+/// `regexps.any? { _1.match?(name) }` on a name whose text is `text`:
+/// `Err` when it reaches a fixed-encoding regexp first and the name is a
+/// binary string with a non-ASCII byte (`binary`).
+fn any_match(regexps: &[Arc<Regexp>], text: &str, binary: bool) -> Result<bool, ()> {
+    for re in regexps {
+        if binary && fixed_utf8(re) {
+            return Err(());
+        }
+        if re.is_match(text) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the cop config's `key` is a non-empty array.
@@ -118,6 +169,7 @@ impl super::NativeCop for MethodName {
             allowed_patterns,
             forbidden_identifiers: Identifiers::from_config(cop_config, "ForbiddenIdentifiers")?,
             forbidden_patterns: ForbiddenPatterns::from_config(cop_config)?,
+            forbidden_regexps: forbidden_regexps(cop_config),
             string_op_first,
             binary_utf8_escapes: config.target_ruby_version() < 3.3,
         }))
@@ -156,6 +208,7 @@ impl super::ConfiguredCop for Cfg {
                     ),
                     ErrClass::Argument => ("ArgumentError", ARGUMENT_ERROR.to_string()),
                     ErrClass::Encoding(m) => ("EncodingError", m),
+                    ErrClass::Compat => ("Encoding::CompatibilityError", COMPAT_ERROR.to_string()),
                 };
                 let (line, column) = idx.line_col(begin);
                 file.cop_error(super::CopError {
@@ -187,6 +240,8 @@ enum Enc {
 }
 
 const ARGUMENT_ERROR: &str = "invalid byte sequence in UTF-8";
+const COMPAT_ERROR: &str =
+    "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)";
 
 /// An exception upstream raises.
 enum ErrClass {
@@ -196,6 +251,9 @@ enum ErrClass {
     Argument,
     /// `EncodingError` from `String#to_sym`, with its message.
     Encoding(String),
+    /// `Encoding::CompatibilityError` from a fixed-encoding config regexp
+    /// matched against a binary name holding a non-ASCII byte.
+    Compat,
 }
 
 /// A name as upstream sees it.
@@ -210,6 +268,8 @@ struct Name {
     /// The name is a UTF-8 string that is not valid: upstream's first
     /// string operation on it raises.
     invalid: Option<Vec<u8>>,
+    /// The name is a binary string holding a non-ASCII byte.
+    binary: bool,
 }
 
 /// A Parser `sym` or `str` literal: its value, whether it is a `str`, and
@@ -220,6 +280,8 @@ struct Lit {
     display: Quote,
     /// The value's bytes when it is not valid UTF-8 (see [`Name::invalid`]).
     invalid: Option<Vec<u8>>,
+    /// [`Name::binary`].
+    binary: bool,
     str: bool,
     begin: usize,
     end: usize,
@@ -283,12 +345,21 @@ impl<'pr> Walker<'_, 'pr> {
         self.add(msg, begin, end);
     }
 
-    fn allowed_pattern(&self, name: &str) -> bool {
-        self.cfg.allowed_patterns.iter().any(|re| re.is_match(name))
+    /// `matches_allowed_pattern?(name)`; `Err` when it raises (see
+    /// [`any_match`]).
+    fn allowed_pattern(&self, name: &str, binary: bool) -> Result<bool, ()> {
+        any_match(&self.cfg.allowed_patterns, name, binary)
     }
 
-    fn forbidden(&self, name: &str) -> bool {
-        self.cfg.forbidden_identifiers.include(name) || self.cfg.forbidden_patterns.matches(name)
+    /// `forbidden_name?(name)`; `Err` when it raises.
+    fn forbidden(&self, name: &str, binary: bool) -> Result<bool, ()> {
+        if self.cfg.forbidden_identifiers.include(name) {
+            return Ok(true);
+        }
+        if binary {
+            return any_match(&self.cfg.forbidden_regexps, name, binary);
+        }
+        Ok(self.cfg.forbidden_patterns.matches(name))
     }
 
     /// `name.match?(FORMATS.fetch(style))`: the format is anchored with
@@ -339,6 +410,7 @@ impl<'pr> Walker<'_, 'pr> {
                 text,
                 display: Quote::of_bytes(bytes, true),
                 invalid: None,
+                binary: !bytes.is_ascii(),
             };
         }
         match std::str::from_utf8(bytes) {
@@ -346,11 +418,13 @@ impl<'pr> Walker<'_, 'pr> {
                 text: s.to_string(),
                 display: Quote::of_bytes(bytes, false),
                 invalid: None,
+                binary: false,
             },
             Err(_) => Name {
                 text: String::from_utf8_lossy(bytes).into_owned(),
                 display: Quote::of_bytes(bytes, false),
                 invalid: Some(bytes.to_vec()),
+                binary: false,
             },
         }
     }
@@ -437,6 +511,7 @@ impl<'pr> Walker<'_, 'pr> {
                 value: name.text,
                 display: name.display,
                 invalid: name.invalid,
+                binary: name.binary,
                 str: true,
                 begin,
                 end,
@@ -457,6 +532,7 @@ impl<'pr> Walker<'_, 'pr> {
             value: name.text,
             display: name.display,
             invalid: name.invalid,
+            binary: name.binary,
             str,
             begin,
             end,
@@ -472,14 +548,24 @@ impl<'pr> Walker<'_, 'pr> {
         let Name {
             text: name,
             display,
+            binary,
             ..
         } = self.method_name(name_bytes);
-        if self.allowed_pattern(&name) {
+        let at = node.location().start() as usize;
+        let Ok(allowed) = self.allowed_pattern(&name, binary) else {
+            self.errors.push((at, ErrClass::Compat));
+            return;
+        };
+        if allowed {
             return;
         }
         let loc = node.name_loc();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
-        if self.forbidden(&name) {
+        let Ok(forbidden) = self.forbidden(&name, binary) else {
+            self.errors.push((at, ErrClass::Compat));
+            return;
+        };
+        if forbidden {
             self.add_forbidden(&display, begin, end);
             return;
         }
@@ -487,9 +573,7 @@ impl<'pr> Walker<'_, 'pr> {
             return;
         }
         match class_emitter_method(&self.stack, name_bytes) {
-            Err(()) => self
-                .errors
-                .push((node.location().start() as usize, ErrClass::NoMethod)),
+            Err(()) => self.errors.push((at, ErrClass::NoMethod)),
             Ok(true) => {}
             Ok(false) => self.add_style(begin, end),
         }
@@ -578,10 +662,18 @@ impl<'pr> Walker<'_, 'pr> {
                 self.errors.push((at, ErrClass::Argument));
                 return;
             }
-            if self.allowed_pattern(&lit.value) {
+            let Ok(allowed) = self.allowed_pattern(&lit.value, lit.binary) else {
+                self.errors.push((at, ErrClass::Compat));
+                return;
+            };
+            if allowed {
                 continue;
             }
-            if self.forbidden(&lit.value) {
+            let Ok(forbidden) = self.forbidden(&lit.value, lit.binary) else {
+                self.errors.push((at, ErrClass::Compat));
+                return;
+            };
+            if forbidden {
                 // `register_forbidden_name(send)`: the last argument.
                 let last = &args[args.len() - 1];
                 let name = self.literal(last).map(|l| l.display).unwrap_or_default();
@@ -613,10 +705,18 @@ impl<'pr> Walker<'_, 'pr> {
             self.errors.push((at, class));
             return Err(());
         }
-        if self.allowed_pattern(&lit.value) {
+        let Ok(allowed) = self.allowed_pattern(&lit.value, lit.binary) else {
+            self.errors.push((at, ErrClass::Compat));
+            return Err(());
+        };
+        if allowed {
             return Ok(());
         }
-        if self.forbidden(&lit.value) {
+        let Ok(forbidden) = self.forbidden(&lit.value, lit.binary) else {
+            self.errors.push((at, ErrClass::Compat));
+            return Err(());
+        };
+        if forbidden {
             // Both the literal and a `define_method`'s first argument.
             self.add_forbidden(&lit.display, lit.begin, lit.end);
             return Ok(());
@@ -826,6 +926,30 @@ mod tests {
         assert!(!splits_lines(b"a\\\nb", 0, 4, true));
         assert!(splits_lines(b"a\\\nb", 0, 4, false));
         assert!(splits_lines(b"a\\\\\nb", 0, 5, true));
+    }
+
+    #[test]
+    fn fixed_encoding_raises_on_binary() {
+        let re = |s: &str| Arc::new(Regexp::new(s.to_string(), 0));
+        assert!(fixed_utf8(&re("é")));
+        assert!(fixed_utf8(&re(r"\p{Lu}")));
+        assert!(!fixed_utf8(&re(r"_v1\z")));
+        // Comments don't fix the encoding (Ruby 3.3.6 `fixed_encoding?`).
+        assert!(!fixed_utf8(&re(r"(?#\p{L})caf")));
+        assert!(!fixed_utf8(&re(r"(?ux)caf # \p{L}")));
+        assert!(!fixed_utf8(&re(r"(?u)caf")));
+        assert!(fixed_utf8(&re("(?x)caf # é")));
+        assert!(fixed_utf8(&re(r"(?a)\p{L}")));
+        let x = |s: &str, o| Arc::new(Regexp::new(s.to_string(), o));
+        assert!(!fixed_utf8(&x("caf # \\p{L}\n", Regexp::EXTENDED)));
+        // The loader's `FIXEDENCODING` bit is not what decides it.
+        let opts = Regexp::FIXEDENCODING;
+        assert!(!fixed_utf8(&x(r"(?#\p{L})caf", opts)));
+        assert!(!fixed_utf8(&x("caf", Regexp::NOENCODING)));
+        let pats = [re("caf"), re("é")];
+        assert_eq!(any_match(&pats, "caf\u{FFFD}", true), Ok(true));
+        assert_eq!(any_match(&pats, "x\u{FFFD}", true), Err(()));
+        assert_eq!(any_match(&pats, "x\u{FFFD}", false), Ok(false));
     }
 
     #[test]

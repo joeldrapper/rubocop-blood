@@ -38,9 +38,9 @@ const FIXED_INDENT_MSG: &str =
 pub struct ArrayAlignment;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArrayAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g05) and all 10 corpus variants (960 offenses); native autocorrect 0 diffs with -a and -A",
+    notes: "Verified 0 diffs: spec corpus (21), corpus src+default own config (1073), src under with_fixed_indentation (default width, IndentationWidth 4, Layout/IndentationWidth 3 + tabs), with_first_element + IndentationWidth 4 + tabs, Prism 3.4 both styles; adversarial (CRLF, multibyte, binary, heredocs, &., it/_1, directives, nesting, rescue lists, unbracketed rhs) at 2.7/3.0/3.3/3.4; -a/-A identical on spec, adversarial, sinatra and mastodon. Non-integer widths go to the bridge.",
 };
 
 #[derive(Debug)]

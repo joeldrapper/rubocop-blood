@@ -82,6 +82,11 @@ pub struct ConfigPlan {
     /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
     /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
     pub prism_version: Option<ruby_prism::Version>,
+    /// Cops `RUBOCOP_NATIVE_EXPECT_NATIVE` lists that this configuration
+    /// would bridge, and why. The run stops at the first file one of them
+    /// would inspect (`expected_native_failed`), so a cop excluded from every
+    /// file under this configuration doesn't stop it.
+    pub expected_bridged: HashMap<String, String>,
 }
 
 /// The Prism version `ProcessedSource#parser_class` picks for
@@ -134,7 +139,7 @@ pub(crate) fn expects(list: &std::collections::HashSet<String>, name: &str) -> b
             .is_some_and(|(d, c)| list.contains(d) || list.contains(c))
 }
 
-fn expected_native_failed(cop: &str, why: &str, config: &Config) -> ! {
+pub(crate) fn expected_native_failed(cop: &str, why: &str, config: &Config) -> ! {
     let at = config.loaded_path().map_or_else(
         || "the default configuration".to_string(),
         |p| p.to_string(),
@@ -187,10 +192,17 @@ impl ConfigPlan {
             }
         }
         let mut native = HashMap::new();
+        let mut expected_bridged = HashMap::new();
         let disable_uncorrectable = sel.autocorrect.is_some_and(|a| a.disable_uncorrectable);
         let expect = expect_native();
+        let prism = prism_version(&config);
         if !sel.bridge_only && !disable_uncorrectable {
             for n in &names {
+                // At Prism targets the runner checks syntax itself and only
+                // a file Prism rejects goes to the bridge (`pass`).
+                if n == SYNTAX_COP && prism.is_some() {
+                    continue;
+                }
                 let why = if let Some(cop) = crate::cops::find(n) {
                     // Corrections stay in the bridge until the port's are
                     // verified (`NativeCop::native_autocorrect`).
@@ -213,7 +225,7 @@ impl ConfigPlan {
                     "it has no native implementation".to_string()
                 };
                 if expect.is_some_and(|x| expects(x, n)) && enabled.contains(n) {
-                    expected_native_failed(n, &why, &config);
+                    expected_bridged.insert(n.clone(), why);
                 }
             }
             // Upstream's VariableForce cops share one force, whose hook
@@ -247,7 +259,8 @@ impl ConfigPlan {
             }
         }
         ConfigPlan {
-            prism_version: prism_version(&config),
+            prism_version: prism,
+            expected_bridged,
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,

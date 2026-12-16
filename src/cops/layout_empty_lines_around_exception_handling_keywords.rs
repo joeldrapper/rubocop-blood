@@ -24,8 +24,21 @@
 //! Keywords are visited in upstream's order (`ensure`, then `else`, then
 //! each `rescue`), "after" before "before", because a blank line between
 //! two keywords is one range and only its first offense is kept.
+//!
+//! Upstream reads `processed_source.lines`, which stops at the first
+//! `__END__` line at or after the last token's line. The last token is in
+//! Parser's order, where a heredoc's body comes before the rest of its
+//! opening line, so a heredoc opened on the last line of code whose body
+//! holds a line `__END__` cuts `lines` there. A keyword checked further
+//! down (inside an interpolation) then reads `nil`: `check_line` raises
+//! `NoMethodError` (`empty?`), and with the `empty_lines` block-body style
+//! `only_empty_lines_until_end?` raises it (`strip`). The cop reproduces
+//! the error ([`super::FileContext::cop_error`]) at the `def`, block or
+//! `begin` whose callback raised, keeping the offenses it added before and
+//! skipping that callback's remaining keywords.
 
 use super::mixins::empty_lines_around_body::{Checker, Style, first_line};
+use super::util::{column, line0};
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use ruby_prism::{
@@ -42,7 +55,7 @@ const MSG: &str = "Extra empty line detected %<location>s the `%<keyword>s`.";
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundExceptionHandlingKeywords),
     status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port. Like upstream, checks a lone modifier `rescue` body.",
+    notes: "Through the shared `EmptyLinesAroundBody` mixin port. Like upstream, checks a lone modifier `rescue` body, and raises `NoMethodError` on keywords past a heredoc `__END__` line.",
     ..super::Cop::BRIDGE
 };
 
@@ -86,6 +99,8 @@ impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Visitor {
             src: file.source,
+            file,
+            lines_len: lines_len(file),
             block_body_empty_lines: self.block_body_empty_lines,
             checker: Checker::new(file, COP_NAME, "", Style::NoEmptyLines),
         };
@@ -94,8 +109,32 @@ impl super::ConfiguredCop for Settings {
     }
 }
 
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+fn lines_len(file: &super::FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
+}
+
+/// Upstream read a line past `processed_source.lines` and raised
+/// `NoMethodError`: ``undefined method `<method>' for nil``.
+struct Raised(&'static str);
+
 struct Visitor<'a, 'f> {
     src: &'a SourceFile,
+    file: &'a super::FileContext<'f>,
+    /// `processed_source.lines.size` (see [`lines_len`]).
+    lines_len: usize,
     block_body_empty_lines: bool,
     checker: Checker<'a, 'f>,
 }
@@ -122,66 +161,120 @@ impl Visitor<'_, '_> {
         self.src.line_index().line_of(offset as usize) + 1
     }
 
-    /// `check_body(body, line_of_def_or_kwbegin)`. `end_line` is
-    /// `body.parent.loc.end.line`.
+    /// `check_body(body, line_of_def_or_kwbegin)` in the callback for the
+    /// node starting at `at`. `end_line` is `body.parent.loc.end.line`.
     fn check_body(
         &mut self,
+        at: u32,
         body: Option<Handler>,
         line_of_def_or_kwbegin: usize,
         end_line: usize,
         block: Option<BlockInfo>,
     ) {
         let Some(body) = body else { return };
+        if let Err(Raised(method)) =
+            self.check_keywords(body, line_of_def_or_kwbegin, end_line, block)
+        {
+            let src = self.src;
+            self.file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(line0(src, at as usize) as u64 + 1),
+                column: Some(column(src, at as usize) as u64),
+                class: "NoMethodError".into(),
+                message: format!("undefined method `{method}' for nil"),
+            });
+        }
+    }
+
+    fn check_keywords(
+        &mut self,
+        body: Handler,
+        line_of_def_or_kwbegin: usize,
+        end_line: usize,
+        block: Option<BlockInfo>,
+    ) -> Result<(), Raised> {
         // `last_body_and_end_on_same_line?(body)` is the same for every
         // keyword.
         if body.last_line == end_line {
-            return;
+            return Ok(());
         }
         for &(line, keyword) in &body.keywords {
             if line == line_of_def_or_kwbegin {
                 continue;
             }
             // below the keyword
-            if !block
-                .as_ref()
-                .is_some_and(|_| self.only_empty_lines_until_end(line, end_line))
-            {
-                let msg = message("after", keyword);
-                self.checker
-                    .check_line(Style::NoEmptyLines, line, &msg, |l| l.is_empty());
+            let ending_left = match block {
+                Some(_) => self.only_empty_lines_until_end(line, end_line)?,
+                None => false,
+            };
+            if !ending_left {
+                self.check_line(line, &message("after", keyword))?;
             }
             // above the keyword
-            if !block
-                .as_ref()
-                .is_some_and(|b| self.only_empty_lines_since_beginning(line, b.body_start_line))
-            {
+            let beginning_left = match &block {
+                Some(b) => self.only_empty_lines_since_beginning(line, b.body_start_line)?,
+                None => false,
+            };
+            if !beginning_left {
                 // `line` is after the opening line, so at least 2.
                 let Some(above) = line.checked_sub(2) else {
                     continue;
                 };
-                let msg = message("before", keyword);
-                self.checker
-                    .check_line(Style::NoEmptyLines, above, &msg, |l| l.is_empty());
+                self.check_line(above, &message("before", keyword))?;
             }
         }
+        Ok(())
+    }
+
+    /// `check_line(style, line, msg, &:empty?)`, which raises when
+    /// `processed_source.lines[line]` is `nil`.
+    fn check_line(&mut self, line: usize, msg: &str) -> Result<(), Raised> {
+        if line >= self.lines_len {
+            return Err(Raised("empty?"));
+        }
+        self.checker
+            .check_line(Style::NoEmptyLines, line, msg, |l| l.is_empty());
+        Ok(())
     }
 
     /// `processed_source.lines[line_number - 1].strip.empty?`.
-    fn blank(&self, line_number: usize) -> bool {
-        self.src
+    fn blank(&self, line_number: usize) -> Result<bool, Raised> {
+        if line_number > self.lines_len {
+            return Err(Raised("strip"));
+        }
+        Ok(self
+            .src
             .line_bytes(line_number - 1)
             .iter()
-            .all(|b| matches!(b, 0 | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' '))
+            .all(|b| matches!(b, 0 | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ')))
     }
 
     /// `only_empty_lines_until_end?(body, keyword_line)`.
-    fn only_empty_lines_until_end(&self, keyword_line: usize, end_line: usize) -> bool {
-        ((keyword_line + 1)..=end_line).find(|&n| !self.blank(n)) == Some(end_line)
+    fn only_empty_lines_until_end(
+        &self,
+        keyword_line: usize,
+        end_line: usize,
+    ) -> Result<bool, Raised> {
+        for n in (keyword_line + 1)..=end_line {
+            if !self.blank(n)? {
+                return Ok(n == end_line);
+            }
+        }
+        Ok(false)
     }
 
     /// `only_empty_lines_since_beginning?(body, keyword_line)`.
-    fn only_empty_lines_since_beginning(&self, keyword_line: usize, start_line: usize) -> bool {
-        (start_line..keyword_line).rev().find(|&n| !self.blank(n)) == Some(start_line)
+    fn only_empty_lines_since_beginning(
+        &self,
+        keyword_line: usize,
+        start_line: usize,
+    ) -> Result<bool, Raised> {
+        for n in (start_line..keyword_line).rev() {
+            if !self.blank(n)? {
+                return Ok(n == start_line);
+            }
+        }
+        Ok(false)
     }
 
     /// `on_def`/`on_block` for a Prism def or block body.
@@ -288,7 +381,7 @@ impl Visitor<'_, '_> {
         let block = self.block_body_empty_lines.then(|| BlockInfo {
             body_start_line: body_start_line(self.src, first_line(self.src, &opening), params),
         });
-        self.check_body(Some(handler), line, end_line, block);
+        self.check_body(start, Some(handler), line, end_line, block);
     }
 }
 
@@ -337,9 +430,10 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             && let Some(end) = node.end_keyword_loc()
         {
             let handler = self.body_handler(node.body());
-            let line = self.line(node.location().start());
+            let at = node.location().start();
+            let line = self.line(at);
             let end_line = first_line(self.src, &end);
-            self.check_body(handler, line, end_line, None);
+            self.check_body(at, handler, line, end_line, None);
         }
         ruby_prism::visit_def_node(self, node);
     }
@@ -349,9 +443,10 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             && let Some(end) = node.end_keyword_loc()
         {
             let handler = self.begin_handler(node, true);
-            let line = self.line(node.location().start());
+            let at = node.location().start();
+            let line = self.line(at);
             let end_line = first_line(self.src, &end);
-            self.check_body(handler, line, end_line, None);
+            self.check_body(at, handler, line, end_line, None);
         }
         ruby_prism::visit_begin_node(self, node);
     }

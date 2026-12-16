@@ -40,7 +40,7 @@ pub const COP_NAME: &str = "Style/HashSlice";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&HashSlice),
-    notes: "0 diffs: spec corpus (43 offenses), --only corpus src+default (36), adversarial inputs with ActiveSupportExtensionsEnabled/TargetRubyVersion 2.4/3.4 (csend, `not`, parens, %w/%i/%W/%I keys, heredocs, multi-line strings, CRLF) incl. -a/-A by hand; `nil.begin_type?` NoMethodError reproduced",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus, adversarial inputs with ActiveSupportExtensionsEnabled true/false and TargetRubyVersion 2.4/2.7/3.4 (csend, `not`, parens, %w/%i/%W/%I keys with \\u/\\x escapes, heredocs, multi-line strings, block params/numblock/itblock, CRLF, Latin-1, Shift_JIS, binary -A bytes); upstream's NoMethodError and invalid-byte-sequence ArgumentError reproduced. Except: in a binary source a non-UTF-8 key shows U+FFFD in the message (issue #181)",
 };
 
 pub struct HashSlice;
@@ -247,14 +247,21 @@ impl Walker<'_, '_> {
         if !safe_to_register_offense(&m, &key, self.file.source.raw.as_slice()) {
             return;
         }
+        // `except_key_source` runs before `semantically_subset_method?`.
+        let Some(key_source) = self.except_key_source(node, &key) else {
+            return; // cop error recorded
+        };
         if !semantically_slice_method(node, &m) {
             return;
         }
-        let key_source = self.except_key_source(&key);
-        let preferred = format!("slice({key_source})");
+        // Bytes, as Parser's buffer holds them (raw in a binary source);
+        // only the message is lossy.
+        let mut preferred = b"slice(".to_vec();
+        preferred.extend_from_slice(&key_source);
+        preferred.push(b')');
         let begin = node.message_loc().expect("selector").start() as usize;
         let end = block.closing_loc().end() as usize;
-        let message = format!("Use `{preferred}` instead.");
+        let message = format!("Use `{}` instead.", String::from_utf8_lossy(&preferred));
         self.offenses.push(offense(
             COP_NAME,
             Severity::Convention,
@@ -264,7 +271,7 @@ impl Walker<'_, '_> {
             Some(vec![Edit {
                 begin,
                 end,
-                replacement: preferred.into_bytes(),
+                replacement: preferred,
                 replacement_json: None,
             }]),
         ));
@@ -313,15 +320,36 @@ impl Walker<'_, '_> {
     }
 
     fn no_method_error(&self, node: &CallNode<'_>) {
+        self.error_at(
+            node,
+            "NoMethodError",
+            "undefined method `begin_type?' for nil",
+        );
+    }
+
+    /// `to_single_quoted`'s `gsub` on a `str` value that is invalid UTF-8.
+    fn invalid_byte_sequence(&self, node: &CallNode<'_>) {
+        self.error_at(node, "ArgumentError", "invalid byte sequence in UTF-8");
+    }
+
+    fn error_at(&self, node: &CallNode<'_>, class: &str, message: &str) {
         let src = self.file.source;
         let begin = node.location().start() as usize;
         self.file.cop_error(super::CopError {
             cop: COP_NAME,
             line: Some(super::util::line0(src, begin) as u64 + 1),
             column: Some(super::util::column(src, begin) as u64),
-            class: "NoMethodError".into(),
-            message: "undefined method `begin_type?' for nil".into(),
+            class: class.into(),
+            message: message.into(),
         });
+    }
+
+    /// `n.source` as bytes of Parser's buffer (raw in a binary source).
+    fn source_bytes(&self, n: &Node<'_>) -> Vec<u8> {
+        let (b, e) = range(n);
+        let mut out = Vec::new();
+        self.file.source.buffer_bytes(b, e, &mut out);
+        out
     }
 
     fn source(&self, n: &Node<'_>) -> String {
@@ -348,62 +376,135 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn except_key_source(&self, key: &Node<'_>) -> String {
+    /// `None` when upstream raises (a cop error is recorded).
+    fn except_key_source(&self, node: &CallNode<'_>, key: &Node<'_>) -> Option<Vec<u8>> {
         if let Some(a) = key.as_array_node() {
-            let percent = a
-                .opening_loc()
-                .is_some_and(|o| o.as_slice().starts_with(b"%"));
-            let parts: Vec<String> = a
+            let open = a.opening_loc().map_or(&b""[..], |o| o.as_slice());
+            let percent = open.starts_with(b"%");
+            let interpolating = open.starts_with(b"%W");
+            let parts: Vec<Vec<u8>> = a
                 .elements()
                 .iter()
                 .map(|e| {
                     if percent {
-                        self.decorate_source(&e)
+                        self.decorate_source(node, &e, interpolating)
                     } else {
-                        self.source(&e)
+                        Some(self.source_bytes(&e))
                     }
                 })
-                .collect();
-            return parts.join(", ");
+                .collect::<Option<Vec<Vec<u8>>>>()?;
+            return Some(parts.join(&b", "[..]));
         }
-        if is_literal(key) {
-            self.source(key)
-        } else {
-            format!("*{}", self.source(key))
+        let mut out = Vec::new();
+        if !is_literal(key) {
+            out.push(b'*');
         }
+        out.extend_from_slice(&self.source_bytes(key));
+        Some(out)
     }
 
-    fn decorate_source(&self, v: &Node<'_>) -> String {
+    fn decorate_source(
+        &self,
+        node: &CallNode<'_>,
+        v: &Node<'_>,
+        interpolating: bool,
+    ) -> Option<Vec<u8>> {
         let src = self.file.source.raw.as_slice();
-        let s = self.source(v);
+        let s = self.source_bytes(v);
+        let wrap = |pre: &[u8], post: &[u8]| [pre, &s, post].concat();
         if let Some(sym) = v.as_symbol_node() {
             if symbol_is_sym(src, &sym) {
-                return format!(":{s}");
+                return Some(wrap(b":", b""));
             }
-            return format!(":\"{s}\"");
+            return Some(wrap(b":\"", b"\""));
         }
         if v.as_interpolated_symbol_node().is_some() {
-            return format!(":\"{s}\"");
+            return Some(wrap(b":\"", b"\""));
         }
         if let Some(st) = v.as_string_node() {
             if string_is_str(src, &st) {
-                let value = String::from_utf8_lossy(st.unescaped());
-                let mut out = String::from("'");
-                for ch in value.chars() {
-                    if ch == '\'' || ch == '\\' {
-                        out.push('\\');
+                let Some(value) = self.parser_str_value(&st, interpolating) else {
+                    self.invalid_byte_sequence(node);
+                    return None;
+                };
+                // `to_single_quoted`: `'` and `\` are ASCII, so a bytewise
+                // escape is the same as Ruby's per-character `gsub`.
+                let mut out = vec![b'\''];
+                for &b in &value {
+                    if b == b'\'' || b == b'\\' {
+                        out.push(b'\\');
                     }
-                    out.push(ch);
+                    out.push(b);
                 }
-                out.push('\'');
-                return out;
+                out.push(b'\'');
+                return Some(out);
             }
-            return format!("\"{s}\"");
+            return Some(wrap(b"\"", b"\""));
         }
         if v.as_interpolated_string_node().is_some() {
-            return format!("\"{s}\"");
+            return Some(wrap(b"\"", b"\""));
         }
-        format!("'{s}'")
+        Some(wrap(b"'", b"'"))
+    }
+
+    /// The value of a `%w`/`%W` element `str` as Parser gives it: Parser
+    /// transcodes the source to UTF-8 before lexing, so literal characters
+    /// come out in UTF-8 while escapes (`\xE9`, `\u00E9`) keep their bytes.
+    /// A binary source keeps every byte. `None` when a UTF-8 value is
+    /// invalid (`gsub` raises on it).
+    fn parser_str_value(
+        &self,
+        st: &ruby_prism::StringNode<'_>,
+        interpolating: bool,
+    ) -> Option<Vec<u8>> {
+        let source = self.file.source;
+        let enc = source.encoding();
+        let raw = st.unescaped();
+        if enc.is_binary() {
+            // An `ASCII-8BIT` value: `gsub` never raises on it.
+            return Some(raw.to_vec());
+        }
+        if enc.name.eq_ignore_ascii_case("UTF-8") {
+            return std::str::from_utf8(raw).ok().map(|_| raw.to_vec());
+        }
+        let content = st.content_loc().as_slice();
+        // Without escapes the value is the literal characters; `%w` escapes
+        // only yield ASCII.
+        if !interpolating || !content.contains(&b'\\') {
+            return Some(source.decode_bytes(raw).into_owned().into_bytes());
+        }
+        // Rebuild the element as a double-quoted literal from the transcoded
+        // source (CRLF as LF, as Parser's buffer holds it) and let Prism
+        // unescape it. In `%W` an escaped newline stays in the word, where a
+        // double-quoted string drops it as a line continuation: spell it `\n`.
+        let (cb, ce) = (st.content_loc().start(), st.content_loc().end());
+        let mut decoded = Vec::new();
+        source.buffer_bytes(cb as usize, ce as usize, &mut decoded);
+        let mut lit = b"\"".to_vec();
+        let mut bytes = decoded.iter();
+        while let Some(&b) = bytes.next() {
+            match b {
+                b'\\' => {
+                    lit.push(b);
+                    match bytes.next() {
+                        Some(b'\n') => lit.push(b'n'),
+                        Some(&n) => lit.push(n),
+                        None => {}
+                    }
+                }
+                b'"' => lit.extend_from_slice(b"\\\""),
+                _ => lit.push(b),
+            }
+        }
+        lit.push(b'"');
+        let parsed = ruby_prism::parse(&lit);
+        let value = parsed
+            .node()
+            .as_program_node()
+            .and_then(|p| p.statements().body().iter().next())
+            .and_then(|n| n.as_string_node().map(|s| s.unescaped().to_vec()))?;
+        std::str::from_utf8(&value).ok()?;
+        Some(value)
     }
 }
 

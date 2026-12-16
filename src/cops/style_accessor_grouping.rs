@@ -95,7 +95,7 @@ impl super::NativeCop for AccessorGrouping {
         Ok(Box::new(Config {
             grouped,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

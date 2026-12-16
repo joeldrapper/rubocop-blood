@@ -112,7 +112,7 @@ impl super::NativeCop for Lambda {
             space_inside_parens,
             space_in_lambda_literal,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }

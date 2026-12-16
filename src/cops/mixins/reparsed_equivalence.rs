@@ -42,6 +42,10 @@
 //! * With `parser_whitequark`, an identifier starting with a non-ASCII
 //!   capital is a method name (Prism: a constant), so a `ConstantReadNode`
 //!   so named compares as a call.
+//! * With `parser_whitequark`, a leading-dot (`.`/`&.`) line continues the
+//!   previous expression across lines holding only whitespace (and comment
+//!   lines), as long as no line is empty; Prism rejects that. Such
+//!   whitespace lines are reparsed as comments ([`whitequark_leading_dots`]).
 
 use crate::source::SourceFile;
 use ruby_prism::{Node, Visit};
@@ -76,7 +80,10 @@ impl Parser {
     /// `Config#parser_engine`).
     pub fn for_config(config: &crate::config::Config) -> Parser {
         let target = config.target_ruby_version();
-        let version = if target < 3.4 {
+        // Parser's `Ruby34` grammar (parser_whitequark) has no implicit `it`
+        // parameter (`Config#it_block`): `it` stays a method call, as in
+        // Prism's 3.3 syntax (a 3.4 reparse rejects `{ |a| it() }` -> `it`).
+        let version = if target < 3.4 || !config.it_block() {
             ruby_prism::Version::CRuby3_3
         } else if target < 3.5 {
             ruby_prism::Version::CRuby3_4
@@ -225,7 +232,8 @@ impl<'a> Verifier<'a> {
             return;
         }
         let opts = options(self.parser, self.binary());
-        let parse = ruby_prism::parse_with_options(&self.buffer, &opts);
+        let fixed = whitequark_leading_dots(&self.buffer, self.parser, &opts);
+        let parse = ruby_prism::parse_with_options(fixed.as_deref().unwrap_or(&self.buffer), &opts);
         let mut finder = ScopeFinder {
             buffer: &self.buffer,
             comments: comment_ranges(&parse),
@@ -441,6 +449,8 @@ pub fn signature_with(
     ignore_layout: bool,
 ) -> Option<Vec<u64>> {
     let opts = options(parser, magic);
+    let fixed = whitequark_leading_dots(text, parser, &opts);
+    let text = fixed.as_deref().unwrap_or(text);
     let parse = ruby_prism::parse_with_options(text, &opts);
     if parse.errors().next().is_some() {
         return None;
@@ -718,6 +728,91 @@ impl<'pr> Visit<'pr> for ParenArgCheck<'_> {
         }
         ruby_prism::visit_yield_node(self, node);
     }
+}
+
+/// Under `parser_whitequark`, `text` with the whitespace-only lines that
+/// the Parser gem lets a leading-dot line skip turned into comments (their
+/// first byte becomes `#`, so offsets stay put), for each leading `.`/`&.`
+/// Prism rejects; `None` when nothing changes. The Parser gem continues a
+/// call chain across non-empty lines of whitespace (space, tab, VT, FF, CR)
+/// and comment lines, but not across an empty line (Ruby 2.7 and later
+/// only).
+pub fn whitequark_leading_dots(
+    text: &[u8],
+    parser: Parser,
+    opts: &ruby_prism::ParseOptions,
+) -> Option<Vec<u8>> {
+    // Ruby 2.7's leading-dot lookahead; earlier Parser versions differ.
+    if !parser.whitequark || parser.target < 2.7 {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    loop {
+        let cur = out.as_deref().unwrap_or(text);
+        let parse = ruby_prism::parse_with_options(cur, opts);
+        let dots: Vec<usize> = parse
+            .errors()
+            .map(|e| e.location().start() as usize)
+            .collect();
+        drop(parse);
+        let mut next = cur.to_vec();
+        let mut changed = false;
+        for dot in dots {
+            changed |= skip_whitespace_lines(&mut next, dot);
+        }
+        if !changed {
+            return out;
+        }
+        out = Some(next);
+    }
+}
+
+/// [`whitequark_leading_dots`] for one error at `dot`.
+fn skip_whitespace_lines(text: &mut [u8], dot: usize) -> bool {
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r');
+    let rest = &text[dot..];
+    let leading =
+        (rest.first() == Some(&b'.') && rest.get(1) != Some(&b'.')) || rest.starts_with(b"&.");
+    if !leading {
+        return false;
+    }
+    let mut line_start = text[..dot]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map_or(0, |i| i + 1);
+    if line_start == 0 || !text[line_start..dot].iter().all(|&c| ws(c)) {
+        return false;
+    }
+    let mut marked = vec![];
+    let mut code = false;
+    // The lines before, back to one with code.
+    while line_start > 0 {
+        let end = line_start - 1;
+        let start = text[..end]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |i| i + 1);
+        let line = &text[start..end];
+        match line.iter().position(|&c| !ws(c)) {
+            _ if line.is_empty() => return false,
+            None => marked.push(start),
+            Some(i) if line[i] == b'#' => {}
+            // `=begin`...`=end` ends the chain for the Parser gem.
+            Some(_) if line.starts_with(b"=end") => return false,
+            Some(_) => {
+                code = true;
+                break;
+            }
+        }
+        line_start = start;
+    }
+    if !code {
+        return false;
+    }
+    for &m in &marked {
+        text[m] = b'#';
+    }
+    !marked.is_empty()
 }
 
 /// Collects the trees of the scope nodes at the wanted buffer ranges
@@ -1015,6 +1110,47 @@ fn literal_text(node: &Node<'_>) -> (bool, Option<(usize, usize)>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whitequark_leading_dots_cases() {
+        let wq = super::Parser {
+            version: ruby_prism::Version::CRuby3_3,
+            whitequark: true,
+            target: 2.7,
+        };
+        let opts = super::options(wq, false);
+        let fix = |s: &str| {
+            super::whitequark_leading_dots(s.as_bytes(), wq, &opts)
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(fix("foo\n \n.bar\n").as_deref(), Some("foo\n#\n.bar\n"));
+        assert_eq!(
+            fix("foo\n  \n# c\n\t\n  &.bar\n").as_deref(),
+            Some("foo\n# \n# c\n#\n  &.bar\n")
+        );
+        assert_eq!(
+            fix("foo\n  \n  .bar\n  \n  .baz\n").as_deref(),
+            Some("foo\n# \n  .bar\n# \n  .baz\n")
+        );
+        assert_eq!(fix("foo\n \n\n.bar\n"), None);
+        assert_eq!(fix("foo\n\n \n.bar\n"), None);
+        assert_eq!(fix("foo\n \n..bar\n"), None);
+        assert_eq!(fix(" \n.bar\n"), None);
+        assert_eq!(fix("foo\n \n=begin\n=end\n.bar\n"), None);
+        let prism = super::Parser {
+            whitequark: false,
+            ..wq
+        };
+        assert_eq!(
+            super::whitequark_leading_dots(b"foo\n \n.bar\n", prism, &opts),
+            None
+        );
+        let old = super::Parser { target: 2.6, ..wq };
+        assert_eq!(
+            super::whitequark_leading_dots(b"foo\n \n.bar\n", old, &opts),
+            None
+        );
+    }
+
     use super::{Parser, signature_with};
 
     const P33: Parser = Parser {

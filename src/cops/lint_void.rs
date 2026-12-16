@@ -25,10 +25,10 @@
 //!   `ensure` whose body is a `begin` (no `rescue`). Those compare the two
 //!   children with `parser_sexp` (`slot_sexp`) and pass the void context on
 //!   when they are equal. Where `parser_sexp` compares by source text (a
-//!   call with a literal block, an `if`, ...), the Prism node kinds and string
-//!   contents inside are compared too (`opaque_fingerprint`), so `foo { x }`
-//!   with `x` a method call differs from one with `x` a local. Such parts
-//!   that differ only in layout (`foo { v }` vs `foo {  v  }`) still compare
+//!   `def`, a `class`, ...), the Prism node kinds and string contents inside
+//!   are compared too (`opaque_fingerprint`), so `def a; x; end` with `x` a
+//!   method call differs from one with `x` a local. Such parts that differ
+//!   only in layout (`def a; v; end` vs `def a;  v; end`) still compare
 //!   unequal, unlike upstream.
 //! * `inside_each_block`: the nearest enclosing Parser `any_block`, i.e. a
 //!   call with a literal block (its receiver and arguments included), a
@@ -146,7 +146,7 @@ impl super::NativeCop for Void {
             nonmutating: cop_config
                 .get("CheckForMethodsWithNoSideEffects")
                 .is_some_and(Value::truthy),
-            ruby34: config.target_ruby_version() >= 3.4 && config.parser_engine() == "parser_prism",
+            ruby34: config.it_block(),
             whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
@@ -267,8 +267,10 @@ fn slot_sexp(src: &[u8], slot: Option<Node<'_>>) -> Option<Vec<u8>> {
     }
 }
 
-/// `parser_sexp`, with `begin ... end` (no `rescue`/`ensure`) as `kwbegin`
-/// (also inside parentheses, so both sides of a comparison agree).
+/// `parser_sexp`, with the parts it compares by source text fingerprinted.
+/// Statement lists (`(a; b)`, and `begin ... end` with no `rescue`/`ensure`)
+/// fingerprint each child, as `children_sexp` does for implicit bodies, so
+/// both sides of a comparison agree.
 fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
     if let Some(p) = n.as_parentheses_node() {
         let list: Vec<Node<'_>> = match p.body() {
@@ -425,8 +427,7 @@ fn is_opaque(src: &[u8], n: &Node<'_>) -> bool {
     ) {
         return false;
     }
-    let s = parser_sexp(src, n);
-    s.starts_with(b"(?") || s.starts_with(b"(block?")
+    parser_sexp(src, n).starts_with(b"(?")
 }
 
 fn children_sexp(src: &[u8], tag: &[u8], list: &[Node<'_>]) -> Vec<u8> {

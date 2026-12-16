@@ -32,21 +32,28 @@
 //!   CallNode with the same range (`util::signed_numeric`). parser_prism
 //!   keeps the `send`, which is valid.
 //! * A node's `source` is its Prism location (a heredoc's is its opening,
-//!   as in Parser): read with `SourceFile::text` for the message and
+//!   as in Parser): read with `SourceFile::quote` for the message and
 //!   copied with `SourceFile::buffer_bytes` into the correction. The
 //!   correction is one `replace`, hence `edits`.
+//! * In a `# encoding: binary` source the sources are `ASCII-8BIT`
+//!   strings; their `join(', ')` stays binary and `format` of it into the
+//!   ASCII `MSG` gives a binary string flagged 7-bit
+//!   (`State::FORMATTED_BINARY`) when it quotes non-ASCII bytes. Other
+//!   encodings are UTF-8 in Parser's buffer, so their messages are plain.
 
 use super::util::{offense, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::rstring::State;
+use crate::source::Quote;
 use ruby_prism::{Node, RescueNode, Visit};
 
 pub const COP_NAME: &str = "Lint/RescueType";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RescueType),
-    notes: "0 diffs: spec corpus (72), 10 repo runs (0 offenses), -a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus (73 corrected), spaced signed numerics (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) at 2.7, 3.3/3.4 parser_whitequark and 3.4 parser_prism; edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and binary corrections; no options. One diff: a binary (ASCII-8BIT) file's message keeps raw non-UTF-8 bytes upstream, U+FFFD here (Offense::message is a String).",
+    notes: "Verified against 1.92.3: 0 diffs on offenses, -a and -A for the spec corpus (73 offenses, 73 files corrected) and the 10 corpus variants (0 offenses); spaced signed numerics (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) at 2.7, 3.3/3.4 parser_whitequark and 3.4 parser_prism; edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and UTF-8, and `# encoding: binary`/ascii-8bit sources whose message quotes raw non-UTF-8 bytes (a binary `format`ted message, 7-bit flagged), byte for byte in the default and json formatters with -a/-A, including upstream's crashes (progress raises `invalid byte sequence in UTF-8` on such a message, json `source sequence is illegal/malformed utf-8` on such a correction: exit 2); no options",
 };
 
 pub struct RescueType;
@@ -125,9 +132,9 @@ fn invalid_type(node: &Node<'_>, whitequark: bool) -> bool {
 }
 
 impl Walker<'_> {
-    fn source(&self, node: &Node<'_>) -> std::borrow::Cow<'_, str> {
+    fn source(&self, node: &Node<'_>) -> Quote {
         let loc = node.location();
-        self.src.text(loc.start() as usize, loc.end() as usize)
+        self.src.quote(loc.start() as usize, loc.end() as usize)
     }
 
     fn on_resbody(&mut self, node: &RescueNode<'_>) {
@@ -141,17 +148,17 @@ impl Walker<'_> {
         if invalid.is_empty() {
             return;
         }
-        let join = |nodes: &[&Node<'_>]| -> String {
-            nodes
-                .iter()
-                .map(|n| self.source(n))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let quotes: Vec<Quote> = invalid.iter().map(|n| self.source(n)).collect();
         let message = format!(
             "Rescuing from `{}` will raise a `TypeError` instead of catching the actual exception.",
-            join(&invalid)
+            quotes
+                .iter()
+                .map(|q| q.text.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
+        // `join` of binary sources stays binary; `format` flags it 7-bit.
+        let message_state = Quote::state_of(&quotes, State::FORMATTED_BINARY);
         let keyword = node.keyword_loc();
         let list_end = last.location().end() as usize;
         // `correction`: the valid exceptions' sources joined by `, `, with a
@@ -169,14 +176,17 @@ impl Walker<'_> {
             replacement,
             replacement_json: None,
         };
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            keyword.start() as usize,
-            list_end,
-            Some(vec![edit]),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Warning,
+                message,
+                keyword.start() as usize,
+                list_end,
+                Some(vec![edit]),
+            )
+            .with_message_state(message_state),
+        );
     }
 }
 

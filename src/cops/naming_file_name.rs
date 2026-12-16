@@ -156,7 +156,7 @@ impl super::NativeCop for FileName {
             regex,
             acronyms,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             utf8: matches!(
                 crate::source::encodings::Encoding::find("filesystem"),
                 Ok(Some(e)) if e.name == "UTF-8"

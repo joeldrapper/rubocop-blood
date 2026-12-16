@@ -32,8 +32,8 @@ pub const COP_NAME: &str = "Style/HashFetchChain";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&HashFetchChain),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs incl. -a/-A: spec corpus (29 offenses), 5 repos src+default (discourse 1), edge files (67 offenses) at TargetRubyVersion 2.2 (cop off), 2.7, 3.3 and 3.4: csend chains, numblock/itblock and do-blocks on links, block-pass/splat/kwsplat/`**{}`/`k: v` defaults, Hash.new/::Hash.new/Hash::new/Foo::Hash.new/Hash&.new/Hash.new {}, parenthesized nil/receivers, receiverless and super receivers, multi-line chains with comments, heredoc args, CRLF, multibyte, Latin-1/Shift_JIS, nested chains in arguments. No config options. Fixed: a chain nested in another chain's arguments clobbers under -A; the cop error now names the visited send's start, as upstream. Binary file: offenses and -A output match; upstream's formatters crash on the invalid-UTF-8 message, native prints it lossily.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -196,7 +196,7 @@ impl Checker<'_> {
         replacement.push(b')');
         let shown = String::from_utf8_lossy(&replacement).into_owned();
         let end = super::util::send_range(node).1;
-        self.offenses.push(super::util::offense(
+        let mut offense = super::util::offense(
             COP_NAME,
             Severity::Convention,
             format!("Use `{shown}` instead."),
@@ -208,7 +208,12 @@ impl Checker<'_> {
                 replacement,
                 replacement_json: None,
             }]),
-        ));
+        );
+        // A chain inside another chain's arguments clobbers its correction:
+        // upstream's `add_offense` raises in `on_send(node)`, and the error
+        // names the visited send's position (its receiver's start).
+        offense.visited_at = Some(node.location().start() as usize);
+        self.offenses.push(offense);
     }
 }
 

@@ -553,8 +553,116 @@ fn clobbered(
 /// and `[` (`_1 [0]`) as a call of a method `_1` with an array argument,
 /// where Prism (and Parser from 3.2) reads an index into the parameter.
 /// A textual match is enough: a false positive only costs a bridge call.
-fn parser_reads_differently(plan: &ConfigPlan, raw: &[u8]) -> bool {
-    plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw)
+///
+/// Under the Parser gem (`parser_whitequark`, at any target version),
+/// a constant has an ASCII uppercase initial: a name Prism reads as a
+/// constant because it starts with a non-ASCII uppercase letter (`Ñ`,
+/// `A::Ñ`, `rescue => Ñ`, `class Ñ`) is an identifier to Parser, a local
+/// variable or a method call (or a syntax error). See
+/// [`non_ascii_constant`].
+///
+/// The Parser gem's lexer also starts the data section only at an
+/// `__END__` line that no line continuation reaches: after `foo \`, it
+/// reads `__END__` as a method call and keeps parsing, where Prism stops.
+fn parser_reads_differently(
+    plan: &ConfigPlan,
+    raw: &[u8],
+    parse: &ruby_prism::ParseResult<'_>,
+) -> bool {
+    (plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw))
+        || (plan.config.parser_engine() == "parser_whitequark"
+            && (non_ascii_constant(raw, parse) || continued_end_marker(raw)))
+}
+
+/// Whether Prism's tree for `raw` has a constant whose name starts with a
+/// non-ASCII character. A name's bytes are in the file's own encoding,
+/// and in every encoding a Ruby file may have (ASCII-compatible, UTF-8,
+/// Latin-1, Shift_JIS, ...) a non-ASCII character starts with a byte from
+/// 0x80 up. Only Prism's constants matter: a name with a non-ASCII initial
+/// that Prism calls a local variable or method (`é`) is one to Parser too.
+/// The tree, not the text, decides, since such names may be in strings
+/// or comments; a file without any byte from 0x80 up has none.
+fn non_ascii_constant(raw: &[u8], parse: &ruby_prism::ParseResult<'_>) -> bool {
+    if raw.is_ascii() {
+        return false;
+    }
+    let mut finder = NonAsciiConstant { found: false };
+    ruby_prism::Visit::visit(&mut finder, &parse.node());
+    finder.found
+}
+
+/// Looks at every node that names a constant: a constant path's parent,
+/// the constant path of a `class` or `module`, a `ConstantPath*WriteNode`'s
+/// target and a pattern's or `rescue`'s constant are such nodes too.
+struct NonAsciiConstant {
+    found: bool,
+}
+
+impl NonAsciiConstant {
+    fn enter(&mut self, node: &ruby_prism::Node<'_>) {
+        if self.found {
+            return;
+        }
+        let name = if let Some(n) = node.as_constant_read_node() {
+            Some(n.name())
+        } else if let Some(n) = node.as_constant_write_node() {
+            Some(n.name())
+        } else if let Some(n) = node.as_constant_target_node() {
+            Some(n.name())
+        } else if let Some(n) = node.as_constant_path_target_node() {
+            n.name()
+        } else if let Some(n) = node.as_constant_operator_write_node() {
+            Some(n.name())
+        } else if let Some(n) = node.as_constant_and_write_node() {
+            Some(n.name())
+        } else if let Some(n) = node.as_constant_or_write_node() {
+            Some(n.name())
+        } else {
+            None
+        };
+        self.check(name);
+    }
+
+    fn check(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
+        self.found |= name.is_some_and(|n| n.as_slice().first().is_some_and(|&b| b >= 0x80));
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for NonAsciiConstant {
+    fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        self.enter(&node);
+    }
+
+    fn visit_leaf_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        self.enter(&node);
+    }
+
+    // A `ConstantPath*WriteNode` visits its target without the enter hooks.
+    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+        if !self.found {
+            self.check(node.name());
+            ruby_prism::visit_constant_path_node(self, node);
+        }
+    }
+}
+
+/// An `__END__` line right after a line ending in a backslash.
+fn continued_end_marker(raw: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(i) = raw[from..]
+        .windows(8)
+        .position(|w| w == b"\n__END__")
+        .map(|i| from + i)
+    {
+        from = i + 1;
+        let rest = &raw[i + 8..];
+        let ends_line = rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
+        let continued = raw[..i].ends_with(b"\\") || raw[..i].ends_with(b"\\\r");
+        if ends_line && continued {
+            return true;
+        }
+    }
+    false
 }
 
 /// `_1`..`_9` (not part of a longer name), then Parser's horizontal
@@ -1043,7 +1151,7 @@ fn pass(
     // in the bridge.
     let preprocessed =
         plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb");
-    let parser_differs = parser_reads_differently(plan, &src.raw);
+    let parser_differs = parser_reads_differently(plan, &src.raw, &parse);
     let native_tree = prism_ok && !parser_differs && !preprocessed;
     if prism_ok
         && !native_tree
@@ -1102,7 +1210,12 @@ fn pass(
     let mut native_others: Vec<&str> = vec![];
     let mut bridged: Vec<String> = vec![];
     for &name in &team {
-        if native_tree && plan.native(name).is_some() {
+        if let Some(why) = plan.expected_bridged.get(name)
+            && plan.config.cop_relevant_file(name, path)
+        {
+            super::selection::expected_native_failed(name, why, &plan.config);
+        }
+        if native_tree && plan.native(name).is_some_and(|c| !c.bridges_file(&src.raw)) {
             let correcting = ac.is_some_and(|m| {
                 correct::supports_autocorrect(name)
                     && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
@@ -1634,6 +1747,17 @@ mod parser_shape_tests {
     use super::spaced_numbered_param_index as f;
 
     #[test]
+    fn finds_an_end_marker_after_a_line_continuation() {
+        use super::continued_end_marker as e;
+        assert!(e(b"foo \\\n__END__\nx"));
+        assert!(e(b"foo \\\r\n__END__\r\nx"));
+        assert!(e(b"foo \\\n__END__"));
+        assert!(!e(b"foo\n__END__\nx"));
+        assert!(!e(b"foo \\\n__END__x\n"));
+        assert!(!e(b"__END__\n"));
+    }
+
+    #[test]
     fn finds_a_numbered_parameter_indexed_after_a_space() {
         assert!(f(b"[1].each { _1 [0] }"));
         assert!(f(b"x { _9\t[a] }"));
@@ -1645,6 +1769,69 @@ mod parser_shape_tests {
         assert!(!f(b"x { $_1 [0] }"));
         assert!(!f(b"x { _0 [0] }"));
         assert!(!f(b"x { _1 }\n[0]"));
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_constant_tests {
+    fn f(src: &[u8]) -> bool {
+        let parse = ruby_prism::parse(src);
+        super::non_ascii_constant(src, &parse)
+    }
+
+    #[test]
+    fn finds_constants_with_a_non_ascii_initial() {
+        for src in [
+            "Ñame",
+            "A::Ñame",
+            "::Ñ",
+            "A::Ñ::B",
+            "Ñ::B",
+            "Ñ = 1",
+            "Ñ += 1",
+            "Ñ &&= 1",
+            "Ñ ||= 1",
+            "A::Ñ = 1",
+            "A::Ñ += 1",
+            "A::Ñ &&= 1",
+            "A::Ñ ||= 1",
+            "Ñ, a = 1",
+            "A::Ñ, a = 1",
+            "begin; rescue => Ñ; end",
+            "begin; rescue A::Ñ => e; end",
+            "class Ñ; end",
+            "class A < Ñ; end",
+            "module A::Ñ; end",
+            "case x; in Ñ then 1; end",
+            "case x; in Ñ(a) then 1; end",
+            "for Ñ in x; end",
+            "defined?(Ñ)",
+            "Ñ.new",
+        ] {
+            assert!(f(src.as_bytes()), "{src}");
+        }
+        // Latin-1 `Ñ` (0xD1).
+        assert!(f(b"# encoding: iso-8859-1\n\xd1 = 1\n"));
+    }
+
+    #[test]
+    fn ignores_other_non_ascii_names_and_text() {
+        for src in [
+            "Name",
+            "A::Bñ",
+            "Añ = 1",
+            "é = 1; é",
+            "Ñ()",
+            "A::Ñ()",
+            "x.Ñ",
+            ":Ñ",
+            "x = 'Ñ'",
+            "# Ñ\nx",
+            "def Ñ; end",
+            "{ Ñ: 1 }",
+        ] {
+            assert!(!f(src.as_bytes()), "{src}");
+        }
     }
 }
 

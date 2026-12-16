@@ -13,6 +13,12 @@ static N: AtomicUsize = AtomicUsize::new(0);
 type Row = (usize, usize, String, usize, usize);
 
 fn run(src: &[u8], extra_config: &str) -> Vec<Row> {
+    run_with_errors(src, extra_config).0
+}
+
+/// The offenses and the reproduced upstream errors as (line, column,
+/// message).
+fn run_with_errors(src: &[u8], extra_config: &str) -> (Vec<Row>, Vec<(u64, u64, String)>) {
     let dir = std::env::temp_dir().join(format!(
         "rubocop-native-elaehk-{}-{}",
         std::process::id(),
@@ -40,8 +46,17 @@ fn run(src: &[u8], extra_config: &str) -> Vec<Row> {
     let mut offenses = cop.investigate(&file);
     offenses.sort_by_key(|o| o.begin);
     let _ = std::fs::remove_dir_all(&dir);
+    let errors = file
+        .errors
+        .borrow()
+        .iter()
+        .map(|e| {
+            assert_eq!((e.cop, e.class.as_str()), (COP_NAME, "NoMethodError"));
+            (e.line.unwrap(), e.column.unwrap(), e.message.clone())
+        })
+        .collect();
     let idx = source.line_index();
-    offenses
+    let rows = offenses
         .iter()
         .map(|o| {
             let (l, c) = idx.line_col(o.begin);
@@ -52,7 +67,8 @@ fn run(src: &[u8], extra_config: &str) -> Vec<Row> {
             assert_eq!((e.begin, e.end), (o.begin, o.end));
             (l, c + 1, o.message.clone(), e.begin, e.end)
         })
-        .collect()
+        .collect();
+    (rows, errors)
 }
 
 fn lines(rows: &[Row]) -> Vec<(usize, String)> {
@@ -336,4 +352,46 @@ fn crlf_removes_both_bytes() {
 fn whitespace_lines_are_not_empty() {
     let src = "begin\n  a\n  \nrescue\n\t\n  b\nend\n";
     assert_eq!(lines(&run(src.as_bytes(), "")), exp(&[]));
+}
+
+/// `processed_source.lines` stops at a heredoc body line `__END__` when
+/// the heredoc opens on the last line of code; keywords further down raise.
+#[test]
+fn heredoc_data_marker_raises() {
+    let src = "foo(<<~X)\n#{begin\n  a\n\nrescue A\n  <<~Y\n__END__\n  Y\nrescue B\n  c\nend}\n#{def f\n  a rescue b\nend}\n#{begin a rescue b\nend}\nX\n";
+    let empty = |m: &str| format!("undefined method `{m}' for nil");
+    // `rescue A` is checked (its blank line above reported) before
+    // `rescue B` raises; the `def` raises too, a keyword on the opening
+    // line is skipped.
+    let (rows, errors) = run_with_errors(src.as_bytes(), "");
+    assert_eq!(lines(&rows), exp(&[(4, "before the `rescue`")]));
+    assert_eq!(
+        errors,
+        vec![(2, 2, empty("empty?")), (12, 2, empty("empty?"))]
+    );
+    // Near misses: `__END__ ` with a space, code after the heredoc.
+    let spaced = src.replace("__END__", "__END__ ");
+    let (rows, errors) = run_with_errors(spaced.as_bytes(), "");
+    assert_eq!(rows.len(), 1);
+    assert!(errors.is_empty());
+    let (rows, errors) = run_with_errors(format!("{src}bar\n").as_bytes(), "");
+    assert_eq!(rows.len(), 1);
+    assert!(errors.is_empty());
+    // CRLF: the buffer's lines are normalized.
+    let (rows, errors) = run_with_errors(src.replace('\n', "\r\n").as_bytes(), "");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(errors.len(), 2);
+    // `empty_lines` block bodies: `only_empty_lines_until_end?` reads past
+    // the cut first and raises (`strip`) where `check_line` would report.
+    let block = "foo(<<~X)\n#{bar do\n  a\n\nrescue; <<~Y\n\n__END__\nY\nend}\nX\n";
+    let (rows, errors) = run_with_errors(block.as_bytes(), "");
+    assert_eq!(
+        lines(&rows),
+        exp(&[(4, "before the `rescue`"), (6, "after the `rescue`")])
+    );
+    assert!(errors.is_empty());
+    let empty_lines = "Layout/EmptyLinesAroundBlockBody:\n  EnforcedStyle: empty_lines\n";
+    let (rows, errors) = run_with_errors(block.as_bytes(), empty_lines);
+    assert!(rows.is_empty());
+    assert_eq!(errors, vec![(2, 2, empty("strip"))]);
 }
