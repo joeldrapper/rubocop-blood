@@ -260,3 +260,44 @@ fn a_raw_argument_in_a_utf8_locale_is_an_error() {
     assert_eq!(out.stderr, b"invalid byte sequence in UTF-8\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `--stdin` name that doesn't exist and holds U+F7FF (valid UTF-8) is
+/// reported as given, not as the raw byte U+F7FF also spells.
+#[test]
+fn stdin_name_with_private_use_character() {
+    use std::io::Write;
+    let dir = fixture("stdin-private-use");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rubocop-native"))
+        .args([
+            "--cache",
+            "false",
+            "--only",
+            "Layout/ExtraSpacing",
+            "--format",
+            "emacs",
+        ])
+        .args(["--stdin", "icon\u{F7FF}.rb"])
+        .current_dir(&dir)
+        .env("RUBOCOP_NATIVE_WORKER", "/nonexistent/worker.rb")
+        .env_remove("RUBOCOP_OPTS")
+        .env_remove("LANG")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"x  = 1\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let want = [
+        dir.as_os_str().as_bytes(),
+        "/icon\u{F7FF}.rb:1:2: C: [Correctable] Layout/ExtraSpacing: Unnecessary spacing detected.\n"
+            .as_bytes(),
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&want)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10,7 +10,8 @@ use crate::config::pathutil::{self, Env};
 use crate::config::value::hget;
 use crate::config::{Config, ConfigError, ConfigStore, Value};
 use crate::rstring::{
-    cmp_unspelled, fs_path, os_path, os_text, path_bytes, path_is_raw, sorted_names,
+    cmp_unspelled, fs_path, is_path_raw_char, os_path, os_text, path_bytes, path_is_raw,
+    sorted_names,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -61,7 +62,12 @@ pub fn find_targets(
     let files = files
         .iter()
         .map(|(f, bin)| {
-            let p = os_path(f);
+            // See `Finder::explicit`.
+            let p = finder
+                .explicit
+                .get(f)
+                .cloned()
+                .unwrap_or_else(|| os_path(f));
             if *bin && path_is_raw(f) {
                 binary.insert(p.clone());
             }
@@ -82,6 +88,9 @@ struct Finder<'a> {
     patched: Option<(usize, Vec<String>)>,
     /// What a plugin's `ruby_file?` said about a file.
     plugin_ruby: HashMap<String, bool>,
+    /// Files named on the command line whose valid UTF-8 names hold
+    /// U+F780..U+F7FF, by their expanded spelling: their real paths.
+    explicit: HashMap<String, PathBuf>,
 }
 
 const DIR_FLAGS: u32 = FNM_DOTMATCH | FNM_PATHNAME | FNM_EXTGLOB;
@@ -100,6 +109,7 @@ impl<'a> Finder<'a> {
             interpreters: HashMap::new(),
             patched: None,
             plugin_ruby: HashMap::new(),
+            explicit: HashMap::new(),
         }
     }
 
@@ -124,8 +134,8 @@ impl<'a> Finder<'a> {
         }
         let mut seen_args: Vec<String> = vec![];
         let mut files = vec![];
-        for arg in args {
-            let arg = os_text(arg.as_os_str());
+        for original in args {
+            let arg = os_text(original.as_os_str());
             if seen_args.contains(&arg) {
                 continue;
             }
@@ -140,6 +150,20 @@ impl<'a> Finder<'a> {
                 let found = self.target_files_in_dir(&base, utf8)?;
                 files.extend(found.into_iter().map(|f| (f, !utf8)));
             } else {
+                // A valid UTF-8 name is its own text, also where it holds
+                // U+F780..U+F7FF and doesn't exist (a `--stdin` name), which
+                // the filesystem can't tell from raw bytes.
+                if original.to_str().is_some() && arg.chars().any(is_path_raw_char) {
+                    let expanded = self.env.expand(&arg);
+                    let cwd = format!("{}/", self.env.cwd);
+                    let path = match expanded.strip_prefix(&cwd) {
+                        Some(rest) if !pathutil::is_absolute(&arg) => {
+                            fs_path(&self.env.cwd).join(rest)
+                        }
+                        _ => PathBuf::from(&expanded),
+                    };
+                    self.explicit.insert(expanded, path);
+                }
                 let found = self.process_explicit_path(&arg)?;
                 files.extend(found.into_iter().map(|f| (f, !locale_utf8)));
             }

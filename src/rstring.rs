@@ -124,6 +124,10 @@ pub fn os_text(a: &std::ffi::OsStr) -> String {
 }
 
 /// A character an [`os_text`] spelling may use for a raw byte.
+pub fn is_path_raw_char(c: char) -> bool {
+    is_path_raw(c)
+}
+
 fn is_path_raw(c: char) -> bool {
     (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&(c as u32))
 }
