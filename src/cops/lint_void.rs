@@ -23,13 +23,8 @@
 //!   only two can hold a `begin` before their last child: a `for` whose
 //!   collection is a `begin` (parentheses or `begin ... end`) and an
 //!   `ensure` whose body is a `begin` (no `rescue`). Those compare the two
-//!   children with `parser_sexp` (`slot_sexp`) and pass the void context on
-//!   when they are equal. Where `parser_sexp` compares by source text (a
-//!   `def`, a `class`, ...), the Prism node kinds and string contents inside
-//!   are compared too (`opaque_fingerprint`), so `def a; x; end` with `x` a
-//!   method call differs from one with `x` a local. Such parts that differ
-//!   only in layout (`def a; v; end` vs `def a;  v; end`) still compare
-//!   unequal, unlike upstream.
+//!   children with `util::ParserEq` (`slots_equal`) and pass the void
+//!   context on when they are equal.
 //! * `inside_each_block`: the nearest enclosing Parser `any_block`, i.e. a
 //!   call with a literal block (its receiver and arguments included), a
 //!   lambda, or `super`/`zsuper` with a block, is an `each` call.
@@ -55,7 +50,7 @@
 //!   line break.
 
 use super::util::{
-    BlockKind, block_kind, has_parser_args, is_global_const, literal_block, offense, parser_sexp,
+    BlockKind, ParserEq, block_kind, has_parser_args, is_global_const, literal_block, offense,
     send_range, signed_numeric_operand,
 };
 use crate::config::value::Value;
@@ -72,9 +67,15 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Lint/Void";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&Void),
-    notes: "0 diffs: spec corpus, src+default repos, CheckForMethodsWithNoSideEffects true, difftest -a/-A (rails, mastodon, discourse) and specs -A; structural `==` in `in_void_context?` (for collection, ensure body) reproduced except for blocks/`if`s etc. that are equal but laid out differently (`foo { v }` vs `foo {  v  }`)",
+    notes: "0 diffs: spec corpus (default and CheckForMethodsWithNoSideEffects true), \
+            corpus src+default (both configs), -a/-A on spec corpus and corpus; edge files \
+            (structural `==` of for collection/ensure body incl. layout-different blocks, \
+            ifs, lambdas, `_1`/`it` blocks, heredocs, complex, __LINE__; CRLF, binary, \
+            ISO-8859-1) at Ruby 2.7 and 3.4, both configs, offenses and -a/-A. \
+            `in_void_context?` uses util::ParserEq; literal correction skipped for any \
+            Parser `begin` descendant (`[1..(2)]`), not only interpolation",
 };
 
 const BINARY: &[&[u8]] = &[
@@ -158,6 +159,8 @@ impl super::NativeCop for Void {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use std::os::unix::ffi::OsStrExt;
+        let enc = file.source.encoding();
         let mut w = Walker {
             src: &file.source.raw,
             source: file.source,
@@ -167,6 +170,16 @@ impl super::ConfiguredCop for Cfg {
             defs: vec![],
             offenses: vec![],
             seen: HashSet::new(),
+            eq: ParserEq {
+                src: &file.source.raw,
+                file_path: Some(file.path.as_os_str().as_bytes()),
+                fold_signed_numeric: self.whitequark,
+                legacy_static_regexp: self.whitequark && file.config.target_ruby_version() < 3.3,
+                it_blocks: file.config.it_block(),
+                stale_heredoc_hash: false,
+                transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: file.config.target_ruby_version() >= 2.7,
+            },
         };
         w.visit(&file.parse.node());
         w.offenses
@@ -219,6 +232,8 @@ struct Walker<'a> {
     defs: Vec<bool>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
+    /// Parser node `==` for `in_void_context?`.
+    eq: ParserEq<'a>,
 }
 
 fn range(n: &Node<'_>) -> (usize, usize) {
@@ -252,192 +267,42 @@ fn is_kwbegin(n: &Node<'_>) -> bool {
         .is_some_and(|b| b.begin_keyword_loc().is_some())
 }
 
-/// Parser `==` key of the Parser node a body slot holds: its single
-/// statement, a `begin` of two or more, or `nil` (`None`).
-fn slot_sexp(src: &[u8], slot: Option<Node<'_>>) -> Option<Vec<u8>> {
-    let slot = slot?;
-    let Some(s) = slot.as_statements_node() else {
-        return Some(node_sexp(src, &slot));
+/// The children of a Parser `begin` from parentheses, or `None` for another
+/// node.
+fn parens_children<'pr>(n: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
+    let p = n.as_parentheses_node()?;
+    Some(match p.body() {
+        None => vec![],
+        Some(b) => match b.as_statements_node() {
+            Some(s) => s.body().iter().collect(),
+            None => vec![b],
+        },
+    })
+}
+
+/// Parser `==` of the nodes two child slots hold, each given as the
+/// statements it holds: none is `nil`, one is that node and more are a
+/// `begin` of them, equal to the `begin` that parentheses around the same
+/// children build. Node `==` compares type and children, so two `begin`s
+/// compare child by child.
+fn slots_equal(eq: &ParserEq<'_>, a: &[Node<'_>], b: &[Node<'_>]) -> bool {
+    let pairwise = |x: &[Node<'_>], y: &[Node<'_>]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| eq.equal(p, q))
     };
-    let list: Vec<Node<'_>> = s.body().iter().collect();
-    match list.as_slice() {
-        [] => None,
-        [one] => Some(node_sexp(src, one)),
-        many => Some(children_sexp(src, b"(begin", many)),
+    match (a, b) {
+        ([], []) => true,
+        ([x], [y]) => eq.equal(x, y),
+        ([one], many) | (many, [one]) if many.len() >= 2 => {
+            parens_children(one).is_some_and(|kids| pairwise(&kids, many))
+        }
+        (x, y) if x.len() >= 2 && y.len() >= 2 => pairwise(x, y),
+        _ => false,
     }
 }
 
-/// `parser_sexp`, with the parts it compares by source text fingerprinted.
-/// Statement lists (`(a; b)`, and `begin ... end` with no `rescue`/`ensure`)
-/// fingerprint each child, as `children_sexp` does for implicit bodies, so
-/// both sides of a comparison agree.
-fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
-    if let Some(p) = n.as_parentheses_node() {
-        let list: Vec<Node<'_>> = match p.body() {
-            None => vec![],
-            Some(b) => match b.as_statements_node() {
-                Some(s) => s.body().iter().collect(),
-                None => vec![b],
-            },
-        };
-        return children_sexp(src, b"(begin", &list);
-    }
-    if let Some(b) = n.as_begin_node()
-        && b.begin_keyword_loc().is_some()
-        && b.rescue_clause().is_none()
-        && b.ensure_clause().is_none()
-        && b.else_clause().is_none()
-    {
-        let list: Vec<Node<'_>> = b.statements().map_or(vec![], |s| s.body().iter().collect());
-        return children_sexp(src, b"(kwbegin", &list);
-    }
-    let mut out = parser_sexp(src, n);
-    let fp = opaque_fingerprint(src, n);
-    out.extend_from_slice(format!("#{}:", fp.len()).as_bytes());
-    out.extend(fp);
-    out
-}
-
-/// What `parser_sexp` leaves out of the parts it compares by source text (a
-/// call with a literal block, a node kind it has no case for): the Prism node
-/// kinds in them, which tell an `lvar` from a method call of the same name
-/// (`foo { x }` before and after `x = 1`), and their string contents, which
-/// hold heredoc bodies lying outside the source text. Equal source text gives
-/// equal kinds and contents unless the Parser nodes differ.
-fn opaque_fingerprint(src: &[u8], n: &Node<'_>) -> Vec<u8> {
-    struct Fp<'s> {
-        src: &'s [u8],
-        depth: usize,
-        opaque_at: Option<usize>,
-        out: Vec<u8>,
-        // For each node entered in the opaque region: (cursor, start, end).
-        // The source a node covers outside its children (call names,
-        // operators, identifiers, literals) is recorded without whitespace,
-        // so nodes Parser tells apart by a name or value are told apart here.
-        gaps: Vec<(usize, usize, usize)>,
-    }
-    impl Fp<'_> {
-        fn emit_gap(&mut self, from: usize, to: usize) {
-            if from >= to {
-                return;
-            }
-            self.out.push(b'[');
-            self.out.extend(
-                self.src[from..to]
-                    .iter()
-                    .filter(|b| !b.is_ascii_whitespace()),
-            );
-            self.out.push(b']');
-        }
-        fn enter(&mut self, node: &Node<'_>) {
-            self.depth += 1;
-            if self.opaque_at.is_none() && is_opaque(self.src, node) {
-                self.opaque_at = Some(self.depth);
-            }
-            if self.opaque_at.is_none() {
-                return;
-            }
-            let (start, end) = {
-                let l = node.location();
-                (l.start() as usize, l.end() as usize)
-            };
-            if let Some(&(cursor, _, pend)) = self.gaps.last() {
-                // Heredoc bodies lie outside the parent's range; their nodes
-                // record their own gaps.
-                if start >= cursor && end <= pend {
-                    self.emit_gap(cursor, start);
-                    self.gaps.last_mut().unwrap().0 = end;
-                }
-            }
-            self.gaps.push((start, start, end));
-            let kind = format!("{:?};", std::mem::discriminant(node));
-            self.out.extend_from_slice(kind.as_bytes());
-            let content = if let Some(s) = node.as_string_node() {
-                Some(s.unescaped().to_vec())
-            } else {
-                node.as_x_string_node().map(|s| s.unescaped().to_vec())
-            };
-            if let Some(c) = content {
-                self.out
-                    .extend_from_slice(format!("{}:", c.len()).as_bytes());
-                self.out.extend(c);
-            }
-            // Parser resolves `__LINE__` to an integer, so equal source text
-            // on different lines gives different nodes.
-            if node.as_source_line_node().is_some() {
-                let start = node.location().start() as usize;
-                let line = self.src[..start].iter().filter(|&&b| b == b'\n').count();
-                self.out.extend_from_slice(format!("L{line};").as_bytes());
-            }
-        }
-        fn leave(&mut self) {
-            if self.opaque_at.is_some() {
-                if let Some((cursor, start, end)) = self.gaps.pop() {
-                    if cursor == start {
-                        // A node with no children in range (a literal,
-                        // regexp, symbol, identifier): its whitespace can be
-                        // significant, so keep it.
-                        self.out.push(b'<');
-                        self.out.extend_from_slice(&self.src[start..end]);
-                        self.out.push(b'>');
-                    } else {
-                        self.emit_gap(cursor, end);
-                    }
-                }
-            }
-            if self.opaque_at == Some(self.depth) {
-                self.opaque_at = None;
-            }
-            self.depth -= 1;
-        }
-    }
-    impl<'pr> Visit<'pr> for Fp<'_> {
-        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-            self.enter(&node);
-        }
-        fn visit_branch_node_leave(&mut self) {
-            self.leave();
-        }
-        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-            self.enter(&node);
-        }
-        fn visit_leaf_node_leave(&mut self) {
-            self.leave();
-        }
-    }
-    let mut f = Fp {
-        src,
-        depth: 0,
-        opaque_at: None,
-        out: vec![],
-        gaps: vec![],
-    };
-    f.visit(n);
-    f.out
-}
-
-/// Whether `parser_sexp` compares `n` by its source text.
-fn is_opaque(src: &[u8], n: &Node<'_>) -> bool {
-    if matches!(
-        n,
-        Node::StatementsNode { .. }
-            | Node::ArgumentsNode { .. }
-            | Node::EmbeddedStatementsNode { .. }
-            | Node::EmbeddedVariableNode { .. }
-    ) {
-        return false;
-    }
-    parser_sexp(src, n).starts_with(b"(?")
-}
-
-fn children_sexp(src: &[u8], tag: &[u8], list: &[Node<'_>]) -> Vec<u8> {
-    let mut out = tag.to_vec();
-    for c in list {
-        out.push(b' ');
-        out.extend(node_sexp(src, c));
-    }
-    out.push(b')');
-    out
+/// The statements of an optional `StatementsNode` slot.
+fn stmts<'pr>(s: Option<StatementsNode<'pr>>) -> Vec<Node<'pr>> {
+    s.map_or(vec![], |s| s.body().iter().collect())
 }
 
 const VOID: Ctx = Ctx {
@@ -529,12 +394,37 @@ fn entirely_literal(n: &Node<'_>, whitequark: bool) -> bool {
     is_literal_type(n)
 }
 
-/// `each_descendant(:begin).any?` inside a literal: interpolation.
-fn has_interpolation(n: &Node<'_>) -> bool {
+/// `each_descendant(:begin).any?` inside a literal: an interpolation, or,
+/// inside a range (a literal whatever its ends), parentheses or a body of two
+/// or more statements. The statements of parentheses, an interpolation and
+/// a `kwbegin` are that node's children, not a second `begin`.
+fn has_begin_descendant(n: &Node<'_>) -> bool {
     struct Find(bool);
     impl<'pr> Visit<'pr> for Find {
         fn visit_embedded_statements_node(&mut self, _: &EmbeddedStatementsNode<'pr>) {
             self.0 = true;
+        }
+        fn visit_parentheses_node(&mut self, _: &ParenthesesNode<'pr>) {
+            self.0 = true;
+        }
+        fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+            if node.body().len() >= 2 {
+                self.0 = true;
+            } else {
+                ruby_prism::visit_statements_node(self, node);
+            }
+        }
+        fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+            if node.begin_keyword_loc().is_some()
+                && node.rescue_clause().is_none()
+                && node.ensure_clause().is_none()
+            {
+                for c in &stmts(node.statements()) {
+                    self.visit(c);
+                }
+            } else {
+                ruby_prism::visit_begin_node(self, node);
+            }
         }
     }
     let mut f = Find(false);
@@ -811,7 +701,7 @@ impl<'a> Walker<'a> {
                     | Node::NilNode { .. }
             )
         {
-            let edits = if has_interpolation(node) {
+            let edits = if has_begin_descendant(node) {
                 None
             } else {
                 self.void_removal_from(node, r.0, parent)
@@ -1026,8 +916,7 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 if node.rescue_clause().is_none()
                     && node.else_clause().is_none()
                     && let Some(e) = node.ensure_clause()
-                    && let Some(body) = slot_sexp(self.src, Some(s.as_node()))
-                    && slot_sexp(self.src, e.statements().map(|s| s.as_node())) == Some(body)
+                    && slots_equal(&self.eq, &stmts(node.statements()), &stmts(e.statements()))
                 {
                     self.next = Next::Body(VOID);
                 }
@@ -1084,8 +973,11 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         let coll = node.collection();
         // A `begin` collection `==` the body is in void context too.
         if (is_parens(&coll) || is_kwbegin(&coll))
-            && slot_sexp(self.src, node.statements().map(|s| s.as_node()))
-                == Some(node_sexp(self.src, &coll))
+            && slots_equal(
+                &self.eq,
+                std::slice::from_ref(&coll),
+                &stmts(node.statements()),
+            )
         {
             self.visit_with(&coll, Next::Body(VOID));
         } else {
