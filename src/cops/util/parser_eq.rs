@@ -1615,7 +1615,12 @@ impl ParserEq<'_> {
             Lit::Plain if !content.contains(&b'\\') => b"'",
             _ => return None,
         };
-        if content.contains(&b'\n') {
+        // `unescape_string` drops the meta/control flag of a simple escape
+        // (`"\M-\n"`), so those keep the source-text comparison.
+        let meta_or_control = content
+            .windows(2)
+            .any(|w| w[0] == b'\\' && matches!(w[1], b'M' | b'C' | b'c'));
+        if content.contains(&b'\n') || meta_or_control {
             return None;
         }
         let enc = crate::source::encodings::recognize_encoding(self.src).ok()??;
@@ -2713,6 +2718,7 @@ mod tests {
         assert!(!equal(b"\"\xe9\"", b"\"\\xE9\""));
         assert!(!equal(b"\"\xe9\"", b"\"\\351\""));
         assert!(equal(b"\"\\xE9\"", b"\"\\351\""));
+        assert!(!equal(b"\"\xe9\\M-\\n\"", b"\"\xe9\\n\""));
     }
 
     #[test]
