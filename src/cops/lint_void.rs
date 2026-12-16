@@ -178,6 +178,7 @@ impl super::ConfiguredCop for Cfg {
                 it_blocks: file.config.it_block(),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: file.config.target_ruby_version() >= 2.7,
             },
         };
         w.visit(&file.parse.node());

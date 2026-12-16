@@ -131,6 +131,7 @@ impl super::ConfiguredCop for Cfg {
                 it_blocks: super::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: file.config.target_ruby_version() >= 2.7,
             },
             target_like_values: HashSet::new(),
             comment_lines,

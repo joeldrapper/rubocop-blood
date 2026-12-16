@@ -807,6 +807,7 @@ impl<'a, 'pr> Walker<'a, 'pr> {
             it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: self.transcoded,
+            numblock: true,
         };
         let mut out: Vec<u8> = vec![];
         let sx = |out: &mut Vec<u8>, n: Option<Node<'_>>| match n {
