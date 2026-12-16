@@ -83,9 +83,10 @@ pub struct ParserEq<'a> {
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
     /// escape (`"\xE9"`) does not. Prism's values hold both as source bytes,
-    /// so a non-ASCII value whose source has an escape is compared by its
-    /// source text instead. (This misses `"\u00e9" == "é"`-style equalities
-    /// in such files.)
+    /// so a one-line `"..."`/`'...'` value is rebuilt from its source
+    /// re-encoded to UTF-8 (`"é" == "\u00e9"`, `"é" != "\xE9"`), and other
+    /// non-ASCII values whose source has an escape are compared by their
+    /// source text.
     pub transcoded: bool,
     /// A block reading `_1` is a `numblock` (Ruby 2.7 on); else it is a
     /// `block` with empty `(args)` and its `_1` a method call.
@@ -1605,12 +1606,42 @@ impl ParserEq<'_> {
         }
     }
 
+    /// Parser's value of a one-line `"..."` or `'...'` literal in a
+    /// transcoded file: its source re-encoded to UTF-8, then unescaped.
+    fn transcoded_value(&self, content: &[u8], kind: Lit) -> Option<Vec<u8>> {
+        let quote: &[u8] = match kind {
+            Lit::Interp => b"\"",
+            // `%q` may escape its own delimiter, which `'` doesn't know.
+            Lit::Plain if !content.contains(&b'\\') => b"'",
+            _ => return None,
+        };
+        if content.contains(&b'\n') {
+            return None;
+        }
+        let enc = crate::source::encodings::recognize_encoding(self.src).ok()??;
+        let utf8 = enc.to_utf8(content)?;
+        Some(crate::tokens::unescape_string(&utf8, quote))
+    }
+
     /// The `str` children (each preceded by a space) for a literal's
     /// `content` (raw source) and its `unescaped` value: one per source
     /// line (a `<<~` line keeps its pre-dedent value too, see the module doc).
     fn str_parts(&self, content: &[u8], unescaped: &[u8], kind: Lit, out: &mut Vec<u8>) -> usize {
         if kind == Lit::Regexp && content.is_empty() {
             return 0;
+        }
+        if self.transcoded && !unescaped.is_ascii() {
+            // Parser lexes the source re-encoded to UTF-8, so a literal
+            // character changes bytes and an escape's bytes do not
+            // (`"é" == "\u00e9"`, `"é" != "\xE9"`). A one-line string
+            // gets that value; other shapes with escapes keep comparing
+            // their source text.
+            if let Some(v) = self.transcoded_value(content, kind) {
+                out.extend_from_slice(b" (str");
+                bytes(out, &v);
+                out.push(b')');
+                return 1;
+            }
         }
         if self.transcoded && !unescaped.is_ascii() && content.contains(&b'\\') {
             out.extend_from_slice(b" (str?raw");
@@ -2655,6 +2686,35 @@ mod tests {
     /// Prism's translation counts only `\n` (and drops the unescaped lines
     /// its count leaves over). Upstream under each engine:
     /// `"\x0a⏎b"` is `(dstr (str "\n\n") (str "b"))` / `(dstr (str "\n") (str "\n"))`.
+    #[test]
+    fn transcoded_strings_compare_as_parser_reencodes_them() {
+        // `a` and `b` are the two statements of an ISO-8859-1 source.
+        let equal = |a: &[u8], b: &[u8]| {
+            let src = [b"# encoding: iso-8859-1\n" as &[u8], a, b"\n", b, b"\n"].concat();
+            let parse = ruby_prism::parse(&src);
+            let root = parse.node();
+            let program = root.as_program_node().unwrap();
+            let nodes: Vec<_> = program.statements().body().iter().collect();
+            super::ParserEq {
+                src: &src,
+                file_path: None,
+                fold_signed_numeric: true,
+                legacy_static_regexp: false,
+                it_blocks: false,
+                stale_heredoc_hash: false,
+                transcoded: true,
+                numblock: true,
+            }
+            .equal(&nodes[0], &nodes[1])
+        };
+        assert!(equal(b"\"\xe9\"", b"\"\\u00e9\""));
+        assert!(equal(b"'\xe9'", b"\"\\u{e9}\""));
+        assert!(equal(b"\"\xe9\"", b"\"\\xC3\\xA9\""));
+        assert!(!equal(b"\"\xe9\"", b"\"\\xE9\""));
+        assert!(!equal(b"\"\xe9\"", b"\"\\351\""));
+        assert!(equal(b"\"\\xE9\"", b"\"\\351\""));
+    }
+
     #[test]
     fn line_end_escapes_split_by_engine() {
         let sexp = |src: &str, whitequark: bool| {
