@@ -126,6 +126,7 @@ impl super::ConfiguredCop for Cfg {
                 legacy_static_regexp: false,
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: false,
+                numblock: true,
             }),
             utf8_tags: self.whitequark && enc.is_binary(),
             reported: HashSet::new(),
