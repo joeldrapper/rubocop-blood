@@ -111,22 +111,6 @@ pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
     config.it_block()
 }
 
-/// Parser node `==` of two nodes of `src` (`__FILE__` by source text): see
-/// [`ParserEq::equal`].
-pub fn parser_equal(src: &[u8], a: &Node<'_>, b: &Node<'_>) -> bool {
-    ParserEq {
-        src,
-        file_path: None,
-        fold_signed_numeric: false,
-        legacy_static_regexp: false,
-        it_blocks: false,
-        stale_heredoc_hash: false,
-        transcoded: false,
-        numblock: true,
-    }
-    .equal(a, b)
-}
-
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
 pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
     ParserEq {
