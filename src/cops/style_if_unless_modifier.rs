@@ -102,6 +102,8 @@ pub struct Settings {
     pub legacy_static_regexp: bool,
     /// `itblock`s and `it` as an `lvar` (`config.it_block()`).
     pub it_blocks: bool,
+    /// A block reading `_1` is a `numblock` (Ruby 2.7 on).
+    pub numblock: bool,
 }
 
 impl super::NativeCop for IfUnlessModifier {
@@ -231,6 +233,7 @@ impl super::NativeCop for IfUnlessModifier {
             whitequark,
             legacy_static_regexp: whitequark && config.target_ruby_version() < 3.3,
             it_blocks: config.it_block(),
+            numblock: config.target_ruby_version() >= 2.7,
         }))
     }
 
@@ -896,6 +899,7 @@ impl<'pr> Walker<'_, 'pr> {
             it_blocks: self.cfg.it_blocks,
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: self.cfg.numblock,
         }
         .equal(a, b)
     }
@@ -2410,6 +2414,7 @@ mod tests {
             whitequark: true,
             legacy_static_regexp: true,
             it_blocks: false,
+            numblock: true,
         }
     }
 
