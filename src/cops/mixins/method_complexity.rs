@@ -1761,11 +1761,20 @@ impl Name {
                 Err(_) => Allowed::No,
             };
         }
-        // Each non-ASCII byte is a character no ASCII pattern names.
+        // Each non-ASCII byte is its own character (a distinct private-use
+        // code point, U+F780 + byte) that no ASCII pattern names, so `.`
+        // and backreferences see one character per byte, as Ruby does on
+        // an ASCII-8BIT string.
         let text: String = self
             .bytes
             .iter()
-            .map(|&b| if b < 0x80 { b as char } else { '\u{FFFD}' })
+            .map(|&b| {
+                if b < 0x80 {
+                    b as char
+                } else {
+                    char::from_u32(0xF700 + b as u32).expect("private use")
+                }
+            })
             .collect();
         for re in allowed.patterns() {
             // A UTF-8 fixed-encoding regexp; a `/n` one is binary itself.
