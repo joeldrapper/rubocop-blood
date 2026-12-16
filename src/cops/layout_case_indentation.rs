@@ -50,9 +50,9 @@ pub struct Config {
 pub struct CaseIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CaseIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g13) and all 10 corpus variants (98 offenses); -a difftest 0 correction diffs; -A not yet run.",
+    notes: "0 diffs incl. edits: spec corpus (g01-g13, 34 offenses) and 35 edge configs at Ruby 2.7/3.3/3.4 (Prism), and all 10 corpus variants plain, -a and -A.",
 };
 
 impl super::NativeCop for CaseIndentation {
