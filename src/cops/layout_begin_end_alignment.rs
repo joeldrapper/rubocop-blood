@@ -15,6 +15,7 @@
 
 use super::util::alignment_corrector;
 use crate::offense::{Offense, Severity};
+use crate::rstring::State;
 use crate::source::LineIndex;
 use ruby_prism::{BeginNode, Node, Visit};
 
@@ -37,9 +38,9 @@ pub struct Settings {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&BeginEndAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g04, 3 offenses) and 9 of 10 corpus variants; discourse/default has 1 unrelated Lint/ShadowedException diff from main; native -a/-A not yet verified",
+    notes: "0 diffs incl. edits, plain/-a/-A: spec corpus g01-g04 and 4 edge configs at Ruby 2.7, 3.3 and 3.4 (Prism), all 10 corpus variants; native autocorrect",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -48,6 +49,10 @@ pub struct BeginEndAlignment;
 impl super::NativeCop for BeginEndAlignment {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -166,11 +171,15 @@ impl<'a> Walker<'a> {
         {
             return;
         }
+        // `format(MSG, ...)` of the range's source: a binary source's
+        // non-ASCII bytes make it a formatted binary string.
+        let source = self.source.quote(align.0, align.1);
+        let message_state = source.state(State::FORMATTED_BINARY);
         let message = format!(
             "`end` at {}, {} is not aligned with `{}` at {}, {}.",
             self.line(end.0) + 1,
             self.col(end.0),
-            self.source.text(align.0, align.1),
+            source.text,
             self.line(align.0) + 1,
             self.col(align.0),
         );
@@ -194,6 +203,7 @@ impl<'a> Walker<'a> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: end.0,
             end: end.1,
             correctable,
