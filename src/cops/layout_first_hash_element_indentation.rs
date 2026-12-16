@@ -41,9 +41,9 @@ pub const COP_NAME: &str = "Layout/FirstHashElementIndentation";
 pub struct FirstHashElementIndentation;
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FirstHashElementIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g24, 45 offenses), 8 edge configs (1203 offenses) and all 10 corpus variants (952 offenses, -a/-A 0 correction diffs); native autocorrect via the shared MultilineElementIndentation mixin",
+    notes: "Verified: 0 diffs incl. edits on spec corpus (g01-g24, 45 offenses, default+3.4, plain/-a/-A), 117-run edge matrix, all 10 corpus variants plain and -A",
 };
 
 #[derive(Debug)]
