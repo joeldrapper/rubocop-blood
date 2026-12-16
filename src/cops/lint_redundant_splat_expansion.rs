@@ -92,7 +92,7 @@ impl super::NativeCop for RedundantSplatExpansion {
             allow_percent_literal,
             whitequark: config.parser_engine() != "parser_prism",
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }

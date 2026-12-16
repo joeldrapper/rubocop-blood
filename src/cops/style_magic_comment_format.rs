@@ -33,13 +33,23 @@ pub const COP_NAME: &str = "Style/MagicCommentFormat";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MagicCommentFormat),
-    notes: "zero offense and autocorrect (-a/-A) diffs: spec corpus, real-world corpus (default \
-            and own config, plus stress configs), stress corpus of mixed Emacs/Vim/simple magic \
-            comments under every EnforcedStyle x DirectiveCapitalization x ValueCapitalization \
-            on Ruby 2.7 and 3.4 (bar a Latin-1 file whose correction grows every pass, which \
-            upstream never finishes)",
+    notes: "0 diffs (offenses, -a, -A): spec corpus (g01-g07); real-world corpus own + default \
+            config and --only (cop finds 0 there at defaults); copdiff on the default repos for \
+            kebab_case, DirectiveCapitalization uppercase/nil, ValueCapitalization \
+            lowercase/uppercase and kebab+upper+upper (up to 41463 offenses), plus -A under \
+            kebab+upper+upper (20.7k files corrected); edge cases vs upstream JSON under 9 \
+            configs at no TargetRubyVersion, 2.7, 3.3 and 3.4: Emacs -*- -*- (values running \
+            through -*-, text after it), Vim set/fileencoding, several directives per line and \
+            per comment, value holding a directive, frozen_string_literal, encoding/coding, \
+            shareable_constant_value, typed, warn_indent, rbs_inline, shebang, magic comments \
+            after code / blank lines / =begin, comment-only and empty files, __END__, CRLF, \
+            ISO-8859-1, Shift_JIS, binary, invalid UTF-8, disable directives (same-line and \
+            range), clobbering directive+value corrections and infinite-loop errors. Not \
+            reproduced: a Latin-1 magic comment with non-ASCII bytes under ValueCapitalization \
+            and -a grows every pass; upstream never finishes (OOM), native hits Oniguruma's \
+            retry limit and panics",
 };
 
 pub struct MagicCommentFormat;
@@ -371,5 +381,91 @@ fn investigate_comment(
         if wrong_cap(v, Some(cap)) {
             add(offenses, b, e, &msg, cap.apply(v));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(
+        kebab: bool,
+        directive: Option<Capitalization>,
+        value: Option<Capitalization>,
+    ) -> Configured {
+        Configured {
+            kebab,
+            directive,
+            value,
+            directive_message: String::new(),
+        }
+    }
+
+    /// The first line's offenses, as (raw source, replacement).
+    fn run(raw: &[u8], cfg: &Configured) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let source = SourceFile::from_bytes("t.rb".into(), raw.to_vec());
+        let end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
+        let comment = Comment::new(&source, 0, end).expect("comment");
+        let mut offenses = Vec::new();
+        investigate_comment(&source, &comment, cfg, &mut offenses);
+        offenses
+            .into_iter()
+            .map(|o| {
+                let edit = &o.edits[0];
+                assert_eq!((edit.begin, edit.end), (o.begin, o.end));
+                (raw[o.begin..o.end].to_vec(), edit.replacement.clone())
+            })
+            .collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        v.iter()
+            .map(|(a, b)| (a.as_bytes().to_vec(), b.as_bytes().to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn emacs_directives_and_values() {
+        let low = Some(Capitalization::Lowercase);
+        let src = b"# -*- Frozen-String-Literal: TRUE; Encoding: UTF-8 -*-\nputs 1\n";
+        assert_eq!(
+            run(src, &cfg(false, low, low)),
+            pairs(&[
+                ("Frozen-String-Literal", "frozen_string_literal"),
+                ("Encoding", "encoding"),
+                ("TRUE", "true"),
+                // The last value runs through the closing `-*-`.
+                ("UTF-8 -*-", "utf-8 -*-"),
+            ])
+        );
+        assert!(run(src, &cfg(true, None, None)).is_empty());
+    }
+
+    #[test]
+    fn directive_inside_words_and_values() {
+        let up = Some(Capitalization::Uppercase);
+        // `fileencoding` holds `encoding`.
+        assert_eq!(
+            run(b"# vim: fileencoding=utf-8\n", &cfg(true, up, None)),
+            pairs(&[("encoding", "ENCODING")])
+        );
+        // A value at a directive offense's range is dropped.
+        let low = Some(Capitalization::Lowercase);
+        assert_eq!(
+            run(
+                b"# frozen_string_literal: Encoding\n",
+                &cfg(false, low, low)
+            ),
+            pairs(&[("Encoding", "encoding")])
+        );
+    }
+
+    #[test]
+    fn latin1_offsets_are_raw_bytes() {
+        let src = b"# -*- coding: iso-8859-1; x: \xe9; frozen-string-literal: true -*-\n";
+        assert_eq!(
+            run(src, &cfg(false, None, None)),
+            pairs(&[("frozen-string-literal", "frozen_string_literal")])
+        );
     }
 }

@@ -34,6 +34,8 @@ pub struct SelectByKind;
 
 struct Configured {
     ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool,
 }
 
 impl super::NativeCop for SelectByKind {
@@ -48,6 +50,7 @@ impl super::NativeCop for SelectByKind {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
         }))
     }
 
@@ -60,6 +63,7 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker {
             ruby: self.ruby,
+            itblock: self.itblock,
             source: file.source,
             offenses: vec![],
         };
@@ -70,6 +74,7 @@ impl super::ConfiguredCop for Configured {
 
 struct Checker<'a> {
     ruby: f64,
+    itblock: bool,
     source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
@@ -84,11 +89,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];
 
 /// Parser's flavour of a Prism block for the target Ruby: `_1` and `it`
-/// are plain identifiers to older parsers.
-fn parser_block_kind(block: &BlockNode<'_>, ruby: f64) -> BlockKind {
+/// are plain identifiers to older parsers (`it` also to parser_whitequark;
+/// `itblock` is `Config#it_block`).
+fn parser_block_kind(block: &BlockNode<'_>, ruby: f64, itblock: bool) -> BlockKind {
     match block_kind(block) {
         BlockKind::Numblock if ruby >= 2.7 => BlockKind::Numblock,
-        BlockKind::Itblock if ruby >= 3.4 => BlockKind::Itblock,
+        BlockKind::Itblock if itblock => BlockKind::Itblock,
         _ => BlockKind::Block,
     }
 }
@@ -179,7 +185,7 @@ impl Checker<'_> {
         match c.block().and_then(|b| b.as_block_node()) {
             // `(block (call (const _ :Hash) :new ...) ...)`
             Some(b) => {
-                parser_block_kind(&b, self.ruby) == BlockKind::Block
+                parser_block_kind(&b, self.ruby, self.itblock) == BlockKind::Block
                     && name == b"new"
                     && hash_recv()
             }
@@ -208,7 +214,7 @@ impl Checker<'_> {
                 (true, class_check(&not.receiver()?)?)
             }
         };
-        let ok = match parser_block_kind(block, self.ruby) {
+        let ok = match parser_block_kind(block, self.ruby, self.itblock) {
             BlockKind::Numblock => {
                 let max = block.parameters()?.as_numbered_parameters_node()?.maximum();
                 max == 1

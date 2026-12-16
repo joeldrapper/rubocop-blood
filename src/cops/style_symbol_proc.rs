@@ -97,7 +97,7 @@ impl super::NativeCop for SymbolProc {
                 .all_cops("ActiveSupportExtensionsEnabled")
                 .is_some_and(Value::truthy),
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

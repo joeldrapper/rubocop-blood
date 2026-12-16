@@ -43,9 +43,9 @@ use std::collections::HashMap;
 pub const COP_NAME: &str = "Style/EmptyLiteral";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EmptyLiteral),
-    notes: "0 diffs: spec corpus (11 configs), 5 repos default + 4 src, scratch configs (StringLiterals double_quotes/disabled, StringLiteralsFrozenByDefault, FrozenStringLiteralComment disabled, magic comments)",
+    notes: "0 diffs: spec corpus, 5 default + 4 src repos, scratch configs (StringLiterals double_quotes/disabled, StringLiteralsFrozenByDefault true/false, FrozenStringLiteralComment off, Ruby 2.7/3.4, magic comments, CRLF, heredocs, &., it/_1 blocks); native -a/-A 0 diffs on specs, full corpus and scratch configs",
 };
 
 pub struct EmptyLiteral;

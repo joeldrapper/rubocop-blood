@@ -94,6 +94,7 @@ impl super::ConfiguredCop for Cfg {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: false,
+                numblock: true,
             },
             path: file.path.as_os_str().as_bytes(),
             whitequark,

@@ -34,9 +34,9 @@ pub const COP_NAME: &str = "Style/DocumentationMethod";
 const MSG: &str = "Missing method documentation comment.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DocumentationMethod),
-    notes: "Parser comment association rebuilt on Prism (as Style/Documentation)",
+    notes: "Parser comment association rebuilt on Prism (as Style/Documentation). Verified 0 diffs: spec corpus (6 groups, 44 offenses; also -a/-A), difftest 5 repos src + default, the same with --only (130,321 offenses) and --only -a/-A; copdiff on the default repos for RequireForNonPublicMethods true/false, AllowedMethods, and AllowedMethods with RequireForNonPublicMethods, at detected Ruby, 3.4 and (default, AllowedMethods + non-public) 2.7; edge cases at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism) under each option: def/defs, endless defs, private/protected/public sections, `private def`, `private :foo`, module_function and ruby2_keywords (inline and bare), private_class_method, class << self, `def obj.foo`, operator names, comments above vs after a blank line, annotation-only and directive-only comments, magic and encoding comments, :nodoc: (def, class, all), =begin/=end, initialize, defs in blocks/if/begin/rescue, __END__, CRLF, ISO-8859-1 (names in AllowedMethods), invalid UTF-8, encoding: binary, disable directives",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

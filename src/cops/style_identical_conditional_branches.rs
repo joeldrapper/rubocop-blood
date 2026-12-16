@@ -105,6 +105,7 @@ impl super::ConfiguredCop for Configured {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: true,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             }),
             seen: HashSet::new(),
             offenses: vec![],

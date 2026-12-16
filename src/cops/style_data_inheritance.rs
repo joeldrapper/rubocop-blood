@@ -77,7 +77,7 @@ impl super::NativeCop for DataInheritance {
         let truthy = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
             safe: truthy("Safe") && truthy("SafeAutoCorrect"),
         }))
     }

@@ -18,22 +18,19 @@
 //!   `container.children.last` is the assignment's value.
 //! * `any_block` nodes are `CallNode`s with a literal `BlockNode` (lambdas and
 //!   `super` blocks never have a candidate name, so they never match).
-//!   `numblock` exists from Ruby 2.7 and `itblock` from 3.4; below that a
+//!   `numblock` exists from Ruby 2.7 and `itblock` from 3.4 under
+//!   parser_prism; below that a
 //!   numbered/`it` block is a plain block with empty `(args)`.
 //! * Parser `==` (receivers, `arguments`, `body`, `last_argument`) goes
-//!   through `util::ParserEq`, with calls and their literal blocks taken
-//!   apart here (as `Style/CombinableLoops` does), and also parentheses,
-//!   `if`/`unless`/ternaries, `while`/`until`, `rescue` modifiers, `case`,
-//!   `and`/`or`, `super`/`yield` and lambdas (`->` is Parser's
-//!   `(send nil :lambda)`), which `ParserEq` compares by source text. Block
-//!   parameters are Parser `args` nodes built from Prism's parameters (no
-//!   `procarg0`: `|a|` equals `|a,|`).
+//!   through `util::ParserEq` (with the target's `numblock` and `it_blocks`);
+//!   block parameters are its Parser `args` nodes (`ParserEq::block_params`:
+//!   no `procarg0`, `|a|` equals `|a,|`).
 //! * `block_matches_block_pass?` on an anonymous `&` raises `NoMethodError`
 //!   (`nil.sym_type?`), reproduced with `FileContext::cop_error`.
 //! * `range_with_surrounding_space(side: :left)` runs on the raw source: a
 //!   `\r` before each `\n` it steps over goes with it.
 
-use super::util::{ParserEq, column, line0, literal_block, offense, parser_args, signed_numeric};
+use super::util::{BlockParams, ParserEq, column, line0, literal_block, offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
@@ -55,10 +52,10 @@ const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];
 /// The native-cop hook ([`super::NativeCop`]).
 pub struct PartitionInsteadOfDoubleSelect;
 
-/// Which Prism blocks are Parser `numblock`s and `itblock`s.
+/// Whether `_1` blocks are Parser `numblock`s (`itblock`s follow
+/// `util::parser_it_blocks`).
 struct Cfg {
     numblock: bool,
-    itblock: bool,
 }
 
 impl super::NativeCop for PartitionInsteadOfDoubleSelect {
@@ -79,7 +76,6 @@ impl super::NativeCop for PartitionInsteadOfDoubleSelect {
         let target = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
         }))
     }
 }
@@ -89,7 +85,6 @@ impl super::ConfiguredCop for Cfg {
         let whitequark = file.config.parser_engine() == "parser_whitequark";
         let enc = file.source.encoding();
         let mut v = Checker {
-            cfg: self,
             file,
             src: &file.source.raw,
             eq: ParserEq {
@@ -100,6 +95,7 @@ impl super::ConfiguredCop for Cfg {
                 legacy_static_regexp: false,
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: self.numblock,
             },
             kwbegin: HashSet::new(),
             seen: HashSet::new(),
@@ -110,25 +106,12 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-/// Parser's view of a block's parameters (its type and `arguments`).
-#[derive(PartialEq)]
-enum Params {
-    /// A `block`'s `args` node.
-    Args(Vec<u8>),
-    /// A `numblock` with its highest numbered parameter.
-    Num(u8),
-    /// An `itblock`.
-    It,
-}
-
-impl Params {
-    /// The Parser node type (`block`, `numblock`, `itblock`).
-    fn kind(&self) -> u8 {
-        match self {
-            Params::Args(_) => 0,
-            Params::Num(_) => 1,
-            Params::It => 2,
-        }
+/// The Parser node type of a block (`block`, `numblock`, `itblock`).
+fn kind(p: &BlockParams) -> u8 {
+    match p {
+        BlockParams::Args(_) => 0,
+        BlockParams::Num(_) => 1,
+        BlockParams::It => 2,
     }
 }
 
@@ -150,7 +133,6 @@ impl Cand<'_> {
 }
 
 struct Checker<'a, 'f> {
-    cfg: &'a Cfg,
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     eq: ParserEq<'a>,
@@ -311,11 +293,11 @@ impl<'pr> Checker<'_, '_> {
     /// `same_block_contents?(block1, block2)`.
     fn same_block_contents(&self, b1: &BlockNode<'pr>, b2: &BlockNode<'pr>) -> bool {
         let (p1, p2) = (self.params(b1), self.params(b2));
-        if p1.kind() != p2.kind() {
+        if kind(&p1) != kind(&p2) {
             return false;
         }
         // A `block` compares `arguments` too.
-        (!matches!(p1, Params::Args(_)) || p1 == p2) && self.body(b1) == self.body(b2)
+        (!matches!(p1, BlockParams::Args(_)) || p1 == p2) && self.body(b1) == self.body(b2)
     }
 
     /// `block_matches_block_pass?(block_node, send_node)`.
@@ -376,10 +358,10 @@ impl<'pr> Checker<'_, '_> {
             return false;
         };
         let (p1, p2) = (self.params(b1), self.params(b2));
-        if p1.kind() != p2.kind() {
+        if kind(&p1) != kind(&p2) {
             return false;
         }
-        if matches!(p1, Params::Args(_)) && p1 != p2 {
+        if matches!(p1, BlockParams::Args(_)) && p1 != p2 {
             return false;
         }
         self.negated_body(b1, b2) || self.negated_body(b2, b1)
@@ -514,379 +496,19 @@ impl<'pr> Checker<'_, '_> {
         p
     }
 
+    /// Parser `==` of a node.
     fn sexp(&self, n: Option<Node<'_>>) -> Option<Vec<u8>> {
-        n.map(|n| self.sx(&n))
+        n.map(|n| self.eq.sexp(&n))
     }
 
     /// A block's `body` (`nil`, one statement, or a `begin`).
     fn body(&self, b: &BlockNode<'_>) -> Option<Vec<u8>> {
-        b.body().map(|body| self.body_sx(&body))
-    }
-
-    fn body_sx(&self, body: &Node<'_>) -> Vec<u8> {
-        match body.as_statements_node() {
-            Some(st) if st.body().len() == 1 => {
-                self.sx(&st.body().iter().next().expect("statement"))
-            }
-            Some(st) => {
-                let mut out = b"(begin".to_vec();
-                for x in &st.body() {
-                    out.push(b' ');
-                    out.extend(self.sx(&x));
-                }
-                out.push(b')');
-                out
-            }
-            None => self.sx(body),
-        }
-    }
-
-    /// Parser `==` of a node: `ParserEq`, except that calls (and the
-    /// literal blocks `ParserEq` compares by source text) and parentheses
-    /// are taken apart here, so `foo.map { |x| x }.select` equals
-    /// `foo.map {|x| x}.select`.
-    fn sx(&self, n: &Node<'_>) -> Vec<u8> {
-        if let Some(p) = n.as_parentheses_node() {
-            let mut out = b"(begin".to_vec();
-            if let Some(b) = p.body() {
-                match b.as_statements_node() {
-                    Some(st) => {
-                        for x in &st.body() {
-                            out.push(b' ');
-                            out.extend(self.sx(&x));
-                        }
-                    }
-                    None => {
-                        out.push(b' ');
-                        out.extend(self.sx(&b));
-                    }
-                }
-            }
-            out.push(b')');
-            return out;
-        }
-        if let Some(out) = self.sx_other(n) {
-            return out;
-        }
-        let Some(c) = n.as_call_node() else {
-            return self.eq.sexp(n);
-        };
-        if self.eq.fold_signed_numeric && signed_numeric(&c).is_some() {
-            return self.eq.sexp(n);
-        }
-        let mut out = vec![];
-        let block = literal_block(&c);
-        if let Some(b) = &block {
-            out.extend_from_slice(b"(block ");
-            match self.params(b) {
-                Params::Args(a) => out.extend(a),
-                Params::Num(m) => out.extend_from_slice(format!("(num {m})").as_bytes()),
-                Params::It => out.extend_from_slice(b"(it)"),
-            }
-            out.push(b' ');
-            match self.body(b) {
-                Some(body) => out.extend(body),
-                None => out.extend_from_slice(b"nil"),
-            }
-            out.push(b' ');
-        }
-        out.extend_from_slice(if c.is_safe_navigation() {
-            b"(csend "
-        } else {
-            b"(send "
-        });
-        match c.receiver() {
-            Some(r) => out.extend(self.sx(&r)),
-            None => out.extend_from_slice(b"nil"),
-        }
-        let name = c.name();
-        out.extend_from_slice(format!(" {}:", name.as_slice().len()).as_bytes());
-        out.extend_from_slice(name.as_slice());
-        for a in parser_args(c.arguments(), c.block()) {
-            out.push(b' ');
-            out.extend(self.sx(&a));
-        }
-        out.push(b')');
-        if block.is_some() {
-            out.push(b')');
-        }
-        out
-    }
-
-    /// An optional body (`nil`, one statement, or a `begin`).
-    fn opt_body(&self, out: &mut Vec<u8>, body: Option<Node<'_>>) {
-        out.push(b' ');
-        match body {
-            Some(b) => out.extend(self.body_sx(&b)),
-            None => out.extend_from_slice(b"nil"),
-        }
-    }
-
-    /// `(block SEND ARGS BODY)` around `inner` for a literal block.
-    fn wrap_block(
-        &self,
-        params: Option<Node<'_>>,
-        body: Option<Node<'_>>,
-        inner: Vec<u8>,
-    ) -> Vec<u8> {
-        let mut out = b"(block ".to_vec();
-        match self.params_of(params) {
-            Params::Args(a) => out.extend(a),
-            Params::Num(m) => out.extend_from_slice(format!("(num {m})").as_bytes()),
-            Params::It => out.extend_from_slice(b"(it)"),
-        }
-        self.opt_body(&mut out, body);
-        out.push(b' ');
-        out.extend(inner);
-        out.push(b')');
-        out
-    }
-
-    /// Node kinds `ParserEq` compares by source text that a block body
-    /// often holds: conditionals, loops, `rescue` modifiers, `case`,
-    /// `super`/`yield`, lambdas and `and`/`or`, as Parser builds them.
-    fn sx_other(&self, n: &Node<'_>) -> Option<Vec<u8>> {
-        let mut out = vec![];
-        let tagged = |out: &mut Vec<u8>, tag: &[u8]| {
-            out.push(b'(');
-            out.extend_from_slice(tag);
-        };
-        if let Some(i) = n.as_if_node() {
-            // `(if cond then else)`, also ternaries, modifiers and `elsif`.
-            tagged(&mut out, b"if ");
-            out.extend(self.sx(&i.predicate()));
-            self.opt_body(&mut out, i.statements().map(|s| s.as_node()));
-            match i.subsequent() {
-                Some(e) => match e.as_else_node() {
-                    Some(e) => self.opt_body(&mut out, e.statements().map(|s| s.as_node())),
-                    None => {
-                        out.push(b' ');
-                        out.extend(self.sx(&e));
-                    }
-                },
-                None => out.extend_from_slice(b" nil"),
-            }
-        } else if let Some(u) = n.as_unless_node() {
-            // `(if cond else then)`.
-            tagged(&mut out, b"if ");
-            out.extend(self.sx(&u.predicate()));
-            self.opt_body(
-                &mut out,
-                u.else_clause()
-                    .and_then(|e| e.statements())
-                    .map(|s| s.as_node()),
-            );
-            self.opt_body(&mut out, u.statements().map(|s| s.as_node()));
-        } else if let Some(w) = n.as_while_node() {
-            tagged(
-                &mut out,
-                if w.is_begin_modifier() {
-                    b"while_post "
-                } else {
-                    b"while "
-                },
-            );
-            out.extend(self.sx(&w.predicate()));
-            self.opt_body(&mut out, w.statements().map(|s| s.as_node()));
-        } else if let Some(w) = n.as_until_node() {
-            tagged(
-                &mut out,
-                if w.is_begin_modifier() {
-                    b"until_post "
-                } else {
-                    b"until "
-                },
-            );
-            out.extend(self.sx(&w.predicate()));
-            self.opt_body(&mut out, w.statements().map(|s| s.as_node()));
-        } else if let Some(r) = n.as_rescue_modifier_node() {
-            // `(rescue expr (resbody nil nil rescue) nil)`.
-            tagged(&mut out, b"rescue ");
-            out.extend(self.sx(&r.expression()));
-            out.extend_from_slice(b" (resbody nil nil ");
-            out.extend(self.sx(&r.rescue_expression()));
-            out.extend_from_slice(b") nil");
-        } else if let Some(c) = n.as_case_node() {
-            tagged(&mut out, b"case");
-            self.opt_body(&mut out, c.predicate());
-            for w in &c.conditions() {
-                let w = w.as_when_node()?;
-                out.extend_from_slice(b" (when");
-                for x in &w.conditions() {
-                    out.push(b' ');
-                    out.extend(self.sx(&x));
-                }
-                self.opt_body(&mut out, w.statements().map(|s| s.as_node()));
-                out.push(b')');
-            }
-            self.opt_body(
-                &mut out,
-                c.else_clause()
-                    .and_then(|e| e.statements())
-                    .map(|s| s.as_node()),
-            );
-        } else if let Some(a) = n.as_and_node() {
-            tagged(&mut out, b"and ");
-            out.extend(self.sx(&a.left()));
-            out.push(b' ');
-            out.extend(self.sx(&a.right()));
-        } else if let Some(o) = n.as_or_node() {
-            tagged(&mut out, b"or ");
-            out.extend(self.sx(&o.left()));
-            out.push(b' ');
-            out.extend(self.sx(&o.right()));
-        } else if let Some(y) = n.as_yield_node() {
-            tagged(&mut out, b"yield");
-            for a in parser_args(y.arguments(), None) {
-                out.push(b' ');
-                out.extend(self.sx(&a));
-            }
-        } else if let Some(sp) = n.as_super_node() {
-            tagged(&mut out, b"super");
-            for a in parser_args(sp.arguments(), sp.block()) {
-                out.push(b' ');
-                out.extend(self.sx(&a));
-            }
-            out.push(b')');
-            return Some(match sp.block().and_then(|b| b.as_block_node()) {
-                Some(b) => self.wrap_block(b.parameters(), b.body(), out),
-                None => out,
-            });
-        } else if let Some(sp) = n.as_forwarding_super_node() {
-            out.extend_from_slice(b"(zsuper)");
-            return Some(match sp.block() {
-                Some(b) => self.wrap_block(b.parameters(), b.body(), out),
-                None => out,
-            });
-        } else {
-            // Parser reads `->` as a call of `lambda` (`lambda { }` equals it).
-            let l = n.as_lambda_node()?;
-            return Some(self.wrap_block(
-                l.parameters(),
-                l.body(),
-                b"(send nil 6:lambda)".to_vec(),
-            ));
-        }
-        out.push(b')');
-        Some(out)
+        b.body().map(|_| self.eq.body_sexp(b.body()))
     }
 
     /// Parser's block type and `arguments` of a block.
-    fn params(&self, block: &BlockNode<'_>) -> Params {
-        self.params_of(block.parameters())
-    }
-
-    /// [`Self::params`] for a block's or a lambda's Prism parameters.
-    fn params_of(&self, params: Option<Node<'_>>) -> Params {
-        let mut out = b"(args".to_vec();
-        match params {
-            Some(p) if p.as_numbered_parameters_node().is_some() => {
-                if self.cfg.numblock {
-                    return Params::Num(p.as_numbered_parameters_node().unwrap().maximum());
-                }
-            }
-            Some(p) if p.as_it_parameters_node().is_some() => {
-                if self.cfg.itblock {
-                    return Params::It;
-                }
-            }
-            Some(p) => {
-                if let Some(bp) = p.as_block_parameters_node() {
-                    if let Some(ps) = bp.parameters() {
-                        self.parameters(&ps, &mut out);
-                    }
-                    for l in &bp.locals() {
-                        self.param(&l, &mut out);
-                    }
-                }
-            }
-            None => {}
-        }
-        out.push(b')');
-        Params::Args(out)
-    }
-
-    fn parameters(&self, ps: &ruby_prism::ParametersNode<'_>, out: &mut Vec<u8>) {
-        for n in &ps.requireds() {
-            self.param(&n, out);
-        }
-        for n in &ps.optionals() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.rest() {
-            self.param(&n, out);
-        }
-        for n in &ps.posts() {
-            self.param(&n, out);
-        }
-        for n in &ps.keywords() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.keyword_rest() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.block() {
-            self.param(&n, out);
-        }
-    }
-
-    /// One Parser argument node (none for an implicit rest, `|a,|`).
-    fn param(&self, n: &Node<'_>, out: &mut Vec<u8>) {
-        let name = |out: &mut Vec<u8>, tag: &str, id: Option<ruby_prism::ConstantId<'_>>| {
-            out.extend_from_slice(format!(" ({tag}").as_bytes());
-            if let Some(id) = id {
-                let id = id.as_slice();
-                out.extend_from_slice(format!(" {}:", id.len()).as_bytes());
-                out.extend_from_slice(id);
-            }
-        };
-        if let Some(p) = n.as_required_parameter_node() {
-            name(out, "arg", Some(p.name()));
-        } else if let Some(p) = n.as_optional_parameter_node() {
-            name(out, "optarg", Some(p.name()));
-            out.push(b' ');
-            out.extend(self.sx(&p.value()));
-        } else if let Some(p) = n.as_rest_parameter_node() {
-            name(out, "restarg", p.name());
-        } else if let Some(p) = n.as_required_keyword_parameter_node() {
-            name(out, "kwarg", Some(p.name()));
-        } else if let Some(p) = n.as_optional_keyword_parameter_node() {
-            name(out, "kwoptarg", Some(p.name()));
-            out.push(b' ');
-            out.extend(self.sx(&p.value()));
-        } else if let Some(p) = n.as_keyword_rest_parameter_node() {
-            name(out, "kwrestarg", p.name());
-        } else if n.as_no_keywords_parameter_node().is_some() {
-            name(out, "kwnilarg", None);
-        } else if let Some(p) = n.as_block_parameter_node() {
-            name(out, "blockarg", p.name());
-        } else if let Some(p) = n.as_block_local_variable_node() {
-            name(out, "shadowarg", Some(p.name()));
-        } else if let Some(m) = n.as_multi_target_node() {
-            name(out, "mlhs", None);
-            for x in &m.lefts() {
-                self.param(&x, out);
-            }
-            if let Some(r) = m.rest() {
-                self.param(&r, out);
-            }
-            for x in &m.rights() {
-                self.param(&x, out);
-            }
-        } else if let Some(s) = n.as_splat_node() {
-            // `*a` inside a destructuring parameter.
-            let id = s
-                .expression()
-                .and_then(|e| e.as_required_parameter_node())
-                .map(|r| r.name());
-            name(out, "restarg", id);
-        } else if n.as_implicit_rest_node().is_some() {
-            return;
-        } else {
-            name(out, "?", None);
-            out.extend_from_slice(n.location().as_slice());
-        }
-        out.push(b')');
+    fn params(&self, block: &BlockNode<'_>) -> BlockParams {
+        self.eq.block_params(block.parameters())
     }
 }
 

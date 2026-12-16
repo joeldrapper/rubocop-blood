@@ -20,9 +20,9 @@ pub const COP_NAME: &str = "Style/WhileUntilDo";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&WhileUntilDoCop),
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch dirs (AutoCorrect: false, Severity, Ruby 2.7/3.4, CRLF, multibyte, heredoc and multi-line conditions, `\\`-continued `do`)",
+    notes: "0 diffs (1.92.3): copdiff spec+10 repo dirs (15), difftest repos (12) and rubocop specs (9), -a/-A repos (12) and minicorpus (3), native autocorrect; scratch edge cases (49) at Ruby 2.7, 3.3, 3.4 prism/whitequark, AutoCorrect false/contextual, Severity, Exclude: CRLF, iso-8859-1, multibyte, heredoc and multi-line conditions, `\\`-continued `do`, comments after `do`, modifiers, `begin...end while`, numblock/itblock",
 };
 
 pub struct WhileUntilDoCop;
@@ -40,6 +40,10 @@ impl super::NativeCop for WhileUntilDoCop {
         _config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured))
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 }
 

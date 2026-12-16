@@ -24,9 +24,9 @@ pub const COP_NAME: &str = "Style/RedundantArrayFlatten";
 const MSG: &str = "Remove the redundant `flatten`.";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantArrayFlatten),
-    notes: "zero diffs: spec corpus, real-world corpus (with `--only`) and `-a`/`-A` corrections",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default (12 offenses), rubocop spec suite, Safe/SafeAutoCorrect variants (default unsafe, Safe true, SafeAutoCorrect true/false), edge cases at TargetRubyVersion 2.7 and 3.4 (`&.`/`::`, op-assigns on `join`, blocks/numblock/itblock on `flatten` and `join`, `&blk`/splat/forwarded args, `join(nil)`, heredoc args, directives, CRLF, Latin-1, Shift_JIS, binary)",
 };
 
 pub struct RedundantArrayFlatten;

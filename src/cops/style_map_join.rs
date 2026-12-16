@@ -75,7 +75,7 @@ impl super::NativeCop for MapJoin {
         let v = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: v >= 2.7,
-            itblock: v >= 3.4 && config.parser_engine() == "parser_prism",
+            itblock: config.it_block(),
         }))
     }
 

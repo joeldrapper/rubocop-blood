@@ -19,7 +19,7 @@
 //!   and a correction removing it.
 
 use super::mixins::empty_lines_around_body::{
-    first_line, last_line, Body, Checker, Style, Target, MSG_EXTRA,
+    Body, Checker, MSG_EXTRA, Style, Target, first_line, last_line,
 };
 use crate::offense::{Edit, Offense};
 use crate::source::SourceFile;
@@ -31,7 +31,7 @@ const KIND: &str = "method";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundMethodBody),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`).",
 };
 
