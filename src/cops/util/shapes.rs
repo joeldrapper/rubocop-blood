@@ -4,6 +4,81 @@
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node};
 
+/// Parser's `static_regexp_node`: a regexp literal whose parts are all
+/// `str`. Below Ruby 3.3 (`legacy`) the Parser gem also folds
+/// interpolations (`begin`s, nested ones included) of nothing but `str`s
+/// (`/#{"x"}/`, `/#{}/`, `/#{("x")}/`, `/#{__FILE__}/`).
+pub fn static_regexp(n: &Node<'_>, legacy: bool) -> bool {
+    match n {
+        Node::RegularExpressionNode { .. } => true,
+        Node::InterpolatedRegularExpressionNode { .. } if legacy => n
+            .as_interpolated_regular_expression_node()
+            .expect("regexp")
+            .parts()
+            .iter()
+            .all(|p| p.as_string_node().is_some() || static_part(&p)),
+        _ => false,
+    }
+}
+
+/// A `str`, or a `begin` (interpolation, parentheses) of `str`s only.
+fn static_part(n: &Node<'_>) -> bool {
+    if let Some(s) = n.as_string_node() {
+        let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
+        return parser_str(opening, s.content_loc().as_slice().iter().copied());
+    }
+    // A `<<~` heredoc Prism splits at its line continuations.
+    if let Some(s) = n.as_interpolated_string_node()
+        && let Some(opening) = s.opening_loc()
+        && opening.as_slice().starts_with(b"<<")
+        && s.parts().iter().all(|p| p.as_string_node().is_some())
+    {
+        let parts = s.parts();
+        let content = parts
+            .iter()
+            .flat_map(|p| p.location().as_slice().iter().copied());
+        return parser_str(opening.as_slice(), content);
+    }
+    if n.as_source_file_node().is_some() {
+        return true;
+    }
+    let body = if let Some(e) = n.as_embedded_statements_node() {
+        e.statements().map(|s| s.as_node())
+    } else if let Some(p) = n.as_parentheses_node() {
+        p.body()
+    } else {
+        return false;
+    };
+    match body {
+        None => true,
+        Some(b) => match b.as_statements_node() {
+            Some(s) => s.body().iter().all(|x| static_part(&x)),
+            None => static_part(&b),
+        },
+    }
+}
+
+fn parser_str(opening: &[u8], content: impl Iterator<Item = u8>) -> bool {
+    let heredoc = opening.starts_with(b"<<");
+    let mut bytes = content.peekable();
+    if heredoc && bytes.peek().is_none() {
+        return false;
+    }
+    let interpolating = !(opening.starts_with(b"'")
+        || opening.starts_with(b"%q")
+        || (heredoc && opening.contains(&b'\'')));
+    while let Some(b) = bytes.next() {
+        if b == b'\\' && interpolating {
+            if bytes.next() == Some(b'\r') {
+                bytes.next_if_eq(&b'\n');
+            }
+        } else if b == b'\n' && bytes.peek().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 /// A cop's offense with the defaults the runner expects.
 pub fn offense(
     cop_name: &str,
@@ -190,4 +265,31 @@ pub fn parser_begin_children<'pr>(body: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
             None => vec![b],
         },
     })
+}
+
+#[test]
+fn static_regexp_parts() {
+    for (source, legacy, modern) in [
+        ("/abc/", true, true),
+        ("/#{}/", true, false),
+        ("/#{__FILE__}/", true, false),
+        ("/a\nb#{\"x\"}/", true, false),
+        ("/#{\"x\"}a\nb/", true, false),
+        (r#"/#{("a"; "b")}/"#, true, false),
+        (r#"/#{"a" "b"}/"#, false, false),
+        ("/#{\"a\nb\"}/", false, false),
+        ("/#{\"a\\\nb\"}/", true, false),
+        ("/#{\"a\\\r\nb\"}/", true, false),
+        ("/#{\"a\r\nb\"}/", false, false),
+        ("/#{\"a\\\\\r\nb\"}/", false, false),
+        ("/#{'a\\\r\nb'}/", false, false),
+        ("/#{value}/", false, false),
+    ] {
+        let parse = ruby_prism::parse(source.as_bytes());
+        let root = parse.node();
+        let program = root.as_program_node().unwrap();
+        let regexp = program.statements().body().iter().next().unwrap();
+        assert_eq!(static_regexp(&regexp, true), legacy, "{source}");
+        assert_eq!(static_regexp(&regexp, false), modern, "{source}");
+    }
 }

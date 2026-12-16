@@ -515,84 +515,6 @@ fn op_asgn_target<'pr>(n: &Node<'pr>) -> Option<OpAsgnTarget<'pr>> {
     })
 }
 
-/// Parser's `static_regexp_node`: a regexp literal whose parts are all
-/// `str`. Below Ruby 3.3 (`legacy`) the Parser gem also folds
-/// interpolations (`begin`s, nested ones included) of nothing but `str`s
-/// (`/#{"x"}/`, `/#{}/`, `/#{("x")}/`, `/#{__FILE__}/`).
-fn static_regexp(n: &Node<'_>, legacy: bool, raw: &[u8]) -> bool {
-    match n {
-        Node::RegularExpressionNode { .. } => true,
-        Node::InterpolatedRegularExpressionNode { .. } if legacy => n
-            .as_interpolated_regular_expression_node()
-            .expect("regexp")
-            .parts()
-            .iter()
-            .all(|p| static_part(&p, raw)),
-        _ => false,
-    }
-}
-
-/// A `str`, or a `begin` (interpolation, parentheses) of `str`s only.
-fn static_part(n: &Node<'_>, raw: &[u8]) -> bool {
-    if let Some(s) = n.as_string_node() {
-        let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
-        return parser_str(opening, loc(&s.content_loc()), raw);
-    }
-    // A `<<~` heredoc Prism splits at its line continuations.
-    if let Some(s) = n.as_interpolated_string_node()
-        && let Some(opening) = s.opening_loc()
-        && opening.as_slice().starts_with(b"<<")
-        && s.parts().iter().all(|p| p.as_string_node().is_some())
-    {
-        let parts = s.parts();
-        let content = match (parts.iter().next(), parts.iter().last()) {
-            (Some(f), Some(l)) => (range(&f).0, range(&l).1),
-            _ => return false,
-        };
-        return parser_str(opening.as_slice(), content, raw);
-    }
-    if n.as_source_file_node().is_some() {
-        return true;
-    }
-    let body = if let Some(e) = n.as_embedded_statements_node() {
-        e.statements().map(|s| s.as_node())
-    } else if let Some(p) = n.as_parentheses_node() {
-        p.body()
-    } else {
-        return false;
-    };
-    match body {
-        None => true,
-        Some(b) => match b.as_statements_node() {
-            Some(s) => s.body().iter().all(|x| static_part(&x, raw)),
-            None => static_part(&b, raw),
-        },
-    }
-}
-
-/// Whether a string literal (its opening and content) is a Parser `str`
-/// rather than a `dstr`:
-/// Parser splits a string literal at each line break in its source (but
-/// a line continuation in an interpolating literal, or the last one), and
-/// an empty heredoc is a `dstr` too.
-fn parser_str(opening: &[u8], content: (usize, usize), raw: &[u8]) -> bool {
-    let heredoc = opening.starts_with(b"<<");
-    if heredoc && content.0 == content.1 {
-        return false;
-    }
-    let interpolating = !(opening.starts_with(b"'")
-        || opening.starts_with(b"%q")
-        || (heredoc && opening.contains(&b'\'')));
-    let bytes = &raw[content.0..content.1];
-    !bytes.iter().enumerate().any(|(i, &b)| {
-        if b != b'\n' || i + 1 == bytes.len() {
-            return false;
-        }
-        let backslashes = bytes[..i].iter().rev().take_while(|&&c| c == b'\\').count();
-        !(interpolating && backslashes % 2 == 1)
-    })
-}
-
 /// Prism's default visitors walk some typed children (`StatementsNode`,
 /// `ArgumentsNode`, `ElseNode`, ...) without the enter/leave hooks; these
 /// overrides put them on the ancestor stack too.
@@ -883,7 +805,7 @@ impl<'pr> Walker<'_, 'pr> {
         c.name().as_slice() == b"=~"
             && c.call_operator_loc().is_none()
             && c.receiver()
-                .is_some_and(|r| static_regexp(&r, self.cfg.legacy_static_regexp, self.raw))
+                .is_some_and(|r| super::util::static_regexp(&r, self.cfg.legacy_static_regexp))
     }
 
     /// Parser node `==` (structural).

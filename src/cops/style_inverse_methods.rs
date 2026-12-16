@@ -316,9 +316,9 @@ impl<'pr> Visit<'pr> for HasNext {
 fn is_match_op(call: &CallNode<'_>, static_interpolation: bool) -> bool {
     call.name().as_slice() == b"=~"
         && call.call_operator_loc().is_none()
-        && call.receiver().is_some_and(|r| {
-            super::mixins::method_complexity::static_regexp(&r, !static_interpolation)
-        })
+        && call
+            .receiver()
+            .is_some_and(|r| super::util::static_regexp(&r, static_interpolation))
 }
 
 enum Candidate {

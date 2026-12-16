@@ -71,7 +71,6 @@ impl super::ConfiguredCop for Cfg {
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
                 numblock: true,
             },
-            legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
             offenses: vec![],
         };
         c.visit(&file.parse.node());
@@ -81,8 +80,6 @@ impl super::ConfiguredCop for Cfg {
 
 struct Checker<'a> {
     eq: ParserEq<'a>,
-    /// Parser below version 33: `static_regexp_node` takes interpolations.
-    legacy_static_regexp: bool,
     offenses: Vec<Offense>,
 }
 
@@ -100,24 +97,6 @@ impl Checker<'_> {
             .push(offense(COP_NAME, Severity::Warning, msg, begin, end, None));
     }
 
-    /// Parser's `static_regexp_node`: `=~` on it is `match_with_lvasgn`.
-    fn static_regexp(&self, node: &Node<'_>) -> bool {
-        if node.as_regular_expression_node().is_some() {
-            return true;
-        }
-        let Some(re) = node.as_interpolated_regular_expression_node() else {
-            return false;
-        };
-        self.legacy_static_regexp
-            && re.parts().iter().all(|p| {
-                p.as_string_node().is_some()
-                    || p.as_embedded_statements_node().is_some_and(|e| {
-                        e.statements()
-                            .is_none_or(|s| s.body().iter().all(|b| b.as_string_node().is_some()))
-                    })
-            })
-    }
-
     fn check_send(&mut self, call: &CallNode<'_>) {
         let name = call.name().as_slice();
         if call.is_safe_navigation() || !OPERATORS.contains(&name) {
@@ -125,7 +104,10 @@ impl Checker<'_> {
         }
         let Some(recv) = call.receiver() else { return };
         // Only the infix form is `match_with_lvasgn`; `/a/.=~(/a/)` stays a send.
-        if name == b"=~" && call.call_operator_loc().is_none() && self.static_regexp(&recv) {
+        if name == b"=~"
+            && call.call_operator_loc().is_none()
+            && super::util::static_regexp(&recv, self.eq.legacy_static_regexp)
+        {
             return;
         }
         let Some(first) = parser_args(call.arguments(), call.block())
