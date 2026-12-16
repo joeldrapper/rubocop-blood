@@ -74,7 +74,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             src: &file.source.raw,
-            source: &file.source,
+            source: file.source,
             cfg: self,
             stack: vec![],
             offenses: vec![],

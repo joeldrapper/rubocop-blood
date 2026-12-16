@@ -73,6 +73,7 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// The offenses for a parsed file whose source is `src`.
+#[cfg(test)]
 pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,

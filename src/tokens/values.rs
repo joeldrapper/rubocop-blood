@@ -103,12 +103,12 @@ pub fn unescape_string(s: &[u8], quote: &[u8]) -> Vec<u8> {
         let mut i = 0;
         while i < s.len() {
             if s[i] == b'\\' {
-                if let Some(&n) = s.get(i + 1) {
-                    if n == b'\\' || Some(n) == d || Some(n) == sym {
-                        out.push(n);
-                        i += 2;
-                        continue;
-                    }
+                if let Some(&n) = s.get(i + 1)
+                    && (n == b'\\' || Some(n) == d || Some(n) == sym)
+                {
+                    out.push(n);
+                    i += 2;
+                    continue;
                 }
                 // A multi-byte delimiter (`%q«...«`) can be escaped too.
                 if d.is_none() && !delimiter.is_empty() && s[i + 1..].starts_with(delimiter) {
@@ -232,17 +232,17 @@ fn escape_read(out: &mut Vec<u8>, sc: &mut Scanner<'_>, control: bool, meta: boo
         }
         if r.get(1) == Some(&b'{') {
             // /u{.*?}/: up to the first `}` on the line.
-            if let Some(close) = r[2..].iter().position(|&b| b == b'}' || b == b'\n') {
-                if r[2 + close] == b'}' {
-                    for word in r[2..2 + close]
-                        .split(|b| is_space(*b))
-                        .filter(|w| !w.is_empty())
-                    {
-                        push_codepoint(out, ruby_hex(word));
-                    }
-                    sc.pos += 3 + close;
-                    return;
+            if let Some(close) = r[2..].iter().position(|&b| b == b'}' || b == b'\n')
+                && r[2 + close] == b'}'
+            {
+                for word in r[2..2 + close]
+                    .split(|b| is_space(*b))
+                    .filter(|w| !w.is_empty())
+                {
+                    push_codepoint(out, ruby_hex(word));
                 }
+                sc.pos += 3 + close;
+                return;
             }
         }
     }
@@ -411,11 +411,11 @@ pub fn trim_heredoc_whitespace(s: &[u8], common: u64) -> &[u8] {
 fn ruby_integer(value: &[u8]) -> Option<(bool, Vec<u8>, u32)> {
     let mut s = value;
     let mut neg = false;
-    if let Some(&c) = s.first() {
-        if c == b'-' || c == b'+' {
-            neg = c == b'-';
-            s = &s[1..];
-        }
+    if let Some(&c) = s.first()
+        && (c == b'-' || c == b'+')
+    {
+        neg = c == b'-';
+        s = &s[1..];
     }
     let (base, digits) = if s.len() > 1 && s[0] == b'0' {
         match s[1] {

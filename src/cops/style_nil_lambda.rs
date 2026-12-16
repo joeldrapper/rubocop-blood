@@ -127,13 +127,12 @@ fn nil_return(body: Option<Node<'_>>) -> Option<(NilReturn, Location<'_>)> {
             return None;
         }
         NilReturn::Jump
-    } else if let Some(b) = stmt.as_break_node() {
+    } else {
+        let b = stmt.as_break_node()?;
         if !lone_nil(b.arguments()) {
             return None;
         }
         NilReturn::Jump
-    } else {
-        return None;
     };
     Some((kind, stmt.location()))
 }
@@ -267,7 +266,7 @@ fn own_lines(source: &SourceFile, begin: usize, end: usize) -> bool {
         .iter()
         .rposition(|b| !is_strip(b))
         .map_or(first, |i| i + 1);
-    &line[first..last.max(first)] == &src[begin..end]
+    line[first..last.max(first)] == src[begin..end]
 }
 
 impl<'pr> Visit<'pr> for Finder<'_> {

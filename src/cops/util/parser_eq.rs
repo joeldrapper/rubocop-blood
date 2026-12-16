@@ -1227,12 +1227,11 @@ impl ParserEq<'_> {
             let block = n.block().map(|b| b.as_node());
             let t = index(n.is_safe_navigation(), n.receiver(), n.arguments(), block);
             (or, t, None, n.value())
-        } else if let Some(n) = node.as_index_and_write_node() {
+        } else {
+            let n = node.as_index_and_write_node()?;
             let block = n.block().map(|b| b.as_node());
             let t = index(n.is_safe_navigation(), n.receiver(), n.arguments(), block);
             (and, t, None, n.value())
-        } else {
-            return None;
         })
     }
 

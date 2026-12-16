@@ -248,15 +248,15 @@ impl ConfigPlan {
                     }
                 }
             }
-        } else if let Some(x) = expect {
-            if let Some(n) = enabled.iter().find(|n| expects(x, n)) {
-                let why = if sel.bridge_only {
-                    "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge"
-                } else {
-                    "--disable-uncorrectable runs every cop in the bridge"
-                };
-                expected_native_failed(n, why, &config);
-            }
+        } else if let Some(x) = expect
+            && let Some(n) = enabled.iter().find(|n| expects(x, n))
+        {
+            let why = if sel.bridge_only {
+                "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge"
+            } else {
+                "--disable-uncorrectable runs every cop in the bridge"
+            };
+            expected_native_failed(n, why, &config);
         }
         ConfigPlan {
             prism_version: prism,

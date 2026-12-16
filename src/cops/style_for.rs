@@ -1032,7 +1032,7 @@ mod tests {
             "for x in a do\n  foo(_1) { }\nend\n",
             "for x in a do\n  it(1)\nend\n",
         ] {
-            assert_eq!(ranges(src, e, 3.4)[0].1, true, "{src:?}");
+            assert!(ranges(src, e, 3.4)[0].1, "{src:?}");
         }
     }
 

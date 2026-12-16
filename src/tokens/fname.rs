@@ -8,10 +8,10 @@ struct Names(Vec<usize>);
 
 impl Names {
     fn symbol(&mut self, n: &Node<'_>) {
-        if let Some(sym) = n.as_symbol_node() {
-            if sym.opening_loc().is_none() {
-                self.0.push(sym.content_loc().start() as usize);
-            }
+        if let Some(sym) = n.as_symbol_node()
+            && sym.opening_loc().is_none()
+        {
+            self.0.push(sym.content_loc().start() as usize);
         }
     }
 }

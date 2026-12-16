@@ -357,7 +357,7 @@ impl<'pr> Checker<'_, '_> {
 
     fn enabled_lines(&self, n: &Node<'_>) -> bool {
         let (b, e) = range(n);
-        self.file.offense_enabled(COP_NAME, b, e)
+        self.file.enabled_lines(COP_NAME, b, e)
     }
 
     /// `combined_with_right_sibling?(node)`.

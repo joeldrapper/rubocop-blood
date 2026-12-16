@@ -189,7 +189,7 @@ impl Walker<'_, '_> {
                 ),
                 None => {
                     // `corrector.remove(send.loc.dot)` with no dot raises.
-                    if self.file.offense_enabled(COP_NAME, begin, end) {
+                    if self.file.enabled_lines(COP_NAME, begin, end) {
                         let start = call.location().start() as usize;
                         let (line, column) = self.file.source.line_index().line_col(start);
                         self.file.cop_error(super::CopError {

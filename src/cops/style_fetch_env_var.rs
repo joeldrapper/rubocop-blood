@@ -264,7 +264,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         {
             return self
                 .transcoded_value(&n)
-                .is_some_and(|value| self.cfg.allowed.iter().any(|a| *a == value));
+                .is_some_and(|value| self.cfg.allowed.contains(&value));
         }
         let Some(rest) = s.strip_prefix(b"(str ") else {
             return false;
