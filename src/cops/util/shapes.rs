@@ -69,7 +69,9 @@ fn parser_str(opening: &[u8], content: impl Iterator<Item = u8>) -> bool {
         || (heredoc && opening.contains(&b'\'')));
     while let Some(b) = bytes.next() {
         if b == b'\\' && interpolating {
-            bytes.next();
+            if bytes.next() == Some(b'\r') {
+                bytes.next_if_eq(&b'\n');
+            }
         } else if b == b'\n' && bytes.peek().is_some() {
             return false;
         }
@@ -277,6 +279,10 @@ fn static_regexp_parts() {
         (r#"/#{"a" "b"}/"#, false, false),
         ("/#{\"a\nb\"}/", false, false),
         ("/#{\"a\\\nb\"}/", true, false),
+        ("/#{\"a\\\r\nb\"}/", true, false),
+        ("/#{\"a\r\nb\"}/", false, false),
+        ("/#{\"a\\\\\r\nb\"}/", false, false),
+        ("/#{'a\\\r\nb'}/", false, false),
         ("/#{value}/", false, false),
     ] {
         let parse = ruby_prism::parse(source.as_bytes());
