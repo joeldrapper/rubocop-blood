@@ -1563,8 +1563,22 @@ impl ParserEq<'_> {
                 _ => Lit::Interp,
             },
         };
+        let content = n.content_loc().as_slice();
+        // A `%w`/`%W` element has no opening, so its escapes can't be told
+        // apart from a `"..."`'s: in a transcoded file it keeps comparing
+        // its source text.
+        if opening.is_none()
+            && self.transcoded
+            && !n.unescaped().is_ascii()
+            && content.contains(&b'\\')
+        {
+            out.extend_from_slice(b"(str?raw");
+            bytes(out, content);
+            out.push(b')');
+            return;
+        }
         let mut parts = vec![];
-        let count = self.str_parts(n.content_loc().as_slice(), n.unescaped(), kind, &mut parts);
+        let count = self.str_parts(content, n.unescaped(), kind, &mut parts);
         if count == 1 {
             out.extend_from_slice(&parts[1..]);
         } else {
@@ -2702,6 +2716,8 @@ mod tests {
         // Source bytes that happen to spell the re-encoded value.
         assert!(!equal(b"\"\xe9\\n\"", b"\"\xc3\xa9\n\""));
         assert!(equal(b"\"\xe9\n\"", b"\"\xe9\n\""));
+        assert!(!equal(b"%w(\xe9\\n)", b"[\"\xe9\\n\"]"));
+        assert!(equal(b"%w(\xe9\\n)", b"%w(\xe9\\n)"));
     }
 
     #[test]
