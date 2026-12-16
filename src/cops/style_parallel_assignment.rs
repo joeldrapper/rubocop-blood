@@ -161,6 +161,7 @@ impl super::ConfiguredCop for Config {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             },
             parents: HashMap::new(),
             ignored: vec![],

@@ -88,6 +88,7 @@ impl super::ConfiguredCop for Configured {
                 it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: true,
             },
             comment_lines,
             out: vec![],

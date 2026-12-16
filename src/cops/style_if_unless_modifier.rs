@@ -14,6 +14,14 @@
 //!   parentheses, `#{}` (which are the `begin` themselves) and a plain
 //!   `begin ... end` (`kwbegin` holds the statements). See [`Walker::parent`].
 //! * A `case`/`in` guard is an `IfNode` in Prism but an `if_guard` in Parser.
+//! * Infix `=~` on a static regexp literal is a `match_with_lvasgn`, not a
+//!   `send` (named captures or not; below Ruby 3.3 the Parser gem also
+//!   folds `/#{"x"}/`, `/#{}/`, ...): a named capture as the condition,
+//!   never a collection, nor `defined?`'s `send`.
+//! * `a.b += 1`/`a[i] ||= 1` hold a Parser `send` target (`Sub::Target`),
+//!   the parent of their receiver and index arguments, as `a.b, c = ...`'s
+//!   `CallTargetNode`/`IndexTargetNode` are; a `rescue`'s exceptions are
+//!   an `array` (`Sub::Exceptions`).
 //! * Line lengths are in characters (bytes for a binary source, whose
 //!   lines are byte strings), tabs widened as `LineLengthHelp` does;
 //!   `Layout/LineLength`'s exemptions (directives disabling it, allowed
@@ -55,19 +63,20 @@ const MSG_USE_NORMAL: &str = "Modifier form of `%s` makes the line too long.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&IfUnlessModifier),
-    notes: "zero diffs: spec corpus (all 19 config groups) and real-world corpus. Verified: \
-            0 diffs on copdiff (spec + 5 repos src/default), difftest specs, repos and -a/-A; \
-            edge fixtures (CRLF, binary/Latin-1/Shift_JIS, multibyte, tabs, heredocs, \
-            comments, directives, URIs, csend/numblock/itblock, odd parents) under Ruby 2.7, \
-            3.3 and 3.4 with every Layout/LineLength option (Max, disabled/pending, AllowURI, \
-            URISchemes, AllowCopDirectives, AllowedPatterns), IndentationStyle/Width and \
-            SpaceInsideParens styles. Fixed in verification: binary sources measured in bytes, \
-            each high byte a distinct stand-in (U+40000 + byte, unassigned) in no character \
-            class, as in Ruby's binary match. AllowedPatterns run natively only when plainly \
-            ASCII; one with a non-ASCII character, \\p, \\u, \\o, \\x or octal escape of 0x80+, \
-            \\M-, \\C-, \\c or \\N, a /n regexp, or one the shared regex compiler rejects \
-            bridges (upstream's encoding behaviour, CompatibilityError included, is not \
-            emulated).",
+    notes: "Re-verified 2026-12-06 after fixing Parser/Prism node-type mismatches: \
+            `/re/ =~ x` on a static regexp is a match_with_lvasgn (named capture as the \
+            condition, not a send parent or defined? argument; legacy /#{\"x\"}/ folding \
+            under parser_whitequark < 3.3), op-asgn/masgn/for/rescue call and index \
+            targets are send parents, rescue exceptions an array, left_siblings for \
+            defined? (x ||= / for / rescue => / case / when / ensure / return args), \
+            structural `sibling != node`. 0 diffs: hand-written edge files (offenses, -a, \
+            -A; default 2.7 Parser path and TargetRubyVersion 3.4 Prism path, each also \
+            with Layout/LineLength Max 20), spec corpus and full corpus offenses and \
+            -a/-A. Earlier verification (PR 403): CRLF, binary/Latin-1/Shift_JIS, \
+            multibyte, tabs, heredocs, comments, directives, URIs, csend/numblock/\
+            itblock and every Layout/LineLength option. AllowedPatterns run natively \
+            only when plainly ASCII; others bridge (upstream's encoding behaviour, \
+            CompatibilityError included, is not emulated).",
 };
 
 pub struct IfUnlessModifier;
@@ -85,6 +94,14 @@ pub struct Settings {
     pub uri: Option<onig::Regex>,
     /// `space_inside_parens?`.
     pub space_inside_parens: bool,
+    /// The Parser gem (`parser_whitequark`), for Parser node equality.
+    pub whitequark: bool,
+    /// The Parser gem below Ruby 3.3 also takes a regexp interpolating
+    /// only string literals (`/#{"x"}/`) as static, so `=~` on it is a
+    /// `match_with_lvasgn` ([`super::util::ParserEq::legacy_static_regexp`]).
+    pub legacy_static_regexp: bool,
+    /// `itblock`s and `it` as an `lvar` (`config.it_block()`).
+    pub it_blocks: bool,
 }
 
 impl super::NativeCop for IfUnlessModifier {
@@ -203,6 +220,7 @@ impl super::NativeCop for IfUnlessModifier {
         let sip = config.for_cop_owned("Layout/SpaceInsideParens");
         let space_inside_parens =
             sip.enabled().truthy() && matches!(sip.str("EnforcedStyle"), Some("space" | "compact"));
+        let whitequark = config.parser_engine() == "parser_whitequark";
         Ok(Box::new(Settings {
             max,
             tab_width,
@@ -210,6 +228,9 @@ impl super::NativeCop for IfUnlessModifier {
             allow_cop_directives,
             uri,
             space_inside_parens,
+            whitequark,
+            legacy_static_regexp: whitequark && config.target_ruby_version() < 3.3,
+            it_blocks: config.it_block(),
         }))
     }
 
@@ -435,6 +456,141 @@ fn has_literal_block(n: &Node<'_>) -> bool {
     block.is_some_and(|b| b.as_block_node().is_some())
 }
 
+/// The Parser `send` target of an `op_asgn`/`or_asgn`/`and_asgn` on a
+/// call or index (`a.b += 1`, `a[i] ||= 1`).
+struct OpAsgnTarget<'pr> {
+    receiver: Option<Node<'pr>>,
+    /// Index arguments and a block argument.
+    arguments: Vec<Node<'pr>>,
+    /// The end of the target (`a.b`, `a[i]`).
+    end: usize,
+    /// The assigned value (the `op_asgn`'s own child).
+    value: Node<'pr>,
+}
+
+fn op_asgn_target<'pr>(n: &Node<'pr>) -> Option<OpAsgnTarget<'pr>> {
+    macro_rules! call {
+        ($c:expr) => {{
+            let c = $c;
+            let end = c
+                .message_loc()
+                .or(c.call_operator_loc())
+                .map_or(range(&c.receiver().unwrap_or(c.value())).1, |l| {
+                    l.end() as usize
+                });
+            OpAsgnTarget {
+                receiver: c.receiver(),
+                arguments: vec![],
+                end,
+                value: c.value(),
+            }
+        }};
+    }
+    macro_rules! index {
+        ($c:expr) => {{
+            let c = $c;
+            let mut arguments: Vec<Node<'pr>> = c
+                .arguments()
+                .map(|a| a.arguments().iter().collect())
+                .unwrap_or_default();
+            arguments.extend(c.block().map(|b| b.as_node()));
+            OpAsgnTarget {
+                receiver: c.receiver(),
+                arguments,
+                end: c.closing_loc().end() as usize,
+                value: c.value(),
+            }
+        }};
+    }
+    Some(match n {
+        Node::CallOperatorWriteNode { .. } => call!(n.as_call_operator_write_node()?),
+        Node::CallOrWriteNode { .. } => call!(n.as_call_or_write_node()?),
+        Node::CallAndWriteNode { .. } => call!(n.as_call_and_write_node()?),
+        Node::IndexOperatorWriteNode { .. } => index!(n.as_index_operator_write_node()?),
+        Node::IndexOrWriteNode { .. } => index!(n.as_index_or_write_node()?),
+        Node::IndexAndWriteNode { .. } => index!(n.as_index_and_write_node()?),
+        _ => return None,
+    })
+}
+
+/// Parser's `static_regexp_node`: a regexp literal whose parts are all
+/// `str`. Below Ruby 3.3 (`legacy`) the Parser gem also folds
+/// interpolations (`begin`s, nested ones included) of nothing but `str`s
+/// (`/#{"x"}/`, `/#{}/`, `/#{("x")}/`, `/#{__FILE__}/`).
+fn static_regexp(n: &Node<'_>, legacy: bool, raw: &[u8]) -> bool {
+    match n {
+        Node::RegularExpressionNode { .. } => true,
+        Node::InterpolatedRegularExpressionNode { .. } if legacy => n
+            .as_interpolated_regular_expression_node()
+            .expect("regexp")
+            .parts()
+            .iter()
+            .all(|p| static_part(&p, raw)),
+        _ => false,
+    }
+}
+
+/// A `str`, or a `begin` (interpolation, parentheses) of `str`s only.
+fn static_part(n: &Node<'_>, raw: &[u8]) -> bool {
+    if let Some(s) = n.as_string_node() {
+        let opening = s.opening_loc().map(|l| l.as_slice()).unwrap_or(b"");
+        return parser_str(opening, loc(&s.content_loc()), raw);
+    }
+    // A `<<~` heredoc Prism splits at its line continuations.
+    if let Some(s) = n.as_interpolated_string_node()
+        && let Some(opening) = s.opening_loc()
+        && opening.as_slice().starts_with(b"<<")
+        && s.parts().iter().all(|p| p.as_string_node().is_some())
+    {
+        let parts = s.parts();
+        let content = match (parts.iter().next(), parts.iter().last()) {
+            (Some(f), Some(l)) => (range(&f).0, range(&l).1),
+            _ => return false,
+        };
+        return parser_str(opening.as_slice(), content, raw);
+    }
+    if n.as_source_file_node().is_some() {
+        return true;
+    }
+    let body = if let Some(e) = n.as_embedded_statements_node() {
+        e.statements().map(|s| s.as_node())
+    } else if let Some(p) = n.as_parentheses_node() {
+        p.body()
+    } else {
+        return false;
+    };
+    match body {
+        None => true,
+        Some(b) => match b.as_statements_node() {
+            Some(s) => s.body().iter().all(|x| static_part(&x, raw)),
+            None => static_part(&b, raw),
+        },
+    }
+}
+
+/// Whether a string literal (its opening and content) is a Parser `str`
+/// rather than a `dstr`:
+/// Parser splits a string literal at each line break in its source (but
+/// a line continuation in an interpolating literal, or the last one), and
+/// an empty heredoc is a `dstr` too.
+fn parser_str(opening: &[u8], content: (usize, usize), raw: &[u8]) -> bool {
+    let heredoc = opening.starts_with(b"<<");
+    if heredoc && content.0 == content.1 {
+        return false;
+    }
+    let interpolating = !(opening.starts_with(b"'")
+        || opening.starts_with(b"%q")
+        || (heredoc && opening.contains(&b'\'')));
+    let bytes = &raw[content.0..content.1];
+    !bytes.iter().enumerate().any(|(i, &b)| {
+        if b != b'\n' || i + 1 == bytes.len() {
+            return false;
+        }
+        let backslashes = bytes[..i].iter().rev().take_while(|&&c| c == b'\\').count();
+        !(interpolating && backslashes % 2 == 1)
+    })
+}
+
 /// Prism's default visitors walk some typed children (`StatementsNode`,
 /// `ArgumentsNode`, `ElseNode`, ...) without the enter/leave hooks; these
 /// overrides put them on the ancestor stack too.
@@ -570,6 +726,14 @@ enum Sub {
     Send,
     /// A call/`super` with a literal block, as the Parser `block`.
     Block,
+    /// `a.b += 1`, `a[i] ||= 1` (`Call`/`Index` `*WriteNode`s): the
+    /// Parser `send` (`a.b`, `a[i]`) that is the `op_asgn`'s target. A
+    /// receiver, index or block argument of the node is its child; the
+    /// value is the `op_asgn`'s.
+    Target,
+    /// A `RescueNode`'s exceptions as the Parser `array` that is the
+    /// `resbody`'s first child.
+    Exceptions,
 }
 
 /// A Parser node: a stack index and how to read it.
@@ -708,6 +872,49 @@ impl<'pr> Walker<'_, 'pr> {
         index * (self.cfg.tab_width - 1)
     }
 
+    // -- Parser nodes --------------------------------------------------------
+
+    /// Whether a call is Parser's `match_with_lvasgn` rather than a `send`:
+    /// infix `=~` on a static regexp literal (`match_op`), named captures
+    /// or not.
+    fn match_op(&self, c: &ruby_prism::CallNode<'_>) -> bool {
+        c.name().as_slice() == b"=~"
+            && c.call_operator_loc().is_none()
+            && c.receiver()
+                .is_some_and(|r| static_regexp(&r, self.cfg.legacy_static_regexp, self.raw))
+    }
+
+    /// Parser node `==` (structural).
+    fn parser_equal(&self, a: &Node<'_>, b: &Node<'_>) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let enc = self.src.encoding();
+        super::util::ParserEq {
+            src: self.raw,
+            file_path: Some(self.src.path.as_os_str().as_bytes()),
+            fold_signed_numeric: self.cfg.whitequark,
+            legacy_static_regexp: self.cfg.legacy_static_regexp,
+            it_blocks: self.cfg.it_blocks,
+            stale_heredoc_hash: false,
+            transcoded: !enc.is_binary() && enc.name != "UTF-8",
+        }
+        .equal(a, b)
+    }
+
+    /// The receiver of a Parser `send` ([`Kind::Call`]).
+    fn call_receiver(&self, r: PRef) -> Option<Node<'pr>> {
+        let n = &self.stack[r.i];
+        if r.sub == Sub::Target {
+            return op_asgn_target(n)?.receiver;
+        }
+        if let Some(c) = n.as_call_node() {
+            c.receiver()
+        } else if let Some(c) = n.as_call_target_node() {
+            Some(c.receiver())
+        } else {
+            n.as_index_target_node().map(|c| c.receiver())
+        }
+    }
+
     // -- Parser parents ----------------------------------------------------
 
     /// Whether the `StatementsNode` at `j` is a Parser `begin`.
@@ -732,15 +939,26 @@ impl<'pr> Walker<'_, 'pr> {
 
     /// The Parser parent of `r`.
     fn parent(&self, r: PRef) -> Option<PRef> {
-        if r.sub == Sub::Send {
-            return Some(PRef {
-                i: r.i,
-                sub: Sub::Block,
-            });
+        match r.sub {
+            Sub::Send => {
+                return Some(PRef {
+                    i: r.i,
+                    sub: Sub::Block,
+                });
+            }
+            Sub::Target | Sub::Exceptions => {
+                return Some(PRef {
+                    i: r.i,
+                    sub: Sub::Plain,
+                });
+            }
+            Sub::Plain | Sub::Block => {}
         }
         let mut j = r.i.checked_sub(1)?;
         loop {
             let p = &self.stack[j];
+            // The child of `p` on the way down.
+            let below = range(&self.stack[j + 1]);
             match p {
                 Node::StatementsNode { .. } => {
                     if self.begin_statements(j) {
@@ -750,7 +968,11 @@ impl<'pr> Walker<'_, 'pr> {
                         });
                     }
                 }
-                Node::ArgumentsNode { .. } | Node::ElseNode { .. } | Node::ProgramNode { .. } => {}
+                // A `MatchWriteNode`'s call is the `match_with_lvasgn`.
+                Node::ArgumentsNode { .. }
+                | Node::ElseNode { .. }
+                | Node::ProgramNode { .. }
+                | Node::MatchWriteNode { .. } => {}
                 Node::BlockNode { .. } => {
                     // The owner call (or `super`) is the Parser block.
                     return j.checked_sub(1).map(|i| PRef { i, sub: Sub::Block });
@@ -759,6 +981,29 @@ impl<'pr> Walker<'_, 'pr> {
                     return Some(PRef {
                         i: j,
                         sub: Sub::Send,
+                    });
+                }
+                _ if op_asgn_target(p).is_some() => {
+                    let value = op_asgn_target(p).expect("target").value;
+                    return Some(PRef {
+                        i: j,
+                        sub: if range(&value) == below {
+                            Sub::Plain
+                        } else {
+                            Sub::Target
+                        },
+                    });
+                }
+                Node::RescueNode { .. }
+                    if p.as_rescue_node()
+                        .expect("rescue")
+                        .exceptions()
+                        .iter()
+                        .any(|e| range(&e) == below) =>
+                {
+                    return Some(PRef {
+                        i: j,
+                        sub: Sub::Exceptions,
                     });
                 }
                 _ => {
@@ -776,6 +1021,8 @@ impl<'pr> Walker<'_, 'pr> {
         let n = &self.stack[r.i];
         match r.sub {
             Sub::Block => return Kind::Block,
+            Sub::Target => return Kind::Call,
+            Sub::Exceptions => return Kind::Array,
             Sub::Send => {
                 return if matches!(n, Node::CallNode { .. }) {
                     Kind::Call
@@ -821,7 +1068,12 @@ impl<'pr> Walker<'_, 'pr> {
             Node::DefNode { .. } => Kind::Def {
                 endless: n.as_def_node().expect("def").equal_loc().is_some(),
             },
-            Node::CallNode { .. } => Kind::Call,
+            // `/re/ =~ x` is a `match_with_lvasgn`, not a `send`.
+            Node::CallNode { .. } if self.match_op(&n.as_call_node().expect("call")) => Kind::Other,
+            // `a.b, c = ...`, `rescue => a[i]`: Parser `send`s.
+            Node::CallNode { .. } | Node::CallTargetNode { .. } | Node::IndexTargetNode { .. } => {
+                Kind::Call
+            }
             Node::LambdaNode { .. } => Kind::Block,
             Node::ArrayNode { .. } => Kind::Array,
             Node::AssocNode { .. } => Kind::Pair,
@@ -841,6 +1093,14 @@ impl<'pr> Walker<'_, 'pr> {
         let n = &self.stack[r.i];
         match (r.sub, n.as_call_node()) {
             (Sub::Send, Some(c)) => super::util::send_range(&c),
+            (Sub::Target, _) => (range(n).0, op_asgn_target(n).expect("target").end),
+            (Sub::Exceptions, _) => {
+                let e = n.as_rescue_node().expect("rescue").exceptions();
+                match (e.iter().next(), e.iter().last()) {
+                    (Some(f), Some(l)) => (range(&f).0, range(&l).1),
+                    _ => range(n),
+                }
+            }
             _ => range(n),
         }
     }
@@ -907,7 +1167,10 @@ impl<'pr> Walker<'_, 'pr> {
                 out.push(a.left());
                 out.push(a.right());
             }
-            Kind::Array => out.extend(n.as_array_node().expect("array").elements().iter()),
+            Kind::Array => match n.as_rescue_node() {
+                Some(r) => out.extend(r.exceptions().iter()),
+                None => out.extend(n.as_array_node().expect("array").elements().iter()),
+            },
             Kind::Hash => {
                 if let Some(h) = n.as_hash_node() {
                     out.extend(h.elements().iter());
@@ -915,8 +1178,21 @@ impl<'pr> Walker<'_, 'pr> {
                     out.extend(h.elements().iter());
                 }
             }
+            Kind::Call if r.sub == Sub::Target => {
+                let t = op_asgn_target(n).expect("target");
+                out.extend(t.receiver);
+                out.extend(t.arguments);
+            }
             Kind::Call => {
-                if let Some(c) = n.as_call_node() {
+                if let Some(c) = n.as_call_target_node() {
+                    out.push(c.receiver());
+                } else if let Some(c) = n.as_index_target_node() {
+                    out.push(c.receiver());
+                    if let Some(a) = c.arguments() {
+                        out.extend(a.arguments().iter());
+                    }
+                    out.extend(c.block().map(|b| b.as_node()));
+                } else if let Some(c) = n.as_call_node() {
                     out.extend(c.receiver());
                     if let Some(a) = c.arguments() {
                         out.extend(a.arguments().iter());
@@ -942,6 +1218,71 @@ impl<'pr> Walker<'_, 'pr> {
                         && b.as_block_argument_node().is_some()
                     {
                         out.push(b);
+                    }
+                }
+            }
+            // The rest only matter for `left_siblings`; any child list
+            // in the Parser order will do.
+            Kind::Pair => {
+                let p = n.as_assoc_node().expect("pair");
+                out.push(p.key());
+                out.push(p.value());
+            }
+            Kind::Other => {
+                if let Some(c) = n.as_case_node() {
+                    out.extend(c.predicate());
+                    out.extend(c.conditions().iter());
+                    out.extend(branch_node(c.else_clause().and_then(|e| e.statements())));
+                } else if let Some(c) = n.as_case_match_node() {
+                    out.extend(c.predicate());
+                    out.extend(c.conditions().iter());
+                    out.extend(branch_node(c.else_clause().and_then(|e| e.statements())));
+                } else if let Some(w) = n.as_when_node() {
+                    out.extend(w.conditions().iter());
+                    out.extend(branch_node(w.statements()));
+                } else if let Some(r) = n.as_rescue_node() {
+                    // `(resbody (array ...) (lvasgn :e) body)`.
+                    out.extend(r.reference());
+                    out.extend(branch_node(r.statements()));
+                } else if let Some(f) = n.as_for_node() {
+                    out.push(f.index());
+                    out.push(f.collection());
+                    out.extend(branch_node(f.statements()));
+                } else if let Some(b) = n.as_begin_node() {
+                    // `(rescue body resbody... else)`, or `(ensure body
+                    // ...)` whose ensure part is the `EnsureNode`'s.
+                    out.extend(branch_node(b.statements()));
+                    let mut rescue = b.rescue_clause();
+                    while let Some(r) = rescue {
+                        out.push(r.as_node());
+                        rescue = r.subsequent();
+                    }
+                    out.extend(branch_node(b.else_clause().and_then(|e| e.statements())));
+                } else if let Some(e) = n.as_ensure_node() {
+                    // `(ensure body-or-rescue ensure_body)`.
+                    let begin =
+                        r.i.checked_sub(1)
+                            .and_then(|p| self.stack[p].as_begin_node());
+                    if let Some(b) = begin {
+                        if b.rescue_clause().is_some() {
+                            out.push(b.as_node());
+                        } else {
+                            out.extend(branch_node(b.statements()));
+                        }
+                    }
+                    out.extend(branch_node(e.statements()));
+                } else {
+                    let args = if let Some(x) = n.as_return_node() {
+                        x.arguments()
+                    } else if let Some(x) = n.as_next_node() {
+                        x.arguments()
+                    } else if let Some(x) = n.as_break_node() {
+                        x.arguments()
+                    } else {
+                        None
+                    };
+                    if let Some(a) = args {
+                        out.extend(a.arguments().iter());
                     }
                 }
             }
@@ -1035,9 +1376,15 @@ impl<'pr> Walker<'_, 'pr> {
                 let v = d.value();
                 if let Some(l) = v.as_local_variable_read_node() {
                     args.push(Some(l.name().as_slice().to_vec()));
+                } else if v.as_it_local_variable_read_node().is_some() {
+                    // An `lvar` in Prism's translation for 3.4 (an
+                    // `itblock`'s), and a `send` (`it` called) otherwise:
+                    // either way no `lvasgn` sibling can be named `it`.
+                    args.push(None);
                 } else if let Some(c) = v.as_call_node()
                     && !c.is_safe_navigation()
                     && !c.block().is_some_and(|b| b.as_block_node().is_some())
+                    && !self.match_op(&c)
                 {
                     // A `send`: `node_parts[0]` is its receiver, never a name.
                     args.push(None);
@@ -1047,28 +1394,49 @@ impl<'pr> Walker<'_, 'pr> {
         if args.is_empty() {
             return false;
         }
-        // `if_node.left_siblings`.
+        let left = self.left_lvasgn_names(k);
+        args.iter().any(|arg| match arg {
+            None => true,
+            Some(name) => !left.iter().any(|l| l == name),
+        })
+    }
+
+    /// The names of the `lvasgn`s among `if_node.left_siblings`.
+    fn left_lvasgn_names(&self, k: usize) -> Vec<Vec<u8>> {
         let me = PRef {
             i: k,
             sub: Sub::Plain,
         };
-        let left: Vec<Node<'pr>> = match self.parent(me) {
-            Some(p) => match self.sibling_index(p, me) {
-                Some((i, mut children)) => {
-                    children.truncate(i);
-                    children
-                }
-                None => vec![],
-            },
-            None => vec![],
+        let Some(p) = self.parent(me) else {
+            return vec![];
         };
-        args.iter().any(|arg| match arg {
-            None => true,
-            Some(name) => !left.iter().any(|s| {
-                s.as_local_variable_write_node()
-                    .is_some_and(|w| w.name().as_slice() == name.as_slice())
-            }),
-        })
+        let n = &self.stack[p.i];
+        // `x += if ...`: `(op_asgn (lvasgn :x) :+ (if ...))`.
+        let lvar_op_asgn = if let Some(w) = n.as_local_variable_operator_write_node() {
+            Some(w.name())
+        } else if let Some(w) = n.as_local_variable_or_write_node() {
+            Some(w.name())
+        } else {
+            n.as_local_variable_and_write_node().map(|w| w.name())
+        };
+        if let Some(name) = lvar_op_asgn {
+            return vec![name.as_slice().to_vec()];
+        }
+        let Some((i, children)) = self.sibling_index(p, me) else {
+            return vec![];
+        };
+        children[..i]
+            .iter()
+            .filter_map(|s| {
+                if let Some(w) = s.as_local_variable_write_node() {
+                    Some(w.name().as_slice().to_vec())
+                } else {
+                    // A `for` variable or `rescue => e`.
+                    s.as_local_variable_target_node()
+                        .map(|t| t.name().as_slice().to_vec())
+                }
+            })
+            .collect()
     }
 
     fn message(
@@ -1078,8 +1446,11 @@ impl<'pr> Walker<'_, 'pr> {
         body: &Body<'pr>,
         cond: &Node<'pr>,
     ) -> Option<&'static str> {
-        if self.single_line_as_modifier(k, node, body, cond) && cond.as_match_write_node().is_none()
-        {
+        // `named_capture_in_condition?`: a `match_with_lvasgn`, with named
+        // captures (`MatchWriteNode`) or without (`match_op`).
+        let match_with_lvasgn = cond.as_match_write_node().is_some()
+            || cond.as_call_node().is_some_and(|c| self.match_op(&c));
+        if self.single_line_as_modifier(k, node, body, cond) && !match_with_lvasgn {
             Some(if self.parenthesize(k) {
                 MSG_USE_MODIFIER_PARENS
             } else {
@@ -1191,9 +1562,8 @@ impl<'pr> Walker<'_, 'pr> {
         if self.kind(p) != Kind::Call {
             return false;
         }
-        self.stack[p.i]
-            .as_call_node()
-            .and_then(|c| c.receiver())
+        // `equal?(parent.receiver)`: identity.
+        self.call_receiver(p)
             .is_some_and(|r| range(&r) == range(&self.stack[k]))
     }
 
@@ -1255,7 +1625,8 @@ impl<'pr> Walker<'_, 'pr> {
         let Some(coll) = self.containing_collection(k) else {
             return false;
         };
-        let me = range(&self.stack[k]);
+        let me_node = &self.stack[k];
+        let me = range(me_node);
         let line = self.line(me.0);
         let me_src = &self.raw[me.0..me.1];
         let raw = self.raw;
@@ -1268,13 +1639,26 @@ impl<'pr> Walker<'_, 'pr> {
                 return;
             };
             let r = i.range();
-            // `sibling != node` compares structure; equal source stands in.
-            if i.modifier(raw) && self.line(r.0) == line && r != me && &raw[r.0..r.1] != me_src {
+            // `sibling != node` compares structure.
+            if i.modifier(raw)
+                && self.line(r.0) == line
+                && r != me
+                && !(&raw[r.0..r.1] == me_src || self.parser_equal(n, me_node))
+            {
                 found = true;
             }
         };
         let n = &self.stack[coll.i];
-        if coll.sub == Sub::Send {
+        if coll.sub == Sub::Target {
+            let t = op_asgn_target(n).expect("target");
+            for c in t.receiver.iter().chain(t.arguments.iter()) {
+                each_node(c, &mut check);
+            }
+        } else if coll.sub == Sub::Exceptions {
+            for e in n.as_rescue_node().expect("rescue").exceptions().iter() {
+                each_node(&e, &mut check);
+            }
+        } else if coll.sub == Sub::Send {
             if let Some(c) = n.as_call_node() {
                 if let Some(r) = c.receiver() {
                     each_node(&r, &mut check);
@@ -2023,6 +2407,9 @@ mod tests {
             allow_cop_directives: true,
             uri: Some(uri_regexp(Some(&["http".into(), "https".into()])).unwrap()),
             space_inside_parens: false,
+            whitequark: true,
+            legacy_static_regexp: true,
+            it_blocks: false,
         }
     }
 
@@ -2076,6 +2463,36 @@ mod tests {
         assert_eq!(o.len(), 1);
         assert!(o[0].1.contains("Wrap the expression"));
         assert_eq!(o[0].2[0].2, "(b if a)");
+    }
+
+    #[test]
+    fn op_asgn_and_masgn_targets_are_sends() {
+        for src in [
+            "(if a; b end).y += 1\n",
+            "(if a; b end)[0] ||= 1\n",
+            "(if a; b end).y, z = 1, 2\n",
+            "x[if a; b end] += 1\n",
+        ] {
+            assert!(run(src, Some(80)).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn match_with_lvasgn() {
+        // `=~` on a static regexp: a `match_with_lvasgn`, as the condition
+        // (named capture) and as the parent (not a `send`).
+        for src in [
+            "if /x/ =~ a; c end\n",
+            "if %r{x} =~ a; c end\n",
+            "if /#{\"x\"}/ =~ a; c end\n",
+        ] {
+            assert!(run(src, Some(80)).is_empty(), "{src}");
+        }
+        assert_eq!(run("if /#{x}/ =~ a; c end\n", Some(80)).len(), 1);
+        let o = run("foo(/x/ =~ if a; b end)\n", Some(80));
+        assert_eq!(o.len(), 1);
+        assert!(o[0].1.contains("Another good alternative"));
+        assert_eq!(o[0].2[0].2, "b if a");
     }
 
     #[test]
