@@ -65,8 +65,10 @@ impl super::NativeCop for ClosingHeredocIndentation {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
         let mut w = Walker {
             src: file.source,
+            legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3,
             stack: vec![],
             offenses: vec![],
         };
@@ -144,17 +146,35 @@ fn write_send(loc: Location<'_>, receiver: Option<Node<'_>>, csend: bool, args: 
 
 /// `regexp =~ arg` with a static regexp literal on the left: Parser's
 /// `match_op` builds a `match_with_lvasgn`, not a `send` (with or without
-/// named captures; Prism only makes a MatchWriteNode with them).
-fn match_with_lvasgn(c: &ruby_prism::CallNode<'_>) -> bool {
-    c.name().as_slice() == b"=~"
-        && c.call_operator_loc().is_none()
-        && c.receiver()
-            .is_some_and(|r| r.as_regular_expression_node().is_some())
+/// named captures; Prism only makes a MatchWriteNode with them). Parser
+/// before Ruby 3.3 also treats a regexp interpolating only string literals
+/// (`/#{"a"}/`) as static.
+fn match_with_lvasgn(c: &ruby_prism::CallNode<'_>, legacy_static_regexp: bool) -> bool {
+    if c.name().as_slice() != b"=~" || c.call_operator_loc().is_some() {
+        return false;
+    }
+    match c.receiver() {
+        Some(r) if r.as_regular_expression_node().is_some() => true,
+        Some(r) => {
+            legacy_static_regexp
+                && r.as_interpolated_regular_expression_node().is_some_and(|re| {
+                    re.parts().iter().all(|p| {
+                        p.as_string_node().is_some()
+                            || p.as_embedded_statements_node().is_some_and(|e| {
+                                e.statements().is_none_or(|s| {
+                                    s.body().iter().all(|b| b.as_string_node().is_some())
+                                })
+                            })
+                    })
+                })
+        }
+        None => false,
+    }
 }
 
-fn frame_of(node: &Node<'_>) -> Frame {
+fn frame_of(node: &Node<'_>, legacy_static_regexp: bool) -> Frame {
     if let Some(c) = node.as_call_node() {
-        if match_with_lvasgn(&c) {
+        if match_with_lvasgn(&c, legacy_static_regexp) {
             return Frame::Other;
         }
         return Frame::Call(Send {
@@ -262,6 +282,7 @@ fn strip(s: &str) -> &str {
 
 struct Walker<'a> {
     src: &'a SourceFile,
+    legacy_static_regexp: bool,
     stack: Vec<Frame>,
     offenses: Vec<Offense>,
 }
@@ -391,7 +412,7 @@ impl Walker<'_> {
 impl<'pr> Visit<'pr> for Walker<'_> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.on_heredoc(&node);
-        self.stack.push(frame_of(&node));
+        self.stack.push(frame_of(&node, self.legacy_static_regexp));
     }
 
     fn visit_branch_node_leave(&mut self) {
