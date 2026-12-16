@@ -75,9 +75,11 @@ impl super::ConfiguredCop for Cfg {
             file_path: Some(file.path.as_os_str().as_bytes()),
             fold_signed_numeric: whitequark,
             legacy_static_regexp: false,
+            it_blocks: crate::cops::util::parser_it_blocks(file.config),
             // `==` compares the nodes as they are after the dedent.
             stale_heredoc_hash: false,
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
+            numblock: true,
         };
         check(file.source, &file.parse.node(), &eq)
     }
@@ -500,9 +502,10 @@ fn offense(source: &SourceFile, m: &Match) -> Offense {
     let (rb, re) = m.receiver;
     let message = format!(
         "Use `{}.minmax` instead of `{}`.",
-        source.text(rb, re),
-        source.text(m.begin, m.end)
+        source.exact_text(rb, re),
+        source.exact_text(m.begin, m.end)
     );
+    let message_state = source.formatted_state(&message);
     let mut replacement = vec![];
     source.buffer_bytes(rb, re, &mut replacement);
     replacement.extend_from_slice(b".minmax");
@@ -510,6 +513,7 @@ fn offense(source: &SourceFile, m: &Match) -> Offense {
         cop_name: COP_NAME.to_string(),
         severity: Severity::Convention,
         message,
+        message_state,
         begin: m.begin,
         end: m.end,
         correctable: true,
@@ -537,8 +541,10 @@ mod tests {
             file_path: None,
             fold_signed_numeric: true,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let mut offs = check(&file, &result.node(), &eq);
         offs.sort_by_key(|o| o.begin);
@@ -652,8 +658,10 @@ mod tests {
             file_path: None,
             fold_signed_numeric: true,
             legacy_static_regexp: false,
+            it_blocks: false,
             stale_heredoc_hash: false,
             transcoded: false,
+            numblock: true,
         };
         let mut v = Checker {
             eq: &eq,

@@ -32,6 +32,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
+use crate::rstring::State;
 use ruby_prism::{CallNode, Location, Node, Visit};
 
 pub const COP_NAME: &str = "Lint/ParenthesesAsGroupedExpression";
@@ -165,10 +166,8 @@ impl Walker<'_, '_> {
         if begin <= sel_end || self.invalid_bare_argument(&first, &children) {
             return;
         }
-        let message = format!(
-            "`{}` interpreted as grouped expression.",
-            self.file.source.text(begin, end)
-        );
+        let argument = self.file.source.quote(begin, end);
+        let message = format!("`{}` interpreted as grouped expression.", argument.text);
         if self
             .offenses
             .iter()
@@ -182,14 +181,17 @@ impl Walker<'_, '_> {
             replacement: vec![],
             replacement_json: None,
         };
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            sel_end,
-            begin,
-            Some(vec![edit]),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Warning,
+                message,
+                sel_end,
+                begin,
+                Some(vec![edit]),
+            )
+            .with_message_state(argument.state(State::FORMATTED_BINARY)),
+        );
     }
 
     fn invalid_bare_argument(&self, arg: &Node<'_>, children: &[Node<'_>]) -> bool {

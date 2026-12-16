@@ -31,9 +31,9 @@ const MSG: &str = "Avoid using spaces around a method call operator.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&SpaceAroundMethodCallOperator),
-    notes: "0 diffs incl. edits: spec corpus (51 files, 44 offenses), extra edge cases (op-assign, casgn, CRLF, BOM) and all 10 corpus variants (1 offense)",
+    notes: "Verified 0 diffs vs 1.92.3: spec corpus (44 offenses, at 2.7 and 3.4 Prism), 10 corpus variants, src corpus with Severity and 3.4 Prism stress configs, adversarial set (218 offenses: CRLF, BOM, multibyte, binary, heredoc receivers, foo.(), op-assign/masgn/rescue/for targets, casgn scopes, directives) at Ruby 2.7/3.1/3.3/3.4 Prism, sinatra with 862 injected offenses; -a/-A identical on all. No options; nothing goes to the bridge.",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

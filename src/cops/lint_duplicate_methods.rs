@@ -32,13 +32,25 @@
 //! Quirk reproduced: `def Const.x` outside any `class`/`module`/`casgn`
 //! naming `Const` keys the method on the `defs` node's own s-expression
 //! (`lookup_constant` returns the node), which is also what the message
-//! prints; [`sexp`] rebuilds it for common node kinds.
+//! prints; [`sexp`] prints it from `Style/RedundantSelfAssignment`'s Parser
+//! lowering (`parser_eq::lower`, by `ParserEngine` and target Ruby).
+//!
+//! Names are the source's bytes as Parser's UTF-8 buffer holds them
+//! (`SourceFile::decode_bytes`), so a Latin-1 or Shift_JIS file's method
+//! names print and compare as upstream's do; a quoted literal's escapes
+//! keep their own bytes there (`\u00e9` UTF-8, `\xE9` a raw byte that
+//! leaves the message broken UTF-8, as upstream's formatters find it). A call with a literal block
+//! (`attr_reader :a do end`) has that block as a Parser ancestor of its own
+//! `send`, so `parent_module_name` is nil and it defines nothing.
 
 use crate::config::{CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{CallNode, DefNode, Node, Visit};
 use std::collections::{HashMap, HashSet};
+
+use super::lint_symbol_conversion::segment_value;
+use super::style_redundant_self_assignment::parser_eq;
 
 use super::util::{
     BlockKind, block_kind, is_global_const, offense, parser_args, parser_sexp, send_range,
@@ -47,8 +59,8 @@ use super::util::{
 pub const COP_NAME: &str = "Lint/DuplicateMethods";
 pub const COP: super::Cop = super::Cop {
     native: Some(&DuplicateMethods),
-    status: super::Status::Ported,
-    notes: "one pass over Prism with the Parser ancestors and parents rebuilt; 0 diffs: spec corpus (409), 10 real-world runs, scratch cases (anonymous Class/Module.new scope ids, sclass, rescue/ensure, numblock/itblock by target Ruby, delegate/DelegatingMethods, `def Const.x` s-expression keys); UseProjectIndex and non-array DelegatingMethods go to the bridge",
+    status: super::Status::Verified,
+    notes: "one pass over Prism with the Parser ancestors and parents rebuilt; `def Const.x` s-expression keys from the shared Parser lowering; names transcoded like Parser's UTF-8 buffer (raw bytes in binary sources); UseProjectIndex and non-array DelegatingMethods go to the bridge. Verified 0 diffs: spec corpus (328 offenses), 5 repos own and default config, 8 option variants (ActiveSupportExtensionsEnabled, DelegatingMethods custom/empty/without AS, AllowedCrossFilePaths, TargetRubyVersion 3.4, parser_prism 3.3), stdlib and installed gems, every corpus file doubled (rails, discourse, mastodon, stdlib, gems; about 142k offenses each at 2.7, 3.4, 3.4 with AS and parser_prism 3.3), and edge files at 2.7, 3.3 (both engines) and 3.4 (alias/alias_method, attr_*, def_delegator(s), delegate to:/prefix:, visibility wrappers, self. and class << self, reopened and :: nested scopes, if/unless/case/rescue/ensure, anonymous Class/Module.new scope ids, numblock/itblock, ~@/!@ names, CRLF, BOM, Latin-1, Shift_JIS, CP1252 and EUC-JP names as transcoded UTF-8, binary-source names as raw bytes, US-ASCII and UTF-8 locales)",
 };
 
 pub struct DuplicateMethods;
@@ -92,15 +104,18 @@ impl super::NativeCop for DuplicateMethods {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             active_support,
+            engine: parser_eq::Engine::from_config(config),
             delegating,
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 }
 
 struct Cfg {
     active_support: bool,
+    /// How upstream parses, for the `defs` s-expression.
+    engine: parser_eq::Engine,
     delegating: Vec<String>,
     /// Target Ruby >= 2.7: `_1` blocks are `numblock`s.
     numblock: bool,
@@ -171,8 +186,16 @@ struct Walker<'pr, 'a> {
     offenses: Vec<Offense>,
 }
 
-fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+/// A name's bytes as text, the way upstream holds them: transcoded to
+/// UTF-8 when Parser's buffer re-encodes the source (Latin-1, Shift_JIS,
+/// ...), else [`crate::rstring::spell`]ed, so distinct names stay distinct
+/// and the message can quote a binary source's bytes exactly.
+fn lossy(src: &SourceFile, b: &[u8]) -> String {
+    if src.encoding().transcodes() {
+        src.decode_bytes(b).into_owned()
+    } else {
+        crate::rstring::spell(b)
+    }
 }
 
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -181,15 +204,18 @@ fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
 }
 
 /// Parser `Node#const_name` for a Prism constant (`None` for other nodes).
-fn const_name(node: &Node<'_>) -> Option<String> {
+fn const_name(src: &SourceFile, node: &Node<'_>) -> Option<String> {
     if let Some(c) = node.as_constant_read_node() {
-        return Some(lossy(c.name().as_slice()));
+        return Some(lossy(src, c.name().as_slice()));
     }
     let p = node.as_constant_path_node()?;
-    let name = p.name().map(|n| lossy(n.as_slice())).unwrap_or_default();
+    let name = p
+        .name()
+        .map(|n| lossy(src, n.as_slice()))
+        .unwrap_or_default();
     Some(match p.parent() {
         None => name,
-        Some(ns) => format!("{}::{}", const_name(&ns).unwrap_or_default(), name),
+        Some(ns) => format!("{}::{}", const_name(src, &ns).unwrap_or_default(), name),
     })
 }
 
@@ -213,26 +239,31 @@ fn const_parts<'pr>(node: &Node<'pr>) -> Option<(Option<Ns<'pr>>, Vec<u8>)> {
 }
 
 /// `Node#const_name` of a namespace (`nil` for `cbase` and non-constants).
-fn ns_const_name(ns: &Ns<'_>) -> Option<String> {
+fn ns_const_name(src: &SourceFile, ns: &Ns<'_>) -> Option<String> {
     match ns {
         Ns::Cbase => None,
-        Ns::Node(n) => const_name(n),
+        Ns::Node(n) => const_name(src, n),
     }
 }
 
 /// `qualified_name(enclosing, namespace, mod_name)`.
-fn qualified_name(enclosing: Option<&str>, namespace: Option<&Ns<'_>>, mod_name: &str) -> String {
+fn qualified_name(
+    src: &SourceFile,
+    enclosing: Option<&str>,
+    namespace: Option<&Ns<'_>>,
+    mod_name: &str,
+) -> String {
     if enclosing != Some("Object") {
         let enclosing = enclosing.unwrap_or("");
         match namespace {
             Some(ns) => format!(
                 "{enclosing}::{}::{mod_name}",
-                ns_const_name(ns).unwrap_or_default()
+                ns_const_name(src, ns).unwrap_or_default()
             ),
             None => format!("{enclosing}::{mod_name}"),
         }
     } else if let Some(ns) = namespace {
-        format!("{}::{mod_name}", ns_const_name(ns).unwrap_or_default())
+        format!("{}::{mod_name}", ns_const_name(src, ns).unwrap_or_default())
     } else {
         mod_name.to_string()
     }
@@ -244,7 +275,14 @@ fn qualified_name(enclosing: Option<&str>, namespace: Option<&Ns<'_>>, mod_name:
 pub fn humanize_scope(scope: &str) -> String {
     let s = scope.as_bytes();
     let mut out: Option<String> = None;
-    'start: for p in 0..=s.len() {
+    // Both alternatives need a literal `#<Class:`, so most scopes (plain
+    // class and module names) skip the quadratic search below.
+    let start = if scope.contains("#<Class:") {
+        0
+    } else {
+        s.len() + 1
+    };
+    'start: for p in start..=s.len() {
         if !scope.is_char_boundary(p) {
             continue;
         }
@@ -257,11 +295,12 @@ pub fn humanize_scope(scope: &str) -> String {
         for e in (p..=line_end).rev() {
             let name = &s[p..e];
             let rest = &s[e..];
-            let mut want = b"::#<Class:".to_vec();
-            want.extend_from_slice(name);
-            want.push(b'>');
-            if rest.starts_with(&want) {
-                let end = e + want.len();
+            let matched = rest
+                .strip_prefix(b"::#<Class:")
+                .and_then(|r| r.strip_prefix(name))
+                .is_some_and(|r| r.first() == Some(&b'>'));
+            if matched {
+                let end = e + 10 + name.len() + 1;
                 out = Some(format!("{}{}.{}", &scope[..p], &scope[p..e], &scope[end..]));
                 break 'start;
             }
@@ -292,9 +331,33 @@ pub fn humanize_scope(scope: &str) -> String {
     }
 }
 
-/// A Parser `sym`'s or `str`'s value.
-fn sym_value(node: &Node<'_>) -> Option<String> {
-    node.as_symbol_node().map(|s| lossy(s.unescaped()))
+/// The bytes Parser gives a `str`/`sym` literal whose Prism value is
+/// `unescaped` and whose source text is `content`. In a transcoded source
+/// Parser unescapes the buffer's UTF-8 text: literal characters arrive
+/// transcoded, while escape output (`\u00e9`'s UTF-8, `\xE9`'s raw byte)
+/// stays as it is ([`segment_value`]).
+fn literal_value(src: &SourceFile, unescaped: &[u8], content: &[u8]) -> Vec<u8> {
+    if src.encoding().transcodes() && !unescaped.is_ascii() {
+        if content == unescaped {
+            return src.decode_bytes(content).into_owned().into_bytes();
+        }
+        if let Some(v) = segment_value(src, content, unescaped) {
+            return v;
+        }
+        return String::from_utf8_lossy(unescaped).into_owned().into_bytes();
+    }
+    unescaped.to_vec()
+}
+
+fn loc_bytes<'a>(src: &'a SourceFile, l: &ruby_prism::Location<'_>) -> &'a [u8] {
+    &src.raw[l.start() as usize..l.end() as usize]
+}
+
+/// A Parser `sym`'s value, [`crate::rstring::spell`]ed.
+fn sym_value(src: &SourceFile, node: &Node<'_>) -> Option<String> {
+    let s = node.as_symbol_node()?;
+    let v = literal_value(src, s.unescaped(), loc_bytes(src, &s.content_loc()));
+    Some(crate::rstring::spell(&v))
 }
 
 impl<'pr> Walker<'pr, '_> {
@@ -391,9 +454,11 @@ impl<'pr> Walker<'pr, '_> {
 
     fn defined_module_name(&self, k: usize) -> Option<String> {
         let (ns, name) = self.defined_module(k)?;
-        let name = lossy(&name);
+        let name = lossy(self.src, &name);
         Some(match ns {
-            Some(Ns::Node(n)) => format!("{}::{name}", const_name(&n).unwrap_or_default()),
+            Some(Ns::Node(n)) => {
+                format!("{}::{name}", const_name(self.src, &n).unwrap_or_default())
+            }
             _ => name,
         })
     }
@@ -415,7 +480,7 @@ impl<'pr> Walker<'pr, '_> {
                 }
                 Node::SingletonClassNode { .. } => {
                     let subject = node.as_singleton_class_node().unwrap().expression();
-                    if let Some(name) = const_name(&subject) {
+                    if let Some(name) = const_name(self.src, &subject) {
                         parts.push(format!("#<Class:{name}>"));
                     } else if subject.as_self_node().is_some() {
                         let inner = self.parent_module_name(k).unwrap_or_default();
@@ -432,7 +497,7 @@ impl<'pr> Walker<'pr, '_> {
                     {
                         match call.unwrap().receiver() {
                             None => {}
-                            Some(r) => parts.push(const_name(&r)?),
+                            Some(r) => parts.push(const_name(self.src, &r)?),
                         }
                     } else if !self.new_class_or_module_block(k) {
                         return None;
@@ -505,7 +570,7 @@ impl<'pr> Walker<'pr, '_> {
                     if n >= 2 {
                         return Parent::Begin(false);
                     }
-                    return Parent::Def(d.receiver(), d.name().as_slice().to_vec());
+                    return Parent::Def(d.receiver(), d.name_loc().as_slice().to_vec());
                 }
                 if let Some(b) = owner.as_begin_node()
                     && is(b.statements().map(|s| s.as_node()))
@@ -552,7 +617,7 @@ impl<'pr> Walker<'pr, '_> {
             Node::ConstantWriteNode { .. } | Node::ConstantPathWriteNode { .. } => Parent::Casgn,
             Node::DefNode { .. } => {
                 let d = p.as_def_node().unwrap();
-                Parent::Def(d.receiver(), d.name().as_slice().to_vec())
+                Parent::Def(d.receiver(), d.name_loc().as_slice().to_vec())
             }
             _ => Parent::Other,
         }
@@ -632,7 +697,11 @@ impl<'pr> Walker<'pr, '_> {
         if let Some(r) = receiver {
             let loc = r.location();
             let text = &self.src.raw[loc.start() as usize..loc.end() as usize];
-            return Some(format!("{}.{}", lossy(text), lossy(&method)));
+            return Some(format!(
+                "{}.{}",
+                lossy(self.src, text),
+                lossy(self.src, &method)
+            ));
         }
         if begin_outside_block {
             None
@@ -673,7 +742,7 @@ impl<'pr> Walker<'pr, '_> {
             self.found_method(upto, at, start, m, None);
         } else if let Some(k) = self.anonymous_class_block(upto) {
             let enclosing = self.parent_module_name(k);
-            let base = qualified_name(enclosing.as_deref(), None, "Object");
+            let base = qualified_name(self.src, enclosing.as_deref(), None, "Object");
             let scope = if self.sclasses(upto).next().is_some() {
                 format!("#<Class:{base}>")
             } else {
@@ -688,7 +757,7 @@ impl<'pr> Walker<'pr, '_> {
                 let c = s.expression().as_call_node()?;
                 let literal = c.block().is_some_and(|b| b.as_block_node().is_some());
                 (!c.is_safe_navigation() && !literal)
-                    .then(|| format!("{}.{name}", lossy(c.name().as_slice())))
+                    .then(|| format!("{}.{name}", lossy(self.src, c.name().as_slice())))
             });
             if let Some(m) = m {
                 self.found_method(upto, at, start, m, None);
@@ -710,7 +779,7 @@ impl<'pr> Walker<'pr, '_> {
             .rev()
             .find_map(|n| n.as_def_node());
         let mut key = match ancestor_def {
-            Some(d) => format!("{}.{method_name}", lossy(d.name().as_slice())),
+            Some(d) => format!("{}.{method_name}", lossy(self.src, d.name_loc().as_slice())),
             None => method_name.clone(),
         };
         if let Some(id) = scope_id {
@@ -738,21 +807,40 @@ impl<'pr> Walker<'pr, '_> {
                 if !self.reported.insert(at) {
                     return;
                 }
+                // The names' bytes, as upstream's `format` quotes them: a
+                // binary source's bytes as #181 has them; elsewhere UTF-8 text,
+                // which an escape (`"\xE9"`) can leave broken, as upstream's
+                // formatters then find it.
+                let bytes = crate::rstring::unspell(&method_name);
+                let method = if self.src.encoding().is_binary() {
+                    self.src.quote_bytes(&bytes)
+                } else {
+                    crate::source::Quote {
+                        text: crate::rstring::spell(&bytes),
+                        binary: false,
+                    }
+                };
+                let broken =
+                    !self.src.encoding().is_binary() && std::str::from_utf8(&bytes).is_err();
                 let message = format!(
-                    "Method `{method_name}` is defined at both {}:{} and {}:{}.",
+                    "Method `{}` is defined at both {}:{} and {}:{}.",
+                    method.text,
                     self.path,
                     self.line(first),
                     self.path,
                     self.line(start)
                 );
-                self.offenses.push(offense(
-                    COP_NAME,
-                    Severity::Warning,
-                    message,
-                    at.0,
-                    at.1,
-                    None,
-                ));
+                self.offenses.push(
+                    offense(COP_NAME, Severity::Warning, message, at.0, at.1, None)
+                        .with_message_state(if broken {
+                            Some(crate::rstring::State {
+                                enc: crate::rstring::Enc::Utf8,
+                                cr: None,
+                            })
+                        } else {
+                            method.state(crate::rstring::State::FORMATTED_BINARY)
+                        }),
+                );
             }
         }
     }
@@ -771,7 +859,7 @@ impl<'pr> Walker<'pr, '_> {
         }
         let at = Self::def_range(d);
         let start = d.location().start() as usize;
-        let name = lossy(d.name().as_slice());
+        let name = lossy(self.src, d.name_loc().as_slice());
         let Some(mut receiver) = d.receiver() else {
             self.found_instance_method(upto, at, start, &name);
             return;
@@ -793,8 +881,15 @@ impl<'pr> Walker<'pr, '_> {
             match self.lookup_constant(upto, short) {
                 Some(q) => self.found_method(upto, at, start, format!("{q}.{name}"), None),
                 None => {
-                    let node = d.as_node();
-                    let text = sexp::sexp(self.src, &node, 0);
+                    use std::os::unix::ffi::OsStrExt;
+                    let o = parser_eq::Options {
+                        source: &self.src.raw,
+                        path: self.src.path.as_os_str().as_bytes(),
+                        engine: self.cfg.engine,
+                        forwarding: 0,
+                    };
+                    let whitequark = matches!(self.cfg.engine, parser_eq::Engine::Whitequark(_));
+                    let text = sexp::sexp(self.src, &o, &d.as_node(), whitequark);
                     self.found_method(upto, at, start, format!("{text}.{name}"), None);
                 }
             }
@@ -803,7 +898,7 @@ impl<'pr> Walker<'pr, '_> {
                 self.found_method(upto, at, start, format!("{enclosing}.{name}"), None);
             } else if let Some(k) = self.anonymous_class_block(upto) {
                 let enclosing = self.parent_module_name(k);
-                let scope = qualified_name(enclosing.as_deref(), None, "Object");
+                let scope = qualified_name(self.src, enclosing.as_deref(), None, "Object");
                 let id = self.anon_block_scope_id(k);
                 self.found_method(upto, at, start, format!("{scope}.{name}"), id);
             }
@@ -829,9 +924,10 @@ impl<'pr> Walker<'pr, '_> {
                 if mod_name == const_name_ {
                     let enclosing = self.parent_module_name(k);
                     return Some(qualified_name(
+                        self.src,
                         enclosing.as_deref(),
                         namespace.as_ref(),
-                        &lossy(&mod_name),
+                        &lossy(self.src, &mod_name),
                     ));
                 }
                 match namespace {
@@ -850,8 +946,10 @@ impl<'pr> Walker<'pr, '_> {
     }
 
     fn on_alias(&mut self, a: &ruby_prism::AliasMethodNode<'pr>) {
-        let (Some(name), Some(original)) = (sym_value(&a.new_name()), sym_value(&a.old_name()))
-        else {
+        let (Some(name), Some(original)) = (
+            self.alias_name(&a.new_name()),
+            self.alias_name(&a.old_name()),
+        ) else {
             return;
         };
         if name == original {
@@ -866,14 +964,32 @@ impl<'pr> Walker<'pr, '_> {
         self.found_instance_method(upto, at, at.0, &name);
     }
 
+    /// An `alias` operand's `sym` value. The Parser gem keeps a bare
+    /// `~@`/`!@` as written; Prism (and its translation) names it `~`/`!`.
+    fn alias_name(&self, node: &Node<'pr>) -> Option<String> {
+        let s = node.as_symbol_node()?;
+        if matches!(self.cfg.engine, parser_eq::Engine::Whitequark(_)) && s.opening_loc().is_none()
+        {
+            return Some(lossy(self.src, s.content_loc().as_slice()));
+        }
+        sym_value(self.src, node)
+    }
+
     /// A Parser `sym` or `str` (`({sym str} $_)`) value.
     fn sym_or_str(&self, node: &Node<'pr>) -> Option<String> {
-        if let Some(s) = sym_value(node) {
+        if let Some(s) = sym_value(self.src, node) {
             return Some(s);
         }
         if let Some(s) = node.as_string_node() {
             let sexp = parser_sexp(&self.src.raw, node);
-            return sexp.starts_with(b"(str").then(|| lossy(s.unescaped()));
+            return sexp.starts_with(b"(str").then(|| {
+                let v = literal_value(
+                    self.src,
+                    s.unescaped(),
+                    loc_bytes(self.src, &s.content_loc()),
+                );
+                crate::rstring::spell(&v)
+            });
         }
         None
     }
@@ -900,13 +1016,17 @@ impl<'pr> Walker<'pr, '_> {
             return;
         }
         let args = parser_args(c.arguments(), c.block());
-        let upto = self.stack.len() - 1;
+        // The call itself is on the stack: with a literal block it is the
+        // Parser `block` around its own `send`, which upstream sees as an
+        // ancestor (a `block` there makes `parent_module_name` nil).
+        let upto = self.stack.len();
         let at = send_range(c);
         let start = at.0;
         // `alias_method?`
         if method == b"alias_method"
             && args.len() == 2
-            && let (Some(name), Some(original)) = (sym_value(&args[0]), sym_value(&args[1]))
+            && let (Some(name), Some(original)) =
+                (sym_value(self.src, &args[0]), sym_value(self.src, &args[1]))
         {
             if name == original || self.inside_condition(upto) {
                 return;
@@ -930,7 +1050,9 @@ impl<'pr> Walker<'pr, '_> {
                 _ => (&args[..], true, true),
             };
             for arg in list {
-                let Some(name) = sym_value(arg) else { continue };
+                let Some(name) = sym_value(self.src, arg) else {
+                    continue;
+                };
                 if readable {
                     self.found_instance_method(upto, at, start, &name);
                 }
@@ -997,7 +1119,7 @@ impl<'pr> Walker<'pr, '_> {
         let elements = hash_elements(last)?;
         let has_to = elements.iter().any(|e| {
             e.as_assoc_node().is_some_and(|p| {
-                sym_value(&p.key()).is_some_and(|k| k == "to")
+                sym_value(self.src, &p.key()).is_some_and(|k| k == "to")
                     && self.sym_or_str(&p.value()).is_some()
             })
         });
@@ -1013,7 +1135,9 @@ impl<'pr> Walker<'pr, '_> {
         let value = |key: &str| {
             elements.iter().find_map(|e| {
                 let p = e.as_assoc_node()?;
-                sym_value(&p.key()).filter(|k| k == key).map(|_| p.value())
+                sym_value(self.src, &p.key())
+                    .filter(|k| k == key)
+                    .map(|_| p.value())
             })
         };
         let prefix = value("prefix")?;
@@ -1088,365 +1212,167 @@ impl<'pr> Visit<'pr> for Walker<'pr, '_> {
     }
 }
 
-/// `AST::Node#to_sexp` of the Parser node for common Prism node kinds.
+/// `AST::Node#to_s` (`to_sexp`) of the Parser node, from
+/// `Style/RedundantSelfAssignment`'s Parser lowering, with `inspect` for
+/// the leaves (escaping non-ASCII unless `Encoding.default_external` is
+/// UTF-8, the way `Symbol#inspect` and `String#inspect` do).
 pub mod sexp {
+    use crate::cops::style_redundant_self_assignment::parser_eq::{self, Num, Val};
+    use crate::cops::style_string_literals::ValueEncoding;
+    use crate::cops::util::ruby_inspect::{
+        binary_inspect, sym_inspect, utf8_external, utf8_inspect,
+    };
     use crate::source::SourceFile;
-    use ruby_prism::Node;
+    use ruby_prism::{Node, Visit};
+    use std::collections::HashMap;
 
-    pub fn sexp(src: &SourceFile, node: &Node<'_>, indent: usize) -> String {
-        let mut out = String::new();
-        write(src, node, indent, &mut out);
-        out
+    /// What `inspect` needs besides a value: the source, and what each
+    /// `str`/`sym` literal under the node holds in Parser (by Prism value):
+    /// its bytes and whether a `\u` escape forced them to UTF-8 (which the
+    /// Parser gem, unlike Prism's translation, keeps in a binary source).
+    struct Ctx<'a> {
+        src: &'a SourceFile,
+        values: HashMap<Vec<u8>, (Vec<u8>, bool)>,
+        whitequark: bool,
     }
 
-    fn sym(name: &[u8]) -> String {
-        let s = String::from_utf8_lossy(name);
-        // `Symbol#inspect` prints identifiers, `@ivar`, `@@cvar`, `$gvar`
-        // and method names (`foo?`, `foo!`, `foo=`) bare.
-        let (sigil, rest) = if let Some(r) = s.strip_prefix("@@") {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix('@').or_else(|| s.strip_prefix('$')) {
-            (true, r)
-        } else {
-            (false, &*s)
-        };
-        let ident = |t: &str| {
-            !t.is_empty()
-                && !t.starts_with(|c: char| c.is_ascii_digit())
-                && t.chars().all(|c| c.is_alphanumeric() || c == '_')
-        };
-        let plain = if sigil {
-            ident(rest)
-        } else {
-            let body = rest
-                .strip_suffix(['?', '!', '='])
-                .filter(|b| !b.is_empty())
-                .unwrap_or(rest);
-            ident(body)
-        };
-        let op = matches!(
-            &*s,
-            "+" | "-"
-                | "*"
-                | "/"
-                | "%"
-                | "**"
-                | "=="
-                | "!="
-                | "<"
-                | ">"
-                | "<="
-                | ">="
-                | "<=>"
-                | "==="
-                | "=~"
-                | "!~"
-                | "!"
-                | "[]"
-                | "[]="
-                | "<<"
-                | ">>"
-                | "&"
-                | "|"
-                | "^"
-                | "~"
-                | "+@"
-                | "-@"
-        );
-        if plain || op {
-            format!(":{s}")
-        } else {
-            format!(":{}", string(name))
-        }
+    struct Collect<'a> {
+        src: &'a SourceFile,
+        values: HashMap<Vec<u8>, (Vec<u8>, bool)>,
     }
 
-    fn string(value: &[u8]) -> String {
-        let mut out = String::from("\"");
-        let s = String::from_utf8_lossy(value);
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                '\r' => out.push_str("\\r"),
-                '\u{1b}' => out.push_str("\\e"),
-                '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
-                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                    out.push_str(&format!("\\x{:02X}", c as u32))
-                }
-                c => out.push(c),
+    impl Collect<'_> {
+        fn add(&mut self, unescaped: &[u8], content: &ruby_prism::Location<'_>, forced: bool) {
+            if unescaped.is_ascii() {
+                return;
             }
-        }
-        out.push('"');
-        out
-    }
-
-    fn open(out: &mut String, indent: usize, ty: &str) {
-        out.push_str(&"  ".repeat(indent));
-        out.push('(');
-        // `AST::Node#fancy_type`.
-        out.push_str(&ty.replace('_', "-"));
-    }
-
-    fn child(src: &SourceFile, out: &mut String, indent: usize, node: Option<Node<'_>>) {
-        match node {
-            Some(n) => {
-                out.push('\n');
-                write(src, &n, indent, out);
-            }
-            None => out.push_str(" nil"),
+            let v = super::literal_value(self.src, unescaped, super::loc_bytes(self.src, content));
+            self.values.entry(unescaped.to_vec()).or_insert((v, forced));
         }
     }
 
-    /// A body: `nil`, its only statement or a `begin` of its statements.
-    fn body(src: &SourceFile, out: &mut String, indent: usize, node: Option<Node<'_>>) {
-        match node {
-            Some(n) if n.as_statements_node().is_some() => {
-                let stmts: Vec<Node<'_>> = n.as_statements_node().unwrap().body().iter().collect();
-                match stmts.len() {
-                    0 => out.push_str(" nil"),
-                    1 => child(src, out, indent, stmts.into_iter().next()),
-                    _ => {
-                        out.push('\n');
-                        open(out, indent, "begin");
-                        for s in stmts {
-                            child(src, out, indent + 1, Some(s));
-                        }
-                        out.push(')');
-                    }
-                }
-            }
-            other => child(src, out, indent, other),
+    impl<'pr> Visit<'pr> for Collect<'_> {
+        fn visit_string_node(&mut self, n: &ruby_prism::StringNode<'pr>) {
+            self.add(n.unescaped(), &n.content_loc(), n.is_forced_utf8_encoding());
+        }
+        fn visit_symbol_node(&mut self, n: &ruby_prism::SymbolNode<'pr>) {
+            self.add(n.unescaped(), &n.content_loc(), n.is_forced_utf8_encoding());
         }
     }
 
-    fn text<'a>(src: &'a SourceFile, node: &Node<'_>) -> &'a [u8] {
-        let l = node.location();
-        &src.raw[l.start() as usize..l.end() as usize]
-    }
-
-    fn params(
+    pub fn sexp(
         src: &SourceFile,
-        out: &mut String,
-        indent: usize,
-        p: Option<ruby_prism::ParametersNode<'_>>,
-    ) {
-        out.push('\n');
-        open(out, indent, "args");
-        if let Some(p) = p {
-            let i = indent + 1;
-            for r in p.requireds().iter() {
-                if let Some(a) = r.as_required_parameter_node() {
-                    out.push('\n');
-                    open(out, i, "arg");
-                    out.push_str(&format!(" {})", sym(a.name().as_slice())));
-                } else {
-                    out.push('\n');
-                    out.push_str(&"  ".repeat(i));
-                    out.push_str(&String::from_utf8_lossy(text(src, &r)));
-                }
-            }
-            for o in p.optionals().iter() {
-                if let Some(a) = o.as_optional_parameter_node() {
-                    out.push('\n');
-                    open(out, i, "optarg");
-                    out.push_str(&format!(" {}", sym(a.name().as_slice())));
-                    child(src, out, i + 1, Some(a.value()));
-                    out.push(')');
-                }
-            }
-            if let Some(r) = p.rest()
-                && let Some(a) = r.as_rest_parameter_node()
-            {
-                out.push('\n');
-                open(out, i, "restarg");
-                if let Some(n) = a.name() {
-                    out.push_str(&format!(" {}", sym(n.as_slice())));
-                }
-                out.push(')');
-            }
-            for r in p.posts().iter() {
-                if let Some(a) = r.as_required_parameter_node() {
-                    out.push('\n');
-                    open(out, i, "arg");
-                    out.push_str(&format!(" {})", sym(a.name().as_slice())));
-                }
-            }
-            for k in p.keywords().iter() {
-                if let Some(a) = k.as_required_keyword_parameter_node() {
-                    let n = a.name();
-                    out.push('\n');
-                    open(out, i, "kwarg");
-                    out.push_str(&format!(" {})", sym(n.as_slice())));
-                } else if let Some(a) = k.as_optional_keyword_parameter_node() {
-                    out.push('\n');
-                    open(out, i, "kwoptarg");
-                    out.push_str(&format!(" {}", sym(a.name().as_slice())));
-                    child(src, out, i + 1, Some(a.value()));
-                    out.push(')');
-                }
-            }
-            if let Some(k) = p.keyword_rest() {
-                if let Some(a) = k.as_keyword_rest_parameter_node() {
-                    out.push('\n');
-                    open(out, i, "kwrestarg");
-                    if let Some(n) = a.name() {
-                        out.push_str(&format!(" {}", sym(n.as_slice())));
-                    }
-                    out.push(')');
-                } else if k.as_forwarding_parameter_node().is_some() {
-                    out.push('\n');
-                    open(out, i, "forward_arg");
-                    out.push(')');
-                } else if k.as_no_keywords_parameter_node().is_some() {
-                    out.push('\n');
-                    open(out, i, "kwnilarg");
-                    out.push(')');
-                }
-            }
-            if let Some(b) = p.block() {
-                out.push('\n');
-                open(out, i, "blockarg");
-                match b.as_block_parameter_node().and_then(|b| b.name()) {
-                    Some(n) => out.push_str(&format!(" {}", sym(n.as_slice()))),
-                    None => out.push_str(" nil"),
-                }
-                out.push(')');
-            }
-        }
-        out.push(')');
+        o: &parser_eq::Options<'_>,
+        node: &Node<'_>,
+        whitequark: bool,
+    ) -> String {
+        let mut c = Collect {
+            src,
+            values: HashMap::new(),
+        };
+        c.visit(node);
+        let ctx = Ctx {
+            src,
+            values: c.values,
+            whitequark,
+        };
+        let v = parser_eq::lower(o, node);
+        let mut out = String::new();
+        write(&ctx, &v, 0, &mut out);
+        out
     }
 
-    fn write(src: &SourceFile, node: &Node<'_>, indent: usize, out: &mut String) {
-        match node {
-            Node::DefNode { .. } => {
-                let d = node.as_def_node().unwrap();
-                match d.receiver() {
-                    Some(r) => {
-                        open(out, indent, "defs");
-                        child(src, out, indent + 1, Some(r));
-                    }
-                    None => open(out, indent, "def"),
-                }
-                out.push_str(&format!(" {}", sym(d.name().as_slice())));
-                params(src, out, indent + 1, d.parameters());
-                body(src, out, indent + 1, d.body());
-                out.push(')');
-            }
-            Node::ConstantReadNode { .. } => {
-                open(out, indent, "const");
-                let n = node.as_constant_read_node().unwrap();
-                out.push_str(&format!(" nil {})", sym(n.name().as_slice())));
-            }
-            Node::ConstantPathNode { .. } => {
-                let n = node.as_constant_path_node().unwrap();
-                open(out, indent, "const");
-                match n.parent() {
-                    Some(p) => child(src, out, indent + 1, Some(p)),
-                    None => {
-                        out.push('\n');
-                        open(out, indent + 1, "cbase");
-                        out.push(')');
-                    }
-                }
-                let name = n.name().map(|n| n.as_slice().to_vec()).unwrap_or_default();
-                out.push_str(&format!(" {})", sym(&name)));
-            }
-            Node::SelfNode { .. } => {
-                open(out, indent, "self");
-                out.push(')');
-            }
-            Node::NilNode { .. } => {
-                open(out, indent, "nil");
-                out.push(')');
-            }
-            Node::TrueNode { .. } => {
-                open(out, indent, "true");
-                out.push(')');
-            }
-            Node::FalseNode { .. } => {
-                open(out, indent, "false");
-                out.push(')');
-            }
-            Node::IntegerNode { .. } => {
-                open(out, indent, "int");
-                let t = String::from_utf8_lossy(text(src, node)).replace('_', "");
-                out.push_str(&format!(" {t})"));
-            }
-            Node::SymbolNode { .. } => {
-                open(out, indent, "sym");
-                let s = node.as_symbol_node().unwrap();
-                out.push_str(&format!(" {})", sym(s.unescaped())));
-            }
-            Node::StringNode { .. } => {
-                open(out, indent, "str");
-                let s = node.as_string_node().unwrap();
-                out.push_str(&format!(" {})", string(s.unescaped())));
-            }
-            Node::LocalVariableReadNode { .. } => {
-                open(out, indent, "lvar");
-                let n = node.as_local_variable_read_node().unwrap();
-                out.push_str(&format!(" {})", sym(n.name().as_slice())));
-            }
-            Node::InstanceVariableReadNode { .. } => {
-                open(out, indent, "ivar");
-                let n = node.as_instance_variable_read_node().unwrap();
-                out.push_str(&format!(" {})", sym(n.name().as_slice())));
-            }
-            Node::InstanceVariableWriteNode { .. } => {
-                open(out, indent, "ivasgn");
-                let n = node.as_instance_variable_write_node().unwrap();
-                out.push_str(&format!(" {}", sym(n.name().as_slice())));
-                child(src, out, indent + 1, Some(n.value()));
-                out.push(')');
-            }
-            Node::LocalVariableWriteNode { .. } => {
-                open(out, indent, "lvasgn");
-                let n = node.as_local_variable_write_node().unwrap();
-                out.push_str(&format!(" {}", sym(n.name().as_slice())));
-                child(src, out, indent + 1, Some(n.value()));
-                out.push(')');
-            }
-            Node::ReturnNode { .. } => {
-                open(out, indent, "return");
-                let n = node.as_return_node().unwrap();
-                if let Some(a) = n.arguments() {
-                    for a in a.arguments().iter() {
-                        child(src, out, indent + 1, Some(a));
-                    }
-                }
-                out.push(')');
-            }
-            Node::CallNode { .. }
-                if node
-                    .as_call_node()
-                    .is_some_and(|c| c.block().is_none() && c.message_loc().is_some()) =>
-            {
-                let c = node.as_call_node().unwrap();
-                open(
-                    out,
-                    indent,
-                    if c.is_safe_navigation() {
-                        "csend"
-                    } else {
-                        "send"
-                    },
-                );
-                child(src, out, indent + 1, c.receiver());
-                out.push_str(&format!(" {}", sym(c.name().as_slice())));
-                if let Some(a) = c.arguments() {
-                    for a in a.arguments().iter() {
-                        child(src, out, indent + 1, Some(a));
-                    }
-                }
-                out.push(')');
-            }
-            _ => {
-                // Not rebuilt: the source text stands in.
+    fn write(ctx: &Ctx<'_>, v: &Val, indent: usize, out: &mut String) {
+        match v {
+            Val::Node(p) => {
                 out.push_str(&"  ".repeat(indent));
-                out.push_str(&String::from_utf8_lossy(text(src, node)));
+                out.push('(');
+                // `fancy_type`.
+                out.push_str(&p.ty.replace('_', "-"));
+                for c in &p.children {
+                    if let Val::Node(_) = c {
+                        out.push('\n');
+                        write(ctx, c, indent + 1, out);
+                    } else {
+                        out.push(' ');
+                        inspect(ctx, c, out);
+                    }
+                }
+                out.push(')');
+            }
+            other => inspect(ctx, other, out),
+        }
+    }
+
+    /// A value's bytes as Parser holds them, and whether they are a binary
+    /// string: a literal's own value when one under the node has these
+    /// Prism bytes, else UTF-8 (transcoded from another source encoding)
+    /// or, in a binary source, raw.
+    fn decoded<'a>(ctx: &'a Ctx<'_>, b: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, bool) {
+        let enc = ctx.src.encoding();
+        if let Some((v, forced)) = ctx.values.get(b) {
+            let binary = enc.is_binary() && !(*forced && ctx.whitequark);
+            return (std::borrow::Cow::Borrowed(v.as_slice()), binary);
+        }
+        if enc.is_binary() {
+            (std::borrow::Cow::Borrowed(b), true)
+        } else if !enc.transcodes() {
+            // UTF-8: invalid bytes stay, for `inspect` to print as `\xNN`.
+            (std::borrow::Cow::Borrowed(b), false)
+        } else {
+            match ctx.src.decode_bytes(b) {
+                std::borrow::Cow::Borrowed(s) => (std::borrow::Cow::Borrowed(s.as_bytes()), false),
+                std::borrow::Cow::Owned(s) => (std::borrow::Cow::Owned(s.into_bytes()), false),
+            }
+        }
+    }
+
+    fn inspect(ctx: &Ctx<'_>, v: &Val, out: &mut String) {
+        let float = crate::config::value::ruby_float_to_s;
+        match v {
+            Val::Nil => out.push_str("nil"),
+            Val::Node(_) => write(ctx, v, 0, out),
+            Val::Sym(s) => {
+                let (b, binary) = decoded(ctx, s);
+                let enc = if binary {
+                    ValueEncoding::Binary
+                } else {
+                    ValueEncoding::Utf8
+                };
+                out.push_str(&String::from_utf8_lossy(&sym_inspect(&b, enc)));
+            }
+            Val::Str(s) => {
+                let (b, binary) = decoded(ctx, s);
+                if binary {
+                    out.push_str(&binary_inspect(&b));
+                } else {
+                    out.push_str(&utf8_inspect(&b, utf8_external()));
+                }
+            }
+            Val::Int(i) => out.push_str(&i.to_string()),
+            Val::Float(f) => out.push_str(&float(*f)),
+            Val::Rational(n, d) => out.push_str(&format!("({n}/{d})")),
+            Val::Complex(im) => {
+                let (neg, body) = match im {
+                    Num::Int(i) => {
+                        let s = i.to_string();
+                        match s.strip_prefix('-') {
+                            Some(r) => (true, r.to_string()),
+                            None => (false, s),
+                        }
+                    }
+                    Num::Float(f) => (f.is_sign_negative(), float(f.abs())),
+                    Num::Rational(n, d) => {
+                        let s = n.to_string();
+                        let (neg, n) = match s.strip_prefix('-') {
+                            Some(r) => (true, r.to_string()),
+                            None => (false, s),
+                        };
+                        (neg, format!("({n}/{d})*"))
+                    }
+                };
+                let sign = if neg { '-' } else { '+' };
+                out.push_str(&format!("(0{sign}{body}i)"));
             }
         }
     }
@@ -1454,7 +1380,80 @@ pub mod sexp {
 
 #[cfg(test)]
 mod tests {
-    use super::humanize_scope;
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::{FileContext, NativeCop};
+
+    /// The messages for `src` under `.rubocop.yml` `options` (which must
+    /// configure natively, or the runner would bridge the cop).
+    fn messages(i: usize, options: &str, src: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-duplicate-methods-{}-{i}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".rubocop.yml"),
+            format!("AllCops:\n  NewCops: disable\n{options}"),
+        )
+        .unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop = DuplicateMethods
+            .configure(&config.for_badge_owned(COP_NAME), &config)
+            .unwrap_or_else(|e| panic!("variant {i} bridged: {e}"));
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let out = cop
+            .investigate(&file)
+            .into_iter()
+            .map(|o| o.message)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn configures_natively() {
+        let src = "class A\n  def a; end\n  def a; end\n  def b; end\n  delegate :b, to: :c\n  def x; end\n  expose :x, to: :c\nend\n";
+        let a = "Method `A#a` is defined at both t.rb:2 and t.rb:3.";
+        let b = "Method `A#b` is defined at both t.rb:4 and t.rb:5.";
+        let x = "Method `A#x` is defined at both t.rb:6 and t.rb:7.";
+        let variants: [(&str, &[&str]); 9] = [
+            ("", &[a]),
+            ("  TargetRubyVersion: 3.4\n", &[a]),
+            (
+                "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n",
+                &[a],
+            ),
+            ("  ActiveSupportExtensionsEnabled: true\n", &[a, b]),
+            (
+                "  ActiveSupportExtensionsEnabled: true\nLint/DuplicateMethods:\n  DelegatingMethods: [delegate, expose]\n",
+                &[a, b, x],
+            ),
+            (
+                "  ActiveSupportExtensionsEnabled: true\nLint/DuplicateMethods:\n  DelegatingMethods: []\n",
+                &[a],
+            ),
+            (
+                "Lint/DuplicateMethods:\n  DelegatingMethods: [expose]\n",
+                &[a],
+            ),
+            (
+                "Lint/DuplicateMethods:\n  AllowedCrossFilePaths: ['**/*']\n",
+                &[a],
+            ),
+            ("  UseProjectIndex: false\n", &[a]),
+        ];
+        for (i, (options, want)) in variants.iter().enumerate() {
+            assert_eq!(messages(i, options, src), *want, "variant {i}");
+        }
+    }
 
     #[test]
     fn humanize() {

@@ -24,6 +24,7 @@
 
 use super::util::alignment_corrector;
 use crate::offense::{Edit, Offense, Severity};
+use crate::rstring::State;
 use crate::source::LineIndex;
 use ruby_prism::{CallNode, DefNode, Node, Visit};
 use std::collections::HashSet;
@@ -47,9 +48,9 @@ pub struct Settings {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DefEndAlignment),
-    notes: "0 diffs incl. edits: spec corpus (g01-g04, both styles, 10 offenses), extra tabs/BOM/CRLF/modifier-chain cases, all 10 corpus variants (0 offenses)",
+    notes: "Verified 0 diffs: spec corpus (10 offenses), corpus src+default own config (0), corpus src under start_of_line, def (23), Prism 3.4 start_of_line, Prism 3.4 def+tabs+extended SupportedStyles+Severity (23); adversarial (modifier chains, csend/receiver, endless, line continuation, blocks/_1/it, heredocs, directives, CRLF, BOM, multibyte, binary, tabs; Ruby 2.7/3.3/3.4/4.0); -a/-A identical on spec corpus, adversarial, discourse and rails. Bridge: EnforcedStyleAlignWith not in SupportedStylesAlignWith (upstream raises).",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -208,11 +209,13 @@ impl<'a> Walker<'a> {
         {
             return;
         }
+        let source = self.source.quote(align.0, align.1);
+        let message_state = source.state(State::FORMATTED_BINARY);
         let message = format!(
             "`end` at {}, {} is not aligned with `{}` at {}, {}.",
             self.line(end.0) + 1,
             self.col(end.0),
-            self.source.text(align.0, align.1),
+            source.text,
             self.line(align.0) + 1,
             self.col(align.0),
         );
@@ -256,6 +259,7 @@ impl<'a> Walker<'a> {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message,
+            message_state,
             begin: end.0,
             end: end.1,
             correctable: !empty,

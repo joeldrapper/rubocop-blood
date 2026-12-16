@@ -64,11 +64,13 @@ pub struct EndlessMethod;
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&EndlessMethod),
-    notes: "zero diffs: spec corpus (29 groups), 5 repos src + default, every EnforcedStyle at \
-            TargetRubyVersion 3.4 and 4.0, IndentationWidth/LineLength/IndentationStyle/\
-            SpaceInsideParens variants, ISO-8859-1/Shift_JIS/CRLF fixtures; -a/-A on \
-            rails/mastodon/discourse (default, require_always, require_single_line, \
-            disallow), specs -A",
+    notes: "zero diffs (12-05 recheck after the two-sided ambiguous_operation fix): copdiff \
+            spec corpus 29 groups + 5 repos src/default (79 offenses), spec suite 114, mini \
+            corpus -a/-A; repos -a/-A default and -a require_always/require_single_line/\
+            disallow; 191 adversarial files x 5 styles at 3.0/3.2/3.4 prism/3.4 whitequark \
+            (modifier if/unless/while/until, ternary, elsif, and/or/&&/||, nested defs, \
+            receivers, operators, heredocs, comments, CRLF, multibyte, binary), offenses and \
+            -a/-A",
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,6 +498,45 @@ fn same<'pr>(a: &Node<'pr>, b: &Node<'pr>) -> bool {
         && std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
+/// `ambiguous_operation(node) && ambiguous_enclosing_operation?(operation)`,
+/// given the def's Parser parent. The pattern only asks that the parent
+/// holds a def as its `if`/`unless` branch, its `and`/`or` left side or its
+/// `while`/`until` body: the def being checked may be any child, so a def in
+/// a modifier's condition or on the right of `and`/`or` counts too.
+/// `modifier_form?` is an `if`/`unless` keyword (not `elsif` or a ternary)
+/// or a `while`/`until` (not `while_post`) without `end`; `operator_keyword?`
+/// is any `and`/`or`.
+fn ambiguous_operation(p: &Node<'_>) -> bool {
+    fn def_body(s: Option<ruby_prism::StatementsNode<'_>>) -> bool {
+        s.is_some_and(|s| {
+            let body = s.body();
+            body.len() == 1 && body.iter().all(|n| n.as_def_node().is_some())
+        })
+    }
+    if let Some(i) = p.as_if_node() {
+        // A modifier `if` has no `else` branch.
+        return i.if_keyword_loc().is_some_and(|k| k.as_slice() == b"if")
+            && i.end_keyword_loc().is_none()
+            && def_body(i.statements());
+    }
+    if let Some(u) = p.as_unless_node() {
+        return u.end_keyword_loc().is_none() && def_body(u.statements());
+    }
+    if let Some(w) = p.as_while_node() {
+        return !w.is_begin_modifier() && w.end_keyword_loc().is_none() && def_body(w.statements());
+    }
+    if let Some(w) = p.as_until_node() {
+        return !w.is_begin_modifier() && w.end_keyword_loc().is_none() && def_body(w.statements());
+    }
+    if let Some(a) = p.as_and_node() {
+        return a.left().as_def_node().is_some();
+    }
+    if let Some(o) = p.as_or_node() {
+        return o.left().as_def_node().is_some();
+    }
+    false
+}
+
 fn range(n: &Node<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start() as usize, l.end() as usize)
@@ -600,17 +641,7 @@ impl<'pr> Walker<'_, 'pr> {
                 },
                 _ => false,
             };
-            ctx.ambiguous = if let Some(i) = p2.as_if_node() {
-                i.if_keyword_loc().is_some() && i.end_keyword_loc().is_none()
-            } else if let Some(u) = p2.as_unless_node() {
-                u.end_keyword_loc().is_none()
-            } else if let Some(w) = p2.as_while_node() {
-                w.end_keyword_loc().is_none()
-            } else if let Some(u) = p2.as_until_node() {
-                u.end_keyword_loc().is_none()
-            } else {
-                false
-            };
+            ctx.ambiguous = ambiguous_operation(p2);
             return ctx;
         }
         if let Some(a) = p1.as_arguments_node() {
@@ -635,14 +666,10 @@ impl<'pr> Walker<'_, 'pr> {
             | Node::EnsureNode { .. }
             | Node::RescueNode { .. } => ctx.command_position = true,
             Node::MultiWriteNode { .. } => {}
-            Node::AndNode { .. } => {
-                ctx.ambiguous = p1.as_and_node().is_some_and(|a| same(&a.left(), &me));
-            }
-            Node::OrNode { .. } => {
-                ctx.ambiguous = p1.as_or_node().is_some_and(|a| same(&a.left(), &me));
-            }
             _ => ctx.command_position = emb::is_assignment(p1),
         }
+        // The def is a modifier's condition or either side of `and`/`or`.
+        ctx.ambiguous = ambiguous_operation(p1);
         ctx
     }
 

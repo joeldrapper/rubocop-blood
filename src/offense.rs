@@ -64,12 +64,24 @@ pub struct Edit {
     pub end: usize,
     /// Exact bytes, in the source's encoding (not always UTF-8).
     pub replacement: Vec<u8>,
+    /// How upstream's `--format json` prints the replacement when that is
+    /// not as plain text: see [`ReplacementJson`].
+    pub replacement_json: Option<ReplacementJson>,
+}
+
+/// [`Edit::replacement_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementJson {
     /// A replacement that is not a string (a cop passed an array to
-    /// `corrector.replace`, an upstream bug): upstream's `--format json`
-    /// prints the object as JSON, kept here as that JSON text. Such an edit
-    /// cannot be applied (upstream raises when it tries); `replacement` is
-    /// empty.
-    pub replacement_json: Option<String>,
+    /// `corrector.replace`, an upstream bug): upstream prints the object as
+    /// JSON, kept here as that JSON text. Such an edit cannot be applied
+    /// (upstream raises when it tries); `replacement` is empty.
+    Object(String),
+    /// A string that is not plain UTF-8 text (from a `# encoding: binary`
+    /// source), with its Ruby state, which decides whether the generator
+    /// copies its bytes or raises (see `crate::rstring`). Without one, a
+    /// replacement counts as a binary string with its true coderange.
+    String(crate::rstring::State),
 }
 
 impl Edit {
@@ -97,7 +109,16 @@ pub struct Offense {
     pub severity: Severity,
     /// The message as formatters print it: already annotated with the cop
     /// name, details and style guide URL when those are on.
+    ///
+    /// Plain UTF-8 text unless [`Offense::message_state`] is set; then it is
+    /// the Ruby string's bytes, [`crate::rstring::spell`]ed (a cop that
+    /// quotes a `# encoding: binary` source builds it with
+    /// [`crate::source::SourceFile::quote`]).
     pub message: String,
+    /// The Ruby string `message` stands for, when it is not plain UTF-8
+    /// text: its encoding and cached coderange, which decide what upstream's
+    /// formatters print or raise (see `src/rstring.rs`).
+    pub message_state: Option<crate::rstring::State>,
     pub begin: usize,
     pub end: usize,
     /// The cop could correct it (status is not `:unsupported`).
@@ -156,6 +177,7 @@ impl Default for Offense {
             cop_name: String::new(),
             severity: Severity::Convention,
             message: String::new(),
+            message_state: None,
             begin: 0,
             end: 0,
             correctable: false,
@@ -175,6 +197,53 @@ impl Default for Offense {
 }
 
 impl Offense {
+    /// The message's bytes, as upstream writes them.
+    pub fn message_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self.message_state {
+            None => std::borrow::Cow::Borrowed(self.message.as_bytes()),
+            Some(_) => crate::rstring::unspell(&self.message),
+        }
+    }
+
+    /// The message as the Ruby string upstream's formatters get.
+    pub fn message_rstr(&self) -> crate::rstring::RStr {
+        match self.message_state {
+            None => crate::rstring::RStr::utf8(self.message.as_bytes()),
+            Some(state) => crate::rstring::RStr::new(self.message_bytes().into_owned(), state),
+        }
+    }
+
+    /// The offense with `message_state` set: a cop's message that quotes
+    /// binary source ([`crate::source::Quote`]).
+    pub fn with_message_state(mut self, state: Option<crate::rstring::State>) -> Offense {
+        self.message_state = state;
+        self
+    }
+
+    /// Sets the message from a Ruby string: plain text when it is plain,
+    /// else spelled with its state.
+    pub fn set_message_rstr(&mut self, m: crate::rstring::RStr) {
+        if m.is_plain() {
+            self.message = String::from_utf8(m.bytes).expect("plain is UTF-8");
+            self.message_state = None;
+        } else {
+            self.message = crate::rstring::spell(&m.bytes);
+            self.message_state = Some(m.state());
+        }
+    }
+
+    /// The message after a `Marshal` round trip (upstream's parallel run
+    /// sends offenses from its worker processes): the same bytes and
+    /// encoding, the cached coderange gone.
+    pub fn forget_message_coderange(&mut self) {
+        if let Some(state) = self.message_state {
+            let mut m = self.message_rstr();
+            m.cached = None;
+            debug_assert_eq!(m.enc, state.enc);
+            self.set_message_rstr(m);
+        }
+    }
+
     /// `Offense#correctable?`.
     pub fn is_correctable(&self) -> bool {
         self.correctable && !self.disabled
@@ -213,6 +282,6 @@ impl Offense {
 /// Sorts offenses the way RuboCop does: by line, then column, then cop name.
 pub fn sort(offenses: &mut [Offense]) {
     offenses.sort_by(|a, b| {
-        (a.begin, &a.cop_name, &a.message).cmp(&(b.begin, &b.cop_name, &b.message))
+        (a.begin, &a.cop_name, a.message_bytes()).cmp(&(b.begin, &b.cop_name, b.message_bytes()))
     });
 }

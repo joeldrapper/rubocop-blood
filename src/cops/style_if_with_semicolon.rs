@@ -25,9 +25,11 @@
 //!   is found from the Prism parent: `IfNode`/`UnlessNode` (not a
 //!   `case`/`in` guard) through a one-statement body or `else`, `AndNode`/
 //!   `OrNode`, or a call (the `CallNode` of its receiver or arguments, the
-//!   receiver of `a.b += 1`/`a[i] += 1`/`a.b, c = 1` targets; not the call
-//!   inside a `MatchWriteNode`, which is Parser's `match_with_lvasgn`).
-//! * Sources are the buffer's (`SourceFile::text`: UTF-8, CRLF as LF).
+//!   receiver of `a.b += 1`/`a[i] += 1`/`a.b, c = 1` targets; not an `=~`
+//!   on a static regexp literal, which is Parser's `match_with_lvasgn`
+//!   with or without named captures: also not a `send` for `call_type?`).
+//! * Sources are the buffer's (`SourceFile::exact_text`: UTF-8, CRLF as
+//!   LF, a binary source's bytes kept, back to bytes via `text_bytes`).
 
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
@@ -43,9 +45,9 @@ const MSG_TERNARY: &str = "Do not use `%k %e;` - use a ternary operator instead.
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&IfWithSemicolon),
-    notes: "zero diffs (offenses and correction edits): spec corpus, real-world corpus, both parser engines and adversarial inputs",
+    notes: "0 diffs incl. -a/-A (alone and with all default cops): spec corpus (68), spec suite (223), 10 repo configs, adversarial (unless/then/elsif chains, nesting, paren-needing values, match_with_lvasgn, heredocs, comments, CRLF, Shift_JIS/Latin-1/EUC-JP/binary) on whitequark 2.7/3.3/3.4 and prism 3.3/3.4",
 };
 
 pub struct IfWithSemicolon;
@@ -68,7 +70,11 @@ impl super::NativeCop for IfWithSemicolon {
             "parser_whitequark" => false,
             _ => return Err(format!("unsupported ParserEngine {engine}")),
         };
-        Ok(Box::new(Configured { prism }))
+        let legacy_regexp = !prism && config.target_ruby_version() < 3.3;
+        Ok(Box::new(Configured {
+            prism,
+            legacy_regexp,
+        }))
     }
 
     fn native_autocorrect(&self) -> bool {
@@ -79,23 +85,32 @@ impl super::NativeCop for IfWithSemicolon {
 struct Configured {
     /// `ParserEngine: parser_prism` (Prism's Parser translator).
     prism: bool,
+    /// The Parser gem below Ruby 3.3: a regexp interpolating only plain
+    /// strings is static (`match_with_lvasgn`).
+    legacy_regexp: bool,
 }
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.prism)
+        check(
+            file.source,
+            &file.parse.node(),
+            self.prism,
+            self.legacy_regexp,
+        )
     }
 }
 
 /// Runs the cop over one parsed file; `prism` selects the `parser_prism`
-/// engine's `loc.begin`.
-pub fn check(src: &SourceFile, root: &Node<'_>, prism: bool) -> Vec<Offense> {
+/// engine's `loc.begin`, `legacy_regexp` the Parser gem's static regexps
+/// below Ruby 3.3.
+pub fn check(src: &SourceFile, root: &Node<'_>, prism: bool, legacy_regexp: bool) -> Vec<Offense> {
     let mut c = Checker {
         src,
         prism,
+        legacy_regexp,
         parents: HashMap::new(),
         guards: HashSet::new(),
-        match_write_calls: HashSet::new(),
         ignored: vec![],
         offenses: vec![],
         _p: std::marker::PhantomData,
@@ -231,18 +246,30 @@ fn each_branch<'pr>(v: &IfView<'pr>, f: &mut dyn FnMut(&PNode<'pr>)) {
     }
 }
 
-/// A `send`/`csend` node: a call without a literal block.
-fn call_type<'pr>(n: &Node<'pr>) -> Option<CallNode<'pr>> {
+/// A `send`/`csend` node: a call without a literal block that is not a
+/// `match_with_lvasgn`.
+fn call_type<'pr>(n: &Node<'pr>, legacy: bool) -> Option<CallNode<'pr>> {
     let c = n.as_call_node()?;
-    if matches!(c.block(), Some(Node::BlockNode { .. })) {
+    if matches!(c.block(), Some(Node::BlockNode { .. })) || match_with_lvasgn(&c, legacy) {
         return None;
     }
     Some(c)
 }
 
+/// Parser's `match_op`: `recv =~ arg` with a static regexp literal receiver
+/// (named captures or not) is a `match_with_lvasgn`, not a `send`. An
+/// interpolation of plain strings is static only for the Parser gem below
+/// Ruby 3.3 (`legacy`).
+fn match_with_lvasgn(c: &CallNode<'_>, legacy: bool) -> bool {
+    c.name().as_slice() == b"=~"
+        && c.call_operator_loc().is_none()
+        && c.receiver()
+            .is_some_and(|r| super::mixins::method_complexity::static_regexp(&r, !legacy))
+}
+
 /// A `send` node (not `&.`).
-fn send_type<'pr>(n: &Node<'pr>) -> Option<CallNode<'pr>> {
-    call_type(n).filter(|c| !c.is_safe_navigation())
+fn send_type<'pr>(n: &Node<'pr>, legacy: bool) -> Option<CallNode<'pr>> {
+    call_type(n, legacy).filter(|c| !c.is_safe_navigation())
 }
 
 /// `any_block_type?`.
@@ -305,8 +332,8 @@ fn call_parenthesized(c: &CallNode<'_>) -> bool {
 const ARITHMETIC_OPERATORS: &[&[u8]] = &[b"+", b"-", b"*", b"/", b"%", b"**"];
 
 /// `require_argument_parentheses?`.
-fn require_argument_parentheses(n: &Node<'_>) -> bool {
-    match call_type(n) {
+fn require_argument_parentheses(n: &Node<'_>, legacy: bool) -> bool {
+    match call_type(n, legacy) {
         Some(c) => call_requires_parentheses(&c),
         None => false,
     }
@@ -324,8 +351,8 @@ fn call_requires_parentheses(c: &CallNode<'_>) -> bool {
 }
 
 /// `assignment?`: the `ASSIGNMENTS` types, or a setter `send`/`csend`.
-fn assignment(n: &Node<'_>) -> bool {
-    if let Some(c) = call_type(n) {
+fn assignment(n: &Node<'_>, legacy: bool) -> bool {
+    if let Some(c) = call_type(n, legacy) {
         return c.equal_loc().is_some();
     }
     write_value(n).is_some()
@@ -375,7 +402,7 @@ fn write_value<'pr>(n: &Node<'pr>) -> Option<Node<'pr>> {
 }
 
 /// `lower_precedence_than_ternary?`.
-fn lower_precedence_than_ternary(n: &Node<'_>) -> bool {
+fn lower_precedence_than_ternary(n: &Node<'_>, legacy: bool) -> bool {
     if matches!(
         n,
         Node::AndNode { .. }
@@ -390,34 +417,35 @@ fn lower_precedence_than_ternary(n: &Node<'_>) -> bool {
     ) {
         return true;
     }
-    if let Some(c) = send_type(n)
-        && (prefix_not(&c) || prefix_bang_on_command(&c))
+    if let Some(c) = send_type(n, legacy)
+        && (prefix_not(&c) || prefix_bang_on_command(&c, legacy))
     {
         return true;
     }
-    if command_assignment(n) {
+    if command_assignment(n, legacy) {
         return true;
     }
     keyword_command(n)
 }
 
 /// `prefix_bang_on_command?`.
-fn prefix_bang_on_command(c: &CallNode<'_>) -> bool {
+fn prefix_bang_on_command(c: &CallNode<'_>, legacy: bool) -> bool {
     if !prefix_bang(c) {
         return false;
     }
     let Some(receiver) = c.receiver() else {
         return false;
     };
-    require_argument_parentheses(&receiver) || lower_precedence_than_ternary(&receiver)
+    require_argument_parentheses(&receiver, legacy)
+        || lower_precedence_than_ternary(&receiver, legacy)
 }
 
 /// `command_assignment?`.
-fn command_assignment(n: &Node<'_>) -> bool {
-    if !assignment(n) {
+fn command_assignment(n: &Node<'_>, legacy: bool) -> bool {
+    if !assignment(n, legacy) {
         return false;
     }
-    let value = match call_type(n) {
+    let value = match call_type(n, legacy) {
         // `last_argument` (a setter has no `&blk`).
         Some(c) => c.arguments().and_then(|a| a.arguments().iter().last()),
         None => write_value(n),
@@ -433,11 +461,11 @@ fn command_assignment(n: &Node<'_>) -> bool {
     if let Some(r) = value.as_rescue_modifier_node() {
         value = r.expression();
     }
-    command_value(&value)
+    command_value(&value, legacy)
 }
 
 /// `command_value?`.
-fn command_value(n: &Node<'_>) -> bool {
+fn command_value(n: &Node<'_>, legacy: bool) -> bool {
     // `node = node.send_node if node.any_block_type?`
     if any_block_type(n) {
         if let Some(c) = n.as_call_node() {
@@ -451,7 +479,7 @@ fn command_value(n: &Node<'_>) -> bool {
         // `zsuper`, `lambda`.
         return false;
     }
-    if command_assignment(n) {
+    if command_assignment(n, legacy) {
         return true;
     }
     if n.as_defined_node().is_some() {
@@ -460,12 +488,12 @@ fn command_value(n: &Node<'_>) -> bool {
     if keyword_command(n) {
         return true;
     }
-    if let Some(c) = call_type(n)
+    if let Some(c) = call_type(n, legacy)
         && binary_operator_call(&c)
     {
         return false;
     }
-    require_argument_parentheses(n)
+    require_argument_parentheses(n, legacy)
 }
 
 /// `keyword_command?`: `yield`/`super`/`defined?` with unparenthesized
@@ -529,12 +557,11 @@ impl Parent {
 struct Checker<'a, 'pr> {
     src: &'a SourceFile,
     prism: bool,
+    legacy_regexp: bool,
     /// The Parser parents of `if`/`unless` nodes that have one of interest.
     parents: HashMap<(usize, usize, bool), Parent>,
     /// `case`/`in` guards (Parser's `if_guard`/`unless_guard`).
     guards: HashSet<(usize, usize, bool)>,
-    /// The calls of `MatchWriteNode`s (Parser's `match_with_lvasgn`).
-    match_write_calls: HashSet<(usize, usize)>,
     /// `ignore_node`: the ranges of reported `if`s.
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -542,8 +569,9 @@ struct Checker<'a, 'pr> {
 }
 
 impl<'a, 'pr> Checker<'a, 'pr> {
+    /// `Range#source` (exact: a binary source's bytes spelled).
     fn text(&self, r: (usize, usize)) -> String {
-        self.src.text(r.0, r.1).into_owned()
+        self.src.exact_text(r.0, r.1)
     }
 
     fn mark(&mut self, n: &Node<'pr>, parent: Parent) {
@@ -673,6 +701,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         let message = template
             .replace("%k", &keyword)
             .replace("%e", &self.text(range(&view.predicate)));
+        let message_state = self.src.formatted_state(&message);
 
         let edit = if require_newline || masgn_or_block {
             Edit {
@@ -685,18 +714,21 @@ impl<'a, 'pr> Checker<'a, 'pr> {
             Edit {
                 begin: b,
                 end: e,
-                replacement: self.replacement(&view, parent).into_bytes(),
+                replacement: self.src.text_bytes(&self.replacement(&view, parent)),
                 replacement_json: None,
             }
         };
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            b,
-            e,
-            Some(vec![edit]),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Convention,
+                message,
+                b,
+                e,
+                Some(vec![edit]),
+            )
+            .with_message_state(message_state),
+        );
         self.ignored.push((b, e));
     }
 
@@ -775,7 +807,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
 
     /// `ternary_condition`.
     fn ternary_condition(&self, condition: &Node<'pr>) -> String {
-        if assignment(condition) {
+        if assignment(condition, self.legacy_regexp) {
             format!("({})", self.text(range(condition)))
         } else {
             self.ternary_operand_node(condition)
@@ -791,7 +823,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
     }
 
     fn ternary_operand_node(&self, n: &Node<'pr>) -> String {
-        if lower_precedence_than_ternary(n) {
+        if lower_precedence_than_ternary(n, self.legacy_regexp) {
             format!("({})", self.text(range(n)))
         } else {
             self.build_expression(n)
@@ -800,7 +832,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
 
     /// `build_expression`.
     fn build_expression(&self, n: &Node<'pr>) -> String {
-        if !require_argument_parentheses(n) {
+        if !require_argument_parentheses(n, self.legacy_regexp) {
             return self.text(range(n));
         }
         let c = n.as_call_node().expect("call");
@@ -874,13 +906,10 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
         ruby_prism::visit_or_node(self, node);
     }
 
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        self.match_write_calls.insert(range(&node.call().as_node()));
-        ruby_prism::visit_match_write_node(self, node);
-    }
-
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !self.match_write_calls.contains(&range(&node.as_node())) {
+        // A `match_with_lvasgn` (a `MatchWriteNode`'s call, or `=~` on any
+        // static regexp) is no call parent.
+        if !match_with_lvasgn(node, self.legacy_regexp) {
             if let Some(r) = node.receiver() {
                 self.mark(&r, Parent::call(node, true));
             }
@@ -963,7 +992,7 @@ mod tests {
     fn run_with(src: &str, prism: bool) -> Vec<(String, String, String)> {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&file.raw);
-        check(&file, &parse.node(), prism)
+        check(&file, &parse.node(), prism, !prism)
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];
@@ -1019,6 +1048,10 @@ mod tests {
             corrected("if cond; x = foo a do end else y = bar a rescue nil end\n"),
             "cond ? (x = foo a do end) : (y = bar a rescue nil)\n"
         );
+        // `=~` on a regexp literal is `match_with_lvasgn`, not a send.
+        assert_eq!(corrected("if /x/ =~ a; c end\n"), "/x/ =~ a ? c : nil\n");
+        assert_eq!(corrected("/x/ =~ if a; b end\n"), "/x/ =~ a ? b : nil\n");
+        assert_eq!(corrected("x =~ if a; b end\n"), "x =~ (a ? b : nil)\n");
         assert_eq!(
             corrected("if !foo(a); !bar[b] else dont end\n"),
             "!foo(a) ? !bar[b] : dont\n"

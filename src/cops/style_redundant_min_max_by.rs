@@ -25,9 +25,9 @@ use ruby_prism::{BlockNode, CallNode, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantMinMaxBy";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantMinMaxBy),
-    notes: "",
+    notes: "0 diffs incl. -a/-A corrections: spec corpus (24 offenses), default repos src/default, rubocop spec suite (mini corpus 48 corrections), TargetRubyVersion 2.6/3.4 on the default repos, edge cases at Ruby 2.6/2.7/3.3/3.4/4.0 and with/without --only (|x,|, |x; y|, rest/opt/kw/block/mlhs params, (x), &., ::, parenthesized call, numblock _1/_2, itblock, outer `it` local, |it| it, nested, heredoc receiver, trailing comment, CRLF, ISO-8859-1, Shift_JIS, UTF-8); no options",
 };
 
 pub struct RedundantMinMaxBy;
@@ -53,7 +53,7 @@ impl super::NativeCop for RedundantMinMaxBy {
         let ruby = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: ruby >= 2.7,
-            itblock: ruby >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 

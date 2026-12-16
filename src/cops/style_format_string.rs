@@ -51,12 +51,16 @@ pub const COP_NAME: &str = "Style/FormatString";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&FormatString),
-    notes: "zero diffs (offenses + corrections): spec corpus, real-world corpus with --only, \
-            EnforcedStyle format/sprintf/percent on corpus copies, adversarial -a/-A \
-            (CRLF, multibyte, heredocs, splats, anonymous forwarding, `- 1` per parser \
-            engine); reproduces the `'%s'.%()` NoMethodError",
+    notes: "verified 0 diffs: copdiff on spec corpus, 5 src + 5 default repos (default config), \
+            and EnforcedStyle format/sprintf/percent on default repos + spec corpus + edge dir \
+            under Ruby 2.7, 3.4 and 3.3 with parser_prism (and Preview: true); -a/-A trees \
+            identical per style on the edge dir (CRLF, iso-8859-1, multibyte, heredocs, \
+            multiline/parenthesized args, splats, anonymous forwarding, blocks, csend, \
+            Kernel.format, disable comments, nested calls), spec corpus and corpus files; \
+            reproduces the `'%s'.%()` NoMethodError and the broken percent correction of \
+            calls with a block or block-pass",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

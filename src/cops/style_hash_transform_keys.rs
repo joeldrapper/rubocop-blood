@@ -165,12 +165,17 @@ pub mod hash_transform_method {
             // `safe_autocorrect?` is `cop_config.fetch('Safe') &&
             // cop_config.fetch('SafeAutoCorrect')`.
             let fetch = |k: &str| cop_config.get(k).is_none_or(|v| v.truthy());
+            let ruby = config.target_ruby_version();
             Configured {
                 engine: parser_eq::Engine::from_config(config),
+                flavor: Flavor {
+                    numblock: ruby >= 2.7,
+                    itblock: config.it_block(),
+                },
                 ..Configured::with(
                     cop_name,
                     side,
-                    config.target_ruby_version(),
+                    ruby,
                     fetch("Safe") && fetch("SafeAutoCorrect"),
                 )
             }

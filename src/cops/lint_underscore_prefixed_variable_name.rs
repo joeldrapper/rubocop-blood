@@ -31,7 +31,7 @@
 //! The arena records `loc.name` as `name_loc` (byte offsets into the source
 //! Prism parsed), so ranges come straight from it.
 
-use super::mixins::variable_force::{Hooks, ScopeId, Tree, Type, VarId, VariableForce};
+use super::mixins::variable_force::{Hooks, ScopeId, Type, VarId, VariableForce};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -78,7 +78,7 @@ impl super::NativeCop for UnderscorePrefixedVariableName {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let tree = Tree::for_file(file);
+        let tree = file.variable_force_tree();
         let mut checker = Checker {
             cfg: self,
             offenses: Vec::new(),

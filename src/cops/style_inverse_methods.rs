@@ -18,6 +18,7 @@
 //! raise `Parser::ClobberingError` there, which is reproduced as a cop
 //! error with no offense.
 
+use super::util::parser_args;
 use crate::config::value::{Hash, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -271,20 +272,6 @@ fn parser_body<'pr>(body: Option<Node<'pr>>) -> Body<'pr> {
     Body::Single(b)
 }
 
-/// The call's Parser arguments (a `&blk` counts).
-fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
-    let mut out: Vec<Node<'pr>> = call
-        .arguments()
-        .map(|a| a.arguments().iter().collect())
-        .unwrap_or_default();
-    if let Some(b) = call.block()
-        && b.as_block_argument_node().is_some()
-    {
-        out.push(b);
-    }
-    out
-}
-
 /// `node.const_type? && CAMEL_CASE.match?(node.source)`.
 fn camel_case_constant(node: &Node<'_>) -> bool {
     if node.as_constant_read_node().is_none() && node.as_constant_path_node().is_none() {
@@ -452,7 +439,7 @@ impl<'pr> Walker<'_> {
         }
         if CLASS_COMPARISON_METHODS.contains(&method) {
             let lhs = method_call.receiver().unwrap();
-            let rhs = parser_args(&method_call);
+            let rhs = parser_args(method_call.arguments(), method_call.block());
             let rhs_const =
                 !matches!(kind, Candidate::Block) && rhs.len() == 1 && camel_case_constant(&rhs[0]);
             if camel_case_constant(&lhs) || rhs_const {

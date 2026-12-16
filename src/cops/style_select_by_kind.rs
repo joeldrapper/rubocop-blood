@@ -25,8 +25,8 @@ pub const COP_NAME: &str = "Style/SelectByKind";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&SelectByKind),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff specs+default+src (118), difftest repos and rubocop specs (84), -a/-A repos and mini spec corpus; edge file (|x,|, shadow/rest args, `!`/`not`/`.!`, `&.`, numblock/itblock, Hash/ENV receivers, heredoc, CRLF, multibyte, iso-8859-1) at Ruby 2.6/2.7/3.3/3.4, parser_prism, parser_whitequark, AutoCorrect false; correction text via buffer_bytes",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -34,6 +34,8 @@ pub struct SelectByKind;
 
 struct Configured {
     ruby: f64,
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool,
 }
 
 impl super::NativeCop for SelectByKind {
@@ -48,6 +50,7 @@ impl super::NativeCop for SelectByKind {
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         Ok(Box::new(Configured {
             ruby: config.target_ruby_version(),
+            itblock: config.it_block(),
         }))
     }
 
@@ -60,7 +63,8 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker {
             ruby: self.ruby,
-            src: &file.source.raw,
+            itblock: self.itblock,
+            source: file.source,
             offenses: vec![],
         };
         v.visit(&file.parse.node());
@@ -70,7 +74,8 @@ impl super::ConfiguredCop for Configured {
 
 struct Checker<'a> {
     ruby: f64,
-    src: &'a [u8],
+    itblock: bool,
+    source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
 }
 
@@ -84,11 +89,12 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];
 
 /// Parser's flavour of a Prism block for the target Ruby: `_1` and `it`
-/// are plain identifiers to older parsers.
-fn parser_block_kind(block: &BlockNode<'_>, ruby: f64) -> BlockKind {
+/// are plain identifiers to older parsers (`it` also to parser_whitequark;
+/// `itblock` is `Config#it_block`).
+fn parser_block_kind(block: &BlockNode<'_>, ruby: f64, itblock: bool) -> BlockKind {
     match block_kind(block) {
         BlockKind::Numblock if ruby >= 2.7 => BlockKind::Numblock,
-        BlockKind::Itblock if ruby >= 3.4 => BlockKind::Itblock,
+        BlockKind::Itblock if itblock => BlockKind::Itblock,
         _ => BlockKind::Block,
     }
 }
@@ -149,7 +155,7 @@ impl Checker<'_> {
             String::from_utf8_lossy(name)
         );
         let mut text = format!("{replacement}(").into_bytes();
-        text.extend_from_slice(&self.src[arg.0..arg.1]);
+        self.source.buffer_bytes(arg.0, arg.1, &mut text);
         text.push(b')');
         self.offenses.push(super::util::offense(
             COP_NAME,
@@ -179,7 +185,7 @@ impl Checker<'_> {
         match c.block().and_then(|b| b.as_block_node()) {
             // `(block (call (const _ :Hash) :new ...) ...)`
             Some(b) => {
-                parser_block_kind(&b, self.ruby) == BlockKind::Block
+                parser_block_kind(&b, self.ruby, self.itblock) == BlockKind::Block
                     && name == b"new"
                     && hash_recv()
             }
@@ -208,7 +214,7 @@ impl Checker<'_> {
                 (true, class_check(&not.receiver()?)?)
             }
         };
-        let ok = match parser_block_kind(block, self.ruby) {
+        let ok = match parser_block_kind(block, self.ruby, self.itblock) {
             BlockKind::Numblock => {
                 let max = block.parameters()?.as_numbered_parameters_node()?.maximum();
                 max == 1

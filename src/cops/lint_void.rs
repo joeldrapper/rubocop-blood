@@ -25,10 +25,10 @@
 //!   `ensure` whose body is a `begin` (no `rescue`). Those compare the two
 //!   children with `parser_sexp` (`slot_sexp`) and pass the void context on
 //!   when they are equal. Where `parser_sexp` compares by source text (a
-//!   call with a literal block, an `if`, ...), the Prism node kinds and string
-//!   contents inside are compared too (`opaque_fingerprint`), so `foo { x }`
-//!   with `x` a method call differs from one with `x` a local. Such parts
-//!   that differ only in layout (`foo { v }` vs `foo {  v  }`) still compare
+//!   `def`, a `class`, ...), the Prism node kinds and string contents inside
+//!   are compared too (`opaque_fingerprint`), so `def a; x; end` with `x` a
+//!   method call differs from one with `x` a local. Such parts that differ
+//!   only in layout (`def a; v; end` vs `def a;  v; end`) still compare
 //!   unequal, unlike upstream.
 //! * `inside_each_block`: the nearest enclosing Parser `any_block`, i.e. a
 //!   call with a literal block (its receiver and arguments included), a
@@ -43,6 +43,12 @@
 //!   they are method calls and `it` blocks are plain blocks (`proc?`).
 //! * `__FILE__` is a `str`, `__LINE__` an `int` and `__ENCODING__` a `const`
 //!   whose source is a special keyword (`Variable` message, corrected).
+//! * Under parser_whitequark a spaced sign folds into the numeric literal
+//!   below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+//!   (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
+//!   operand (`util::signed_numeric_operand`): that operand, starting at the
+//!   sign, is the Parser node, so `- 1` is a literal and not a `-@`
+//!   operation.
 //! * Ranges for `RangeHelp#range_with_surrounding_space` are computed on the
 //!   raw source; a `\r\n` counts as one newline, as in Parser's buffer.
 //!   A heredoc's `heredoc_end` is Prism's closing location without its
@@ -50,12 +56,13 @@
 
 use super::util::{
     BlockKind, block_kind, has_parser_args, is_global_const, literal_block, offense, parser_sexp,
-    send_range,
+    send_range, signed_numeric_operand,
 };
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::SourceFile;
+use crate::rstring::State;
+use crate::source::{Quote, SourceFile};
 use ruby_prism::{
     BeginNode, CallNode, DefNode, EmbeddedStatementsNode, EnsureNode, ForNode, ForwardingSuperNode,
     LambdaNode, Node, ParenthesesNode, StatementsNode, SuperNode, Visit,
@@ -121,6 +128,8 @@ pub struct Cfg {
     /// Target Ruby >= 3.4 under `parser_prism`: `it` is a local variable,
     /// `it` blocks are `itblock`s (Parser keeps them a `send` and a `block`).
     ruby34: bool,
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool,
 }
 
 impl super::NativeCop for Void {
@@ -137,7 +146,8 @@ impl super::NativeCop for Void {
             nonmutating: cop_config
                 .get("CheckForMethodsWithNoSideEffects")
                 .is_some_and(Value::truthy),
-            ruby34: config.target_ruby_version() >= 3.4 && config.parser_engine() == "parser_prism",
+            ruby34: config.it_block(),
+            whitequark: config.parser_engine() == "parser_whitequark",
         }))
     }
 
@@ -257,8 +267,10 @@ fn slot_sexp(src: &[u8], slot: Option<Node<'_>>) -> Option<Vec<u8>> {
     }
 }
 
-/// `parser_sexp`, with `begin ... end` (no `rescue`/`ensure`) as `kwbegin`
-/// (also inside parentheses, so both sides of a comparison agree).
+/// `parser_sexp`, with the parts it compares by source text fingerprinted.
+/// Statement lists (`(a; b)`, and `begin ... end` with no `rescue`/`ensure`)
+/// fingerprint each child, as `children_sexp` does for implicit bodies, so
+/// both sides of a comparison agree.
 fn node_sexp(src: &[u8], n: &Node<'_>) -> Vec<u8> {
     if let Some(p) = n.as_parentheses_node() {
         let list: Vec<Node<'_>> = match p.body() {
@@ -415,8 +427,7 @@ fn is_opaque(src: &[u8], n: &Node<'_>) -> bool {
     ) {
         return false;
     }
-    let s = parser_sexp(src, n);
-    s.starts_with(b"(?") || s.starts_with(b"(block?")
+    parser_sexp(src, n).starts_with(b"(?")
 }
 
 fn children_sexp(src: &[u8], tag: &[u8], list: &[Node<'_>]) -> Vec<u8> {
@@ -483,10 +494,18 @@ fn is_literal_type(n: &Node<'_>) -> bool {
     )
 }
 
-/// `entirely_literal?`.
-fn entirely_literal(n: &Node<'_>) -> bool {
+/// `entirely_literal?`; `whitequark` folds spaced signs into literals.
+fn entirely_literal(n: &Node<'_>, whitequark: bool) -> bool {
+    if whitequark
+        && let Some((operand, _)) = n.as_call_node().and_then(|c| signed_numeric_operand(&c))
+    {
+        return entirely_literal(&operand, whitequark);
+    }
     if let Some(a) = n.as_array_node() {
-        return a.elements().iter().all(|e| entirely_literal(&e));
+        return a
+            .elements()
+            .iter()
+            .all(|e| entirely_literal(&e, whitequark));
     }
     let pairs = if let Some(h) = n.as_hash_node() {
         Some(h.elements())
@@ -496,14 +515,16 @@ fn entirely_literal(n: &Node<'_>) -> bool {
     if let Some(elements) = pairs {
         // `each_key`/`each_value` only see `pair`s; `**x` is ignored.
         return elements.iter().all(|e| {
-            e.as_assoc_node()
-                .is_none_or(|p| entirely_literal(&p.key()) && entirely_literal(&p.value()))
+            e.as_assoc_node().is_none_or(|p| {
+                entirely_literal(&p.key(), whitequark) && entirely_literal(&p.value(), whitequark)
+            })
         });
     }
     if let Some(c) = n.as_call_node() {
         return literal_block(&c).is_none()
             && c.name().as_slice() == b"freeze"
-            && c.receiver().is_some_and(|r| entirely_literal(&r));
+            && c.receiver()
+                .is_some_and(|r| entirely_literal(&r, whitequark));
     }
     is_literal_type(n)
 }
@@ -535,20 +556,28 @@ fn parser_args<'pr>(call: &CallNode<'pr>) -> Vec<Node<'pr>> {
 }
 
 impl<'a> Walker<'a> {
-    fn text(&self, (b, e): (usize, usize)) -> String {
-        String::from_utf8_lossy(&self.src[b..e]).replace("\r\n", "\n")
+    /// `node.source` for a message (`format(MSG, x: node.source)`).
+    fn text(&self, (b, e): (usize, usize)) -> Quote {
+        self.source.quote(b, e)
     }
 
     fn add(&mut self, r: (usize, usize), message: String, edits: Option<Vec<Edit>>) {
+        self.add_quoting(r, message, None, edits);
+    }
+
+    /// [`Self::add`] with the message's Ruby string state, for a message
+    /// that `format` built from a quote of a binary source.
+    fn add_quoting(
+        &mut self,
+        r: (usize, usize),
+        message: String,
+        quote: Option<&Quote>,
+        edits: Option<Vec<Edit>>,
+    ) {
         if self.seen.insert(r) {
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                message,
-                r.0,
-                r.1,
-                edits,
-            ));
+            let mut o = offense(COP_NAME, Severity::Warning, message, r.0, r.1, edits);
+            o.message_state = quote.and_then(|q| q.state(State::FORMATTED_BINARY));
+            self.offenses.push(o);
         }
     }
 
@@ -600,6 +629,20 @@ impl<'a> Walker<'a> {
     }
 
     fn check_void_op(&mut self, node: &Node<'_>) {
+        self.check_void_op_at(node, None);
+    }
+
+    /// `check_void_op` on a node whose Parser range starts at `sign` (a
+    /// spaced sign folded into its leftmost literal) when given.
+    fn check_void_op_at(&mut self, node: &Node<'_>, sign: Option<usize>) {
+        if let Some((operand, _)) = self.fold(node) {
+            // Parser's node is the operand: `- 1.abs` is no `-@` operation.
+            return self.check_void_op_at(&operand, Some(node.location().start() as usize));
+        }
+        let shift = |start: usize| match sign {
+            Some(s) if start == node.location().start() as usize => s,
+            _ => start,
+        };
         if let Some(p) = node.as_parentheses_node() {
             // `node = node.children.first while node&.begin_type?`
             if let Some(b) = p.body() {
@@ -646,11 +689,15 @@ impl<'a> Walker<'a> {
         let edits = if args.is_empty() {
             call.receiver().map(|r| {
                 let (b, e) = range(node);
+                let b = shift(b);
                 // `node.receiver.source`, from Parser's buffer (UTF-8, LF).
                 let mut replacement = vec![];
                 let rl = r.location();
-                self.source
-                    .buffer_bytes(rl.start() as usize, rl.end() as usize, &mut replacement);
+                self.source.buffer_bytes(
+                    shift(rl.start() as usize),
+                    rl.end() as usize,
+                    &mut replacement,
+                );
                 vec![Edit {
                     begin: b,
                     end: e,
@@ -748,9 +795,14 @@ impl<'a> Walker<'a> {
     }
 
     fn check_void_expression_nodes(&mut self, node: &Node<'_>, parent: Parent) {
-        let r = range(node);
+        // A spaced sign folded into a literal: Parser's node is the operand,
+        // from the sign.
+        let start = node.location().start() as usize;
+        let folded = self.fold(node).map(|(operand, _)| operand);
+        let node = folded.as_ref().unwrap_or(node);
+        let r = (start, node.location().end() as usize);
         // check_literal
-        if entirely_literal(node)
+        if entirely_literal(node, self.cfg.whitequark)
             && !matches!(
                 node,
                 Node::XStringNode { .. }
@@ -762,10 +814,11 @@ impl<'a> Walker<'a> {
             let edits = if has_interpolation(node) {
                 None
             } else {
-                self.void_removal(node, parent)
+                self.void_removal_from(node, r.0, parent)
             };
-            let msg = format!("Literal `{}` used in void context.", self.text(r));
-            return self.add(r, msg, edits);
+            let q = self.text(r);
+            let msg = format!("Literal `{}` used in void context.", q.text);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         // check_var
         let var = match node {
@@ -778,16 +831,18 @@ impl<'a> Walker<'a> {
             _ => false,
         };
         if var {
-            let msg = format!("Variable `{}` used in void context.", self.text(r));
+            let q = self.text(r);
+            let msg = format!("Variable `{}` used in void context.", q.text);
             let edits = self.void_removal(node, parent);
-            return self.add(r, msg, edits);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         if matches!(
             node,
             Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. }
         ) {
-            let msg = format!("Constant `{}` used in void context.", self.text(r));
-            return self.add(r, msg, None);
+            let q = self.text(r);
+            let msg = format!("Constant `{}` used in void context.", q.text);
+            return self.add_quoting(r, msg, Some(&q), None);
         }
         // check_self
         if node.as_self_node().is_some() {
@@ -796,9 +851,10 @@ impl<'a> Walker<'a> {
         }
         // check_void_expression
         if node.as_defined_node().is_some() || self.lambda_or_proc(node) {
-            let msg = format!("`{}` used in void context.", self.text(r));
+            let q = self.text(r);
+            let msg = format!("`{}` used in void context.", q.text);
             let edits = self.void_removal(node, parent);
-            return self.add(r, msg, edits);
+            return self.add_quoting(r, msg, Some(&q), edits);
         }
         // check_nonmutating
         if self.cfg.nonmutating
@@ -855,12 +911,26 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Under parser_whitequark, a sign call Parser folds into the literal
+    /// below it: the operand (Parser's node, from the sign) and the literal.
+    fn fold<'pr>(&self, node: &Node<'pr>) -> Option<(Node<'pr>, Node<'pr>)> {
+        if !self.cfg.whitequark {
+            return None;
+        }
+        signed_numeric_operand(&node.as_call_node()?)
+    }
+
     /// `autocorrect_void_expression`'s removal, if it makes one.
     fn void_removal(&self, node: &Node<'_>, parent: Parent) -> Option<Vec<Edit>> {
+        self.void_removal_from(node, range(node).0, parent)
+    }
+
+    /// `void_removal` of a node whose Parser range starts at `b`.
+    fn void_removal_from(&self, node: &Node<'_>, b: usize, parent: Parent) -> Option<Vec<Edit>> {
         if parent == Parent::Cond || self.defs.last() == Some(&true) {
             return None;
         }
-        let (b, mut e) = range(node);
+        let mut e = range(node).1;
         if let Some(h) = heredoc_end(node, self.src) {
             e = e.max(h);
         }

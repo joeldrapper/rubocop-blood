@@ -78,6 +78,12 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
         };
         w.visit(&file.parse.node());
+        // `REPLACEMENT_METHODS` values are Symbols (the removal is a String).
+        let len = file.source.raw.len();
+        for o in &mut w.offenses {
+            o.corrector =
+                super::util::symbol_corrector(len, &o.edits, |e| !e.replacement.is_empty());
+        }
         w.offenses
     }
 }

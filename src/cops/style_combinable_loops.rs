@@ -12,22 +12,21 @@
 //!   sibling, so it never matters whether Parser calls its parent `begin`.
 //! * `any_block` loops are `CallNode`s with a literal `BlockNode` (lambdas and
 //!   `super` blocks never have an `each` name). `numblock` exists from Ruby
-//!   2.7 and `itblock` from 3.4; below that a numbered/`it` block is a plain
+//!   2.7 and `itblock` from 3.4 under parser_prism; below that a numbered/`it` block is a plain
 //!   block with empty `(args)`. A block's `body` is `nil` when Prism's is;
 //!   it is `rescue`/`ensure` exactly when Prism's body is a `BeginNode`.
 //! * `receiver` (`(any_block (call $_ ...) ...)`, so `&.` and `.` match) and
-//!   the send's arguments compare with Parser `==` through `util::ParserEq`;
-//!   calls, with their literal blocks, are taken apart here (`ParserEq`
-//!   compares a block by its source text), so `a.map { |x| x }.each` equals
-//!   `a.map {|x| x}.each`. Other nodes `ParserEq` has no case for still
-//!   compare by source text.
-//!   `node.arguments == sibling.arguments` compares Parser `args` nodes, built
-//!   here from Prism's parameters (no `procarg0`: `|a|` equals `|a,|`, a
+//!   the send's arguments compare with Parser `==` through `util::ParserEq`
+//!   (with the target's `numblock` and `it_blocks`), so `a.map { |x| x }.each`
+//!   equals `a.map {|x| x}.each`.
+//!   `node.arguments == sibling.arguments` compares Parser `args` nodes
+//!   (`ParserEq::block_params`: no `procarg0`, `|a|` equals `|a,|`, a
 //!   trailing comma or `||` adds nothing); a numbered or `it` block's
 //!   `arguments` is `[]`, never equal to an `args` node, and its
 //!   `argument_list` is `_1.._max` or `[it]`.
 //! * The `for` loop's `variable` and `collection` compare the same way; the
-//!   variable is `lvasgn`/`ivasgn`/... or an `mlhs` (parentheses dropped).
+//!   variable is `lvasgn`/`ivasgn`/... or an `mlhs` (parentheses dropped,
+//!   `ParserEq::target_sexp`).
 //! * `loop_opening` of a block is Parser's `args` range (`|...|`, also `||`)
 //!   for a plain block with parameters, else the `{`/`do`; of a `for`, its
 //!   `do` or else its collection. `body.first_line` is the line of the first
@@ -36,7 +35,7 @@
 //!   takes here ends in `\s`, so `\r\n` needs no special casing.
 //! * `enabled_lines?` is `FileContext::offense_enabled`.
 
-use super::util::{ParserEq, literal_block, offense, parser_args, signed_numeric};
+use super::util::{BlockParams, ParserEq, literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -55,10 +54,10 @@ pub const COP: super::Cop = super::Cop {
 /// The native-cop hook ([`super::NativeCop`]).
 pub struct CombinableLoops;
 
-/// Which Prism blocks are Parser `numblock`s and `itblock`s.
+/// Whether `_1` blocks are Parser `numblock`s (`itblock`s follow
+/// `util::parser_it_blocks`).
 struct Cfg {
     numblock: bool,
-    itblock: bool,
 }
 
 impl super::NativeCop for CombinableLoops {
@@ -79,7 +78,6 @@ impl super::NativeCop for CombinableLoops {
         let target = config.target_ruby_version();
         Ok(Box::new(Cfg {
             numblock: target >= 2.7,
-            itblock: target >= 3.4,
         }))
     }
 }
@@ -98,7 +96,6 @@ impl super::ConfiguredCop for Cfg {
             );
         }
         let mut v = Checker {
-            cfg: self,
             file,
             src: &file.source.raw,
             eq: ParserEq {
@@ -106,8 +103,10 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: whitequark,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
+                numblock: self.numblock,
             },
             comments,
             kwbegin: HashSet::new(),
@@ -118,19 +117,7 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-/// Parser's view of a block's parameters (`arguments`/`argument_list`).
-#[derive(PartialEq)]
-enum Params {
-    /// A `block`'s `args` node.
-    Args(Vec<u8>),
-    /// A `numblock` with its highest numbered parameter.
-    Num(u8),
-    /// An `itblock`.
-    It,
-}
-
 struct Checker<'a, 'f> {
-    cfg: &'a Cfg,
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     eq: ParserEq<'a>,
@@ -163,70 +150,9 @@ impl<'pr> Checker<'_, '_> {
         self.file.source.line_index().line_of(byte)
     }
 
+    /// Parser `==` of a node.
     fn sexp(&self, n: Option<Node<'_>>) -> Option<Vec<u8>> {
-        n.map(|n| self.sx(&n))
-    }
-
-    /// Parser `==` of a node: `ParserEq`, except that calls (and the
-    /// literal blocks `ParserEq` compares by source text) are taken apart
-    /// here, so `foo.map { |x| x }.each` equals `foo.map {|x| x}.each`.
-    fn sx(&self, n: &Node<'_>) -> Vec<u8> {
-        let Some(c) = n.as_call_node() else {
-            return self.eq.sexp(n);
-        };
-        if self.eq.fold_signed_numeric && signed_numeric(&c).is_some() {
-            return self.eq.sexp(n);
-        }
-        let mut out = vec![];
-        let block = literal_block(&c);
-        if let Some(b) = &block {
-            out.extend_from_slice(b"(block ");
-            match self.params(b) {
-                Params::Args(a) => out.extend(a),
-                Params::Num(m) => out.extend_from_slice(format!("(num {m})").as_bytes()),
-                Params::It => out.extend_from_slice(b"(it)"),
-            }
-            out.push(b' ');
-            match b.body() {
-                None => out.extend_from_slice(b"nil"),
-                Some(body) => match body.as_statements_node() {
-                    Some(st) if st.body().len() == 1 => {
-                        out.extend(self.sx(&st.body().iter().next().expect("statement")));
-                    }
-                    Some(st) => {
-                        out.extend_from_slice(b"(begin");
-                        for x in &st.body() {
-                            out.push(b' ');
-                            out.extend(self.sx(&x));
-                        }
-                        out.push(b')');
-                    }
-                    None => out.extend(self.eq.sexp(&body)),
-                },
-            }
-            out.push(b' ');
-        }
-        out.extend_from_slice(if c.is_safe_navigation() {
-            b"(csend "
-        } else {
-            b"(send "
-        });
-        match c.receiver() {
-            Some(r) => out.extend(self.sx(&r)),
-            None => out.extend_from_slice(b"nil"),
-        }
-        let name = c.name();
-        out.extend_from_slice(format!(" {}:", name.as_slice().len()).as_bytes());
-        out.extend_from_slice(name.as_slice());
-        for a in parser_args(c.arguments(), c.block()) {
-            out.push(b' ');
-            out.extend(self.sx(&a));
-        }
-        out.push(b')');
-        if block.is_some() {
-            out.push(b')');
-        }
-        out
+        n.map(|n| self.eq.sexp(&n))
     }
 
     /// `node.parent&.begin_type?` for the statements, then both callbacks.
@@ -267,7 +193,7 @@ impl<'pr> Checker<'_, '_> {
         let Some(sibling) = list[i - 1].as_for_node() else {
             return;
         };
-        if self.sx(&node.collection()) != self.sx(&sibling.collection()) {
+        if self.eq.sexp(&node.collection()) != self.eq.sexp(&sibling.collection()) {
             return;
         }
         if node.statements().is_none() || sibling.statements().is_none() {
@@ -292,7 +218,7 @@ impl<'pr> Checker<'_, '_> {
         };
         let args = |c: &CallNode<'_>| -> Vec<Vec<u8>> {
             c.arguments()
-                .map(|a| a.arguments().iter().map(|x| self.sx(&x)).collect())
+                .map(|a| a.arguments().iter().map(|x| self.eq.sexp(&x)).collect())
                 .unwrap_or_default()
         };
         s.name().as_slice() == n.name().as_slice()
@@ -331,7 +257,7 @@ impl<'pr> Checker<'_, '_> {
 
     /// `combinable_fors?(node, sibling)`.
     fn combinable_fors(&self, node: &ForNode<'pr>, sibling: &ForNode<'pr>) -> bool {
-        self.target(&node.index()) == self.target(&sibling.index())
+        self.eq.target_sexp(&node.index()) == self.eq.target_sexp(&sibling.index())
             && !self.directive_after_opening(
                 self.for_opening(node).0,
                 &node.statements().expect("for body"),
@@ -356,7 +282,7 @@ impl<'pr> Checker<'_, '_> {
 
     /// `loop_opening` of a block.
     fn block_opening(&self, block: &BlockNode<'_>) -> (usize, usize) {
-        if let (Params::Args(_), Some(p)) = (self.params(block), block.parameters())
+        if let (BlockParams::Args(_), Some(p)) = (self.params(block), block.parameters())
             && p.as_block_parameters_node().is_some()
         {
             return range(&p);
@@ -464,156 +390,8 @@ impl<'pr> Checker<'_, '_> {
     }
 
     /// Parser's `arguments`/`argument_list` of a block.
-    fn params(&self, block: &BlockNode<'_>) -> Params {
-        let mut out = b"(args".to_vec();
-        match block.parameters() {
-            Some(p) if p.as_numbered_parameters_node().is_some() => {
-                if self.cfg.numblock {
-                    return Params::Num(p.as_numbered_parameters_node().unwrap().maximum());
-                }
-            }
-            Some(p) if p.as_it_parameters_node().is_some() => {
-                if self.cfg.itblock {
-                    return Params::It;
-                }
-            }
-            Some(p) => {
-                if let Some(bp) = p.as_block_parameters_node() {
-                    if let Some(ps) = bp.parameters() {
-                        self.parameters(&ps, &mut out);
-                    }
-                    for l in &bp.locals() {
-                        self.param(&l, &mut out);
-                    }
-                }
-            }
-            None => {}
-        }
-        out.push(b')');
-        Params::Args(out)
-    }
-
-    fn parameters(&self, ps: &ruby_prism::ParametersNode<'_>, out: &mut Vec<u8>) {
-        for n in &ps.requireds() {
-            self.param(&n, out);
-        }
-        for n in &ps.optionals() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.rest() {
-            self.param(&n, out);
-        }
-        for n in &ps.posts() {
-            self.param(&n, out);
-        }
-        for n in &ps.keywords() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.keyword_rest() {
-            self.param(&n, out);
-        }
-        if let Some(n) = ps.block() {
-            self.param(&n, out);
-        }
-    }
-
-    /// One Parser argument node (none for an implicit rest, `|a,|`).
-    fn param(&self, n: &Node<'_>, out: &mut Vec<u8>) {
-        let name = |out: &mut Vec<u8>, tag: &str, id: Option<ruby_prism::ConstantId<'_>>| {
-            out.extend_from_slice(format!(" ({tag}").as_bytes());
-            if let Some(id) = id {
-                let id = id.as_slice();
-                out.extend_from_slice(format!(" {}:", id.len()).as_bytes());
-                out.extend_from_slice(id);
-            }
-        };
-        if let Some(p) = n.as_required_parameter_node() {
-            name(out, "arg", Some(p.name()));
-        } else if let Some(p) = n.as_optional_parameter_node() {
-            name(out, "optarg", Some(p.name()));
-            out.push(b' ');
-            out.extend(self.eq.sexp(&p.value()));
-        } else if let Some(p) = n.as_rest_parameter_node() {
-            name(out, "restarg", p.name());
-        } else if let Some(p) = n.as_required_keyword_parameter_node() {
-            name(out, "kwarg", Some(p.name()));
-        } else if let Some(p) = n.as_optional_keyword_parameter_node() {
-            name(out, "kwoptarg", Some(p.name()));
-            out.push(b' ');
-            out.extend(self.eq.sexp(&p.value()));
-        } else if let Some(p) = n.as_keyword_rest_parameter_node() {
-            name(out, "kwrestarg", p.name());
-        } else if n.as_no_keywords_parameter_node().is_some() {
-            name(out, "kwnilarg", None);
-        } else if let Some(p) = n.as_block_parameter_node() {
-            name(out, "blockarg", p.name());
-        } else if let Some(p) = n.as_block_local_variable_node() {
-            name(out, "shadowarg", Some(p.name()));
-        } else if let Some(m) = n.as_multi_target_node() {
-            name(out, "mlhs", None);
-            for x in &m.lefts() {
-                self.param(&x, out);
-            }
-            if let Some(r) = m.rest() {
-                self.param(&r, out);
-            }
-            for x in &m.rights() {
-                self.param(&x, out);
-            }
-        } else if let Some(s) = n.as_splat_node() {
-            // `*a` inside a destructuring parameter.
-            let id = s
-                .expression()
-                .and_then(|e| e.as_required_parameter_node())
-                .map(|r| r.name());
-            name(out, "restarg", id);
-        } else if n.as_implicit_rest_node().is_some() {
-            return;
-        } else {
-            name(out, "?", None);
-            out.extend_from_slice(n.location().as_slice());
-        }
-        out.push(b')');
-    }
-
-    /// Parser's node for a `for` loop's variable.
-    fn target(&self, n: &Node<'_>) -> Vec<u8> {
-        let mut out = vec![];
-        self.target_into(n, &mut out);
-        out
-    }
-
-    fn target_into(&self, n: &Node<'_>, out: &mut Vec<u8>) {
-        let named = |out: &mut Vec<u8>, tag: &str, id: &[u8]| {
-            out.extend_from_slice(format!("({tag} {}:", id.len()).as_bytes());
-            out.extend_from_slice(id);
-        };
-        if let Some(t) = n.as_local_variable_target_node() {
-            named(out, "lvasgn", t.name().as_slice());
-        } else if let Some(t) = n.as_instance_variable_target_node() {
-            named(out, "ivasgn", t.name().as_slice());
-        } else if let Some(t) = n.as_class_variable_target_node() {
-            named(out, "cvasgn", t.name().as_slice());
-        } else if let Some(t) = n.as_global_variable_target_node() {
-            named(out, "gvasgn", t.name().as_slice());
-        } else if let Some(m) = n.as_multi_target_node() {
-            out.extend_from_slice(b"(mlhs");
-            for x in m.lefts().iter().chain(m.rest()).chain(m.rights().iter()) {
-                out.push(b' ');
-                self.target_into(&x, out);
-            }
-        } else if let Some(s) = n.as_splat_node() {
-            out.extend_from_slice(b"(splat");
-            if let Some(e) = s.expression() {
-                out.push(b' ');
-                self.target_into(&e, out);
-            }
-        } else if n.as_implicit_rest_node().is_some() {
-            out.extend_from_slice(b"(implicit");
-        } else {
-            named(out, "?", n.location().as_slice());
-        }
-        out.push(b')');
+    fn params(&self, block: &BlockNode<'_>) -> BlockParams {
+        self.eq.block_params(block.parameters())
     }
 }
 

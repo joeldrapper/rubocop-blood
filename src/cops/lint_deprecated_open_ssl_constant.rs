@@ -18,7 +18,9 @@
 //!   UTF-8 string: in a source that is neither UTF-8 nor binary, an
 //!   literal's characters are transcoded and its escaped bytes kept;
 //!   invalid UTF-8 makes upstream's `tr` raise `ArgumentError`.
-//!   In a binary source, values are lossy and case mapping is ASCII only.
+//!   In a binary source, texts and values keep their bytes
+//!   (`rstring::spell`ed; corrections and the message write them as they
+//!   are) and case mapping is ASCII only.
 //!   Every other argument contributes its source text.
 //! * Texts compared or copied (`OpenSSL::Cipher`, the constant name, the
 //!   arguments) are `Range#source` (`SourceFile::text`); so `::OpenSSL::Cipher`
@@ -93,8 +95,10 @@ impl super::ConfiguredCop for Cfg {
                 file_path: None,
                 fold_signed_numeric: false,
                 legacy_static_regexp: false,
+                it_blocks: crate::cops::util::parser_it_blocks(file.config),
                 stale_heredoc_hash: false,
                 transcoded: false,
+                numblock: true,
             },
             offenses: vec![],
             fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
@@ -187,8 +191,12 @@ enum Enc {
 }
 
 impl Walker<'_, '_> {
+    /// `Range#source`; spelled bytes in a binary source.
     fn text(&self, (b, e): (usize, usize)) -> String {
-        self.file.source.text(b, e).into_owned()
+        match self.enc {
+            Enc::Binary => self.file.source.quote(b, e).text,
+            _ => self.file.source.text(b, e).into_owned(),
+        }
     }
 
     fn node_text(&self, n: &Node<'_>) -> String {
@@ -213,7 +221,7 @@ impl Walker<'_, '_> {
             String::from_utf8_lossy(u).into_owned()
         } else {
             match self.enc {
-                Enc::Binary => String::from_utf8_lossy(u).into_owned(),
+                Enc::Binary => crate::rstring::spell(u),
                 Enc::Utf8 => match std::str::from_utf8(u) {
                     Ok(v) => v.to_string(),
                     Err(_) => return Some(Err(Failure::InvalidByte)),
@@ -338,12 +346,20 @@ impl Walker<'_, '_> {
             "Use `{openssl_class}.{method}({replacement})` instead of `{}`.",
             self.text(send.range)
         );
+        let binary = matches!(self.enc, Enc::Binary);
         let edit = |(begin, end): (usize, usize), text: String| Edit {
             begin,
             end,
-            replacement: text.into_bytes(),
+            replacement: if binary {
+                crate::rstring::unspell(&text).into_owned()
+            } else {
+                text.into_bytes()
+            },
             replacement_json: None,
         };
+        // `format` with a binary source's non-ASCII text.
+        let message_state =
+            (binary && !message.is_ascii()).then_some(crate::rstring::State::FORMATTED_BINARY);
         let edits = vec![
             edit(span(&alg.delimiter_loc()), String::new()),
             edit(span(&alg.name_loc()), String::new()),
@@ -352,14 +368,17 @@ impl Walker<'_, '_> {
                 format!("{method}({replacement})"),
             ),
         ];
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Warning,
-            message,
-            send.range.0,
-            send.range.1,
-            Some(edits),
-        ));
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Warning,
+                message,
+                send.range.0,
+                send.range.1,
+                Some(edits),
+            )
+            .with_message_state(message_state),
+        );
     }
 
     fn replacement_args<'pr>(

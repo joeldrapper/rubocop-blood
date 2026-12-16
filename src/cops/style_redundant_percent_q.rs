@@ -12,7 +12,9 @@
 use super::style_string_literals::{double_quotes_required, line_chunks};
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
+use crate::source::SourceFile;
 use ruby_prism::{InterpolatedStringNode, Location, Node, StringNode, Visit};
+use std::cell::OnceCell;
 
 pub const COP_NAME: &str = "Style/RedundantPercentQ";
 
@@ -20,9 +22,9 @@ const DYNAMIC_MSG: &str = ", or for dynamic strings that contain double quotes";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantPercentQ),
-    notes: "zero offense diffs: spec corpus, real-world corpus (default and own config); no options",
+    notes: "zero diffs: spec corpus (incl. Lint/RedundantCopDisableDirective groups naming it), 5 repos (own + default config, and --only), autocorrect -a/-A --only on repos and spec corpus; edge fixtures (every delimiter, #{ in %q, escapes, multi-line, CRLF, lone CR, ISO-8859-1, binary, Shift_JIS, EUC-JP, BOM, heredoc-adjacent, &., numblock/itblock) at TargetRubyVersion 2.7 and 3.4 incl. edits and -a/-A; no options",
 };
 
 pub struct RedundantPercentQ;
@@ -49,13 +51,14 @@ impl super::NativeCop for RedundantPercentQ {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(file.source, &file.parse.node())
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
     let mut v = Checker {
-        src,
+        source,
+        buffer: OnceCell::new(),
         offenses: vec![],
     };
     v.visit(root);
@@ -63,34 +66,52 @@ pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
 }
 
 struct Checker<'a> {
-    src: &'a [u8],
+    source: &'a SourceFile,
+    /// `Buffer#source` with its map to raw offsets, when it differs from
+    /// the raw bytes; built on the first `%q`/`%Q` literal.
+    buffer: OnceCell<Option<(Vec<u8>, Vec<u32>)>>,
     offenses: Vec<Offense>,
 }
 
 impl Checker<'_> {
-    /// `check(node)` for a literal with `loc.begin`/`loc.end`; `str_type`
-    /// is whether Parser makes it a `str`.
+    /// The text Parser's buffer holds (UTF-8, CRLF turned into LF) and the
+    /// raw byte range `begin..end` mapped into it. Every test is a regexp on
+    /// `node.source`, so scanning the raw bytes would see the `\r` of `\r\n`
+    /// and, in Shift_JIS, a `\` that is the second byte of a character.
+    fn buffer_range(&self, begin: usize, end: usize) -> (&[u8], usize, usize) {
+        match self.buffer.get_or_init(|| self.source.buffer_source()) {
+            None => (&self.source.raw, begin, end),
+            Some((buf, map)) => {
+                let at = |raw: usize| map.partition_point(|&r| (r as usize) < raw);
+                (buf, at(begin), at(end))
+            }
+        }
+    }
+
+    /// `check(node)` for a literal with `loc.begin`/`loc.end`; `content` is
+    /// a `StringNode`'s content range (whether Parser makes it a `str` is
+    /// decided here), `None` for an `InterpolatedStringNode` (a `dstr`).
     fn check(
         &mut self,
         loc: Location<'_>,
         opening: Location<'_>,
         closing: Location<'_>,
-        str_type: bool,
+        content: Option<Location<'_>>,
     ) {
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
-        let raw = &self.src[begin..end];
+        let raw = &self.source.raw[begin..end];
         if !(raw.starts_with(b"%q") || raw.starts_with(b"%Q")) {
             return;
         }
-        // `node.source` comes from Parser's buffer, which drops the `\r` of `\r\n`.
-        let normalized;
-        let s: &[u8] = if raw.windows(2).any(|w| w == b"\r\n") {
-            normalized = normalize_crlf(raw);
-            &normalized
-        } else {
-            raw
-        };
-        let capital = s.starts_with(b"%Q");
+        let capital = raw.starts_with(b"%Q");
+        // `node.str_type?`: Parser splits a multi-line static literal into a
+        // `dstr` of its lines.
+        let str_type = content.is_some_and(|c| {
+            let (buf, cb, ce) = self.buffer_range(c.start() as usize, c.end() as usize);
+            line_chunks(buf, cb, ce, capital).len() <= 1
+        });
+        let (buf, b, e) = self.buffer_range(begin, end);
+        let s = &buf[b..e];
         // interpolated_quotes?
         if s.contains(&b'\'') && s.contains(&b'"') {
             return;
@@ -137,17 +158,6 @@ impl Checker<'_> {
             Some(edits),
         ));
     }
-}
-
-fn normalize_crlf(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    for (i, &b) in s.iter().enumerate() {
-        if b == b'\r' && s.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(b);
-    }
-    out
 }
 
 /// `STRING_INTERPOLATION_REGEXP` (`/#\{.+\}/`): a `#{` followed, on the same
@@ -225,23 +235,13 @@ fn double_quotes_delimiter(s: &[u8]) -> bool {
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_string_node(&mut self, node: &StringNode<'pr>) {
         if let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc()) {
-            let content = node.content_loc();
-            let interpolating = opening.as_slice().starts_with(b"%Q");
-            let str_type = line_chunks(
-                self.src,
-                content.start() as usize,
-                content.end() as usize,
-                interpolating,
-            )
-            .len()
-                <= 1;
-            self.check(node.location(), opening, closing, str_type);
+            self.check(node.location(), opening, closing, Some(node.content_loc()));
         }
     }
 
     fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
         if let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc()) {
-            self.check(node.location(), opening, closing, false);
+            self.check(node.location(), opening, closing, None);
         }
         ruby_prism::visit_interpolated_string_node(self, node);
     }
@@ -251,10 +251,15 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 mod tests {
     use super::*;
 
-    fn run(src: &str) -> Vec<(String, String)> {
-        let result = ruby_prism::parse(src.as_bytes());
+    fn offenses(src: &[u8]) -> Vec<Offense> {
+        let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node())
+        let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
+        check(&source, &result.node())
+    }
+
+    fn run(src: &str) -> Vec<(String, String)> {
+        offenses(src.as_bytes())
             .into_iter()
             .map(|o| {
                 let mut out = src.as_bytes().to_vec();
@@ -285,5 +290,15 @@ mod tests {
         assert_eq!(run("%Q(\n  \"x\\t\"\n)").len(), 1);
         assert!(run("\"%Q(a)#{b}\"").is_empty());
         assert_eq!(run("%Q(#{%q(x)})").len(), 2);
+    }
+
+    #[test]
+    fn tests_run_on_the_buffer_source() {
+        // CRLF: `node.source` has LF only.
+        assert_eq!(run("%Q(\"x\"\r\n\\t)").len(), 1);
+        assert!(run("%q(#{x}\r\n} it's)").is_empty());
+        // Shift_JIS `\x95\x5c` is one character, not a backslash.
+        let sjis = b"# encoding: shift_jis\na = %q(\x95\x5c)\nb = %q(\"\x95\x5c\")\n";
+        assert_eq!(offenses(sjis).len(), 2);
     }
 }

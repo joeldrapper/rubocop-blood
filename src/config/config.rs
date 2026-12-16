@@ -10,7 +10,7 @@ use super::target_ruby::{self, TargetRuby};
 use super::value::{Hash, Value, hget, hkey};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// A cop's configuration: `Config#for_cop` (the cop's own section with
 /// `Enabled` resolved) or `Config#for_badge` (merged onto its department's
@@ -79,6 +79,17 @@ pub struct Config {
     cop_cache: Mutex<HashMap<String, Arc<CopConfig>>>,
     cops: OnceLock<HashMap<String, Arc<CopConfig>>>,
     badges: OnceLock<HashMap<String, Arc<CopConfig>>>,
+    /// [`CopFilter`]s by cop, built on first use.
+    filters: RwLock<HashMap<String, Arc<CopFilter>>>,
+}
+
+/// What [`Config::cop_filter`] caches for a cop.
+struct CopFilter {
+    gems_ok: bool,
+    ruby_ok: bool,
+    rails_ok: bool,
+    include: Option<Value>,
+    exclude: Option<Value>,
 }
 
 impl std::fmt::Debug for Config {
@@ -105,6 +116,7 @@ impl Config {
             cop_cache: Mutex::new(HashMap::new()),
             cops: OnceLock::new(),
             badges: OnceLock::new(),
+            filters: RwLock::new(HashMap::new()),
         }
     }
 
@@ -332,6 +344,13 @@ impl Config {
             Some(c) => c.clone(),
             None => Arc::new(self.compute_for_badge(cop)),
         }
+    }
+
+    /// The badge configuration of a cop among [`Self::cop_keys`], without
+    /// computing it again.
+    pub fn cached_badge(&self, cop: &str) -> Option<Arc<CopConfig>> {
+        self.for_badge(cop)?;
+        self.badges.get()?.get(cop).cloned()
     }
 
     pub fn for_badge_owned(&self, cop: &str) -> CopConfig {
@@ -602,19 +621,61 @@ impl Config {
     /// `Cop::Base#relevant_file?` for `cop` (Include/Exclude of its badge
     /// configuration, and its `requires_gem` declarations).
     pub fn cop_relevant_file(&self, cop: &str, path: &Path) -> bool {
-        let file = path.to_string_lossy();
-        if !self.target_satisfies_gem_requirements(cop) {
+        let f = self.cop_filter(cop);
+        if !f.gems_ok {
             return false;
         }
-        let cfg = self.for_badge_owned(cop);
-        let include = cfg.get("Include").filter(|v| v.truthy());
-        let exclude = cfg.get("Exclude").filter(|v| v.truthy());
+        let (include, exclude) = (f.include.as_ref(), f.exclude.as_ref());
         if include.is_none() && exclude.is_none() {
             return true;
         }
+        let file = path.to_string_lossy();
         file == "(string)"
             || (self.file_name_matches_any(&file, include, true)
                 && !self.file_name_matches_any(&file, exclude, false))
+    }
+
+    /// The path-independent parts of [`Self::cop_relevant_file`],
+    /// [`Self::cop_supports_target_ruby`] and
+    /// [`Self::cop_supports_target_rails`], computed once per cop: the
+    /// runner asks them for every cop on every file.
+    fn cop_filter(&self, cop: &str) -> Arc<CopFilter> {
+        if let Some(f) = self
+            .filters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cop)
+        {
+            return f.clone();
+        }
+        let owned;
+        let cfg = match self.for_badge(cop) {
+            Some(c) => c,
+            None => {
+                owned = self.compute_for_badge(cop);
+                &owned
+            }
+        };
+        let meta = self.cop_meta(cop);
+        let f = Arc::new(CopFilter {
+            gems_ok: self.target_satisfies_gem_requirements(cop),
+            ruby_ok: meta.as_ref().is_none_or(|m| {
+                let v = || self.target_ruby_version();
+                m.min_ruby.is_none_or(|m| v() >= m) && m.max_ruby.is_none_or(|m| v() <= m)
+            }),
+            rails_ok: match meta.as_ref().and_then(|m| m.min_rails) {
+                Some(min) => self.target_rails_version() >= min,
+                None => true,
+            },
+            include: cfg.get("Include").filter(|v| v.truthy()).cloned(),
+            exclude: cfg.get("Exclude").filter(|v| v.truthy()).cloned(),
+        });
+        self.filters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(cop.to_string())
+            .or_insert(f)
+            .clone()
     }
 
     fn file_name_matches_any(&self, file: &str, patterns: Option<&Value>, default: bool) -> bool {
@@ -692,19 +753,12 @@ impl Config {
     /// (`minimum_target_ruby_version` / `maximum_target_ruby_version`), as
     /// `Team#roundup_relevant_cops` checks.
     pub fn cop_supports_target_ruby(&self, cop: &str) -> bool {
-        let Some(meta) = self.cop_meta(cop) else {
-            return true;
-        };
-        let v = self.target_ruby_version();
-        meta.min_ruby.is_none_or(|m| v >= m) && meta.max_ruby.is_none_or(|m| v <= m)
+        self.cop_filter(cop).ruby_ok
     }
 
     /// Whether the cop's class supports the target Rails version.
     pub fn cop_supports_target_rails(&self, cop: &str) -> bool {
-        match self.cop_meta(cop).and_then(|m| m.min_rails) {
-            Some(min) => self.target_rails_version() >= min,
-            None => true,
-        }
+        self.cop_filter(cop).rails_ok
     }
 
     // ---- versions ----
@@ -746,6 +800,20 @@ impl Config {
         } else {
             raw
         }
+    }
+
+    /// Whether upstream's AST has Ruby 3.4's `itblock` and `it` lvar: target
+    /// Ruby 3.4 or later under a Prism engine. Parser's `Ruby34` grammar
+    /// (`parser_whitequark`) has neither: there `x.each { it }` is a plain
+    /// `block` with empty args and `it` is `(send nil :it)`, as before 3.4.
+    /// Cheap enough to call per file: at 3.4+ `default` is a Prism engine,
+    /// so only an explicit `parser_whitequark` turns it off.
+    pub fn it_block(&self) -> bool {
+        self.target_ruby_version() >= 3.4
+            && !matches!(
+                self.all_cops("ParserEngine"),
+                Some(Value::Str(s) | Value::Sym(s)) if s == "parser_whitequark"
+            )
     }
 
     /// `Config#bundler_lock_file_path`.
@@ -809,6 +877,25 @@ impl Config {
     pub fn extensions_loaded(&self) -> bool {
         let g = self.ctx.globals();
         !g.feature_targets.is_empty() || !g.loaded_plugins.is_empty()
+    }
+
+    /// Whether the plugin or required feature `gem` is loaded so far
+    /// (process-wide, like [`Config::extensions_loaded`]).
+    pub fn extension_loaded(&self, gem: &str) -> bool {
+        let g = self.ctx.globals();
+        g.loaded_plugins.iter().any(|p| p == gem) || g.feature_targets.iter().any(|f| f == gem)
+    }
+
+    /// The installed gem's directory, as the config loader finds it for an
+    /// `inherit_gem`; `None` when the helper can't say.
+    pub fn gem_dir(&self, gem: &str) -> Option<String> {
+        let resp =
+            super::helper::call(&self.ctx, serde_json::json!({"op": "gem_path", "gem": gem}))
+                .ok()?;
+        resp.get("path")
+            .and_then(|p| p.as_str())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -977,5 +1064,49 @@ mod tests {
         assert_eq!(string_to_f("3.3.6"), 3.3);
         assert_eq!(string_to_f("abc"), 0.0);
         assert_eq!(string_to_f(" 2"), 2.0);
+    }
+
+    /// `it_block`: Ruby 3.4+ under a Prism engine; never under
+    /// `parser_whitequark`, whose `Ruby34` grammar has no `itblock`.
+    #[test]
+    fn it_block() {
+        let cases = [
+            ("", false),
+            ("  TargetRubyVersion: 3.3\n", false),
+            ("  TargetRubyVersion: 3.4\n", true),
+            ("  TargetRubyVersion: 4.0\n", true),
+            (
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n",
+                true,
+            ),
+            ("  TargetRubyVersion: 3.4\n  ParserEngine: prism\n", true),
+            (
+                "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n",
+                false,
+            ),
+            (
+                "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n",
+                false,
+            ),
+        ];
+        for (i, (all_cops, expected)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "rubocop-native-it-block-{}-{i}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".rubocop.yml"),
+                format!("AllCops:\n  SuggestExtensions: false\n{all_cops}"),
+            )
+            .unwrap();
+            let mut opts = super::super::ConfigOptions::new(dir.clone());
+            opts.home = None;
+            opts.xdg_config_home = None;
+            let store = super::super::ConfigStore::new(opts).unwrap();
+            let config = store.for_dir(&dir).unwrap();
+            assert_eq!(config.it_block(), expected, "{all_cops:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

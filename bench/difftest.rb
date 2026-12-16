@@ -100,6 +100,11 @@ def only_cops(args)
     end
   end.join(',')
 end
+# The runner's note for a file it sends to the bridge whole on purpose (a
+# plugin may preprocess it, or the Parser gem reads it differently from
+# Prism): every cop runs there for that file, as designed, so it is neither
+# a NOT NATIVE failure nor a stderr difference.
+BRIDGED_FILE = /RUBOCOP_NATIVE_EXPECT_NATIVE: \S+ ran in the Ruby bridge for /
 EXPECT_NATIVE = opts[:allow_bridged] ? '' : only_cops(opts[:args])
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
@@ -152,6 +157,13 @@ BASE_ENV = { 'CI' => '1', 'NO_COLOR' => nil, 'RUBOCOP_OPTS' => nil }.freeze
 def gem_fingerprint
   @gem_fingerprint ||= Gem::Specification.select { |s| s.name.start_with?('rubocop') }
                                          .map(&:full_name).sort.join(',')
+end
+
+# Command output as UTF-8 with invalid bytes replaced, for matching and
+# printing: under a US-ASCII locale a non-ASCII message (a cop message about
+# a non-ASCII name, say) makes `grep` raise ArgumentError.
+def utf8(text)
+  text.dup.force_encoding(Encoding::UTF_8).scrub
 end
 
 def run_cmd(env, cmd, dir)
@@ -271,7 +283,7 @@ def native(opts, repo, variant, mode, dir, env)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
-  err.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).each do |l|
+  utf8(err).lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
     warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
   end
   File.write(File.join(ndir, 'progress.txt'), out)
@@ -388,8 +400,8 @@ def compare(up, nat)
 end
 
 def stderr_lines(dir)
-  File.read(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
-      .reject { _1.start_with?('rubocop-native stats:') }.uniq.sort
+  File.binread(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
+      .reject { _1.start_with?('rubocop-native stats:') || BRIDGED_FILE.match?(_1) }.uniq.sort
 rescue Errno::ENOENT
   []
 end

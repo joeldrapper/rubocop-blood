@@ -38,8 +38,8 @@ use ruby_prism::{CallNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Style/RedundantCondition";
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantCondition),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "0 diffs: copdiff spec+default+src, difftest repos+specs, autocorrect -a/-A (repos, minicorpus); AllowedMethods default/[]/custom, IgnoredMethods/ExcludedMethods (string and regexp), symbol entries, SafeAutoCorrect/AutoCorrect false; edge files (CRLF, heredocs, multibyte, &., _1/it, ranges, rescue/not/and, binary ops, comments) at 2.7 whitequark, 3.4 whitequark and prism",
 };
 
 const MSG: &str = "Use double pipes `||` instead.";

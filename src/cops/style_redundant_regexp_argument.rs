@@ -23,6 +23,22 @@
 //!   lexers are emulated from the source ([`old_lexer_content`]). Parser
 //!   reads the buffer with CRLF as LF, so a literal CRLF is LF here too.
 //! * `source` is the range's text as the buffer has it (UTF-8, LF).
+//! * In a `# encoding: binary` source every string involved is binary and
+//!   its characters are bytes (Latin-1 `char`s here). A message with
+//!   non-ASCII bytes is upstream's `format` of binary strings: the exact
+//!   bytes, spelled, with `State::FORMATTED_BINARY` (upstream's formatters
+//!   then raise as modelled in `src/rstring.rs`); the correction writes the
+//!   bytes back.
+//!
+//! Upstream quirks kept on purpose:
+//!
+//! * `preferred_argument` escapes single quotes after `\"` has become
+//!   `"`, so content holding both `"` and `\'` (`/"\'/`) is corrected to
+//!   `'"\\''`, which is not valid Ruby.
+//! * A regexp spanning lines becomes a single-quoted string with the
+//!   newline in it, and a line continuation inside it is dropped.
+//! * `DETERMINISTIC_REGEX` is checked against the source, so an escaped
+//!   non-ASCII character (`/\é/`) qualifies while a bare one does not.
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Visit};
@@ -31,8 +47,16 @@ pub const COP_NAME: &str = "Style/RedundantRegexpArgument";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&RedundantRegexpArgument),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. autocorrect: spec corpus, real-world runs, scratch configs (Style/StringLiterals double_quotes/disabled); Ruby 2.7-3.4 (regexp content per Parser lexer version: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 (incl. `\\M-\\xHH` masking quirk), \\xNN 3.3+ as Prism's unescaped, reparsed with LF when the literal has CRLF). Binary-encoded files that Prism rejects but Parser accepts (e.g. `/\\M-\\M-a/` at 3.1/3.2) go to the bridge, whose non-UTF-8 offense messages fail until issue #181 (byte-capable messages)",
+    status: super::Status::Verified,
+    notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos (own \
+            and default config), Style/StringLiterals double_quotes (enabled and disabled), \
+            TargetRubyVersion 2.7-3.4 (regexp content per Parser lexer: control escapes raw \
+            <=3.0, control/meta escapes emulated 3.1/3.2 incl. `\\M-\\xHH` masking quirk, \
+            Prism unescaped 3.3+, reparsed with LF when the literal has CRLF); binary, \
+            ISO-8859-1, Shift_JIS and UTF-8 edge files, LF and CRLF, binary messages \
+            byte-exact (default, JSON and parallel formatters crash as upstream); native \
+            autocorrect. Binary files Prism rejects but Parser accepts (`/\\M-\\M-a/` at \
+            3.1/3.2) run in the bridge.",
 };
 
 pub struct RedundantRegexpArgument;
@@ -195,10 +219,24 @@ impl Finder<'_, '_> {
             return;
         }
         let prefer = preferred_argument(&content, self.double_quotes);
+        let message = format!("Use string `{prefer}` as argument instead of regexp `{src}`.");
+        // `format(MSG, prefer:, current: regexp_node.source)`: in a binary
+        // source both are binary strings, and `format` of one with
+        // non-ASCII bytes returns a binary string flagged 7-bit.
+        let (message, message_state) = if binary && !message.is_ascii() {
+            let bytes: Vec<u8> = message.chars().map(|c| c as u32 as u8).collect();
+            (
+                crate::rstring::spell(&bytes),
+                Some(crate::rstring::State::FORMATTED_BINARY),
+            )
+        } else {
+            (message, None)
+        };
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message: format!("Use string `{prefer}` as argument instead of regexp `{src}`."),
+            message,
+            message_state,
             begin,
             end,
             correctable: true,

@@ -31,9 +31,13 @@ use ruby_prism::{CallNode, Node, Visit};
 pub const COP_NAME: &str = "Lint/RequireParentheses";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RequireParentheses),
-    notes: "",
+    notes: "Verified against rubocop 1.92.3: 0 diffs on the spec corpus, the real corpus \
+            (own configs, and TargetRubyVersion 3.4 + parser_prism), and an adversarial set \
+            (CRLF, binary encoding, multibyte, heredocs, &., numbered/it blocks, block-pass, \
+            splat/kwargs, super/yield, char literals, disable directives) at Ruby 2.7-4.0 on \
+            both parsers. No options, no autocorrect; nothing goes to the bridge.",
 };
 
 const MSG: &str = "Use parentheses in the method call to avoid confusion about precedence.";

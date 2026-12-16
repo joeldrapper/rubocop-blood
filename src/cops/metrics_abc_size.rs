@@ -6,9 +6,9 @@ use super::mixins::method_complexity::{self as mc, Kind};
 pub const COP_NAME: &str = "Metrics/AbcSize";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&AbcSize),
-    notes: "0 diffs: spec corpus, 10 corpus variants, Max:0 stress (default, CountRepeatedAttributes false, Ruby 2.7, 3.4)",
+    notes: "0 diffs, native confirmed per config with the Ruby worker disabled: spec corpus, 5 repos own+default config, Max:0 stress at Ruby 2.7/3.4/parser_prism 3.3+3.4 with and without CountRepeatedAttributes, AllowedMethods/AllowedPatterns/Ignored*/ExcludedMethods, float Max 2.5/4.12/17.5, Max 12345, hand-written edge files incl. define_method(__FILE__) and op-assign RHS cases; negative Max -1/-0.5/-0.0 and 0.0 native at default and 3.4 targets; Latin-1/Shift_JIS/binary method names at Max 0",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
@@ -25,5 +25,52 @@ impl super::NativeCop for AbcSize {
         config: &crate::config::Config,
     ) -> Result<Box<dyn super::ConfiguredCop>, String> {
         mc::configure(Kind::AbcSize, COP_NAME, cop_config, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigOptions, ConfigStore};
+    use crate::cops::NativeCop;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    /// Whether `configure` keeps the cop native under this `.rubocop.yml`.
+    fn native(yml: &str) -> bool {
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-abc-size-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".rubocop.yml"), yml).unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let ok = AbcSize.configure(&cop_config, &config).is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        ok
+    }
+
+    #[test]
+    fn configures_natively() {
+        assert!(native("AllCops:\n  NewCops: disable\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: 0\n"));
+        assert!(native(
+            "Metrics/AbcSize:\n  Max: 2.5\n  CountRepeatedAttributes: false\n"
+        ));
+        assert!(native(
+            "Metrics/AbcSize:\n  Max: 0\n  AllowedPatterns: ['^e\\d']\n"
+        ));
+        // A negative `Max` keeps its sign in the message (`1.73/-1`).
+        assert!(native("Metrics/AbcSize:\n  Max: -1\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: -0.5\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: -0.0\n"));
+        assert!(native("Metrics/AbcSize:\n  Max: 0.0\n"));
     }
 }

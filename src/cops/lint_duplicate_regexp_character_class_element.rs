@@ -40,13 +40,18 @@ use ruby_prism::Visit;
 pub const COP_NAME: &str = "Lint/DuplicateRegexpCharacterClassElement";
 pub const COP: super::Cop = super::Cop {
     native: Some(&DuplicateRegexpCharacterClassElement),
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     notes: "0 diffs: spec corpus (11 offenses), 5 repos own + default config (98+98), rubocop spec suite (18); \
             autocorrect -a/-A 0 diffs on the repos and the spec mini corpus. No options. regexp_parser 2.13.4's \
             set trees and errors reproduced natively (with OutOfRangeRegexpRef's `capture_counts` for errors outside \
             sets), 0 mismatches against the gem on ~600k random UTF-8 patterns and ~550k with non-UTF-8 bytes \
             (binary-encoded files: byte identity, byte positions, corrections checked -a/-A); the IndexError \
-            upstream raises when a shifted offset runs past the end of the file is reproduced.",
+            upstream raises when a shifted offset runs past the end of the file is reproduced. \
+            Verify pass (2026-12-05): copdiff spec corpus + 5 repos 207/207 0 diffs; difftest spec suite 18 and repos \
+            0 diffs, -a/-A 0 diffs; ~30 edge files (interpolation, #@var, \\h \\p{} \\u \\x octal \\c \\M-, nested, &&, \
+            ranges, POSIX, /x comments, %r, flags incl. e/s, binary/Latin-1/SJIS/EUC-JP, BOM, CRLF) plus 3000 random \
+            patterns 0 diffs with -a/-A at TargetRubyVersion 2.7. At 3.4 the same edge files and fuzz corpus are 0 diffs incl. -a/-A since the syntax gate sends \
+            char-type-next-to-`-` classes (`/[\\d-a]/`, Onigmo rejects them) to the bridge (#391).",
 };
 
 const MSG: &str = "Duplicate element inside regexp character class";

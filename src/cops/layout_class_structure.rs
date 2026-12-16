@@ -144,7 +144,7 @@ impl super::NativeCop for ClassStructure {
             expected_order,
             categories,
             numblock: config.target_ruby_version() >= 2.7,
-            itblock: config.target_ruby_version() >= 3.4,
+            itblock: config.it_block(),
         }))
     }
 
