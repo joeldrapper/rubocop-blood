@@ -1432,24 +1432,8 @@ impl ParserEq<'_> {
         if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() {
             return false;
         }
-        match call.receiver() {
-            Some(r) if r.as_regular_expression_node().is_some() => true,
-            Some(r) => {
-                self.legacy_static_regexp
-                    && r.as_interpolated_regular_expression_node()
-                        .is_some_and(|re| {
-                            re.parts().iter().all(|p| {
-                                p.as_string_node().is_some()
-                                    || p.as_embedded_statements_node().is_some_and(|e| {
-                                        e.statements().is_none_or(|s| {
-                                            s.body().iter().all(|b| b.as_string_node().is_some())
-                                        })
-                                    })
-                            })
-                        })
-            }
-            None => false,
-        }
+        call.receiver()
+            .is_some_and(|r| super::static_regexp(&r, self.legacy_static_regexp))
     }
 
     /// Arguments as separate Parser children (`yield`, `return`, ...).

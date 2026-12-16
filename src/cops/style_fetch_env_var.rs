@@ -46,7 +46,7 @@ struct Configured {
     allowed: Vec<Vec<u8>>,
     default_to_nil: bool,
     /// Parser `@parser.version < 33` (static-regexp rule).
-    pre33: bool,
+    legacy_static_regexp: bool,
 }
 
 impl super::NativeCop for FetchEnvVar {
@@ -76,7 +76,8 @@ impl super::NativeCop for FetchEnvVar {
         Ok(Box::new(Configured {
             allowed,
             default_to_nil: cop_config.get("DefaultToNil").is_none_or(Value::truthy),
-            pre33: config.target_ruby_version() < 3.3,
+            legacy_static_regexp: config.parser_engine() == "parser_whitequark"
+                && config.target_ruby_version() < 3.3,
         }))
     }
 }
@@ -616,7 +617,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 !(c.name().as_slice() == b"=~"
                     && c.call_operator_loc().is_none()
                     && c.receiver().is_some_and(|r| {
-                        super::style_string_methods::static_regexp(&r, self.cfg.pre33)
+                        super::util::static_regexp(&r, self.cfg.legacy_static_regexp)
                     }))
             });
         if let Some(c) = &send {

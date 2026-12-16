@@ -42,6 +42,7 @@
 
 use super::allowed_methods::AllowedMethods;
 use crate::config::{Config, CopConfig};
+use crate::cops::util::static_regexp;
 use crate::offense::{Offense, Severity};
 use ruby_prism::*;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,7 @@ pub struct Ctx<'a> {
     /// Parsed with `parser_prism` (Prism's Parser translation) rather than
     /// the Parser gem.
     pub prism: bool,
+    legacy_static_regexp: bool,
     /// The file's path: Parser's `__FILE__` is a `str` holding it.
     pub path: &'a [u8],
 }
@@ -247,6 +249,7 @@ pub struct Walker<'s, S> {
     pub sink: &'s mut S,
     pub ruby34: bool,
     pub prism: bool,
+    legacy_static_regexp: bool,
     /// Inside a pattern, where local variable targets are `match_var`.
     pattern: u32,
 }
@@ -257,7 +260,61 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
             sink,
             ruby34: ctx.ruby34,
             prism: ctx.prism,
+            legacy_static_regexp: ctx.legacy_static_regexp,
             pattern: 0,
+        }
+    }
+
+    /// Whether the value of a shorthand assignment is a node that responds to
+    /// `setter_method?` without being a setter (`MethodDispatchNode`: send,
+    /// csend, super, zsuper, yield, defined?), which AbcSize counts as an
+    /// assignment.
+    fn rhs_dispatch(&self, value: &Node<'_>) -> bool {
+        match value {
+            Node::CallNode { .. } => {
+                let c = value.as_call_node().unwrap();
+                let name = c.name().as_slice();
+                let plain = c.call_operator_loc().is_none() && c.block().is_none();
+                if c.is_attribute_write() || matches!(c.block(), Some(Node::BlockNode { .. })) {
+                    false
+                } else if name == b"=~"
+                    && plain
+                    && c.receiver()
+                        .as_ref()
+                        .is_some_and(|r| static_regexp(r, self.legacy_static_regexp))
+                {
+                    // `/re/ =~ s` is `match_with_lvasgn`, not a send.
+                    false
+                } else if !self.prism
+                    && (name == b"-@" || name == b"+@")
+                    && plain
+                    && c.arguments().is_none()
+                    && matches!(
+                        c.receiver(),
+                        Some(
+                            Node::IntegerNode { .. }
+                                | Node::FloatNode { .. }
+                                | Node::RationalNode { .. }
+                                | Node::ImaginaryNode { .. }
+                        )
+                    )
+                {
+                    // The Parser gem folds `- 1` into `(int -1)`.
+                    false
+                } else {
+                    true
+                }
+            }
+            Node::SuperNode { .. } => !matches!(
+                value.as_super_node().unwrap().block(),
+                Some(Node::BlockNode { .. })
+            ),
+            Node::ForwardingSuperNode { .. } => {
+                value.as_forwarding_super_node().unwrap().block().is_none()
+            }
+            Node::YieldNode { .. } | Node::DefinedNode { .. } => true,
+            Node::ItLocalVariableReadNode { .. } => !self.ruby34,
+            _ => false,
         }
     }
 
@@ -294,7 +351,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     fn var_shorthand(&mut self, cond: bool, target: Ev<'_, 'pr>, value: &Node<'pr>) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
+            miscount: self.rhs_dispatch(value) as u32,
             update: None,
         };
         self.sink.enter(&ev);
@@ -314,7 +371,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     ) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: 1 + rhs_dispatch(value, self.ruby34, self.prism) as u32,
+            miscount: 1 + self.rhs_dispatch(value) as u32,
             update: Some((recv.as_ref(), name)),
         };
         self.sink.enter(&ev);
@@ -346,7 +403,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     ) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: 1 + rhs_dispatch(value, self.ruby34, self.prism) as u32,
+            miscount: 1 + self.rhs_dispatch(value) as u32,
             update: Some((recv.as_ref(), b"[]")),
         };
         self.sink.enter(&ev);
@@ -375,7 +432,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
     fn const_shorthand(&mut self, cond: bool, name: &'pr [u8], value: &Node<'pr>) {
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
+            miscount: self.rhs_dispatch(value) as u32,
             update: Some((None, name)),
         };
         self.sink.enter(&ev);
@@ -395,7 +452,7 @@ impl<'s, 'pr, S: Sink<'pr>> Walker<'s, S> {
         let name = target.name().map(|n| n.as_slice()).unwrap_or(b"");
         let ev = Ev::Shorthand {
             cond,
-            miscount: rhs_dispatch(value, self.ruby34, self.prism) as u32,
+            miscount: self.rhs_dispatch(value) as u32,
             // `::X ||= v`: a `cbase` receiver is not a root, so no update.
             update: parent.as_ref().map(|p| (Some(p), name)),
         };
@@ -447,87 +504,6 @@ fn leading_numeric(node: &Node<'_>) -> bool {
     }
 }
 
-/// Whether `match_op` makes `node =~ x` a `match_with_lvasgn`: a regexp
-/// literal without interpolation (`static_regexp_node`). The Parser gem
-/// also takes interpolations of nothing but string literals.
-pub(crate) fn static_regexp(node: &Node<'_>, prism: bool) -> bool {
-    match node {
-        Node::RegularExpressionNode { .. } => true,
-        Node::InterpolatedRegularExpressionNode { .. } if !prism => node
-            .as_interpolated_regular_expression_node()
-            .unwrap()
-            .parts()
-            .iter()
-            .all(|p| match &p {
-                Node::StringNode { .. } => true,
-                Node::EmbeddedStatementsNode { .. } => p
-                    .as_embedded_statements_node()
-                    .unwrap()
-                    .statements()
-                    .is_none_or(|s| {
-                        s.body()
-                            .iter()
-                            .all(|b| matches!(b, Node::StringNode { .. }))
-                    }),
-                _ => false,
-            }),
-        _ => false,
-    }
-}
-
-/// Whether the value of a shorthand assignment is a node that responds to
-/// `setter_method?` without being a setter (`MethodDispatchNode`: send,
-/// csend, super, zsuper, yield, defined?), which AbcSize counts as an
-/// assignment.
-fn rhs_dispatch(value: &Node<'_>, ruby34: bool, prism: bool) -> bool {
-    match value {
-        Node::CallNode { .. } => {
-            let c = value.as_call_node().unwrap();
-            let name = c.name().as_slice();
-            let plain = c.call_operator_loc().is_none() && c.block().is_none();
-            if c.is_attribute_write() || matches!(c.block(), Some(Node::BlockNode { .. })) {
-                false
-            } else if name == b"=~"
-                && plain
-                && c.receiver()
-                    .as_ref()
-                    .is_some_and(|r| static_regexp(r, prism))
-            {
-                // `/re/ =~ s` is `match_with_lvasgn`, not a send.
-                false
-            } else if !prism
-                && (name == b"-@" || name == b"+@")
-                && plain
-                && c.arguments().is_none()
-                && matches!(
-                    c.receiver(),
-                    Some(
-                        Node::IntegerNode { .. }
-                            | Node::FloatNode { .. }
-                            | Node::RationalNode { .. }
-                            | Node::ImaginaryNode { .. }
-                    )
-                )
-            {
-                // The Parser gem folds `- 1` into `(int -1)`.
-                false
-            } else {
-                true
-            }
-        }
-        Node::SuperNode { .. } => !matches!(
-            value.as_super_node().unwrap().block(),
-            Some(Node::BlockNode { .. })
-        ),
-        Node::ForwardingSuperNode { .. } => {
-            value.as_forwarding_super_node().unwrap().block().is_none()
-        }
-        Node::YieldNode { .. } | Node::DefinedNode { .. } => true,
-        Node::ItLocalVariableReadNode { .. } => !ruby34,
-        _ => false,
-    }
-}
-
 /// `MasgnNode#assignments` that respond to `setter_method?` (the target
 /// sends, which are not setters).
 fn masgn_miscount<'pr>(
@@ -571,7 +547,9 @@ impl<'s, 'pr, S: Sink<'pr>> Visit<'pr> for Walker<'s, S> {
         if name == b"=~"
             && node.call_operator_loc().is_none()
             && block.is_none()
-            && recv.as_ref().is_some_and(|r| static_regexp(r, self.prism))
+            && recv
+                .as_ref()
+                .is_some_and(|r| static_regexp(r, self.legacy_static_regexp))
         {
             // `/re/ =~ s` is (match_with_lvasgn (regexp ...) s), not a send,
             // whether or not the regexp has named captures.
@@ -1673,6 +1651,8 @@ impl crate::cops::ConfiguredCop for Configured {
             src: &file.source.raw,
             ruby34: file.config.it_block(),
             prism: file.config.parser_engine() == "parser_prism",
+            legacy_static_regexp: file.config.parser_engine() == "parser_whitequark"
+                && file.config.target_ruby_version() < 3.3,
             path: file.path.as_os_str().as_encoded_bytes(),
         };
         let mut finder = Finder {
@@ -2114,6 +2094,27 @@ mod tests {
         let offenses = cop.investigate(&file);
         let _ = std::fs::remove_dir_all(&dir);
         offenses.into_iter().map(|o| o.message).collect()
+    }
+
+    #[test]
+    fn static_regexp_matches_in_abc_size() {
+        let src = br#"def f(s); /#{"a"}/ =~ s; x ||= /#{("b")}/ =~ s; end"#;
+        for (version, engine, expected) in [
+            ("3.2", "parser_whitequark", "<1, 0, 1> 1.41"),
+            ("3.3", "parser_whitequark", "<2, 2, 1> 3"),
+            ("3.3", "parser_prism", "<2, 2, 1> 3"),
+        ] {
+            let yml = format!(
+                "AllCops:\n  TargetRubyVersion: {version}\n  ParserEngine: {engine}\nMetrics/AbcSize:\n  Max: 0\n"
+            );
+            assert_eq!(
+                messages(Kind::AbcSize, "Metrics/AbcSize", &yml, src),
+                [format!(
+                    "Assignment Branch Condition size for `f` is too high. [{expected}/0]"
+                )],
+                "{engine} {version}"
+            );
+        }
     }
 
     /// Parser's buffer is UTF-8 whatever the source encoding: `def lat\xE9`
