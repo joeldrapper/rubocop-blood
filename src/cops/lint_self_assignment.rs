@@ -997,6 +997,9 @@ impl Checker<'_> {
     }
 
     fn is_call(&self, node: &Node<'_>) -> bool {
+        if let Some(local) = node.as_local_variable_read_node() {
+            return !self.eq.numblock && matches!(local.name().as_slice(), [b'_', b'1'..=b'9']);
+        }
         if node.as_it_local_variable_read_node().is_some() {
             return !self.eq.it_blocks;
         }
@@ -1360,11 +1363,24 @@ proc { a[it] = a[it] }
 proc { a[it] ||= a[it] }
 proc { it }.x = proc { it() }.x
 a[f] = a[f]
+proc { a[_1] = a[_1()] }
+proc { a[_1] = a[_1] }
+proc { a[_9] ||= a[_9] }
 ";
         for (engine, version, expected) in [
-            ("parser_whitequark", "3.4", &[1, 2, 3, 4, 5, 6, 9][..]),
-            ("parser_prism", "3.3", &[6, 9][..]),
-            ("parser_prism", "3.4", &[7, 8][..]),
+            ("parser_whitequark", "2.6", &[1, 2, 3, 4, 5, 6, 9][..]),
+            (
+                "parser_whitequark",
+                "2.7",
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13][..],
+            ),
+            (
+                "parser_whitequark",
+                "3.4",
+                &[1, 2, 3, 4, 5, 6, 9, 12, 13][..],
+            ),
+            ("parser_prism", "3.3", &[6, 9, 12, 13][..]),
+            ("parser_prism", "3.4", &[7, 8, 12, 13][..]),
         ] {
             let dir = std::env::temp_dir().join(format!(
                 "rubocop-native-self-assignment-{}-{engine}",
