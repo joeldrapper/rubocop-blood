@@ -17,14 +17,15 @@
 //!   nothing under `Layout/IndentationStyle: tabs`; an empty correction
 //!   makes the offense uncorrectable.
 //!
-//! The string ranges are a minimal private copy of `AlignmentCorrector`'s
-//! `inside_string_ranges` (to be replaced by the shared helper once it
-//! lands).
+//! The correction is built with `util::alignment_corrector` as upstream's
+//! corrector calls (`insert_before`/`remove` per comment), so it merges
+//! with other cops' corrections as upstream's does.
 
+use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use crate::directives::{Comment, comments};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, ParseResult, Visit};
+use ruby_prism::ParseResult;
 use std::borrow::Cow;
 
 pub const COP_NAME: &str = "Layout/CommentIndentation";
@@ -33,7 +34,7 @@ pub const COP_NAME: &str = "Layout/CommentIndentation";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Ported,
     native: Some(&CommentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense)",
+    notes: "0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense); native -a/-A 0 diffs on all 10 variants and on the spec corpus under TargetRubyVersion 2.7 and 3.4",
 };
 
 pub struct CommentIndentation;
@@ -65,6 +66,10 @@ fn int_param(v: Option<&crate::config::value::Value>) -> Result<Option<i64>, Str
 impl super::NativeCop for CommentIndentation {
     fn name(&self) -> &'static str {
         COP_NAME
+    }
+
+    fn native_autocorrect(&self) -> bool {
+        true
     }
 
     fn configure(
@@ -397,7 +402,7 @@ pub fn check(source: &SourceFile, parse: &ParseResult<'_>, s: &Settings) -> Vec<
         .collect();
 
     let src = &source.raw[..];
-    let mut taboo: Option<Vec<(usize, usize)>> = None;
+    let mut strings: Option<StringRanges> = None;
     let mut offenses = vec![];
     for (ix, info) in infos.iter().enumerate() {
         if !info.own_line {
@@ -423,22 +428,41 @@ pub fn check(source: &SourceFile, parse: &ParseResult<'_>, s: &Settings) -> Vec<
             continue;
         }
 
-        // `autocorrect`: the preceding comments of the chain, then this one.
-        let mut edits = vec![];
-        if !s.tabs {
-            let taboo = taboo.get_or_insert_with(|| string_ranges(src, parse));
-            let mut below = info;
-            for above in infos[..ix].iter().rev() {
-                if !should_correct(above, below, &line) {
-                    break;
-                }
-                correct_one(src, above.c.begin, delta, taboo, &mut edits);
-                below = above;
+        // `autocorrect`: `autocorrect_preceding_comments` (the chain above,
+        // nearest first), then `autocorrect_one` on this comment, each an
+        // `AlignmentCorrector.correct` on the comment's `source_range`.
+        let strings = strings.get_or_insert_with(|| StringRanges::new(src, parse));
+        let mut chain = vec![];
+        let mut below = info;
+        for above in infos[..ix].iter().rev() {
+            if !should_correct(above, below, &line) {
+                break;
             }
-            correct_one(src, info.c.begin, delta, taboo, &mut edits);
-            // The corrector's edits come out in source order.
-            edits.sort_by_key(|e| (e.begin, e.end));
+            chain.push(above);
+            below = above;
         }
+        chain.push(info);
+        let ind = Indentation {
+            using_tabs: s.tabs,
+            width: s.width,
+        };
+        let mut edits: Vec<Edit> = chain
+            .iter()
+            .flat_map(|c| {
+                alignment_corrector::correct_range(
+                    src, strings, c.c.begin, c.c.end, delta, false, ind,
+                )
+            })
+            .collect();
+        // The corrector's flattened edits come out in source order.
+        edits.sort_by_key(|e| (e.begin, e.end));
+        let corrector = alignment_corrector::corrector(src, |k| {
+            chain.iter().try_for_each(|c| {
+                alignment_corrector::correct_range_into(
+                    k, src, strings, c.c.begin, c.c.end, delta, false, ind,
+                )
+            })
+        });
         offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
@@ -449,6 +473,7 @@ pub fn check(source: &SourceFile, parse: &ParseResult<'_>, s: &Settings) -> Vec<
             end: info.c.end,
             correctable: !edits.is_empty(),
             edits,
+            corrector,
             ..Default::default()
         });
     }
@@ -476,135 +501,6 @@ fn should_correct<'a>(
     (above.line0 + 1..below.line0).all(|l| line(l).is_some_and(|t| blank(&t)))
 }
 
-/// `AlignmentCorrector.correct` for a one-line `#` comment starting at
-/// `pos` (its first character is `#`, never a space or line break).
-fn correct_one(
-    src: &[u8],
-    pos: usize,
-    delta: i64,
-    taboo: &[(usize, usize)],
-    edits: &mut Vec<Edit>,
-) {
-    let n = delta.unsigned_abs() as usize;
-    let (b, e) = if delta > 0 {
-        (pos, pos)
-    } else {
-        match pos.checked_sub(n) {
-            Some(b) => (b, pos),
-            None => return,
-        }
-    };
-    if taboo.iter().any(|&(tb, te)| b >= tb && e <= te) {
-        return;
-    }
-    if delta > 0 {
-        edits.push(Edit {
-            begin: pos,
-            end: pos,
-            replacement: vec![b' '; n],
-            replacement_json: None,
-        });
-    } else if src[b..e].iter().all(|&c| c == b' ' || c == b'\t') {
-        // A run of `n` spaces/tabs is `n` characters, as upstream counts.
-        edits.push(Edit {
-            begin: b,
-            end: e,
-            replacement: vec![],
-            replacement_json: None,
-        });
-    }
-}
-
-/// `source_string_ranges`: for every Parser `str`/`dstr`/`xstr` node with a
-/// `begin` and an `end`, a heredoc's body through its terminator or a
-/// delimited literal's contents.
-fn string_ranges(src: &[u8], parse: &ParseResult<'_>) -> Vec<(usize, usize)> {
-    let mut v = Strings {
-        src,
-        ranges: vec![],
-    };
-    v.visit(&parse.node());
-    v.ranges
-}
-
-struct Strings<'s> {
-    src: &'s [u8],
-    ranges: Vec<(usize, usize)>,
-}
-
-impl Strings<'_> {
-    fn add(
-        &mut self,
-        open: Option<Location<'_>>,
-        first: Option<usize>,
-        close: Option<Location<'_>>,
-    ) {
-        let (Some(open), Some(close)) = (open, close) else {
-            return;
-        };
-        if open.as_slice().starts_with(b"<<") {
-            // `heredoc_body.join(heredoc_end)`: from the start of the body's
-            // first line through the terminator, without its line break.
-            let mut end = close.end() as usize;
-            while end > close.start() as usize && matches!(self.src[end - 1], b'\n' | b'\r') {
-                end -= 1;
-            }
-            let first = first.unwrap_or(close.start() as usize);
-            let begin = self.src[..first]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |p| p + 1);
-            self.ranges.push((begin, end));
-        } else {
-            self.ranges
-                .push((open.end() as usize, close.start() as usize));
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Strings<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.add(
-            node.opening_loc(),
-            Some(node.content_loc().start() as usize),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(node.opening_loc(), first, node.closing_loc());
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.add(
-            Some(node.opening_loc()),
-            Some(node.content_loc().start() as usize),
-            Some(node.closing_loc()),
-        );
-        ruby_prism::visit_x_string_node(self, node);
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(Some(node.opening_loc()), first, Some(node.closing_loc()));
-        ruby_prism::visit_interpolated_x_string_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,7 +515,10 @@ mod tests {
         }
     }
 
-    fn run(src: &str, s: &Settings) -> Vec<(String, usize, Vec<(usize, usize, Vec<u8>)>)> {
+    /// An offense's message, start and edits.
+    type Found = (String, usize, Vec<(usize, usize, Vec<u8>)>);
+
+    fn run(src: &str, s: &Settings) -> Vec<Found> {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(src.as_bytes());
         check(&file, &parse, s)
