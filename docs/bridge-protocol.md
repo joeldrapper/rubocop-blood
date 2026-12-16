@@ -1,6 +1,6 @@
 # Ruby bridge protocol
 
-Status: **v7, not frozen.** Any change to anything on this page bumps the
+Status: **v8, not frozen.** Any change to anything on this page bumps the
 version, and client and worker must agree on it exactly (see
 [Versioning](#versioning)). v1 (milestone 2) added autocorrect: cop sets
 registered with `autocorrect`, the inspect request's `others`, and the
@@ -14,6 +14,7 @@ v6 added the `cops` response's `crash` (a `RuboCop::Error` from config
 validation ends the run).
 v7 sends a corrector replacement that is not a String with its class
 (see [Autocorrect](#autocorrect)).
+v8 added the `inspect` and `parse` requests' `path_bytes`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
@@ -186,6 +187,10 @@ the stdin source there and updates it after every correction pass;
 
 - `path` is absolute (cops match Include/Exclude and some look at file names);
   it is not read. The client keeps the path as the user gave it for output.
+- `path_bytes` (v8): present when the path is not valid UTF-8, which a JSON
+  string cannot hold: the path's bytes as an array of integers. The worker
+  uses them, as a UTF-8 string (as upstream's `Dir.glob` gives the path),
+  instead of `path`, which is then lossy.
 - The worker runs the cop set's cops that are relevant to the file, filtered
   the way `Team#roundup_relevant_cops` filters (per-cop Include/Exclude, target
   Ruby/Rails version support) but **not** by `Enabled`: the client already
