@@ -2174,6 +2174,7 @@ impl<'pr> Tree<'pr> {
                 legacy_static_regexp: false,
                 it_blocks: false,
                 transcoded: self.transcoded,
+                numblock: true,
             }
             .sexp(p)
         })
