@@ -68,3 +68,61 @@ pub(crate) fn print(top: usize) {
         );
     }
 }
+
+/// Whether `RUBOCOP_NATIVE_STATS` is on (`1` or `cops`).
+pub(crate) fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RUBOCOP_NATIVE_STATS").is_some_and(|v| v == "1" || v == "cops")
+    })
+}
+
+/// The files each cop was sent to the Ruby bridge for, by (cop, reason): a
+/// set, so a file inspected again after a correction counts once.
+type BridgedTable = HashMap<(String, String), std::collections::HashSet<std::path::PathBuf>>;
+
+fn bridged_table() -> &'static Mutex<BridgedTable> {
+    static T: OnceLock<Mutex<BridgedTable>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Records that `path` was sent to the bridge for `cops`, each for its
+/// reason.
+pub(crate) fn note_bridged<'a>(
+    path: &std::path::Path,
+    cops: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    let mut t = bridged_table().lock().unwrap();
+    for (cop, why) in cops {
+        t.entry((cop.to_string(), why.to_string()))
+            .or_default()
+            .insert(path.to_path_buf());
+    }
+}
+
+/// The `RUBOCOP_NATIVE_STATS` line naming the cops that ran in the bridge
+/// and why, most files first.
+pub(crate) fn print_bridged() {
+    let t = bridged_table().lock().unwrap();
+    if t.is_empty() {
+        eprintln!("rubocop-native stats: bridged cops: none, every cop ran natively");
+        return;
+    }
+    let mut rows: Vec<_> = t.iter().map(|(k, files)| (k, files.len())).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown = 20;
+    let list: Vec<String> = rows
+        .iter()
+        .take(shown)
+        .map(|((cop, why), n)| format!("{cop} on {n} files ({why})"))
+        .collect();
+    let more = if rows.len() > shown {
+        format!("; and {} more", rows.len() - shown)
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "rubocop-native stats: bridged cops: {}{more}",
+        list.join("; ")
+    );
+}

@@ -87,6 +87,9 @@ pub struct ConfigPlan {
     /// would inspect (`expected_native_failed`), so a cop excluded from every
     /// file under this configuration doesn't stop it.
     pub expected_bridged: HashMap<String, String>,
+    /// Why each cop without a native implementation for this configuration
+    /// runs in the bridge (`RUBOCOP_NATIVE_STATS` names them).
+    pub bridge_reasons: HashMap<String, String>,
 }
 
 /// The Prism version `ProcessedSource#parser_class` picks for
@@ -193,6 +196,7 @@ impl ConfigPlan {
         }
         let mut native = HashMap::new();
         let mut expected_bridged = HashMap::new();
+        let mut bridge_reasons = HashMap::new();
         let disable_uncorrectable = sel.autocorrect.is_some_and(|a| a.disable_uncorrectable);
         let expect = expect_native();
         let prism = prism_version(&config);
@@ -221,12 +225,16 @@ impl ConfigPlan {
                             Err(e) => format!("configure failed: {e}"),
                         }
                     }
+                } else if n == SYNTAX_COP {
+                    "the target Ruby is below 3.3, where upstream checks syntax with the Parser gem"
+                        .to_string()
                 } else {
                     "it has no native implementation".to_string()
                 };
                 if expect.is_some_and(|x| expects(x, n)) && enabled.contains(n) {
-                    expected_bridged.insert(n.clone(), why);
+                    expected_bridged.insert(n.clone(), why.clone());
                 }
+                bridge_reasons.insert(n.clone(), why);
             }
             // Upstream's VariableForce cops share one force, whose hook
             // errors stop all of them: keep them on one side, all in the
@@ -246,6 +254,9 @@ impl ConfigPlan {
                             &config,
                         );
                     }
+                    bridge_reasons.entry(j.to_string()).or_insert_with(|| {
+                        "another VariableForce cop runs in the bridge, and the cops sharing upstream's force go there together".to_string()
+                    });
                 }
             }
         } else if let Some(x) = expect
@@ -258,9 +269,20 @@ impl ConfigPlan {
             };
             expected_native_failed(n, why, &config);
         }
+        if sel.bridge_only || disable_uncorrectable {
+            let why = if sel.bridge_only {
+                "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge"
+            } else {
+                "--disable-uncorrectable runs every cop in the bridge"
+            };
+            for n in &names {
+                bridge_reasons.insert(n.clone(), why.to_string());
+            }
+        }
         ConfigPlan {
             prism_version: prism,
             expected_bridged,
+            bridge_reasons,
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
             enabled,
