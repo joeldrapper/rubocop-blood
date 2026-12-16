@@ -88,6 +88,9 @@ pub struct FormatterOptions {
     /// For the `offenses` formatter: whether a cop supports autocorrect and
     /// whether that is safe (`None`: not correctable; `Some(safe)`).
     pub cop_autocorrect: Option<CopAutocorrect>,
+    /// Target files that are not valid UTF-8 but that upstream holds as
+    /// binary strings ([`crate::discovery::find_targets`]).
+    pub binary_paths: Arc<std::collections::HashSet<PathBuf>>,
 }
 
 impl Default for FormatterOptions {
@@ -101,6 +104,7 @@ impl Default for FormatterOptions {
             metadata: JsonMetadata::default(),
             minimum_severity_to_fail: Severity::Refactor,
             cop_autocorrect: None,
+            binary_paths: Arc::default(),
         }
     }
 }

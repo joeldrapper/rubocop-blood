@@ -10,7 +10,19 @@ use std::io::{self, BufRead, Write};
 
 /// Bumped on every change to the wire format while it is unfrozen; client
 /// and worker must agree exactly.
-pub const PROTOCOL_VERSION: u64 = 7;
+pub const PROTOCOL_VERSION: u64 = 8;
+
+/// Sets a request's `path` to the file at `abs`. A path that is not valid
+/// UTF-8, which a JSON string cannot hold, also goes as `path_bytes`, its
+/// bytes (protocol 8), which the worker uses instead.
+pub fn set_path(header: &mut Value, abs: &std::path::Path) {
+    header["path"] = Value::from(abs.to_string_lossy());
+    #[cfg(unix)]
+    if abs.to_str().is_none() {
+        use std::os::unix::ffi::OsStrExt;
+        header["path_bytes"] = Value::from(abs.as_os_str().as_bytes());
+    }
+}
 
 /// How the client ships source text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,4 +74,27 @@ pub fn read_message(r: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Optio
             format!("bad response from worker: {e}"),
         )
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_raw_path_also_goes_as_bytes() {
+        let mut h = serde_json::json!({"config": 1});
+        set_path(&mut h, std::path::Path::new("/a/b.rb"));
+        assert_eq!(h, serde_json::json!({"config": 1, "path": "/a/b.rb"}));
+        let raw = std::ffi::OsStr::from_bytes(b"/a/b\xff.rb");
+        set_path(&mut h, std::path::Path::new(raw));
+        assert_eq!(h["path"], "/a/b\u{fffd}.rb");
+        let bytes: Vec<u8> = h["path_bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(bytes, b"/a/b\xff.rb");
+    }
 }

@@ -8,6 +8,7 @@ use super::pathutil::{self, Env, is_absolute, match_path};
 use super::registry::Badge;
 use super::target_ruby::{self, TargetRuby};
 use super::value::{Hash, Value, hget, hkey};
+use crate::rstring::os_text;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -577,7 +578,7 @@ impl Config {
 
     /// `Config#file_to_include?`.
     pub fn file_to_include(&self, path: &Path) -> bool {
-        self.file_to_include_if(&path.to_string_lossy(), |_| true)
+        self.file_to_include_if(&os_text(path.as_os_str()), |_| true)
     }
 
     pub(crate) fn file_to_include_if(&self, file: &str, keep: impl Fn(&Value) -> bool) -> bool {
@@ -603,7 +604,7 @@ impl Config {
 
     /// `Config#allowed_camel_case_file?`.
     pub fn allowed_camel_case_file(&self, path: &Path) -> bool {
-        let file = path.to_string_lossy();
+        let file = os_text(path.as_os_str());
         if pathutil::extname(&file) == ".gemspec" {
             return true;
         }
@@ -612,7 +613,7 @@ impl Config {
 
     /// `Config#file_to_exclude?`.
     pub fn file_to_exclude(&self, path: &Path) -> bool {
-        let file = self.env().expand(&path.to_string_lossy());
+        let file = self.env().expand(&os_text(path.as_os_str()));
         self.patterns_to_exclude()
             .iter()
             .any(|p| match_path(self.env(), p, &file))
@@ -629,7 +630,7 @@ impl Config {
         if include.is_none() && exclude.is_none() {
             return true;
         }
-        let file = path.to_string_lossy();
+        let file = os_text(path.as_os_str());
         file == "(string)"
             || (self.file_name_matches_any(&file, include, true)
                 && !self.file_name_matches_any(&file, exclude, false))

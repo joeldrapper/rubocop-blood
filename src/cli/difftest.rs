@@ -82,6 +82,7 @@ fn matches_upstream() {
             cwd: dir.0.clone(),
             posixly_correct: get("POSIXLY_CORRECT").is_some(),
             color: get("CLICOLOR_FORCE").as_deref() == Some("1"),
+            utf8_locale: false,
         };
         let args: Vec<OsString> = case["args"]
             .as_array()

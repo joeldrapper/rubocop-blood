@@ -10,6 +10,7 @@ use crate::source::SourceFile;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `EmacsStyleFormatter`: `/abs/path:1:5: C: [Correctable] message`, with
 /// newlines in the message turned into spaces. Never colored.
@@ -260,6 +261,7 @@ pub struct WorstOffendersFormatter {
     out: Output,
     pwd: PathBuf,
     counts: Vec<(Vec<u8>, usize)>,
+    binary_paths: Arc<std::collections::HashSet<PathBuf>>,
 }
 
 impl WorstOffendersFormatter {
@@ -268,6 +270,7 @@ impl WorstOffendersFormatter {
             out,
             pwd: opts.pwd.clone(),
             counts: Vec::new(),
+            binary_paths: opts.binary_paths.clone(),
         }
     }
 }
@@ -288,6 +291,12 @@ impl Formatter for WorstOffendersFormatter {
     ) -> io::Result<()> {
         if offenses.is_empty() {
             return Ok(());
+        }
+        // `Pathname#relative_path_from` matches a regexp on the path's
+        // basename, which raises on a UTF-8 string that is not valid (a
+        // binary one, from the command line outside a UTF-8 locale, is fine).
+        if std::str::from_utf8(&path::bytes(path)).is_err() && !self.binary_paths.contains(path) {
+            return Err(RubyError::invalid_byte_sequence(crate::rstring::Enc::Utf8).into_io());
         }
         let rel = relative_path_from(&path::bytes(path), &path::bytes(&self.pwd));
         // A hash keyed by Pathname: a repeated file keeps its first place.
