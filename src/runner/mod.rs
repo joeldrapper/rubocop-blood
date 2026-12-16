@@ -804,6 +804,7 @@ fn execute_runner(
             files.len(),
             (startup_s, discovery_s),
         );
+        profile::print_bridged();
     }
     profile::print(40);
     // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the

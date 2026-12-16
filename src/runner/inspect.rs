@@ -741,7 +741,7 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     };
     // Extensions are process-wide and load with each configuration, so a
     // plan made before discovery can't know them; read them now.
-    if plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb") {
+    if plan.config.extensions_loaded() && !core_ruby_file(path) {
         return SyntaxVerdict::Unknown;
     }
     // Parser's buffer re-encodes a file by its encoding magic comment, and
@@ -1149,6 +1149,43 @@ fn report_raised(
     }
 }
 
+/// Whether core RuboCop's default `AllCops: Include` names `path` as a Ruby
+/// file, by extension (`**/*.rake`) or file name (`**/Gemfile`): what
+/// `TargetFinder#ruby_file?` reads from it, before any plugin adds patterns.
+fn core_ruby_file(path: &Path) -> bool {
+    static LISTS: std::sync::OnceLock<(HashSet<String>, HashSet<String>)> =
+        std::sync::OnceLock::new();
+    let (exts, names) = LISTS.get_or_init(|| {
+        let yml = include_str!("../../vendor/rubocop/default.yml");
+        let mut exts = HashSet::new();
+        let mut names = HashSet::new();
+        let all_cops = yml.split_once("\nAllCops:\n").map_or("", |(_, r)| r);
+        let include = all_cops.split_once("\n  Include:\n").map_or("", |(_, r)| r);
+        for line in include.lines() {
+            let Some(p) = line.strip_prefix("    - ") else {
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                break;
+            };
+            let p = p.trim().trim_matches('\'');
+            if let Some(ext) = p.strip_prefix("**/*.") {
+                exts.insert(ext.to_string());
+            } else if let Some(name) = p.strip_prefix("**/") {
+                names.insert(name.to_string());
+            }
+        }
+        (exts, names)
+    });
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    names.contains(name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && exts.contains(ext))
+}
+
 /// One pass of the team over `src` (`Team#investigate_with_corrector`),
 /// and on the last pass (`with_redundant`, nothing corrected)
 /// `Lint/RedundantCopDisableDirective`. `None` on a fatal error (in `rep`).
@@ -1168,12 +1205,12 @@ fn pass(
     let parse = super::profile::time("(Prism parse)", || ruby_prism::parse(&src.raw));
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
-    // A plugin may turn a file that isn't `.rb` into Ruby first (rubocop-md
+    // A plugin may turn a file that isn't Ruby into Ruby first (rubocop-md
     // comments out a Markdown file's prose), so native cops, which read the
     // file itself, would lint the wrong source: such files run every cop
-    // in the bridge.
-    let preprocessed =
-        plan.config.extensions_loaded() && path.extension().is_none_or(|e| e != "rb");
+    // in the bridge. Files core RuboCop already treats as Ruby (`Gemfile`,
+    // `*.rake`, ...) are left alone.
+    let preprocessed = plan.config.extensions_loaded() && !core_ruby_file(path);
     let parser_differs = parser_reads_differently(plan, &src.raw, &parse);
     let native_tree = prism_ok && !parser_differs && !preprocessed;
     if prism_ok
@@ -1283,6 +1320,33 @@ fn pass(
             }
             _ => {}
         }
+    }
+    if with_redundant && !bridged.is_empty() && super::profile::stats_on() {
+        let file_why = if !decodable {
+            Some("the file can't be decoded")
+        } else if !prism_ok {
+            Some("Prism can't parse the file")
+        } else if preprocessed {
+            Some("a plugin may preprocess the file")
+        } else if parser_differs {
+            Some("the Parser gem reads the file differently from Prism")
+        } else {
+            None
+        };
+        super::profile::note_bridged(bridged.iter().map(|n| {
+            let why = file_why.unwrap_or_else(|| {
+                if plan.native(n).is_some() {
+                    "the cop sends this file to the bridge"
+                } else if n == super::selection::SYNTAX_COP && plan.prism_version.is_some() {
+                    "the runner leaves this file's syntax check to Ruby (an encoding magic comment or a non-UTF-8 source)"
+                } else {
+                    plan.bridge_reasons
+                        .get(n.as_str())
+                        .map_or("it has no native implementation", String::as_str)
+                }
+            });
+            (n.as_str(), why)
+        }));
     }
     let mut fctx = FileContext::new(path, src, &parse, config);
     // Upstream's cops read `processed_source.comment_config` even under
@@ -1907,5 +1971,30 @@ mod syntax_check_tests {
         assert!(ok(br"%s(\xe9)"));
         assert!(ok(br##"x = 1; :"#{x}\xe9""##));
         assert!(ok(br#""\xe9""#));
+    }
+}
+
+#[cfg(test)]
+mod core_ruby_file_tests {
+    use super::core_ruby_file;
+    use std::path::Path;
+
+    #[test]
+    fn names_and_extensions_from_the_default_include() {
+        for f in [
+            "a.rb",
+            "x/.irbrc",
+            ".pryrc",
+            "Gemfile",
+            "Rakefile",
+            "config.ru",
+            "lib/tasks/a.rake",
+            "a.gemspec",
+        ] {
+            assert!(core_ruby_file(Path::new(f)), "{f}");
+        }
+        for f in ["README.md", "a.erb", "bin/rails", ".rb", "Gemfile.lock"] {
+            assert!(!core_ruby_file(Path::new(f)), "{f}");
+        }
     }
 }
