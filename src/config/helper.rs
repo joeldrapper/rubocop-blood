@@ -32,7 +32,7 @@ impl Helper {
         let cmd = &ctx.opts.ruby;
         let mut child = Command::new(&cmd.ruby)
             .arg(&cmd.script)
-            .current_dir(&ctx.env.cwd)
+            .current_dir(crate::rstring::fs_path(&ctx.env.cwd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

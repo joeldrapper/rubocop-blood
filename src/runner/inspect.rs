@@ -130,10 +130,13 @@ pub fn inspect_file(ctx: &RunCtx, path: &Path) -> FileReport {
         None => match SourceFile::read(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                rep.fatal = Some(Fatal::error(format!(
-                    "No such file or directory: {}",
-                    path.display()
-                )));
+                rep.fatal = Some(Fatal {
+                    spelled: true,
+                    ..Fatal::error(format!(
+                        "No such file or directory: {}",
+                        crate::rstring::os_text(path.as_os_str())
+                    ))
+                });
                 return rep;
             }
             Err(e) => {
@@ -381,6 +384,7 @@ fn markdown_object_crash(plan: &ConfigPlan, class: &str) -> Fatal {
     Fatal {
         message,
         red: false,
+        spelled: false,
     }
 }
 
@@ -564,6 +568,10 @@ fn clobbered(
 /// The Parser gem's lexer also starts the data section only at an
 /// `__END__` line that no line continuation reaches: after `foo \`, it
 /// reads `__END__` as a method call and keeps parsing, where Prism stops.
+///
+/// And it reads `#$-1` (`$-` and a digit) in a string, symbol, regexp or
+/// command as an interpolated global variable, where Prism keeps the text
+/// ([`dash_digit_global`]).
 fn parser_reads_differently(
     plan: &ConfigPlan,
     raw: &[u8],
@@ -571,7 +579,16 @@ fn parser_reads_differently(
 ) -> bool {
     (plan.config.target_ruby_version() < 3.2 && spaced_numbered_param_index(raw))
         || (plan.config.parser_engine() == "parser_whitequark"
-            && (non_ascii_constant(raw, parse) || continued_end_marker(raw)))
+            && (non_ascii_constant(raw, parse)
+                || continued_end_marker(raw)
+                || dash_digit_global(raw)))
+}
+
+/// `#$-` and a digit anywhere (in a single-quoted string or a comment too,
+/// which only sends a file to the bridge that didn't need it).
+fn dash_digit_global(raw: &[u8]) -> bool {
+    raw.windows(4)
+        .any(|w| w.starts_with(b"#$-") && w[3].is_ascii_digit())
 }
 
 /// Whether Prism's tree for `raw` has a constant whose name starts with a
@@ -1333,6 +1350,7 @@ fn pass(
                 Fatal {
                     message: crash,
                     red: false,
+                    spelled: false,
                 }
             });
             return None;
@@ -1745,6 +1763,16 @@ fn disabled_ranges(cc: &CommentConfig) -> serde_json::Value {
 #[cfg(test)]
 mod parser_shape_tests {
     use super::spaced_numbered_param_index as f;
+
+    #[test]
+    fn finds_an_interpolated_dash_digit_global() {
+        use super::dash_digit_global as g;
+        assert!(g(b"x = \"a#$-1b\"\n"));
+        assert!(g(b"/#$-9/"));
+        assert!(!g(b"x = \"a#$-wb\"\n"));
+        assert!(!g(b"x = \"#$-\""));
+        assert!(!g(b"$-1"));
+    }
 
     #[test]
     fn finds_an_end_marker_after_a_line_continuation() {
