@@ -205,7 +205,7 @@ impl Encoding {
     /// `bytes` in this (single or multi-byte, transcoding) encoding as UTF-8,
     /// as Parser's buffer re-encodes the source; `None` where a byte
     /// sequence is invalid or has no UTF-8 equivalent.
-    pub fn to_utf8(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+    pub fn to_utf8(self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(bytes.len() * 2);
         let mut i = 0;
         while i < bytes.len() {
