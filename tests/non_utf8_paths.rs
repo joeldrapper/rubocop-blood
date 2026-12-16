@@ -238,3 +238,25 @@ fn private_use_project_directory() {
     assert!(out.contains("w\u{F7FF}/keep.rb:1:2:"), "{out}");
     let _ = std::fs::remove_dir_all(parent);
 }
+
+/// In a UTF-8 locale `ARGV` holds UTF-8 strings, and OptionParser raises on
+/// one that is not valid.
+#[test]
+fn a_raw_argument_in_a_utf8_locale_is_an_error() {
+    let dir = fixture("raw-utf8-argv");
+    let out = Command::new(env!("CARGO_BIN_EXE_rubocop-native"))
+        .args(["--cache", "false"])
+        .arg(OsStr::from_bytes(b"bad\xff.rb"))
+        .current_dir(&dir)
+        .env("RUBOCOP_NATIVE_WORKER", "/nonexistent/worker.rb")
+        .env_remove("RUBOCOP_OPTS")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env("LANG", "C.UTF-8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, b"");
+    assert_eq!(out.stderr, b"invalid byte sequence in UTF-8\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

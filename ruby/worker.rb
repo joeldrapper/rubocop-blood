@@ -100,6 +100,14 @@ module RuboCopNativeWorker
 
   def self.now_us = Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond)
 
+  # A path that is not valid UTF-8, from its bytes: binary outside a UTF-8
+  # locale (as upstream's `ARGV` and `Dir.pwd`, and what `Dir.glob` finds
+  # below them), else a UTF-8 string.
+  def self.path_string(bytes)
+    utf8 = Encoding.default_external == Encoding::UTF_8
+    bytes.pack('C*').force_encoding(utf8 ? Encoding::UTF_8 : Encoding::BINARY)
+  end
+
   # Messages go back bare: the client annotates them (cop name, `Details`,
   # style guide URLs) with the run's options, as `MessageAnnotator` does, so
   # native cops and this worker's cops are annotated the same way.
@@ -148,6 +156,7 @@ module RuboCopNativeWorker
         when '!sym' then return hash[tag].to_sym
         when '!regexp' then return Regexp.new(hash[tag], hash.fetch('options', 0))
         when '!float' then return parse_float(hash[tag])
+        when '!bytes' then return RuboCopNativeWorker.path_string(hash[tag])
         when '!hash' then return hash[tag].to_h { |k, v| [decode(k), decode(v)] }
         end
       end
@@ -174,7 +183,7 @@ module RuboCopNativeWorker
       (doc['requires'] || []).each { |feature| require_feature(feature) }
       integrate_plugins(doc['plugins'])
       hash = ConfigCodec.decode(doc.fetch('config'))
-      @config = RuboCop::Config.new(hash, doc['loaded_path'])
+      @config = RuboCop::Config.new(hash, ConfigCodec.decode(doc['loaded_path']))
       pin(pinned)
       @ruby_version = @config.target_ruby_version
       @parser_engine = @config.parser_engine
@@ -255,7 +264,7 @@ module RuboCopNativeWorker
 
     def pin(pinned)
       config = @config
-      base_dir = pinned.fetch('base_dir_for_path_parameters')
+      base_dir = ConfigCodec.decode(pinned.fetch('base_dir_for_path_parameters'))
       config.instance_variable_set(:@base_dir_for_path_parameters, base_dir)
       if pinned.key?('gem_versions_in_target')
         versions = pinned['gem_versions_in_target']&.transform_values { |v| Gem::Version.new(v) }
@@ -481,13 +490,12 @@ module RuboCopNativeWorker
     end
 
     # The request's file path. One that is not valid UTF-8 comes as its
-    # bytes (`path_bytes`), as a UTF-8 string, which is what upstream's
-    # `Dir.glob` gives (and `ARGV` in a UTF-8 locale).
+    # bytes (`path_bytes`); see `RuboCopNativeWorker.path_string`.
     def request_path(header)
       bytes = header['path_bytes']
       return header.fetch('path') unless bytes
 
-      bytes.pack('C*').force_encoding(Encoding::UTF_8)
+      RuboCopNativeWorker.path_string(bytes)
     end
 
     def processed_source(entry, path, src)

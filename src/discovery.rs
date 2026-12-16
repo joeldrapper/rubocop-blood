@@ -616,6 +616,11 @@ impl External {
     }
 }
 
+/// Whether Ruby's `Encoding.default_external` is UTF-8 (a UTF-8 locale).
+pub(crate) fn locale_is_utf8() -> bool {
+    default_external() == External::Utf8
+}
+
 fn default_external() -> External {
     static EXTERNAL: std::sync::OnceLock<External> = std::sync::OnceLock::new();
     *EXTERNAL.get_or_init(locale_external)
