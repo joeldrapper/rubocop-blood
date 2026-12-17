@@ -14,6 +14,13 @@ static N: AtomicUsize = AtomicUsize::new(0);
 type Row = (usize, usize, usize, String, usize, usize, String);
 
 fn run(src: &[u8], style: &str) -> Vec<Row> {
+    let (rows, errors) = run_full(src, style);
+    assert_eq!(errors, vec![]);
+    rows
+}
+
+/// Offenses and the cop errors' (line, column).
+fn run_full(src: &[u8], style: &str) -> (Vec<Row>, Vec<(u64, u64)>) {
     let dir = std::env::temp_dir().join(format!(
         "rubocop-native-elacb-{}-{}",
         std::process::id(),
@@ -41,8 +48,18 @@ fn run(src: &[u8], style: &str) -> Vec<Row> {
     let mut offenses = cop.investigate(&file);
     offenses.sort_by_key(|o| o.begin);
     let _ = std::fs::remove_dir_all(&dir);
+    let errors = file
+        .errors
+        .borrow()
+        .iter()
+        .map(|e| {
+            assert_eq!(e.cop, COP_NAME);
+            assert_eq!(e.class, "NoMethodError");
+            (e.line.unwrap(), e.column.unwrap())
+        })
+        .collect();
     let idx = source.line_index();
-    offenses
+    let rows = offenses
         .iter()
         .map(|o| {
             let (l, c) = idx.line_col(o.begin);
@@ -59,7 +76,8 @@ fn run(src: &[u8], style: &str) -> Vec<Row> {
                 e.replacement_str().into_owned(),
             )
         })
-        .collect()
+        .collect();
+    (rows, errors)
 }
 
 fn rows(expected: &[(usize, usize, usize, &str, usize, usize, &str)]) -> Vec<Row> {
@@ -3260,4 +3278,27 @@ fn no_eol_no_empty_lines() {
 fn no_eol_empty_lines() {
     let expected: &[(usize, usize, usize, &str, usize, usize, &str)] = &[];
     assert_eq!(run(NO_EOL, "empty_lines"), rows(expected));
+}
+
+/// A heredoc opened on the last line of code whose body holds `__END__`
+/// cuts `processed_source.lines` there: a class further down reads `nil`
+/// and raises, keeping the offense its beginning check added before.
+#[test]
+fn lines_cut_at_heredoc_data_marker() {
+    let src = b"x = <<~E\n  #{class B\n\n  y = <<~F\n__END__\nF\n\n  end}\nE\n";
+    let expected = &[(
+        3,
+        1,
+        1,
+        "Extra empty line detected at class body beginning.",
+        21,
+        22,
+        "",
+    )];
+    assert_eq!(
+        run_full(src, "no_empty_lines"),
+        (rows(expected), vec![(2, 4)])
+    );
+    let src = b"x = <<~E\n__END__\n#{class << self\n  x\n  # c\n  def y; end\nend}\nE\n";
+    assert_eq!(run_full(src, "empty_lines_special"), (vec![], vec![(3, 2)]));
 }

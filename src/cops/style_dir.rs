@@ -31,9 +31,9 @@ const MSG: &str = "Use `__dir__` to get an absolute path to the current file's d
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&DirCop),
-    notes: "zero diffs: spec corpus and real-world corpus (block, `&blk`, `::`, `&.` shapes checked)",
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus; no options; adversarial inputs at 2.7 and 3.4 (block/numblock/`it` on the outer call, `&blk`, `::`/`::File`, `&.`, parenthesized/splat/trailing-comma args, nested and chained calls, interpolation, heredocs, lambdas, comments, directives, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__)",
 };
 
 pub struct DirCop;

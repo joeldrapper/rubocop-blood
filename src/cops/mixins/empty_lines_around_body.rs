@@ -383,6 +383,12 @@ pub struct Checker<'a, 'f> {
     offenses: Vec<Offense>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
+    /// `processed_source.lines.size` when the cop opted in with
+    /// [`Checker::with_lines_len`]; `None` reads every buffer line.
+    lines_len: Option<usize>,
+    /// The current [`Checker::check`] read a line past `lines_len`, where
+    /// upstream raises `NoMethodError` (`nil.empty?`) and stops.
+    raised: bool,
 }
 
 impl<'a, 'f> Checker<'a, 'f> {
@@ -399,7 +405,28 @@ impl<'a, 'f> Checker<'a, 'f> {
             style,
             offenses: vec![],
             seen: HashSet::new(),
+            lines_len: None,
+            raised: false,
         }
+    }
+
+    /// Opts in to upstream's `NoMethodError` on a line past
+    /// `processed_source.lines` (see [`lines_len`]): [`Checker::check`] then
+    /// stops at that read, and [`Checker::take_raised`] reports it.
+    pub fn with_lines_len(mut self, lines_len: usize) -> Self {
+        self.lines_len = Some(lines_len);
+        self
+    }
+
+    /// Whether the last [`Checker::check`] raised (clears the flag).
+    pub fn take_raised(&mut self) -> bool {
+        std::mem::take(&mut self.raised)
+    }
+
+    /// A read of the 0-based `line` in `processed_source.lines` returns
+    /// `nil` (only with [`Checker::with_lines_len`]).
+    fn past_lines(&self, line: usize) -> bool {
+        self.lines_len.is_some_and(|n| line >= n)
     }
 
     pub fn into_offenses(self) -> Vec<Offense> {
@@ -417,6 +444,7 @@ impl<'a, 'f> Checker<'a, 'f> {
         body: Option<&Body<'_>>,
         adjusted_first_line: Option<usize>,
     ) {
+        self.raised = false;
         if self.valid_body_style(body) {
             return;
         }
@@ -511,6 +539,9 @@ impl<'a, 'f> Checker<'a, 'f> {
     }
 
     fn check_source(&mut self, style: Style, line_no: usize, desc: &str) {
+        if self.raised {
+            return;
+        }
         match style {
             Style::NoEmptyLines => {
                 let msg = self.message(MSG_EXTRA, desc);
@@ -535,6 +566,10 @@ impl<'a, 'f> Checker<'a, 'f> {
         pred: impl FnOnce(&[u8]) -> bool,
     ) {
         let src = self.src();
+        if self.past_lines(line) {
+            self.raised = true;
+            return;
+        }
         if line >= src.line_count() || !pred(&src.line_bytes(line)) {
             return;
         }
@@ -568,6 +603,9 @@ impl<'a, 'f> Checker<'a, 'f> {
 
     /// `check_deferred_empty_line(body)`.
     fn check_deferred_empty_line(&mut self, body: &Body<'_>) {
+        if self.raised {
+            return;
+        }
         let src = self.src();
         let Some((node, left_last_line)) = body.first_empty_line_required_child(src) else {
             return;
@@ -576,7 +614,11 @@ impl<'a, 'f> Checker<'a, 'f> {
         if left_last_line == Some(node.first_line) {
             return;
         }
-        let line = previous_line_ignoring_comments(src, node.first_line);
+        let line = previous_line_ignoring_comments(src, node.first_line, self.lines_len);
+        if self.past_lines(line) {
+            self.raised = true;
+            return;
+        }
         if src.line_bytes(line).is_empty() {
             return;
         }
@@ -629,15 +671,37 @@ impl<'a, 'f> Checker<'a, 'f> {
 }
 
 /// `previous_line_ignoring_comments(send_line)`: the 0-based index of the
-/// last line before the 1-based `send_line` that is not a comment line.
-fn previous_line_ignoring_comments(src: &SourceFile, send_line: usize) -> usize {
+/// last line before the 1-based `send_line` that is not a comment line (a
+/// line past `lines_len` reads `nil`, which `comment_line?` rejects).
+fn previous_line_ignoring_comments(
+    src: &SourceFile,
+    send_line: usize,
+    lines_len: Option<usize>,
+) -> usize {
     let Some(start) = send_line.checked_sub(2) else {
         return 0;
     };
     (0..=start)
         .rev()
-        .find(|&l| !comment_line(&src.line_bytes(l)))
+        .find(|&l| lines_len.is_some_and(|n| l >= n) || !comment_line(&src.line_bytes(l)))
         .unwrap_or(0)
+}
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+pub fn lines_len(file: &FileContext<'_>) -> usize {
+    let src = file.source;
+    let all = src.line_count();
+    let data_marker = |ix: usize| src.line_bytes(ix).as_ref() == b"__END__";
+    if !src.raw.windows(7).any(|w| w == b"__END__") || !(0..all).any(data_marker) {
+        return all;
+    }
+    let tokens = file.tokens();
+    let last_token_line = tokens.as_slice().last().map_or(all, |t| tokens.line(t));
+    (last_token_line..all)
+        .find(|&ix| data_marker(ix))
+        .unwrap_or(all)
 }
 
 /// `comment_line?(line)`: `/^\s*#/` (the line holds no line break).

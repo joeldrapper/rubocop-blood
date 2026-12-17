@@ -17,13 +17,20 @@
 //! comment) are reproduced with `MagicComment`'s Emacs / Vim / simple rules,
 //! applied to every source line as upstream does.
 //!
-//! `Recursive: true` goes to the bridge (`configure` returns `Err`): its
-//! nested corrections reach `expand_omitted_hash_value` for any pair whose
-//! source ends with `:` (`{k => ?:}`), where upstream interpolates
-//! `pair.key.value` (an xstr key prints its first child's s-expression) or
-//! raises `NoMethodError`. With `Recursive: false` the checked value is the
-//! assignment's own value, whose parent is never a `pair`, so that path
-//! cannot run.
+//! `Recursive: true`: `mutable_nodes` descends into an explicitly frozen
+//! literal (`[...].freeze`, `{...}.freeze`) and checks each of its
+//! `literal_children` (array elements but not splats or percent-literal
+//! words; hash pair keys and values, `{a:}` values as the label's name);
+//! each correction also freezes the nested mutable literals. A nested
+//! correction whose `pair` source ends with `:` (`{k => ?:}`, `{a:}`) runs
+//! `expand_omitted_hash_value`, which prints `pair.key.value`: a str/sym
+//! value (read from the UTF-8 buffer), a dstr's joined child values or
+//! sources, a number's `to_s` (`Float`, `Rational` and `Complex`
+//! formatting), `__LINE__`; any other key raises `NoMethodError`
+//! (reproduced as a cop error at the `casgn`, like the `ClobberingError` a
+//! clashing nested correction raises). An xstr key prints its first child's
+//! s-expression and `__FILE__` the buffer name: files that could hold
+//! those with such a pair go to the bridge ([`Cfg::bridges_file`]).
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -39,9 +46,9 @@ const MSG: &str = "Freeze mutable objects assigned to constants.";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MutableConstant),
-    notes: "zero diffs: spec corpus (both styles) and real-world corpus; `Recursive: true` runs in the bridge",
+    notes: "zero diffs (offenses, cop errors, -a/-A): spec corpus, 5 repos src/default, default repos with EnforcedStyle literals/strict x Recursive false/true at Ruby 2.7 and 3.4, edge files (CRLF, BOM, Latin-1, Shift_JIS, binary, heredocs, __END__, &., numblock/it, comments, directives, frozen_string_literal true/false/absent, StringLiteralsFrozenByDefault, shareable_constant_value, `{k => ?:}` keys of every literal type) at TargetRubyVersion 2.7/3.0/3.4; Recursive files with an xstr or __FILE__ key beside `?:` go to the bridge",
 };
 
 pub struct MutableConstant;
@@ -57,6 +64,8 @@ pub struct Cfg {
     pub frozen_by_default: bool,
     /// `safe_autocorrect?`.
     pub safe: bool,
+    /// `Recursive` (truthy).
+    pub recursive: bool,
     /// parser_whitequark: a spaced sign folds into the numeric literal
     /// below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
     /// (int -1) :abs)`), where Prism has a `-@`/`+@` CallNode around the
@@ -83,9 +92,7 @@ impl super::NativeCop for MutableConstant {
             },
         };
         // `cop_config.fetch('Recursive', false)`, used for its truthiness.
-        if cop_config.get("Recursive").is_some_and(|v| v.truthy()) {
-            return Err("Recursive: true runs in the bridge".into());
-        }
+        let recursive = cop_config.get("Recursive").is_some_and(|v| v.truthy());
         let not_false = |k: &str| cop_config.get(k).and_then(|v| v.as_bool()) != Some(false);
         Ok(Box::new(Cfg {
             strict,
@@ -96,6 +103,7 @@ impl super::NativeCop for MutableConstant {
                 .is_some_and(|v| v.truthy()),
             safe: not_false("Safe") && not_false("SafeAutoCorrect"),
             whitequark: config.parser_engine() == "parser_whitequark",
+            recursive,
         }))
     }
 
@@ -114,7 +122,29 @@ impl super::ConfiguredCop for Cfg {
                 .find(|t| !t.comment())
                 .map(|t| file.source.line_index().line_of(t.begin))
         };
-        check(file.source, &file.parse.node(), *self, &first_code_line)
+        let enabled = |b: usize, e: usize| file.enabled_lines(COP_NAME, b, e);
+        let (offenses, errors) = check(
+            file.source,
+            &file.parse.node(),
+            *self,
+            &first_code_line,
+            &enabled,
+        );
+        for e in errors {
+            file.cop_error(e);
+        }
+        offenses
+    }
+
+    /// With `Recursive`, `expand_omitted_hash_value` prints a pair key's
+    /// `value` for any pair whose source ends with `:` (`{k => ?:}`). An
+    /// xstr key prints its first child's s-expression and a `__FILE__` key
+    /// the buffer name; files that could hold either go to the bridge.
+    fn bridges_file(&self, raw: &[u8]) -> bool {
+        let has = |n: &[u8]| raw.windows(n.len()).any(|w| w == n);
+        self.recursive
+            && (has(b"?:") || has(b"?\\:"))
+            && (raw.contains(&b'`') || has(b"%x") || has(b"__FILE__"))
     }
 }
 
@@ -123,24 +153,29 @@ pub fn check(
     root: &Node<'_>,
     cfg: Cfg,
     first_code_line: &dyn Fn() -> Option<usize>,
-) -> Vec<Offense> {
+    enabled_lines: &dyn Fn(usize, usize) -> bool,
+) -> (Vec<Offense>, Vec<super::CopError>) {
     let mut v = Checker {
         source,
         cfg,
         first_code_line,
+        enabled_lines,
         frozen_enabled: OnceCell::new(),
         shareable: OnceCell::new(),
         seen: HashSet::new(),
         offenses: vec![],
+        errors: vec![],
     };
     v.visit(root);
-    v.offenses
+    (v.offenses, v.errors)
 }
 
 struct Checker<'a> {
     source: &'a SourceFile,
     cfg: Cfg,
     first_code_line: &'a dyn Fn() -> Option<usize>,
+    /// `Base#enabled_lines?` for a range.
+    enabled_lines: &'a dyn Fn(usize, usize) -> bool,
     /// `frozen_string_literals_enabled?`.
     frozen_enabled: OnceCell<bool>,
     /// Per 0-based line: whether the most recent valid
@@ -149,6 +184,7 @@ struct Checker<'a> {
     shareable: OnceCell<Vec<Option<bool>>>,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
+    errors: Vec<super::CopError>,
 }
 
 /// A value as upstream's cop sees it: the node and its Parser range.
@@ -156,6 +192,9 @@ struct Val<'pr> {
     node: Node<'pr>,
     begin: usize,
     end: usize,
+    /// The parent `pair` (a hash element reached by `literal_children`):
+    /// its Parser range and its key.
+    pair: Option<(usize, usize, Node<'pr>)>,
 }
 
 impl<'pr> Val<'pr> {
@@ -165,7 +204,21 @@ impl<'pr> Val<'pr> {
             node,
             begin: loc.start() as usize,
             end: loc.end() as usize,
+            pair: None,
         }
+    }
+}
+
+/// An exception raised by the corrector block.
+enum CorrErr {
+    Corrector(crate::corrector::CorrectorError),
+    /// `NoMethodError` for `value` on an instance of this class.
+    NoValue(&'static str),
+}
+
+impl From<crate::corrector::CorrectorError> for CorrErr {
+    fn from(e: crate::corrector::CorrectorError) -> Self {
+        CorrErr::Corrector(e)
     }
 }
 
@@ -353,6 +406,7 @@ impl<'a> Checker<'a> {
                 begin: node.location().start() as usize,
                 end: node.location().end() as usize,
                 node: operand,
+                pair: None,
             };
         }
         Val::of(node)
@@ -371,16 +425,24 @@ impl<'a> Checker<'a> {
         ptype(node)
     }
 
-    fn on_assignment(&mut self, value: Node<'_>) {
-        let v = self.val(value);
-        let offending = if self.cfg.strict {
-            self.strict_check(&v)
-        } else {
-            self.literal_check(&v)
-        };
-        if offending && self.seen.insert((v.begin, v.end)) {
+    /// `on_casgn` for the assignment starting at `casgn` with this value.
+    fn on_assignment(&mut self, casgn: usize, value: Node<'_>) {
+        let mut nodes = vec![];
+        self.mutable_nodes(self.val(value), &mut nodes);
+        for v in nodes {
+            // `add_offense`: the location is recorded before the block runs.
+            if !self.seen.insert((v.begin, v.end)) {
+                continue;
+            }
             let mut c = Corrector::new(self.source.raw.len());
-            self.autocorrect(&mut c, &v);
+            if (self.enabled_lines)(v.begin, v.end)
+                && let Err(err) = self.autocorrect(&mut c, &v)
+            {
+                // Rescued by `Commissioner` for the `on_casgn` callback:
+                // this offense and the remaining nodes are dropped.
+                self.cop_error(casgn, err);
+                return;
+            }
             self.offenses.push(Offense {
                 cop_name: COP_NAME.to_string(),
                 severity: Severity::Convention,
@@ -393,6 +455,118 @@ impl<'a> Checker<'a> {
                 ..Default::default()
             });
         }
+    }
+
+    fn cop_error(&mut self, casgn: usize, err: CorrErr) {
+        let (line, column) = self.source.line_index().line_col(casgn);
+        let (class, message) = match err {
+            CorrErr::Corrector(crate::corrector::CorrectorError::Clobbering) => (
+                "Parser::ClobberingError",
+                "Parser::Source::TreeRewriter detected clobbering".to_string(),
+            ),
+            CorrErr::Corrector(crate::corrector::CorrectorError::OutOfBounds) => (
+                "IndexError",
+                "The range is outside the bounds of the source".to_string(),
+            ),
+            CorrErr::NoValue(class) => (
+                "NoMethodError",
+                format!("undefined method `value' for an instance of RuboCop::AST::{class}"),
+            ),
+        };
+        self.errors.push(super::CopError {
+            cop: COP_NAME,
+            line: Some(line as u64),
+            column: Some(column as u64),
+            class: class.into(),
+            message,
+        });
+    }
+
+    /// `mutable_nodes`.
+    fn mutable_nodes<'pr>(&self, value: Val<'pr>, out: &mut Vec<Val<'pr>>) {
+        if self.cfg.recursive
+            && let Some(receiver) = self.explicitly_frozen_literal(&value.node)
+        {
+            for child in self.literal_children(&receiver) {
+                self.mutable_nodes(child, out);
+            }
+            return;
+        }
+        let offending = if self.cfg.strict {
+            self.strict_check(&value)
+        } else {
+            self.literal_check(&value)
+        };
+        if offending {
+            out.push(value);
+        }
+    }
+
+    /// `explicitly_frozen_literal?`: a `send` of `freeze` whose receiver
+    /// is a mutable literal. Returns the receiver.
+    fn explicitly_frozen_literal<'pr>(&self, node: &Node<'pr>) -> Option<Node<'pr>> {
+        let call = as_send(node)?;
+        if call.name().as_slice() != b"freeze" {
+            return None;
+        }
+        let receiver = call.receiver()?;
+        self.mutable_literal(&receiver).then_some(receiver)
+    }
+
+    /// `literal_children`: an array's elements (not for a percent literal;
+    /// splats skipped) or a hash's pair keys and values.
+    fn literal_children<'pr>(&self, node: &Node<'pr>) -> Vec<Val<'pr>> {
+        if let Some(a) = node.as_array_node() {
+            if a.opening_loc()
+                .is_some_and(|l| l.as_slice().starts_with(b"%"))
+            {
+                return vec![];
+            }
+            return a
+                .elements()
+                .iter()
+                .filter(|e| e.as_splat_node().is_none())
+                .map(|e| self.val(e))
+                .collect();
+        }
+        let elements = match node {
+            Node::HashNode { .. } => node.as_hash_node().unwrap().elements(),
+            Node::KeywordHashNode { .. } => node.as_keyword_hash_node().unwrap().elements(),
+            _ => return vec![],
+        };
+        let mut out = vec![];
+        for e in elements.iter() {
+            let Some(assoc) = e.as_assoc_node() else {
+                continue;
+            };
+            let loc = assoc.location();
+            let pair = |key| Some((loc.start() as usize, loc.end() as usize, key));
+            let mut key = self.val(assoc.key());
+            key.pair = pair(assoc.key());
+            let value = assoc.value();
+            let mut value = match value.as_implicit_node() {
+                // `{a:}`: Parser's value node spans the label's name.
+                Some(implicit) => {
+                    let inner = implicit.value();
+                    let b = inner.location().start() as usize;
+                    let mut e = inner.location().end() as usize;
+                    if self.source.raw.get(e.wrapping_sub(1)) == Some(&b':') {
+                        e -= 1;
+                    }
+                    Val {
+                        node: inner,
+                        begin: b,
+                        end: e,
+                        pair: None,
+                    }
+                }
+                None => self.val(value),
+            };
+            value.pair = pair(assoc.key());
+            out.push(key);
+            out.push(value);
+        }
+        out
     }
 
     fn strict_check(&self, value: &Val<'_>) -> bool {
@@ -610,7 +784,7 @@ impl<'a> Checker<'a> {
             .unwrap_or(false)
     }
 
-    fn autocorrect(&self, c: &mut Corrector, v: &Val<'_>) {
+    fn autocorrect(&self, c: &mut Corrector, v: &Val<'_>) -> Result<(), CorrErr> {
         let (b, e) = (v.begin, v.end);
         if let Some(splat) = splat_value(&v.node) {
             let loc = splat.location();
@@ -622,28 +796,343 @@ impl<'a> Checker<'a> {
             } else {
                 [b"(".to_vec(), text, b").to_a".to_vec()].concat()
             };
-            let _ = c.replace(b, e, replacement);
-            let _ = c.insert_after(b, e, ".freeze");
-            return;
+            c.replace(b, e, replacement)?;
+            c.insert_after(b, e, ".freeze")?;
+            return Ok(());
         }
-        self.wrap_for_freeze(c, &v.node, b, e);
-        let _ = c.insert_after(b, e, ".freeze");
+        // `omitted_hash_value?`: the parent pair's source ends with `:`.
+        if let Some((pb, pe, key)) = &v.pair
+            && pe > pb
+            && self.source.raw.get(pe - 1) == Some(&b':')
+        {
+            // `expand_omitted_hash_value`: `"#{key}: #{key}.freeze"` with
+            // `key = pair.key.value`.
+            let key = self.key_value(key)?;
+            let text = [key.as_slice(), b": ", key.as_slice(), b".freeze"].concat();
+            c.replace(*pb, *pe, text)?;
+            return Ok(());
+        }
+        self.wrap_for_freeze(c, &v.node, b, e)?;
+        c.insert_after(b, e, ".freeze")?;
+        if self.cfg.recursive {
+            self.freeze_nested_literals(c, &v.node)?;
+        }
+        Ok(())
     }
 
-    fn wrap_for_freeze(&self, c: &mut Corrector, node: &Node<'_>, b: usize, e: usize) {
+    /// `freeze_nested_literals`.
+    fn freeze_nested_literals(&self, c: &mut Corrector, node: &Node<'_>) -> Result<(), CorrErr> {
+        for child in self.literal_children(node) {
+            if let Some(receiver) = self.explicitly_frozen_literal(&child.node) {
+                self.freeze_nested_literals(c, &receiver)?;
+            } else if self.freezable_nested_literal(&child) {
+                self.autocorrect(c, &child)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `freezable_nested_literal?`.
+    fn freezable_nested_literal(&self, v: &Val<'_>) -> bool {
+        !self.frozen_string_literal(&v.node)
+            && !self.shareable_constant_value(v)
+            && self.mutable_literal(&v.node)
+    }
+
+    /// `pair.key.value`, interpolated into a string.
+    fn key_value(&self, key: &Node<'_>) -> Result<Vec<u8>, CorrErr> {
+        // parser_whitequark folds a spaced sign into the literal.
+        if self.cfg.whitequark
+            && let Some(call) = key.as_call_node()
+            && let Some(lit) = super::util::signed_numeric(&call)
+        {
+            let neg = call.name().as_slice() == b"-@";
+            return Ok(numeric_to_s(&lit, neg, self.source).into_bytes());
+        }
+        match key {
+            Node::StringNode { .. } => {
+                let s = key.as_string_node().unwrap();
+                Ok(self.literal_value(s.unescaped(), s.content_loc(), key, false))
+            }
+            Node::SymbolNode { .. } => {
+                let s = key.as_symbol_node().unwrap();
+                Ok(self.literal_value(s.unescaped(), s.content_loc(), key, false))
+            }
+            Node::InterpolatedStringNode { .. } => {
+                Ok(self.dstr_value(&key.as_interpolated_string_node().unwrap()))
+            }
+            Node::IntegerNode { .. }
+            | Node::FloatNode { .. }
+            | Node::RationalNode { .. }
+            | Node::ImaginaryNode { .. }
+            | Node::SourceLineNode { .. } => Ok(numeric_to_s(key, false, self.source).into_bytes()),
+            Node::XStringNode { .. } => {
+                // A one-line xstr is `(xstr (str "..."))`; others bridge.
+                let x = key.as_x_string_node().unwrap();
+                let value = x.unescaped();
+                if value.is_empty() {
+                    return Ok(vec![]);
+                }
+                let mut out = b"(str ".to_vec();
+                out.extend_from_slice(
+                    super::util::ruby_inspect::utf8_inspect(
+                        value,
+                        super::util::ruby_inspect::utf8_external(),
+                    )
+                    .as_bytes(),
+                );
+                out.push(b')');
+                Ok(out)
+            }
+            _ => Err(CorrErr::NoValue(parser_class(key))),
+        }
+    }
+
+    /// A `str`/`sym` value as Parser builds it: from the buffer (the
+    /// source re-encoded to UTF-8, CRLF as LF). A literal written as its
+    /// value is copied from the buffer; one with escapes in a transcoded
+    /// source, or spanning a CRLF, is re-parsed from its buffer text
+    /// (`part`: a dstr part, re-parsed inside double quotes).
+    fn literal_value(
+        &self,
+        unescaped: &[u8],
+        content: ruby_prism::Location<'_>,
+        node: &Node<'_>,
+        part: bool,
+    ) -> Vec<u8> {
+        let (cb, ce) = (content.start() as usize, content.end() as usize);
+        let mut buf = vec![];
+        if &self.source.raw[cb..ce] == unescaped {
+            self.source.buffer_bytes(cb, ce, &mut buf);
+            return buf;
+        }
+        let enc = self.source.encoding();
+        let transcoded = !enc.is_binary() && !matches!(enc.name, "UTF-8" | "US-ASCII");
+        let loc = node.location();
+        let (b, e) = (loc.start() as usize, loc.end() as usize);
+        if !(transcoded && !unescaped.is_ascii() || self.source.raw[b..e].contains(&b'\r')) {
+            return unescaped.to_vec();
+        }
+        if part {
+            buf.push(b'"');
+        }
+        self.source.buffer_bytes(b, e, &mut buf);
+        if part {
+            buf.push(b'"');
+        }
+        let parse = ruby_prism::parse(&buf);
+        let first = parse
+            .node()
+            .as_program_node()
+            .and_then(|p| p.statements().body().iter().next());
+        let reparsed = first.and_then(|n| match &n {
+            Node::StringNode { .. } => Some(n.as_string_node().unwrap().unescaped().to_vec()),
+            Node::SymbolNode { .. } => Some(n.as_symbol_node().unwrap().unescaped().to_vec()),
+            _ => None,
+        });
+        reparsed.unwrap_or_else(|| unescaped.to_vec())
+    }
+
+    /// `DstrNode#value`: each child's `value`, or its source.
+    fn dstr_value(&self, node: &ruby_prism::InterpolatedStringNode<'_>) -> Vec<u8> {
+        let mut out = vec![];
+        for part in node.parts().iter() {
+            match &part {
+                Node::StringNode { .. } => {
+                    let s = part.as_string_node().unwrap();
+                    out.extend(self.literal_value(s.unescaped(), s.content_loc(), &part, true))
+                }
+                Node::InterpolatedStringNode { .. } => {
+                    out.extend(self.dstr_value(&part.as_interpolated_string_node().unwrap()))
+                }
+                Node::EmbeddedVariableNode { .. } => {
+                    let l = part
+                        .as_embedded_variable_node()
+                        .unwrap()
+                        .variable()
+                        .location();
+                    self.source
+                        .buffer_bytes(l.start() as usize, l.end() as usize, &mut out)
+                }
+                _ => {
+                    let l = part.location();
+                    self.source
+                        .buffer_bytes(l.start() as usize, l.end() as usize, &mut out)
+                }
+            }
+        }
+        out
+    }
+
+    fn wrap_for_freeze(
+        &self,
+        c: &mut Corrector,
+        node: &Node<'_>,
+        b: usize,
+        e: usize,
+    ) -> Result<(), CorrErr> {
         if let Some(a) = node.as_array_node() {
             if a.opening_loc().is_none() {
-                let _ = c.wrap(b, e, "[", "]");
+                c.wrap(b, e, "[", "]")?;
             }
-            return;
+            return Ok(());
         }
         if node.as_keyword_hash_node().is_some() {
-            let _ = c.wrap(b, e, "{ ", " }");
-            return;
+            c.wrap(b, e, "{ ", " }")?;
+            return Ok(());
         }
         if requires_parentheses(node) {
-            let _ = c.wrap(b, e, "(", ")");
+            c.wrap(b, e, "(", ")")?;
         }
+        Ok(())
+    }
+}
+
+/// Decimal digits of a Prism integer.
+fn integer_to_s(i: &ruby_prism::Integer<'_>) -> (bool, String) {
+    let (neg, digits) = i.to_u32_digits();
+    let mut limbs: Vec<u32> = digits.to_vec();
+    let mut chunks = vec![];
+    while limbs.iter().any(|&d| d != 0) {
+        let mut rem: u64 = 0;
+        for d in limbs.iter_mut().rev() {
+            let cur = (rem << 32) | u64::from(*d);
+            *d = (cur / 1_000_000_000) as u32;
+            rem = cur % 1_000_000_000;
+        }
+        chunks.push(rem as u32);
+    }
+    let mut s = match chunks.pop() {
+        None => "0".to_string(),
+        Some(top) => top.to_string(),
+    };
+    for c in chunks.iter().rev() {
+        s.push_str(&format!("{c:09}"));
+    }
+    (neg && s != "0", s)
+}
+
+/// `to_s` of a numeric literal's `value` (`neg`: a sign parser_whitequark
+/// folded in).
+fn numeric_to_s(node: &Node<'_>, neg: bool, source: &SourceFile) -> String {
+    let sign = |negative: bool| if negative { "-" } else { "" };
+    match node {
+        Node::IntegerNode { .. } => {
+            let (n, digits) = integer_to_s(&node.as_integer_node().unwrap().value());
+            let n = n != neg && digits != "0";
+            format!("{}{digits}", sign(n))
+        }
+        Node::SourceLineNode { .. } => (source
+            .line_index()
+            .line_of(node.location().start() as usize)
+            + 1)
+        .to_string(),
+        Node::FloatNode { .. } => {
+            let f = node.as_float_node().unwrap().value();
+            crate::config::value::ruby_float_to_s(if neg { -f } else { f })
+        }
+        Node::RationalNode { .. } => {
+            let r = node.as_rational_node().unwrap();
+            let (n, num) = integer_to_s(&r.numerator());
+            let (_, den) = integer_to_s(&r.denominator());
+            let n = n != neg && num != "0";
+            format!("{}{num}/{den}", sign(n))
+        }
+        Node::ImaginaryNode { .. } => {
+            // `Complex#to_s`: real, the imaginary part's sign and `abs`,
+            // `*` unless that ends with a digit, `i`.
+            let inner = node.as_imaginary_node().unwrap().numeric();
+            let imag = numeric_to_s(&inner, neg, source);
+            let (negative, abs) = match imag.strip_prefix('-') {
+                Some(abs) => (true, abs.to_string()),
+                None => (false, imag),
+            };
+            let star = if abs.ends_with(|c: char| c.is_ascii_digit()) {
+                ""
+            } else {
+                "*"
+            };
+            format!("0{}{abs}{star}i", if negative { "-" } else { "+" })
+        }
+        _ => String::new(),
+    }
+}
+
+/// The rubocop-ast class of the Parser node for a hash key that has no
+/// `value` method.
+fn parser_class(node: &Node<'_>) -> &'static str {
+    match node {
+        Node::CallNode { .. } => {
+            let call = node.as_call_node().unwrap();
+            if super::util::literal_block(&call).is_some() {
+                "BlockNode"
+            } else if call.is_safe_navigation() {
+                "CsendNode"
+            } else {
+                "SendNode"
+            }
+        }
+        Node::LambdaNode { .. } => "BlockNode",
+        Node::LocalVariableReadNode { .. }
+        | Node::InstanceVariableReadNode { .. }
+        | Node::ClassVariableReadNode { .. }
+        | Node::GlobalVariableReadNode { .. } => "VarNode",
+        Node::ConstantReadNode { .. }
+        | Node::ConstantPathNode { .. }
+        | Node::SourceEncodingNode { .. } => "ConstNode",
+        Node::ArrayNode { .. } => "ArrayNode",
+        Node::HashNode { .. } => "HashNode",
+        Node::RegularExpressionNode { .. } | Node::InterpolatedRegularExpressionNode { .. } => {
+            "RegexpNode"
+        }
+        Node::RangeNode { .. } => "RangeNode",
+        Node::IfNode { .. } | Node::UnlessNode { .. } => "IfNode",
+        Node::AndNode { .. } => "AndNode",
+        Node::OrNode { .. } => "OrNode",
+        Node::DefinedNode { .. } => "DefinedNode",
+        Node::YieldNode { .. } => "YieldNode",
+        Node::SuperNode { .. } | Node::ForwardingSuperNode { .. } => "SuperNode",
+        Node::CaseNode { .. } => "CaseNode",
+        Node::CaseMatchNode { .. } => "CaseMatchNode",
+        Node::WhileNode { .. } => "WhileNode",
+        Node::UntilNode { .. } => "UntilNode",
+        Node::ForNode { .. } => "ForNode",
+        Node::DefNode { .. } => "DefNode",
+        Node::ClassNode { .. } => "ClassNode",
+        Node::ModuleNode { .. } => "ModuleNode",
+        Node::SingletonClassNode { .. } => "SelfClassNode",
+        Node::LocalVariableWriteNode { .. }
+        | Node::InstanceVariableWriteNode { .. }
+        | Node::ClassVariableWriteNode { .. }
+        | Node::GlobalVariableWriteNode { .. } => "AsgnNode",
+        Node::ConstantWriteNode { .. } | Node::ConstantPathWriteNode { .. } => "CasgnNode",
+        Node::MultiWriteNode { .. } => "MasgnNode",
+        Node::LocalVariableOperatorWriteNode { .. }
+        | Node::InstanceVariableOperatorWriteNode { .. }
+        | Node::ClassVariableOperatorWriteNode { .. }
+        | Node::GlobalVariableOperatorWriteNode { .. }
+        | Node::ConstantOperatorWriteNode { .. }
+        | Node::ConstantPathOperatorWriteNode { .. }
+        | Node::CallOperatorWriteNode { .. }
+        | Node::IndexOperatorWriteNode { .. } => "OpAsgnNode",
+        Node::LocalVariableOrWriteNode { .. }
+        | Node::InstanceVariableOrWriteNode { .. }
+        | Node::ClassVariableOrWriteNode { .. }
+        | Node::GlobalVariableOrWriteNode { .. }
+        | Node::ConstantOrWriteNode { .. }
+        | Node::ConstantPathOrWriteNode { .. }
+        | Node::CallOrWriteNode { .. }
+        | Node::IndexOrWriteNode { .. } => "OrAsgnNode",
+        Node::LocalVariableAndWriteNode { .. }
+        | Node::InstanceVariableAndWriteNode { .. }
+        | Node::ClassVariableAndWriteNode { .. }
+        | Node::GlobalVariableAndWriteNode { .. }
+        | Node::ConstantAndWriteNode { .. }
+        | Node::ConstantPathAndWriteNode { .. }
+        | Node::CallAndWriteNode { .. }
+        | Node::IndexAndWriteNode { .. } => "AndAsgnNode",
+        Node::BeginNode { .. } => "KeywordBeginNode",
+        _ => "Node",
     }
 }
 
@@ -821,17 +1310,17 @@ fn shareable_constant_value_setting(line: &str) -> Option<String> {
 
 impl<'pr> Visit<'pr> for Checker<'_> {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        self.on_assignment(node.value());
+        self.on_assignment(node.location().start() as usize, node.value());
         ruby_prism::visit_constant_write_node(self, node);
     }
 
     fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.on_assignment(node.value());
+        self.on_assignment(node.location().start() as usize, node.value());
         ruby_prism::visit_constant_path_write_node(self, node);
     }
 
     fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.on_assignment(node.value());
+        self.on_assignment(node.location().start() as usize, node.value());
         ruby_prism::visit_constant_or_write_node(self, node);
     }
 
@@ -839,7 +1328,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         &mut self,
         node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
     ) {
-        self.on_assignment(node.value());
+        self.on_assignment(node.location().start() as usize, node.value());
         ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 }
@@ -857,6 +1346,7 @@ mod tests {
             frozen_by_default: false,
             safe: false,
             whitequark: false,
+            recursive: false,
         }
     }
 
@@ -872,16 +1362,18 @@ mod tests {
                 .find(|t| !t.comment())
                 .map(|t| file.line_index().line_of(t.begin))
         };
-        let mut out: Vec<(String, String)> = check(&file, &result.node(), cfg, &first)
-            .into_iter()
-            .map(|o| {
-                let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
-                (
-                    src[o.begin..o.end].to_string(),
-                    String::from_utf8(fixed).unwrap(),
-                )
-            })
-            .collect();
+        let mut out: Vec<(String, String)> =
+            check(&file, &result.node(), cfg, &first, &|_, _| true)
+                .0
+                .into_iter()
+                .map(|o| {
+                    let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
+                    (
+                        src[o.begin..o.end].to_string(),
+                        String::from_utf8(fixed).unwrap(),
+                    )
+                })
+                .collect();
         out.sort();
         out
     }
@@ -1017,6 +1509,36 @@ mod tests {
             run("X = { `#{b}` => ?: }", cfg(true, 3.4))[0].1,
             "X = { `#{b}` => ?: }.freeze"
         );
+    }
+
+    #[test]
+    fn recursive() {
+        let c = Cfg {
+            recursive: true,
+            ..cfg(false, 3.4)
+        };
+        assert_eq!(
+            run("X = [{ a: [], b: 'foo' }].freeze", c),
+            vec![(
+                "{ a: [], b: 'foo' }".into(),
+                "X = [{ a: [].freeze, b: 'foo'.freeze }.freeze].freeze".into()
+            )]
+        );
+        assert_eq!(
+            run("X = [a: [1]]", c)[0].1,
+            "X = [{ a: [1].freeze }.freeze].freeze"
+        );
+        assert_eq!(run("X = {\"x\" => ?:}", c)[0].1, "X = {x: x.freeze}.freeze");
+        assert_eq!(
+            run("X = {1.5e20 => ?:}.freeze", c)[0].1,
+            "X = {1.5e+20: 1.5e+20.freeze}.freeze"
+        );
+        assert_eq!(
+            run("X = {3ri => ?:}.freeze", c)[0].1,
+            "X = {0+3/1i: 0+3/1i.freeze}.freeze"
+        );
+        // `pair.key.value` raises for a key without `value`.
+        assert!(run("X = {foo => ?:}.freeze", c).is_empty());
     }
 
     #[test]

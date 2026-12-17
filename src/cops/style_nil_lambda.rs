@@ -32,8 +32,8 @@ use ruby_prism::{CallNode, LambdaNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Style/NilLambda";
 pub const COP: super::Cop = super::Cop {
     native: Some(&NilLambda),
-    status: super::Status::Ported,
-    notes: "",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses and -a/-A): spec corpus, 5 repos src/default, rubocop spec suite (--only) and its mini corpus; no options; edge cases at 2.7 (Parser) and 3.4 (Prism): lambda/stabby/proc/Proc.new/::Proc.new with receivers, &., arguments, numblock/it blocks, return/next/break nil, rescue/ensure bodies, kwbegin, nesting, interpolation, heredocs, comments, directives, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__, no final newline",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

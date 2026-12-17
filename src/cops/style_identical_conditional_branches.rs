@@ -44,8 +44,8 @@ use std::collections::HashSet;
 pub const COP_NAME: &str = "Style/IdenticalConditionalBranches";
 pub const COP: super::Cop = super::Cop {
     native: Some(&IdenticalConditionalBranches),
-    status: super::Status::Ported,
-    notes: "0 diffs: spec corpus, 9 real-world runs, scratch configs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.4, CRLF, multibyte, heredocs); subject-less `case` NoMethodError reproduced; whitequark stale `<<~` hash reproduced",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default, rubocop spec suite (-a/-A on its minicorpus); no options of its own, Safe/SafeAutoCorrect/AutoCorrect and TargetRubyVersion 3.4 on rails/discourse; adversarial inputs at 2.7 and 3.4 (if/elsif/else, unless, ternary, case/when, case/in, subject-less case, heads/tails, var/ivar/setter/index/op/multi/constant assignments in branches, assigned conditionals, heredocs, comments, `;` separators, directives, jump hoisting, blocks/numblock/it, rescue/ensure, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__); subject-less `case` NoMethodError and whitequark stale `<<~` hash reproduced",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).
