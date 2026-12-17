@@ -67,16 +67,17 @@ use std::sync::Arc;
 pub const COP_NAME: &str = "Naming/MethodName";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MethodName),
-    notes: "0 diffs: copdiff spec corpus (152/152) and 5 repos x 2 configs (744/744), difftest repos and \
-            spec suite (157/157); -c camelCase, AllowedPatterns+IgnoredPatterns+ForbiddenIdentifiers+\
-            ForbiddenPatterns and camelCase+AllowedPatterns on spec corpus + repos; edge cases (encodings, \
-            Parser shapes) at TargetRubyVersion 2.7/3.3/4.0. Verify pass: spec corpus (157/157), 5 repos x \
-            src,default, camelCase/patterns/TRV 2.7/TRV 3.4 configs on rails+discourse and adversarial \
-            files x 12 configs all 0 diffs, after matching Encoding::CompatibilityError from a \
-            non-ASCII config regexp on a binary name. Known divergence (#181, why this stays Ported): in a binary-encoded file a \
-            forbidden name holding a non-UTF-8 byte is shown with U+FFFD (upstream writes the raw byte).",
+    notes: "zero diffs: spec corpus (157/157), 5 repos src/default (896), difftest repos and rubocop spec \
+            suite (157/157); EnforcedStyle camelCase, AllowedPatterns+ForbiddenIdentifiers+ForbiddenPatterns \
+            (incl. non-ASCII entries), camelCase+patterns, empty ForbiddenIdentifiers+IgnoredPatterns on \
+            spec corpus+rails+discourse+mastodon; adversarial files (def/defs/endless, operators, alias/\
+            alias_method, define_method/define_singleton_method, attr_*, Struct.new/Data.define members, \
+            &., numblock/it, heredocs, __FILE__, __END__, directives, CRLF+BOM, Latin-1, Shift_JIS, binary \
+            with high bytes, invalid escapes) x 13 configs at TargetRubyVersion 2.7/3.3/3.4, json and emacs \
+            output, exit codes and errors; binary forbidden names carry raw bytes (formatter crashes match); \
+            -a/-A on edge files (no autocorrect)",
 };
 
 /// `OPERATOR_METHODS` (the cop's and rubocop-ast's are the same set).
@@ -499,7 +500,10 @@ impl<'pr> Walker<'_, 'pr> {
             if parser_dsym(self.src, &s) {
                 return None;
             }
-            (s.unescaped().to_vec(), s.is_forced_utf8_encoding(), false)
+            // Prism carries a `\u` escape's forced UTF-8 over to a bare
+            // `alias` name after it; such a name holds no escape.
+            let forced = s.is_forced_utf8_encoding() && s.opening_loc().is_some();
+            (s.unescaped().to_vec(), forced, false)
         } else if let Some(s) = node.as_string_node() {
             if parser_dstr(self.src, &s) {
                 return None;

@@ -19,7 +19,7 @@ use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
-use crate::source::{LineIndex, Quote};
+use crate::source::{LineIndex, Quote, SourceFile};
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, ParseResult,
     Visit,
@@ -54,9 +54,9 @@ pub struct Settings {
 
 /// The native-cop hook ([`super::NativeCop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&MultilineMethodCallIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g15, all styles, Ruby 2.7 and 3.4) and all 10 corpus variants (4,310 offenses); native -a/-A: 0 diffs on all 10 variants and the spec corpus (2.7, 3.4)",
+    notes: "0 diffs (offenses, -a, -A): spec corpus g01-g15, 10 repo variants, rubocop spec suite (--only and its minicorpus); EnforcedStyle indented / indented_relative_to_receiver (IndentationWidth 3/4, Width 3) -a/-A on the 5 default repos; 32 option combos (3 styles x own IndentationWidth x Layout/IndentationWidth Width 2/3/nil x IndentationStyle tabs x Ruby 2.7/3.4, AllCops Preview) on edge files: leading/trailing dots, &., ::, .(), chains in assignments/op-asgn/masgn, conditions/keywords, hash pairs (key and value), args/splats, do/brace/numblock/it blocks, lambdas, heredoc receivers, endless defs, CRLF, BOM, multibyte, tabs, ISO-8859-1/Shift_JIS/binary messages and corrections, directives, __END__; nil Width with indented, SupportedStyles of 2 or fewer and validate_config errors go to the bridge",
 };
 
 pub struct MultilineMethodCallIndentation;
@@ -84,6 +84,22 @@ impl super::NativeCop for MultilineMethodCallIndentation {
                 _ => return Err(format!("unsupported EnforcedStyle {}", v.to_s())),
             },
         };
+        // `style` raises unless `SupportedStyles` lists it, and with two
+        // styles or fewer the corrector block runs `offending_range` with
+        // the `alternative_style` (which changes the cop's state): leave
+        // anything but three or more styles listing it to the bridge.
+        let style_name = match style {
+            Style::Aligned => "aligned",
+            Style::Indented => "indented",
+            Style::IndentedRelativeToReceiver => "indented_relative_to_receiver",
+        };
+        match cop_config.get("SupportedStyles") {
+            Some(crate::config::value::Value::Array(items))
+                if items.len() > 2
+                    && items.iter().all(|i| i.as_str().is_some())
+                    && items.iter().any(|i| i.as_str() == Some(style_name)) => {}
+            v => return Err(format!("unsupported SupportedStyles {v:?}")),
+        }
         // `validate_config` raises a ValidationError: leave it to upstream.
         if style == Style::Aligned
             && cop_config
@@ -92,7 +108,29 @@ impl super::NativeCop for MultilineMethodCallIndentation {
         {
             return Err("IndentationWidth with EnforcedStyle aligned".into());
         }
-        let (width, base_width) = mei::indentation_widths(cop_config, config)?;
+        // `configured_indentation_width` is `IndentationWidth ||
+        // Layout/IndentationWidth Width || 2`. A `nil` `Width` only matters
+        // where `correct_indentation` adds it after a prefix keyword (a
+        // `TypeError` upstream): that needs `indented` (the other styles
+        // always have a base there), so leave that case to the bridge.
+        let int = |v: Option<&crate::config::value::Value>| -> Result<Option<i64>, String> {
+            use crate::config::value::Value;
+            match v {
+                None | Some(Value::Nil) => Ok(None),
+                Some(Value::Int(i)) => Ok(Some(*i)),
+                Some(other) => Err(format!("unsupported integer parameter {}", other.to_s())),
+            }
+        };
+        let own = int(cop_config.get("IndentationWidth"))?;
+        let base = int(config
+            .for_cop("Layout/IndentationWidth")
+            .and_then(|c| c.get("Width")))?;
+        if base.is_none() && style == Style::Indented {
+            return Err("Layout/IndentationWidth Width is not set".into());
+        }
+        // `AlignmentCorrector#configured_indentation_width` is `Width || 2`.
+        let base_width = base.unwrap_or(2);
+        let width = own.unwrap_or(base_width);
         let tabs = config
             .for_cop("Layout/IndentationStyle")
             .and_then(|c| c.str("EnforcedStyle"))
@@ -117,7 +155,7 @@ impl super::ConfiguredCop for Settings {
             file.source.line_index(),
             file.parse,
             self,
-            file.source.encoding().is_binary(),
+            Some(file.source),
         )
     }
 }
@@ -181,8 +219,9 @@ struct Cop<'a, 'pr> {
     column_delta: i64,
     /// `@hash_pair_base_column` (never reset within a file).
     hash_pair_base_column: Option<i64>,
-    /// The source is `# encoding: binary`.
-    binary: bool,
+    /// The file, to quote its source as Parser's buffer holds it (decoded
+    /// from the magic comment's encoding, or binary).
+    source: Option<&'a SourceFile>,
 }
 
 impl<'a, 'pr> std::ops::Deref for Cop<'a, 'pr> {
@@ -619,10 +658,18 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 
     // -- messages
 
+    /// `Range#source` of source bytes, for a message.
+    fn quote(&self, bytes: &[u8]) -> Quote {
+        match self.source {
+            Some(s) => s.quote_bytes(bytes),
+            None => Quote::of_bytes(bytes, false),
+        }
+    }
+
     /// The message, with its state when it quotes binary source (built by
     /// interpolation, so an honest binary string).
     fn message(&self, node: Id, lhs: Id, rhs: Rg) -> (String, Option<State>) {
-        let rhs_q = Quote::of_bytes(self.text(rhs), self.binary);
+        let rhs_q = self.quote(self.text(rhs));
         let rhs_src = &rhs_q.text;
         if let Some(base) = self.base {
             let src = self.text(base);
@@ -631,7 +678,7 @@ impl<'a, 'pr> Cop<'a, 'pr> {
                 Some(i) => src[..i].strip_suffix(b"\r").unwrap_or(&src[..i]),
                 None => src,
             };
-            let base_q = Quote::of_bytes(first, self.binary);
+            let base_q = self.quote(first);
             let base_src = &base_q.text;
             let line = self.line(base.0) + 1;
             let state = Quote::state_of([&rhs_q, &base_q], State::BINARY);
@@ -736,7 +783,7 @@ pub fn check(
     idx: &LineIndex,
     parse: &ParseResult<'_>,
     cfg: &Settings,
-    binary: bool,
+    source: Option<&SourceFile>,
 ) -> Vec<Offense> {
     let root = parse.node();
     let mut pre = Precheck { src, found: false };
@@ -757,7 +804,7 @@ pub fn check(
         base: None,
         column_delta: 0,
         hash_pair_base_column: None,
-        binary,
+        source,
     };
     let mut strings: Option<StringRanges> = None;
     let mut offenses = vec![];
@@ -813,7 +860,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, usize, usize, Vec<Edit>)> {
         let idx = LineIndex::new(src.as_bytes());
         let result = ruby_prism::parse(src.as_bytes());
-        check(src.as_bytes(), &idx, &result, &settings(style), false)
+        check(src.as_bytes(), &idx, &result, &settings(style), None)
             .into_iter()
             .map(|o| (o.message, o.begin, o.end, o.edits))
             .collect()
@@ -852,7 +899,7 @@ mod tests {
             &idx,
             &result,
             &settings(Style::Aligned),
-            false,
+            None,
         );
         assert_eq!(offs.len(), 1);
         let c = offs[0].corrector.as_ref().unwrap();
@@ -862,13 +909,7 @@ mod tests {
         // A positive shift inserts with `insert_before` on the empty range.
         let result = ruby_prism::parse(b"a.b\n.c\n");
         let idx = LineIndex::new(b"a.b\n.c\n");
-        let o = check(
-            b"a.b\n.c\n",
-            &idx,
-            &result,
-            &settings(Style::Aligned),
-            false,
-        );
+        let o = check(b"a.b\n.c\n", &idx, &result, &settings(Style::Aligned), None);
         let n = &o[0].corrector.as_ref().unwrap().nodes()[0];
         assert_eq!((n.begin, n.end, &n.insert_before[..]), (4, 4, &b" "[..]));
     }

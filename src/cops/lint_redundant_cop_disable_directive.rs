@@ -30,9 +30,9 @@ use crate::offense::Offense;
 pub const COP_NAME: &str = "Lint/RedundantCopDisableDirective";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantCopDisableDirective),
-    notes: "Computed by the runner after the other cops (`Runner#add_redundant_disables`): `src/directives/redundant.rs`, `src/runner/inspect.rs`, `src/runner/todo.rs` (`--disable-uncorrectable`); never sent to the bridge.",
+    notes: "Computed by the runner after the other cops (`Runner#add_redundant_disables`): `src/directives/redundant.rs`, `src/runner/inspect.rs`, `src/runner/todo.rs` (`--disable-uncorrectable`); never sent to the bridge. Upstream rejects `--only` naming it (exit 2, matched) and skips the pass under any other `--only`. Zero diffs in full runs (no --only, offenses + -a/-A bytes): 5 repos default/src (whole sinatra/rubocop-rspec/mastodon, every directive file of rails/discourse), spec corpus (own groups, and 67 groups with directives under their config + this cop and under default config), adversarial fixtures at Ruby 2.7 and 3.4 (disable/enable/todo, -next/next/push/pop, all, departments, unknown/misspelled/unqualified cops, duplicates, nested and repeated ranges, -- reasons, free comments, first/only/last line, no final newline, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__, heredocs, line continuations, syntax error) with config-disabled/Exclude'd/pending/preview-disabled cops, NewCops, DisabledByDefault, this cop disabled/Excluded/Severity/AutoCorrect false/contextual, --except (cop, department, Lint, itself), --ignore-disable-comments, --enable/--disable-pending-cops, --disable-uncorrectable with -a/-A, -x",
 };
 
 pub struct RedundantCopDisableDirective;

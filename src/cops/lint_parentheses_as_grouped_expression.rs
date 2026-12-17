@@ -38,9 +38,9 @@ use ruby_prism::{CallNode, Location, Node, Visit};
 pub const COP_NAME: &str = "Lint/ParenthesesAsGroupedExpression";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ParenthesesAsGroupedExpression),
-    notes: "semicolon check reads the shared token stream; `autocorrect_incompatible_with` Style/RedundantParentheses is for the corrector loop",
+    notes: "zero diffs (no options): spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus; ~165 edge files at TargetRubyVersion 2.7/3.0/3.3/3.4 (send/csend/`::`, operators after parens, ranges, hash/array args, blocks/numblock/`it`, yield/super, semicolons, comments, multi-line, heredocs, all assignment/keyword/modifier/command-call shapes, CRLF, BOM, Latin-1, Shift_JIS, binary, directives, __END__), -a/-A alone and with Style/RedundantParentheses; `x in y` is Parser's `match_pattern` (offense) before 3.0",
 };
 
 /// rubocop-ast's `OPERATOR_METHODS`.
@@ -212,17 +212,19 @@ impl Walker<'_, '_> {
         {
             return true;
         }
-        innermost_invalid(expression)
+        // Parser before 3.0 reads `x in y` as `match_pattern`, not
+        // `match_pattern_p`.
+        innermost_invalid(expression, self.file.config.target_ruby_version() >= 3.0)
     }
 }
 
 /// The checks on `innermost_expression`: through `begin`s of one child.
-fn innermost_invalid(node: &Node<'_>) -> bool {
+fn innermost_invalid(node: &Node<'_>, match_pattern_p: bool) -> bool {
     if let Some(c) = paren_children(node).filter(|c| c.len() == 1) {
-        return innermost_invalid(&c[0]);
+        return innermost_invalid(&c[0], match_pattern_p);
     }
     multiple_values_assignment(node)
-        || keyword_operator(node)
+        || keyword_operator(node, match_pattern_p)
         || modifier_expression(node)
         || command_call_operand(node)
 }
@@ -305,7 +307,7 @@ fn prefix_negation(node: &Node<'_>, selector: &[u8]) -> bool {
     })
 }
 
-fn keyword_operator(node: &Node<'_>) -> bool {
+fn keyword_operator(node: &Node<'_>, match_pattern_p: bool) -> bool {
     if let Some(n) = node.as_and_node() {
         return n.operator_loc().as_slice() == b"and";
     }
@@ -313,7 +315,7 @@ fn keyword_operator(node: &Node<'_>) -> bool {
         return n.operator_loc().as_slice() == b"or";
     }
     node.as_rescue_modifier_node().is_some()
-        || node.as_match_predicate_node().is_some()
+        || (match_pattern_p && node.as_match_predicate_node().is_some())
         || prefix_negation(node, b"not")
 }
 

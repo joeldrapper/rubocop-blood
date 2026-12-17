@@ -32,9 +32,9 @@ pub const COP_NAME: &str = "Layout/CommentIndentation";
 
 /// The native-cop hook ([`super::NativeCop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&CommentIndentation),
-    notes: "0 diffs incl. edits: spec corpus (g01-g16, 34 offenses, AllowForAlignment and outdent exercised) and all 10 corpus variants (1 offense); native -a/-A 0 diffs on all 10 variants and on the spec corpus under TargetRubyVersion 2.7 and 3.4",
+    notes: "zero diffs (offenses, correctable flags, -a/-A bytes): spec corpus, 5 repos src/default, rubocop spec suite; option variants AllowForAlignment true/false, cop IndentationWidth 4/1/nil, Layout/IndentationWidth Width 3/5, AccessModifierIndentation outdent, IndentationStyle tabs (no corrections) on rails/discourse/rubocop-rspec; -A on all repos with AllowForAlignment true (plain and with Width 3, 524 offenses); adversarial inputs at 2.7 and 3.4 (comments before end/else/elsif/when/in/rescue/ensure/}/]/), trailing-comment alignment, preceding-comment chains, __END__ data and heredoc __END__ lines, =begin, heredoc/string interpolation comments, CRLF, lone CR, tabs, form feed/VT, NUL, multibyte and Unicode \\b, BOM, Latin-1, Shift_JIS, binary, no final newline, directives); non-integer IndentationWidth/Width goes to the bridge",
 };
 
 pub struct CommentIndentation;

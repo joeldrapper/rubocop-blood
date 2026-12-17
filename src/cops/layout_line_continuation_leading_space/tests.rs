@@ -168,3 +168,25 @@ fn crlf_lines_shift_later_offenses() {
         vec![(4, 6, 1, MSG_TRAILING), (5, 6, 2, MSG_TRAILING)]
     );
 }
+
+#[test]
+fn shift_jis_trail_backslash_is_not_a_continuation() {
+    // `ソ` is `83 5C` in Shift_JIS: `end_with?("\\\n")` is false there.
+    let src = b"# encoding: shift_jis\na = <<~X \\\n  q \x83\\\n  '  x\nX\n  ' w'\n";
+    let r = run(src, "trailing");
+    assert!(r.offenses.is_empty());
+    assert!(r.errors.is_empty());
+}
+
+#[test]
+fn corrections_land_on_character_boundaries() {
+    let src = "d = 'ä' \\\n    ' ö'\ne = 'ほげ ' \\\n    'x'\n";
+    assert_eq!(
+        text(&run(src.as_bytes(), "trailing").corrected),
+        "d = 'ä ' \\\n    'ö'\ne = 'ほげ ' \\\n    'x'\n"
+    );
+    assert_eq!(
+        text(&run(src.as_bytes(), "leading").corrected),
+        "d = 'ä' \\\n    ' ö'\ne = 'ほげ' \\\n    ' x'\n"
+    );
+}

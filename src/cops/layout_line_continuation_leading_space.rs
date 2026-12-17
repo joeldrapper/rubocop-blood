@@ -32,6 +32,8 @@
 //!   start with one (a heredoc body line). `nil.length` then raises
 //!   `NoMethodError`, the offense is dropped and the rest of the `dstr` is
 //!   skipped.
+//! * `end_with?("\\\n")` only matches at a character boundary, so a
+//!   Shift_JIS line ending in a trail byte `5C` is no continuation.
 //! * The trailing-style match runs on the whole raw line, so the spaces
 //!   after the opening quote of a part that spans lines include the line
 //!   break.
@@ -46,8 +48,8 @@ use std::collections::HashSet;
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&LineContinuationLeadingSpace),
-    status: super::Status::Ported,
-    notes: "Checks the juxtaposed-literal `dstr`s (Prism `InterpolatedStringNode` parts as Parser's children). Keeps upstream's CRLF position drift and its `NoMethodError` when the other line does not match.",
+    status: super::Status::Verified,
+    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, EnforcedStyle trailing/leading on rails/discourse, both styles (and AutoCorrect: false) on hand-written edge sets at 2.7 and 3.4 (quoted/interpolated/%q pieces, heredocs in concatenations, comments, directives, CRLF position drift, BOM, multibyte, tabs/\\v/\\f, Latin-1, binary, Shift_JIS/CP932/EUC-JP trail-byte backslashes, __END__, the NoMethodError when the other line has no quote), -a/-A on repos, the spec mini corpus and the edge sets; unknown EnforcedStyle values are rejected by upstream's config validation",
     ..super::Cop::BRIDGE
 };
 
@@ -208,7 +210,7 @@ impl Checker<'_, '_> {
                 &raw[b..e]
             };
             end_of_first_line += self.idx.char_len(b, e) + usize::from(one.ends_with(b"\r\n"));
-            if !one.ends_with(b"\\\n") || covered.iter().any(|&(f, l)| f <= line0 && line0 < l) {
+            if !self.continuation(one) || covered.iter().any(|&(f, l)| f <= line0 && line0 < l) {
                 continue;
             }
             if self.cfg.leading {
@@ -218,6 +220,21 @@ impl Checker<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// `line.end_with?("\\\n")`: Ruby only matches the suffix at a
+    /// character boundary, so a Shift_JIS/CP932 line ending in `ソ` (`83 5C`)
+    /// plus a newline is not a continuation.
+    fn continuation(&self, line: &[u8]) -> bool {
+        if !line.ends_with(b"\\\n") {
+            return false;
+        }
+        let target = line.len() - 2;
+        let mut i = 0;
+        while i < target {
+            i += self.file.source.char_len_at(line, i);
+        }
+        i == target
     }
 
     fn investigate_leading_style(
@@ -275,6 +292,12 @@ impl Checker<'_, '_> {
     /// corrector block: `insert_pos` computes where the spaces go (and may
     /// raise), then `autocorrect` removes the offense range and inserts
     /// `spaces` there. Positions are buffer character offsets.
+    /// The raw byte where buffer character offset `c` begins (past the
+    /// end, as many bytes past it).
+    fn byte_at_char(&self, c: usize) -> usize {
+        super::util::byte_at_char(self.file.source, c)
+    }
+
     fn add_offense(
         &mut self,
         begin_pos: usize,
@@ -286,8 +309,8 @@ impl Checker<'_, '_> {
         if !self.seen.insert((begin_pos, end_pos)) {
             return Ok(());
         }
-        let begin = self.byte_at(begin_pos);
-        let end = self.byte_at(end_pos);
+        let begin = self.byte_at_char(begin_pos);
+        let end = self.byte_at_char(end_pos);
         let mut edits = vec![];
         if self.file.enabled_lines(COP_NAME, begin, end) {
             let pos = insert_pos()?;
@@ -299,7 +322,7 @@ impl Checker<'_, '_> {
             if pos > self.buffer_len {
                 return Err(Raised::out_of_bounds(pos, pos));
             }
-            let at = self.byte_at(pos);
+            let at = self.byte_at_char(pos);
             edits.push(Edit {
                 begin,
                 end,
@@ -325,25 +348,6 @@ impl Checker<'_, '_> {
             ..Default::default()
         });
         Ok(())
-    }
-
-    /// The raw byte at buffer character offset `c` (the first byte whose
-    /// character offset reaches it; past the end, as many bytes past it).
-    fn byte_at(&self, c: usize) -> usize {
-        let len = self.file.source.raw.len();
-        if c >= self.buffer_len {
-            return len + (c - self.buffer_len);
-        }
-        let (mut lo, mut hi) = (0, len);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.idx.char_offset(mid) < c {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
     }
 }
 
