@@ -73,6 +73,11 @@ pub struct FileReport {
     /// a run that stops early (`--fail-fast`, an exception) leaves the files
     /// after it as upstream's serial run does.
     pub write_back: bool,
+    /// The runner may put the file back for later if it needs a Ruby
+    /// worker and none is free ([`inspect_file`]).
+    may_defer: bool,
+    /// It did: this report is to be dropped and the file inspected again.
+    pub deferred: bool,
 }
 
 impl FileReport {
@@ -103,6 +108,8 @@ impl FileReport {
             bridge_us: 0,
             corrected_stdin: None,
             write_back: false,
+            may_defer: false,
+            deferred: false,
         }
     }
 }
@@ -111,8 +118,13 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-pub fn inspect_file(ctx: &RunCtx, path: &Path) -> FileReport {
+/// Inspects one file. With `may_defer`, a file that needs a Ruby worker
+/// while none is free comes back `deferred` instead of waiting for one, so
+/// the thread can inspect native files while workers boot or are busy; the
+/// runner inspects it again at the end, without `may_defer`.
+pub fn inspect_file(ctx: &RunCtx, path: &Path, may_defer: bool) -> FileReport {
     let mut rep = FileReport::new(path);
+    rep.may_defer = may_defer;
     if ctx.debug {
         rep.stdout
             .push_str(&format!("Scanning {}\n", path.display()));
@@ -725,8 +737,9 @@ enum SyntaxVerdict {
     /// Prism's errors, as `Lint/Syntax` reports them (byte ranges into the
     /// raw source): upstream runs no other cop.
     Invalid(Vec<crate::cops::lint_syntax::SyntaxOffense>),
-    /// Upstream's parser decides (the bridge).
-    Unknown,
+    /// Upstream's parser decides (the bridge), for the reason given (shown
+    /// by `RUBOCOP_NATIVE_STATS`).
+    Unknown(String),
 }
 
 /// Parses the file as upstream's parser does when that is Prism. Only for
@@ -735,25 +748,30 @@ enum SyntaxVerdict {
 /// (rubocop-md does).
 fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdict {
     let Some(version) = plan.prism_version else {
-        return SyntaxVerdict::Unknown;
+        return SyntaxVerdict::Unknown("upstream parses with the Parser gem".into());
     };
     // Extensions are process-wide and load with each configuration, so a
     // plan made before discovery can't know them; read them now.
     if plan.config.extensions_loaded() && !core_ruby_file(path) {
-        return SyntaxVerdict::Unknown;
+        return SyntaxVerdict::Unknown("a plugin may preprocess the file".into());
     }
-    // Parser's buffer re-encodes a file by its encoding magic comment, and
-    // then Prism parses with that encoding; leave those to the bridge. A
-    // comment naming UTF-8 itself (`# encoding: utf-8`, a BOM) changes
-    // nothing: the buffer stays the same bytes and Prism gets the same
-    // options. `recognize_encoding` is Parser's own reading (first line, or
-    // the second after a shebang), so `UTF8-MAC` and unknown names still go
-    // to the bridge.
+    // Parser's buffer re-encodes a file by its encoding magic comment
+    // (`recognize_encoding`: the first line, or the second after a
+    // shebang). A comment naming UTF-8 itself (`# encoding: utf-8`, a BOM)
+    // changes nothing: the buffer stays the same bytes and Prism gets the
+    // same options. Other encodings: `other_encoding_syntax`.
     let raw = &src.raw;
     let utf8 = crate::source::encodings::Encoding::UTF_8;
-    let named = crate::source::encodings::recognize_encoding(raw);
-    if !matches!(named, Ok(None)) && named != Ok(Some(utf8)) || src.encoding() != utf8 {
-        return SyntaxVerdict::Unknown;
+    match crate::source::encodings::recognize_encoding(raw) {
+        Ok(None) => {}
+        Ok(Some(e)) if e == utf8 => {}
+        Ok(Some(e)) => return other_encoding_syntax(version, raw, e),
+        Err(_) => {
+            return SyntaxVerdict::Unknown("its magic comment names an unknown encoding".into());
+        }
+    }
+    if src.encoding() != utf8 {
+        return SyntaxVerdict::Unknown("its source isn't UTF-8".into());
     }
     // Prism parses Parser's `Buffer#source`, with CRLF turned into LF.
     let normalized = src.buffer_source();
@@ -780,15 +798,24 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
                 }
                 SyntaxVerdict::Invalid(offenses)
             }
-            _ => SyntaxVerdict::Unknown,
+            _ => SyntaxVerdict::Unknown(
+                "Prism reports a syntax error the runner can't word natively".into(),
+            ),
         };
     }
-    let mut check = RegexpCheck { ok: true };
-    ruby_prism::Visit::visit(&mut check, &result.node());
-    if check.ok {
-        SyntaxVerdict::Clean
-    } else {
-        SyntaxVerdict::Unknown
+    regexp_verdict(&result.node(), false)
+}
+
+/// `Clean` unless [`RegexpCheck`] doubts a regexp or symbol in the tree.
+fn regexp_verdict(node: &ruby_prism::Node<'_>, binary: bool) -> SyntaxVerdict {
+    let mut check = RegexpCheck {
+        doubt: None,
+        binary,
+    };
+    ruby_prism::Visit::visit(&mut check, node);
+    match check.doubt {
+        None => SyntaxVerdict::Clean,
+        Some(why) => SyntaxVerdict::Unknown(why.into()),
     }
 }
 
@@ -842,6 +869,77 @@ fn core_cop(name: &str) -> bool {
         .is_ok()
 }
 
+/// [`prism_syntax`] for a file whose magic comment names an encoding other
+/// than UTF-8. Parser's buffer (`reencode_string`) transcodes it to UTF-8,
+/// except a binary one, which stays binary; Prism then parses the UTF-8
+/// buffer with its encoding locked, or the binary one reading the magic
+/// comment itself (`prism_options` passes `encoding: false` only for
+/// non-binary buffers). The same parse here answers only `Clean`: the error
+/// positions of a transcoded buffer would need mapping back, so a file with
+/// errors goes to Ruby, as does one in an encoding native code can't
+/// transcode exactly (UTF8-MAC, UTF-16, ...) and, for binary files, one with
+/// any regexp or symbol (they compile in the source's encoding upstream).
+fn other_encoding_syntax(
+    version: ruby_prism::Version,
+    raw: &[u8],
+    enc: crate::source::encodings::Encoding,
+) -> SyntaxVerdict {
+    let lf = |b: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                i += 1;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        out
+    };
+    let (buffer, opts) = if enc.is_binary() {
+        let opts = ruby_prism::Options::default()
+            .version(version)
+            .partial_script(true)
+            .build();
+        (lf(raw), opts)
+    } else if enc.transcodes() {
+        let Some(utf8) = enc.to_utf8(raw) else {
+            return SyntaxVerdict::Unknown(format!(
+                "its magic comment names {}, and the file isn't valid {}",
+                enc.name, enc.name
+            ));
+        };
+        let opts = ruby_prism::Options::default()
+            .version(version)
+            .encoding("UTF-8")
+            .encoding_locked(true)
+            .partial_script(true)
+            .build();
+        (lf(&utf8), opts)
+    } else {
+        return SyntaxVerdict::Unknown(format!(
+            "its magic comment names {}, which the runner can't transcode",
+            enc.name
+        ));
+    };
+    let result = super::profile::time("(Prism parse for Lint/Syntax)", || {
+        ruby_prism::parse_with_options(&buffer, &opts)
+    });
+    if result.errors().next().is_some() {
+        return SyntaxVerdict::Unknown(format!(
+            "its magic comment names {}, and Prism reports a syntax error",
+            enc.name
+        ));
+    }
+    match regexp_verdict(&result.node(), enc.is_binary()) {
+        SyntaxVerdict::Unknown(why) => {
+            SyntaxVerdict::Unknown(format!("its magic comment names {}, and {why}", enc.name))
+        }
+        v => v,
+    }
+}
+
 /// rubocop-ast's `PrismCompiler#check_regexp`: a regexp literal without
 /// interpolation that `Regexp.new` rejects is a syntax error (`Lint/Syntax`)
 /// although Prism accepts it. Only a doubt is needed here, since the file
@@ -852,79 +950,265 @@ fn core_cop(name: &str) -> bool {
 /// and look-behinds (Onigmo's rules and tables differ from Oniguruma's),
 /// and any regexp with the `n`, `e` or `s` flag count as doubts.
 struct RegexpCheck {
-    ok: bool,
+    /// The first doubt found, worded for `RUBOCOP_NATIVE_STATS`.
+    doubt: Option<&'static str>,
+    /// The source is binary: every regexp and symbol is a doubt.
+    binary: bool,
 }
 
 impl RegexpCheck {
     fn check(&mut self, content: &[u8], extended: bool, other_encoding: bool) {
-        if !self.ok {
+        if self.doubt.is_some() {
             return;
         }
-        self.ok = regexp_compiles(content, extended, other_encoding);
+        self.doubt = if self.binary {
+            Some("a regexp in a binary file compiles in that encoding")
+        } else {
+            regexp_doubt(content, extended, other_encoding)
+        };
     }
 }
 
-fn regexp_compiles(content: &[u8], extended: bool, other_encoding: bool) -> bool {
+/// Why Ruby might reject a regexp literal Oniguruma accepts, if it might.
+fn regexp_doubt(content: &[u8], extended: bool, other_encoding: bool) -> Option<&'static str> {
     // The `n`, `e` and `s` flags change the encoding Ruby compiles in
     // (`/\u00e9/n` is an error); Oniguruma is never told, so any such
     // regexp is a doubt.
     if other_encoding {
-        return false;
+        return Some("a regexp with the n, e or s flag");
     }
-    // Onigmo's look-behind rules differ from Oniguruma's (`(?<=a*)b` is
-    // valid in Oniguruma, an error in Ruby).
-    if has_lookbehind(content) {
-        return false;
+    if let Some(why) = lookbehind_doubt(content, extended) {
+        return Some(why);
     }
+    const RANGE_END: &str = "a regexp with a character type as a range end";
+    // Character-class state: nesting depth, whether the next item is the
+    // class's first (where `]` and `-` are literal), and whether the
+    // previous item was a `-` that can start a range.
+    let mut depth = 0usize;
+    let mut first = false;
+    let mut after_dash = false;
+    // Onigmo rejects a character type (`\w`, `\p{L}`, `[:alpha:]`) as
+    // either end of a range: `[\w-a]` and `[a-\w]` are errors, `[\w-]`
+    // and `[-\w]` are not. Oniguruma accepts some of these. A nested class
+    // counts too (Onigmo takes most, but a doubt only costs a bridge trip).
+    let dash_follows = |at: usize| {
+        content.get(at) == Some(&b'-')
+            && content.get(at + 1) != Some(&b']')
+            && !content[at + 1..].starts_with(b"&&")
+    };
     let mut i = 0;
     while i < content.len() {
-        if content[i] == b'\\' {
-            match content.get(i + 1) {
+        let c = content[i];
+        if c == b'\\' {
+            let e = content.get(i + 1).copied();
+            let mut len = 2;
+            match e {
+                Some(b'M' | b'C' | b'c') => return Some("a regexp with a control or meta escape"),
                 // `\p{...}`: Oniguruma's Unicode tables are newer than
-                // Ruby 3.3's, so it knows property names Ruby rejects.
-                Some(b'M' | b'C' | b'c' | b'p' | b'P') => return false,
-                Some(&b) if !b.is_ascii() => return false,
-                // A char-type escape as a range end (`[\d-a]`, `[#-\w]`):
-                // Oniguruma accepts some Onigmo rejects.
-                Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H')
-                    if content.get(i + 2) == Some(&b'-')
-                        || (i > 0 && content[i - 1] == b'-') =>
-                {
-                    return false;
+                // Ruby's, so it knows property names Ruby rejects; only
+                // long-standing names count as known.
+                Some(b'p' | b'P') => match known_property_end(content, i) {
+                    Some(end) => len = end - i,
+                    None => return Some("a regexp with a \\p{...} property Ruby may not know"),
+                },
+                Some(b) if !b.is_ascii() => {
+                    return Some("a regexp escaping a non-ASCII character");
                 }
                 Some(b'x')
                     if content
                         .get(i + 2)
                         .is_some_and(|d| matches!(d, b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F')) =>
                 {
-                    return false;
+                    return Some("a regexp with a \\x escape over 0x7F");
                 }
                 Some(b'2'..=b'7')
                     if content.get(i + 2).is_some_and(|d| matches!(d, b'0'..=b'7'))
                         && content.get(i + 3).is_some_and(|d| matches!(d, b'0'..=b'7')) =>
                 {
-                    return false;
+                    return Some("a regexp with an octal escape over 0x7F");
                 }
                 _ => {}
             }
-            i += 2;
-        } else {
-            i += 1;
+            let class_like = matches!(
+                e,
+                Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H' | b'p' | b'P')
+            );
+            if depth > 0 && class_like && (after_dash || dash_follows(i + len)) {
+                return Some(RANGE_END);
+            }
+            after_dash = false;
+            first = false;
+            i += len;
+            continue;
         }
+        if c == b'[' {
+            if depth > 0 && after_dash {
+                return Some(RANGE_END);
+            }
+            depth += 1;
+            i += 1;
+            if content.get(i) == Some(&b'^') {
+                i += 1;
+            }
+            first = true;
+            after_dash = false;
+            continue;
+        }
+        if depth > 0 {
+            match c {
+                b']' if !first => {
+                    depth -= 1;
+                    if depth > 0 && dash_follows(i + 1) {
+                        return Some(RANGE_END);
+                    }
+                    after_dash = false;
+                }
+                b'-' => after_dash = !first,
+                _ => after_dash = false,
+            }
+            first = false;
+        }
+        i += 1;
     }
     let Ok(text) = std::str::from_utf8(content) else {
-        return false;
+        return Some("a regexp that isn't valid UTF-8");
     };
-    !crate::cops::lint_interpolation_check::inverted_interval(content)
-        && crate::config::regex::compile(text, if extended { 2 } else { 0 }).is_ok()
+    if crate::cops::lint_interpolation_check::inverted_interval(content)
+        || crate::config::regex::compile(text, if extended { 2 } else { 0 }).is_err()
+    {
+        return Some("a regexp Oniguruma rejects, which Ruby's Onigmo may accept");
+    }
+    None
 }
 
-/// `(?<=` or `(?<!` anywhere in the source (an escaped `(` included: a
-/// doubt only costs a bridge trip).
-fn has_lookbehind(content: &[u8]) -> bool {
-    content
+/// For `\p{name}` or `\P{name}` at `content[i]`, the index after the `}`
+/// when Ruby has known the property for long (general categories, POSIX
+/// classes, a few binary properties and the oldest scripts), spelled any
+/// way Onigmo accepts (case, spaces, `_` and `-` ignored; `^` negates).
+fn known_property_end(content: &[u8], i: usize) -> Option<usize> {
+    const KNOWN: &str = "\
+        l lu ll lt lm lo lc m mn mc me n nd nl no p pc pd ps pe pi pf po s sm sc sk so z zs zl \
+        zp c cc cf cs co cn letter uppercaseletter lowercaseletter titlecaseletter \
+        modifierletter otherletter casedletter mark nonspacingmark spacingmark enclosingmark \
+        combiningmark number decimalnumber letternumber othernumber punctuation \
+        connectorpunctuation dashpunctuation openpunctuation closepunctuation \
+        initialpunctuation finalpunctuation otherpunctuation symbol mathsymbol currencysymbol \
+        modifiersymbol othersymbol separator spaceseparator lineseparator paragraphseparator \
+        other control format surrogate privateuse unassigned alnum alpha ascii blank cntrl \
+        digit graph lower print punct space upper xdigit word any assigned alphabetic \
+        lowercase uppercase whitespace math emoji latin greek cyrillic armenian hebrew arabic \
+        syriac thaana devanagari bengali gurmukhi gujarati oriya tamil telugu kannada \
+        malayalam sinhala thai lao tibetan myanmar georgian hangul ethiopic cherokee \
+        canadianaboriginal ogham runic khmer mongolian hiragana katakana bopomofo han yi \
+        common inherited unknown";
+    if content.get(i + 2) != Some(&b'{') {
+        return None;
+    }
+    let close = i + 3 + content[i + 3..].iter().position(|&b| b == b'}')?;
+    let name = &content[i + 3..close];
+    let name = name.strip_prefix(b"^").unwrap_or(name);
+    if name.is_empty() || name.first() == Some(&b' ') || name.last() == Some(&b' ') {
+        return None;
+    }
+    let norm: Vec<u8> = name
+        .iter()
+        .filter(|b| !matches!(b, b' ' | b'_' | b'-'))
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    KNOWN
+        .split_ascii_whitespace()
+        .any(|k| k.as_bytes() == norm.as_slice())
+        .then_some(close + 1)
+}
+
+/// Onigmo only takes a look-behind (`(?<=...)`, `(?<!...)`) whose
+/// alternatives each match a fixed number of characters, with fewer
+/// constructs than Oniguruma allows (`(?<=a*)` and `(?<=\z)` are errors in
+/// Ruby). A look-behind made only of plain characters, character classes,
+/// character types and anchors other than `\z`/`\Z`, without groups or
+/// quantifiers, is one Onigmo takes; any other is a doubt, as is any
+/// look-behind in an extended regexp (comments could hide its end). The
+/// search for `(?<=` ignores escapes: a doubt only costs a bridge trip.
+fn lookbehind_doubt(content: &[u8], extended: bool) -> Option<&'static str> {
+    const DOUBT: &str = "a regexp with a look-behind Ruby may reject";
+    let starts = content
         .windows(4)
-        .any(|w| w[..3] == *b"(?<" && matches!(w[3], b'=' | b'!'))
+        .enumerate()
+        .filter(|(_, w)| w[..3] == *b"(?<" && matches!(w[3], b'=' | b'!'))
+        .map(|(k, _)| k);
+    for k in starts {
+        if extended {
+            return Some(DOUBT);
+        }
+        let mut j = k + 4;
+        loop {
+            match content.get(j) {
+                None | Some(b'(' | b'*' | b'+' | b'?' | b'{') => return Some(DOUBT),
+                Some(b')') => break,
+                Some(b'\\') => match content.get(j + 1) {
+                    Some(b'p' | b'P') => match known_property_end(content, j) {
+                        Some(end) => j = end,
+                        None => return Some(DOUBT),
+                    },
+                    Some(
+                        b'w' | b'W' | b'd' | b'D' | b's' | b'S' | b'h' | b'H' | b'b' | b'B' | b'A'
+                        | b'G' | b'n' | b't' | b'r' | b'f' | b'v' | b'e' | b'a',
+                    ) => j += 2,
+                    Some(b) if b.is_ascii_punctuation() => j += 2,
+                    _ => return Some(DOUBT),
+                },
+                Some(b'[') => match ascii_class_end(content, j) {
+                    Some(end) => j = end,
+                    None => return Some(DOUBT),
+                },
+                Some(b) if !b.is_ascii() => return Some(DOUBT),
+                Some(_) => j += 1,
+            }
+        }
+    }
+    None
+}
+
+/// The index after the `]` closing the class that opens at `content[i]`,
+/// if the class (nested ones included) is ASCII throughout.
+fn ascii_class_end(content: &[u8], i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = i;
+    let mut first = false;
+    while let Some(&c) = content.get(j) {
+        if !c.is_ascii() {
+            return None;
+        }
+        match c {
+            b'\\' => {
+                if !content.get(j + 1)?.is_ascii() {
+                    return None;
+                }
+                j += 2;
+                first = false;
+                continue;
+            }
+            b'[' => {
+                depth += 1;
+                j += 1;
+                if content.get(j) == Some(&b'^') {
+                    j += 1;
+                }
+                first = true;
+                continue;
+            }
+            b']' if !first => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        first = false;
+        j += 1;
+    }
+    None
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
@@ -944,8 +1228,13 @@ impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
     /// upstream reports as `Lint/Syntax` ("Invalid symbol in encoding
     /// utf-8 ..."). (Prism itself rejects `:"\xe9"`.)
     fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
-        if std::str::from_utf8(node.unescaped()).is_err() {
-            self.ok = false;
+        if self.doubt.is_some() {
+            return;
+        }
+        if self.binary {
+            self.doubt = Some("a symbol in a binary file");
+        } else if std::str::from_utf8(node.unescaped()).is_err() {
+            self.doubt = Some("a symbol that isn't valid UTF-8");
         }
     }
 }
@@ -1300,9 +1589,12 @@ fn pass(
         && ac.is_none_or(|m| !m.disable_uncorrectable)
         && team.iter().all(|n| core_cop(n));
     let mut syntax_offenses: Option<Vec<Offense>> = None;
+    // Why `Lint/Syntax` still goes to Ruby, for `RUBOCOP_NATIVE_STATS`.
+    let mut syntax_why: Option<String> = None;
     if only_syntax_bridged || rejected_core_team {
         match prism_syntax(plan, path, src) {
             SyntaxVerdict::Clean if prism_ok => bridged.clear(),
+            SyntaxVerdict::Unknown(why) => syntax_why = Some(why),
             SyntaxVerdict::Invalid(errors) => {
                 bridged.clear();
                 native_correcting.clear();
@@ -1336,24 +1628,40 @@ fn pass(
         let relevant = bridged
             .iter()
             .filter(|n| plan.config.cop_relevant_file(n, path));
-        super::profile::note_bridged(path, relevant.map(|n| {
-            let why = file_why.unwrap_or_else(|| {
-                if plan.native(n).is_some() {
-                    "the cop sends this file to the bridge"
-                } else if n == SYNTAX_COP && plan.prism_version.is_some() {
-                    if bridged.iter().any(|b| b != SYNTAX_COP) {
-                        "the file goes to Ruby for other cops, so its syntax check runs there too"
+        // A reason that sends every cop: one line for the file, not one
+        // per cop.
+        if let Some(why) = file_why {
+            super::profile::note_bridged(path, std::iter::once(("every cop", why)));
+        } else {
+            super::profile::note_bridged(
+                path,
+                relevant.map(|n| {
+                    let why = if plan.native(n).is_some() {
+                        "the cop sends this file to the bridge"
+                    } else if n == SYNTAX_COP && plan.prism_version.is_some() {
+                        if bridged.iter().any(|b| b != SYNTAX_COP) {
+                            "the file goes to Ruby for other cops, so its syntax check runs there too"
+                        } else {
+                            syntax_why
+                                .as_deref()
+                                .unwrap_or("the runner leaves this file's syntax check to Ruby")
+                        }
                     } else {
-                        "the runner leaves this file's syntax check to Ruby (its magic comment names an encoding other than UTF-8)"
-                    }
-                } else {
-                    plan.bridge_reasons
-                        .get(n.as_str())
-                        .map_or("it has no native implementation", String::as_str)
-                }
-            });
-            (n.as_str(), why)
-        }));
+                        plan.bridge_reasons
+                            .get(n.as_str())
+                            .map_or("it has no native implementation", String::as_str)
+                    };
+                    (n.as_str(), why)
+                }),
+            );
+        }
+    }
+    // Only the first pass may be put back (`inspect_file`): nothing has
+    // been reported or corrected yet.
+    if std::mem::take(&mut rep.may_defer) && !bridged.is_empty() && !ctx.pool.idle_now() {
+        ctx.pool.note_deferred();
+        rep.deferred = true;
+        return None;
     }
     let mut fctx = FileContext::new(path, src, &parse, config);
     // Upstream's cops read `processed_source.comment_config` even under
@@ -1947,9 +2255,12 @@ mod syntax_check_tests {
     fn ok(src: &[u8]) -> bool {
         let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none());
-        let mut check = RegexpCheck { ok: true };
+        let mut check = RegexpCheck {
+            doubt: None,
+            binary: false,
+        };
         ruby_prism::Visit::visit(&mut check, &result.node());
-        check.ok
+        check.doubt.is_none()
     }
 
     #[test]
@@ -1967,6 +2278,84 @@ mod syntax_check_tests {
             assert!(!ok(src), "{}", String::from_utf8_lossy(src));
         }
         assert!(ok(br"/[a-z\d]/"));
+        for src in [
+            br"/[\p{L}-a]/".as_slice(),
+            br"/[[:alpha:]-a]/",
+            br"/[a-[:alpha:]]/",
+            br"/[a&&\w-b]/",
+        ] {
+            assert!(!ok(src), "{}", String::from_utf8_lossy(src));
+        }
+        // Onigmo takes these: a `-` ending the class or starting it, and
+        // character types outside a class.
+        for src in [
+            br"/\A\d{4}-\d{2}-\d{2}\z/".as_slice(),
+            br"/\A[\w-]+\z/",
+            br"/[^\d-]+/",
+            br"/^\/?[-\w]+\/[-\w\/]+$/",
+            br"/[\d-&&a]/",
+            br"/[\w\-.]/",
+            br"/[a\-\w]/",
+            br"/[\p{Alnum}\p{M}._-]/",
+        ] {
+            assert!(ok(src), "{}", String::from_utf8_lossy(src));
+        }
+    }
+
+    #[test]
+    fn knows_long_standing_properties_only() {
+        for src in [
+            br"/\p{Alnum}/".as_slice(),
+            br"/\P{L}/",
+            br"/\p{^Han}/",
+            br"/\p{lowercase_letter}/",
+            br"/\p{Lowercase Letter}/",
+            br"/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Z}]/",
+        ] {
+            assert!(ok(src), "{}", String::from_utf8_lossy(src));
+        }
+        for src in [
+            br"/\p{In Variation Selectors}/".as_slice(),
+            br"/\pL/",
+            br"/\p{ L }/",
+            br"/\p{Adlam}/",
+            br"/\p{L/",
+        ] {
+            assert!(!ok(src), "{}", String::from_utf8_lossy(src));
+        }
+    }
+
+    #[test]
+    fn takes_fixed_length_lookbehinds() {
+        for src in [
+            br"/(?<=\.org)/".as_slice(),
+            br"/:(?<!::)([a-zA-Z]\w*)/",
+            br"/(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z\d])(?=[A-Z])/",
+            br#"/(?<![^\\]\\)\\"/"#,
+            br"/(?<=active|action)/",
+            br"/(?<![^\p{Space}\p{P}\p{S}])@(\w[\w.-]{0,58}[^\W_]|\w)/",
+            br"/(?<=^)a/",
+            br"/(?<=\A)a/",
+        ] {
+            assert!(ok(src), "{}", String::from_utf8_lossy(src));
+        }
+        for src in [
+            br"/(?<=a*)b/".as_slice(),
+            br"/(?<=ab?)/",
+            br"/(?<=a{2})/",
+            br"/(?<=\z)/",
+            br"/(?<=\Z)/",
+            br"/(?<=\X)/",
+            br"/(?<=\R)/",
+            br"/(?<=(a))/",
+            br"/(?<=\1)(a)/",
+            br"/(?<=\p{In Variation Selectors})/",
+            "/(?<=é)/".as_bytes(),
+            "/(?<=[é])/".as_bytes(),
+            b"/(?<=a # c\n)/x",
+        ] {
+            assert!(!ok(src), "{}", String::from_utf8_lossy(src));
+        }
     }
 
     #[test]

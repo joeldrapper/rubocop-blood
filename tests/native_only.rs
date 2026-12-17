@@ -174,3 +174,32 @@ fn utf8_magic_comment_keeps_the_syntax_check_native() {
     assert!(!stdout.contains("a.rb"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Other encodings Parser transcodes exactly, and regexps whose character
+/// types, properties and look-behinds Ruby's Onigmo takes, keep the syntax
+/// check native too.
+#[test]
+fn transcoded_files_and_common_regexps_keep_the_syntax_check_native() {
+    let dir = scratch("other-encodings");
+    std::fs::write(
+        dir.join(".rubocop.yml"),
+        "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("a.rb"),
+        b"# encoding: iso-8859-1\nA = \"caf\xE9\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("b.rb"), "# encoding: us-ascii\nclass B\nend\n").unwrap();
+    std::fs::write(dir.join("c.rb"), "# encoding: binary\nC = \"\\xff\"\n").unwrap();
+    std::fs::write(
+        dir.join("d.rb"),
+        "D = [/\\A\\d{4}-\\d{2}\\z/, /[\\w-]+/, /[\\p{Alnum}_\\-]+/, /(?<!::)\\w/, /(?<=a|bc)d/]\n",
+    )
+    .unwrap();
+    let (status, stdout, stderr) = run(&dir, &["--format", "emacs", "--only", "Lint/Syntax"]);
+    assert_no_bridge(status, &stdout, &stderr);
+    assert!(stdout.is_empty(), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

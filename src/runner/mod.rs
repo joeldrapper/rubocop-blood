@@ -649,24 +649,41 @@ fn execute_runner(
     if fatal.is_none() && !files.is_empty() {
         let abort = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
+        // Files put back because they needed a Ruby worker while none was
+        // free (`inspect_file`), inspected once every file has had its
+        // first turn.
+        let deferred = std::sync::Mutex::new(std::collections::VecDeque::<usize>::new());
+        let may_defer = files.len() > 1;
         let threads = n_workers.max(1).min(files.len());
         let (tx, rx) = mpsc::channel::<(usize, inspect::FileReport)>();
         std::thread::scope(|s| {
             for _ in 0..threads {
                 let tx = tx.clone();
-                let (ctx, files, next, abort) = (&ctx, &files, &next, &abort);
+                let (ctx, files, next, abort, deferred) = (&ctx, &files, &next, &abort, &deferred);
                 s.spawn(move || {
                     loop {
                         if abort.load(Ordering::Relaxed) {
                             break;
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= files.len() {
-                            break;
-                        }
+                        let (i, first_turn) = if i < files.len() {
+                            (i, true)
+                        } else {
+                            match deferred.lock().unwrap().pop_front() {
+                                Some(i) => {
+                                    ctx.pool.retry_deferred();
+                                    (i, false)
+                                }
+                                None => break,
+                            }
+                        };
                         let rep = profile::time(profile::FILE_TOTAL, || {
-                            inspect::inspect_file(ctx, &files[i])
+                            inspect::inspect_file(ctx, &files[i], may_defer && first_turn)
                         });
+                        if rep.deferred {
+                            deferred.lock().unwrap().push_back(i);
+                            continue;
+                        }
                         if tx.send((i, rep)).is_err() {
                             break;
                         }
