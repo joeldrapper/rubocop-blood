@@ -31,7 +31,8 @@
 
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::config::{Config, CopConfig};
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::{Corrector, RubyEncoding};
+use crate::offense::{Offense, Severity};
 use ruby_prism::{
     ArrayNode, EmbeddedStatementsNode, InterpolatedMatchLastLineNode,
     InterpolatedRegularExpressionNode, Location, Node, NodeList, StringNode, SymbolNode, Visit,
@@ -41,14 +42,17 @@ pub const COP_NAME: &str = "Lint/ArrayLiteralInRegexp";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ArrayLiteralInRegexp),
-    notes: "0 diffs: spec corpus, 5 repos (default and own config), edge cases \
-            (CRLF, BOM, multibyte, binary/ISO-8859-1/Shift_JIS under both parser engines, \
-            invalid bytes, heredocs); -a/-A autocorrect identical. Ported, not Verified: \
-            in a binary file, a UTF-8 replacement next to other non-ASCII binary bytes \
-            makes upstream -a/-A abort (Encoding::CompatibilityError, exit 2); here it \
-            corrects. No options.",
+    notes: "0 diffs: copdiff (spec corpus 28, default/src repos), --only difftest \
+            (5 repos x2 configs, rubocop spec suite 29), -a/-A difftests (repos and \
+            minicorpus, 18 corrected under -A). Edge cases at 2.7, 3.3 \
+            (whitequark and prism) and 3.4: CRLF, BOM, ISO-8859-1, Shift_JIS, binary with \
+            raw/escaped high bytes, invalid bytes, heredocs, __END__, &., it/numblocks, \
+            match_current_line, directives, comments; stdout, stderr, exit status and file \
+            bytes. A binary file mixing a UTF-8 (forced by \\u) replacement with other \
+            non-ASCII binary text aborts -A with Encoding::CompatibilityError (exit 2, \
+            earlier passes written), via the corrector's encoding tag. No options.",
 };
 
 const MSG_CHARACTER_CLASS: &str =
@@ -165,6 +169,16 @@ impl Checker<'_, '_> {
             self.error = Some(message);
             return Err(());
         }
+        // The replacement's encoding: the joined values' (the first
+        // non-ASCII value's), which the ASCII-only `[`/`(?:` around them
+        // keep.
+        let encoding = values
+            .iter()
+            .find(|(v, _)| !v.is_ascii())
+            .map(|(_, enc)| match enc {
+                Enc::Utf8 => RubyEncoding::Utf8,
+                Enc::Binary => RubyEncoding::Binary,
+            });
         let escaped = values.iter().map(|(v, _)| regexp_escape(v));
         let (message, replacement) = if values.iter().all(|(v, enc)| length(v, *enc) == 1) {
             // `character_class_for`
@@ -184,6 +198,16 @@ impl Checker<'_, '_> {
             s.push(b')');
             (MSG_ALTERNATION, s)
         };
+        // `corrector.replace(begin_node, replacement)`, tagged with its
+        // encoding where it has non-ASCII text: in a binary file, a UTF-8
+        // one makes upstream's `TreeRewriter#process` raise next to other
+        // non-ASCII binary text.
+        let mut corrector = Corrector::new(self.src.len());
+        let replaced = match encoding {
+            Some(enc) => corrector.replace_encoded(begin, end, replacement, enc),
+            None => corrector.replace(begin, end, replacement),
+        };
+        debug_assert!(replaced.is_ok());
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Warning,
@@ -191,12 +215,7 @@ impl Checker<'_, '_> {
             begin,
             end,
             correctable: true,
-            edits: vec![Edit {
-                begin,
-                end,
-                replacement,
-                replacement_json: None,
-            }],
+            corrector: Some(corrector),
             ..Default::default()
         });
         Ok(())

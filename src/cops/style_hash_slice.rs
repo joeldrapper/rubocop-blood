@@ -28,19 +28,30 @@
 //!   `__FILE__`/`__LINE__`); anything else is splatted (`*key`).
 //! * Quirk kept: `not k == x` is a negated `==`, which upstream treats as
 //!   a slice and does not restrict to sym/str keys.
-//! * Correction: `replace` of `selector..block end` (edits).
+//! * Correction: `replace` of `selector..block end`.
+//! * Encoding (binary source): the replacement and message hold raw bytes
+//!   (a `FORMATTED_BINARY` message), but under `parser_whitequark` a `%W`
+//!   `str` element with a non-ASCII `\u` escape has a UTF-8 value, so the
+//!   replacement and message are UTF-8 (`utf8` in `on_send`); `join` with
+//!   a raw non-ASCII part raises `Encoding::CompatibilityError`. The
+//!   replacement is tagged with that encoding (`replace_encoded`), so the
+//!   runner reproduces upstream's `TreeRewriter#process` raising when a
+//!   UTF-8 replacement meets raw high bytes (issue #397).
 
 use super::util::{literal_block, offense, parser_args};
 use crate::config::{Config, CopConfig, Value};
-use crate::offense::{Edit, Offense, Severity};
+use crate::corrector::{Corrector, RubyEncoding};
+use crate::offense::{Offense, Severity};
+use crate::rstring::State;
+use crate::source::Quote;
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/HashSlice";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&HashSlice),
-    notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus, adversarial inputs with ActiveSupportExtensionsEnabled true/false and TargetRubyVersion 2.4/2.7/3.4 (csend, `not`, parens, %w/%i/%W/%I keys with \\u/\\x escapes, heredocs, multi-line strings, block params/numblock/itblock, CRLF, Latin-1, Shift_JIS, binary -A bytes); upstream's NoMethodError and invalid-byte-sequence ArgumentError reproduced. Except: in a binary source a non-UTF-8 key shows U+FFFD in the message (issue #181)",
+    notes: "zero diffs (offenses, -a, -A; default, json, emacs formatters byte for byte): spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus; fixtures with ActiveSupportExtensionsEnabled true/false x TargetRubyVersion 2.4/2.7/3.2/3.3 (Prism and parser_whitequark)/3.4: select/filter/reject, include?/exclude?/in?, ==/!=/eql?, negation (`!`, `not`), ranges, value-variable guards, %w/%i/%W/%I keys (\\u/\\x escapes, quotes, backslashes, interpolation), csend, numblock/itblock, heredocs, multi-line literals, comments, directives, CRLF, BOM, Latin-1, Shift_JIS, binary; upstream's NoMethodError, invalid-byte-sequence ArgumentError and %W join Encoding::CompatibilityError reproduced. Binary sources: the message is a formatted binary string with the raw bytes (#181), except that under parser_whitequark a %W element with a non-ASCII \\u escape gives a UTF-8 value, message and replacement; the replacement is encoding-tagged, so -a/-A reproduce upstream's corrector `incompatible character encodings` crash (exit 2, file unchanged) where it meets raw high bytes in the source (code or comment) or another replacement (#397)",
 };
 
 pub struct HashSlice;
@@ -76,6 +87,7 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             file,
             cfg: self,
+            whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
         };
         w.visit(&file.parse.node());
@@ -86,6 +98,8 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Cfg,
+    /// `ParserEngine: parser_whitequark` (Parser builds the values).
+    whitequark: bool,
     offenses: Vec<Offense>,
 }
 
@@ -248,33 +262,47 @@ impl Walker<'_, '_> {
             return;
         }
         // `except_key_source` runs before `semantically_subset_method?`.
-        let Some(key_source) = self.except_key_source(node, &key) else {
+        let Some((key_source, utf8)) = self.except_key_source(node, &key) else {
             return; // cop error recorded
         };
         if !semantically_slice_method(node, &m) {
             return;
         }
-        // Bytes, as Parser's buffer holds them (raw in a binary source);
-        // only the message is lossy.
+        // Bytes, as Parser's buffer holds them (raw in a binary source).
         let mut preferred = b"slice(".to_vec();
         preferred.extend_from_slice(&key_source);
         preferred.push(b')');
         let begin = node.message_loc().expect("selector").start() as usize;
         let end = block.closing_loc().end() as usize;
-        let message = format!("Use `{}` instead.", String::from_utf8_lossy(&preferred));
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            begin,
-            end,
-            Some(vec![Edit {
-                begin,
-                end,
-                replacement: preferred,
-                replacement_json: None,
-            }]),
-        ));
+        // `format(MSG, prefer:)`: a binary string with raw bytes in a binary
+        // source, unless its non-ASCII text is a Parser UTF-8 value.
+        let binary = self.file.source.encoding().is_binary() && !utf8;
+        let quote = Quote::of_bytes(&preferred, binary);
+        let message = format!("Use `{}` instead.", quote.text);
+        // `corrector.replace(offense_range, preferred)`, tagged with the
+        // replacement's encoding where it has non-ASCII text: a UTF-8 one
+        // makes upstream's `TreeRewriter#process` raise next to raw high
+        // bytes of a binary source.
+        let encoding = if utf8 {
+            Some(RubyEncoding::Utf8)
+        } else if binary && !preferred.is_ascii() {
+            Some(RubyEncoding::Binary)
+        } else {
+            None
+        };
+        let mut corrector = Corrector::new(self.file.source.raw.len());
+        let replaced = match encoding {
+            Some(enc) => corrector.replace_encoded(begin, end, preferred, enc),
+            None => corrector.replace(begin, end, preferred),
+        };
+        debug_assert!(replaced.is_ok());
+        let offense = Offense {
+            correctable: true,
+            corrector: Some(corrector),
+            ..offense(COP_NAME, Severity::Convention, message, begin, end, None)
+        }
+        .with_message_state(quote.state(State::FORMATTED_BINARY));
+        self.offenses.push(offense);
     }
 
     /// `extracts_hash_subset?`; `None` when upstream raises.
@@ -376,31 +404,62 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// `None` when upstream raises (a cop error is recorded).
-    fn except_key_source(&self, node: &CallNode<'_>, key: &Node<'_>) -> Option<Vec<u8>> {
+    /// The key source, and whether it is a UTF-8 string with non-ASCII
+    /// text (else it is in the source's encoding: binary in a binary
+    /// source). `None` when upstream raises (a cop error is recorded).
+    fn except_key_source(&self, node: &CallNode<'_>, key: &Node<'_>) -> Option<(Vec<u8>, bool)> {
         if let Some(a) = key.as_array_node() {
             let open = a.opening_loc().map_or(&b""[..], |o| o.as_slice());
             let percent = open.starts_with(b"%");
             let interpolating = open.starts_with(b"%W");
-            let parts: Vec<Vec<u8>> = a
+            let parts: Vec<(Vec<u8>, bool)> = a
                 .elements()
                 .iter()
                 .map(|e| {
                     if percent {
                         self.decorate_source(node, &e, interpolating)
                     } else {
-                        Some(self.source_bytes(&e))
+                        Some((self.source_bytes(&e), false))
                     }
                 })
-                .collect::<Option<Vec<Vec<u8>>>>()?;
-            return Some(parts.join(&b", "[..]));
+                .collect::<Option<_>>()?;
+            return self.join(node, &parts);
         }
         let mut out = Vec::new();
         if !is_literal(key) {
             out.push(b'*');
         }
         out.extend_from_slice(&self.source_bytes(key));
-        Some(out)
+        Some((out, false))
+    }
+
+    /// `Array#join(', ')` of the parts: in a binary source, a UTF-8 part
+    /// and a binary part that both have non-ASCII bytes are incompatible
+    /// (`Encoding::CompatibilityError`, naming the first non-ASCII part's
+    /// encoding, then the other's).
+    fn join(&self, node: &CallNode<'_>, parts: &[(Vec<u8>, bool)]) -> Option<(Vec<u8>, bool)> {
+        let mut first: Option<bool> = None;
+        for (bytes, utf8) in parts {
+            if bytes.is_ascii() {
+                continue;
+            }
+            match first {
+                None => first = Some(*utf8),
+                Some(f) if f != *utf8 => {
+                    let name = |u: bool| if u { "UTF-8" } else { "ASCII-8BIT" };
+                    let message = format!(
+                        "incompatible character encodings: {} and {}",
+                        name(f),
+                        name(*utf8)
+                    );
+                    self.error_at(node, "Encoding::CompatibilityError", &message);
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+        let bytes: Vec<&[u8]> = parts.iter().map(|(b, _)| b.as_slice()).collect();
+        Some((bytes.join(&b", "[..]), first == Some(true)))
     }
 
     fn decorate_source(
@@ -408,18 +467,18 @@ impl Walker<'_, '_> {
         node: &CallNode<'_>,
         v: &Node<'_>,
         interpolating: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, bool)> {
         let src = self.file.source.raw.as_slice();
         let s = self.source_bytes(v);
-        let wrap = |pre: &[u8], post: &[u8]| [pre, &s, post].concat();
+        let wrap = |pre: &[u8], post: &[u8]| Some(([pre, &s, post].concat(), false));
         if let Some(sym) = v.as_symbol_node() {
             if symbol_is_sym(src, &sym) {
-                return Some(wrap(b":", b""));
+                return wrap(b":", b"");
             }
-            return Some(wrap(b":\"", b"\""));
+            return wrap(b":\"", b"\"");
         }
         if v.as_interpolated_symbol_node().is_some() {
-            return Some(wrap(b":\"", b"\""));
+            return wrap(b":\"", b"\"");
         }
         if let Some(st) = v.as_string_node() {
             if string_is_str(src, &st) {
@@ -437,14 +496,26 @@ impl Walker<'_, '_> {
                     out.push(b);
                 }
                 out.push(b'\'');
-                return Some(out);
+                // Only `%W` reads `\u` as an escape; `%w` keeps it literally.
+                let utf8 = interpolating && !value.is_ascii() && self.parser_utf8_value(&st);
+                return Some((out, utf8));
             }
-            return Some(wrap(b"\"", b"\""));
+            return wrap(b"\"", b"\"");
         }
         if v.as_interpolated_string_node().is_some() {
-            return Some(wrap(b"\"", b"\""));
+            return wrap(b"\"", b"\"");
         }
-        Some(wrap(b"'", b"'"))
+        wrap(b"'", b"'")
+    }
+
+    /// Whether Parser (`parser_whitequark`) gives a binary source's `str`
+    /// a UTF-8 value: when a `\u` escape in it is non-ASCII (with a raw or
+    /// `\x` high byte too, Parser fails to lex the file). Prism's
+    /// translation keeps every value binary.
+    fn parser_utf8_value(&self, st: &ruby_prism::StringNode<'_>) -> bool {
+        self.whitequark
+            && self.file.source.encoding().is_binary()
+            && non_ascii_u_escape(st.content_loc().as_slice())
     }
 
     /// The value of a `%w`/`%W` element `str` as Parser gives it: Parser
@@ -506,6 +577,46 @@ impl Walker<'_, '_> {
         std::str::from_utf8(&value).ok()?;
         Some(value)
     }
+}
+
+/// Whether `content` (a literal's source) has a `\u` escape of a
+/// non-ASCII character (`\u00e9`, `\u{41 e9}`).
+fn non_ascii_u_escape(content: &[u8]) -> bool {
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if content.get(i + 1) != Some(&b'u') {
+            i += 2;
+            continue;
+        }
+        i += 2;
+        let hex = |b: &[u8]| u32::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok();
+        if content.get(i) == Some(&b'{') {
+            let end = content[i..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(content.len(), |p| i + p);
+            let codes = &content[i + 1..end];
+            if codes
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|c| !c.is_empty())
+                .any(|c| hex(c).is_some_and(|c| c >= 0x80))
+            {
+                return true;
+            }
+            i = end;
+        } else {
+            let end = (i + 4).min(content.len());
+            if hex(&content[i..end]).is_some_and(|c| c >= 0x80) {
+                return true;
+            }
+            i = end;
+        }
+    }
+    false
 }
 
 /// Parser's `literal?` (`LITERALS`).
@@ -607,4 +718,20 @@ fn semantically_slice_method(node: &CallNode<'_>, m: &Matched<'_>) -> bool {
         body == b"!=" || included(!negated)
     };
     !except
+}
+
+#[cfg(test)]
+mod tests {
+    use super::non_ascii_u_escape;
+
+    #[test]
+    fn non_ascii_u_escapes() {
+        assert!(non_ascii_u_escape(br"\u00e9"));
+        assert!(non_ascii_u_escape(br"a\u{41 e8}"));
+        assert!(non_ascii_u_escape(br"\u{1F600}"));
+        assert!(!non_ascii_u_escape(br"\u0041"));
+        assert!(!non_ascii_u_escape(br"\\u00e9"));
+        assert!(!non_ascii_u_escape(br"\xe9"));
+        assert!(!non_ascii_u_escape(b"\xc3\xa9"));
+    }
 }

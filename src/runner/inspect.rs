@@ -330,7 +330,22 @@ fn inspection_loop(
             last.retain(Offense::is_corrected);
         }
         let prior: Vec<&Offense> = by_iteration.iter().flatten().collect();
-        let p = pass(ctx, plan, path, &current, rep, with_redundant, &prior)?;
+        let Some(p) = pass(ctx, plan, path, &current, rep, with_redundant, &prior) else {
+            // An exception: `do_inspection_loop`'s `ensure`
+            // (`finalize_corrections`) still writes the source the failing
+            // pass inspected when an earlier pass corrected it, and the
+            // second loop starts from a source `add_redundant_disables`
+            // already wrote.
+            if rep.fatal.is_some()
+                && (out.changed || !with_redundant)
+                && plan.autocorrect.is_some()
+                && ctx.stdin.is_none()
+            {
+                rep.source = current.clone();
+                rep.write_back = true;
+            }
+            return None;
+        };
         by_iteration.push(p.offenses);
         match p.corrector {
             Some(c) => {
@@ -385,6 +400,33 @@ fn markdown_object_crash(plan: &ConfigPlan, class: &str) -> Fatal {
             format!("{md}/lib/rubocop/markdown/document.rb:42:in `each'"),
             format!("{md}/lib/rubocop/markdown/document.rb:42:in `corrected_source'"),
             format!("{md}/lib/rubocop/markdown/rubocop_ext.rb:100:in `rewrite'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:170:in `autocorrect'"),
+            format!("{rc}/lib/rubocop/cop/team.rb:136:in `investigate_fragments'"),
+            format!("{rc}/lib/rubocop/runner.rb:579:in `inspect_file'"),
+        ] {
+            message.push('\n');
+            message.push_str(&frame);
+        }
+    }
+    Fatal {
+        message,
+        red: false,
+        spelled: false,
+    }
+}
+
+/// The `Encoding::CompatibilityError` `TreeRewriter#process` raises in
+/// `Array#join` ([`correct::rewrite_encoding_error`]), as `CLI#run` prints
+/// it: the message, then the backtrace up to `Runner#inspect_file`
+/// (parser 3.3.14.0, rubocop 1.92.3), like [`markdown_object_crash`].
+fn rewrite_encoding_crash(plan: &ConfigPlan, mut message: String) -> Fatal {
+    if let (Some(parser), Some(rc)) = (
+        plan.config.gem_dir("parser"),
+        plan.config.gem_dir("rubocop"),
+    ) {
+        for frame in [
+            format!("{parser}/lib/parser/source/tree_rewriter.rb:262:in `join'"),
+            format!("{parser}/lib/parser/source/tree_rewriter.rb:262:in `process'"),
             format!("{rc}/lib/rubocop/cop/team.rb:170:in `autocorrect'"),
             format!("{rc}/lib/rubocop/cop/team.rb:136:in `investigate_fragments'"),
             format!("{rc}/lib/rubocop/runner.rb:579:in `inspect_file'"),
@@ -1867,6 +1909,24 @@ fn pass(
         && (processed.is_some() || markdown_document(plan, path))
     {
         rep.fatal = Some(markdown_object_crash(plan, &class));
+        return None;
+    }
+    // `TreeRewriter#process` joins a replacement a cop tagged with an
+    // encoding that clashes with the source's (or another one's): the
+    // `Encoding::CompatibilityError` ends the run.
+    if let Some(message) = corrector
+        .as_ref()
+        .and_then(|c| correct::rewrite_encoding_error(src, c))
+    {
+        // Raised once the pass's investigation is over, so upstream has
+        // already printed what the file's passes printed (cop errors): the
+        // runner prints a fatal report's `stderr` not at all, so it goes
+        // before the message here.
+        let mut fatal = rewrite_encoding_crash(plan, message);
+        fatal
+            .message
+            .insert_str(0, &std::mem::take(&mut rep.stderr));
+        rep.fatal = Some(fatal);
         return None;
     }
     if native_ok && corrector.is_none() && !native_others.is_empty() {
