@@ -150,3 +150,53 @@ fn indentation_width_falls_back_to_layout_indentation_width() {
         "if x\n\ty\n\tz\nend\n"
     );
 }
+
+#[test]
+fn corrector_errors_match_upstream() {
+    let err = |style, width: Width, text: &[u8]| {
+        Configured { style, width }
+            .replacement(text)
+            .map_err(|(c, m)| format!("{c}: {m}"))
+    };
+    let other = |class: &str, coerced: &str| Width::Other {
+        class: class.into(),
+        coerced: coerced.into(),
+    };
+    assert_eq!(err(Style::Spaces, Width::Int(0), b"\t "), Ok(b" ".to_vec()));
+    assert_eq!(
+        err(Style::Spaces, Width::Int(-1), b"\t"),
+        Err("ArgumentError: negative argument".into())
+    );
+    assert_eq!(
+        err(Style::Tabs, Width::Int(-3), b"  "),
+        Err("ArgumentError: negative argument".into())
+    );
+    assert_eq!(
+        err(Style::Tabs, Width::Int(0), b"  "),
+        Err("ZeroDivisionError: divided by 0".into())
+    );
+    assert_eq!(
+        err(Style::Spaces, Width::Float(2.5), b"\t"),
+        Ok(b"  ".to_vec())
+    );
+    assert_eq!(
+        err(Style::Tabs, Width::Float(2.5), b"     "),
+        Ok(b"\t\t".to_vec())
+    );
+    assert_eq!(
+        err(Style::Tabs, Width::Float(-0.0), b" "),
+        Err("RangeError: float -Inf out of range of integer".into())
+    );
+    assert_eq!(
+        err(Style::Spaces, Width::Float(f64::NAN), b"\t"),
+        Err("RangeError: float NaN out of range of integer".into())
+    );
+    assert_eq!(
+        err(Style::Spaces, other("true", "true"), b"\t"),
+        Err("TypeError: no implicit conversion of true into Integer".into())
+    );
+    assert_eq!(
+        err(Style::Tabs, other("Symbol", ":a"), b" "),
+        Err("TypeError: :a can't be coerced into Integer".into())
+    );
+}

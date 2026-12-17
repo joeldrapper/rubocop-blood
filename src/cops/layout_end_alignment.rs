@@ -52,9 +52,9 @@ pub struct Settings {
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&EndAlignment),
-    notes: "0 diffs incl. -a/-A: spec corpus (128), 10 corpus variants (286), EnforcedStyleAlignWith keyword/variable/start_of_line, Preview + Severity, IndentationStyle tabs + AutoCorrect false, Prism 3.4; adversarial (CRLF, BOM incl. upstream's infinite loop under variable, multibyte, Latin-1, heredocs, csend, _1/it, directives, Ruby 2.7/3.3/3.4). Remaining diff: a binary-encoded file with invalid UTF-8 in the message's quoted source (variable/start_of_line) gets U+FFFD where upstream emits raw bytes, until byte-capable messages (#181). No config goes to the bridge",
+    notes: "zero diffs incl. -a/-A: spec corpus, 5 repos src/default, rubocop spec suite, EnforcedStyleAlignWith keyword/variable/start_of_line at 2.7 and 3.4 on rails/discourse/sinatra (and -a/-A under each style on all repos), Severity, IndentationStyle tabs, AutoCorrect false; adversarial (if/unless/while/until/case/case-in/class/sclass/module ends, every assignment form incl. op/or/and/masgn/index/attr/csend, send args, endless def, _1/it, CRLF, BOM incl. upstream's infinite loop under variable, UTF-8, Latin-1, Shift_JIS, binary with raw-byte messages incl. upstream's emacs/clang/simple formatter crash, heredocs, __END__, directives). A Latin-1 file whose high bytes precede the keyword never terminates under keyword -a, like upstream (each pass re-encodes the file). No config goes to the bridge",
 };
 
 /// The native-cop hook ([`super::NativeCop`]).

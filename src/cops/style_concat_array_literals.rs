@@ -21,25 +21,26 @@ use super::util::ruby_inspect::{str_inspect, sym_inspect};
 use super::util::send_range;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
+use crate::source::Quote;
 use ruby_prism::{ArrayNode, CallNode, Location, Node, Visit};
 
 pub const COP_NAME: &str = "Style/ConcatArrayLiterals";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&ConcatArrayLiterals),
-    notes: "zero offense and `-a`/`-A` diffs: spec corpus, real-world corpus (default and own config), \
-            stress corpus (percent literals, safe navigation, multi-line calls, comments, heredocs; \
-            Ruby 2.7 and 3.4); no options. Re-verified: spec corpus (offenses, -a, -A), real-world \
-            corpus own+default config and `--only` (offenses, -a, -A) all 0 diffs; edge cases \
-            (one/several literals, %w/%i/%W/%I, splats, nested, mixed args, &., no receiver, empty \
-            arrays, multi-line with/without parens and trailing commas, comments, =begin, \
-            heredocs, blocks/numblock/itblock, CRLF, BOM, ISO-8859-1, Shift_JIS, US-ASCII, \
-            invalid UTF-8, directives) at Ruby 2.7, 3.3 parser_whitequark and 3.4 match upstream \
-            JSON and -a/-A. Not Verified: under `# encoding: binary` a message holding non-UTF-8 \
-            source bytes differs (upstream keeps the raw bytes and its text formatters then \
-            crash; native's String message has U+FFFD); locations and corrections match",
+    notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default (copdiff, difftest), \
+            rubocop spec suite and its mini corpus; no options. Edge cases at Ruby 2.7 (Parser), \
+            3.3 parser_whitequark and 3.4 (Prism), compared in the offenses/json/emacs/progress \
+            formatters and by corrected file bytes: one/several literals, %w/%i/%W/%I with \
+            interpolation and escapes, splats, nested, mixed args, &blk, &., no receiver, empty \
+            arrays, multi-line with/without parens and trailing commas, comments inside, heredocs, \
+            block/numblock/itblock, chained calls, directives, =begin, __END__, CRLF, BOM, \
+            ISO-8859-1, Shift_JIS, US-ASCII, invalid UTF-8. Under `# encoding: binary` the message \
+            is a `format`ted binary string (FORMATTED_BINARY) holding the raw source bytes, and \
+            upstream's formatter crashes on it (emacs/progress `invalid byte sequence in UTF-8`, \
+            json `partial character in source, but hit end`) match, exit 2 included",
 };
 
 pub struct ConcatArrayLiterals;
@@ -162,7 +163,9 @@ impl Checker<'_, '_> {
         };
         let (_, send_end) = send_range(call);
         let begin = selector.start() as usize;
-        let current = self.file.source.text(begin, send_end).into_owned();
+        // A binary source's bytes stay as they are (spelled), as in
+        // upstream's binary `Range#source`.
+        let current = self.file.source.exact_text(begin, send_end);
 
         let use_percent_literal = arrays.iter().any(percent_literal);
         let prefer = if use_percent_literal {
@@ -178,7 +181,7 @@ impl Checker<'_, '_> {
         let message = match &prefer {
             Some(p) => format!(
                 "Use `{}` instead of `{current}`.",
-                String::from_utf8_lossy(p)
+                Quote::of_bytes(p, matches!(self.enc, ValueEncoding::Binary)).text
             ),
             None => format!(
                 "Use `push` with elements as arguments without array brackets instead of `{current}`."
@@ -194,6 +197,7 @@ impl Checker<'_, '_> {
             self.remove_brackets(call, &arrays, send_end)
         };
 
+        let message_state = self.file.source.formatted_state(&message);
         let mut o = super::util::offense(
             COP_NAME,
             Severity::Convention,
@@ -201,7 +205,8 @@ impl Checker<'_, '_> {
             begin,
             send_end,
             None,
-        );
+        )
+        .with_message_state(message_state);
         if let Some(c) = corrector.filter(|c| !c.is_empty()) {
             o.correctable = true;
             o.corrector = Some(c);
@@ -438,6 +443,38 @@ mod tests {
         assert_eq!(c.unwrap(), "arr.push(b) # comment\n");
         let (_, c) = one("arr.concat([ # keep me\n], [\n  'b'\n])\n");
         assert_eq!(c, None);
+    }
+
+    #[test]
+    fn binary_message_keeps_source_bytes() {
+        let src = b"# encoding: binary\narr.concat([\"\xff\"], %w[\xe9])\n";
+        let dir = std::env::temp_dir().join(format!(
+            "rubocop-native-concat-array-literals-bin-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = ConfigOptions::new(dir.clone());
+        opts.home = None;
+        opts.xdg_config_home = None;
+        let store = ConfigStore::new(opts).unwrap();
+        let config = store.for_dir(&dir).unwrap();
+        let cop_config = config.for_badge_owned(COP_NAME);
+        let cop = ConcatArrayLiterals.configure(&cop_config, &config).unwrap();
+        let path = dir.join("t.rb");
+        let source = SourceFile::from_bytes(path.clone(), src.to_vec());
+        let parse = ruby_prism::parse(&source.raw);
+        let file = FileContext::new(&path, &source, &parse, &config);
+        let offenses = cop.investigate(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(offenses.len(), 1);
+        assert_eq!(
+            offenses[0].message_state,
+            Some(crate::rstring::State::FORMATTED_BINARY)
+        );
+        assert_eq!(
+            &*offenses[0].message_bytes(),
+            &b"Use `push(\"\xff\", \"\\xE9\")` instead of `concat([\"\xff\"], %w[\xe9])`."[..]
+        );
     }
 
     #[test]
