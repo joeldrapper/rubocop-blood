@@ -496,7 +496,8 @@ impl Walker<'_, '_> {
                     out.push(b);
                 }
                 out.push(b'\'');
-                let utf8 = !value.is_ascii() && self.parser_utf8_value(&st);
+                // Only `%W` reads `\u` as an escape; `%w` keeps it literally.
+                let utf8 = interpolating && !value.is_ascii() && self.parser_utf8_value(&st);
                 return Some((out, utf8));
             }
             return wrap(b"\"", b"\"");
