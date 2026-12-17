@@ -49,15 +49,73 @@ impl From<Clobbering> for CorrectorError {
 /// equal only when both are (a Symbol never equals a String), `process`
 /// joins it into the source as its text, and rubocop-md's
 /// `Document#corrected_source` calls `gsub!` on it, which raises.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `encoding` is the Ruby encoding of a String replacement whose cop tagged
+/// it ([`Corrector::replace_encoded`]); see [`RubyEncoding`].
+#[derive(Debug, Clone)]
 struct Replacement {
     text: Vec<u8>,
     class: Option<Arc<str>>,
+    encoding: Option<RubyEncoding>,
 }
 
 impl Replacement {
     fn string(text: Vec<u8>) -> Replacement {
-        Replacement { text, class: None }
+        Replacement {
+            text,
+            class: None,
+            encoding: None,
+        }
+    }
+}
+
+/// `String#==` as far as it is modelled: the same bytes (and class), and,
+/// for non-ASCII text, the same encoding (Ruby's strings are not
+/// comparable otherwise). An untagged replacement's encoding is unknown
+/// here, so it compares by its bytes alone, as it always did.
+impl PartialEq for Replacement {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.class == other.class
+            && match (self.encoding, other.encoding) {
+                (Some(a), Some(b)) => a == b || self.text.is_ascii(),
+                _ => true,
+            }
+    }
+}
+
+impl Eq for Replacement {}
+
+/// The Ruby encoding of a replacement String, for the one place upstream's
+/// corrector can fail on encodings: `TreeRewriter#process` builds the new
+/// source with `chunks.join`, the unchanged runs of `Buffer#source` (UTF-8,
+/// or ASCII-8BIT for a `# encoding: binary` file) between the
+/// replacements. `Array#join` takes the encoding of the first chunk that
+/// is not ASCII-only; a later non-ASCII chunk in another encoding raises
+/// `Encoding::CompatibilityError` (`incompatible character encodings: <so
+/// far> and <chunk>`), which nothing in RuboCop rescues: the run ends with
+/// status 2 (see [`Corrector::incompatible_encodings`]). ASCII-only chunks
+/// never matter.
+///
+/// Opt-in: a cop tags a replacement only where its Ruby string is known to
+/// be in an encoding that can differ from the source's (a `"\u00e9"` value
+/// Parser forces to UTF-8 in a binary file). An untagged replacement counts
+/// as being in the source's encoding, so a corrector without tags never
+/// fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RubyEncoding {
+    Utf8,
+    /// ASCII-8BIT (`# encoding: binary`).
+    Binary,
+}
+
+impl RubyEncoding {
+    /// `Encoding#to_s`, as the error message has it (Ruby 3.3).
+    pub fn name(self) -> &'static str {
+        match self {
+            RubyEncoding::Utf8 => "UTF-8",
+            RubyEncoding::Binary => "ASCII-8BIT",
+        }
     }
 }
 
@@ -338,6 +396,28 @@ impl Action {
         }
     }
 
+    /// [`Action::ordered_replacements`] with each text's encoding tag
+    /// (insertions are never tagged).
+    fn ordered_replacements_encoded(
+        &self,
+        out: &mut Vec<(i64, i64, Vec<u8>, Option<RubyEncoding>)>,
+    ) {
+        if !self.insert_before.is_empty() {
+            out.push((self.begin, self.begin, self.insert_before.clone(), None));
+        }
+        if let Some(r) = &self.replacement {
+            out.push((self.begin, self.end, r.text.clone(), r.encoding));
+        }
+        for c in &self.children {
+            c.ordered_replacements_encoded(out);
+        }
+        if !self.insert_after.is_empty() {
+            out.push((self.end, self.end, self.insert_after.clone(), None));
+        }
+    }
+
+    /// The bridge's form; an encoding tag does not survive it (the bridge
+    /// sends only Ruby cops' correctors, which are untagged).
     fn to_node(&self) -> Node {
         Node {
             begin: self.begin as usize,
@@ -358,6 +438,7 @@ impl Action {
             replacement: n.replacement.as_ref().map(|t| Replacement {
                 text: t.clone(),
                 class: n.replacement_class.clone(),
+                encoding: None,
             }),
             insert_after: n.insert_after.clone(),
             children: n.children.iter().map(Action::from_node).collect(),
@@ -483,6 +564,27 @@ impl Corrector {
         let r = Replacement {
             text: content.into(),
             class: Some(Arc::from(class)),
+            encoding: None,
+        };
+        self.combine(begin, end, vec![], Some(r), vec![])
+    }
+
+    /// `replace` with a String whose Ruby encoding is `encoding`, which can
+    /// differ from the source's (see [`RubyEncoding`]): it rewrites the
+    /// file like [`Corrector::replace`], but takes part in
+    /// [`Corrector::incompatible_encodings`]. Only worth calling for
+    /// non-ASCII `content`.
+    pub fn replace_encoded(
+        &mut self,
+        begin: usize,
+        end: usize,
+        content: impl Into<Vec<u8>>,
+        encoding: RubyEncoding,
+    ) -> Result<(), CorrectorError> {
+        let r = Replacement {
+            text: content.into(),
+            class: None,
+            encoding: Some(encoding),
         };
         self.combine(begin, end, vec![], Some(r), vec![])
     }
@@ -577,6 +679,72 @@ impl Corrector {
         let mut out = vec![];
         self.root.ordered_replacements(&mut out);
         out.into_iter().find_map(|(_, _, _, class)| class)
+    }
+
+    /// The message of the `Encoding::CompatibilityError` upstream's
+    /// `TreeRewriter#process` raises on this corrector (see
+    /// [`RubyEncoding`]), for a source of `len` bytes in `source` encoding
+    /// whose run `begin..end` is ASCII-only when `ascii(begin, end)`.
+    /// Untagged replacements are in `source` encoding, so this is `None`
+    /// for a corrector with no [`Corrector::replace_encoded`] replacement.
+    ///
+    /// Not modelled: the same error from `Action#merge` interpolating two
+    /// insertions on one range (no tagged replacement is an insertion).
+    pub fn incompatible_encodings(
+        &self,
+        len: usize,
+        source: RubyEncoding,
+        ascii: impl Fn(usize, usize) -> bool,
+    ) -> Option<String> {
+        fn tagged(a: &Action) -> bool {
+            a.replacement.as_ref().is_some_and(|r| r.encoding.is_some())
+                || a.children.iter().any(|c| tagged(c))
+        }
+        if !tagged(&self.root) {
+            return None;
+        }
+        let mut out = vec![];
+        self.root.ordered_replacements_encoded(&mut out);
+        // `chunks.join`: the encoding of the first non-ASCII chunk, once
+        // there is one.
+        let mut result: Option<RubyEncoding> = None;
+        let mut append = |enc: RubyEncoding, is_ascii: bool| -> Option<String> {
+            if is_ascii {
+                return None;
+            }
+            match result {
+                None => result = Some(enc),
+                Some(r) if r != enc => {
+                    return Some(format!(
+                        "incompatible character encodings: {} and {}",
+                        r.name(),
+                        enc.name()
+                    ));
+                }
+                Some(_) => {}
+            }
+            None
+        };
+        let mut last_end = 0usize;
+        for (b, e, text, enc) in out {
+            let (b, e) = (
+                b.clamp(0, len as i64) as usize,
+                e.clamp(0, len as i64) as usize,
+            );
+            if b > last_end
+                && let Some(m) = append(source, ascii(last_end, b))
+            {
+                return Some(m);
+            }
+            if let Some(m) = append(enc.unwrap_or(source), text.is_ascii()) {
+                return Some(m);
+            }
+            last_end = e;
+        }
+        if last_end < len {
+            return append(source, ascii(last_end, len));
+        }
+        None
     }
 
     /// `TreeRewriter#process` on `source` as is (the bytes the positions
@@ -738,6 +906,80 @@ mod tests {
         let back = Corrector::from_nodes(6, &m.nodes());
         assert_eq!(back, m);
         assert_eq!(back.nodes()[0].replacement_class.as_deref(), Some("Symbol"));
+    }
+
+    #[test]
+    fn encoded_replacements_join_like_ruby() {
+        use RubyEncoding::{Binary, Utf8};
+        let check = |src: &[u8], enc: RubyEncoding, c: &Corrector| {
+            c.incompatible_encodings(src.len(), enc, |b, e| src[b..e].is_ascii())
+        };
+        // Binary source `a/x/y\xff`: a UTF-8 replacement, then a non-ASCII
+        // binary chunk (source or replacement) raises, either order.
+        let src = b"a/x/y\xff";
+        let mut c = Corrector::new(src.len());
+        c.replace_encoded(2, 3, "\u{e9}", Utf8).unwrap();
+        assert_eq!(
+            check(src, Binary, &c).as_deref(),
+            Some("incompatible character encodings: UTF-8 and ASCII-8BIT")
+        );
+        // The file is still rewritten as before by `rewrite`.
+        assert_eq!(
+            c.rewrite(src),
+            "a/\u{e9}/y".bytes().chain([0xff]).collect::<Vec<_>>()
+        );
+        let src2 = b"\xff/x/";
+        let mut c = Corrector::new(src2.len());
+        c.replace_encoded(2, 3, "\u{e9}", Utf8).unwrap();
+        assert_eq!(
+            check(src2, Binary, &c).as_deref(),
+            Some("incompatible character encodings: ASCII-8BIT and UTF-8")
+        );
+        let src3 = b"x y";
+        let mut c = Corrector::new(src3.len());
+        c.replace_encoded(0, 1, "\u{e9}", Utf8).unwrap();
+        c.replace_encoded(2, 3, b"\xff".to_vec(), Binary).unwrap();
+        assert_eq!(
+            check(src3, Binary, &c).as_deref(),
+            Some("incompatible character encodings: UTF-8 and ASCII-8BIT")
+        );
+        // An untagged replacement is in the source's encoding.
+        let mut c = Corrector::new(src3.len());
+        c.replace_encoded(0, 1, "\u{e9}", Utf8).unwrap();
+        c.replace(2, 3, b"\xff".to_vec()).unwrap();
+        assert!(check(src3, Utf8, &c).is_none());
+        assert!(check(src3, Binary, &c).is_some());
+        // ASCII-only chunks never matter; nor does an all-UTF-8 result.
+        let mut c = Corrector::new(src3.len());
+        c.replace_encoded(0, 1, "\u{e9}", Utf8).unwrap();
+        c.replace_encoded(2, 3, "b", Binary).unwrap();
+        assert!(check(src3, Binary, &c).is_none());
+        assert!(check(b"x \xff", Utf8, &Corrector::new(3)).is_none());
+        // Without a tag nothing is checked, whatever the bytes.
+        let mut c = Corrector::new(src.len());
+        c.replace(2, 3, "\u{e9}").unwrap();
+        assert!(check(src, Binary, &c).is_none());
+    }
+
+    #[test]
+    fn encoded_replacements_compare_like_ruby_strings() {
+        use RubyEncoding::{Binary, Utf8};
+        // Same bytes in two encodings: different non-ASCII strings clobber.
+        let mut a = Corrector::new(3);
+        a.replace_encoded(0, 1, "\u{e9}", Utf8).unwrap();
+        let mut b = Corrector::new(3);
+        b.replace_encoded(0, 1, "\u{e9}", Binary).unwrap();
+        assert_eq!(a.clone().merge(&b), Err(Clobbering));
+        // ASCII text is comparable across encodings; untagged text compares
+        // by its bytes alone.
+        let mut x = Corrector::new(3);
+        x.replace_encoded(0, 1, "a", Utf8).unwrap();
+        let mut y = Corrector::new(3);
+        y.replace_encoded(0, 1, "a", Binary).unwrap();
+        assert!(x.merge(&y).is_ok());
+        let mut u = Corrector::new(3);
+        u.replace(0, 1, "\u{e9}").unwrap();
+        assert!(a.merge(&u).is_ok());
     }
 
     #[test]

@@ -124,6 +124,22 @@ pub fn corrected_source(src: &SourceFile, corrector: &Corrector) -> Vec<u8> {
     corrector.rewrite_with(src.raw.len(), |b, e, out| src.buffer_bytes(b, e, out))
 }
 
+/// The message of the `Encoding::CompatibilityError` upstream's
+/// `Corrector#rewrite` raises on `corrector` (see
+/// [`crate::corrector::RubyEncoding`]): `Buffer#source` is ASCII-8BIT for a
+/// binary file and UTF-8 otherwise, and its runs keep their ASCII-ness
+/// (transcoding an ASCII-compatible encoding to UTF-8 maps non-ASCII bytes
+/// to non-ASCII ones, CRLF to LF). `None` unless a cop tagged a replacement.
+pub fn rewrite_encoding_error(src: &SourceFile, corrector: &Corrector) -> Option<String> {
+    use crate::corrector::RubyEncoding;
+    let enc = if src.encoding().is_binary() {
+        RubyEncoding::Binary
+    } else {
+        RubyEncoding::Utf8
+    };
+    corrector.incompatible_encodings(src.raw.len(), enc, |b, e| src.raw[b..e].is_ascii())
+}
+
 /// `Util.replace_file_contents`: through symlinks, via a temporary file
 /// renamed over the original (keeping its permissions), or a direct write
 /// where that is not possible.

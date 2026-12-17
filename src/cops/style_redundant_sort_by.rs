@@ -19,15 +19,16 @@
 use crate::config::{Config, CopConfig};
 use crate::cops::util::{BlockKind, block_kind, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
-use crate::source::SourceFile;
+use crate::rstring::State;
+use crate::source::{Quote, SourceFile};
 use ruby_prism::{BlockNode, CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/RedundantSortBy";
 
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&RedundantSortBy),
-    notes: "Stays Ported for the binary-encoding message gap (follow-up issue). Otherwise 0 diffs: spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism) incl. autocorrect a/A; src + default corpus, --only, --only autocorrect a/A (corpus has no offenses); adversarial set at Ruby 2.6/2.7/3.3/3.4/unset (&., ::, receiverless, do..end, multi-line, |x,| |(x)| |x, *| |*x| |x; y| |x = 1|, _1/_2, it vs outer `it` local, |it|, nested, comments inside the block (dropped by the correction as upstream does), disable directive, CRLF, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8) incl. -a/-A file contents. Known gap: a non-ASCII parameter name in a binary-encoded file gives upstream a raw invalid-UTF-8 byte in the message; native prints U+FFFD (upstream's text formatters crash on it)",
+    notes: "No options. 0 diffs (offenses, -a, -A): spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism); src + default corpus (copdiff, difftest --only, -a/-A); rubocop spec suite --only and its -a/-A mini corpus. Adversarial set at TargetRubyVersion 2.6/2.7/3.3/3.4/unset, plus 3.3 parser_prism, 3.5 and 4.0, in json, emacs and offenses formats and -a/-A file bytes: &., ::, receiverless, self/super receivers, do..end, multi-line and leading-dot chains, |x,| |(x)| |x, *| |*x| |x; y| |x = 1| |x, y| |x, **k| |x, &b| |x:| |_| |_x|, (x) and multi-statement bodies, sort_by(1)/sort_by(), &:itself, _1 vs _2/mixed, it vs outer `it` local, |it|, nested and chained, comments inside the block (dropped by the correction as upstream does), disable directives, CRLF, BOM, heredoc, __END__, UTF-8, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8. Re-verified on byte-capable messages (#181): in an `encoding: binary`/ascii-8bit file (LF and CRLF) a non-ASCII parameter name stays raw bytes in a `format`ted binary message (FORMATTED_BINARY), byte for byte with upstream incl. its formatter crashes (emacs/progress/simple `invalid byte sequence in UTF-8`, exit 2; json and offenses do not crash)",
 };
 
 pub struct RedundantSortBy;
@@ -96,28 +97,33 @@ impl Checker<'_> {
         let Some(selector) = call.message_loc() else {
             return;
         };
-        let Some(message) = self.message(&block) else {
+        let Some((message, message_state)) = self.message(&block) else {
             return;
         };
         let begin = selector.start() as usize;
         let end = block.closing_loc().end() as usize;
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            message,
-            begin,
-            end,
-            Some(vec![Edit {
+        self.offenses.push(
+            offense(
+                COP_NAME,
+                Severity::Convention,
+                message,
                 begin,
                 end,
-                replacement: b"sort".to_vec(),
-                replacement_json: None,
-            }]),
-        ));
+                Some(vec![Edit {
+                    begin,
+                    end,
+                    replacement: b"sort".to_vec(),
+                    replacement_json: None,
+                }]),
+            )
+            .with_message_state(message_state),
+        );
     }
 
     /// The offense message when the block's shape matches, by its flavour.
-    fn message(&self, block: &BlockNode<'_>) -> Option<String> {
+    /// A binary source's non-ASCII parameter name stays raw bytes, as in
+    /// Parser's symbol, and `format` makes the message a binary string.
+    fn message(&self, block: &BlockNode<'_>) -> Option<(String, Option<State>)> {
         let body = single_statement(block)?;
         match block_kind(block) {
             BlockKind::Block => {
@@ -146,10 +152,18 @@ impl Checker<'_> {
                 if lvar.name().as_slice() != name.as_slice() {
                     return None;
                 }
-                // Parser's symbol name, re-encoded to UTF-8 like its buffer.
-                let var = self.source.decode_bytes(name.as_slice());
-                Some(format!(
-                    "Use `sort` instead of `sort_by {{ |{var}| {var} }}`."
+                // Parser's symbol name: re-encoded to UTF-8 like its buffer,
+                // or the raw bytes of a binary source.
+                let (var, state) = if self.source.encoding().is_binary() {
+                    let q = Quote::of_bytes(name.as_slice(), true);
+                    let state = q.state(State::FORMATTED_BINARY);
+                    (q.text, state)
+                } else {
+                    (self.source.decode_bytes(name.as_slice()).into_owned(), None)
+                };
+                Some((
+                    format!("Use `sort` instead of `sort_by {{ |{var}| {var} }}`."),
+                    state,
                 ))
             }
             BlockKind::Numblock => {
@@ -159,14 +173,14 @@ impl Checker<'_> {
                 let n = block.parameters()?.as_numbered_parameters_node()?;
                 let lvar = body.as_local_variable_read_node()?;
                 (n.maximum() == 1 && lvar.name().as_slice() == b"_1")
-                    .then(|| "Use `sort` instead of `sort_by { _1 }`.".to_string())
+                    .then(|| ("Use `sort` instead of `sort_by { _1 }`.".to_string(), None))
             }
             BlockKind::Itblock => {
                 if !self.cfg.itblock {
                     return None;
                 }
                 body.as_it_local_variable_read_node()
-                    .map(|_| "Use `sort` instead of `sort_by { it }`.".to_string())
+                    .map(|_| ("Use `sort` instead of `sort_by { it }`.".to_string(), None))
             }
         }
     }
@@ -243,5 +257,22 @@ mod tests {
             r[0].2,
             "Use `sort` instead of `sort_by { |\u{e9}| \u{e9} }`."
         );
+    }
+
+    #[test]
+    fn binary_message_keeps_raw_bytes() {
+        let src = b"# encoding: binary\na.sort_by { |\xe9| \xe9 }";
+        let result = ruby_prism::parse(src);
+        let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
+        let cfg = Cfg {
+            numblock: true,
+            itblock: false,
+        };
+        let o = check(&result.node(), &source, &cfg).remove(0);
+        assert_eq!(
+            &*o.message_bytes(),
+            b"Use `sort` instead of `sort_by { |\xe9| \xe9 }`."
+        );
+        assert_eq!(o.message_state, Some(State::FORMATTED_BINARY));
     }
 }
