@@ -1,15 +1,19 @@
 //! The production bridge client: a lazily started pool of Ruby workers.
 //!
 //! Any number of runner threads call [`Pool::inspect`] concurrently. A call
-//! takes an idle worker or waits for one to come free. With no worker free,
-//! a waiting call starts one when none is booting; while workers boot, it
-//! starts another only when more than four calls wait for each of them (a
-//! worker that is up serves a waiting call in milliseconds, while a new one
-//! takes ~0.5 s to boot and register its config). So a run that sends a
-//! few files to Ruby starts one or two workers, not one per thread, and a
-//! run that sends many still grows to `max_workers`. No worker is started
-//! until the first call (or [`Pool::prewarm`], for runs whose configuration
-//! sends every file), so a run that needs no Ruby cop never starts Ruby.
+//! takes an idle worker or waits for one to come free. The runner first puts
+//! back a file that needs Ruby while no worker is free ([`Pool::idle_now`],
+//! [`Pool::note_deferred`]) and inspects it after the others, so threads
+//! keep inspecting native files while workers boot.
+//!
+//! The first file that needs Ruby starts a worker. Another starts only when
+//! the files known to need Ruby (calls waiting plus files put back) would
+//! keep the workers busy for longer than a worker takes to boot (~0.5 s,
+//! measured): a worker that is up serves a file in milliseconds. So a run
+//! that sends a few dozen files to Ruby starts one worker, and a run that
+//! sends many still grows to `max_workers`. No worker is started until the
+//! first call (or [`Pool::prewarm`], for runs whose configuration sends
+//! every file), so a run that needs no Ruby cop never starts Ruby.
 //!
 //! Each worker remembers which configs and cop sets it has registered, so a
 //! config document (~150 KB) and a cop list cross the pipe once per worker.
@@ -205,11 +209,14 @@ struct State {
     busy: usize,
     /// `inspect` calls waiting for a worker.
     waiting: usize,
+    /// Files the runner put back for later, still to be inspected.
+    deferred: usize,
 }
 
-/// Calls a booting worker is expected to serve soon after it is up: more
-/// waiting calls than this per booting worker start another.
-const WAITERS_PER_BOOT: usize = 4;
+/// Until the first worker is up and a file has been inspected: a worker's
+/// boot (process start, RuboCop loaded) and the time a file takes in Ruby.
+const DEFAULT_BOOT_US: u64 = 500_000;
+const DEFAULT_SERVICE_US: u64 = 5_000;
 
 pub struct Pool {
     opts: PoolOptions,
@@ -249,6 +256,7 @@ impl Pool {
                 count: 0,
                 busy: 0,
                 waiting: 0,
+                deferred: 0,
             }),
             freed: Condvar::new(),
             spawn_error: Mutex::new(None),
@@ -279,6 +287,58 @@ impl Pool {
                 Err(e) => pool.spawn_failed(e),
             });
         }
+    }
+
+    /// Whether a worker is free right now (another call may take it first).
+    pub fn idle_now(&self) -> bool {
+        !self.state.lock().unwrap().idle.is_empty()
+    }
+
+    /// The runner put back a file that needs Ruby (no worker was free):
+    /// count it as demand, and start a worker in the background if that
+    /// demand calls for one.
+    pub fn note_deferred(self: &Arc<Self>) {
+        let mut st = self.state.lock().unwrap();
+        st.deferred += 1;
+        if !self.wants_worker(&st) {
+            return;
+        }
+        st.count += 1;
+        drop(st);
+        let pool = Arc::clone(self);
+        std::thread::spawn(move || match pool.spawn() {
+            Ok(slot) => pool.put_back(slot),
+            Err(e) => pool.spawn_failed(e),
+        });
+    }
+
+    /// The runner is inspecting a file it put back.
+    pub fn retry_deferred(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.deferred = st.deferred.saturating_sub(1);
+    }
+
+    /// Whether to start one more worker: none is alive, or the files known
+    /// to need Ruby would keep the workers (booting ones included) busy for
+    /// longer than a new one takes to boot.
+    fn wants_worker(&self, st: &State) -> bool {
+        if st.count >= self.opts.max_workers.max(1) {
+            return false;
+        }
+        if st.count == 0 {
+            return true;
+        }
+        let requests = self.stats.requests.load(Ordering::Relaxed) as u64;
+        let service_us = match requests {
+            0 => DEFAULT_SERVICE_US,
+            n => self.stats.rpc_us.load(Ordering::Relaxed) / n,
+        };
+        let boot_us = match self.stats.first_boot_us.load(Ordering::Relaxed) {
+            0 => DEFAULT_BOOT_US,
+            t => t,
+        };
+        let backlog = (st.waiting + st.deferred) as u64;
+        backlog * service_us / st.count as u64 > boot_us
     }
 
     fn spawn(&self) -> Result<Slot, String> {
@@ -337,13 +397,8 @@ impl Pool {
                 st.waiting -= 1;
                 return Err(e);
             }
-            // No worker is free. Workers still booting (prewarmed or started
-            // by other calls) will each serve several waiting calls within
-            // milliseconds of coming up, so start one more only when more
-            // than `WAITERS_PER_BOOT` calls wait for each of them (with none
-            // booting, any waiting call starts one).
-            let booting = st.count - st.busy - st.idle.len();
-            if st.waiting > booting * WAITERS_PER_BOOT && st.count < self.opts.max_workers.max(1) {
+            // No worker is free: start one if the demand calls for it.
+            if self.wants_worker(&st) {
                 // Counted as booting (neither busy nor idle) until it is up.
                 st.count += 1;
                 drop(st);
