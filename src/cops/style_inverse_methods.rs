@@ -29,9 +29,9 @@ pub const COP_NAME: &str = "Style/InverseMethods";
 
 /// This cop's entry ([`super::Cop`]).
 pub const COP: super::Cop = super::Cop {
-    status: super::Status::Ported,
+    status: super::Status::Verified,
     native: Some(&InverseMethods),
-    notes: "zero diffs: spec corpus and real-world corpus; clobbering corrections (`(a == b).!`) reproduced as cop errors",
+    notes: "zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, -a/-A on the repos and the spec mini corpus; InverseMethods/InverseBlocks default, custom and extra pairs, colliding pairs (invert wins), string keys, string/integer/float/nil/true values, Safe/SafeAutoCorrect, on rails/discourse/mastodon; adversarial inputs at 2.7 and 3.4 (`!`/`not`/`.!`, numblock/`it`, `&.`, comparisons and camel-case constants, parenthesized and multi-statement bodies, `next`, nested and doubly negated blocks, `def !`, match_with_lvasgn, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary, directives, `__END__`); clobbering corrections (`(a == b).!`, `foo.any?.!`) reproduced as cop errors; `call`/`[]`/`[]=` keys and regexp/array/hash values go to the bridge",
 };
 
 const CLASS_COMPARISON_METHODS: &[&[u8]] = &[b"<=", b">=", b"<", b">"];

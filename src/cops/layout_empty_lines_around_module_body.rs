@@ -21,8 +21,8 @@ const KIND: &str = "module";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundModuleBody),
-    status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`).",
+    status: super::Status::Verified,
+    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`). zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, all 4 EnforcedStyles (empty_lines, empty_lines_except_namespace, empty_lines_special, no_empty_lines) on the default repos, -a/-A on the 5 repos, the spec mini corpus, rails/mastodon under the 3 non-default styles and hand-written edges (namespaces, access modifiers/deferred defs, rescue/ensure bodies, multi-line constant paths, leading-dot chains, heredocs, directives, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__, numblock/`it`) at Ruby 2.7 and 3.4; beginning_only/ending_only are rejected by config validation as upstream",
 };
 
 pub struct EmptyLinesAroundModuleBody;

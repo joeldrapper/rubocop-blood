@@ -6,8 +6,21 @@
 //! node.body)`. In Prism those are `ClassNode` (with its `superclass`) and
 //! `SingletonClassNode`; both span from `class` to `end`, so
 //! `single_line?` compares those lines. Every `EnforcedStyle` is native.
+//!
+//! Upstream reads `processed_source.lines`, which stops at the first
+//! `__END__` line at or after the last token's line. The last token is in
+//! Parser's order, where a heredoc's body comes before the rest of its
+//! opening line, so a heredoc opened on the last line of code whose body
+//! holds a line `__END__` cuts `lines` there. A class or `class << x` in an
+//! interpolation further down then reads `nil` and raises `NoMethodError`
+//! (`nil.empty?`). The cop reproduces the error
+//! ([`super::FileContext::cop_error`]) at the class, keeping the offenses
+//! that callback added before.
 
-use super::mixins::empty_lines_around_body::{Body, Checker, Style, Target, first_line, last_line};
+use super::mixins::empty_lines_around_body::{
+    Body, Checker, Style, Target, first_line, last_line, lines_len,
+};
+use super::util::column;
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use ruby_prism::{ClassNode, Location, Node, SingletonClassNode, Visit};
@@ -18,8 +31,8 @@ const KIND: &str = "class";
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundClassBody),
-    status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`).",
+    status: super::Status::Verified,
+    notes: "Through the shared `EmptyLinesAroundBody` mixin port. 0 diffs incl. -a/-A: spec corpus (all 6 EnforcedStyles), 5 repos src/default, rubocop spec suite and minicorpus; every EnforcedStyle (no_empty_lines, empty_lines, empty_lines_except_namespace, empty_lines_special, beginning_only, ending_only) on the 5 default repos at Ruby 2.7 and 3.4, plus -A for the 5 non-default styles; edge dirs under every style at 2.7 and 3.4 incl. -a/-A bytes (class/sclass, multi-line superclass, rescue/else/ensure bodies, parens bodies, access modifiers incl. modifier if/unless, deferred-definition comments, leading-dot lines, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary, `__END__`, directives, upstream's beginning_only infinite loop). Reproduces upstream's NoMethodError for a class past a heredoc `__END__` line that cuts `processed_source.lines`.",
 };
 
 pub struct EmptyLinesAroundClassBody;
@@ -60,8 +73,9 @@ impl super::NativeCop for EmptyLinesAroundClassBody {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Visitor {
+            file,
             src: file.source,
-            checker: Checker::new(file, COP_NAME, KIND, self.style),
+            checker: Checker::new(file, COP_NAME, KIND, self.style).with_lines_len(lines_len(file)),
         };
         v.visit(&file.parse.node());
         v.checker.into_offenses()
@@ -69,6 +83,7 @@ impl super::ConfiguredCop for Settings {
 }
 
 struct Visitor<'a, 'f> {
+    file: &'a super::FileContext<'f>,
     src: &'a SourceFile,
     checker: Checker<'a, 'f>,
 }
@@ -87,6 +102,16 @@ impl Visitor<'_, '_> {
         };
         let body = Body::from_prism(src, body);
         self.checker.check(target, body.as_ref(), adjusted);
+        if self.checker.take_raised() {
+            let at = loc.start() as usize;
+            self.file.cop_error(super::CopError {
+                cop: COP_NAME,
+                line: Some(src.line_index().line_of(at) as u64 + 1),
+                column: Some(column(src, at) as u64),
+                class: "NoMethodError".into(),
+                message: "undefined method `empty?' for nil".into(),
+            });
+        }
     }
 }
 

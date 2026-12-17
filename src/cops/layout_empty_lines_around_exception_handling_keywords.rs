@@ -54,8 +54,8 @@ const MSG: &str = "Extra empty line detected %<location>s the `%<keyword>s`.";
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundExceptionHandlingKeywords),
-    status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port. Like upstream, checks a lone modifier `rescue` body, and raises `NoMethodError` on keywords past a heredoc `__END__` line.",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default, rubocop spec suite and its mini corpus; Layout/EmptyLinesAroundBlockBody EnforcedStyle empty_lines (enabled, disabled, pending, pending+NewCops) on the default repos and edge files, at 2.7 (Parser) and 3.4 (Prism); edge files: rescue/else/ensure in begin, def, defs, do blocks (params, numblock, it), lambdas, super/zsuper blocks, class/module/sclass bodies (unchecked), modifier rescue, endless defs, keywords sharing the end line, comments, =begin docs, directives, whitespace-only lines, CRLF, BOM, Latin-1, Shift_JIS, binary, heredocs, __END__; upstream's NoMethodError on keywords past a heredoc __END__ line is reproduced",
     ..super::Cop::BRIDGE
 };
 

@@ -38,8 +38,8 @@ const KIND: &str = "`begin`";
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyLinesAroundBeginBody),
-    status: super::Status::Ported,
-    notes: "Through the shared `EmptyLinesAroundBody` mixin port (`src/cops/mixins/empty_lines_around_body.rs`); reproduces upstream's `check_line` NoMethodError on a `begin` past a heredoc `__END__` line",
+    status: super::Status::Verified,
+    notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default, rubocop spec suite (--only) and its mini corpus; no options (style fixed to no_empty_lines, EnforcedStyle ignored, checked); adversarial inputs at 2.7 and 3.4 (CRLF incl. \\r\\r\\n, BOM, Latin-1, Shift_JIS, binary, whitespace-only and form-feed lines, no final newline, `__END__`, heredocs, `begin...end while/until`, endless def, nested begin, rescue/else/ensure, interpolation, `&.`/leading-dot chains, numblock/`it` blocks, `in` patterns, =begin comments, directives); reproduces upstream's `check_line` NoMethodError on a `begin` past a heredoc `__END__` line (also CRLF). Through the shared `EmptyLinesAroundBody` mixin (`src/cops/mixins/empty_lines_around_body.rs`), unchanged",
     ..super::Cop::BRIDGE
 };
 

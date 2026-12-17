@@ -27,8 +27,8 @@ use ruby_prism::ParseResult;
 
 pub const COP: super::Cop = super::Cop {
     native: Some(&EmptyComment),
-    status: super::Status::Ported,
-    notes: "0 diffs incl. edits: spec corpus, all corpus repos (src, default), AllowBorderComment/AllowMarginComment false (separately and together) on rails and discourse, TargetRubyVersion 2.7, adversarial files (CRLF, multibyte, BOM, `=begin`, heredocs, directives)",
+    status: super::Status::Verified,
+    notes: "0 diffs (offenses, -a, -A): spec corpus, all corpus repos (src, default), rubocop spec suite (--only) and its mini corpus; AllowBorderComment/AllowMarginComment true/false (separately and together) on rails, discourse, mastodon (offenses, TargetRubyVersion 2.7 and 3.4) and on repos + mini corpus under -a/-A; edge files (consecutive/inline chunks, `#` with trailing spaces/tabs/NUL, `=begin`, shebang/magic comments, CRLF, lone CR, BOM, ISO-8859-1/Shift_JIS/binary, heredocs, `__END__`, `&.`, numblock/`it`, directives, no final newline) under all four option sets at 2.7 and 3.4, offenses and corrected bytes",
 };
 
 pub const COP_NAME: &str = "Layout/EmptyComment";

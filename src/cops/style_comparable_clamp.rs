@@ -24,8 +24,14 @@
 //!   before and replaces the range with the `elsif`'s column plus
 //!   `configured_indentation_width` spaces and the call.
 //!
-//! `IndentationWidth`/`Layout/IndentationWidth: Width` other than an
-//! integer >= 0 (or nil/false) goes to the bridge.
+//! `IndentationWidth`/`Layout/IndentationWidth: Width` is used as
+//! `' ' * width` in the `elsif` correction: floats truncate, and negative
+//! numbers, NaN/Inf, bignums and non-numbers raise there (a cop error, the
+//! offense dropped, only when the corrector block runs, i.e. on enabled
+//! lines). Only widths over 65536 or floats beyond `long` go to the bridge.
+//!
+//! The message is `format(MSG, prefer:)`: a binary string when `prefer`
+//! quotes non-ASCII bytes of a `# encoding: binary` source.
 
 use super::util::{ParserEq, literal_block, operator_method, parser_args, send_range};
 use crate::config::{Config, CopConfig, Value};
@@ -39,37 +45,90 @@ const MSG_MIN_MAX: &str = "Use `Comparable#clamp` instead.";
 pub const COP: super::Cop = super::Cop {
     status: super::Status::Verified,
     native: Some(&ComparableClamp),
-    notes: "0 diffs: spec corpus, real-world corpus (also with --only), \
-            edge cases at 2.7, 3.3 (both engines) and 3.4, incl. ISO-8859-1 and \
-            Shift_JIS string operands (`\"é\" == \"\\u00e9\"`) with -a/-A. \
-            NoMethodError for ternary/unless/nested-if shapes reproduced; \
-            operands unified by util::ParserEq (structural, blocks included). \
-            Non-integer indentation widths go to the bridge.",
+    notes: "0 diffs (offenses, -a, -A): spec corpus, real-world corpus, rubocop spec \
+            suite, minicorpus; edge files (all 8 min/max nestings and non-matches, \
+            `&.`, blocks/numblock/`it`, operator assignment, 8 if/elsif orders, \
+            ternary/unless/nested-if NoMethodError shapes, parenthesized receivers, \
+            heredocs, `__END__`, directives, CRLF, BOM, ISO-8859-1, Shift_JIS, \
+            `# encoding: binary` messages) at 2.3 (no offenses), 2.4, 2.7, 3.3 (both \
+            engines) and 3.4. IndentationWidth/Layout Width: ints, floats, \
+            negatives, NaN/Inf, bignum, strings, symbols, true, arrays, hashes, nil, \
+            false natively (upstream's String#* exceptions reproduced); widths over \
+            65536 or floats beyond long go to the bridge.",
 };
 
 pub struct ComparableClamp;
 
 struct Configured {
-    width: usize,
+    width: Width,
 }
 
-/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-fn configured_indentation_width(cop_config: &CopConfig, config: &Config) -> Result<usize, String> {
+/// `SPACE * configured_indentation_width`: a width, or the exception
+/// `String#*` raises for it (class, message).
+#[derive(Clone, Debug, PartialEq)]
+enum Width {
+    Spaces(usize),
+    Raise(&'static str, String),
+}
+
+/// Widths past this go to the bridge: Ruby would build (or fail to
+/// allocate) a string that large.
+const MAX_WIDTH: u64 = 1 << 16;
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`,
+/// then `' ' * width` (`NUM2LONG`).
+fn configured_indentation_width(cop_config: &CopConfig, config: &Config) -> Result<Width, String> {
     let iw = config.for_cop("Layout/IndentationWidth");
-    for v in [
+    let v = [
         cop_config.get("IndentationWidth"),
         iw.and_then(|c| c.get("Width")),
     ]
     .into_iter()
     .flatten()
-    {
-        match v {
-            Value::Nil | Value::Bool(false) => {}
-            Value::Int(i) if *i >= 0 => return Ok(*i as usize),
-            other => return Err(format!("unsupported indentation width {}", other.to_s())),
+    .find(|v| !matches!(v, Value::Nil | Value::Bool(false)));
+    let Some(v) = v else {
+        return Ok(Width::Spaces(2));
+    };
+    let negative = || Ok(Width::Raise("ArgumentError", "negative argument".into()));
+    let type_error = |class: &str| {
+        Ok(Width::Raise(
+            "TypeError",
+            format!("no implicit conversion of {class} into Integer"),
+        ))
+    };
+    match v {
+        Value::Int(i) if *i < 0 => negative(),
+        Value::Int(i) if (*i as u64) <= MAX_WIDTH => Ok(Width::Spaces(*i as usize)),
+        Value::BigInt(_) => Ok(Width::Raise(
+            "RangeError",
+            "bignum too big to convert into `long'".into(),
+        )),
+        Value::Float(f) if f.is_nan() => Ok(Width::Raise(
+            "RangeError",
+            "float NaN out of range of integer".into(),
+        )),
+        Value::Float(f) if f.is_infinite() => Ok(Width::Raise(
+            "RangeError",
+            format!(
+                "float {}Inf out of range of integer",
+                if *f < 0.0 { "-" } else { "" }
+            ),
+        )),
+        // Truncated toward zero; `-0.5` is 0.
+        Value::Float(f) if *f <= -1.0 && *f > -9.0e18 => negative(),
+        Value::Float(f) if *f > -1.0 && f.trunc() <= MAX_WIDTH as f64 => {
+            Ok(Width::Spaces(f.trunc() as usize))
         }
+        Value::Str(_) => type_error("String"),
+        Value::Sym(_) => type_error("Symbol"),
+        Value::Bool(true) => type_error("true"),
+        Value::Array(_) => type_error("Array"),
+        Value::Hash(_) => type_error("Hash"),
+        Value::Regexp(_) => type_error("Regexp"),
+        // Huge integers and floats (`RangeError` with `%.10g`, or an
+        // allocation failure).
+        other => Err(format!("unsupported indentation width {}", other.to_s())),
     }
-    Ok(2)
 }
 
 impl super::NativeCop for ComparableClamp {
@@ -99,7 +158,7 @@ impl super::ConfiguredCop for Configured {
         let enc = file.source.encoding();
         let mut w = Walker {
             file,
-            width: self.width,
+            width: &self.width,
             whitequark,
             eq: ParserEq {
                 src: &file.source.raw,
@@ -292,7 +351,7 @@ fn cmp<'pr>(node: &Node<'pr>) -> Option<Cmp<'pr>> {
 
 struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
-    width: usize,
+    width: &'a Width,
     whitequark: bool,
     eq: ParserEq<'a>,
     offenses: Vec<Offense>,
@@ -445,10 +504,37 @@ impl<'pr> Walker<'_, '_> {
         prefer.extend_from_slice(&max);
         prefer.push(b')');
 
+        if self
+            .offenses
+            .iter()
+            .any(|o| o.begin == begin && o.end == end)
+        {
+            return;
+        }
         let mut corrector = crate::corrector::Corrector::new(self.file.source.raw.len());
         let ok = if elsif {
+            let width = match self.width {
+                Width::Spaces(w) => *w,
+                // `indentation(node)` raises in the corrector block, which
+                // `add_offense` runs only on enabled lines; the offense is
+                // then not added.
+                Width::Raise(class, message) => {
+                    if self.file.enabled_lines(COP_NAME, begin, end) {
+                        let (line, column) = self.file.source.line_index().line_col(begin);
+                        self.file.cop_error(super::CopError {
+                            cop: COP_NAME,
+                            line: Some(line as u64),
+                            column: Some(column as u64),
+                            class: (*class).into(),
+                            message: message.clone(),
+                        });
+                        return;
+                    }
+                    0
+                }
+            };
             let (_, column) = self.file.source.line_index().line_col(begin);
-            let mut text = vec![b' '; column + self.width];
+            let mut text = vec![b' '; column + width];
             text.extend_from_slice(&prefer);
             corrector
                 .insert_before(begin, end, b"else\n".to_vec())
@@ -457,21 +543,19 @@ impl<'pr> Walker<'_, '_> {
         } else {
             corrector.replace(begin, end, prefer.clone()).is_ok()
         };
-        let message = format!(
-            "Use `{}` instead of `if/elsif/else`.",
-            String::from_utf8_lossy(&prefer)
-        );
-        if self
-            .offenses
-            .iter()
-            .any(|o| o.begin == begin && o.end == end)
-        {
-            return;
-        }
+        // `format(MSG, prefer:)`: a binary string when `prefer` quotes
+        // non-ASCII bytes of a `# encoding: binary` source.
+        let mut message = b"Use `".to_vec();
+        message.extend_from_slice(&prefer);
+        message.extend_from_slice(b"` instead of `if/elsif/else`.");
+        let message =
+            crate::source::Quote::of_bytes(&message, self.file.source.encoding().is_binary());
+        let message_state = message.state(crate::rstring::State::FORMATTED_BINARY);
         self.offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
-            message,
+            message: message.text,
+            message_state,
             begin,
             end,
             correctable: true,
@@ -667,6 +751,10 @@ mod tests {
     type Run = (Vec<(String, String)>, String, Vec<(u64, u64)>);
 
     fn run(src: &str) -> Run {
+        run_with("", src)
+    }
+
+    fn run_with(extra_config: &str, src: &str) -> Run {
         let dir = std::env::temp_dir().join(format!(
             "rubocop-native-comparable-clamp-{}-{}",
             std::process::id(),
@@ -675,7 +763,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(".rubocop.yml"),
-            "AllCops:\n  TargetRubyVersion: 3.3\nStyle/ComparableClamp:\n  Enabled: true\n",
+            format!(
+                "AllCops:\n  TargetRubyVersion: 3.3\nStyle/ComparableClamp:\n  Enabled: true\n{extra_config}"
+            ),
         )
         .unwrap();
         let mut opts = ConfigOptions::new(dir.clone());
@@ -789,5 +879,32 @@ mod tests {
                 "[[x, low].max, high].min"
             ]
         );
+    }
+
+    #[test]
+    fn indentation_widths() {
+        let src = "if c\n  1\nelsif v < 0\n  0\nelsif v > 9\n  9\nelse\n  v\nend\n";
+        let width = |w: &str| run_with(&format!("  IndentationWidth: {w}\n"), src);
+        assert_eq!(width("4").1, "if c\n  1\nelse\n    v.clamp(0, 9)\nend\n");
+        assert_eq!(width("2.9").1, "if c\n  1\nelse\n  v.clamp(0, 9)\nend\n");
+        assert_eq!(width("-0.5").1, "if c\n  1\nelse\nv.clamp(0, 9)\nend\n");
+        assert_eq!(width("~").1, "if c\n  1\nelse\n  v.clamp(0, 9)\nend\n");
+        for w in [
+            "-1",
+            "-1.5",
+            "'4'",
+            ":a",
+            ".nan",
+            "-.inf",
+            "true",
+            "[1]",
+            "{a: 1}",
+            "99999999999999999999",
+        ] {
+            let (o, fixed, errors) = width(w);
+            assert!(o.is_empty(), "{w}");
+            assert_eq!(fixed, src);
+            assert_eq!(errors, vec![(3, 0)], "{w}");
+        }
     }
 }
