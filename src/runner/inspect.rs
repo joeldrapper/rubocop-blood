@@ -977,7 +977,7 @@ fn regexp_doubt(content: &[u8], extended: bool, other_encoding: bool) -> Option<
     if other_encoding {
         return Some("a regexp with the n, e or s flag");
     }
-    if let Some(why) = lookbehind_doubt(content, extended) {
+    if let Some(why) = lookbehind_doubt(content, extended || inline_extended(content)) {
         return Some(why);
     }
     const RANGE_END: &str = "a regexp with a character type as a range end";
@@ -1167,6 +1167,19 @@ fn lookbehind_doubt(content: &[u8], extended: bool) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Whether an inline option group turns extended mode on somewhere
+/// (`(?x)`, `(?mx:...)`, `(?x-i)`); an `x` after a `-` turns it off, but
+/// counting that too only costs a bridge trip.
+fn inline_extended(content: &[u8]) -> bool {
+    content.windows(2).enumerate().any(|(k, w)| {
+        w == b"(?"
+            && content[k + 2..]
+                .iter()
+                .take_while(|b| matches!(b, b'a'..=b'z' | b'-'))
+                .any(|&b| b == b'x')
+    })
 }
 
 /// The index after the `]` closing the class that opens at `content[i]`,
@@ -2353,6 +2366,8 @@ mod syntax_check_tests {
             "/(?<=é)/".as_bytes(),
             "/(?<=[é])/".as_bytes(),
             b"/(?<=a # c\n)/x",
+            b"/(?x)(?<=#)\na*)b/",
+            b"/(?mx:(?<=#)\na*))b/",
         ] {
             assert!(!ok(src), "{}", String::from_utf8_lossy(src));
         }
