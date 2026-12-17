@@ -977,7 +977,7 @@ fn regexp_doubt(content: &[u8], extended: bool, other_encoding: bool) -> Option<
     if other_encoding {
         return Some("a regexp with the n, e or s flag");
     }
-    if let Some(why) = lookbehind_doubt(content, extended || inline_extended(content)) {
+    if let Some(why) = lookbehind_doubt(content, extended, inline_extended(content)) {
         return Some(why);
     }
     const RANGE_END: &str = "a regexp with a character type as a range end";
@@ -1126,10 +1126,12 @@ fn known_property_end(content: &[u8], i: usize) -> Option<usize> {
 /// constructs than Oniguruma allows (`(?<=a*)` and `(?<=\z)` are errors in
 /// Ruby). A look-behind made only of plain characters, character classes,
 /// character types and anchors other than `\z`/`\Z`, without groups or
-/// quantifiers, is one Onigmo takes; any other is a doubt, as is any
-/// look-behind in an extended regexp (comments could hide its end). The
-/// search for `(?<=` ignores escapes: a doubt only costs a bridge trip.
-fn lookbehind_doubt(content: &[u8], extended: bool) -> Option<&'static str> {
+/// quantifiers, is one Onigmo takes; any other is a doubt. In a regexp
+/// with the `x` flag, whitespace and `#` comments are skipped; one with an
+/// option group naming `x` (`(?x)`, `(?-x:...)`) makes every look-behind a
+/// doubt, since which parts are extended isn't tracked. The search for
+/// `(?<=` ignores escapes: a doubt only costs a bridge trip.
+fn lookbehind_doubt(content: &[u8], extended: bool, inline_x: bool) -> Option<&'static str> {
     const DOUBT: &str = "a regexp with a look-behind Ruby may reject";
     let starts = content
         .windows(4)
@@ -1137,12 +1139,22 @@ fn lookbehind_doubt(content: &[u8], extended: bool) -> Option<&'static str> {
         .filter(|(_, w)| w[..3] == *b"(?<" && matches!(w[3], b'=' | b'!'))
         .map(|(k, _)| k);
     for k in starts {
-        if extended {
+        if inline_x {
             return Some(DOUBT);
         }
         let mut j = k + 4;
         loop {
             match content.get(j) {
+                // Extended mode (the `x` flag, no option group naming `x`):
+                // whitespace and `#` comments outside a class are not part
+                // of the pattern.
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') if extended => j += 1,
+                Some(b'#') if extended => {
+                    j += content[j..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(content.len() - j);
+                }
                 None | Some(b'(' | b'*' | b'+' | b'?' | b'{') => return Some(DOUBT),
                 Some(b')') => break,
                 Some(b'\\') => match content.get(j + 1) {
@@ -2349,6 +2361,10 @@ mod syntax_check_tests {
             br"/(?<![^\p{Space}\p{P}\p{S}])@(\w[\w.-]{0,58}[^\W_]|\w)/",
             br"/(?<=^)a/",
             br"/(?<=\A)a/",
+            b"/(?<=a # c\n)/x",
+            b"/\n  (?<!\\[)      # not inside a link\n  (\\d+)\n  (?=\\s(?<!\\[)11\\.\\d+\\s+[A-Z\\[]|\\z)\n/x",
+            br"/(?:\boops!\s*)?\bpage\s+not\s+found\b|(?<![\w.\/(-])(?:404(?:\s+error)?|error\s+404)(?![\w.\/)-])/i",
+            br"/(?:\A|[_-]|(?<=[a-z]))(?i:i?tin|ein)(?=[A-Z_-]|\z)/",
         ] {
             assert!(ok(src), "{}", String::from_utf8_lossy(src));
         }
@@ -2365,7 +2381,8 @@ mod syntax_check_tests {
             br"/(?<=\p{In Variation Selectors})/",
             "/(?<=é)/".as_bytes(),
             "/(?<=[é])/".as_bytes(),
-            b"/(?<=a # c\n)/x",
+            b"/(?<=a # )\n b*)/x",
+            b"/(?-x:(?<=#)a)/x",
             b"/(?x)(?<=#)\na*)b/",
             b"/(?mx:(?<=#)\na*))b/",
         ] {
