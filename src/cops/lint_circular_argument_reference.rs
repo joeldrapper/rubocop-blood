@@ -18,10 +18,11 @@
 //!   `Lint/Syntax` reports it (the runner sends such files to the bridge).
 //!   Targets before 2.7 and from 3.4 parse it and reach this cop.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, OptionalKeywordParameterNode, OptionalParameterNode, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/CircularArgumentReference";
 
@@ -52,7 +53,18 @@ impl super::NativeCop for CircularArgumentReference {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::OptionalParameterNode,
+            Kind::OptionalKeywordParameterNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(p) = node.as_optional_parameter_node() {
+                w.check(p.name().as_slice(), p.value());
+            } else if let Some(p) = node.as_optional_keyword_parameter_node() {
+                w.check(p.name().as_slice(), p.value());
+            }
+        }
         w.offenses
     }
 }
@@ -89,17 +101,5 @@ impl Walker {
             loc.end() as usize,
             None,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_optional_parameter_node(&mut self, node: &OptionalParameterNode<'pr>) {
-        self.check(node.name().as_slice(), node.value());
-        ruby_prism::visit_optional_parameter_node(self, node);
-    }
-
-    fn visit_optional_keyword_parameter_node(&mut self, node: &OptionalKeywordParameterNode<'pr>) {
-        self.check(node.name().as_slice(), node.value());
-        ruby_prism::visit_optional_keyword_parameter_node(self, node);
     }
 }
