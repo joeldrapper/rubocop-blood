@@ -24,7 +24,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseNode, Visit};
+use ruby_prism::CaseNode;
 
 pub const COP_NAME: &str = "Lint/EmptyWhen";
 
@@ -73,7 +73,9 @@ impl super::ConfiguredCop for Cfg {
             comment_lines,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(super::nodes::Kind::CaseNode) {
+            w.check(&n.as_case_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -155,12 +157,5 @@ impl Walker<'_, '_> {
             let inner = a <= b && s <= a && b < e;
             outer || inner
         })
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_case_node(self, node);
     }
 }

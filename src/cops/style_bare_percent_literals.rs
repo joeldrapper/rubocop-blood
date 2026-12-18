@@ -10,7 +10,7 @@
 //! `<<`, `?a` with `?`, quotes with a quote, so only `%`-openings matter.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{InterpolatedStringNode, Location, Node, StringNode, Visit};
+use ruby_prism::{InterpolatedStringNode, Location, StringNode};
 
 pub const COP_NAME: &str = "Style/BarePercentLiterals";
 
@@ -61,17 +61,27 @@ impl super::NativeCop for BarePercentLiterals {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self.style)
+        check(&file.source.raw, file.nodes(), self.style)
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, style: Style) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &super::nodes::NodeIndex<'_>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         src,
         style,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::StringNode,
+        super::nodes::Kind::InterpolatedStringNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(n) = n.as_string_node() {
+            v.visit_string_node(&n);
+        } else if let Some(n) = n.as_interpolated_string_node() {
+            v.visit_interpolated_string_node(&n);
+        }
+    }
     v.offenses
 }
 
@@ -121,14 +131,13 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+impl Checker<'_> {
+    fn visit_string_node(&mut self, node: &StringNode<'_>) {
         self.on_opening(node.opening_loc());
     }
 
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'_>) {
         self.on_opening(node.opening_loc());
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 }
 
@@ -139,16 +148,20 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), style)
-            .into_iter()
-            .map(|o| {
-                (
-                    src[o.begin..o.end].to_string(),
-                    o.message,
-                    String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            src.as_bytes(),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            style,
+        )
+        .into_iter()
+        .map(|o| {
+            (
+                src[o.begin..o.end].to_string(),
+                o.message,
+                String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn found(src: &str, style: Style) -> Vec<String> {

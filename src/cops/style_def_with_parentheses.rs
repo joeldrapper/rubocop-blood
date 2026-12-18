@@ -18,7 +18,7 @@
 //!   `\r\n` into `\n`, so a `\\\r\n` in the raw source counts as `\\\n`.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{DefNode, Visit};
+use ruby_prism::DefNode;
 
 pub const COP_NAME: &str = "Style/DefWithParentheses";
 
@@ -56,16 +56,18 @@ impl super::NativeCop for DefWithParentheses {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(&file.source.raw, file.nodes())
     }
 }
 
-pub fn check(src: &[u8], root: &ruby_prism::Node<'_>) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, n) in nodes.of(super::nodes::Kind::DefNode) {
+        v.on_def(&n.as_def_node().unwrap());
+    }
     v.offenses
 }
 
@@ -137,13 +139,6 @@ fn spaces_before_assignment(s: &[u8]) -> bool {
     true
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,10 +146,13 @@ mod tests {
     fn run(src: &str) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node())
-            .into_iter()
-            .map(|o| src[o.begin..o.end].to_string())
-            .collect()
+        check(
+            src.as_bytes(),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+        )
+        .into_iter()
+        .map(|o| src[o.begin..o.end].to_string())
+        .collect()
     }
 
     #[test]

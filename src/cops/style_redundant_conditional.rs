@@ -26,7 +26,7 @@
 
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/RedundantConditional";
 
@@ -92,7 +92,15 @@ impl super::ConfiguredCop for Configured {
             width: self.width,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[super::nodes::Kind::IfNode, super::nodes::Kind::UnlessNode]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_if_node() {
+                v.visit_if_node(&n);
+            } else if let Some(n) = n.as_unless_node() {
+                v.visit_unless_node(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -254,14 +262,12 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Checker<'_, '_> {
+    fn visit_if_node(&mut self, node: &IfNode<'_>) {
         self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn visit_unless_node(&mut self, node: &UnlessNode<'_>) {
         self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
     }
 }

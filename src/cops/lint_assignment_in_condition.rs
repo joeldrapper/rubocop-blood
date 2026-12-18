@@ -88,7 +88,33 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::IfNode,
+            super::nodes::Kind::UnlessNode,
+            super::nodes::Kind::WhileNode,
+            super::nodes::Kind::UntilNode,
+        ]) {
+            let n = nodes.node(id);
+            // A guard is Parser's `if_guard`/`unless_guard`, not an `if`:
+            // an `IfNode`/`UnlessNode` whose parent is an `InNode` is its
+            // pattern (the other child is a `StatementsNode`).
+            if nodes
+                .parent_node(id)
+                .is_some_and(|p| p.as_in_node().is_some())
+            {
+                continue;
+            }
+            if let Some(n) = n.as_if_node() {
+                finder.visit_if_node(&n);
+            } else if let Some(n) = n.as_unless_node() {
+                finder.visit_unless_node(&n);
+            } else if let Some(n) = n.as_while_node() {
+                finder.visit_while_node(&n);
+            } else if let Some(n) = n.as_until_node() {
+                finder.visit_until_node(&n);
+            }
+        }
         finder.offenses
     }
 }
@@ -138,43 +164,24 @@ impl Finder {
     }
 }
 
-impl<'pr> Visit<'pr> for Finder {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+impl Finder {
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'_>) {
         self.check(&node.predicate());
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         self.check(&node.predicate());
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'_>) {
         if !node.is_begin_modifier() {
             self.check(&node.predicate());
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'_>) {
         if !node.is_begin_modifier() {
             self.check(&node.predicate());
-        }
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        // A guard is Parser's `if_guard`/`unless_guard`, not an `if`.
-        let pattern = node.pattern();
-        if let Some(n) = pattern.as_if_node() {
-            ruby_prism::visit_if_node(self, &n);
-        } else if let Some(n) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &n);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
         }
     }
 }

@@ -17,7 +17,7 @@
 use super::util::parser_sexp;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 use std::os::unix::ffi::OsStrExt;
 
 pub const COP_NAME: &str = "Style/RedundantFileExtensionInRequire";
@@ -60,7 +60,9 @@ impl super::ConfiguredCop for Configured {
             path: file.path.as_os_str().as_bytes(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.check(&call);
+        }
         v.offenses
     }
 }
@@ -134,12 +136,5 @@ impl Checker<'_> {
             corrector: Some(c),
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

@@ -17,7 +17,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/BigDecimalNew";
 
@@ -54,7 +54,24 @@ pub struct Cfg;
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_call_node() {
+                w.visit_call_node(&n);
+            } else if let Some(n) = n.as_call_operator_write_node() {
+                w.visit_call_operator_write_node(&n);
+            } else if let Some(n) = n.as_call_or_write_node() {
+                w.visit_call_or_write_node(&n);
+            } else if let Some(n) = n.as_call_and_write_node() {
+                w.visit_call_and_write_node(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -119,8 +136,8 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
@@ -128,10 +145,9 @@ impl<'pr> Visit<'pr> for Walker {
             node.name().as_slice(),
             node.is_safe_navigation(),
         );
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
@@ -139,10 +155,9 @@ impl<'pr> Visit<'pr> for Walker {
             node.read_name().as_slice(),
             node.is_safe_navigation(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
@@ -150,10 +165,9 @@ impl<'pr> Visit<'pr> for Walker {
             node.read_name().as_slice(),
             node.is_safe_navigation(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
@@ -161,6 +175,5 @@ impl<'pr> Visit<'pr> for Walker {
             node.read_name().as_slice(),
             node.is_safe_navigation(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }

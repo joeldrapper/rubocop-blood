@@ -38,7 +38,7 @@ use super::util::{
 };
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, ClassNode, ModuleNode, Node, Visit};
+use ruby_prism::{CallNode, ClassNode, ModuleNode, Node};
 
 pub const COP_NAME: &str = "Style/MixinGrouping";
 
@@ -108,7 +108,18 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::ClassNode,
+            super::nodes::Kind::ModuleNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_class_node() {
+                c.visit_class_node(&n);
+            } else if let Some(n) = n.as_module_node() {
+                c.visit_module_node(&n);
+            }
+        }
         c.offenses
     }
 }
@@ -120,17 +131,15 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
+impl Checker<'_> {
+    fn visit_class_node(&mut self, node: &ClassNode<'_>) {
         let children = begin_children(node.superclass(), node.body());
         self.on_class(children);
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
+    fn visit_module_node(&mut self, node: &ModuleNode<'_>) {
         let children = begin_children(None, node.body());
         self.on_class(children);
-        ruby_prism::visit_module_node(self, node);
     }
 }
 

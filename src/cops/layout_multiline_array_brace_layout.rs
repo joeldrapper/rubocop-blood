@@ -23,7 +23,7 @@ use super::mixins::multiline_literal_brace_layout::{
 use crate::offense::Offense;
 use ruby_prism::{
     ArrayNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node, Visit,
+    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node,
 };
 use std::collections::HashMap;
 
@@ -82,7 +82,52 @@ impl super::ConfiguredCop for Settings {
             subtree_end: vec![],
             relations: HashMap::new(),
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::ArrayNode,
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+            super::nodes::Kind::CallTargetNode,
+            super::nodes::Kind::IndexOperatorWriteNode,
+            super::nodes::Kind::IndexOrWriteNode,
+            super::nodes::Kind::IndexAndWriteNode,
+            super::nodes::Kind::IndexTargetNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_array_node() {
+                c.visit_array_node(&n);
+            } else if let Some(n) = n.as_call_node() {
+                c.visit_call_node(&n);
+            } else if let Some(n) = n.as_call_operator_write_node() {
+                c.visit_call_operator_write_node(&n);
+            } else if let Some(n) = n.as_call_or_write_node() {
+                c.visit_call_or_write_node(&n);
+            } else if let Some(n) = n.as_call_and_write_node() {
+                c.visit_call_and_write_node(&n);
+            } else if let Some(n) = n.as_call_target_node() {
+                c.visit_call_target_node(&n);
+            } else if let Some(n) = n.as_index_operator_write_node() {
+                c.visit_index_operator_write_node(&n);
+            } else if let Some(n) = n.as_index_or_write_node() {
+                c.visit_index_or_write_node(&n);
+            } else if let Some(n) = n.as_index_and_write_node() {
+                c.visit_index_and_write_node(&n);
+            } else if let Some(n) = n.as_index_target_node() {
+                c.visit_index_target_node(&n);
+            }
+        }
+        // For each array, the index after its last nested array (the
+        // arrays are the `ArrayNode`s in preorder).
+        let array_ids = nodes.ids_of(super::nodes::Kind::ArrayNode);
+        c.subtree_end = array_ids
+            .iter()
+            .map(|&id| {
+                let end = nodes.subtree(id).end;
+                array_ids.partition_point(|&a| a < end)
+            })
+            .collect();
         let layout = BraceLayout::new(
             file,
             COP_NAME,
@@ -140,7 +185,7 @@ impl Collector<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'pr> {
+impl<'pr> Collector<'pr> {
     fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
         let loc = node.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
@@ -158,7 +203,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
             })
             .collect();
         let loc_range = |l: ruby_prism::Location<'_>| (l.start() as usize, l.end() as usize);
-        let i = self.arrays.len();
         self.arrays.push(Literal {
             begin,
             end,
@@ -170,66 +214,54 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
             argument: rel.argument,
             heredoc_argument_method_chain: None,
         });
-        self.subtree_end.push(i + 1);
-        ruby_prism::visit_array_node(self, node);
-        self.subtree_end[i] = self.arrays.len();
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         self.receiver(node.receiver());
         if !node.is_safe_navigation() {
             self.arguments(node.arguments());
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'_>) {
         self.receiver(node.receiver());
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'_>) {
         self.receiver(node.receiver());
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'_>) {
         self.receiver(node.receiver());
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
+    fn visit_call_target_node(&mut self, node: &CallTargetNode<'_>) {
         self.receiver(Some(node.receiver()));
-        ruby_prism::visit_call_target_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'_>) {
         self.receiver(node.receiver());
         if !node.is_safe_navigation() {
             self.arguments(node.arguments());
         }
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'_>) {
         self.receiver(node.receiver());
         if !node.is_safe_navigation() {
             self.arguments(node.arguments());
         }
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'_>) {
         self.receiver(node.receiver());
         if !node.is_safe_navigation() {
             self.arguments(node.arguments());
         }
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
+    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'_>) {
         self.receiver(Some(node.receiver()));
         self.arguments(node.arguments());
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
