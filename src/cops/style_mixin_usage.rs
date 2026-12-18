@@ -35,7 +35,7 @@
 //!   No correction.
 
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/MixinUsage";
 
@@ -69,29 +69,24 @@ impl super::NativeCop for MixinUsage {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        let nodes = file.nodes();
+        let mut offenses = vec![];
+        for (id, node) in nodes.calls() {
+            // In top-level scope: every Prism ancestor passes the scope
+            // through. The nodes ruby-prism's visitor reaches through a typed
+            // field (`StatementsNode`, `ElseNode`, `ArgumentsNode`, ...) are
+            // either listed or always under a node that is not; a
+            // `ParametersNode` is never in scope.
+            let name = node.name();
+            if !matches!(name.as_slice(), b"include" | b"extend" | b"prepend") {
+                continue;
+            }
+            if nodes.ancestors(id).all(|a| passes_scope(nodes.node(a))) {
+                on_send(&node, &mut offenses);
+            }
+        }
+        offenses
     }
-}
-
-/// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
-    let mut v = Checker {
-        scope: true,
-        here: true,
-        saved: vec![],
-        offenses: vec![],
-    };
-    v.visit(root);
-    v.offenses
-}
-
-struct Checker {
-    /// Whether a node visited now is in top-level scope.
-    scope: bool,
-    /// Whether the node just entered is in top-level scope.
-    here: bool,
-    saved: Vec<bool>,
-    offenses: Vec<Offense>,
 }
 
 /// Whether `node`'s children are in top-level scope when it is: the Parser
@@ -127,68 +122,30 @@ fn parser_const(node: &Node<'_>) -> bool {
     name.first().is_some_and(u8::is_ascii)
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.saved.push(self.scope);
-        self.here = self.scope;
-        if !passes_scope(&node) {
-            self.scope = false;
-        }
+fn on_send(node: &CallNode<'_>, offenses: &mut Vec<Offense>) {
+    if node.receiver().is_some() || node.block().is_some() {
+        return;
     }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.scope = self.saved.pop().unwrap_or(false);
+    let statement = match node.name().as_slice() {
+        b"include" => "include",
+        b"extend" => "extend",
+        b"prepend" => "prepend",
+        _ => return,
+    };
+    let Some(args) = node.arguments() else {
+        return;
+    };
+    let args = args.arguments();
+    if args.is_empty() || !args.iter().all(|a| parser_const(&a)) {
+        return;
     }
-
-    fn visit_leaf_node_enter(&mut self, _node: Node<'pr>) {
-        self.here = self.scope;
-    }
-
-    // Visited directly by `visit_def_node` (no enter hook): parameter
-    // defaults are under `optarg`/`kwoptarg`, never in scope.
-    fn visit_parameters_node(&mut self, node: &ruby_prism::ParametersNode<'pr>) {
-        let saved = self.scope;
-        self.scope = false;
-        ruby_prism::visit_parameters_node(self, node);
-        self.scope = saved;
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if self.here {
-            self.on_send(node);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
-impl Checker {
-    fn on_send(&mut self, node: &CallNode<'_>) {
-        if node.receiver().is_some() || node.block().is_some() {
-            return;
-        }
-        let statement = match node.name().as_slice() {
-            b"include" => "include",
-            b"extend" => "extend",
-            b"prepend" => "prepend",
-            _ => return,
-        };
-        let Some(args) = node.arguments() else {
-            return;
-        };
-        let args = args.arguments();
-        if args.is_empty() || !args.iter().all(|a| parser_const(&a)) {
-            return;
-        }
-        let loc = node.location();
-        self.offenses.push(Offense {
-            cop_name: COP_NAME.to_string(),
-            severity: Severity::Convention,
-            message: format!(
-                "`{statement}` is used at the top level. Use inside `class` or `module`."
-            ),
-            begin: loc.start() as usize,
-            end: loc.end() as usize,
-            ..Default::default()
-        });
-    }
+    let loc = node.location();
+    offenses.push(Offense {
+        cop_name: COP_NAME.to_string(),
+        severity: Severity::Convention,
+        message: format!("`{statement}` is used at the top level. Use inside `class` or `module`."),
+        begin: loc.start() as usize,
+        end: loc.end() as usize,
+        ..Default::default()
+    });
 }

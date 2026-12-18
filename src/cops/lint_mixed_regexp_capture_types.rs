@@ -33,10 +33,11 @@
 //! line anchor; only a match at the start of the token is reproduced, not
 //! one at a later line of a `\k<...>`/`\g<...>` name holding a newline.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/MixedRegexpCaptureTypes";
 
@@ -74,7 +75,45 @@ impl super::ConfiguredCop for Cfg {
             source: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::RegularExpressionNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]) {
+            let node = nodes.node(id);
+            match node {
+                Node::RegularExpressionNode { .. } => {
+                    let node = node.as_regular_expression_node().unwrap();
+                    let mut text = Vec::new();
+                    w.buffer(&node.content_loc(), &mut text);
+                    w.check(&node.location(), &text, node.closing_loc().as_slice());
+                }
+                Node::MatchLastLineNode { .. } => {
+                    let node = node.as_match_last_line_node().unwrap();
+                    let mut text = Vec::new();
+                    w.buffer(&node.content_loc(), &mut text);
+                    w.check(&node.location(), &text, node.closing_loc().as_slice());
+                }
+                Node::InterpolatedRegularExpressionNode { .. } => {
+                    let node = node.as_interpolated_regular_expression_node().unwrap();
+                    w.check_parts(
+                        &node.location(),
+                        node.parts().iter(),
+                        node.closing_loc().as_slice(),
+                    );
+                }
+                _ => {
+                    let node = node.as_interpolated_match_last_line_node().unwrap();
+                    w.check_parts(
+                        &node.location(),
+                        node.parts().iter(),
+                        node.closing_loc().as_slice(),
+                    );
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -128,44 +167,6 @@ impl Walker<'_> {
             }
         }
         self.check(loc, &text, closing);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        let mut text = Vec::new();
-        self.buffer(&node.content_loc(), &mut text);
-        self.check(&node.location(), &text, node.closing_loc().as_slice());
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        let mut text = Vec::new();
-        self.buffer(&node.content_loc(), &mut text);
-        self.check(&node.location(), &text, node.closing_loc().as_slice());
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.check_parts(
-            &node.location(),
-            node.parts().iter(),
-            node.closing_loc().as_slice(),
-        );
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.check_parts(
-            &node.location(),
-            node.parts().iter(),
-            node.closing_loc().as_slice(),
-        );
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 }
 

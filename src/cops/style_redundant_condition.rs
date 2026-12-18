@@ -30,6 +30,7 @@
 //!   is empty but whose `else` repeats the condition (`nil.parent`).
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::{Id, Kind};
 use super::style_redundant_self_assignment::parser_eq::{self, PNode, Val};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
@@ -99,7 +100,31 @@ impl super::ConfiguredCop for Configured {
             offending: 0,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // Subtree ends of the `if`s around the one being checked that
+        // passed `redundant_condition_offense?`.
+        let mut open: Vec<Id> = vec![];
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            while open.last().is_some_and(|&end| end <= id) {
+                open.pop();
+            }
+            v.offending = open.len();
+            // The old walk's stack: the ancestors it entered through
+            // `Visit::visit`, outermost first, then the node itself.
+            v.stack.clear();
+            v.stack.extend(
+                nodes
+                    .ancestors(id)
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            v.stack.reverse();
+            let node = nodes.node(id);
+            v.stack.push(node);
+            if v.on_if(node) {
+                open.push(nodes.subtree(id).end);
+            }
+        }
         let mut offenses = v.offenses;
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -424,8 +449,9 @@ struct Checker<'a, 'f, 'pr> {
     path: &'a [u8],
     /// 1-based lines of the comments, sorted.
     comment_lines: Vec<usize>,
-    /// The Prism ancestors of the node being visited, itself included.
-    stack: Vec<Node<'pr>>,
+    /// The Prism ancestors of the node being visited, itself included
+    /// (typed-field nodes such as `ArgumentsNode` left out).
+    stack: Vec<&'a Node<'pr>>,
     /// How many `if` ancestors pass `redundant_condition_offense?`.
     offending: usize,
     offenses: Vec<Offense>,
@@ -1310,36 +1336,4 @@ fn without_argument_parentheses_method(call: &CallNode<'_>, v: &Val) -> bool {
         && !parenthesized(call)
         && !OPERATOR_METHODS.contains(&name)
         && !(name.ends_with(b"=") && !COMPARISON_OPERATORS.contains(&name))
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        let offending = self.on_if(&node.as_node()) as usize;
-        self.offending += offending;
-        ruby_prism::visit_if_node(self, node);
-        self.offending -= offending;
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        let offending = self.on_if(&node.as_node()) as usize;
-        self.offending += offending;
-        ruby_prism::visit_unless_node(self, node);
-        self.offending -= offending;
-    }
 }
