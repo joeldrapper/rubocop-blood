@@ -23,10 +23,11 @@
 //!   `a = *b`) and the exception list of a `rescue` clause (Parser's
 //!   `resbody` wraps it in an `array`); percent = opening starts with `%`.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ArrayNode, EmbeddedStatementsNode, Node, RescueNode, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/EmptyInterpolation";
 
@@ -67,21 +68,60 @@ impl super::NativeCop for EmptyInterpolation {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            prism: self.prism,
-            arrays: vec![],
-            offenses: vec![],
-        };
-        w.visit(&file.parse.node());
-        w.offenses
+        let nodes = file.nodes();
+        let mut offenses = vec![];
+        for (id, n) in nodes.of(Kind::EmbeddedStatementsNode) {
+            let node = n.as_embedded_statements_node().unwrap();
+            let in_percent = in_percent_array(nodes, id);
+            let empty = node
+                .statements()
+                .is_none_or(|s| s.body().iter().all(|n| ignorable(&n, self.prism)));
+            if !in_percent && empty {
+                let loc = node.location();
+                let (begin, end) = (loc.start() as usize, loc.end() as usize);
+                let edit = Edit {
+                    begin,
+                    end,
+                    replacement: vec![],
+                    replacement_json: None,
+                };
+                offenses.push(offense(
+                    COP_NAME,
+                    Severity::Warning,
+                    MSG.to_string(),
+                    begin,
+                    end,
+                    Some(vec![edit]),
+                ));
+            }
+        }
+        offenses
     }
 }
 
-struct Walker {
-    prism: bool,
-    /// Whether each enclosing Parser `array` is a percent literal.
-    arrays: Vec<bool>,
-    offenses: Vec<Offense>,
+/// Whether the nearest enclosing Parser `array` (an ArrayNode, or the
+/// exception list of a `rescue` clause) is a percent literal.
+fn in_percent_array(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        if let Some(arr) = n.as_array_node() {
+            return arr
+                .opening_loc()
+                .is_some_and(|o| o.as_slice().starts_with(b"%"));
+        }
+        if let Some(r) = n.as_rescue_node() {
+            let c = nodes.node(child).location();
+            if r.exceptions().iter().any(|e| {
+                let l = e.location();
+                l.start() == c.start() && l.end() == c.end()
+            }) {
+                return false;
+            }
+        }
+        child = a;
+    }
+    false
 }
 
 /// Parser's `nil_type? || (basic_literal? && str_content&.empty?)`.
@@ -95,58 +135,4 @@ fn ignorable(node: &Node<'_>, prism: bool) -> bool {
                 .is_some_and(|o| matches!(o.as_slice(), b"'" | b"\""))
             && !(prism && s.content_loc().as_slice().contains(&b'\n'))
     })
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        let percent = node
-            .opening_loc()
-            .is_some_and(|o| o.as_slice().starts_with(b"%"));
-        self.arrays.push(percent);
-        ruby_prism::visit_array_node(self, node);
-        self.arrays.pop();
-    }
-
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        self.arrays.push(false);
-        for e in &node.exceptions() {
-            self.visit(&e);
-        }
-        self.arrays.pop();
-        if let Some(r) = node.reference() {
-            self.visit(&r);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-        if let Some(s) = node.subsequent() {
-            self.visit_rescue_node(&s);
-        }
-    }
-
-    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
-        let in_percent = self.arrays.last().copied().unwrap_or(false);
-        let empty = node
-            .statements()
-            .is_none_or(|s| s.body().iter().all(|n| ignorable(&n, self.prism)));
-        if !in_percent && empty {
-            let loc = node.location();
-            let (begin, end) = (loc.start() as usize, loc.end() as usize);
-            let edit = Edit {
-                begin,
-                end,
-                replacement: vec![],
-                replacement_json: None,
-            };
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                MSG.to_string(),
-                begin,
-                end,
-                Some(vec![edit]),
-            ));
-        }
-        ruby_prism::visit_embedded_statements_node(self, node);
-    }
 }

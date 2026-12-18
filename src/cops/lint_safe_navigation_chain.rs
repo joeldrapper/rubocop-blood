@@ -27,12 +27,13 @@
 //!   shapes (calls, variables, constants, literals, parentheses) and falls
 //!   back to the source text for anything else.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::{literal_block, nil_methods, offense, operator_method, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/SafeNavigationChain";
@@ -72,15 +73,50 @@ impl super::NativeCop for SafeNavigationChain {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             src: &file.source.raw,
             source: file.source,
             cfg: self,
+            nodes,
+            cur: 0,
             stack: vec![],
             offenses: vec![],
             seen: HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            w.cur = id;
+            let n = nodes.node(id);
+            if let Some(n) = n.as_call_node() {
+                w.on_call_node(&n);
+            } else if let Some(n) = n.as_call_operator_write_node() {
+                w.on_call_operator_write_node(&n);
+            } else if let Some(n) = n.as_call_or_write_node() {
+                w.on_call_or_write_node(&n);
+            } else if let Some(n) = n.as_call_and_write_node() {
+                w.on_call_and_write_node(&n);
+            } else if let Some(n) = n.as_call_target_node() {
+                w.on_call_target_node(&n);
+            } else if let Some(n) = n.as_index_operator_write_node() {
+                w.on_index_operator_write_node(&n);
+            } else if let Some(n) = n.as_index_or_write_node() {
+                w.on_index_or_write_node(&n);
+            } else if let Some(n) = n.as_index_and_write_node() {
+                w.on_index_and_write_node(&n);
+            } else if let Some(n) = n.as_index_target_node() {
+                w.on_index_target_node(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -176,7 +212,14 @@ struct Walker<'a, 'pr> {
     src: &'a [u8],
     source: &'a SourceFile,
     cfg: &'a Cfg,
-    stack: Vec<Node<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
+    /// The node being checked.
+    cur: Id,
+    /// The old walk's ancestor stack at `cur`: the nodes
+    /// `visit_branch_node_enter` saw, outermost first (`cur` on top when
+    /// the visitor entered it, not when reached through a typed field).
+    /// Built by `check` once the receiver is a safe navigation.
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
 }
@@ -645,6 +688,15 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         if !Self::safe_nav(&s.receiver) {
             return;
         }
+        let nodes = self.nodes;
+        self.stack.clear();
+        self.stack.extend(
+            std::iter::once(self.cur)
+                .chain(nodes.ancestors(self.cur))
+                .filter(|&a| nodes.entered(a))
+                .map(|a| nodes.node(a)),
+        );
+        self.stack.reverse();
         let idx = self.stack.len() - 1;
         let parent = if s.plain {
             self.parent_of(idx)
@@ -792,16 +844,8 @@ fn arg_spans(
     v
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl<'pr> Walker<'_, 'pr> {
+    fn on_call_node(&mut self, node: &CallNode<'pr>) {
         if let (false, Some(receiver)) = (node.is_safe_navigation(), node.receiver()) {
             let blockarg = node
                 .block()
@@ -815,10 +859,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                 plain: literal_block(node).is_none(),
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn on_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
         self.op_call(
             node.is_safe_navigation(),
             node.receiver(),
@@ -827,10 +870,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.message_loc(),
             &node.location(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn on_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
         self.op_call(
             node.is_safe_navigation(),
             node.receiver(),
@@ -839,10 +881,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.message_loc(),
             &node.location(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn on_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
         self.op_call(
             node.is_safe_navigation(),
             node.receiver(),
@@ -851,10 +892,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.message_loc(),
             &node.location(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+    fn on_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
         self.op_call(
             node.is_safe_navigation(),
             Some(node.receiver()),
@@ -863,10 +903,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             Some(node.message_loc()),
             &node.location(),
         );
-        ruby_prism::visit_call_target_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+    fn on_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
         self.op_index(
             node.is_safe_navigation(),
             node.receiver(),
@@ -875,10 +914,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.block().map(|b| b.as_node()),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn on_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
         self.op_index(
             node.is_safe_navigation(),
             node.receiver(),
@@ -887,10 +925,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.block().map(|b| b.as_node()),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+    fn on_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
         self.op_index(
             node.is_safe_navigation(),
             node.receiver(),
@@ -899,10 +936,9 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.block().map(|b| b.as_node()),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+    fn on_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
         self.op_index(
             node.is_safe_navigation(),
             Some(node.receiver()),
@@ -911,7 +947,6 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
             node.block().map(|b| b.as_node()),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 

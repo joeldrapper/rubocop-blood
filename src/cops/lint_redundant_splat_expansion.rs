@@ -42,10 +42,11 @@
 //! upstream does). Source copied into them goes through `buffer_bytes`
 //! (Parser's buffer: transcoded, CRLF as LF).
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::{BlockKind, block_kind, is_global_const, literal_block, offense, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Node, SplatNode, Visit};
+use ruby_prism::{Node, SplatNode};
 
 pub const COP_NAME: &str = "Lint/RedundantSplatExpansion";
 
@@ -99,15 +100,51 @@ impl super::NativeCop for RedundantSplatExpansion {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             cfg: self,
             src: file.source,
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (id, n) in nodes.of(Kind::SplatNode) {
+            let splat = n.as_splat_node().unwrap();
+            // `on_splat` stops here without reading the stack.
+            if splat.expression().is_none_or(|c| w.expanded(&c).is_none()) {
+                continue;
+            }
+            // The old walk's stack: every node the enter hook saw, plus the
+            // typed children listed in `on_stack`, the splat itself on top.
+            w.stack.clear();
+            w.stack.extend(
+                std::iter::once(id)
+                    .chain(nodes.ancestors(id))
+                    .filter(|&a| on_stack(nodes, a))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            w.on_splat(&splat);
+        }
         w.offenses
     }
+}
+
+/// Whether the old walk had node `id` on its ancestor stack: those
+/// `visit_branch_node_enter` saw, and these typed children, which the
+/// default visitor reaches without it.
+fn on_stack(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    nodes.entered(id)
+        || matches!(
+            nodes.kind(id),
+            Kind::ArgumentsNode
+                | Kind::StatementsNode
+                | Kind::RescueNode
+                | Kind::ElseNode
+                | Kind::EnsureNode
+                | Kind::BlockNode
+                | Kind::BlockArgumentNode
+                | Kind::ParametersNode
+        )
 }
 
 /// Where the Parser `array` holding the splat sits.
@@ -152,7 +189,7 @@ enum Expanded<'pr> {
 struct Walker<'a, 'pr> {
     cfg: &'a Cfg,
     src: &'a crate::source::SourceFile,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
 }
 
@@ -188,7 +225,7 @@ impl<'pr> Walker<'_, 'pr> {
     /// The Prism ancestor `n` levels above the splat (1 = its parent).
     fn up(&self, n: usize) -> Option<&Node<'pr>> {
         // The splat itself is on top of the stack.
-        self.stack.len().checked_sub(n + 1).map(|i| &self.stack[i])
+        self.stack.len().checked_sub(n + 1).map(|i| self.stack[i])
     }
 
     /// Whether the node `n` levels up is the only statement of a rescue
@@ -486,54 +523,5 @@ impl<'pr> Walker<'_, 'pr> {
             end,
             Some(vec![edit]),
         ));
-    }
-}
-
-/// The default visitor reaches typed children (a call's ArgumentsNode, a
-/// body's StatementsNode, a `begin`'s RescueNode, ...) without
-/// `visit_branch_node_enter`; these push them on the ancestor stack, once.
-macro_rules! typed_children {
-    ($($visit:ident, $ty:ident;)*) => {
-        $(
-            fn $visit(&mut self, node: &ruby_prism::$ty<'pr>) {
-                let n = node.as_node();
-                let pushed = !self.stack.last().is_some_and(|top| {
-                    matches!(top, Node::$ty { .. }) && range(top) == range(&n)
-                });
-                if pushed {
-                    self.stack.push(n);
-                }
-                ruby_prism::$visit(self, node);
-                if pushed {
-                    self.stack.pop();
-                }
-            }
-        )*
-    };
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_splat_node(&mut self, node: &SplatNode<'pr>) {
-        self.on_splat(node);
-        ruby_prism::visit_splat_node(self, node);
-    }
-
-    typed_children! {
-        visit_arguments_node, ArgumentsNode;
-        visit_statements_node, StatementsNode;
-        visit_rescue_node, RescueNode;
-        visit_else_node, ElseNode;
-        visit_ensure_node, EnsureNode;
-        visit_block_node, BlockNode;
-        visit_block_argument_node, BlockArgumentNode;
-        visit_parameters_node, ParametersNode;
     }
 }
