@@ -46,7 +46,7 @@ use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::Quote;
-use ruby_prism::{Node, RescueNode, Visit};
+use ruby_prism::{Node, RescueNode};
 
 pub const COP_NAME: &str = "Lint/RescueType";
 
@@ -90,7 +90,9 @@ impl super::ConfiguredCop for Cfg {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::RescueNode) {
+            w.on_resbody(&node.as_rescue_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -187,12 +189,5 @@ impl Walker<'_> {
             )
             .with_message_state(message_state),
         );
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        self.on_resbody(node);
-        ruby_prism::visit_rescue_node(self, node);
     }
 }

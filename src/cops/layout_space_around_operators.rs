@@ -29,10 +29,11 @@
 
 use super::FileContext;
 use super::mixins::preceding_following_alignment::{Alignment, EqualsAlignment, Rng};
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, NodeList, Visit};
+use ruby_prism::{Location, Node, NodeList};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -118,7 +119,10 @@ pub fn check(file: &FileContext<'_>, cfg: &Cfg) -> Vec<Offense> {
         seen: HashSet::new(),
         offenses: vec![],
     };
-    c.visit(&file.parse.node());
+    let nodes = file.nodes();
+    for id in nodes.ids_of_any(KINDS) {
+        c.on_node(nodes, id);
+    }
     c.offenses
 }
 
@@ -499,36 +503,178 @@ const OPERATOR_METHODS: &[&[u8]] = &[
 /// `IRREGULAR_METHODS`.
 const IRREGULAR_METHODS: &[&[u8]] = &[b"[]", b"!", b"[]="];
 
+/// The node kinds the cop has a callback for (see the module docs).
+const KINDS: &[Kind] = &[
+    Kind::SingletonClassNode,
+    Kind::HashNode,
+    Kind::KeywordHashNode,
+    Kind::IfNode,
+    Kind::RescueNode,
+    Kind::CallNode,
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::ClassNode,
+    Kind::DefNode,
+    Kind::AndNode,
+    Kind::OrNode,
+    Kind::MatchRequiredNode,
+    Kind::AlternationPatternNode,
+    Kind::CapturePatternNode,
+];
+
 /// `on_assignment` for a write node: `(operator_loc, value)`.
 macro_rules! assignment {
-    ($($visit:ident, $ty:ident, $default:ident, $kind:ident, $op:ident;)*) => {
+    ($self:ident, $node:ident; $($as:ident, $kind:ident, $op:ident;)*) => {
         $(
-            fn $visit(&mut self, node: &ruby_prism::$ty<'pr>) {
-                self.check_operator(Type::$kind, rng(&node.$op()), right(&node.value()));
-                ruby_prism::$default(self, node);
+            if let Some(n) = $node.$as() {
+                $self.check_operator(Type::$kind, rng(&n.$op()), right(&n.value()));
+                return;
             }
         )*
     };
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        let n = node.as_node();
-        self.check_operator(Type::Sclass, rng(&node.operator_loc()), right(&n));
-        ruby_prism::visit_singleton_class_node(self, node);
+impl Checker<'_, '_> {
+    /// The callback for node `id`, one of [`KINDS`].
+    fn on_node(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_singleton_class_node() {
+            self.check_operator(Type::Sclass, rng(&n.operator_loc()), right(node));
+            return;
+        }
+        if let Some(n) = node.as_hash_node() {
+            self.check_hash(&n.elements());
+            return;
+        }
+        if let Some(n) = node.as_keyword_hash_node() {
+            self.check_hash(&n.elements());
+            return;
+        }
+        if let Some(n) = node.as_if_node() {
+            self.on_if(&n);
+            return;
+        }
+        if let Some(n) = node.as_rescue_node() {
+            if let Some(op) = n.operator_loc()
+                && let Some(r) = n.reference()
+            {
+                self.check_operator(Type::Resbody, rng(&op), right(&r));
+            }
+            return;
+        }
+        if let Some(n) = node.as_call_node() {
+            // The call of a `MatchWriteNode` is `match_with_lvasgn` in
+            // Parser: its `=~` is not a `send`.
+            if nodes.kind(nodes.parent(id).unwrap()) != Kind::MatchWriteNode {
+                self.check_call(&n);
+            }
+            return;
+        }
+        assignment! {
+            self, node;
+        as_local_variable_write_node, Assignment, operator_loc;
+        as_instance_variable_write_node, Assignment, operator_loc;
+        as_class_variable_write_node, Assignment, operator_loc;
+        as_global_variable_write_node, Assignment, operator_loc;
+        as_constant_write_node, Assignment, operator_loc;
+        as_constant_path_write_node, Assignment, operator_loc;
+        as_multi_write_node, Assignment, operator_loc;
+        as_local_variable_or_write_node, Assignment, operator_loc;
+        as_instance_variable_or_write_node, Assignment, operator_loc;
+        as_class_variable_or_write_node, Assignment, operator_loc;
+        as_global_variable_or_write_node, Assignment, operator_loc;
+        as_constant_or_write_node, Assignment, operator_loc;
+        as_constant_path_or_write_node, Assignment, operator_loc;
+        as_call_or_write_node, Assignment, operator_loc;
+        as_index_or_write_node, Assignment, operator_loc;
+        as_local_variable_and_write_node, Assignment, operator_loc;
+        as_instance_variable_and_write_node, Assignment, operator_loc;
+        as_class_variable_and_write_node, Assignment, operator_loc;
+        as_global_variable_and_write_node, Assignment, operator_loc;
+        as_constant_and_write_node, Assignment, operator_loc;
+        as_constant_path_and_write_node, Assignment, operator_loc;
+        as_call_and_write_node, Assignment, operator_loc;
+        as_index_and_write_node, Assignment, operator_loc;
+        as_local_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_instance_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_class_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_global_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_constant_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_constant_path_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_call_operator_write_node, SpecialAsgn, binary_operator_loc;
+        as_index_operator_write_node, SpecialAsgn, binary_operator_loc;
+        }
+        if let Some(n) = node.as_class_node() {
+            if let Some(op) = n.inheritance_operator_loc()
+                && let Some(sup) = n.superclass()
+            {
+                self.check_operator(Type::Class, rng(&op), right(&sup));
+            }
+            return;
+        }
+        if let Some(n) = node.as_def_node() {
+            // `endless?`
+            if n.end_keyword_loc().is_none()
+                && let Some(eq) = n.equal_loc()
+                && let Some(body) = n.body()
+            {
+                self.check_operator(Type::Assignment, rng(&eq), right(&body));
+            }
+            return;
+        }
+        if let Some(n) = node.as_and_node() {
+            self.check_operator(Type::Binary, rng(&n.operator_loc()), right(&n.right()));
+            return;
+        }
+        if let Some(n) = node.as_or_node() {
+            self.check_operator(Type::Binary, rng(&n.operator_loc()), right(&n.right()));
+            return;
+        }
+        if let Some(n) = node.as_match_required_node() {
+            if self.cfg.ruby30 {
+                self.check_operator(Type::MatchPattern, rng(&n.operator_loc()), right(node));
+            }
+            return;
+        }
+        if let Some(n) = node.as_alternation_pattern_node() {
+            self.check_operator(Type::MatchAlt, rng(&n.operator_loc()), right(node));
+            return;
+        }
+        if let Some(n) = node.as_capture_pattern_node() {
+            self.check_operator(Type::MatchAs, rng(&n.operator_loc()), right(node));
+        }
     }
 
-    fn visit_hash_node(&mut self, node: &ruby_prism::HashNode<'pr>) {
-        self.check_hash(&node.elements());
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &ruby_prism::KeywordHashNode<'pr>) {
-        self.check_hash(&node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+    fn on_if<'pr>(&mut self, node: &ruby_prism::IfNode<'pr>) {
         // `ternary?`
         if node.if_keyword_loc().is_none()
             && let Some(question) = node.then_keyword_loc()
@@ -545,124 +691,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 self.check_operator(Type::If, rng(&e.else_keyword_loc()), right(&b));
             }
         }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        if let Some(op) = node.operator_loc()
-            && let Some(r) = node.reference()
-        {
-            self.check_operator(Type::Resbody, rng(&op), right(&r));
-        }
-        ruby_prism::visit_rescue_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // `match_with_lvasgn` in Parser: its `=~` is not a `send`.
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
-    }
-
-    assignment! {
-        visit_local_variable_write_node, LocalVariableWriteNode, visit_local_variable_write_node, Assignment, operator_loc;
-        visit_instance_variable_write_node, InstanceVariableWriteNode, visit_instance_variable_write_node, Assignment, operator_loc;
-        visit_class_variable_write_node, ClassVariableWriteNode, visit_class_variable_write_node, Assignment, operator_loc;
-        visit_global_variable_write_node, GlobalVariableWriteNode, visit_global_variable_write_node, Assignment, operator_loc;
-        visit_constant_write_node, ConstantWriteNode, visit_constant_write_node, Assignment, operator_loc;
-        visit_constant_path_write_node, ConstantPathWriteNode, visit_constant_path_write_node, Assignment, operator_loc;
-        visit_multi_write_node, MultiWriteNode, visit_multi_write_node, Assignment, operator_loc;
-        visit_local_variable_or_write_node, LocalVariableOrWriteNode, visit_local_variable_or_write_node, Assignment, operator_loc;
-        visit_instance_variable_or_write_node, InstanceVariableOrWriteNode, visit_instance_variable_or_write_node, Assignment, operator_loc;
-        visit_class_variable_or_write_node, ClassVariableOrWriteNode, visit_class_variable_or_write_node, Assignment, operator_loc;
-        visit_global_variable_or_write_node, GlobalVariableOrWriteNode, visit_global_variable_or_write_node, Assignment, operator_loc;
-        visit_constant_or_write_node, ConstantOrWriteNode, visit_constant_or_write_node, Assignment, operator_loc;
-        visit_constant_path_or_write_node, ConstantPathOrWriteNode, visit_constant_path_or_write_node, Assignment, operator_loc;
-        visit_call_or_write_node, CallOrWriteNode, visit_call_or_write_node, Assignment, operator_loc;
-        visit_index_or_write_node, IndexOrWriteNode, visit_index_or_write_node, Assignment, operator_loc;
-        visit_local_variable_and_write_node, LocalVariableAndWriteNode, visit_local_variable_and_write_node, Assignment, operator_loc;
-        visit_instance_variable_and_write_node, InstanceVariableAndWriteNode, visit_instance_variable_and_write_node, Assignment, operator_loc;
-        visit_class_variable_and_write_node, ClassVariableAndWriteNode, visit_class_variable_and_write_node, Assignment, operator_loc;
-        visit_global_variable_and_write_node, GlobalVariableAndWriteNode, visit_global_variable_and_write_node, Assignment, operator_loc;
-        visit_constant_and_write_node, ConstantAndWriteNode, visit_constant_and_write_node, Assignment, operator_loc;
-        visit_constant_path_and_write_node, ConstantPathAndWriteNode, visit_constant_path_and_write_node, Assignment, operator_loc;
-        visit_call_and_write_node, CallAndWriteNode, visit_call_and_write_node, Assignment, operator_loc;
-        visit_index_and_write_node, IndexAndWriteNode, visit_index_and_write_node, Assignment, operator_loc;
-        visit_local_variable_operator_write_node, LocalVariableOperatorWriteNode, visit_local_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_instance_variable_operator_write_node, InstanceVariableOperatorWriteNode, visit_instance_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_class_variable_operator_write_node, ClassVariableOperatorWriteNode, visit_class_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_global_variable_operator_write_node, GlobalVariableOperatorWriteNode, visit_global_variable_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_constant_operator_write_node, ConstantOperatorWriteNode, visit_constant_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_constant_path_operator_write_node, ConstantPathOperatorWriteNode, visit_constant_path_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_call_operator_write_node, CallOperatorWriteNode, visit_call_operator_write_node, SpecialAsgn, binary_operator_loc;
-        visit_index_operator_write_node, IndexOperatorWriteNode, visit_index_operator_write_node, SpecialAsgn, binary_operator_loc;
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        if let Some(op) = node.inheritance_operator_loc()
-            && let Some(sup) = node.superclass()
-        {
-            self.check_operator(Type::Class, rng(&op), right(&sup));
-        }
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        // `endless?`
-        if node.end_keyword_loc().is_none()
-            && let Some(eq) = node.equal_loc()
-            && let Some(body) = node.body()
-        {
-            self.check_operator(Type::Assignment, rng(&eq), right(&body));
-        }
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
-        self.check_operator(
-            Type::Binary,
-            rng(&node.operator_loc()),
-            right(&node.right()),
-        );
-        ruby_prism::visit_and_node(self, node);
-    }
-
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
-        self.check_operator(
-            Type::Binary,
-            rng(&node.operator_loc()),
-            right(&node.right()),
-        );
-        ruby_prism::visit_or_node(self, node);
-    }
-
-    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
-        if self.cfg.ruby30 {
-            let n = node.as_node();
-            self.check_operator(Type::MatchPattern, rng(&node.operator_loc()), right(&n));
-        }
-        ruby_prism::visit_match_required_node(self, node);
-    }
-
-    fn visit_alternation_pattern_node(&mut self, node: &ruby_prism::AlternationPatternNode<'pr>) {
-        let n = node.as_node();
-        self.check_operator(Type::MatchAlt, rng(&node.operator_loc()), right(&n));
-        ruby_prism::visit_alternation_pattern_node(self, node);
-    }
-
-    fn visit_capture_pattern_node(&mut self, node: &ruby_prism::CapturePatternNode<'pr>) {
-        let n = node.as_node();
-        self.check_operator(Type::MatchAs, rng(&node.operator_loc()), right(&n));
-        ruby_prism::visit_capture_pattern_node(self, node);
     }
 }
 

@@ -12,7 +12,7 @@
 
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Location, Node, Visit};
+use ruby_prism::{DefNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/EmptyMethod";
 
@@ -90,13 +90,14 @@ impl super::NativeCop for EmptyMethod {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, file.parse, self)
+        check(file.source, file.parse, file.nodes(), self)
     }
 }
 
 fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     cfg: &Configured,
 ) -> Vec<Offense> {
     if cfg.disallowed {
@@ -114,7 +115,9 @@ fn check(
         comment_lines,
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for (_, node) in nodes.of(super::nodes::Kind::DefNode) {
+        v.on_def(&node.as_def_node().unwrap());
+    }
     v.offenses
 }
 
@@ -277,13 +280,6 @@ fn parameters(node: &DefNode<'_>) -> Vec<(usize, usize)> {
     spans
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +294,9 @@ mod tests {
             disallowed: false,
             max_line_length: max,
         };
-        check(&source, &parse, &cfg)
+        let root = parse.node();
+        let nodes = crate::cops::nodes::NodeIndex::build(&root);
+        check(&source, &parse, &nodes, &cfg)
             .into_iter()
             .map(|o| {
                 let fix = o

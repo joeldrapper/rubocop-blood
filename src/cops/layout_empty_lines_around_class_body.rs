@@ -23,7 +23,7 @@ use super::mixins::empty_lines_around_body::{
 use super::util::column;
 use crate::offense::Offense;
 use crate::source::SourceFile;
-use ruby_prism::{ClassNode, Location, Node, SingletonClassNode, Visit};
+use ruby_prism::{ClassNode, Location, Node, SingletonClassNode};
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundClassBody";
 /// `KIND`.
@@ -77,7 +77,16 @@ impl super::ConfiguredCop for Settings {
             src: file.source,
             checker: Checker::new(file, COP_NAME, KIND, self.style).with_lines_len(lines_len(file)),
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::SingletonClassNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_class_node() {
+                v.on_class(&n);
+            } else if let Some(n) = node.as_singleton_class_node() {
+                v.on_sclass(&n);
+            }
+        }
         v.checker.into_offenses()
     }
 }
@@ -115,20 +124,18 @@ impl Visitor<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
+impl Visitor<'_, '_> {
     /// `on_class(node)`: the superclass's last line, when there is one.
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
+    fn on_class(&mut self, node: &ClassNode<'_>) {
         let adjusted = node
             .superclass()
             .map(|s| last_line(self.src, &s.location()));
         self.check(node.location(), node.body(), adjusted);
-        ruby_prism::visit_class_node(self, node);
     }
 
     /// `on_sclass(node)`.
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
+    fn on_sclass(&mut self, node: &SingletonClassNode<'_>) {
         self.check(node.location(), node.body(), None);
-        ruby_prism::visit_singleton_class_node(self, node);
     }
 }
 

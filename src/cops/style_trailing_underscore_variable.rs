@@ -36,7 +36,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, MultiWriteNode, Node, NodeList, Visit};
+use ruby_prism::{Location, MultiWriteNode, Node, NodeList};
 
 pub const COP_NAME: &str = "Style/TrailingUnderscoreVariable";
 pub const COP: super::Cop = super::Cop {
@@ -88,7 +88,9 @@ impl super::ConfiguredCop for Configured {
             prism: self.prism,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::MultiWriteNode) {
+            v.on_masgn(&node.as_multi_write_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -419,12 +421,5 @@ impl Checker<'_> {
             corrector: Some(corrector),
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_multi_write_node(&mut self, node: &MultiWriteNode<'pr>) {
-        self.on_masgn(node);
-        ruby_prism::visit_multi_write_node(self, node);
     }
 }

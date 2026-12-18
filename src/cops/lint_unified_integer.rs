@@ -24,14 +24,11 @@
 //!   `rescue => ::Fixnum`, `for ::Fixnum in`) is its own type and is
 //!   likewise only entered for its parent.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, ConstantReadNode, ImplicitNode, Location,
-    Visit,
-};
+use ruby_prism::{ConstantPathNode, Location};
 
 pub const COP_NAME: &str = "Lint/UnifiedInteger";
 
@@ -74,7 +71,42 @@ impl super::ConfiguredCop for Cfg {
             correct: self.correct,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ConstantReadNode,
+            Kind::ImplicitNode,
+            Kind::ConstantPathNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(c) = node.as_constant_read_node() {
+                // Handled (or not) by its `ImplicitNode`.
+                if nodes.kind(nodes.parent(id).unwrap()) == Kind::ImplicitNode {
+                    continue;
+                }
+                let loc = span(&c.location());
+                w.on_const(c.name().as_slice(), loc, loc);
+            } else if let Some(n) = node.as_implicit_node() {
+                // The value of a `{Fixnum:}` shorthand pair: Parser's
+                // `const` (and its `loc.name`) is the label without its
+                // colon, where Prism's ConstantReadNode includes it.
+                if let Some(c) = n.value().as_constant_read_node() {
+                    let (begin, end) = span(&c.location());
+                    let loc = (begin, end - 1);
+                    w.on_const(c.name().as_slice(), loc, loc);
+                }
+            } else if let Some(n) = node.as_constant_path_node() {
+                if is_casgn_target(nodes, id, &n) {
+                    continue;
+                }
+                if n.parent().is_none() {
+                    w.on_const(
+                        n.name().map_or(&[][..], |n| n.as_slice()),
+                        span(&n.location()),
+                        span(&n.name_loc()),
+                    );
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -117,71 +149,29 @@ impl Walker {
             edits,
         ));
     }
-
-    /// A `casgn` target held as a ConstantPathNode: only its scope is a
-    /// `const`.
-    fn visit_casgn_target(&mut self, target: &ConstantPathNode<'_>) {
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
-        }
-    }
 }
 
 fn span(loc: &Location<'_>) -> (usize, usize) {
     (loc.start() as usize, loc.end() as usize)
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
-        let loc = span(&node.location());
-        self.on_const(node.name().as_slice(), loc, loc);
-    }
-
-    /// The value of a `{Fixnum:}` shorthand pair: Parser's `const` (and its
-    /// `loc.name`) is the label without its colon, where Prism's
-    /// ConstantReadNode includes it.
-    fn visit_implicit_node(&mut self, node: &ImplicitNode<'pr>) {
-        match node.value().as_constant_read_node() {
-            Some(c) => {
-                let (begin, end) = span(&c.location());
-                let loc = (begin, end - 1);
-                self.on_const(c.name().as_slice(), loc, loc);
-            }
-            None => ruby_prism::visit_implicit_node(self, node),
-        }
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
-        if node.parent().is_none() {
-            self.on_const(
-                node.name().map_or(&[][..], |n| n.as_slice()),
-                span(&node.location()),
-                span(&node.name_loc()),
-            );
-        }
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
+/// Whether ConstantPathNode `id` is the target of a
+/// `ConstantPath*WriteNode` (a `casgn`, not a `const`: only its scope is
+/// one).
+fn is_casgn_target(nodes: &NodeIndex<'_>, id: Id, node: &ConstantPathNode<'_>) -> bool {
+    let Some(p) = nodes.parent_node(id) else {
+        return false;
+    };
+    let target = if let Some(w) = p.as_constant_path_write_node() {
+        w.target()
+    } else if let Some(w) = p.as_constant_path_or_write_node() {
+        w.target()
+    } else if let Some(w) = p.as_constant_path_and_write_node() {
+        w.target()
+    } else if let Some(w) = p.as_constant_path_operator_write_node() {
+        w.target()
+    } else {
+        return false;
+    };
+    span(&target.location()) == span(&node.location())
 }

@@ -27,7 +27,7 @@ use super::util::{
 };
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, ClassNode, ModuleNode, Node, Visit};
+use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Lint/IneffectiveAccessModifier";
 
@@ -64,7 +64,16 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::ModuleNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_class_node() {
+                w.check(n.location().start() as usize, n.body());
+            } else if let Some(n) = node.as_module_node() {
+                w.check(n.location().start() as usize, n.body());
+            }
+        }
         w.offenses
     }
 }
@@ -219,17 +228,5 @@ impl Walker<'_, '_> {
             *ignored = Some(p.names);
         }
         Ok(ignored.as_deref().unwrap())
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.check(node.location().start() as usize, node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.check(node.location().start() as usize, node.body());
-        ruby_prism::visit_module_node(self, node);
     }
 }

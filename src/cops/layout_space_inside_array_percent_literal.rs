@@ -16,7 +16,7 @@
 //! source.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ArrayNode, Visit};
+use ruby_prism::ArrayNode;
 
 pub const COP_NAME: &str = "Layout/SpaceInsideArrayPercentLiteral";
 
@@ -60,7 +60,9 @@ impl super::ConfiguredCop for Settings {
             index: file.source.line_index(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::ArrayNode) {
+            v.on_array(&node.as_array_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -172,13 +174,6 @@ fn unnecessary_spaces(s: &[u8], starts_char: impl Fn(usize) -> bool) -> Vec<(usi
         }
     }
     out
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
-    }
 }
 
 #[cfg(test)]

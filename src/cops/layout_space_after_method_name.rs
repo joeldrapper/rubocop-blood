@@ -15,7 +15,7 @@
 //! use, so the byte before the `(` is upstream's character before it.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{DefNode, Visit};
+use ruby_prism::DefNode;
 
 pub const COP_NAME: &str = "Layout/SpaceAfterMethodName";
 
@@ -59,7 +59,9 @@ impl super::ConfiguredCop for Settings {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.check_def(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -102,12 +104,5 @@ impl Checker<'_> {
             }],
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.check_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }

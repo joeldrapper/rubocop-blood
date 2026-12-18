@@ -30,7 +30,7 @@
 //!   identifier's source text.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Style/ClassMethods";
 pub const COP: super::Cop = super::Cop {
@@ -69,7 +69,16 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::ModuleNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_class_node() {
+                v.on_class(&n.constant_path(), n.body());
+            } else if let Some(n) = node.as_module_node() {
+                v.on_class(&n.constant_path(), n.body());
+            }
+        }
         v.offenses
     }
 }
@@ -167,17 +176,5 @@ impl Checker<'_> {
                 replacement_json: None,
             }]),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.on_class(&node.constant_path(), node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.on_class(&node.constant_path(), node.body());
-        ruby_prism::visit_module_node(self, node);
     }
 }

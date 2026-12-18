@@ -26,10 +26,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    CallNode, ClassVariableAndWriteNode, ClassVariableOperatorWriteNode, ClassVariableOrWriteNode,
-    ClassVariableTargetNode, ClassVariableWriteNode, Location, Visit,
-};
+use ruby_prism::{CallNode, Location};
 
 pub const COP_NAME: &str = "Style/ClassVars";
 
@@ -65,7 +62,31 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ClassVariableWriteNode,
+            Kind::ClassVariableOperatorWriteNode,
+            Kind::ClassVariableOrWriteNode,
+            Kind::ClassVariableAndWriteNode,
+            Kind::ClassVariableTargetNode,
+            Kind::CallNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_class_variable_write_node() {
+                v.add(&n.name_loc());
+            } else if let Some(n) = node.as_class_variable_operator_write_node() {
+                v.add(&n.name_loc());
+            } else if let Some(n) = node.as_class_variable_or_write_node() {
+                v.add(&n.name_loc());
+            } else if let Some(n) = node.as_class_variable_and_write_node() {
+                v.add(&n.name_loc());
+            } else if let Some(n) = node.as_class_variable_target_node() {
+                v.add(&n.location());
+            } else if let Some(n) = node.as_call_node() {
+                v.on_call(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -100,36 +121,8 @@ impl Visitor<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_class_variable_write_node(&mut self, node: &ClassVariableWriteNode<'pr>) {
-        self.add(&node.name_loc());
-        ruby_prism::visit_class_variable_write_node(self, node);
-    }
-
-    fn visit_class_variable_operator_write_node(
-        &mut self,
-        node: &ClassVariableOperatorWriteNode<'pr>,
-    ) {
-        self.add(&node.name_loc());
-        ruby_prism::visit_class_variable_operator_write_node(self, node);
-    }
-
-    fn visit_class_variable_or_write_node(&mut self, node: &ClassVariableOrWriteNode<'pr>) {
-        self.add(&node.name_loc());
-        ruby_prism::visit_class_variable_or_write_node(self, node);
-    }
-
-    fn visit_class_variable_and_write_node(&mut self, node: &ClassVariableAndWriteNode<'pr>) {
-        self.add(&node.name_loc());
-        ruby_prism::visit_class_variable_and_write_node(self, node);
-    }
-
-    fn visit_class_variable_target_node(&mut self, node: &ClassVariableTargetNode<'pr>) {
-        self.add(&node.location());
-        ruby_prism::visit_class_variable_target_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Visitor<'_> {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"class_variable_set" && !node.is_safe_navigation() {
             let first = node
                 .arguments()
@@ -144,6 +137,5 @@ impl<'pr> Visit<'pr> for Visitor<'_> {
                 self.add(&loc);
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

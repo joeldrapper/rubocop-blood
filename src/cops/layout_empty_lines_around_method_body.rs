@@ -23,7 +23,7 @@ use super::mixins::empty_lines_around_body::{
 };
 use crate::offense::{Edit, Offense};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundMethodBody";
 /// `KIND`.
@@ -64,7 +64,9 @@ impl super::ConfiguredCop for Settings {
             src: file.source,
             checker: Checker::new(file, COP_NAME, KIND, Style::NoEmptyLines),
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.on_def(&node.as_def_node().unwrap());
+        }
         v.checker.into_offenses()
     }
 }
@@ -137,12 +139,5 @@ impl Visitor<'_, '_> {
             replacement_json: None,
         };
         self.checker.add_offense(begin, end, msg, vec![edit]);
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
