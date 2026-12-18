@@ -24,12 +24,10 @@
 //! * An `in pattern if guard` is not an `if` in Parser, but its body is a
 //!   pattern, which is never an assignment, so it cannot match.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    ClassVariableWriteNode, ElseNode, GlobalVariableWriteNode, IfNode, InstanceVariableWriteNode,
-    LocalVariableWriteNode, Node, StatementsNode, UnlessNode, Visit,
-};
+use ruby_prism::{ElseNode, IfNode, Node, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/OrAssignment";
 
@@ -70,19 +68,35 @@ struct Configured;
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let it_lvar = file.config.it_block();
-        check(file.source, &file.parse.node(), it_lvar)
+        check(file.source, file.nodes(), it_lvar)
     }
 }
 
 /// Runs the cop over one parsed file.
 /// `it_lvar`: Ruby 3.4+, where Parser reads a bare `it` as `(lvar :it)`.
-pub fn check(source: &SourceFile, root: &Node<'_>, it_lvar: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, it_lvar: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         it_lvar,
         offenses: Vec::new(),
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::LocalVariableWriteNode,
+        Kind::InstanceVariableWriteNode,
+        Kind::ClassVariableWriteNode,
+        Kind::GlobalVariableWriteNode,
+        Kind::IfNode,
+        Kind::UnlessNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_if_node() {
+            v.on_if(node, from_if(&n));
+        } else if let Some(n) = node.as_unless_node() {
+            v.on_if(node, from_unless(&n));
+        } else {
+            v.on_asgn(node);
+        }
+    }
     v.offenses
 }
 
@@ -328,38 +342,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &LocalVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node());
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_instance_variable_write_node(&mut self, node: &InstanceVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node());
-        ruby_prism::visit_instance_variable_write_node(self, node);
-    }
-
-    fn visit_class_variable_write_node(&mut self, node: &ClassVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node());
-        ruby_prism::visit_class_variable_write_node(self, node);
-    }
-
-    fn visit_global_variable_write_node(&mut self, node: &GlobalVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node());
-        ruby_prism::visit_global_variable_write_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(&node.as_node(), from_if(node));
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_if(&node.as_node(), from_unless(node));
-        ruby_prism::visit_unless_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +350,7 @@ mod tests {
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node(), true);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), true);
         crate::offense::sort(&mut offs);
         offs.iter()
             .map(|o| {

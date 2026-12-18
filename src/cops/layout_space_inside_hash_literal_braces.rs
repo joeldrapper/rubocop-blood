@@ -25,12 +25,13 @@
 
 use super::FileContext;
 use super::mixins::surrounding_space::{SurroundingSpace, single_space};
+use super::nodes::Kind;
 use super::util::is_space;
 use crate::config::{Config, CopConfig};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use crate::tokens::{Token, Tokens};
-use ruby_prism::{HashNode, HashPatternNode, KeywordHashNode, Visit};
+use ruby_prism::Node;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -109,7 +110,11 @@ impl super::ConfiguredCop for Settings {
             tokens: file.tokens(),
             ss: SurroundingSpace::new(file, COP_NAME, Severity::Convention),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::HashNode, Kind::KeywordHashNode, Kind::HashPatternNode])
+        {
+            v.check_node(nodes.node(id));
+        }
         v.ss.offenses
     }
 }
@@ -251,26 +256,21 @@ fn autocorrect(
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        let loc = node.location();
-        let inside = (
-            node.opening_loc().end() as usize,
-            node.closing_loc().start() as usize,
-        );
-        self.on_hash(loc.start() as usize, loc.end() as usize, inside);
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
-        let loc = node.location();
-        let range = (loc.start() as usize, loc.end() as usize);
-        self.on_hash(range.0, range.1, range);
-        ruby_prism::visit_keyword_hash_node(self, node);
-    }
-
-    fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
-        if let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc())
+impl Checker<'_, '_> {
+    fn check_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_hash_node() {
+            let loc = node.location();
+            let inside = (
+                node.opening_loc().end() as usize,
+                node.closing_loc().start() as usize,
+            );
+            self.on_hash(loc.start() as usize, loc.end() as usize, inside);
+        } else if let Some(node) = node.as_keyword_hash_node() {
+            let loc = node.location();
+            let range = (loc.start() as usize, loc.end() as usize);
+            self.on_hash(range.0, range.1, range);
+        } else if let Some(node) = node.as_hash_pattern_node()
+            && let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc())
             && open.as_slice() == b"{"
         {
             let loc = node.location();
@@ -280,7 +280,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 (open.end() as usize, close.start() as usize),
             );
         }
-        ruby_prism::visit_hash_pattern_node(self, node);
     }
 }
 

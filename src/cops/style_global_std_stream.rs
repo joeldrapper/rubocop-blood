@@ -16,12 +16,8 @@
 //! same range, and ends the run on a Markdown file (rubocop-md calls `gsub!`
 //! on it).
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, ConstantReadNode, GlobalVariableWriteNode,
-    Node, Visit,
-};
 
 pub const COP_NAME: &str = "Style/GlobalStdStream";
 
@@ -66,7 +62,7 @@ impl super::NativeCop for GlobalStdStream {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(&file.parse.node());
+        let mut offenses = check(file.nodes());
         let len = file.source.raw.len();
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -76,9 +72,11 @@ impl super::ConfiguredCop for Configured {
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::ConstantReadNode, Kind::ConstantPathNode]) {
+        v.check_node(nodes, id);
+    }
     v.offenses
 }
 
@@ -120,65 +118,43 @@ impl Checker {
         ));
     }
 
-    /// A `casgn` target: not a `const` itself, but its scope is visited.
-    fn visit_target(&mut self, target: &ConstantPathNode<'_>) {
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
-        let name = node.name().as_slice();
-        // Not the location: in `{STDOUT:}` Prism's includes the colon.
-        let begin = node.location().start() as usize;
-        self.add(name, begin, begin + name.len());
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
-        match node.parent() {
-            Some(parent) => self.visit(&parent),
-            None => {
-                if let Some(name) = node.name() {
-                    let loc = node.location();
-                    self.add(name.as_slice(), loc.start() as usize, loc.end() as usize);
-                }
+    fn check_node(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_constant_read_node() {
+            // The direct value of `$stdout = STDOUT` is not visited.
+            if let Some(w) = nodes
+                .parent_node(id)
+                .and_then(|p| p.as_global_variable_write_node())
+                && gvar_for(node.name().as_slice()).map(str::as_bytes) == Some(w.name().as_slice())
+            {
+                return;
+            }
+            let name = node.name().as_slice();
+            // Not the location: in `{STDOUT:}` Prism's includes the colon.
+            let begin = node.location().start() as usize;
+            self.add(name, begin, begin + name.len());
+        } else if let Some(node) = node.as_constant_path_node() {
+            // A `casgn` target (its parent's first child): not a `const`
+            // itself, but its scope is visited.
+            if let Some(p) = nodes.parent(id)
+                && p + 1 == id
+                && matches!(
+                    nodes.kind(p),
+                    Kind::ConstantPathWriteNode
+                        | Kind::ConstantPathOrWriteNode
+                        | Kind::ConstantPathAndWriteNode
+                        | Kind::ConstantPathOperatorWriteNode
+                )
+            {
+                return;
+            }
+            if node.parent().is_none()
+                && let Some(name) = node.name()
+            {
+                let loc = node.location();
+                self.add(name.as_slice(), loc.start() as usize, loc.end() as usize);
             }
         }
-    }
-
-    fn visit_global_variable_write_node(&mut self, node: &GlobalVariableWriteNode<'pr>) {
-        let value = node.value();
-        if let Some(c) = value.as_constant_read_node()
-            && gvar_for(c.name().as_slice()).map(str::as_bytes) == Some(node.name().as_slice())
-        {
-            return;
-        }
-        self.visit(&value);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.visit_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.visit_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.visit_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_target(&node.target());
-        self.visit(&node.value());
     }
 }
 
@@ -189,7 +165,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

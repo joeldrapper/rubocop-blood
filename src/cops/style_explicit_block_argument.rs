@@ -44,17 +44,13 @@
 //!   A corrector call that would clobber (upstream raises
 //!   `ClobberingError`; no shape found that does) drops the correction.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
-    BlockLocalVariableNode, BlockNode, BlockParameterNode, BlockParametersNode, CallNode, DefNode,
-    ForwardingSuperNode, InNode, KeywordRestParameterNode, LambdaNode, LocalVariableAndWriteNode,
-    LocalVariableOperatorWriteNode, LocalVariableOrWriteNode, LocalVariableTargetNode,
-    LocalVariableWriteNode, MatchPredicateNode, MatchRequiredNode, MatchWriteNode, Node,
-    OptionalKeywordParameterNode, OptionalParameterNode, ParametersNode, PinnedExpressionNode,
-    RequiredKeywordParameterNode, RequiredParameterNode, RestParameterNode, SuperNode, Visit,
-    YieldNode,
+    BlockNode, BlockParametersNode, CallNode, DefNode, ForwardingSuperNode, LambdaNode, Node,
+    ParametersNode, SuperNode, YieldNode,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -104,23 +100,14 @@ pub struct Cfg {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let root = file.parse.node();
-        let mut names = NameCollector {
-            defs: vec![],
-            taken: HashSet::new(),
-            in_pattern: false,
-        };
-        names.visit(&root);
         let mut w = Walker {
             file,
             ruby32: self.ruby32,
-            taken: names.taken,
-            defs: vec![],
             cands: HashMap::new(),
             def_nodes: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&root);
+        w.run();
         w.offenses
     }
 }
@@ -189,8 +176,6 @@ struct DefInfo {
 struct Walker<'f, 'a> {
     file: &'f super::FileContext<'a>,
     ruby32: bool,
-    taken: HashSet<usize>,
-    defs: Vec<DefInfo>,
     cands: HashMap<usize, Cand>,
     def_nodes: HashSet<usize>,
     offenses: Vec<Offense>,
@@ -707,16 +692,22 @@ impl Walker<'_, '_> {
         );
     }
 
-    fn on_yield(&mut self, node: &YieldNode<'_>) {
+    fn on_yield(&mut self, id: Id, node: &YieldNode<'_>) {
         let Some(cand) = self.cands.remove(&(node.location().start() as usize)) else {
             return;
         };
         if !cand.args_match {
             return;
         }
-        let Some(def) = self.defs.last() else {
+        // The innermost `def` around the `yield`.
+        let nodes = self.file.nodes();
+        let Some(def_id) = nodes
+            .ancestors(id)
+            .find(|&a| nodes.kind(a) == Kind::DefNode)
+        else {
             return;
         };
+        let def = &def_info(self.file, &nodes.node(def_id).as_def_node().unwrap());
         if def.forwarding {
             return;
         }
@@ -732,7 +723,7 @@ impl Walker<'_, '_> {
         );
         let line0 = super::util::line0(self.file.source, begin);
         if self.file.enabled_line(COP_NAME, line0) {
-            let taken = def.blockarg.is_none() && self.taken.contains(&def.start);
+            let taken = def.blockarg.is_none() && block_name_taken(nodes, def_id);
             let forwardable = if self.ruby32 {
                 def.forwardable
             } else {
@@ -831,175 +822,103 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let info = def_info(self.file, node);
-        self.defs.push(info);
-        ruby_prism::visit_def_node(self, node);
-        self.defs.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        self.on_super(node);
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        self.on_zsuper(node);
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.on_lambda(node);
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
-        self.on_yield(node);
-        ruby_prism::visit_yield_node(self, node);
-    }
-}
-
-/// Marks each `def` with an `argument` or `lvasgn` descendant named `block`.
-struct NameCollector {
-    defs: Vec<usize>,
-    taken: HashSet<usize>,
-    in_pattern: bool,
-}
-
-impl NameCollector {
-    fn name(&mut self, name: &[u8]) {
-        if name == b"block" {
-            self.taken.extend(self.defs.iter().copied());
-        }
-    }
-
-    fn opt(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
-        if let Some(n) = name {
-            self.name(n.as_slice());
-        }
-    }
-
-    fn with_pattern(&mut self, on: bool, f: impl FnOnce(&mut Self)) {
-        let saved = std::mem::replace(&mut self.in_pattern, on);
-        f(self);
-        self.in_pattern = saved;
-    }
-}
-
-impl<'pr> Visit<'pr> for NameCollector {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.defs.push(node.location().start() as usize);
-        self.with_pattern(false, |c| ruby_prism::visit_def_node(c, node));
-        self.defs.pop();
-    }
-
-    fn visit_required_parameter_node(&mut self, node: &RequiredParameterNode<'pr>) {
-        self.name(node.name().as_slice());
-    }
-
-    fn visit_optional_parameter_node(&mut self, node: &OptionalParameterNode<'pr>) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_optional_parameter_node(self, node);
-    }
-
-    fn visit_rest_parameter_node(&mut self, node: &RestParameterNode<'pr>) {
-        self.opt(node.name());
-    }
-
-    fn visit_required_keyword_parameter_node(&mut self, node: &RequiredKeywordParameterNode<'pr>) {
-        self.name(node.name().as_slice());
-    }
-
-    fn visit_optional_keyword_parameter_node(&mut self, node: &OptionalKeywordParameterNode<'pr>) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_optional_keyword_parameter_node(self, node);
-    }
-
-    fn visit_keyword_rest_parameter_node(&mut self, node: &KeywordRestParameterNode<'pr>) {
-        self.opt(node.name());
-    }
-
-    fn visit_block_parameter_node(&mut self, node: &BlockParameterNode<'pr>) {
-        self.opt(node.name());
-    }
-
-    fn visit_block_local_variable_node(&mut self, node: &BlockLocalVariableNode<'pr>) {
-        self.name(node.name().as_slice());
-    }
-
-    fn visit_local_variable_write_node(&mut self, node: &LocalVariableWriteNode<'pr>) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_local_variable_or_write_node(&mut self, node: &LocalVariableOrWriteNode<'pr>) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_local_variable_or_write_node(self, node);
-    }
-
-    fn visit_local_variable_and_write_node(&mut self, node: &LocalVariableAndWriteNode<'pr>) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_local_variable_and_write_node(self, node);
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        self.name(node.name().as_slice());
-        ruby_prism::visit_local_variable_operator_write_node(self, node);
-    }
-
-    fn visit_local_variable_target_node(&mut self, node: &LocalVariableTargetNode<'pr>) {
-        if !self.in_pattern {
-            self.name(node.name().as_slice());
-        }
-    }
-
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        // `match_with_lvasgn` has no `lvasgn` children.
-        self.visit_call_node(&node.call());
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        self.with_pattern(true, |c| {
-            let pattern = node.pattern();
-            if let Some(guard) = pattern.as_if_node() {
-                if let Some(s) = guard.statements() {
-                    c.visit_statements_node(&s);
-                }
-                c.with_pattern(false, |c| c.visit(&guard.predicate()));
-            } else if let Some(guard) = pattern.as_unless_node() {
-                if let Some(s) = guard.statements() {
-                    c.visit_statements_node(&s);
-                }
-                c.with_pattern(false, |c| c.visit(&guard.predicate()));
-            } else {
-                c.visit(&pattern);
+impl Walker<'_, '_> {
+    fn run(&mut self) {
+        let nodes = self.file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+            Kind::YieldNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                self.on_call(&n);
+            } else if let Some(n) = node.as_super_node() {
+                self.on_super(&n);
+            } else if let Some(n) = node.as_forwarding_super_node() {
+                self.on_zsuper(&n);
+            } else if let Some(n) = node.as_lambda_node() {
+                self.on_lambda(&n);
+            } else if let Some(n) = node.as_yield_node() {
+                self.on_yield(id, &n);
             }
-        });
-        if let Some(s) = node.statements() {
-            self.with_pattern(false, |c| c.visit_statements_node(&s));
         }
     }
+}
 
-    fn visit_match_predicate_node(&mut self, node: &MatchPredicateNode<'pr>) {
-        self.with_pattern(false, |c| c.visit(&node.value()));
-        self.with_pattern(true, |c| c.visit(&node.pattern()));
-    }
+/// Whether the `def` `def_id` has an `argument` or `lvasgn` descendant
+/// named `block` (`block_name_taken?`).
+fn block_name_taken(nodes: &NodeIndex<'_>, def_id: Id) -> bool {
+    nodes.subtree(def_id).any(|id| {
+        let node = nodes.node(id);
+        let name = match nodes.kind(id) {
+            Kind::RequiredParameterNode => node.as_required_parameter_node().map(|n| n.name()),
+            Kind::OptionalParameterNode => node.as_optional_parameter_node().map(|n| n.name()),
+            Kind::RestParameterNode => node.as_rest_parameter_node().and_then(|n| n.name()),
+            Kind::RequiredKeywordParameterNode => {
+                node.as_required_keyword_parameter_node().map(|n| n.name())
+            }
+            Kind::OptionalKeywordParameterNode => {
+                node.as_optional_keyword_parameter_node().map(|n| n.name())
+            }
+            Kind::KeywordRestParameterNode => {
+                node.as_keyword_rest_parameter_node().and_then(|n| n.name())
+            }
+            Kind::BlockParameterNode => node.as_block_parameter_node().and_then(|n| n.name()),
+            Kind::BlockLocalVariableNode => node.as_block_local_variable_node().map(|n| n.name()),
+            Kind::LocalVariableWriteNode => node.as_local_variable_write_node().map(|n| n.name()),
+            Kind::LocalVariableOrWriteNode => {
+                node.as_local_variable_or_write_node().map(|n| n.name())
+            }
+            Kind::LocalVariableAndWriteNode => {
+                node.as_local_variable_and_write_node().map(|n| n.name())
+            }
+            Kind::LocalVariableOperatorWriteNode => node
+                .as_local_variable_operator_write_node()
+                .map(|n| n.name()),
+            // `match_with_lvasgn` has no `lvasgn` children; inside a
+            // pattern a target is a `match_var`.
+            Kind::LocalVariableTargetNode
+                if nodes.kind(nodes.parent(id).expect("a parent")) != Kind::MatchWriteNode
+                    && !in_pattern(nodes, id) =>
+            {
+                node.as_local_variable_target_node().map(|n| n.name())
+            }
+            _ => None,
+        };
+        name.is_some_and(|n| n.as_slice() == b"block")
+    })
+}
 
-    fn visit_match_required_node(&mut self, node: &MatchRequiredNode<'pr>) {
-        self.with_pattern(false, |c| c.visit(&node.value()));
-        self.with_pattern(true, |c| c.visit(&node.pattern()));
+/// Whether node `id` is inside a pattern: the innermost enclosing `def`,
+/// pinned expression, `in` clause or one-line pattern match decides.
+fn in_pattern(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        match nodes.kind(a) {
+            Kind::DefNode | Kind::PinnedExpressionNode => return false,
+            // The value is the first child, the pattern the second.
+            Kind::MatchPredicateNode | Kind::MatchRequiredNode => {
+                return !nodes.contains(a + 1, id);
+            }
+            Kind::InNode => {
+                // The pattern is the first child; then the statements.
+                if child != a + 1 {
+                    return false;
+                }
+                let pattern = a + 1;
+                // A guard (`in pat if cond`): the predicate (its first
+                // child) is not in the pattern, its statements are.
+                if matches!(nodes.kind(pattern), Kind::IfNode | Kind::UnlessNode) {
+                    return !nodes.contains(pattern + 1, id);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        child = a;
     }
-
-    fn visit_pinned_expression_node(&mut self, node: &PinnedExpressionNode<'pr>) {
-        self.with_pattern(false, |c| c.visit(&node.expression()));
-    }
+    false
 }

@@ -17,10 +17,11 @@
 //!   sets it up.
 //! * The offense is the exception's range (a splat includes its `*`).
 
+use super::nodes::Kind;
 use super::util::{ParserEq, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BeginNode, Visit};
+use ruby_prism::BeginNode;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/DuplicateRescueException";
@@ -68,7 +69,9 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::BeginNode) {
+            c.check_begin(&n.as_begin_node().unwrap());
+        }
         c.offenses
     }
 }
@@ -78,8 +81,8 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+impl Checker<'_> {
+    fn check_begin(&mut self, node: &BeginNode<'_>) {
         let mut previous = HashSet::new();
         let mut resbody = node.rescue_clause();
         while let Some(r) = resbody {
@@ -99,6 +102,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             }
             resbody = r.subsequent();
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 }

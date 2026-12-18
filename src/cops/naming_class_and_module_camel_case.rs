@@ -22,11 +22,11 @@
 //!   array, nested arrays or hashes in it, a regexp that does not compile)
 //!   goes to the bridge, which reproduces upstream's error.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ClassNode, ModuleNode, Visit};
 
 pub const COP_NAME: &str = "Naming/ClassAndModuleCamelCase";
 
@@ -78,7 +78,18 @@ impl super::ConfiguredCop for Cfg {
             raw: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::ModuleNode]) {
+            let n = nodes.node(id);
+            let loc = if let Some(c) = n.as_class_node() {
+                c.constant_path().location()
+            } else if let Some(m) = n.as_module_node() {
+                m.constant_path().location()
+            } else {
+                continue;
+            };
+            w.on_class(loc.start() as usize, loc.end() as usize);
+        }
         w.offenses
     }
 }
@@ -126,19 +137,5 @@ impl Walker<'_> {
                 None,
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        let loc = node.constant_path().location();
-        self.on_class(loc.start() as usize, loc.end() as usize);
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        let loc = node.constant_path().location();
-        self.on_class(loc.start() as usize, loc.end() as usize);
-        ruby_prism::visit_module_node(self, node);
     }
 }
