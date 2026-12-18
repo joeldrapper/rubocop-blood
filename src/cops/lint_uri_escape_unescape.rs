@@ -20,7 +20,7 @@
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/UriEscapeUnescape";
 
@@ -57,7 +57,16 @@ pub struct Cfg;
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -129,46 +138,38 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let (begin, end) = send_range(node);
-        self.check(
-            node.receiver(),
-            node.name().as_slice(),
-            node.is_safe_navigation(),
-            begin,
-            end,
-        );
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.check_write(
-            node.receiver(),
-            node.message_loc(),
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.check_write(
-            node.receiver(),
-            node.message_loc(),
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.check_write(
-            node.receiver(),
-            node.message_loc(),
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
+impl Walker {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let (begin, end) = send_range(&node);
+            self.check(
+                node.receiver(),
+                node.name().as_slice(),
+                node.is_safe_navigation(),
+                begin,
+                end,
+            );
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            self.check_write(
+                node.receiver(),
+                node.message_loc(),
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+            );
+        } else if let Some(node) = node.as_call_or_write_node() {
+            self.check_write(
+                node.receiver(),
+                node.message_loc(),
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+            );
+        } else if let Some(node) = node.as_call_and_write_node() {
+            self.check_write(
+                node.receiver(),
+                node.message_loc(),
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+            );
+        }
     }
 }

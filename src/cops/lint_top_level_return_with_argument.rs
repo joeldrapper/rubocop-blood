@@ -29,9 +29,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, DefNode, ForwardingSuperNode, LambdaNode, ReturnNode, SuperNode, Visit,
-};
+use ruby_prism::{Node, ReturnNode};
 
 pub const COP_NAME: &str = "Lint/TopLevelReturnWithArgument";
 
@@ -67,8 +65,16 @@ pub struct Cfg;
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use super::nodes::Kind;
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk did not descend into blocks, lambdas and defs: a
+        // `return` is reached unless one of its ancestors is one of those.
+        for (id, node) in nodes.of(Kind::ReturnNode) {
+            if !nodes.ancestors(id).any(|a| skips(nodes.node(a))) {
+                w.on_return(&node.as_return_node().unwrap());
+            }
+        }
         w.offenses
     }
 }
@@ -94,8 +100,8 @@ struct Walker {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_return_node(&mut self, node: &ReturnNode<'pr>) {
+impl Walker {
+    fn on_return(&mut self, node: &ReturnNode<'_>) {
         if has_arguments(node) {
             let loc = node.location();
             let (begin, end) = (loc.start() as usize, loc.end() as usize);
@@ -113,31 +119,19 @@ impl<'pr> Visit<'pr> for Walker {
                 }]),
             ));
         }
-        ruby_prism::visit_return_node(self, node);
     }
+}
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            return;
-        }
-        ruby_prism::visit_call_node(self, node);
+/// Whether the old walk stopped at `node` (a call or `super` with a
+/// literal block, a lambda or a def) instead of descending into it.
+fn skips(node: &Node<'_>) -> bool {
+    if let Some(node) = node.as_call_node() {
+        node.block().is_some_and(|b| b.as_block_node().is_some())
+    } else if let Some(node) = node.as_super_node() {
+        node.block().is_some_and(|b| b.as_block_node().is_some())
+    } else if let Some(node) = node.as_forwarding_super_node() {
+        node.block().is_some()
+    } else {
+        node.as_lambda_node().is_some() || node.as_def_node().is_some()
     }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            return;
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if node.block().is_some() {
-            return;
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, _node: &LambdaNode<'pr>) {}
-
-    fn visit_def_node(&mut self, _node: &DefNode<'pr>) {}
 }

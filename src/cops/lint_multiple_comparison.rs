@@ -27,7 +27,7 @@
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/MultipleComparison";
 
@@ -70,7 +70,9 @@ impl super::ConfiguredCop for Cfg {
             source: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -153,12 +155,5 @@ impl Walker<'_> {
                 replacement_json: None,
             }]),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

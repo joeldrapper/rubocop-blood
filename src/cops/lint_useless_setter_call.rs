@@ -84,7 +84,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -186,13 +188,6 @@ impl Walker<'_, '_> {
             corrector: Some(corrector),
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

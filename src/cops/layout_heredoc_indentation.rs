@@ -25,7 +25,7 @@
 
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/HeredocIndentation";
@@ -119,7 +119,16 @@ impl super::ConfiguredCop for Cfg {
             offending: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::StringNode,
+            super::nodes::Kind::InterpolatedStringNode,
+            super::nodes::Kind::XStringNode,
+            super::nodes::Kind::InterpolatedXStringNode,
+        ]) {
+            v.on_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -153,7 +162,11 @@ enum Part<'pr> {
         unescaped: Vec<u8>,
     },
     /// An embedded variable (`#@x`): its Parser node is the variable.
-    Var { start: usize, var_start: usize, end: usize },
+    Var {
+        start: usize,
+        var_start: usize,
+        end: usize,
+    },
     /// Any other part (`#{...}`).
     Other { start: usize, end: usize },
 }
@@ -348,7 +361,10 @@ impl<'f> Checker<'_, 'f> {
         let src = self.file.source;
         let close_start = closing.start() as usize;
         let close_end = closing.end() as usize;
-        let end = (close_start, terminator_end(&src.raw, close_start, close_end));
+        let end = (
+            close_start,
+            terminator_end(&src.raw, close_start, close_end),
+        );
         let ranges = if self.cfg.prism {
             self.prism_children(open, &parts)
         } else {
@@ -358,11 +374,7 @@ impl<'f> Checker<'_, 'f> {
             Some((b, e)) => (b, e),
             None => (close_start, close_start),
         };
-        Some(Heredoc {
-            opening,
-            body,
-            end,
-        })
+        Some(Heredoc { opening, body, end })
     }
 
     /// `join(children.first, children.last)` of the translation layer's
@@ -542,7 +554,9 @@ fn whitequark_children(
     let s = first.start();
     let line_start = crate::cops::util::line_start_of(src, s);
     let begin = match *first {
-        Part::Var { start, var_start, .. } if start == line_start => var_start,
+        Part::Var {
+            start, var_start, ..
+        } if start == line_start => var_start,
         Part::Str { start, end, .. } if start == end => return None,
         _ => line_start,
     };
@@ -627,46 +641,37 @@ fn indented_end(end: &[u8], correct: usize) -> Vec<u8> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        // `(send _ {:squish :squish!})` with the heredoc as receiver.
-        if let Some(r) = node.receiver()
-            && matches!(node.name().as_slice(), b"squish" | b"squish!")
-            && node.arguments().is_none()
-            && !node
-                .block()
-                .is_some_and(|b| b.as_block_argument_node().is_some())
-            && !node
-                .call_operator_loc()
-                .is_some_and(|l| l.as_slice() == b"&.")
-            && self.heredoc(&r).is_some()
-        {
-            self.squished.insert(r.location().start() as usize);
+impl Checker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            // `(send _ {:squish :squish!})` with the heredoc as receiver.
+            if let Some(r) = node.receiver()
+                && matches!(node.name().as_slice(), b"squish" | b"squish!")
+                && node.arguments().is_none()
+                && !node
+                    .block()
+                    .is_some_and(|b| b.as_block_argument_node().is_some())
+                && !node
+                    .call_operator_loc()
+                    .is_some_and(|l| l.as_slice() == b"&.")
+                && self.heredoc(&r).is_some()
+            {
+                self.squished.insert(r.location().start() as usize);
+            }
+        } else if let Some(node) = node.as_string_node() {
+            let node = &node;
+            self.on_heredoc(&node.as_node());
+        } else if let Some(node) = node.as_interpolated_string_node() {
+            let node = &node;
+            self.on_heredoc(&node.as_node());
+        } else if let Some(node) = node.as_x_string_node() {
+            let node = &node;
+            self.on_heredoc(&node.as_node());
+        } else if let Some(node) = node.as_interpolated_x_string_node() {
+            let node = &node;
+            self.on_heredoc(&node.as_node());
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.on_heredoc(&node.as_node());
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        self.on_heredoc(&node.as_node());
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.on_heredoc(&node.as_node());
-        ruby_prism::visit_x_string_node(self, node);
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        self.on_heredoc(&node.as_node());
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 }
 
@@ -684,7 +689,10 @@ mod tests {
     #[test]
     fn indented_body_replaces_exact_runs() {
         assert_eq!(indented_body(b"foo\n  bar\n", 0, 2), b"  foo\n    bar\n");
-        assert_eq!(indented_body(b"    a\n \n  b\n", 2, 4), b"      a\n \n    b\n");
+        assert_eq!(
+            indented_body(b"    a\n \n  b\n", 2, 4),
+            b"      a\n \n    b\n"
+        );
     }
 
     #[test]

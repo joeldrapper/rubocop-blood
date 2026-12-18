@@ -44,7 +44,7 @@
 use super::mixins::variable_force::{Hooks, ScopeId, Tree, VarId, VariableForce};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, StatementsNode, UntilNode, Visit, WhileNode};
+use ruby_prism::{Node, StatementsNode};
 
 pub const COP_NAME: &str = "Style/InfiniteLoop";
 
@@ -118,7 +118,7 @@ impl super::ConfiguredCop for Configured {
         let fold = file.config.parser_engine() != "parser_prism";
         let mut offenses = check(
             file.source,
-            &file.parse.node(),
+            file.nodes(),
             || Tree::for_file(file),
             self,
             fold,
@@ -135,7 +135,7 @@ impl super::ConfiguredCop for Configured {
 /// `tree` and drops the loops a variable keeps.
 fn check<'pr>(
     source: &SourceFile,
-    root: &Node<'pr>,
+    nodes: &super::nodes::NodeIndex<'pr>,
     tree: impl FnOnce() -> Tree<'pr>,
     cfg: &Configured,
     fold_signed_numeric: bool,
@@ -147,7 +147,9 @@ fn check<'pr>(
         fold_signed_numeric,
         loops: Vec::new(),
     };
-    finder.visit(root);
+    for id in nodes.ids_of_any(&[super::nodes::Kind::WhileNode, super::nodes::Kind::UntilNode]) {
+        finder.on_node(nodes.node(id));
+    }
     if finder.loops.is_empty() {
         return Vec::new();
     }
@@ -361,35 +363,35 @@ impl LoopFinder<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for LoopFinder<'_> {
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        if truthy_literal(&node.predicate(), self.fold_signed_numeric) {
-            self.found(LoopParts {
-                node: range(&node.location()),
-                kw: range(&node.while_keyword_loc()),
-                do_kw: node.do_keyword_loc().map(|l| range(&l)),
-                end_kw: node.end_keyword_loc().map(|l| range(&l)),
-                predicate: node.predicate(),
-                statements: node.statements(),
-                post: node.is_begin_modifier(),
-            });
+impl LoopFinder<'_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_while_node() {
+            let node = &node;
+            if truthy_literal(&node.predicate(), self.fold_signed_numeric) {
+                self.found(LoopParts {
+                    node: range(&node.location()),
+                    kw: range(&node.while_keyword_loc()),
+                    do_kw: node.do_keyword_loc().map(|l| range(&l)),
+                    end_kw: node.end_keyword_loc().map(|l| range(&l)),
+                    predicate: node.predicate(),
+                    statements: node.statements(),
+                    post: node.is_begin_modifier(),
+                });
+            }
+        } else if let Some(node) = node.as_until_node() {
+            let node = &node;
+            if falsey_literal(&node.predicate()) {
+                self.found(LoopParts {
+                    node: range(&node.location()),
+                    kw: range(&node.until_keyword_loc()),
+                    do_kw: node.do_keyword_loc().map(|l| range(&l)),
+                    end_kw: node.end_keyword_loc().map(|l| range(&l)),
+                    predicate: node.predicate(),
+                    statements: node.statements(),
+                    post: node.is_begin_modifier(),
+                });
+            }
         }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        if falsey_literal(&node.predicate()) {
-            self.found(LoopParts {
-                node: range(&node.location()),
-                kw: range(&node.until_keyword_loc()),
-                do_kw: node.do_keyword_loc().map(|l| range(&l)),
-                end_kw: node.end_keyword_loc().map(|l| range(&l)),
-                predicate: node.predicate(),
-                statements: node.statements(),
-                post: node.is_begin_modifier(),
-            });
-        }
-        ruby_prism::visit_until_node(self, node);
     }
 }
 
@@ -426,7 +428,7 @@ mod tests {
         };
         let mut offs = check(
             &file,
-            &result.node(),
+            &super::super::nodes::NodeIndex::build(&result.node()),
             || Tree::new(&result, src.as_bytes(), false),
             &cfg,
             fold_signed_numeric,

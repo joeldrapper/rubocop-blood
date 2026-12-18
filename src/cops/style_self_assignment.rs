@@ -17,10 +17,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    ClassVariableWriteNode, InstanceVariableWriteNode, LocalVariableWriteNode, Location, Node,
-    Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/SelfAssignment";
 
@@ -63,7 +60,14 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::LocalVariableWriteNode,
+            super::nodes::Kind::InstanceVariableWriteNode,
+            super::nodes::Kind::ClassVariableWriteNode,
+        ]) {
+            v.on_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -193,37 +197,35 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &LocalVariableWriteNode<'pr>) {
-        self.check(
-            range(&node.location()),
-            node.name().as_slice(),
-            range(&node.operator_loc()),
-            node.value(),
-            VarType::Lvar,
-        );
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_instance_variable_write_node(&mut self, node: &InstanceVariableWriteNode<'pr>) {
-        self.check(
-            range(&node.location()),
-            node.name().as_slice(),
-            range(&node.operator_loc()),
-            node.value(),
-            VarType::Ivar,
-        );
-        ruby_prism::visit_instance_variable_write_node(self, node);
-    }
-
-    fn visit_class_variable_write_node(&mut self, node: &ClassVariableWriteNode<'pr>) {
-        self.check(
-            range(&node.location()),
-            node.name().as_slice(),
-            range(&node.operator_loc()),
-            node.value(),
-            VarType::Cvar,
-        );
-        ruby_prism::visit_class_variable_write_node(self, node);
+impl Checker<'_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_local_variable_write_node() {
+            let node = &node;
+            self.check(
+                range(&node.location()),
+                node.name().as_slice(),
+                range(&node.operator_loc()),
+                node.value(),
+                VarType::Lvar,
+            );
+        } else if let Some(node) = node.as_instance_variable_write_node() {
+            let node = &node;
+            self.check(
+                range(&node.location()),
+                node.name().as_slice(),
+                range(&node.operator_loc()),
+                node.value(),
+                VarType::Ivar,
+            );
+        } else if let Some(node) = node.as_class_variable_write_node() {
+            let node = &node;
+            self.check(
+                range(&node.location()),
+                node.name().as_slice(),
+                range(&node.operator_loc()),
+                node.value(),
+                VarType::Cvar,
+            );
+        }
     }
 }

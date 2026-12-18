@@ -25,7 +25,7 @@ use super::util::column;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ArrayNode, Node, Visit};
+use ruby_prism::{ArrayNode, Node};
 
 pub const COP_NAME: &str = "Style/HashAsLastArrayItem";
 
@@ -74,7 +74,9 @@ impl super::ConfiguredCop for Cfg {
             braces: self.braces,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::ArrayNode) {
+            w.on_array(&node.as_array_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -195,12 +197,5 @@ impl Walker<'_, '_> {
             corrector: Some(corrector),
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }

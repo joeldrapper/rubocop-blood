@@ -160,7 +160,15 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::WhileNode,
+            super::nodes::Kind::UntilNode,
+            super::nodes::Kind::ForNode,
+            super::nodes::Kind::CallNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -469,35 +477,31 @@ fn block_siblings<'pr>(call: &CallNode<'pr>, block: &BlockNode<'pr>) -> Vec<Sibl
     v
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
-        let body = node.statements().map(|s| s.as_node());
-        self.check(&node.as_node(), body, vec![Sibling::Node(node.predicate())]);
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
-        let body = node.statements().map(|s| s.as_node());
-        self.check(&node.as_node(), body, vec![Sibling::Node(node.predicate())]);
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
-        let body = node.statements().map(|s| s.as_node());
-        let siblings = vec![
-            Sibling::Node(node.index()),
-            Sibling::Node(node.collection()),
-        ];
-        self.check(&node.as_node(), body, siblings);
-        ruby_prism::visit_for_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = literal_block(node)
-            && self.loop_method(node)
-        {
-            self.check(&node.as_node(), block.body(), block_siblings(node, &block));
+impl Walker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_while_node() {
+            let node = &node;
+            let body = node.statements().map(|s| s.as_node());
+            self.check(&node.as_node(), body, vec![Sibling::Node(node.predicate())]);
+        } else if let Some(node) = node.as_until_node() {
+            let node = &node;
+            let body = node.statements().map(|s| s.as_node());
+            self.check(&node.as_node(), body, vec![Sibling::Node(node.predicate())]);
+        } else if let Some(node) = node.as_for_node() {
+            let node = &node;
+            let body = node.statements().map(|s| s.as_node());
+            let siblings = vec![
+                Sibling::Node(node.index()),
+                Sibling::Node(node.collection()),
+            ];
+            self.check(&node.as_node(), body, siblings);
+        } else if let Some(node) = node.as_call_node() {
+            let node = &node;
+            if let Some(block) = literal_block(node)
+                && self.loop_method(node)
+            {
+                self.check(&node.as_node(), block.body(), block_siblings(node, &block));
+            }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

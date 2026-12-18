@@ -18,7 +18,7 @@
 
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/PreferredHashMethods";
 
@@ -74,7 +74,9 @@ impl super::ConfiguredCop for Configured {
             style: self.style,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.on_send(&call);
+        }
         v.offenses
     }
 }
@@ -133,12 +135,5 @@ impl Checker {
                 .unwrap_or(method_name)
                 .to_string(),
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

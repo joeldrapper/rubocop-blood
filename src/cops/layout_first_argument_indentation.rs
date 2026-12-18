@@ -30,7 +30,7 @@ use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, display_column, line0, send_range};
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, SuperNode, Visit};
+use ruby_prism::{CallNode, Node, SuperNode};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 
@@ -221,7 +221,28 @@ impl super::ConfiguredCop for Settings {
                 numblock: file.config.target_ruby_version() >= 2.7,
             },
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::SplatNode,
+            Kind::AssocSplatNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ]) {
+            // `match_with_lvasgn`: its `=~` is not a send (its receiver and
+            // arguments still are visited).
+            if nodes.kind(id) == Kind::CallNode
+                && nodes
+                    .parent(id)
+                    .is_some_and(|p| nodes.kind(p) == Kind::MatchWriteNode)
+            {
+                continue;
+            }
+            v.on_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -678,140 +699,119 @@ fn super_range(node: &SuperNode<'_>) -> (usize, usize) {
     (start, end)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let (start, end) = range(&node.as_node());
-        let has_block = node.block().is_some_and(|b| b.as_block_node().is_some());
-        let entry = self.take_entry(start, end, has_block);
-        let (sb, se) = send_range(node);
-        let closing = closing_paren(node.closing_loc());
-        let top = entry
-            .climb
-            .map(|t| Top {
-                is_self: false,
-                ..t
-            })
-            .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
-        let call_operator = node.call_operator_loc();
-        let name = node.name().as_slice();
-        let d = Dispatch {
-            start,
-            args: args_of(node.arguments(), node.block()),
-            call: Some(CallFacts {
-                name,
-                dot: call_operator.as_ref().is_some_and(|l| l.as_slice() == b"."),
-                setter: setter(node),
-                selector_or_begin: node
-                    .message_loc()
-                    .or(node.opening_loc())
-                    .map_or(start, |l| l.start() as usize),
-            }),
-            parent: entry.parent,
-            top,
-        };
-        self.on_send(&d);
-        let send_type = !node.is_safe_navigation();
-        let parent = Parent::Send {
-            send_type,
-            aset: name == b"[]=",
-            parenthesized: closing.is_some(),
-            start,
-        };
-        let climb = (send_type && call_operator.is_some()).then_some(top);
-        if let Some(r) = node.receiver().filter(is_dispatch) {
-            self.parents.insert(range(&r), Entry { parent, climb });
-        }
-        self.record_arguments(parent, node.arguments());
-        // `find_top_level_send` tests `parent.receiver == top_level_send`,
-        // Parser's structural `==`: an argument equal to the receiver climbs
-        // too.
-        if let (Some(_), Some(r), Some(args)) = (climb, node.receiver(), node.arguments()) {
-            let mut receiver_sexp = None;
-            for a in args.arguments().iter().filter(is_dispatch) {
-                let rs = receiver_sexp.get_or_insert_with(|| self.eq.sexp(&r));
-                if self.eq.sexp(&a) == *rs {
-                    self.parents.insert(range(&a), Entry { parent, climb });
+impl Checker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            let (start, end) = range(&node.as_node());
+            let has_block = node.block().is_some_and(|b| b.as_block_node().is_some());
+            let entry = self.take_entry(start, end, has_block);
+            let (sb, se) = send_range(node);
+            let closing = closing_paren(node.closing_loc());
+            let top = entry
+                .climb
+                .map(|t| Top {
+                    is_self: false,
+                    ..t
+                })
+                .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
+            let call_operator = node.call_operator_loc();
+            let name = node.name().as_slice();
+            let d = Dispatch {
+                start,
+                args: args_of(node.arguments(), node.block()),
+                call: Some(CallFacts {
+                    name,
+                    dot: call_operator.as_ref().is_some_and(|l| l.as_slice() == b"."),
+                    setter: setter(node),
+                    selector_or_begin: node
+                        .message_loc()
+                        .or(node.opening_loc())
+                        .map_or(start, |l| l.start() as usize),
+                }),
+                parent: entry.parent,
+                top,
+            };
+            self.on_send(&d);
+            let send_type = !node.is_safe_navigation();
+            let parent = Parent::Send {
+                send_type,
+                aset: name == b"[]=",
+                parenthesized: closing.is_some(),
+                start,
+            };
+            let climb = (send_type && call_operator.is_some()).then_some(top);
+            if let Some(r) = node.receiver().filter(is_dispatch) {
+                self.parents.insert(range(&r), Entry { parent, climb });
+            }
+            self.record_arguments(parent, node.arguments());
+            // `find_top_level_send` tests `parent.receiver == top_level_send`,
+            // Parser's structural `==`: an argument equal to the receiver climbs
+            // too.
+            if let (Some(_), Some(r), Some(args)) = (climb, node.receiver(), node.arguments()) {
+                let mut receiver_sexp = None;
+                for a in args.arguments().iter().filter(is_dispatch) {
+                    let rs = receiver_sexp.get_or_insert_with(|| self.eq.sexp(&r));
+                    if self.eq.sexp(&a) == *rs {
+                        self.parents.insert(range(&a), Entry { parent, climb });
+                    }
                 }
             }
+        } else if let Some(node) = node.as_super_node() {
+            let node = &node;
+            let (start, end) = range(&node.as_node());
+            let has_block = node.block().is_some_and(|b| b.as_block_node().is_some());
+            let entry = self.take_entry(start, end, has_block);
+            let (sb, se) = super_range(node);
+            let closing = closing_paren(node.rparen_loc());
+            let top = entry
+                .climb
+                .map(|t| Top {
+                    is_self: false,
+                    ..t
+                })
+                .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
+            let d = Dispatch {
+                start,
+                args: args_of(node.arguments(), node.block()),
+                call: None,
+                parent: entry.parent,
+                top,
+            };
+            self.on_send(&d);
+        } else if let Some(node) = node.as_splat_node() {
+            let node = &node;
+            if let Some(e) = node.expression().filter(is_dispatch) {
+                let start = node.location().start() as usize;
+                self.parents.insert(
+                    range(&e),
+                    Entry {
+                        parent: Parent::Splat { start },
+                        climb: None,
+                    },
+                );
+            }
+        } else if let Some(node) = node.as_assoc_splat_node() {
+            let node = &node;
+            if let Some(e) = node.value().filter(is_dispatch) {
+                let start = node.location().start() as usize;
+                self.parents.insert(
+                    range(&e),
+                    Entry {
+                        parent: Parent::Splat { start },
+                        climb: None,
+                    },
+                );
+            }
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            let node = &node;
+            self.index_write_args(node.location().start() as usize, node.arguments());
+        } else if let Some(node) = node.as_index_or_write_node() {
+            let node = &node;
+            self.index_write_args(node.location().start() as usize, node.arguments());
+        } else if let Some(node) = node.as_index_and_write_node() {
+            let node = &node;
+            self.index_write_args(node.location().start() as usize, node.arguments());
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let (start, end) = range(&node.as_node());
-        let has_block = node.block().is_some_and(|b| b.as_block_node().is_some());
-        let entry = self.take_entry(start, end, has_block);
-        let (sb, se) = super_range(node);
-        let closing = closing_paren(node.rparen_loc());
-        let top = entry
-            .climb
-            .map(|t| Top {
-                is_self: false,
-                ..t
-            })
-            .unwrap_or_else(|| self.own_top(entry.parent, sb, se, closing));
-        let d = Dispatch {
-            start,
-            args: args_of(node.arguments(), node.block()),
-            call: None,
-            parent: entry.parent,
-            top,
-        };
-        self.on_send(&d);
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // `match_with_lvasgn`: its `=~` is not a send.
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
-    }
-
-    fn visit_splat_node(&mut self, node: &ruby_prism::SplatNode<'pr>) {
-        if let Some(e) = node.expression().filter(is_dispatch) {
-            let start = node.location().start() as usize;
-            self.parents.insert(
-                range(&e),
-                Entry {
-                    parent: Parent::Splat { start },
-                    climb: None,
-                },
-            );
-        }
-        ruby_prism::visit_splat_node(self, node);
-    }
-
-    fn visit_assoc_splat_node(&mut self, node: &ruby_prism::AssocSplatNode<'pr>) {
-        if let Some(e) = node.value().filter(is_dispatch) {
-            let start = node.location().start() as usize;
-            self.parents.insert(
-                range(&e),
-                Entry {
-                    parent: Parent::Splat { start },
-                    climb: None,
-                },
-            );
-        }
-        ruby_prism::visit_assoc_splat_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.index_write_args(node.location().start() as usize, node.arguments());
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.index_write_args(node.location().start() as usize, node.arguments());
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.index_write_args(node.location().start() as usize, node.arguments());
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }

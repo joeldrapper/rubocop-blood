@@ -29,9 +29,7 @@
 use super::util::{is_global_const, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node, Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/DeprecatedClassMethods";
 
@@ -73,7 +71,15 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -193,54 +199,50 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(Send {
-                receiver: node.receiver(),
-                name: node.name().as_slice(),
-                selector: node.message_loc(),
-                args: parser_args(node.arguments(), node.block()),
-                range: send_range(node),
-            });
+impl Walker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            if !node.is_safe_navigation() {
+                self.on_send(Send {
+                    receiver: node.receiver(),
+                    name: node.name().as_slice(),
+                    selector: node.message_loc(),
+                    args: parser_args(node.arguments(), node.block()),
+                    range: send_range(node),
+                });
+            }
+        } else if let Some(node) = node.as_call_or_write_node() {
+            let node = &node;
+            if !node.is_safe_navigation() {
+                self.on_send(op_send(
+                    node.receiver(),
+                    node.read_name().as_slice(),
+                    node.message_loc(),
+                    node.location().start(),
+                ));
+            }
+        } else if let Some(node) = node.as_call_and_write_node() {
+            let node = &node;
+            if !node.is_safe_navigation() {
+                self.on_send(op_send(
+                    node.receiver(),
+                    node.read_name().as_slice(),
+                    node.message_loc(),
+                    node.location().start(),
+                ));
+            }
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            let node = &node;
+            if !node.is_safe_navigation() {
+                self.on_send(op_send(
+                    node.receiver(),
+                    node.read_name().as_slice(),
+                    node.message_loc(),
+                    node.location().start(),
+                ));
+            }
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(op_send(
-                node.receiver(),
-                node.read_name().as_slice(),
-                node.message_loc(),
-                node.location().start(),
-            ));
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(op_send(
-                node.receiver(),
-                node.read_name().as_slice(),
-                node.message_loc(),
-                node.location().start(),
-            ));
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(op_send(
-                node.receiver(),
-                node.read_name().as_slice(),
-                node.message_loc(),
-                node.location().start(),
-            ));
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 }
 

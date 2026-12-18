@@ -27,9 +27,7 @@ use super::mixins::empty_lines_around_body::{
 use super::util::column;
 use crate::offense::Offense;
 use crate::source::SourceFile;
-use ruby_prism::{
-    BlockNode, CallNode, ForwardingSuperNode, LambdaNode, Location, Node, SuperNode, Visit,
-};
+use ruby_prism::{Location, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundBlockBody";
@@ -76,7 +74,16 @@ impl super::ConfiguredCop for Settings {
             checker: Checker::new(file, COP_NAME, KIND, self.style).with_lines_len(lines_len(file)),
             block_starts: HashMap::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::SuperNode,
+            super::nodes::Kind::ForwardingSuperNode,
+            super::nodes::Kind::BlockNode,
+            super::nodes::Kind::LambdaNode,
+        ]) {
+            v.on_node(nodes.node(id));
+        }
         v.checker.into_offenses()
     }
 }
@@ -154,44 +161,38 @@ fn body_start_line(src: &SourceFile, begin_line: usize, params: Option<Node<'_>>
     begin_line.max(last_line(src, &p.location()))
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.note_block(&node.location(), node.block());
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        self.note_block(&node.location(), node.block());
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        self.note_block(&node.location(), node.block().map(|b| b.as_node()));
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        let own = node.location().start() as usize;
-        let start = self.block_starts.get(&own).copied().unwrap_or(own);
-        self.on_block(
-            start,
-            node.opening_loc(),
-            node.closing_loc(),
-            node.parameters(),
-            node.body(),
-        );
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.on_block(
-            node.location().start() as usize,
-            node.opening_loc(),
-            node.closing_loc(),
-            node.parameters(),
-            node.body(),
-        );
-        ruby_prism::visit_lambda_node(self, node);
+impl Visitor<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            self.note_block(&node.location(), node.block());
+        } else if let Some(node) = node.as_super_node() {
+            let node = &node;
+            self.note_block(&node.location(), node.block());
+        } else if let Some(node) = node.as_forwarding_super_node() {
+            let node = &node;
+            self.note_block(&node.location(), node.block().map(|b| b.as_node()));
+        } else if let Some(node) = node.as_block_node() {
+            let node = &node;
+            let own = node.location().start() as usize;
+            let start = self.block_starts.get(&own).copied().unwrap_or(own);
+            self.on_block(
+                start,
+                node.opening_loc(),
+                node.closing_loc(),
+                node.parameters(),
+                node.body(),
+            );
+        } else if let Some(node) = node.as_lambda_node() {
+            let node = &node;
+            self.on_block(
+                node.location().start() as usize,
+                node.opening_loc(),
+                node.closing_loc(),
+                node.parameters(),
+                node.body(),
+            );
+        }
     }
 }
 

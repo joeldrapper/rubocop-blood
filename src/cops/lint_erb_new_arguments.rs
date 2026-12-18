@@ -19,7 +19,7 @@
 //! written; an omitted value (`trim_mode:`) has the label's name as source.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/ErbNewArguments";
 
@@ -67,7 +67,9 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.check(&call);
+        }
         v.offenses
     }
 }
@@ -216,11 +218,4 @@ fn kw(slot: usize, value: &[u8]) -> Vec<u8> {
     };
     out.extend_from_slice(value);
     out
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
