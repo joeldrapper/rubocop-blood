@@ -723,6 +723,11 @@ mod tests {
             run(src, &cfg(Style::Percent, 0.0, r"\S+")).1,
             "# encoding: binary\n%W(\\xC3\\xA9 b)\n"
         );
+        let src = "# encoding: binary\n%W(a#{x}\\u0061\\xC3\\xA9 b)\n";
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0.0, WORD)).1,
+            "# encoding: binary\n[\"a#{x}a\\xC3\\xA9\", 'b']\n"
+        );
         let src = "# encoding: binary\n%W(a#{x}\\u00e9 b)\n";
         let want = if ascii { "\\u00E9" } else { "\u{e9}" };
         assert_eq!(

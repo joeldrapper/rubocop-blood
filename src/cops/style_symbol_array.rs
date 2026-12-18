@@ -683,9 +683,10 @@ pub mod percent_array {
     }
 
     /// Whether Parser makes `s`'s value UTF-8 in a binary source: it has
-    /// a `\u` escape. Prism's flag for it is missing on the parts of an
-    /// interpolated symbol (ruby-prism 2.1), so a part without its own
-    /// quotes (an interpolated part) also has its source scanned.
+    /// a `\u` escape of a non-ASCII character. Prism's flag for it is
+    /// missing on the parts of an interpolated symbol (ruby-prism 2.1), so
+    /// a part without its own quotes (an interpolated part) also has its
+    /// source scanned.
     pub fn forced_utf8(s: &ruby_prism::StringNode<'_>) -> bool {
         if s.is_forced_utf8_encoding() {
             return true;
@@ -694,16 +695,34 @@ pub mod percent_array {
             return false;
         }
         let src = s.content_loc().as_slice();
+        let hex = |b: &[u8]| {
+            std::str::from_utf8(b)
+                .ok()
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+        };
         let mut i = 0;
         while i < src.len() {
-            if src[i] == b'\\' {
-                if src.get(i + 1) == Some(&b'u') {
+            if src[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            if src.get(i + 1) == Some(&b'u') {
+                let rest = &src[i + 2..];
+                let points: Vec<u32> = if rest.first() == Some(&b'{') {
+                    let close = rest.iter().position(|&b| b == b'}').unwrap_or(rest.len());
+                    rest[1..close]
+                        .split(|b| is_space(*b))
+                        .filter(|h| !h.is_empty())
+                        .filter_map(hex)
+                        .collect()
+                } else {
+                    rest.get(..4).and_then(hex).into_iter().collect()
+                };
+                if points.iter().any(|&c| c > 0x7f) {
                     return true;
                 }
-                i += 2;
-            } else {
-                i += 1;
             }
+            i += 2;
         }
         false
     }
@@ -1195,6 +1214,18 @@ mod tests {
         assert_eq!(
             run(src, &cfg(Style::Percent, 0)).1,
             format!("# encoding: binary\n{want}\n")
+        );
+        // An ASCII `\u` escape leaves the value binary.
+        let src = "# encoding: binary\n%I(a#{x}\\u0061\\xC3\\xA9 b)\n";
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0)).1,
+            "# encoding: binary\n[:\"a#{x}a\\xC3\\xA9\", :b]\n"
+        );
+        let src = "# encoding: binary\n%I(a#{x}\\u{61 e9} b)\n";
+        let want = if ascii { "a\\u00E9" } else { "a\u{e9}" };
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0)).1,
+            format!("# encoding: binary\n[:\"a#{{x}}{want}\", :b]\n")
         );
         let src = "# encoding: binary\n%I(a#{x}\\u00e9 b)\n";
         let want = if ascii { "\\u00E9" } else { "\u{e9}" };
