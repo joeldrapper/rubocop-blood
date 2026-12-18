@@ -38,12 +38,13 @@
 //! skipping that callback's remaining keywords.
 
 use super::mixins::empty_lines_around_body::{Checker, Style, first_line};
+use super::nodes::Kind;
 use super::util::{column, line0};
 use crate::offense::Offense;
 use crate::source::SourceFile;
 use ruby_prism::{
     BeginNode, BlockNode, CallNode, DefNode, ForwardingSuperNode, LambdaNode, Location, Node,
-    StatementsNode, SuperNode, Visit,
+    StatementsNode, SuperNode,
 };
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundExceptionHandlingKeywords";
@@ -104,7 +105,30 @@ impl super::ConfiguredCop for Settings {
             block_body_empty_lines: self.block_body_empty_lines,
             checker: Checker::new(file, COP_NAME, "", Style::NoEmptyLines),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::DefNode,
+            Kind::BeginNode,
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_def_node() {
+                v.enter_def_node(&n);
+            } else if let Some(n) = node.as_begin_node() {
+                v.enter_begin_node(&n);
+            } else if let Some(n) = node.as_call_node() {
+                v.enter_call_node(&n);
+            } else if let Some(n) = node.as_super_node() {
+                v.enter_super_node(&n);
+            } else if let Some(n) = node.as_forwarding_super_node() {
+                v.enter_forwarding_super_node(&n);
+            } else if let Some(n) = node.as_lambda_node() {
+                v.enter_lambda_node(&n);
+            }
+        }
         v.checker.into_offenses()
     }
 }
@@ -424,8 +448,8 @@ fn body_start_line(src: &SourceFile, begin_line: usize, params: Option<Node<'_>>
     begin_line.max(src.line_index().line_of(loc.end() as usize) + 1)
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+impl Visitor<'_, '_> {
+    fn enter_def_node(&mut self, node: &DefNode<'_>) {
         if node.equal_loc().is_none()
             && let Some(end) = node.end_keyword_loc()
         {
@@ -435,10 +459,9 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             let end_line = first_line(self.src, &end);
             self.check_body(at, handler, line, end_line, None);
         }
-        ruby_prism::visit_def_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+    fn enter_begin_node(&mut self, node: &BeginNode<'_>) {
         if node.begin_keyword_loc().is_some()
             && let Some(end) = node.end_keyword_loc()
         {
@@ -448,31 +471,27 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             let end_line = first_line(self.src, &end);
             self.check_body(at, handler, line, end_line, None);
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn enter_call_node(&mut self, node: &CallNode<'_>) {
         if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
             self.on_block(node.location().start(), &b);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
+    fn enter_super_node(&mut self, node: &SuperNode<'_>) {
         if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
             self.on_block(node.location().start(), &b);
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
+    fn enter_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'_>) {
         if let Some(b) = node.block() {
             self.on_block(node.location().start(), &b);
         }
-        ruby_prism::visit_forwarding_super_node(self, node);
     }
 
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+    fn enter_lambda_node(&mut self, node: &LambdaNode<'_>) {
         self.on_any_block(
             node.location().start(),
             node.opening_loc(),
@@ -480,7 +499,6 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             node.parameters(),
             node.body(),
         );
-        ruby_prism::visit_lambda_node(self, node);
     }
 }
 

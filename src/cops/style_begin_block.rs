@@ -8,8 +8,8 @@
 //! syntax errors and never reach a cop; the visitor still walks the whole
 //! tree rather than relying on that.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, PreExecutionNode, Visit};
 
 pub const COP_NAME: &str = "Style/BeginBlock";
 
@@ -42,24 +42,15 @@ impl super::NativeCop for BeginBlock {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
-    let mut v = Checker { offenses: vec![] };
-    v.visit(root);
-    v.offenses
-}
-
-struct Checker {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_pre_execution_node(&mut self, node: &PreExecutionNode<'pr>) {
-        let kw = node.keyword_loc();
-        self.offenses.push(Offense {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for (_, node) in nodes.of(Kind::PreExecutionNode) {
+        let kw = node.as_pre_execution_node().unwrap().keyword_loc();
+        offenses.push(Offense {
             cop_name: COP_NAME.to_string(),
             severity: Severity::Convention,
             message: MSG.to_string(),
@@ -68,8 +59,8 @@ impl<'pr> Visit<'pr> for Checker {
             correctable: false,
             ..Default::default()
         });
-        ruby_prism::visit_pre_execution_node(self, node);
     }
+    offenses
 }
 
 #[cfg(test)]
@@ -79,7 +70,7 @@ mod tests {
     fn found(src: &str) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

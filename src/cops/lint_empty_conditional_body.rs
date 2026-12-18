@@ -32,10 +32,11 @@
 //!   the node is; its `if_branch` is its sole then-statement (a `begin` for
 //!   two or more).
 
+use super::nodes::Kind;
 use super::util::{line0, offense};
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Lint/EmptyConditionalBody";
@@ -97,7 +98,36 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ProgramNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::ParenthesesNode,
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::YieldNode,
+            Kind::DefinedNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_program_node() {
+                w.enter_program_node(&n);
+            } else if let Some(n) = node.as_if_node() {
+                w.enter_if_node(&n);
+            } else if let Some(n) = node.as_unless_node() {
+                w.enter_unless_node(&n);
+            } else if let Some(n) = node.as_parentheses_node() {
+                w.enter_parentheses_node(&n);
+            } else if let Some(n) = node.as_call_node() {
+                w.enter_call_node(&n);
+            } else if let Some(n) = node.as_super_node() {
+                w.enter_super_node(&n);
+            } else if let Some(n) = node.as_yield_node() {
+                w.enter_yield_node(&n);
+            } else if let Some(n) = node.as_defined_node() {
+                w.enter_defined_node(&n);
+            }
+        }
         w.out
     }
 }
@@ -463,15 +493,14 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
+impl Walker<'_, '_> {
+    fn enter_program_node(&mut self, node: &ruby_prism::ProgramNode<'_>) {
         if let [one] = stmts(Some(node.statements())).as_slice() {
             self.set_parent(one, Parent::Root);
         }
-        ruby_prism::visit_program_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+    fn enter_if_node(&mut self, node: &IfNode<'_>) {
         let body = stmts(node.statements());
         let else_body = match node.subsequent().and_then(|s| s.as_else_node()) {
             Some(e) => stmts(e.statements()),
@@ -493,20 +522,18 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             }
             self.on_if(&c);
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn enter_unless_node(&mut self, node: &UnlessNode<'_>) {
         let body = stmts(node.statements());
         let else_body = stmts(node.else_clause().and_then(|e| e.statements()));
         self.record_if_children(&node.predicate(), &body, &else_body);
         if let Some(c) = Cond::of_unless(node) {
             self.on_if(&c);
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'pr>) {
+    fn enter_parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'_>) {
         let close = node.closing_loc().start() as usize;
         if let Some(b) = node.body() {
             match b.as_statements_node() {
@@ -518,10 +545,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 None => self.set_parent(&b, Parent::Paren(close)),
             }
         }
-        ruby_prism::visit_parentheses_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+    fn enter_call_node(&mut self, node: &ruby_prism::CallNode<'_>) {
         if let Some(cl) = node.closing_loc()
             && cl.as_slice() == b")"
         {
@@ -531,27 +557,23 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             }
             self.record_paren_args(node.arguments(), close);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+    fn enter_super_node(&mut self, node: &ruby_prism::SuperNode<'_>) {
         if let Some(cl) = node.rparen_loc() {
             self.record_paren_args(node.arguments(), cl.start() as usize);
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+    fn enter_yield_node(&mut self, node: &ruby_prism::YieldNode<'_>) {
         if let Some(cl) = node.rparen_loc() {
             self.record_paren_args(node.arguments(), cl.start() as usize);
         }
-        ruby_prism::visit_yield_node(self, node);
     }
 
-    fn visit_defined_node(&mut self, node: &ruby_prism::DefinedNode<'pr>) {
+    fn enter_defined_node(&mut self, node: &ruby_prism::DefinedNode<'_>) {
         if let Some(cl) = node.rparen_loc() {
             self.set_parent(&node.value(), Parent::Paren(cl.start() as usize));
         }
-        ruby_prism::visit_defined_node(self, node);
     }
 }

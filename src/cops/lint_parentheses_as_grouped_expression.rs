@@ -33,7 +33,7 @@ use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/ParenthesesAsGroupedExpression";
 
@@ -81,7 +81,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -89,13 +91,6 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'f, 'a> {
     file: &'f super::FileContext<'a>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 fn loc_is(loc: Option<Location<'_>>, text: &[u8]) -> bool {

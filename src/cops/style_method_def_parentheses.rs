@@ -23,8 +23,9 @@
 //! `ConfigurableEnforcedStyle`'s style detection only feeds
 //! `--auto-gen-config` and is not reproduced here.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Style/MethodDefParentheses";
 
@@ -96,7 +97,9 @@ impl super::ConfiguredCop for Config {
             src: file.source,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            v.on_def(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -105,13 +108,6 @@ struct Checker<'a> {
     cfg: &'a Config,
     src: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
 }
 
 /// Parser's `args` children, in order.

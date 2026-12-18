@@ -6,9 +6,10 @@
 //! [`super::style_trailing_body_on_method_definition::trailing_body`], which documents
 //! how Prism's `ModuleNode#body` maps onto Parser's body.
 
+use super::nodes::Kind;
 use super::style_trailing_body_on_method_definition::trailing_body;
 use crate::offense::Offense;
-use ruby_prism::{ModuleNode, Visit};
+use ruby_prism::ModuleNode;
 
 pub const COP_NAME: &str = "Style/TrailingBodyOnModule";
 
@@ -56,7 +57,9 @@ impl super::ConfiguredCop for Config {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::ModuleNode) {
+            v.on_module(&node.as_module_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -65,13 +68,6 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Config,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.on_module(node);
-        ruby_prism::visit_module_node(self, node);
-    }
 }
 
 impl Checker<'_, '_> {

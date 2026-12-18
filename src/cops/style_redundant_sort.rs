@@ -31,10 +31,11 @@
 //! `x || a.sort.first` corrects to `x  a.min ||`, as upstream's
 //! `replace_with_logical_operator` does.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Location, Node, Visit};
+use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/RedundantSort";
 
@@ -79,7 +80,7 @@ impl super::NativeCop for RedundantSort {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(file.source, &file.parse.node(), self.whitequark);
+        let mut offenses = check(file.source, file.nodes(), self.whitequark);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -87,16 +88,73 @@ impl super::ConfiguredCop for Configured {
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         whitequark,
         operand: None,
         offenses: vec![],
     };
-    v.visit(root);
+    // The old walk visited each operand of an `and`/`or` with `operand` set
+    // to it, and cleared `operand` once the operand's subtree was done.
+    // Those moments, as `(id, operand)`: set (or cleared) before node `id`
+    // is reached. Innermost (earliest) on top.
+    let mut events: Vec<(Id, Option<Operand>)> = vec![];
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::AndNode,
+        Kind::OrNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::IndexOperatorWriteNode,
+        Kind::IndexOrWriteNode,
+        Kind::IndexAndWriteNode,
+    ]) {
+        while let Some(&(at, operand)) = events.last()
+            && at <= id
+        {
+            events.pop();
+            v.operand = operand;
+        }
+        let node = nodes.node(id);
+        if let Some(n) = node.as_call_node() {
+            v.enter_call_node(&n);
+        } else if let Some(op) = node
+            .as_and_node()
+            .map(|n| n.operator_loc())
+            .or_else(|| node.as_or_node().map(|n| n.operator_loc()))
+        {
+            // Left, then right: the first child is the left operand.
+            let op = (op.start() as usize, op.end() as usize);
+            let operand = |id: Id| {
+                let loc = nodes.node(id).location();
+                Some((loc.start() as usize, loc.end() as usize, op))
+            };
+            let left = id + 1;
+            let right = nodes.subtree(left).end;
+            events.push((nodes.subtree(id).end, None));
+            events.push((right, operand(right)));
+            events.push((left, operand(left)));
+        } else if let Some(n) = node.as_call_operator_write_node() {
+            v.enter_call_operator_write_node(&n);
+        } else if let Some(n) = node.as_call_or_write_node() {
+            v.enter_call_or_write_node(&n);
+        } else if let Some(n) = node.as_call_and_write_node() {
+            v.enter_call_and_write_node(&n);
+        } else if let Some(n) = node.as_index_operator_write_node() {
+            v.enter_index_operator_write_node(&n);
+        } else if let Some(n) = node.as_index_or_write_node() {
+            v.enter_index_or_write_node(&n);
+        } else if let Some(n) = node.as_index_and_write_node() {
+            v.enter_index_and_write_node(&n);
+        }
+    }
     v.offenses
 }
+
+/// `(begin, end, operator)` of an `and`/`or` operand.
+type Operand = (usize, usize, (usize, usize));
 
 /// The accessor send, as upstream's `node`.
 struct Accessor<'pr> {
@@ -119,7 +177,7 @@ struct Checker<'s> {
     whitequark: bool,
     /// `(begin, end, operator)` of the operand of the `and`/`or` being
     /// visited.
-    operand: Option<(usize, usize, (usize, usize))>,
+    operand: Option<Operand>,
     offenses: Vec<Offense>,
 }
 
@@ -220,17 +278,6 @@ impl Checker<'_> {
                 None
             }
         }
-    }
-
-    fn visit_operand(&mut self, node: &Node<'_>, op: &Location<'_>) {
-        let loc = node.location();
-        self.operand = Some((
-            loc.start() as usize,
-            loc.end() as usize,
-            (op.start() as usize, op.end() as usize),
-        ));
-        self.visit(node);
-        self.operand = None;
     }
 
     fn check(&mut self, acc: Accessor<'_>) {
@@ -338,8 +385,8 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn enter_call_node(&mut self, node: &CallNode<'_>) {
         let loc = node.location();
         let operator = self.operand_operator(loc.start() as usize, loc.end() as usize);
         if let (Some(receiver), Some(message)) = (node.receiver(), node.message_loc()) {
@@ -358,22 +405,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: if literal_block { None } else { operator },
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
-        let op = node.operator_loc();
-        self.visit_operand(&node.left(), &op);
-        self.visit_operand(&node.right(), &op);
-    }
-
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
-        let op = node.operator_loc();
-        self.visit_operand(&node.left(), &op);
-        self.visit_operand(&node.right(), &op);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn enter_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'_>) {
         self.operand = None;
         if let (Some(receiver), Some(message)) = (node.receiver(), node.message_loc()) {
             self.check(Accessor {
@@ -387,10 +421,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn enter_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
         self.operand = None;
         if let (Some(receiver), Some(message)) = (node.receiver(), node.message_loc()) {
             self.check(Accessor {
@@ -404,10 +437,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn enter_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'_>) {
         self.operand = None;
         if let (Some(receiver), Some(message)) = (node.receiver(), node.message_loc()) {
             self.check(Accessor {
@@ -421,10 +453,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+    fn enter_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'_>) {
         self.operand = None;
         if let Some(receiver) = node.receiver() {
             self.check(Accessor {
@@ -438,10 +469,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn enter_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'_>) {
         self.operand = None;
         if let Some(receiver) = node.receiver() {
             self.check(Accessor {
@@ -455,10 +485,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+    fn enter_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'_>) {
         self.operand = None;
         if let Some(receiver) = node.receiver() {
             self.check(Accessor {
@@ -472,7 +501,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 operator: None,
             });
         }
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }
 
@@ -484,7 +512,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String, Vec<(usize, usize, String)>)> {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
-        let mut out: Vec<_> = check(&source, &parse.node(), false)
+        let mut out: Vec<_> = check(&source, &NodeIndex::build(&parse.node()), false)
             .into_iter()
             .map(|o| {
                 let edits = o

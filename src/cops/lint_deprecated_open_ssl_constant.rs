@@ -36,12 +36,13 @@
 //! * The correction removes the algorithm constant's `::` and name, then
 //!   replaces from after the dot to the end of the send.
 
+use super::nodes::Kind;
 use super::util::{
     ParserEq, is_const, is_global_const, offense, parser_args, send_range, signed_numeric,
 };
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, ConstantPathNode, Location, Node, Visit};
+use ruby_prism::{CallNode, ConstantPathNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/DeprecatedOpenSSLConstant";
 
@@ -103,7 +104,24 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.enter_call_node(&n);
+            } else if let Some(n) = node.as_call_operator_write_node() {
+                w.enter_call_operator_write_node(&n);
+            } else if let Some(n) = node.as_call_or_write_node() {
+                w.enter_call_or_write_node(&n);
+            } else if let Some(n) = node.as_call_and_write_node() {
+                w.enter_call_and_write_node(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -439,8 +457,8 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_, '_> {
+    fn enter_call_node(&mut self, node: &CallNode<'_>) {
         if !node.is_safe_navigation()
             && matches!(node.name().as_slice(), b"new" | b"digest")
             && let (Some(receiver), Some(dot), Some(selector)) = (
@@ -457,10 +475,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 args: parser_args(node.arguments(), node.block()),
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn enter_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'_>) {
         self.op_assign(
             node.is_safe_navigation(),
             node.read_name().as_slice(),
@@ -468,10 +485,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn enter_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
         self.op_assign(
             node.is_safe_navigation(),
             node.read_name().as_slice(),
@@ -479,10 +495,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn enter_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'_>) {
         self.op_assign(
             node.is_safe_navigation(),
             node.read_name().as_slice(),
@@ -490,7 +505,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 
