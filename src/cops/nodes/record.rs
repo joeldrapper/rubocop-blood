@@ -2,11 +2,20 @@
 // recording the node in its own `visit_*` (so the nodes ruby-prism's
 // visitor reaches through a typed field, which skip
 // `visit_branch_node_enter`, are recorded too) and then walking its children
-// in ruby-prism's own order.
+// in ruby-prism's own order. The enter hooks only note that `Visit::visit`
+// (not a typed field) is about to reach the next node.
 
 use super::Recorder;
 
 impl<'pr> ruby_prism::Visit<'pr> for Recorder<'pr> {
+    fn visit_branch_node_enter(&mut self, _node: ruby_prism::Node<'pr>) {
+        self.generic = true;
+    }
+
+    fn visit_leaf_node_enter(&mut self, _node: ruby_prism::Node<'pr>) {
+        self.generic = true;
+    }
+
     fn visit_alias_global_variable_node(
         &mut self,
         node: &ruby_prism::AliasGlobalVariableNode<'pr>,

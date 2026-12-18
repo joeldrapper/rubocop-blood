@@ -36,6 +36,10 @@ struct Entry<'pr> {
     parent: Id,
     /// One past the last node of this node's subtree.
     end: Id,
+    /// Whether ruby-prism's visitor reached it through `Visit::visit`
+    /// (calling `visit_branch_node_enter`/`visit_leaf_node_enter`) rather
+    /// than through a typed field of its parent.
+    entered: bool,
 }
 
 /// Every node of one file, in preorder (see the module docs).
@@ -52,6 +56,9 @@ pub struct NodeIndex<'pr> {
 pub(crate) struct Recorder<'pr> {
     entries: Vec<Entry<'pr>>,
     stack: Vec<Id>,
+    /// Set by `visit_*_node_enter`, which `Visit::visit` calls right before
+    /// the node's own `visit_*`; a typed field calls the `visit_*` directly.
+    generic: bool,
 }
 
 impl<'pr> Recorder<'pr> {
@@ -63,6 +70,7 @@ impl<'pr> Recorder<'pr> {
             node,
             parent: self.stack.last().copied().unwrap_or(NONE),
             end: NONE,
+            entered: std::mem::take(&mut self.generic),
         });
         self.stack.push(id);
     }
@@ -83,6 +91,7 @@ impl<'pr> NodeIndex<'pr> {
             // the vector grows as needed past that.
             entries: Vec::new(),
             stack: Vec::with_capacity(64),
+            generic: false,
         };
         rec.visit(root);
         let entries = rec.entries;
@@ -142,6 +151,17 @@ impl<'pr> NodeIndex<'pr> {
     pub fn parent(&self, id: Id) -> Option<Id> {
         let p = self.entries[id as usize].parent;
         (p != NONE).then_some(p)
+    }
+
+    /// Whether ruby-prism's visitor reaches node `id` through
+    /// `Visit::visit`, calling `visit_branch_node_enter` (or
+    /// `visit_leaf_node_enter`) for it, rather than through a typed field of
+    /// its parent (`visitor.visit_statements_node(..)` and the like, which
+    /// skip the enter hooks). Cops whose old walk kept a stack in the enter
+    /// hooks use it to rebuild exactly that stack.
+    #[inline]
+    pub fn entered(&self, id: Id) -> bool {
+        self.entries[id as usize].entered
     }
 
     /// The parent's node, if any.
@@ -252,6 +272,21 @@ mod tests {
         for want in &plain.0 {
             assert!(it.any(|got| got == *want), "missing {want:?}");
         }
+        // `entered` marks exactly the nodes the enter hooks see.
+        let entered: Vec<_> = idx
+            .iter()
+            .filter(|(id, _)| idx.entered(*id))
+            .map(|(id, n)| {
+                let l = n.location();
+                (l.start(), l.end(), idx.kind(id))
+            })
+            .collect();
+        assert_eq!(entered, plain.0);
+        assert!(
+            idx.ids_of(Kind::StatementsNode)
+                .iter()
+                .any(|&s| !idx.entered(s))
+        );
         // Parents enclose children; subtrees are contiguous.
         for (id, n) in idx.iter() {
             if let Some(p) = idx.parent(id) {
