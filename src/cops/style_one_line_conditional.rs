@@ -54,11 +54,12 @@
 //! * `IfThenCorrector` indents with `' ' * node.source_range.column`, a
 //!   character column.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     AndNode, CallNode, ConstantPathNode, ConstantPathTargetNode, IfNode, MatchWriteNode, Node,
-    OrNode, StatementsNode, UnlessNode, Visit,
+    OrNode, StatementsNode, UnlessNode,
 };
 use std::collections::HashSet;
 
@@ -129,16 +130,16 @@ impl super::NativeCop for OneLineConditional {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), *self, &|b, e| {
+        check(file.source, file.nodes(), *self, &|b, e| {
             file.enabled_lines(COP_NAME, b, e)
         })
     }
 }
 
-/// The offenses for `root`; `enabled(begin, end)` is `enabled_lines?`.
+/// The offenses for the file; `enabled(begin, end)` is `enabled_lines?`.
 pub fn check(
     source: &SourceFile,
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     settings: Settings,
     enabled: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<Offense> {
@@ -151,7 +152,35 @@ pub fn check(
         ignored: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::AndNode,
+        Kind::OrNode,
+        Kind::MatchWriteNode,
+        Kind::CallNode,
+        Kind::ConstantPathNode,
+        Kind::ConstantPathTargetNode,
+        Kind::IfNode,
+        Kind::UnlessNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_and_node() {
+            v.visit_and(&n);
+        } else if let Some(n) = node.as_or_node() {
+            v.visit_or(&n);
+        } else if let Some(n) = node.as_match_write_node() {
+            v.visit_match_write(&n);
+        } else if let Some(n) = node.as_call_node() {
+            v.visit_call(&n);
+        } else if let Some(n) = node.as_constant_path_node() {
+            v.visit_constant_path(&n);
+        } else if let Some(n) = node.as_constant_path_target_node() {
+            v.visit_constant_path_target(&n);
+        } else if let Some(n) = node.as_if_node() {
+            v.visit_if(&n);
+        } else if let Some(n) = node.as_unless_node() {
+            v.visit_unless(&n);
+        }
+    }
     v.offenses
 }
 
@@ -567,27 +596,24 @@ fn wrapped_arguments(args: Option<ruby_prism::ArgumentsNode<'_>>) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
+impl Checker<'_> {
+    fn visit_and(&mut self, node: &AndNode<'_>) {
         self.mark(&node.left());
         self.mark(&node.right());
-        ruby_prism::visit_and_node(self, node);
     }
 
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
+    fn visit_or(&mut self, node: &OrNode<'_>) {
         self.mark(&node.left());
         self.mark(&node.right());
-        ruby_prism::visit_or_node(self, node);
     }
 
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
+    fn visit_match_write(&mut self, node: &MatchWriteNode<'_>) {
         let l = node.call().location();
         self.match_calls
             .insert((l.start() as usize, l.end() as usize));
-        ruby_prism::visit_match_write_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn visit_call(&mut self, node: &CallNode<'_>) {
         let l = node.location();
         let is_match = self
             .match_calls
@@ -605,24 +631,21 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
+    fn visit_constant_path(&mut self, node: &ConstantPathNode<'_>) {
         if let Some(p) = node.parent() {
             self.mark(&p);
         }
-        ruby_prism::visit_constant_path_node(self, node);
     }
 
-    fn visit_constant_path_target_node(&mut self, node: &ConstantPathTargetNode<'pr>) {
+    fn visit_constant_path_target(&mut self, node: &ConstantPathTargetNode<'_>) {
         if let Some(p) = node.parent() {
             self.mark(&p);
         }
-        ruby_prism::visit_constant_path_target_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+    fn visit_if(&mut self, node: &IfNode<'_>) {
         match Cond::of_if(node) {
             // A ternary.
             None => self.mark(&node.predicate()),
@@ -631,13 +654,11 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.on_normal_if_unless(&cond, modifier);
             }
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn visit_unless(&mut self, node: &UnlessNode<'_>) {
         let cond = Cond::of_unless(node);
         self.on_normal_if_unless(&cond, node.end_keyword_loc().is_none());
-        ruby_prism::visit_unless_node(self, node);
     }
 }
 
@@ -653,18 +674,23 @@ mod tests {
             always_multiline,
             width: 2,
         };
-        check(&source, &result.node(), settings, &|_, _| true)
-            .into_iter()
-            .map(|o| {
-                (
-                    src[o.begin..o.end].to_string(),
-                    o.message.clone(),
-                    o.edits
-                        .first()
-                        .map(|e| String::from_utf8(e.replacement.clone()).unwrap()),
-                )
-            })
-            .collect()
+        check(
+            &source,
+            &NodeIndex::build(&result.node()),
+            settings,
+            &|_, _| true,
+        )
+        .into_iter()
+        .map(|o| {
+            (
+                src[o.begin..o.end].to_string(),
+                o.message.clone(),
+                o.edits
+                    .first()
+                    .map(|e| String::from_utf8(e.replacement.clone()).unwrap()),
+            )
+        })
+        .collect()
     }
 
     fn fix(src: &str) -> Option<String> {

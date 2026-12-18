@@ -15,8 +15,8 @@
 //! variable (`variable()`, without the `#`), the message quotes its source,
 //! and the correction replaces it with `{<source>}`.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{EmbeddedVariableNode, Visit};
 
 pub const COP_NAME: &str = "Style/VariableInterpolation";
 pub const COP: super::Cop = super::Cop {
@@ -59,43 +59,31 @@ impl super::ConfiguredCop for Configured {
         {
             return vec![];
         }
-        let mut v = Checker {
-            file,
-            offenses: vec![],
-        };
-        v.visit(&file.parse.node());
-        v.offenses
-    }
-}
-
-struct Checker<'a, 'f> {
-    file: &'a super::FileContext<'f>,
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_embedded_variable_node(&mut self, node: &EmbeddedVariableNode<'pr>) {
-        let loc = node.variable().location();
-        let (begin, end) = (loc.start() as usize, loc.end() as usize);
-        // `range.source` / `var_node.source`: UTF-8 buffer text.
-        let source = self.file.source.text(begin, end);
-        self.offenses.push(Offense {
-            cop_name: COP_NAME.to_string(),
-            severity: Severity::Convention,
-            message: format!(
-                "Replace interpolated variable `{source}` with expression `#{{{source}}}`."
-            ),
-            begin,
-            end,
-            correctable: true,
-            edits: vec![Edit {
+        let mut offenses = vec![];
+        for (_, node) in file.nodes().of(Kind::EmbeddedVariableNode) {
+            let node = node.as_embedded_variable_node().unwrap();
+            let loc = node.variable().location();
+            let (begin, end) = (loc.start() as usize, loc.end() as usize);
+            // `range.source` / `var_node.source`: UTF-8 buffer text.
+            let source = file.source.text(begin, end);
+            offenses.push(Offense {
+                cop_name: COP_NAME.to_string(),
+                severity: Severity::Convention,
+                message: format!(
+                    "Replace interpolated variable `{source}` with expression `#{{{source}}}`."
+                ),
                 begin,
                 end,
-                replacement: format!("{{{source}}}").into_bytes(),
-                replacement_json: None,
-            }],
-            ..Default::default()
-        });
-        ruby_prism::visit_embedded_variable_node(self, node);
+                correctable: true,
+                edits: vec![Edit {
+                    begin,
+                    end,
+                    replacement: format!("{{{source}}}").into_bytes(),
+                    replacement_json: None,
+                }],
+                ..Default::default()
+            });
+        }
+        offenses
     }
 }

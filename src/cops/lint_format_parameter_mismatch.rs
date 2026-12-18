@@ -39,7 +39,7 @@
 use super::util::{offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/FormatParameterMismatch";
 
@@ -79,7 +79,13 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if !node.is_safe_navigation()
+                && matches!(node.name().as_slice(), b"format" | b"sprintf" | b"%")
+            {
+                w.on_send(&node);
+            }
+        }
         w.offenses
     }
 }
@@ -761,17 +767,6 @@ fn format(c: &Call<'_, '_>) -> bool {
 
 fn sprintf(c: &Call<'_, '_>) -> bool {
     format_method(b"sprintf", c)
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation()
-            && matches!(node.name().as_slice(), b"format" | b"sprintf" | b"%")
-        {
-            self.on_send(node);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

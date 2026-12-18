@@ -11,9 +11,10 @@
 //! The correction is upstream's: `wrap` the branch in `<keyword> <condition>\n`
 //! and `\nend`, then `remove` from the branch's end to the condition's end.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/IfUnlessModifierOfIfUnless";
 
@@ -52,7 +53,15 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_if_node() {
+                v.visit_if(&node);
+            } else if let Some(node) = node.as_unless_node() {
+                v.visit_unless(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -109,18 +118,17 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Checker<'_, '_> {
+    fn visit_if(&mut self, node: &IfNode<'_>) {
         if node.end_keyword_loc().is_none()
             && let Some(kw) = node.if_keyword_loc()
             && kw.as_slice() == b"if"
         {
             self.check(kw, &node.predicate(), node.statements());
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn visit_unless(&mut self, node: &UnlessNode<'_>) {
         if node.end_keyword_loc().is_none() {
             self.check(
                 node.unless_keyword_loc(),
@@ -128,7 +136,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 node.statements(),
             );
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 }
 

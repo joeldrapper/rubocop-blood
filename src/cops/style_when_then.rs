@@ -24,9 +24,10 @@
 //! * The message joins the conditions' sources with `, `, as Parser's
 //!   range sources read (decoded, CRLF normalised).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Visit, WhenNode};
+use ruby_prism::WhenNode;
 
 pub const COP_NAME: &str = "Style/WhenThen";
 
@@ -63,16 +64,18 @@ impl super::NativeCop for WhenThen {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-pub fn check(source: &SourceFile, root: &ruby_prism::Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.of(Kind::WhenNode) {
+        v.on_when(&node.as_when_node().unwrap());
+    }
     v.offenses
 }
 
@@ -128,13 +131,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_when_node(&mut self, node: &WhenNode<'pr>) {
-        self.on_when(node);
-        ruby_prism::visit_when_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +139,7 @@ mod tests {
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&file, &result.node())
+        check(&file, &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

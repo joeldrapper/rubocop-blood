@@ -64,6 +64,7 @@
 //! corrector block, which upstream runs even without `-a` (on enabled
 //! lines): no offense, no `ignore_node`, a cop error at the `masgn`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::cops::util::{ParserEq, column, parser_args};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -167,7 +168,7 @@ impl super::ConfiguredCop for Config {
             ignored: vec![],
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        c.run(file.nodes());
         for e in c.errors {
             file.cop_error(e);
         }
@@ -916,47 +917,71 @@ impl<'a> Checker<'a> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_multi_write_node(&mut self, node: &MultiWriteNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_multi_write_node(self, node);
+impl Checker<'_> {
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            Kind::MultiWriteNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::BeginNode,
+            Kind::DefNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_multi_write_node() {
+                self.visit_multi_write(&n);
+            } else if let Some(n) = node.as_if_node() {
+                self.visit_if(&n);
+            } else if let Some(n) = node.as_unless_node() {
+                self.visit_unless(&n);
+            } else if let Some(n) = node.as_while_node() {
+                self.visit_while(&n);
+            } else if let Some(n) = node.as_until_node() {
+                self.visit_until(&n);
+            } else if let Some(n) = node.as_begin_node() {
+                self.visit_begin(&n);
+            } else if let Some(n) = node.as_def_node() {
+                self.visit_def(&n);
+            }
+        }
     }
 
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+    fn visit_multi_write(&mut self, node: &MultiWriteNode<'_>) {
+        self.check(node);
+    }
+
+    fn visit_if(&mut self, node: &IfNode<'_>) {
         if let Some(kw) = node.if_keyword_loc()
             && kw.as_slice() == b"if"
             && node.end_keyword_loc().is_none()
         {
             self.modifier(node.statements(), kw.start() as usize, &node.as_node());
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn visit_unless(&mut self, node: &UnlessNode<'_>) {
         if node.end_keyword_loc().is_none() {
             let kw = node.unless_keyword_loc().start() as usize;
             self.modifier(node.statements(), kw, &node.as_node());
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
+    fn visit_while(&mut self, node: &WhileNode<'_>) {
         if node.end_keyword_loc().is_none() && !node.is_begin_modifier() {
             let kw = node.while_keyword_loc().start() as usize;
             self.modifier(node.statements(), kw, &node.as_node());
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
+    fn visit_until(&mut self, node: &UntilNode<'_>) {
         if node.end_keyword_loc().is_none() && !node.is_begin_modifier() {
             let kw = node.until_keyword_loc().start() as usize;
             self.modifier(node.statements(), kw, &node.as_node());
         }
-        ruby_prism::visit_until_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+    fn visit_begin(&mut self, node: &BeginNode<'_>) {
         if node.rescue_clause().is_some() {
             for r in [
                 sole_masgn(node.statements()),
@@ -968,10 +993,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.parents.insert(r, Parent::Rescue);
             }
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+    fn visit_def(&mut self, node: &DefNode<'_>) {
         if node.receiver().is_none()
             && let Some(r) = node
                 .body()
@@ -980,7 +1004,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         {
             self.parents.insert(r, Parent::Def);
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

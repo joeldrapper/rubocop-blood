@@ -39,12 +39,13 @@
 //! two arguments is reported as plain `sample`; `shuffle[0, -3]` suggests
 //! `sample(-3)`; `first`/`last` pass only their first argument.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{send_range, signed_numeric};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, IndexAndWriteNode,
-    IndexOperatorWriteNode, IndexOrWriteNode, Location, Node, Visit,
+    IndexOperatorWriteNode, IndexOrWriteNode, Location, Node,
 };
 use std::collections::HashSet;
 
@@ -85,20 +86,45 @@ impl super::NativeCop for Sample {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let fold = file.config.parser_engine() == "parser_whitequark";
-        check(file.source, &file.parse.node(), fold)
+        check(file.source, file.nodes(), fold)
     }
 }
 
 /// Runs the cop over one parsed file; `fold` is parser_whitequark's
 /// folding of `- 1` into one literal.
-pub fn check(source: &SourceFile, root: &Node<'_>, fold: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, fold: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         fold,
         seen: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::IndexOperatorWriteNode,
+        Kind::IndexOrWriteNode,
+        Kind::IndexAndWriteNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_call_node() {
+            v.visit_call(&n);
+        } else if let Some(n) = node.as_call_operator_write_node() {
+            v.visit_call_operator_write(&n);
+        } else if let Some(n) = node.as_call_or_write_node() {
+            v.visit_call_or_write(&n);
+        } else if let Some(n) = node.as_call_and_write_node() {
+            v.visit_call_and_write(&n);
+        } else if let Some(n) = node.as_index_operator_write_node() {
+            v.visit_index_operator_write(&n);
+        } else if let Some(n) = node.as_index_or_write_node() {
+            v.visit_index_or_write(&n);
+        } else if let Some(n) = node.as_index_and_write_node() {
+            v.visit_index_and_write(&n);
+        }
+    }
     v.offenses
 }
 
@@ -121,60 +147,53 @@ fn parser_args<'pr>(
     out
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call(&mut self, node: &CallNode<'_>) {
         let args = parser_args(node.arguments(), node.block());
         let end = send_range(node).1;
         self.on_send(node.receiver(), node.name().as_slice(), &args, end);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn visit_call_operator_write(&mut self, node: &CallOperatorWriteNode<'_>) {
         self.on_op_asgn(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn visit_call_or_write(&mut self, node: &CallOrWriteNode<'_>) {
         self.on_op_asgn(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn visit_call_and_write(&mut self, node: &CallAndWriteNode<'_>) {
         self.on_op_asgn(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn visit_index_operator_write(&mut self, node: &IndexOperatorWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write(&mut self, node: &IndexOrWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn visit_index_and_write(&mut self, node: &IndexAndWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }
 
@@ -449,7 +468,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), fold);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), fold);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
@@ -505,7 +524,9 @@ mod tests {
         );
         assert_eq!(
             msg("x.shuffle[0..99999999999999999999999]", true),
-            ["Use `sample(100000000000000000000000)` instead of `shuffle[0..99999999999999999999999]`."]
+            [
+                "Use `sample(100000000000000000000000)` instead of `shuffle[0..99999999999999999999999]`."
+            ]
         );
         assert_eq!(
             msg("x.shuffle[...4294967295]", true),

@@ -12,9 +12,10 @@
 //! `node.first_argument.receiver`, unless the receiver side already matched
 //! `regexp_last_match?`; that is reproduced as a cop error.
 
+use super::nodes::NodeIndex;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/FloatDivision";
 
@@ -109,7 +110,7 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             errors: vec![],
         };
-        v.visit(&file.parse.node());
+        v.run(file.nodes());
         for e in v.errors {
             file.cop_error(e);
         }
@@ -375,10 +376,11 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
+impl Checker<'_> {
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for (_, node) in nodes.calls() {
+            self.on_send(&node);
+        }
     }
 }
 
@@ -412,7 +414,7 @@ mod tests {
             offenses: vec![],
             errors: vec![],
         };
-        v.visit(&result.node());
+        v.run(&NodeIndex::build(&result.node()));
         let offenses = v
             .offenses
             .iter()

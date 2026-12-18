@@ -49,10 +49,11 @@
 //! * Any `EnforcedOctalStyle` other than `zero_only` behaves as
 //!   `zero_with_o`.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, ImaginaryNode, IntegerNode, Visit};
+use ruby_prism::{CallNode, IntegerNode};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/NumericLiteralPrefix";
@@ -111,7 +112,31 @@ impl super::ConfiguredCop for Cfg {
             pow_receivers: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let kinds: &[Kind] = if self.whitequark {
+            &[Kind::CallNode, Kind::IntegerNode, Kind::ImaginaryNode]
+        } else {
+            &[Kind::IntegerNode, Kind::ImaginaryNode]
+        };
+        // Parser's `complex` has no `int` child: nothing under an
+        // `ImaginaryNode` is visited.
+        let mut skip_until = None;
+        for id in nodes.ids_of_any(kinds) {
+            if let Some(s) = skip_until {
+                if id < s {
+                    continue;
+                }
+                skip_until = None;
+            }
+            let node = nodes.node(id);
+            if let Some(call) = node.as_call_node() {
+                w.note_call(&call);
+            } else if let Some(int) = node.as_integer_node() {
+                w.on_int(&int);
+            } else {
+                skip_until = Some(nodes.subtree(id).end);
+            }
+        }
         w.offenses
     }
 }
@@ -388,20 +413,4 @@ impl Walker<'_> {
             }]),
         ));
     }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if self.whitequark {
-            self.note_call(node);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_integer_node(&mut self, node: &IntegerNode<'pr>) {
-        self.on_int(node);
-    }
-
-    // Parser's `complex` has no `int` child.
-    fn visit_imaginary_node(&mut self, _node: &ImaginaryNode<'pr>) {}
 }

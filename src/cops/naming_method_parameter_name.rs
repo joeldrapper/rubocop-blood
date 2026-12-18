@@ -35,9 +35,9 @@
 //!   buffer's characters from the argument's start (so `* args` with a
 //!   space is flagged as `* arg`, as upstream does).
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::Offense;
-use ruby_prism::{DefNode, Visit};
 
 pub const COP_NAME: &str = "Naming/MethodParameterName";
 
@@ -71,36 +71,22 @@ impl super::NativeCop for MethodParameterName {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            file,
-            cfg: self,
-            offenses: vec![],
-        };
-        w.visit(&file.parse.node());
-        w.offenses
-    }
-}
-
-struct Walker<'a, 'f> {
-    file: &'a super::FileContext<'f>,
-    cfg: &'a Cfg,
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        if let Some(params) = node.parameters() {
-            let params = uncommunicative_name::params_of(self.file.source, &params);
-            uncommunicative_name::check(
-                self.file.source,
-                COP_NAME,
-                "method parameter",
-                &self.cfg.settings,
-                &params,
-                &mut self.offenses,
-            );
+        let mut offenses = vec![];
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            let node = node.as_def_node().unwrap();
+            if let Some(params) = node.parameters() {
+                let params = uncommunicative_name::params_of(file.source, &params);
+                uncommunicative_name::check(
+                    file.source,
+                    COP_NAME,
+                    "method parameter",
+                    &self.settings,
+                    &params,
+                    &mut offenses,
+                );
+            }
         }
-        ruby_prism::visit_def_node(self, node);
+        offenses
     }
 }
 
