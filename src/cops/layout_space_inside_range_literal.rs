@@ -16,8 +16,9 @@
 //! No tokens: the cop and `RangeHelp#range_between` only use node locations
 //! and the source.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{RangeNode, Visit};
+use ruby_prism::RangeNode;
 
 pub const COP_NAME: &str = "Layout/SpaceInsideRangeLiteral";
 
@@ -60,7 +61,9 @@ impl super::ConfiguredCop for Settings {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::RangeNode) {
+            v.check(&node.as_range_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -129,13 +132,5 @@ impl Checker<'_> {
                 .iter()
                 .all(|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')))
         .then_some((begin, end))
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    /// `on_irange` / `on_erange`.
-    fn visit_range_node(&mut self, node: &RangeNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_range_node(self, node);
     }
 }

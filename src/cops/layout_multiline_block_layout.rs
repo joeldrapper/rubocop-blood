@@ -18,6 +18,7 @@
 //!
 //! No tokens: the cop only uses node locations and the source.
 
+use super::nodes::Kind;
 use super::util::{column, line_end_of, line0};
 use crate::config::Value;
 use crate::corrector::Corrector;
@@ -84,7 +85,24 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                v.on_call(&n);
+            } else if let Some(n) = node.as_super_node() {
+                v.on_super(&n);
+            } else if let Some(n) = node.as_forwarding_super_node() {
+                v.on_forwarding_super(&n);
+            } else if let Some(n) = node.as_lambda_node() {
+                v.on_lambda(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -493,8 +511,8 @@ fn parser_args<'pr>(params: Option<Node<'pr>>) -> Option<BlockParametersNode<'pr
     (p.parameters().is_some() || p.locals().iter().next().is_some()).then_some(p)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+impl Checker<'_, '_> {
+    fn on_call<'pr>(&mut self, node: &ruby_prism::CallNode<'pr>) {
         if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
             let l = node.location();
             self.on_block(&Block {
@@ -505,10 +523,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 body: b.body(),
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+    fn on_super<'pr>(&mut self, node: &ruby_prism::SuperNode<'pr>) {
         if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
             let l = node.location();
             self.on_block(&Block {
@@ -519,10 +536,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 body: b.body(),
             });
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
+    fn on_forwarding_super<'pr>(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
         if let Some(b) = node.block() {
             let l = node.location();
             self.on_block(&Block {
@@ -533,10 +549,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 body: b.body(),
             });
         }
-        ruby_prism::visit_forwarding_super_node(self, node);
     }
 
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+    fn on_lambda<'pr>(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
         let l = node.location();
         self.on_block(&Block {
             begin: l.start() as usize,
@@ -545,6 +560,5 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             closing: node.closing_loc(),
             body: node.body(),
         });
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

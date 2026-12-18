@@ -15,10 +15,11 @@
 //! heredoc's range is its opening in both). The checked text runs from the
 //! end of the last element to the `]`.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::Offense;
 use crate::source::LineIndex;
-use ruby_prism::{ArrayNode, Visit};
+use ruby_prism::ArrayNode;
 use std::collections::HashSet;
 
 use super::style_trailing_comma_in_arguments::trailing_comma::{self, Ctx, Item, Style, Subject};
@@ -67,6 +68,7 @@ impl super::ConfiguredCop for Config {
             &file.source.raw,
             file.source.line_index(),
             file.parse,
+            file.nodes(),
             self.style,
         )
     }
@@ -77,6 +79,7 @@ pub fn check(
     src: &[u8],
     lines: &LineIndex,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     style: Style,
 ) -> Vec<Offense> {
     let comments = trailing_comma::comment_index(parse, lines);
@@ -91,7 +94,9 @@ pub fn check(
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(&parse.node());
+    for (_, node) in nodes.of(Kind::ArrayNode) {
+        v.on_array(&node.as_array_node().unwrap());
+    }
     v.offenses
 }
 
@@ -158,13 +163,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,7 +172,13 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let lines = LineIndex::new(src.as_bytes());
-        let mut offs = check(src.as_bytes(), &lines, &result, style);
+        let mut offs = check(
+            src.as_bytes(),
+            &lines,
+            &result,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            style,
+        );
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {

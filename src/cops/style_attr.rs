@@ -37,11 +37,10 @@
 //! upstream does (so `attr :a, :b, true` becomes `attr_accessor :a, :b,
 //! true`).
 
+use super::nodes::{Id, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallNode, ClassNode, DefNode, ForwardingSuperNode, LambdaNode, Node, SuperNode,
-    Visit,
-};
+use ruby_prism::{BlockNode, CallNode, Node};
+use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/Attr";
 
@@ -87,52 +86,40 @@ impl super::NativeCop for Attr {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self)
+        check(file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
-        frames: vec![],
+        nodes,
+        defines_attr: HashMap::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, call) in nodes.calls() {
+        v.check_call(id, &call);
+    }
     v.offenses
-}
-
-/// A Parser `class` or `block` ancestor.
-struct Frame<'pr> {
-    /// The node `define_attr_method?` searches; `None` for a block that is
-    /// not `class_eval?` (always allowed).
-    scope: Option<Node<'pr>>,
-    /// Cached `define_attr_method?`.
-    defines_attr: Option<bool>,
 }
 
 struct Checker<'a, 'pr> {
     cfg: &'a Config,
-    frames: Vec<Frame<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
+    /// Cached `define_attr_method?`, by the id of the frame's scope.
+    defines_attr: HashMap<Id, bool>,
     offenses: Vec<Offense>,
 }
 
-/// Searches for `(def :attr ...)`.
-struct FindAttrDef {
-    found: bool,
-}
-
-impl<'pr> Visit<'pr> for FindAttrDef {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        if self.found {
-            return;
-        }
-        if node.receiver().is_none() && node.name().as_slice() == b"attr" {
-            self.found = true;
-            return;
-        }
-        ruby_prism::visit_def_node(self, node);
-    }
+/// Whether the node at `id` holds `(def :attr ...)`.
+fn find_attr_def(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    nodes.subtree(id).any(|d| {
+        nodes
+            .node(d)
+            .as_def_node()
+            .is_some_and(|def| def.receiver().is_none() && def.name().as_slice() == b"attr")
+    })
 }
 
 fn is_boolean(node: &Node<'_>) -> bool {
@@ -149,42 +136,55 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         }
     }
 
-    /// Pushes a frame for a Prism block if it is a Parser `block`.
-    fn enter_block(&mut self, block: Option<BlockNode<'pr>>, scope: Option<Node<'pr>>) -> bool {
-        match block {
-            Some(b) if self.plain_block(b.parameters()) => {
-                self.frames.push(Frame {
-                    scope,
-                    defines_attr: None,
-                });
-                true
-            }
-            _ => false,
-        }
+    /// Whether a Prism block is a Parser `block`.
+    fn is_block(&self, block: Option<BlockNode<'_>>) -> bool {
+        block.is_some_and(|b| self.plain_block(b.parameters()))
     }
 
-    fn leave(&mut self, pushed: bool) {
-        if pushed {
-            self.frames.pop();
-        }
+    /// The innermost Parser `class` or `block` at or around node `id`: the
+    /// id of the node `define_attr_method?` searches, `None` for a block
+    /// that is not `class_eval?` (always allowed). A call's own block counts:
+    /// its frame covers the whole call.
+    fn frame(&self, id: Id) -> Option<Option<Id>> {
+        let nodes = self.nodes;
+        std::iter::once(id)
+            .chain(nodes.ancestors(id))
+            .find_map(|a| {
+                let node = nodes.node(a);
+                if let Some(call) = node.as_call_node() {
+                    self.is_block(call.block().and_then(|b| b.as_block_node()))
+                        .then(|| class_eval(&call).then_some(a))
+                } else if let Some(sup) = node.as_super_node() {
+                    self.is_block(sup.block().and_then(|b| b.as_block_node()))
+                        .then_some(None)
+                } else if let Some(sup) = node.as_forwarding_super_node() {
+                    self.is_block(sup.block()).then_some(None)
+                } else if let Some(lambda) = node.as_lambda_node() {
+                    self.plain_block(lambda.parameters()).then_some(None)
+                } else if node.as_class_node().is_some() {
+                    Some(Some(a))
+                } else {
+                    None
+                }
+            })
     }
 
     /// `allowed_context?`
-    fn allowed_context(&mut self) -> bool {
-        let Some(frame) = self.frames.last_mut() else {
+    fn allowed_context(&mut self, id: Id) -> bool {
+        let Some(frame) = self.frame(id) else {
             return false;
         };
-        let Some(scope) = &frame.scope else {
+        let Some(scope) = frame else {
             return true;
         };
-        *frame.defines_attr.get_or_insert_with(|| {
-            let mut f = FindAttrDef { found: false };
-            f.visit(scope);
-            f.found
-        })
+        let nodes = self.nodes;
+        *self
+            .defines_attr
+            .entry(scope)
+            .or_insert_with(|| find_attr_def(nodes, scope))
     }
 
-    fn check_call(&mut self, call: &CallNode<'pr>) {
+    fn check_call(&mut self, id: Id, call: &CallNode<'pr>) {
         if call.receiver().is_some() || call.name().as_slice() != b"attr" {
             return;
         }
@@ -201,7 +201,7 @@ impl<'a, 'pr> Checker<'a, 'pr> {
         {
             args.push(b);
         }
-        if args.is_empty() || self.allowed_context() {
+        if args.is_empty() || self.allowed_context(id) {
             return;
         }
         let replacement: &str = match args.last() {
@@ -241,51 +241,6 @@ fn class_eval(call: &CallNode<'_>) -> bool {
         && call.arguments().is_none()
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let scope = class_eval(node).then(|| node.as_node());
-        let pushed = self.enter_block(node.block().and_then(|b| b.as_block_node()), scope);
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let pushed = self.enter_block(node.block().and_then(|b| b.as_block_node()), None);
-        ruby_prism::visit_super_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        let pushed = self.enter_block(node.block(), None);
-        ruby_prism::visit_forwarding_super_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let pushed = if self.plain_block(node.parameters()) {
-            self.frames.push(Frame {
-                scope: None,
-                defines_attr: None,
-            });
-            true
-        } else {
-            false
-        };
-        ruby_prism::visit_lambda_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.frames.push(Frame {
-            scope: Some(node.as_node()),
-            defines_attr: None,
-        });
-        ruby_prism::visit_class_node(self, node);
-        self.frames.pop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,7 +252,7 @@ mod tests {
             numblock: true,
             itblock: true,
         };
-        let mut offs: Vec<(usize, String)> = check(&result.node(), &cfg)
+        let mut offs: Vec<(usize, String)> = check(&NodeIndex::build(&result.node()), &cfg)
             .into_iter()
             .map(|o| (o.begin, o.message))
             .collect();

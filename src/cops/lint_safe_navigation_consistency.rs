@@ -26,10 +26,11 @@
 //! * `nil_methods` is shared with `Lint/SafeNavigationChain`
 //!   (`util::nil_methods`).
 
+use super::nodes::Kind;
 use super::util::{literal_block, nil_methods, offense, operator_method};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/SafeNavigationConsistency";
@@ -78,7 +79,9 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        for id in file.nodes().ids_of_any(&[Kind::AndNode, Kind::OrNode]) {
+            w.on_logical(file.nodes().node(id));
+        }
         w.offenses
     }
 }
@@ -333,16 +336,4 @@ fn guaranteed_by(guard: &Operand<'_>, op: &Operand<'_>) -> bool {
         }
     }
     !guard.csend() || truth == Truth::Truthy
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
-        self.on_logical(&node.as_node());
-        ruby_prism::visit_and_node(self, node);
-    }
-
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
-        self.on_logical(&node.as_node());
-        ruby_prism::visit_or_node(self, node);
-    }
 }

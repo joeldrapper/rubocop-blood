@@ -7,9 +7,9 @@
 //! the same `END` range. The cop reads no parameters; `Severity`,
 //! `AutoCorrect` and `Safe`/`SafeAutoCorrect` are applied by the runner.
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{PostExecutionNode, Visit};
 
 pub const COP_NAME: &str = "Style/EndBlock";
 
@@ -46,35 +46,27 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut v = Checker { offenses: vec![] };
-        v.visit(&file.parse.node());
-        v.offenses
-    }
-}
-
-struct Checker {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_post_execution_node(&mut self, node: &PostExecutionNode<'pr>) {
-        let kw = node.keyword_loc();
-        let (begin, end) = ((kw.start() as usize), (kw.end() as usize));
-        self.offenses.push(Offense {
-            cop_name: COP_NAME.to_string(),
-            severity: Severity::Convention,
-            message: MSG.to_string(),
-            begin,
-            end,
-            correctable: true,
-            edits: vec![Edit {
+        let mut offenses = vec![];
+        for (_, node) in file.nodes().of(Kind::PostExecutionNode) {
+            let node = node.as_post_execution_node().unwrap();
+            let kw = node.keyword_loc();
+            let (begin, end) = ((kw.start() as usize), (kw.end() as usize));
+            offenses.push(Offense {
+                cop_name: COP_NAME.to_string(),
+                severity: Severity::Convention,
+                message: MSG.to_string(),
                 begin,
                 end,
-                replacement: b"at_exit".to_vec(),
-                replacement_json: None,
-            }],
-            ..Default::default()
-        });
-        ruby_prism::visit_post_execution_node(self, node);
+                correctable: true,
+                edits: vec![Edit {
+                    begin,
+                    end,
+                    replacement: b"at_exit".to_vec(),
+                    replacement_json: None,
+                }],
+                ..Default::default()
+            });
+        }
+        offenses
     }
 }

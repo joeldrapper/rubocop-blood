@@ -18,10 +18,11 @@
 //!   variable, constant, constant path, call, index); only
 //!   InstanceVariableOrWriteNode offends.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Lint/DisjunctiveAssignmentInConstructor";
 
@@ -63,7 +64,9 @@ impl super::NativeCop for DisjunctiveAssignmentInConstructor {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -128,12 +131,5 @@ impl Walker {
                 ));
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
