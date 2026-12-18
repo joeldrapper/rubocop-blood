@@ -36,10 +36,11 @@
 //!   NumberedParametersNode/ItParametersNode.
 //! * `def`/`defs` = Prism's DefNode (its receiver and parameters inside it).
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, DefNode, LambdaNode, Node, ReturnNode, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/NonLocalExitFromIterator";
 
@@ -79,13 +80,47 @@ impl super::NativeCop for NonLocalExitFromIterator {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            cfg: self,
-            frames: vec![],
-            offenses: vec![],
-        };
-        w.visit(&file.parse.node());
-        w.offenses
+        let nodes = file.nodes();
+        let w = Walker { cfg: self };
+        let mut offenses = vec![];
+        for (id, n) in nodes.of(Kind::ReturnNode) {
+            let node = n.as_return_node().unwrap();
+            if node.arguments().is_some() {
+                continue;
+            }
+            // The frames the old walk had pushed, innermost first: every
+            // CallNode with a BlockNode, LambdaNode and DefNode ancestor.
+            for a in nodes.ancestors(id) {
+                let frame = match nodes.node(a) {
+                    Node::CallNode { .. } => {
+                        let call = nodes.node(a).as_call_node().unwrap();
+                        match call.block().and_then(|b| b.as_block_node()) {
+                            Some(block) => w.block_frame(&call, &block),
+                            None => continue,
+                        }
+                    }
+                    Node::LambdaNode { .. } | Node::DefNode { .. } => Frame::Stop,
+                    _ => continue,
+                };
+                match frame {
+                    Frame::Stop => break,
+                    Frame::Skip => continue,
+                    Frame::Offend => {
+                        let kw = node.keyword_loc();
+                        offenses.push(offense(
+                            COP_NAME,
+                            Severity::Warning,
+                            MSG.to_string(),
+                            kw.start() as usize,
+                            kw.end() as usize,
+                            None,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        offenses
     }
 }
 
@@ -102,17 +137,9 @@ enum Frame {
 
 struct Walker<'c> {
     cfg: &'c Cfg,
-    frames: Vec<Frame>,
-    offenses: Vec<Offense>,
 }
 
 impl Walker<'_> {
-    fn with_frame(&mut self, frame: Frame, f: impl FnOnce(&mut Self)) {
-        self.frames.push(frame);
-        f(self);
-        self.frames.pop();
-    }
-
     fn block_frame(&self, call: &CallNode<'_>, block: &BlockNode<'_>) -> Frame {
         let name = call.name();
         let name = name.as_slice();
@@ -163,49 +190,5 @@ impl Walker<'_> {
                 }
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        match node.block().and_then(|b| b.as_block_node()) {
-            Some(block) => {
-                let frame = self.block_frame(node, &block);
-                self.with_frame(frame, |w| ruby_prism::visit_call_node(w, node));
-            }
-            None => ruby_prism::visit_call_node(self, node),
-        }
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.with_frame(Frame::Stop, |w| ruby_prism::visit_lambda_node(w, node));
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.with_frame(Frame::Stop, |w| ruby_prism::visit_def_node(w, node));
-    }
-
-    fn visit_return_node(&mut self, node: &ReturnNode<'pr>) {
-        if node.arguments().is_none() {
-            for frame in self.frames.iter().rev() {
-                match frame {
-                    Frame::Stop => break,
-                    Frame::Skip => continue,
-                    Frame::Offend => {
-                        let kw = node.keyword_loc();
-                        self.offenses.push(offense(
-                            COP_NAME,
-                            Severity::Warning,
-                            MSG.to_string(),
-                            kw.start() as usize,
-                            kw.end() as usize,
-                            None,
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-        ruby_prism::visit_return_node(self, node);
     }
 }

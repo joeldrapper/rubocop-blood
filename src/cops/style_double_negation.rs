@@ -36,6 +36,7 @@
 //! * Upstream's `NoMethodError`s (a nil body or last child, a location-less
 //!   `args`) are reproduced as cop errors, with no offense.
 
+use super::nodes::{Id, Kind as K, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
@@ -93,11 +94,13 @@ impl super::ConfiguredCop for Configured {
             idx,
             len: file.source.raw.len(),
             style: self.style,
-            stack: Vec::new(),
+            nodes: file.nodes(),
             offenses: Vec::new(),
             errors: Vec::new(),
         };
-        c.visit(&file.parse.node());
+        for (id, call) in c.nodes.calls() {
+            c.check(id, &call);
+        }
         for (begin, message) in c.errors {
             let (line, column) = idx.line_col(begin);
             file.cop_error(super::CopError {
@@ -166,7 +169,7 @@ struct Checker<'a, 'pr> {
     idx: &'a LineIndex,
     len: usize,
     style: Style,
-    stack: Vec<Node<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
     offenses: Vec<Offense>,
     /// (start of the node whose `on_send` raised, method called on nil).
     errors: Vec<(usize, Crash)>,
@@ -185,12 +188,43 @@ fn no_args(c: &CallNode<'_>) -> bool {
     c.arguments().is_none() && c.block().is_none()
 }
 
-impl<'pr> Checker<'_, 'pr> {
+impl<'a, 'pr> Checker<'a, 'pr> {
+    /// The stack the old visitor kept at `id` (outermost first, `id`
+    /// included): each node `visit_branch_node_enter` saw, plus another
+    /// copy of each typed child `enter_typed_children!` pushed (so an
+    /// entered one of those kinds is there twice).
+    fn stack(&self, id: Id) -> Vec<&'a Node<'pr>> {
+        let nodes = self.nodes;
+        let mut chain: Vec<Id> = nodes.ancestors(id).collect();
+        chain.reverse();
+        chain.push(id);
+        let mut stack = Vec::with_capacity(chain.len() + 4);
+        for a in chain {
+            if nodes.entered(a) {
+                stack.push(nodes.node(a));
+            }
+            if matches!(
+                nodes.kind(a),
+                K::ArgumentsNode
+                    | K::BlockArgumentNode
+                    | K::BlockNode
+                    | K::ElseNode
+                    | K::EnsureNode
+                    | K::ParametersNode
+                    | K::RescueNode
+                    | K::StatementsNode
+            ) {
+                stack.push(nodes.node(a));
+            }
+        }
+        stack
+    }
+
     fn line(&self, byte: usize) -> usize {
         self.idx.line_of(byte)
     }
 
-    fn check(&mut self, call: &CallNode<'pr>) {
+    fn check(&mut self, id: Id, call: &CallNode<'pr>) {
         // `(send (send _ :!) :!)` and `prefix_bang?`.
         if !is_send_bang(call) || !no_args(call) {
             return;
@@ -209,8 +243,9 @@ impl<'pr> Checker<'_, 'pr> {
         }
         let range = loc_range(&call.as_node());
         // The stack's top is `call` itself.
-        let n = self.stack.len();
-        let ancestors = &self.stack[..n.saturating_sub(1)];
+        let stack = self.stack(id);
+        let n = stack.len();
+        let ancestors = &stack[..n.saturating_sub(1)];
         // part_of_longer_negation?
         if let Some(parent) = ancestors.last().and_then(|p| p.as_call_node())
             && is_send_bang(&parent)
@@ -256,16 +291,16 @@ impl<'pr> Checker<'_, 'pr> {
 
     /// The Parser ancestors of `node` (innermost first), from its Prism
     /// ancestors (outermost first).
-    fn parser_ancestors(&self, prism: &[Node<'pr>], node: Node<'pr>) -> Vec<Anc<'pr>> {
+    fn parser_ancestors(&self, prism: &[&Node<'pr>], node: Node<'pr>) -> Vec<Anc<'pr>> {
         let mut out = Vec::new();
         for i in (0..prism.len()).rev() {
             let child = if i + 1 < prism.len() {
-                &prism[i + 1]
+                prism[i + 1]
             } else {
                 &node
             };
-            let grand = if i > 0 { Some(&prism[i - 1]) } else { None };
-            self.map_ancestor(&prism[i], child, grand, &mut out);
+            let grand = if i > 0 { Some(prism[i - 1]) } else { None };
+            self.map_ancestor(prism[i], child, grand, &mut out);
         }
         out
     }
@@ -866,32 +901,6 @@ impl<'pr> Visit<'pr> for Kids<'pr> {
     }
     fn visit_leaf_node_leave(&mut self) {
         self.depth -= 1;
-    }
-
-    enter_typed_children!(
-        visit_arguments_node: ArgumentsNode,
-        visit_block_argument_node: BlockArgumentNode,
-        visit_block_node: BlockNode,
-        visit_else_node: ElseNode,
-        visit_ensure_node: EnsureNode,
-        visit_parameters_node: ParametersNode,
-        visit_rescue_node: RescueNode,
-        visit_statements_node: StatementsNode,
-    );
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 
     enter_typed_children!(

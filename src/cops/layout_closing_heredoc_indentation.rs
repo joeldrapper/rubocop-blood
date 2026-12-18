@@ -27,11 +27,12 @@
 //! * `source_line` / `indent_level`: the line's text (as Parser's buffer
 //!   holds it) and its count of leading spaces.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::line0;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Layout/ClosingHeredocIndentation";
 
@@ -72,7 +73,19 @@ impl super::ConfiguredCop for Cfg {
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let ids = nodes.ids_of_any(&[
+            Kind::StringNode,
+            Kind::InterpolatedStringNode,
+            Kind::XStringNode,
+            Kind::InterpolatedXStringNode,
+        ]);
+        for id in ids {
+            // The old walk checked heredocs in the enter hooks.
+            if nodes.entered(id) {
+                w.on_heredoc(nodes, id);
+            }
+        }
         w.offenses
     }
 }
@@ -132,7 +145,12 @@ fn args_of(args: Option<ruby_prism::ArgumentsNode<'_>>) -> Vec<Range> {
         .unwrap_or_default()
 }
 
-fn write_send(loc: Location<'_>, receiver: Option<Node<'_>>, csend: bool, args: Vec<Range>) -> Frame {
+fn write_send(
+    loc: Location<'_>,
+    receiver: Option<Node<'_>>,
+    csend: bool,
+    args: Vec<Range>,
+) -> Frame {
     let receiver = receiver.map(|r| range(&r.location()));
     Frame::Write(Send {
         range: range(&loc),
@@ -157,16 +175,17 @@ fn match_with_lvasgn(c: &ruby_prism::CallNode<'_>, legacy_static_regexp: bool) -
         Some(r) if r.as_regular_expression_node().is_some() => true,
         Some(r) => {
             legacy_static_regexp
-                && r.as_interpolated_regular_expression_node().is_some_and(|re| {
-                    re.parts().iter().all(|p| {
-                        p.as_string_node().is_some()
-                            || p.as_embedded_statements_node().is_some_and(|e| {
-                                e.statements().is_none_or(|s| {
-                                    s.body().iter().all(|b| b.as_string_node().is_some())
+                && r.as_interpolated_regular_expression_node()
+                    .is_some_and(|re| {
+                        re.parts().iter().all(|p| {
+                            p.as_string_node().is_some()
+                                || p.as_embedded_statements_node().is_some_and(|e| {
+                                    e.statements().is_none_or(|s| {
+                                        s.body().iter().all(|b| b.as_string_node().is_some())
+                                    })
                                 })
-                            })
+                        })
                     })
-                })
         }
         None => false,
     }
@@ -196,7 +215,12 @@ fn frame_of(node: &Node<'_>, legacy_static_regexp: bool) -> Frame {
         return write_send(n.location(), n.receiver(), n.is_safe_navigation(), vec![]);
     }
     if let Some(n) = node.as_call_target_node() {
-        return write_send(n.location(), Some(n.receiver()), n.is_safe_navigation(), vec![]);
+        return write_send(
+            n.location(),
+            Some(n.receiver()),
+            n.is_safe_navigation(),
+            vec![],
+        );
     }
     if let Some(n) = node.as_index_operator_write_node() {
         let args = args_of(n.arguments());
@@ -212,7 +236,12 @@ fn frame_of(node: &Node<'_>, legacy_static_regexp: bool) -> Frame {
     }
     if let Some(n) = node.as_index_target_node() {
         let args = args_of(n.arguments());
-        return write_send(n.location(), Some(n.receiver()), n.is_safe_navigation(), args);
+        return write_send(
+            n.location(),
+            Some(n.receiver()),
+            n.is_safe_navigation(),
+            args,
+        );
     }
     if node.as_arguments_node().is_some() {
         return Frame::Transparent;
@@ -329,7 +358,9 @@ impl Walker<'_> {
                 return send.start;
             };
             match self.parent(i, send.range) {
-                Parent::Send { send: p, frame: pf, .. } if !p.csend => {
+                Parent::Send {
+                    send: p, frame: pf, ..
+                } if !p.csend => {
                     send = p;
                     frame = pf;
                 }
@@ -342,7 +373,8 @@ impl Walker<'_> {
         self.src.line_text(line0(self.src, byte)).into_owned()
     }
 
-    fn on_heredoc(&mut self, node: &Node<'_>) {
+    fn on_heredoc(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        let node = nodes.node(id);
         let raw = &self.src.raw[..];
         let Some((open, end)) = heredoc(node, raw) else {
             return;
@@ -354,6 +386,14 @@ impl Walker<'_> {
         if opening_indent == closing_indent {
             return;
         }
+        // The old walk's stack: a frame for each branch node the enter
+        // hooks saw, outermost first.
+        let mut chain: Vec<Id> = nodes.ancestors(id).filter(|&a| nodes.entered(a)).collect();
+        chain.reverse();
+        self.stack = chain
+            .into_iter()
+            .map(|a| frame_of(nodes.node(a), self.legacy_static_regexp))
+            .collect();
         let top = self.stack.len();
         let (argument, correct) = match self.parent(top, range(&node.location())) {
             Parent::Send {
@@ -406,20 +446,5 @@ impl Walker<'_> {
         );
         o.correctable = true;
         self.offenses.push(o);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.on_heredoc(&node);
-        self.stack.push(frame_of(&node, self.legacy_static_regexp));
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.on_heredoc(&node);
     }
 }

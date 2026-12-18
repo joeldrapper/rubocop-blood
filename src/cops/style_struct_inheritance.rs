@@ -87,7 +87,7 @@ impl super::NativeCop for StructInheritance {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(file.source, &file.parse.node(), self);
+        let mut offenses = check(file.source, file.nodes(), self);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -95,14 +95,16 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>, cfg: &Cfg) -> Vec<Offense> {
     let mut v = Visitor {
         src: &source.raw,
         source,
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, n) in nodes.of(super::nodes::Kind::ClassNode) {
+        v.on_class(&n.as_class_node().unwrap());
+    }
     v.offenses
 }
 
@@ -111,13 +113,6 @@ struct Visitor<'a> {
     source: &'a SourceFile,
     cfg: &'a Cfg,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.on_class(node);
-        ruby_prism::visit_class_node(self, node);
-    }
 }
 
 impl Visitor<'_> {
@@ -349,16 +344,20 @@ mod tests {
             safe: false,
         };
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&source, &result.node(), &cfg)
-            .into_iter()
-            .map(|o| {
-                let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
-                (
-                    src[o.begin..o.end].to_string(),
-                    String::from_utf8(fixed).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            &source,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            &cfg,
+        )
+        .into_iter()
+        .map(|o| {
+            let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
+            (
+                src[o.begin..o.end].to_string(),
+                String::from_utf8(fixed).unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn run(src: &str) -> Vec<(String, String)> {

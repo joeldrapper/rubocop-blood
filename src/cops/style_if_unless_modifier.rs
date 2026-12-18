@@ -41,6 +41,7 @@
 //! * Replacements are the source as Parser's buffer holds it: re-encoded to
 //!   UTF-8 (raw bytes for a binary source), CRLF as LF.
 
+use super::nodes::{Id, Kind as NK, NodeIndex};
 use crate::cops::style_while_until_modifier::statement_modifier;
 use crate::directives::{Comment, CommentConfig, before_comment};
 use crate::offense::{Edit, Offense, Severity};
@@ -243,9 +244,10 @@ impl super::NativeCop for IfUnlessModifier {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
+        check_nodes(
             file.source,
             file.parse,
+            file.nodes(),
             self,
             file.comment_config,
             file.ignore_disable_comments,
@@ -255,9 +257,23 @@ impl super::ConfiguredCop for Settings {
 
 /// Runs the cop over one parsed file. `cc` is the file's directives,
 /// `ignore_disable_comments` upstream's option of that name.
+#[cfg(test)]
 pub fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
+    cfg: &Settings,
+    cc: Option<&CommentConfig>,
+    ignore_disable_comments: bool,
+) -> Vec<Offense> {
+    let nodes = NodeIndex::build(&parse.node());
+    check_nodes(source, parse, &nodes, cfg, cc, ignore_disable_comments)
+}
+
+/// [`check`] with the file's node index.
+pub fn check_nodes<'pr>(
+    source: &SourceFile,
+    parse: &ruby_prism::ParseResult<'_>,
+    nodes: &'pr NodeIndex<'pr>,
     cfg: &Settings,
     cc: Option<&CommentConfig>,
     ignore_disable_comments: bool,
@@ -288,7 +304,43 @@ pub fn check(
         seen: HashSet::new(),
         offenses: vec![],
     };
-    w.visit(&parse.node());
+    // Replay the old walk's stack: the enter hook pushed every branch node
+    // it saw (and ran `on_if` for an `if`/`unless`), the typed `visit_*`s
+    // pushed their node unless it was already on top; each push was popped
+    // when its node was left. (A leaf pushed here is popped before the next
+    // node and is never on top for a typed push of the same node.)
+    let mut ends: Vec<Id> = vec![];
+    for (id, node) in nodes.iter() {
+        while ends.last().is_some_and(|&end| end <= id) {
+            ends.pop();
+            w.stack.pop();
+        }
+        let end = nodes.subtree(id).end;
+        if nodes.entered(id) {
+            w.stack.push(node);
+            ends.push(end);
+            if matches!(nodes.kind(id), NK::IfNode | NK::UnlessNode) {
+                w.on_if();
+            }
+        }
+        if matches!(
+            nodes.kind(id),
+            NK::StatementsNode
+                | NK::ArgumentsNode
+                | NK::ElseNode
+                | NK::EnsureNode
+                | NK::RescueNode
+                | NK::ParametersNode
+                | NK::BlockArgumentNode
+                | NK::BlockNode
+                | NK::CallNode
+        ) && !w.stack.last().is_some_and(|l| {
+            std::mem::discriminant(*l) == std::mem::discriminant(node) && range(l) == range(node)
+        }) {
+            w.stack.push(node);
+            ends.push(end);
+        }
+    }
     w.offenses
 }
 
@@ -696,26 +748,10 @@ struct Walker<'a, 'pr> {
     /// `processed_source.comment_config`.
     cc: Option<&'a CommentConfig>,
     ignore_disable_comments: bool,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'pr Node<'pr>>,
     ignored: Vec<(usize, usize)>,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        let is_if = matches!(node, Node::IfNode { .. } | Node::UnlessNode { .. });
-        self.stack.push(node);
-        if is_if {
-            self.on_if();
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    typed_children_all!();
 }
 
 impl<'pr> Walker<'_, 'pr> {
@@ -850,7 +886,7 @@ impl<'pr> Walker<'_, 'pr> {
         if s.body().iter().nth(1).is_none() {
             return false;
         }
-        match j.checked_sub(1).map(|p| &self.stack[p]) {
+        match j.checked_sub(1).map(|p| self.stack[p]) {
             Some(Node::ParenthesesNode { .. } | Node::EmbeddedStatementsNode { .. }) => false,
             Some(p @ Node::BeginNode { .. }) => {
                 let b = p.as_begin_node().expect("begin");
@@ -975,7 +1011,7 @@ impl<'pr> Walker<'_, 'pr> {
                 }
             }
             Node::IfNode { .. } => {
-                if is_guard(n, r.i.checked_sub(1).map(|p| &self.stack[p])) {
+                if is_guard(n, r.i.checked_sub(1).map(|p| self.stack[p])) {
                     Kind::Other
                 } else {
                     Kind::If {
@@ -984,7 +1020,7 @@ impl<'pr> Walker<'_, 'pr> {
                 }
             }
             Node::UnlessNode { .. } => {
-                if is_guard(n, r.i.checked_sub(1).map(|p| &self.stack[p])) {
+                if is_guard(n, r.i.checked_sub(1).map(|p| self.stack[p])) {
                     Kind::Other
                 } else {
                     Kind::If { ternary: false }
@@ -1233,7 +1269,7 @@ impl<'pr> Walker<'_, 'pr> {
         };
         // Ternaries and `elsif`s never get a message; guards aren't `if`s.
         if !node.if_or_unless(self.raw)
-            || is_guard(&self.stack[k], k.checked_sub(1).map(|p| &self.stack[p]))
+            || is_guard(&self.stack[k], k.checked_sub(1).map(|p| self.stack[p]))
         {
             return;
         }
