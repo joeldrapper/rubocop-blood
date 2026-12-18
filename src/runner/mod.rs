@@ -823,7 +823,12 @@ fn execute_runner(
         );
         profile::print_bridged();
     }
-    profile::print(40);
+    profile::print(
+        std::env::var("RUBOCOP_NATIVE_STATS_TOP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40),
+    );
     // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the
     // backtrace is not reproduced).
     if let Some(e) = formatter_crash.filter(|_| finished_raised || fatal.is_none()) {

@@ -2,7 +2,8 @@
 //! `investigate` and each file's Prism parses are timed and summed over the
 //! run; the costliest are printed on stderr after the run's usual stats.
 //! Lazily built shared data (tokens) is charged to the first cop that
-//! asks for it.
+//! asks for it; the node index (the shared walk) has its own entry.
+//! `RUBOCOP_NATIVE_STATS_TOP=N` prints the N costliest entries (default 40).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

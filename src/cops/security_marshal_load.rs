@@ -29,7 +29,7 @@
 use super::util::{is_global_const, literal_block, offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Security/MarshalLoad";
 
@@ -59,14 +59,12 @@ impl super::NativeCop for MarshalLoad {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
-        w.offenses
+        let mut offenses = vec![];
+        for (_, node) in file.nodes().calls() {
+            check(&node, &mut offenses);
+        }
+        offenses
     }
-}
-
-struct Walker {
-    offenses: Vec<Offense>,
 }
 
 /// `(send (const {nil? cbase} :Marshal) :name ...)` as a Parser `send`.
@@ -84,28 +82,25 @@ fn is_marshal_dump(node: &Node<'_>) -> bool {
         .is_some_and(|c| literal_block(&c).is_none() && marshal_send(&c, &[b"dump"]))
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if marshal_send(node, &[b"load", b"restore"]) {
-            let args = parser_args(node.arguments(), node.block());
-            if matches!(args.len(), 1 | 2)
-                && !is_marshal_dump(&args[0])
-                && let Some(sel) = node.message_loc()
-            {
-                let msg = format!(
-                    "Avoid using `Marshal.{}`.",
-                    String::from_utf8_lossy(node.name().as_slice())
-                );
-                self.offenses.push(offense(
-                    COP_NAME,
-                    Severity::Warning,
-                    msg,
-                    sel.start() as usize,
-                    sel.end() as usize,
-                    None,
-                ));
-            }
+fn check(node: &CallNode<'_>, offenses: &mut Vec<Offense>) {
+    if marshal_send(node, &[b"load", b"restore"]) {
+        let args = parser_args(node.arguments(), node.block());
+        if matches!(args.len(), 1 | 2)
+            && !is_marshal_dump(&args[0])
+            && let Some(sel) = node.message_loc()
+        {
+            let msg = format!(
+                "Avoid using `Marshal.{}`.",
+                String::from_utf8_lossy(node.name().as_slice())
+            );
+            offenses.push(offense(
+                COP_NAME,
+                Severity::Warning,
+                msg,
+                sel.start() as usize,
+                sel.end() as usize,
+                None,
+            ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
