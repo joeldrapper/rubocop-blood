@@ -20,7 +20,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Node, RescueNode, Visit};
+use ruby_prism::{Node, RescueNode};
 
 pub const COP_NAME: &str = "Style/RescueStandardError";
 
@@ -103,18 +103,20 @@ impl super::NativeCop for RescueStandardError {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source.raw.len(), &file.parse.node(), self.style)
+        check(file.source.raw.len(), file.nodes(), self.style)
     }
 }
 
-pub fn check(len: usize, root: &Node<'_>, style: Style) -> Vec<Offense> {
+pub fn check(len: usize, nodes: &super::nodes::NodeIndex<'_>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         len,
         style,
         offenses: vec![],
     };
     if style != Style::Other {
-        v.visit(root);
+        for (_, node) in nodes.of(super::nodes::Kind::RescueNode) {
+            v.on_resbody(&node.as_rescue_node().unwrap());
+        }
     }
     v.offenses
 }
@@ -188,13 +190,6 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        self.on_resbody(node);
-        ruby_prism::visit_rescue_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +198,11 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offenses = check(src.len(), &result.node(), style);
+        let mut offenses = check(
+            src.len(),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            style,
+        );
         offenses.sort_by_key(|o| o.begin);
         offenses
             .into_iter()

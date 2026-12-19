@@ -40,16 +40,15 @@
 //!   StringNode: a `dstr` value is never empty), otherwise `replace` the gap
 //!   with ` + `; all are plain edits.
 
+use super::nodes::Kind;
 use super::style_string_literals::ValueEncoding;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    ArrayNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode,
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode,
-    MatchLastLineNode, MatchWriteNode, Node, RegularExpressionNode, RescueNode, SourceFileNode,
-    StringNode, Visit, XStringNode,
+    ArrayNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
+    InterpolatedStringNode, MatchLastLineNode, Node, RegularExpressionNode, RescueNode,
+    SourceFileNode, StringNode, Visit, XStringNode,
 };
 use std::collections::HashMap;
 
@@ -93,10 +92,77 @@ impl super::ConfiguredCop for Cfg {
         let mut w = Walker {
             file,
             parents: HashMap::new(),
-            match_call: None,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::InterpolatedStringNode,
+            Kind::ArrayNode,
+            Kind::RescueNode,
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::InterpolatedStringNode => {
+                    w.on_dstr(&node.as_interpolated_string_node().unwrap())
+                }
+                Kind::ArrayNode => w.visit_array_node(&node.as_array_node().unwrap()),
+                Kind::RescueNode => w.visit_rescue_node(&node.as_rescue_node().unwrap()),
+                Kind::CallNode => {
+                    // The call of a MatchWriteNode (a `match_with_lvasgn`)
+                    // is not a `send`.
+                    if nodes.parent(id).map(|p| nodes.kind(p)) != Some(Kind::MatchWriteNode) {
+                        let node = node.as_call_node().unwrap();
+                        w.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
+                    }
+                }
+                Kind::CallOperatorWriteNode => {
+                    let node = node.as_call_operator_write_node().unwrap();
+                    w.mark_send(node.receiver(), None, node.is_safe_navigation());
+                }
+                Kind::CallOrWriteNode => {
+                    let node = node.as_call_or_write_node().unwrap();
+                    w.mark_send(node.receiver(), None, node.is_safe_navigation());
+                }
+                Kind::CallAndWriteNode => {
+                    let node = node.as_call_and_write_node().unwrap();
+                    w.mark_send(node.receiver(), None, node.is_safe_navigation());
+                }
+                Kind::CallTargetNode => {
+                    let node = node.as_call_target_node().unwrap();
+                    w.mark_send(Some(node.receiver()), None, node.is_safe_navigation());
+                }
+                Kind::IndexOperatorWriteNode => {
+                    let node = node.as_index_operator_write_node().unwrap();
+                    w.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
+                }
+                Kind::IndexOrWriteNode => {
+                    let node = node.as_index_or_write_node().unwrap();
+                    w.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
+                }
+                Kind::IndexAndWriteNode => {
+                    let node = node.as_index_and_write_node().unwrap();
+                    w.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
+                }
+                Kind::IndexTargetNode => {
+                    let node = node.as_index_target_node().unwrap();
+                    w.mark_send(
+                        Some(node.receiver()),
+                        node.arguments(),
+                        node.is_safe_navigation(),
+                    );
+                }
+                _ => {}
+            }
+        }
         w.offenses
     }
 }
@@ -112,9 +178,6 @@ struct Walker<'a, 'f> {
     /// Parser parent kinds of the InterpolatedStringNodes about to be
     /// visited, by location.
     parents: HashMap<(usize, usize), Parent>,
-    /// The CallNode of the MatchWriteNode being visited (a
-    /// `match_with_lvasgn`, not a `send`).
-    match_call: Option<(usize, usize)>,
     offenses: Vec<Offense>,
 }
 
@@ -256,86 +319,17 @@ impl<'a, 'f> Walker<'a, 'f> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        self.on_dstr(node);
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+impl Walker<'_, '_> {
+    fn visit_array_node(&mut self, node: &ArrayNode<'_>) {
         for e in node.elements().iter() {
             self.mark(&e, Parent::Array);
         }
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
+    fn visit_rescue_node(&mut self, node: &RescueNode<'_>) {
         for e in node.exceptions().iter() {
             self.mark(&e, Parent::Array);
         }
-        ruby_prism::visit_rescue_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        let call = node.call();
-        let l = call.location();
-        let saved = self
-            .match_call
-            .replace((l.start() as usize, l.end() as usize));
-        ruby_prism::visit_match_write_node(self, node);
-        self.match_call = saved;
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let l = node.location();
-        if self.match_call != Some((l.start() as usize, l.end() as usize)) {
-            self.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.mark_send(node.receiver(), None, node.is_safe_navigation());
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.mark_send(node.receiver(), None, node.is_safe_navigation());
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.mark_send(node.receiver(), None, node.is_safe_navigation());
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        self.mark_send(Some(node.receiver()), None, node.is_safe_navigation());
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        self.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        self.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        self.mark_send(node.receiver(), node.arguments(), node.is_safe_navigation());
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        self.mark_send(
-            Some(node.receiver()),
-            node.arguments(),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 

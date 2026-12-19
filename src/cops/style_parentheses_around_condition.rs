@@ -37,10 +37,11 @@
 //! cop's own `AllowSafeAssignment: false` changes nothing while the lint
 //! cop keeps its default.
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, InNode, Node, ParenthesesNode, Visit};
+use ruby_prism::{CallNode, Node, ParenthesesNode};
 use std::cell::OnceCell;
 
 pub const COP_NAME: &str = "Style/ParenthesesAroundCondition";
@@ -94,7 +95,38 @@ impl super::ConfiguredCop for Settings {
             buffer: OnceCell::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+        ]) {
+            // `in pat if cond` / `unless cond`: Parser's `if_guard` /
+            // `unless_guard`, which `on_if` does not see.
+            if nodes
+                .parent(id)
+                .is_some_and(|p| nodes.kind(p) == Kind::InNode)
+            {
+                continue;
+            }
+            let node = nodes.node(id);
+            if let Some(node) = node.as_if_node() {
+                if let Some(kw) = node.if_keyword_loc() {
+                    w.process(kw.as_slice(), false, &node.predicate());
+                }
+            } else if let Some(node) = node.as_unless_node() {
+                w.process(b"unless", false, &node.predicate());
+            } else if let Some(node) = node.as_while_node() {
+                if !node.is_begin_modifier() {
+                    w.process(b"while", true, &node.predicate());
+                }
+            } else if let Some(node) = node.as_until_node()
+                && !node.is_begin_modifier()
+            {
+                w.process(b"until", true, &node.predicate());
+            }
+        }
         w.offenses
     }
 }
@@ -339,50 +371,6 @@ impl<'f> Walker<'_, 'f, '_> {
             }
         }
         false
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        if let Some(kw) = node.if_keyword_loc() {
-            self.process(kw.as_slice(), false, &node.predicate());
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        self.process(b"unless", false, &node.predicate());
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.process(b"while", true, &node.predicate());
-        }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.process(b"until", true, &node.predicate());
-        }
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        // `in pat if cond` / `unless cond`: Parser's `if_guard` /
-        // `unless_guard`, which `on_if` does not see.
-        let pattern = node.pattern();
-        if let Some(g) = pattern.as_if_node() {
-            ruby_prism::visit_if_node(self, &g);
-        } else if let Some(g) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &g);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
     }
 }
 

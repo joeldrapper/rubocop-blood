@@ -25,7 +25,7 @@ use super::util::offense;
 use crate::config::regex::Lazy;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ArrayNode, Visit};
+use ruby_prism::ArrayNode;
 
 pub const COP_NAME: &str = "Lint/NestedPercentLiteral";
 
@@ -35,8 +35,7 @@ pub const COP: super::Cop = super::Cop {
     notes: "spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect",
 };
 
-const MSG: &str =
-    "Within percent literals, nested percent literals do not function and may be unwanted in the result.";
+const MSG: &str = "Within percent literals, nested percent literals do not function and may be unwanted in the result.";
 
 /// `PreferredDelimiters::PERCENT_LITERAL_TYPES`.
 const PERCENT_LITERAL_TYPES: &[&[u8]] = &[
@@ -81,7 +80,9 @@ impl super::NativeCop for NestedPercentLiteral {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::ArrayNode) {
+            w.visit_array_node(&node.as_array_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -141,8 +142,8 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+impl Walker {
+    fn visit_array_node(&mut self, node: &ArrayNode<'_>) {
         if percent_literal(node) && Self::contains_percent_literals(node) {
             let loc = node.location();
             self.offenses.push(offense(
@@ -154,7 +155,6 @@ impl<'pr> Visit<'pr> for Walker {
                 None,
             ));
         }
-        ruby_prism::visit_array_node(self, node);
     }
 }
 

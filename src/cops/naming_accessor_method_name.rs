@@ -31,7 +31,7 @@ use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{DefNode, ParametersNode, Visit};
+use ruby_prism::{DefNode, ParametersNode};
 
 pub const COP_NAME: &str = "Naming/AccessorMethodName";
 const MSG_READER: &str = "Do not prefix reader method names with `get_`.";
@@ -73,7 +73,9 @@ impl super::NativeCop for AccessorMethodName {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Visitor { offenses: vec![] };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.visit_def_node(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -82,8 +84,8 @@ struct Visitor {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Visitor {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+impl Visitor {
+    fn visit_def_node(&mut self, node: &DefNode<'_>) {
         if let Some(message) = message(node) {
             let loc = node.name_loc();
             self.offenses.push(offense(
@@ -95,7 +97,6 @@ impl<'pr> Visit<'pr> for Visitor {
                 None,
             ));
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

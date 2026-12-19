@@ -15,9 +15,10 @@
 //! (a backtick xstr is not a percent literal). No tokens: the cop only uses
 //! node locations and the source.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, InterpolatedXStringNode, Location, Visit, XStringNode};
+use ruby_prism::{ArrayNode, InterpolatedXStringNode, Location, XStringNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/SpaceInsidePercentLiteralDelimiters";
@@ -62,7 +63,21 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ArrayNode,
+            Kind::XStringNode,
+            Kind::InterpolatedXStringNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_array_node() {
+                v.visit_array_node(&n);
+            } else if let Some(n) = node.as_x_string_node() {
+                v.visit_x_string_node(&n);
+            } else if let Some(n) = node.as_interpolated_x_string_node() {
+                v.visit_interpolated_x_string_node(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -161,13 +176,12 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_array`: `process(node, '%i', '%I', '%w', '%W')`.
     fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
         if let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc()) {
             self.process(node.location(), open, close, &[b"%i", b"%I", b"%w", b"%W"]);
         }
-        ruby_prism::visit_array_node(self, node);
     }
 
     /// `on_xstr`: `process(node, '%x')`.
@@ -178,7 +192,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.closing_loc(),
             &[b"%x"],
         );
-        ruby_prism::visit_x_string_node(self, node);
     }
 
     /// `on_xstr` for an xstr with interpolation.
@@ -189,6 +202,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.closing_loc(),
             &[b"%x"],
         );
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 }

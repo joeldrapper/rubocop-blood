@@ -13,7 +13,7 @@
 //! be one of `SupportedStyles`); any other style goes to the bridge.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/ClassCheck";
 
@@ -59,11 +59,15 @@ impl super::NativeCop for ClassCheck {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.flagged, self.preferred)
+        check(file.nodes(), self.flagged, self.preferred)
     }
 }
 
-pub fn check(root: &Node<'_>, flagged: &'static [u8], preferred: &'static str) -> Vec<Offense> {
+pub fn check(
+    nodes: &super::nodes::NodeIndex<'_>,
+    flagged: &'static [u8],
+    preferred: &'static str,
+) -> Vec<Offense> {
     let current = std::str::from_utf8(flagged).unwrap_or_default();
     let mut v = Checker {
         flagged,
@@ -71,7 +75,9 @@ pub fn check(root: &Node<'_>, flagged: &'static [u8], preferred: &'static str) -
         message: format!("Prefer `Object#{preferred}` over `Object#{current}`."),
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.check_call(&node);
+    }
     v.offenses
 }
 
@@ -82,8 +88,8 @@ struct Checker {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker {
+    fn check_call(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == self.flagged
             && let Some(selector) = node.message_loc()
         {
@@ -104,7 +110,6 @@ impl<'pr> Visit<'pr> for Checker {
                 ..Offense::default()
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -119,10 +124,14 @@ mod tests {
             "is_a?" => (b"kind_of?", "is_a?"),
             _ => (b"is_a?", "kind_of?"),
         };
-        let mut offs: Vec<_> = check(&result.node(), flagged, preferred)
-            .into_iter()
-            .map(|o| (o.begin, o.end, o.message))
-            .collect();
+        let mut offs: Vec<_> = check(
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            flagged,
+            preferred,
+        )
+        .into_iter()
+        .map(|o| (o.begin, o.end, o.message))
+        .collect();
         offs.sort();
         offs
     }

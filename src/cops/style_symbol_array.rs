@@ -27,11 +27,12 @@
 //! are plain edits. `--auto-gen-config` (`array_style_detected`) is not
 //! supported by the runner at all.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use percent_array::{Part, StrEnc, ValueEnc, Word};
-use ruby_prism::{ArrayNode, CallNode, Node, Visit};
+use ruby_prism::{ArrayNode, CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/SymbolArray";
@@ -135,7 +136,7 @@ impl super::NativeCop for SymbolArray {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, file.parse, self)
+        check(file.source, file.parse, file.nodes(), self)
     }
 }
 
@@ -143,6 +144,7 @@ impl super::ConfiguredCop for Config {
 pub fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
     cfg: &Config,
 ) -> Vec<Offense> {
     let mut v = Checker {
@@ -153,7 +155,14 @@ pub fn check(
         invalid_context: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for id in nodes.ids_of_any(&[Kind::CallNode, Kind::ArrayNode]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_call_node() {
+            v.visit_call_node(&n);
+        } else if let Some(n) = node.as_array_node() {
+            v.on_array(&n);
+        }
+    }
     v.offenses
 }
 
@@ -569,7 +578,7 @@ fn same_sym_array(a: &Node<'_>, b: &Node<'_>, src: &[u8]) -> bool {
         })
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if percent_array::ambiguous_block_call(node)
             && let Some(args) = node.arguments()
@@ -588,12 +597,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.invalid_context.insert(range(&r));
             }
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }
 
@@ -1121,7 +1124,7 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result, cfg);
+        let mut offs = check(&file, &result, &NodeIndex::build(&result.node()), cfg);
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_string();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();
