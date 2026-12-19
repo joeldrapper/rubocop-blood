@@ -40,6 +40,7 @@
 //! multi-line strings into `dstr` parts and the `array` around `rescue`
 //! exception lists in the association walk.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, offense, parser_args, send_range, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
@@ -112,7 +113,10 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        c.visit(&root);
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(KINDS) {
+            c.on_node(nodes.node(id), nodes.entered(id));
+        }
         c.offenses
     }
 }
@@ -1249,75 +1253,74 @@ fn first_assignment(targets: &[Node<'_>]) -> Option<Key> {
     Some(real_key(first))
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
+/// The kinds the old walk's `visit_*` overrides ran for (the `*OrWriteNode`
+/// and `*AndWriteNode` ones from `visit_branch_node_enter`).
+const KINDS: &[Kind] = &[
+    Kind::CallNode,
+    Kind::IndexTargetNode,
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+];
 
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
-        let key = real_key(&node.receiver());
-        if self.key_assignment(Some(node.receiver()), &args) && !self.annotated(Some(key)) {
-            self.add_node(&node.as_node());
-        }
-        ruby_prism::visit_index_target_node(self, node);
-    }
-
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_instance_variable_write_node(
-        &mut self,
-        node: &ruby_prism::InstanceVariableWriteNode<'pr>,
-    ) {
-        self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
-        ruby_prism::visit_instance_variable_write_node(self, node);
-    }
-
-    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
-        self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
-        ruby_prism::visit_class_variable_write_node(self, node);
-    }
-
-    fn visit_global_variable_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableWriteNode<'pr>,
-    ) {
-        self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
-        ruby_prism::visit_global_variable_write_node(self, node);
-    }
-
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        let value = node.value();
-        if casgn_self(&self.eq, Ns::Nil, node.name().as_slice(), &value)
-            && !self.annotated(Some(real_key(&value)))
-        {
-            self.add_node(&node.as_node());
-        }
-        ruby_prism::visit_constant_write_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        let value = node.value();
-        let (ns, name) = const_parts(&node.target().as_node()).expect("const");
-        if casgn_self(&self.eq, ns, &name, &value) && !self.annotated(Some(real_key(&value))) {
-            self.add_node(&node.as_node());
-        }
-        ruby_prism::visit_constant_path_write_node(self, node);
-    }
-
-    fn visit_multi_write_node(&mut self, node: &MultiWriteNode<'pr>) {
-        self.on_masgn(node);
-        ruby_prism::visit_multi_write_node(self, node);
-    }
-
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if or_asgn_lhs_key(&node).is_some() {
-            let value = or_asgn_value(&node);
-            self.on_or_asgn(&node, &value);
+impl Checker<'_> {
+    /// What the old walk did on reaching `node` (`entered`: through
+    /// `visit_branch_node_enter`).
+    fn on_node(&mut self, node: &Node<'_>, entered: bool) {
+        if let Some(node) = node.as_call_node() {
+            self.on_call(&node);
+        } else if let Some(node) = node.as_index_target_node() {
+            let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
+            let key = real_key(&node.receiver());
+            if self.key_assignment(Some(node.receiver()), &args) && !self.annotated(Some(key)) {
+                self.add_node(&node.as_node());
+            }
+        } else if let Some(node) = node.as_local_variable_write_node() {
+            self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
+        } else if let Some(node) = node.as_instance_variable_write_node() {
+            self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
+        } else if let Some(node) = node.as_class_variable_write_node() {
+            self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
+        } else if let Some(node) = node.as_global_variable_write_node() {
+            self.on_asgn(&node.as_node(), node.name().as_slice(), &node.value());
+        } else if let Some(node) = node.as_constant_write_node() {
+            let value = node.value();
+            if casgn_self(&self.eq, Ns::Nil, node.name().as_slice(), &value)
+                && !self.annotated(Some(real_key(&value)))
+            {
+                self.add_node(&node.as_node());
+            }
+        } else if let Some(node) = node.as_constant_path_write_node() {
+            let value = node.value();
+            let (ns, name) = const_parts(&node.target().as_node()).expect("const");
+            if casgn_self(&self.eq, ns, &name, &value) && !self.annotated(Some(real_key(&value))) {
+                self.add_node(&node.as_node());
+            }
+        } else if let Some(node) = node.as_multi_write_node() {
+            self.on_masgn(&node);
+        } else if entered && or_asgn_lhs_key(node).is_some() {
+            let value = or_asgn_value(node);
+            self.on_or_asgn(node, &value);
         }
     }
 }

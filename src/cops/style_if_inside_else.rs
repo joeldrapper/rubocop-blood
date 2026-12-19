@@ -86,7 +86,9 @@ impl super::ConfiguredCop for Configured {
             ignored: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::IfNode) {
+            v.on_if(&node.as_if_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -164,13 +166,6 @@ struct Checker<'a, 'f> {
     /// `ignore_node`: the ranges of the corrected outer `if`s.
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
-    }
 }
 
 fn range(n: &Node<'_>) -> (usize, usize) {

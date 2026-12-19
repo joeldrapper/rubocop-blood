@@ -43,10 +43,11 @@
 //! (`attr_reader :a do end`) has that block as a Parser ancestor of its own
 //! `send`, so `parent_module_name` is nil and it defines nothing.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::{CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, DefNode, Node, Visit};
+use ruby_prism::{CallNode, DefNode, Node};
 use std::collections::{HashMap, HashSet};
 
 use super::lint_symbol_conversion::segment_value;
@@ -126,10 +127,13 @@ struct Cfg {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let path = file.config.env().smart_path(&file.path.to_string_lossy());
+        let nodes = file.nodes();
         let mut w = Walker {
             cfg: self,
             src: file.source,
             path,
+            nodes,
+            id: 0,
             stack: Vec::with_capacity(64),
             definitions: HashMap::new(),
             rescue_scope: HashSet::new(),
@@ -137,7 +141,17 @@ impl super::ConfiguredCop for Cfg {
             reported: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::AliasMethodNode, Kind::CallNode]) {
+            w.id = id;
+            let node = nodes.node(id);
+            if let Some(d) = node.as_def_node() {
+                w.on_def(&d);
+            } else if let Some(a) = node.as_alias_method_node() {
+                w.on_alias(&a);
+            } else if let Some(c) = node.as_call_node() {
+                w.on_send(&c);
+            }
+        }
         w.offenses
     }
 }
@@ -176,8 +190,12 @@ struct Walker<'pr, 'a> {
     cfg: &'a Cfg,
     src: &'a SourceFile,
     path: String,
-    /// Prism ancestors of the node being visited (and the node itself).
-    stack: Vec<Node<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
+    /// The node being visited.
+    id: Id,
+    /// Prism ancestors of the node being visited (and the node itself), as
+    /// the old walk's stack held them: see [`Walker::load_stack`].
+    stack: Vec<&'a Node<'pr>>,
     /// `@definitions`: key => start of the defining node.
     definitions: HashMap<String, usize>,
     rescue_scope: HashSet<String>,
@@ -361,6 +379,30 @@ fn sym_value(src: &SourceFile, node: &Node<'_>) -> Option<String> {
 }
 
 impl<'pr> Walker<'pr, '_> {
+    /// Fills `stack` for the node `id` with what the old walk's stack held
+    /// on reaching it: the branch nodes its `visit_branch_node_enter` saw
+    /// (the node itself included) plus every `StatementsNode` and
+    /// `ArgumentsNode`, which it also pushed when reached through a typed
+    /// field; outermost first.
+    fn load_stack(&mut self) {
+        let nodes = self.nodes;
+        let id = self.id;
+        self.stack.clear();
+        if nodes.entered(id) {
+            self.stack.push(nodes.node(id));
+        }
+        self.stack.extend(
+            nodes
+                .ancestors(id)
+                .filter(|&a| {
+                    nodes.entered(a)
+                        || matches!(nodes.kind(a), Kind::StatementsNode | Kind::ArgumentsNode)
+                })
+                .map(|a| nodes.node(a)),
+        );
+        self.stack.reverse();
+    }
+
     /// The Parser block kind of a Prism node, if it is a Parser block.
     fn block_kind_of(&self, node: &Node<'pr>) -> Option<BlockKind> {
         let kind = |k: BlockKind| match k {
@@ -853,6 +895,7 @@ impl<'pr> Walker<'pr, '_> {
     }
 
     fn on_def(&mut self, d: &DefNode<'pr>) {
+        self.load_stack();
         let upto = self.stack.len() - 1;
         if self.inside_condition(upto) {
             return;
@@ -955,6 +998,7 @@ impl<'pr> Walker<'pr, '_> {
         if name == original {
             return;
         }
+        self.load_stack();
         let upto = self.stack.len() - 1;
         if self.inside_condition(upto) {
             return;
@@ -1019,6 +1063,7 @@ impl<'pr> Walker<'pr, '_> {
         // The call itself is on the stack: with a literal block it is the
         // Parser `block` around its own `send`, which upstream sees as an
         // ancestor (a `block` there makes `parent_module_name` nil).
+        self.load_stack();
         let upto = self.stack.len();
         let at = send_range(c);
         let start = at.0;
@@ -1155,61 +1200,6 @@ fn hash_elements<'pr>(node: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
         return Some(h.elements().iter().collect());
     }
     node.as_hash_node().map(|h| h.elements().iter().collect())
-}
-
-impl<'pr> Visit<'pr> for Walker<'pr, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let n = node.as_node();
-        let push = !self
-            .stack
-            .last()
-            .is_some_and(|t| t.as_statements_node().is_some() && same(t, &n));
-        if push {
-            self.stack.push(n);
-        }
-        ruby_prism::visit_statements_node(self, node);
-        if push {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        let n = node.as_node();
-        let push = !self
-            .stack
-            .last()
-            .is_some_and(|t| t.as_arguments_node().is_some() && same(t, &n));
-        if push {
-            self.stack.push(n);
-        }
-        ruby_prism::visit_arguments_node(self, node);
-        if push {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_alias_method_node(&mut self, node: &ruby_prism::AliasMethodNode<'pr>) {
-        self.on_alias(node);
-        ruby_prism::visit_alias_method_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// `AST::Node#to_s` (`to_sexp`) of the Parser node, from

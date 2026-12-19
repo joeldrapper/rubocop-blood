@@ -24,7 +24,7 @@ use super::bundler_gem_comment::gem_declaration::is_parser_str;
 use super::util::{is_global_const, literal_block, offense, parser_args, send_range};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ExpandPathArguments";
 
@@ -64,16 +64,20 @@ impl super::NativeCop for ExpandPathArguments {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        if is_send(&node, b"expand_path") && !v.file_expand_path(&node) {
+            v.pathname_parent_expand_path(&node);
+        }
+    }
     v.offenses
 }
 
@@ -255,15 +259,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if is_send(node, b"expand_path") && !self.file_expand_path(node) {
-            self.pathname_parent_expand_path(node);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,10 +268,13 @@ mod tests {
             SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&source, &result.node())
-            .into_iter()
-            .map(|o| (src[o.begin..o.end].to_string(), o.message))
-            .collect()
+        check(
+            &source,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+        )
+        .into_iter()
+        .map(|o| (src[o.begin..o.end].to_string(), o.message))
+        .collect()
     }
 
     #[test]

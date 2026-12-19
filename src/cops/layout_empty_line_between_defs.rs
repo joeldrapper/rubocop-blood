@@ -119,7 +119,11 @@ impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let idx = file.source.line_index();
         let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
-        let (offenses, errors) = check(&file.source.raw, idx, &file.parse.node(), self, &enabled);
+        let (offenses, errors) = if self.macros.is_empty() {
+            check_indexed(&file.source.raw, idx, file.nodes(), self, &enabled)
+        } else {
+            check(&file.source.raw, idx, &file.parse.node(), self, &enabled)
+        };
         for begin in errors {
             let (line, column) = idx.line_col(begin);
             file.cop_error(super::CopError {
@@ -157,6 +161,69 @@ pub fn check(
         enabled,
     };
     v.visit(root);
+    (v.offenses, v.errors)
+}
+
+/// [`check`] without `DefLikeMacros`, from the shared walk: macro scope
+/// then never matters (only a macro needs it), so each Parser `begin` is
+/// checked as [`check`] reaches it, in preorder: every `StatementsNode` of
+/// two or more statements except those of a `begin` without
+/// `rescue`/`ensure` (`Checker::visit_children`), whose error position is
+/// that of the `( ... )` or `#{ ... }` holding the statements, if any.
+fn check_indexed(
+    src: &[u8],
+    idx: &LineIndex,
+    nodes: &super::nodes::NodeIndex<'_>,
+    cfg: &Settings,
+    enabled: &dyn Fn(usize, usize) -> bool,
+) -> (Vec<Offense>, Vec<usize>) {
+    use super::nodes::Kind as K;
+    debug_assert!(cfg.macros.is_empty());
+    let mut v = Checker {
+        src,
+        idx,
+        cfg,
+        has_heredoc: src.windows(2).any(|w| w == b"<<"),
+        scope: true,
+        stack: Vec::new(),
+        offenses: Vec::new(),
+        seen: HashSet::new(),
+        opener: None,
+        errors: Vec::new(),
+        enabled,
+    };
+    // No pair of candidates without two `def`/`class`/`module` nodes.
+    if nodes.ids_of(K::DefNode).len()
+        + nodes.ids_of(K::ClassNode).len()
+        + nodes.ids_of(K::ModuleNode).len()
+        < 2
+    {
+        return (v.offenses, v.errors);
+    }
+    for (id, node) in nodes.of(K::StatementsNode) {
+        let st = node.as_statements_node().unwrap();
+        let body = st.body();
+        if body.len() < 2 {
+            continue;
+        }
+        let parent = nodes.parent(id);
+        let opener = match parent.map(|p| (p, nodes.kind(p))) {
+            Some((p, K::BeginNode)) => {
+                let b = nodes.node(p).as_begin_node().unwrap();
+                if b.rescue_clause().is_none() && b.ensure_clause().is_none() {
+                    continue;
+                }
+                None
+            }
+            Some((p, K::ParenthesesNode | K::EmbeddedStatementsNode)) => {
+                Some(nodes.node(p).location().start() as usize)
+            }
+            _ => None,
+        };
+        let begin = opener.unwrap_or(st.location().start() as usize);
+        // Macro scope only matters for a macro: any value does.
+        v.check_begin(&body, false, begin);
+    }
     (v.offenses, v.errors)
 }
 

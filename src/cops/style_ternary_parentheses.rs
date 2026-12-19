@@ -23,6 +23,7 @@
 //! per CRLF; that truncation is reproduced. Without a scope, a non-UTF-8 file's corrected
 //! text is decoded again by its magic comment, so non-ASCII code fails.
 
+use super::nodes::Kind;
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, ParenthesesNode, Visit};
@@ -84,18 +85,36 @@ impl super::NativeCop for TernaryParentheses {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let root = file.parse.node();
+        let nodes = file.nodes();
         let mut v = Checker {
             cop: self,
             file,
             src: &file.source.raw,
-            scopes: vec![],
+            scope: None,
             program: None,
             buffer: None,
             comments: None,
             offenses: vec![],
         };
-        v.visit(&root);
+        for (id, node) in nodes.of(Kind::IfNode) {
+            let node = node.as_if_node().unwrap();
+            if node.if_keyword_loc().is_none() {
+                // The innermost enclosing `def`/`class`/`module`/`sclass`.
+                v.scope = nodes
+                    .ancestors(id)
+                    .find(|&a| {
+                        matches!(
+                            nodes.kind(a),
+                            Kind::DefNode
+                                | Kind::ClassNode
+                                | Kind::ModuleNode
+                                | Kind::SingletonClassNode
+                        )
+                    })
+                    .map(|a| nodes.node(a));
+                v.on_ternary(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -104,8 +123,9 @@ struct Checker<'a, 'f, 'pr> {
     cop: &'a Configured,
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
-    /// Enclosing `def`/`defs`/`class`/`module`/`sclass` nodes (reparse scopes).
-    scopes: Vec<Node<'pr>>,
+    /// The innermost enclosing `def`/`defs`/`class`/`module`/`sclass` node
+    /// (reparse scope).
+    scope: Option<&'a Node<'pr>>,
     /// The whole file's fingerprint, once computed.
     program: Option<Vec<Entry>>,
     /// `Buffer#source` and the raw offset of each of its bytes, once needed.
@@ -395,7 +415,7 @@ impl<'pr> Checker<'_, '_, 'pr> {
         // buffer's characters plus the CRs of CRLFs.
         let raw_len =
             char_count(buf, binary) + source.raw.windows(2).filter(|w| w == b"\r\n").count();
-        let scope = self.scopes.last().map(range);
+        let scope = self.scope.map(range);
         let too_large = match scope {
             Some((b, e)) => char_count(&buf[pos(b)..pos(e)], binary) > MAX_FRAGMENT,
             None => raw_len > MAX_FRAGMENT,
@@ -435,7 +455,7 @@ impl<'pr> Checker<'_, '_, 'pr> {
                 }
                 let original = fingerprint(
                     self.src,
-                    self.scopes.last().unwrap(),
+                    self.scope.unwrap(),
                     Some(source),
                     self.comments
                         .get_or_insert_with(|| comment_ranges(file.parse)),
@@ -708,38 +728,5 @@ impl<'pr> Visit<'pr> for Fingerprint<'_> {
     }
     fn visit_leaf_node_leave(&mut self) {
         self.leave();
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        if node.if_keyword_loc().is_none() {
-            self.on_ternary(node);
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.scopes.push(node.as_node());
-        ruby_prism::visit_def_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.scopes.push(node.as_node());
-        ruby_prism::visit_class_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.scopes.push(node.as_node());
-        ruby_prism::visit_module_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.scopes.push(node.as_node());
-        ruby_prism::visit_singleton_class_node(self, node);
-        self.scopes.pop();
     }
 }
