@@ -44,9 +44,10 @@
 //! call `w[k:]` becomes `w[k:](k:)`; `value_omission?` is "the last pair's
 //! source ends with `:`".
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 use statement_modifier::{Comments, Settings};
 
 pub const COP_NAME: &str = "Style/WhileUntilModifier";
@@ -97,7 +98,24 @@ impl super::ConfiguredCop for Settings {
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::WhileNode, Kind::UntilNode]) {
+            // The old walk ran `on_while` from `visit_branch_node_enter`.
+            if !nodes.entered(id) || !plain_loop(nodes.node(id)) {
+                continue;
+            }
+            // Its stack: the branch nodes entered generically and the
+            // nodes of the kinds `typed_children_all!` pushed.
+            w.stack.clear();
+            w.stack.extend(
+                std::iter::once(id)
+                    .chain(nodes.ancestors(id))
+                    .filter(|&a| nodes.entered(a) || TYPED.contains(&nodes.kind(a)))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            w.on_while();
+        }
         w.offenses
     }
 }
@@ -554,29 +572,27 @@ fn conditional(n: &Node<'_>) -> bool {
     ) || plain_loop(n)
 }
 
+/// The kinds `typed_children_all!` pushed when a typed child visit reached
+/// them.
+const TYPED: [Kind; 9] = [
+    Kind::StatementsNode,
+    Kind::ArgumentsNode,
+    Kind::ElseNode,
+    Kind::EnsureNode,
+    Kind::RescueNode,
+    Kind::ParametersNode,
+    Kind::BlockArgumentNode,
+    Kind::BlockNode,
+    Kind::CallNode,
+];
+
 struct Walker<'a, 'pr> {
     src: &'a SourceFile,
     raw: &'a [u8],
     cfg: &'a Settings,
     comments: Comments,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<crate::offense::Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        let is_loop = plain_loop(&node);
-        self.stack.push(node);
-        if is_loop {
-            self.on_while();
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    typed_children_all!();
 }
 
 /// The parts of a `while`/`until` the cop reads.

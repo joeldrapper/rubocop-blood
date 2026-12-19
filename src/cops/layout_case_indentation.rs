@@ -14,10 +14,11 @@
 //! Columns are characters (`Range#column`); the correction replaces the
 //! text between the line start and the keyword when it is blank.
 
+use super::nodes::Kind;
 use super::util::{column, is_space, line_start_of, line0};
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Layout/CaseIndentation";
 
@@ -129,7 +130,15 @@ impl super::ConfiguredCop for Config {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CaseNode, Kind::CaseMatchNode]) {
+            let n = nodes.node(id);
+            if let Some(c) = n.as_case_node() {
+                v.check_case_node(&c);
+            } else if let Some(c) = n.as_case_match_node() {
+                v.check_case_match_node(&c);
+            }
+        }
         v.offenses
     }
 }
@@ -280,8 +289,8 @@ fn span(loc: &Location<'_>) -> (usize, usize) {
     (loc.start() as usize, loc.end() as usize)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+impl Checker<'_, '_> {
+    fn check_case_node<'pr>(&mut self, node: &ruby_prism::CaseNode<'pr>) {
         let conditions: Vec<Node<'pr>> = node.conditions().iter().collect();
         let whens: Vec<ruby_prism::WhenNode<'pr>> =
             conditions.iter().filter_map(|c| c.as_when_node()).collect();
@@ -307,10 +316,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         let keywords: Vec<(usize, usize)> =
             whens.iter().map(|w| span(&w.when_keyword_loc())).collect();
         self.check_case(&shape, &keywords, "when");
-        ruby_prism::visit_case_node(self, node);
     }
 
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+    fn check_case_match_node<'pr>(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
         let conditions: Vec<Node<'pr>> = node.conditions().iter().collect();
         let ins: Vec<ruby_prism::InNode<'pr>> =
             conditions.iter().filter_map(|c| c.as_in_node()).collect();
@@ -331,6 +339,5 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
         };
         let keywords: Vec<(usize, usize)> = ins.iter().map(|i| span(&i.in_keyword_loc())).collect();
         self.check_case(&shape, &keywords, "in");
-        ruby_prism::visit_case_match_node(self, node);
     }
 }

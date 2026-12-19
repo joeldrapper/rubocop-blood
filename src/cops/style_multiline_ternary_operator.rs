@@ -34,10 +34,11 @@
 //! * `not x` is a `send` of `!` on the ternary; the rescue expression of a
 //!   modifier `rescue` belongs to a `resbody` starting at the keyword.
 
+use super::nodes::Kind;
 use super::util::{line0, send_range};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, IfNode, Node, Visit};
+use ruby_prism::{CallNode, IfNode, Node};
 
 pub const COP_NAME: &str = "Style/MultilineTernaryOperator";
 
@@ -114,7 +115,25 @@ impl super::ConfiguredCop for Configured {
             comments,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, n) in nodes.of(Kind::IfNode) {
+            let node = n.as_if_node().unwrap();
+            // `ternary?`, `on_if`'s first test, before the stack is built.
+            if node.if_keyword_loc().is_some() {
+                continue;
+            }
+            // The old walk's stack: the branch nodes it entered generically
+            // and the nodes of the kinds it pushed in typed visits.
+            w.stack.clear();
+            w.stack.extend(
+                std::iter::once(id)
+                    .chain(nodes.ancestors(id))
+                    .filter(|&a| nodes.entered(a) || TYPED.contains(&nodes.kind(a)))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            w.on_if(&node);
+        }
         for o in &mut w.out {
             o.correction_safe = self.safe;
         }
@@ -146,7 +165,7 @@ struct Parent {
 struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     /// Prism ancestors of the node being visited, the node included.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     /// Ranges of `ignore_node`d ternaries.
     ignored: Vec<(usize, usize)>,
     /// `(0-based line, source)` of each line's comment.
@@ -251,7 +270,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         let node = self.stack.last()?;
         let (node_begin, node_end) = range(node);
         let p = self.stack.get(n.checked_sub(2)?)?;
-        let at = |i: usize| -> Option<&Node<'pr>> { self.stack.get(n.checked_sub(i)?) };
+        let at = |i: usize| -> Option<&Node<'pr>> { self.stack.get(n.checked_sub(i)?).copied() };
         let other = |(begin, end): (usize, usize)| {
             Some(Parent {
                 kind: ParentKind::Other,
@@ -472,65 +491,20 @@ impl<'pr> Walker<'_, '_, 'pr> {
     fn part_of_ignored_node(&self, begin: usize, end: usize) -> bool {
         self.ignored.iter().any(|&(b, e)| b <= begin && e >= end)
     }
-
-    /// Pushes a node reached through a typed child visit (which skips
-    /// `visit_branch_node_enter`); `false` when the generic visit already
-    /// pushed it.
-    fn enter(&mut self, node: Node<'pr>) -> bool {
-        if let Some(top) = self.stack.last()
-            && std::mem::discriminant(top) == std::mem::discriminant(&node)
-            && range(top) == range(&node)
-        {
-            return false;
-        }
-        self.stack.push(node);
-        true
-    }
-
-    fn leave(&mut self, pushed: bool) {
-        if pushed {
-            self.stack.pop();
-        }
-    }
 }
 
-macro_rules! typed_visit {
-    ($name:ident, $default:ident, $ty:ident) => {
-        fn $name(&mut self, node: &ruby_prism::$ty<'pr>) {
-            let pushed = self.enter(node.as_node());
-            ruby_prism::$default(self, node);
-            self.leave(pushed);
-        }
-    };
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    typed_visit!(visit_statements_node, visit_statements_node, StatementsNode);
-    typed_visit!(visit_arguments_node, visit_arguments_node, ArgumentsNode);
-    typed_visit!(visit_else_node, visit_else_node, ElseNode);
-    typed_visit!(visit_block_node, visit_block_node, BlockNode);
-    typed_visit!(visit_ensure_node, visit_ensure_node, EnsureNode);
-    typed_visit!(visit_rescue_node, visit_rescue_node, RescueNode);
-    typed_visit!(
-        visit_block_argument_node,
-        visit_block_argument_node,
-        BlockArgumentNode
-    );
-    typed_visit!(visit_parameters_node, visit_parameters_node, ParametersNode);
-}
+/// The kinds the old walk pushed when a typed child visit reached them
+/// (skipping `visit_branch_node_enter`).
+const TYPED: [Kind; 8] = [
+    Kind::StatementsNode,
+    Kind::ArgumentsNode,
+    Kind::ElseNode,
+    Kind::BlockNode,
+    Kind::EnsureNode,
+    Kind::RescueNode,
+    Kind::BlockArgumentNode,
+    Kind::ParametersNode,
+];
 
 #[cfg(test)]
 mod tests {

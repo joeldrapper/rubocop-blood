@@ -30,6 +30,7 @@
 //! * `RangeHelp` positions index Parser's buffer, where `\r\n` is `\n`: the
 //!   space moves here step over `\r\n` as one newline.
 
+use super::nodes::{Id, Kind};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{Node, Visit};
@@ -112,7 +113,39 @@ impl super::ConfiguredCop for Configured {
             ignored_depth: 0,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk ran `on_resbody` after visiting the rescue's
+        // expression (its first child) and before its rescue expression:
+        // order the rescues by the end of their expression's subtree.
+        let mut rescues: Vec<(Id, Id)> = nodes
+            .ids_of(Kind::RescueModifierNode)
+            .iter()
+            .map(|&id| (nodes.subtree(id + 1).end, id))
+            .collect();
+        rescues.sort_unstable();
+        // The rescue expressions of ignored rescues, as id ranges.
+        let mut ignored: Vec<std::ops::Range<Id>> = vec![];
+        for (_, id) in rescues {
+            let node = nodes.node(id).as_rescue_modifier_node().unwrap();
+            // The branch nodes the old walk's enter hook had pushed: the
+            // entered ancestors, outermost first, and the node itself.
+            v.stack.clear();
+            v.stack.extend(
+                std::iter::once(id)
+                    .chain(nodes.ancestors(id))
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            v.stack.reverse();
+            v.ignored_depth = ignored.iter().filter(|r| r.contains(&id)).count();
+            let operation = node.expression();
+            let rescue_expr = node.rescue_expression();
+            if v.on_resbody(&node, &operation, &rescue_expr) {
+                // The rescue expression is the node's second child, right
+                // after the expression's subtree.
+                ignored.push(nodes.subtree(id + 1).end..nodes.subtree(id).end);
+            }
+        }
         v.offenses
     }
 }
@@ -122,7 +155,7 @@ struct Finder<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     /// The branch nodes being visited, innermost last.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     /// How many rescue expressions of ignored (corrected) rescue nodes
     /// enclose the current node.
     ignored_depth: usize,
@@ -132,30 +165,6 @@ struct Finder<'a, 'f, 'pr> {
 fn range(n: &Node<'_>) -> (usize, usize) {
     let l = n.location();
     (l.start() as usize, l.end() as usize)
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        let operation = node.expression();
-        self.visit(&operation);
-        let rescue_expr = node.rescue_expression();
-        let ignored = self.on_resbody(node, &operation, &rescue_expr);
-        if ignored {
-            self.ignored_depth += 1;
-        }
-        self.visit(&rescue_expr);
-        if ignored {
-            self.ignored_depth -= 1;
-        }
-    }
 }
 
 impl<'pr> Finder<'_, '_, 'pr> {

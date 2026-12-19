@@ -39,6 +39,7 @@
 //!   condition's last line (which decorates the condition) and the leading
 //!   shebang/magic/encoding comments the associator skips.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{CallNode, Node, StatementsNode, Visit};
@@ -97,7 +98,14 @@ impl super::ConfiguredCop for Options {
         // encodings we transcode exactly: others (Big5, ...) keep their raw
         // bytes rather than a lossy decoding.
         let reencode = (enc.transcodes() && !file.source.raw.is_ascii()).then_some(file.source);
-        check(&file.source.raw, file.parse, *self, &enabled, reencode)
+        check(
+            &file.source.raw,
+            file.parse,
+            file.nodes(),
+            *self,
+            &enabled,
+            reencode,
+        )
     }
 }
 
@@ -108,6 +116,7 @@ impl super::ConfiguredCop for Options {
 pub fn check(
     src: &[u8],
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
     opts: Options,
     enabled: &dyn Fn(usize, usize) -> bool,
     reencode: Option<&crate::source::SourceFile>,
@@ -123,7 +132,14 @@ pub fn check(
         seen: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+        // The old walk looked at nodes in `visit_branch_node_enter`.
+        if nodes.entered(id)
+            && let Some(c) = Cond::of(nodes.node(id))
+        {
+            v.on_if(&c);
+        }
+    }
     v.offenses
 }
 
@@ -273,14 +289,6 @@ struct Checker<'a> {
     ignored: HashSet<Range>,
     seen: HashSet<Range>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(c) = Cond::of(&node) {
-            self.on_if(&c);
-        }
-    }
 }
 
 type R<T> = Result<T, CorrectorError>;
@@ -1062,7 +1070,9 @@ mod tests {
             allow_modifier,
             parser_gem: false,
         };
-        check(src.as_bytes(), &parse, opts, enabled, None)
+        let root = parse.node();
+        let nodes = crate::cops::nodes::NodeIndex::build(&root);
+        check(src.as_bytes(), &parse, &nodes, opts, enabled, None)
             .into_iter()
             .map(|o| {
                 let edits = o.corrector.map(|c| c.as_replacements()).unwrap_or_default();
@@ -1078,9 +1088,12 @@ mod tests {
 
     fn corrected(src: &str) -> String {
         let parse = ruby_prism::parse(src.as_bytes());
+        let root = parse.node();
+        let nodes = crate::cops::nodes::NodeIndex::build(&root);
         let offenses = check(
             src.as_bytes(),
             &parse,
+            &nodes,
             Options::default(),
             &|_, _| true,
             None,

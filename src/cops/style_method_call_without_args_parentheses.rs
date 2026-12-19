@@ -28,8 +28,9 @@
 //! * `processed_source.contains_comment?` is line based: any comment
 //!   starting on a line of the `()` range.
 
+use super::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, MultiTargetNode, MultiWriteNode, Node, NodeList, Visit};
+use ruby_prism::{CallNode, MultiTargetNode, MultiWriteNode, Node, NodeList};
 
 pub const COP_NAME: &str = "Style/MethodCallWithoutArgsParentheses";
 
@@ -144,7 +145,7 @@ impl super::ConfiguredCop for Configured {
             items: vec![],
             errors: vec![],
         };
-        finder.visit(&file.parse.node());
+        finder.run(file.nodes());
         for at in finder.errors {
             let (line, column) = index.line_col(at);
             file.cop_error(super::CopError {
@@ -190,7 +191,7 @@ struct Finder<'a, 'pr> {
     index: &'a crate::source::LineIndex,
     comment_lines: &'a std::collections::HashSet<usize>,
     /// The Prism ancestors of the node being visited, itself included.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     items: Vec<reparsed_equivalence::Item>,
     /// Byte starts of the calls whose `on_send` raises upstream.
     errors: Vec<usize>,
@@ -481,26 +482,29 @@ fn multi_target_matches(m: &MultiTargetNode<'_>, name: &[u8]) -> Hit {
     targets_match(m.lefts(), m.rest(), m.rights(), name)
 }
 
-impl<'pr> Visit<'pr> for Finder<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
+impl<'a, 'pr> Finder<'a, 'pr> {
+    /// Checks every call, in the old walk's `visit_call_node` order.
+    fn run(&mut self, nodes: &'a NodeIndex<'pr>) {
+        for (id, call) in nodes.calls() {
+            // `check`'s first test, before the stack is built.
+            if call.opening_loc().is_none()
+                || call.closing_loc().is_none_or(|c| c.as_slice() != b")")
+                || call.arguments().is_some()
+            {
+                continue;
+            }
+            // The old walk's stack: the nodes its enter hooks saw (a call
+            // reached through a typed field is not on it).
+            self.stack.clear();
+            self.stack.extend(
+                std::iter::once(id)
+                    .chain(nodes.ancestors(id))
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            self.stack.reverse();
+            self.check(&call);
+        }
     }
 }
 
@@ -672,7 +676,9 @@ mod tests {
             items: vec![],
             errors: vec![],
         };
-        ruby_prism::Visit::visit(&mut f, &result.node());
+        let root = result.node();
+        let nodes = crate::cops::nodes::NodeIndex::build(&root);
+        f.run(&nodes);
         (f.items.iter().map(|i| i.begin).collect(), f.errors)
     }
 
