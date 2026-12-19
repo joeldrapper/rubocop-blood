@@ -41,6 +41,7 @@
 //!   string literals into it, `PrismParser` does not): checked with
 //!   Oniguruma in Ruby syntax.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -148,7 +149,7 @@ impl super::ConfiguredCop for Cfg {
             continued: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -325,40 +326,61 @@ fn interpolated_source(source: &[u8], continued: bool) -> Vec<u8> {
     out
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.defs += 1;
-        ruby_prism::visit_def_node(self, node);
-        self.defs -= 1;
-    }
-
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        if heredoc_opening(node.opening_loc()) {
-            return;
-        }
-        self.check(node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let heredoc = heredoc_opening(node.opening_loc());
-        self.heredocs += heredoc as usize;
-        for part in node.parts().iter().skip(1) {
-            if part.as_string_node().is_some() {
-                self.continued.insert(part.location().start() as usize);
+impl Walker<'_, '_> {
+    /// The callbacks in walk order, with `defs` and `heredocs` counting the
+    /// enclosing defs and heredocs.
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        // The enclosing defs and heredocs: (subtree end, is a def).
+        let mut open: Vec<(Id, bool)> = vec![];
+        for id in nodes.ids_of_any(&[
+            Kind::DefNode,
+            Kind::StringNode,
+            Kind::InterpolatedStringNode,
+            Kind::InterpolatedXStringNode,
+        ]) {
+            while open.last().is_some_and(|&(end, _)| id >= end) {
+                let (_, def) = open.pop().unwrap();
+                if def {
+                    self.defs -= 1;
+                } else {
+                    self.heredocs -= 1;
+                }
+            }
+            let node = nodes.node(id);
+            let end = nodes.subtree(id).end;
+            match nodes.kind(id) {
+                Kind::DefNode => {
+                    self.defs += 1;
+                    open.push((end, true));
+                }
+                Kind::StringNode => {
+                    let node = node.as_string_node().unwrap();
+                    if !heredoc_opening(node.opening_loc()) {
+                        self.check(&node);
+                    }
+                }
+                Kind::InterpolatedStringNode => {
+                    let node = node.as_interpolated_string_node().unwrap();
+                    for part in node.parts().iter().skip(1) {
+                        if part.as_string_node().is_some() {
+                            self.continued.insert(part.location().start() as usize);
+                        }
+                    }
+                    if heredoc_opening(node.opening_loc()) {
+                        self.heredocs += 1;
+                        open.push((end, false));
+                    }
+                }
+                Kind::InterpolatedXStringNode => {
+                    let node = node.as_interpolated_x_string_node().unwrap();
+                    if heredoc_opening(Some(node.opening_loc())) {
+                        self.heredocs += 1;
+                        open.push((end, false));
+                    }
+                }
+                _ => {}
             }
         }
-        ruby_prism::visit_interpolated_string_node(self, node);
-        self.heredocs -= heredoc as usize;
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let heredoc = heredoc_opening(Some(node.opening_loc()));
-        self.heredocs += heredoc as usize;
-        ruby_prism::visit_interpolated_x_string_node(self, node);
-        self.heredocs -= heredoc as usize;
     }
 }
 

@@ -25,11 +25,12 @@
 //! holds a regexp) is compared with `include?(name.to_s)`, so only string
 //! entries can match the enclosing block's method name.
 
+use super::nodes::Kind;
 use super::util::{literal_block, offense};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/ConstantDefinitionInBlock";
 
@@ -83,7 +84,30 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if let Some(b) = literal_block(&node) {
+                    w.block_body(node.name().as_slice(), b.body());
+                }
+            } else if let Some(node) = node.as_super_node() {
+                if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
+                    w.block_body(b"super", b.body());
+                }
+            } else if let Some(node) = node.as_forwarding_super_node() {
+                if let Some(b) = node.block() {
+                    w.block_body(b"super", b.body());
+                }
+            } else if let Some(node) = node.as_lambda_node() {
+                w.block_body(b"lambda", node.body());
+            }
+        }
         w.offenses
     }
 }
@@ -129,33 +153,5 @@ impl Walker<'_> {
                 ));
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if let Some(b) = literal_block(node) {
-            self.block_body(node.name().as_slice(), b.body());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
-            self.block_body(b"super", b.body());
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        if let Some(b) = node.block() {
-            self.block_body(b"super", b.body());
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.block_body(b"lambda", node.body());
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

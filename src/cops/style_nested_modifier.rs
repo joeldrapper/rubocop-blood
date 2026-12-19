@@ -23,9 +23,7 @@
 //!   one, and a `def`/`defs` of one.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, IfNode, InNode, Location, Node, UnlessNode, UntilNode, Visit, WhileNode,
-};
+use ruby_prism::{CallNode, InNode, Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/NestedModifier";
@@ -74,7 +72,22 @@ impl super::ConfiguredCop for Configured {
             ignored: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        use super::nodes::Kind as K;
+        for id in nodes.ids_of_any(&[
+            K::InNode,
+            K::IfNode,
+            K::UnlessNode,
+            K::WhileNode,
+            K::UntilNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_in_node() {
+                v.on_in(&n);
+            } else {
+                v.on_conditional(node);
+            }
+        }
         v.offenses
     }
 }
@@ -429,37 +442,14 @@ fn has_comparison_child(node: &Node<'_>) -> bool {
     COMPARISON_OPERATORS.contains(&name.as_slice())
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
+impl Checker<'_> {
+    fn on_in(&mut self, node: &InNode<'_>) {
         let pattern = node.pattern();
         if pattern.as_if_node().is_some() || pattern.as_unless_node().is_some() {
             self.guards.insert(pattern.location().start() as usize);
         }
-        ruby_prism::visit_in_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_conditional(&node.as_node());
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_conditional(&node.as_node());
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        self.on_conditional(&node.as_node());
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        self.on_conditional(&node.as_node());
-        ruby_prism::visit_until_node(self, node);
-    }
-}
-
-impl Checker<'_> {
     /// `check(node)` for a node, visited before its children. A modifier's
     /// modifier body is checked here too (as upstream will when it reaches
     /// it, with this node as its parent), since Prism nodes carry no parent

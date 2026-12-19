@@ -24,9 +24,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BeginNode, CallNode, DefNode, LambdaNode, Node, ReturnNode, StatementsNode, Visit,
-};
+use ruby_prism::{BeginNode, CallNode, Node, ReturnNode, StatementsNode};
 
 pub const COP_NAME: &str = "Style/RedundantReturn";
 
@@ -78,7 +76,7 @@ impl super::ConfiguredCop for Configured {
             allow_multiple: self.allow_multiple,
             offenses: vec![],
         };
-        checker.visit(&file.parse.node());
+        checker.run(file.nodes());
         checker.offenses
     }
 }
@@ -290,20 +288,19 @@ fn space_right(src: &[u8], mut pos: usize) -> usize {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.check_body(node.body());
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.check_body(node.body());
-        ruby_prism::visit_lambda_node(self, node);
+impl Checker<'_> {
+    fn run(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::CallNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_def_node() {
+                self.check_body(n.body());
+            } else if let Some(n) = node.as_call_node() {
+                self.check_call(&n);
+            } else if let Some(n) = node.as_lambda_node() {
+                self.check_body(n.body());
+            }
+        }
     }
 }
 
@@ -320,7 +317,7 @@ mod tests {
             allow_multiple,
             offenses: vec![],
         };
-        checker.visit(&result.node());
+        checker.run(&crate::cops::nodes::NodeIndex::build(&result.node()));
         checker
             .offenses
             .into_iter()

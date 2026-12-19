@@ -111,7 +111,9 @@ impl super::ConfiguredCop for Cfg {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.on_send(&node);
+        }
         w.offenses
     }
 }
@@ -326,12 +328,5 @@ impl Walker<'_, '_> {
             }
             _ => {}
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

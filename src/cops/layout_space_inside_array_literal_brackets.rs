@@ -39,11 +39,12 @@
 
 use super::FileContext;
 use super::mixins::surrounding_space::{self as ss, NO_SPACE_COMMAND, Side, SurroundingSpace};
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use crate::tokens::{Token, Tokens};
-use ruby_prism::{ArrayNode, ArrayPatternNode, FindPatternNode, HashPatternNode, Visit};
+use ruby_prism::{ArrayNode, ArrayPatternNode};
 use std::cell::Cell;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
@@ -127,9 +128,18 @@ impl super::ConfiguredCop for Cfg {
         let mut v = Checker {
             ctx: &ctx,
             ss: SurroundingSpace::new(file, COP_NAME, Severity::Convention),
-            const_patterns: vec![],
+            const_pattern: None,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ArrayNode, Kind::ArrayPatternNode]) {
+            v.const_pattern = innermost_const_pattern(nodes, id);
+            let node = nodes.node(id);
+            if let Some(n) = node.as_array_node() {
+                v.on_array_node(&n);
+            } else if let Some(n) = node.as_array_pattern_node() {
+                v.on_array_pattern_node(&n);
+            }
+        }
         v.ss.offenses
     }
 }
@@ -362,8 +372,9 @@ impl<'a, 'c> Ctx<'a, 'c> {
 struct Checker<'x, 'a, 'c> {
     ctx: &'x Ctx<'a, 'c>,
     ss: SurroundingSpace<'a, 'c, (usize, usize)>,
-    /// The `const_pattern`s enclosing the visit, innermost last.
-    const_patterns: Vec<NodeInfo>,
+    /// The innermost `const_pattern` enclosing the node being checked
+    /// (the node itself included).
+    const_pattern: Option<NodeInfo>,
 }
 
 impl Checker<'_, '_, '_> {
@@ -372,7 +383,7 @@ impl Checker<'_, '_, '_> {
     /// check is the caller's.
     fn on_array(&mut self, own: NodeInfo, at: usize) {
         // `find_node_with_brackets`.
-        let node = self.const_patterns.last().copied().unwrap_or(own);
+        let node = self.const_pattern.unwrap_or(own);
         // A clobbering correction raises out of `add_offense` upstream and
         // ends the callback; none of this cop's corrections can clobber.
         let _ = self.check(node);
@@ -503,8 +514,25 @@ fn const_pattern(loc: &ruby_prism::Location<'_>, constant: &ruby_prism::Node<'_>
     info(loc, false, Some(constant.location().start() as usize))
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+/// The innermost array, find or hash pattern with a constant (`Foo[...]`,
+/// `Foo(...)`) that is node `id` or encloses it.
+fn innermost_const_pattern(nodes: &NodeIndex<'_>, id: Id) -> Option<NodeInfo> {
+    std::iter::once(id)
+        .chain(nodes.ancestors(id))
+        .find_map(|a| {
+            let n = nodes.node(a);
+            let constant = match nodes.kind(a) {
+                Kind::ArrayPatternNode => n.as_array_pattern_node()?.constant(),
+                Kind::FindPatternNode => n.as_find_pattern_node()?.constant(),
+                Kind::HashPatternNode => n.as_hash_pattern_node()?.constant(),
+                _ => None,
+            }?;
+            Some(const_pattern(&n.location(), &constant))
+        })
+}
+
+impl Checker<'_, '_, '_> {
+    fn on_array_node(&mut self, node: &ArrayNode<'_>) {
         // `square_brackets?`.
         if node.opening_loc().is_some_and(|o| o.as_slice() == b"[") {
             let first = node.elements().iter().next();
@@ -514,10 +542,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
                 loc.start() as usize,
             );
         }
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_array_pattern_node(&mut self, node: &ArrayPatternNode<'pr>) {
+    fn on_array_pattern_node(&mut self, node: &ArrayPatternNode<'_>) {
         let loc = node.location();
         // `array_pattern_with_tail` when the rest is implicit.
         let rest = node.rest().filter(|r| r.as_implicit_rest_node().is_none());
@@ -530,15 +557,12 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
             .or_else(|| node.posts().iter().next());
         if let Some(constant) = node.constant() {
             let cp = const_pattern(&loc, &constant);
-            self.const_patterns.push(cp);
             // Parser's `array_pattern` inside `Foo[...]` spans the elements
             // (`Foo[]`, which has none, never raises).
             if checked {
                 let at = first.map_or(cp.begin, |e| e.location().start() as usize);
                 self.on_array(cp, at);
             }
-            ruby_prism::visit_array_pattern_node(self, node);
-            self.const_patterns.pop();
             return;
         }
         if checked {
@@ -547,27 +571,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
                 loc.start() as usize,
             );
         }
-        ruby_prism::visit_array_pattern_node(self, node);
-    }
-
-    fn visit_find_pattern_node(&mut self, node: &FindPatternNode<'pr>) {
-        let Some(constant) = node.constant() else {
-            return ruby_prism::visit_find_pattern_node(self, node);
-        };
-        self.const_patterns
-            .push(const_pattern(&node.location(), &constant));
-        ruby_prism::visit_find_pattern_node(self, node);
-        self.const_patterns.pop();
-    }
-
-    fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
-        let Some(constant) = node.constant() else {
-            return ruby_prism::visit_hash_pattern_node(self, node);
-        };
-        self.const_patterns
-            .push(const_pattern(&node.location(), &constant));
-        ruby_prism::visit_hash_pattern_node(self, node);
-        self.const_patterns.pop();
     }
 }
 

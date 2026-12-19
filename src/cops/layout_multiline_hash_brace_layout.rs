@@ -24,12 +24,9 @@
 use super::mixins::multiline_literal_brace_layout::{
     BraceLayout, Element, Literal, Messages, Style,
 };
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::Offense;
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode, HashNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, MatchWriteNode,
-    Node, Visit,
-};
+use ruby_prism::{HashNode, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Layout/MultilineHashBraceLayout";
@@ -87,7 +84,7 @@ impl super::ConfiguredCop for Settings {
             subtree_end: vec![],
             relations: HashMap::new(),
         };
-        c.visit(&file.parse.node());
+        c.collect(file.nodes());
         let layout = BraceLayout::new(
             file,
             COP_NAME,
@@ -149,8 +146,88 @@ impl Collector<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'pr> {
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
+impl<'pr> Collector<'pr> {
+    /// The callbacks, in walk order.
+    fn collect(&mut self, nodes: &NodeIndex<'pr>) {
+        let hash_ids = nodes.ids_of(Kind::HashNode);
+        for id in nodes.ids_of_any(&[
+            Kind::HashNode,
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::HashNode => {
+                    self.on_hash(&node.as_hash_node().unwrap());
+                    // The index after its last nested hash.
+                    let end = nodes.subtree(id).end;
+                    let i = self.hashes.len() - 1;
+                    self.subtree_end[i] = hash_ids.partition_point(|&h| h < end);
+                }
+                Kind::CallNode => {
+                    // `match_with_lvasgn`: its `=~` call is no `send` in
+                    // Parser, so its operands are neither receivers nor
+                    // arguments.
+                    if nodes.parent(id).map(|p| nodes.kind(p)) == Some(Kind::MatchWriteNode) {
+                        continue;
+                    }
+                    let node = node.as_call_node().unwrap();
+                    self.receiver(node.receiver());
+                    if !node.is_safe_navigation() {
+                        self.arguments(node.arguments());
+                    }
+                }
+                Kind::CallOperatorWriteNode => {
+                    self.receiver(node.as_call_operator_write_node().unwrap().receiver())
+                }
+                Kind::CallOrWriteNode => {
+                    self.receiver(node.as_call_or_write_node().unwrap().receiver())
+                }
+                Kind::CallAndWriteNode => {
+                    self.receiver(node.as_call_and_write_node().unwrap().receiver())
+                }
+                Kind::CallTargetNode => {
+                    self.receiver(Some(node.as_call_target_node().unwrap().receiver()))
+                }
+                Kind::IndexOperatorWriteNode => {
+                    let node = node.as_index_operator_write_node().unwrap();
+                    self.receiver(node.receiver());
+                    if !node.is_safe_navigation() {
+                        self.arguments(node.arguments());
+                    }
+                }
+                Kind::IndexOrWriteNode => {
+                    let node = node.as_index_or_write_node().unwrap();
+                    self.receiver(node.receiver());
+                    if !node.is_safe_navigation() {
+                        self.arguments(node.arguments());
+                    }
+                }
+                Kind::IndexAndWriteNode => {
+                    let node = node.as_index_and_write_node().unwrap();
+                    self.receiver(node.receiver());
+                    if !node.is_safe_navigation() {
+                        self.arguments(node.arguments());
+                    }
+                }
+                Kind::IndexTargetNode => {
+                    let node = node.as_index_target_node().unwrap();
+                    self.receiver(Some(node.receiver()));
+                    self.arguments(node.arguments());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_hash(&mut self, node: &HashNode<'pr>) {
         let loc = node.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let rel = self.relations.remove(&(begin, end)).unwrap_or_default();
@@ -181,77 +258,5 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
             heredoc_argument_method_chain: None,
         });
         self.subtree_end.push(i + 1);
-        ruby_prism::visit_hash_node(self, node);
-        self.subtree_end[i] = self.hashes.len();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.receiver(node.receiver());
-        if !node.is_safe_navigation() {
-            self.arguments(node.arguments());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    /// `match_with_lvasgn`: its `=~` call is no `send` in Parser, so its
-    /// operands are neither receivers nor arguments.
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        self.receiver(Some(node.receiver()));
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        if !node.is_safe_navigation() {
-            self.arguments(node.arguments());
-        }
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        if !node.is_safe_navigation() {
-            self.arguments(node.arguments());
-        }
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        self.receiver(node.receiver());
-        if !node.is_safe_navigation() {
-            self.arguments(node.arguments());
-        }
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        self.receiver(Some(node.receiver()));
-        self.arguments(node.arguments());
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

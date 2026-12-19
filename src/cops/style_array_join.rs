@@ -13,7 +13,7 @@ use super::bundler_gem_comment::gem_declaration::is_parser_str;
 use super::util::send_range;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ArrayJoin";
 
@@ -50,16 +50,18 @@ impl super::NativeCop for ArrayJoin {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -127,13 +129,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,18 +137,21 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
-        check(&source, &parse.node())
-            .into_iter()
-            .map(|o| {
-                let e = &o.edits[0];
-                assert_eq!(o.message, MSG);
-                (
-                    o.begin,
-                    e.end,
-                    String::from_utf8(e.replacement.clone()).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            &source,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+        )
+        .into_iter()
+        .map(|o| {
+            let e = &o.edits[0];
+            assert_eq!(o.message, MSG);
+            (
+                o.begin,
+                e.end,
+                String::from_utf8(e.replacement.clone()).unwrap(),
+            )
+        })
+        .collect()
     }
 
     #[test]

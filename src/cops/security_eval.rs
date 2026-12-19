@@ -35,7 +35,7 @@
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Security/Eval";
 
@@ -86,7 +86,9 @@ impl super::ConfiguredCop for Cfg {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.on_send(&node);
+        }
         w.offenses
     }
 }
@@ -247,8 +249,8 @@ fn recursive_literal(node: &Node<'_>, wq: bool) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker {
+    fn on_send(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"eval"
             && !node.is_safe_navigation()
             && receiver_matches(node)
@@ -264,6 +266,5 @@ impl<'pr> Visit<'pr> for Walker {
                 None,
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

@@ -30,10 +30,11 @@
 //! values is dropped by the correction (`a == 1 || a == b || a == 2` becomes
 //! `[1, 2].include?(a)`).
 
+use super::nodes::{Id, Kind as K, NodeIndex};
 use super::style_redundant_self_assignment::parser_eq;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, OrNode, Visit};
+use ruby_prism::{Node, OrNode};
 
 pub const COP_NAME: &str = "Style/MultipleComparison";
 pub const COP: super::Cop = super::Cop {
@@ -107,7 +108,15 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(K::OrNode) {
+            // A chain's nested `or`s are not roots.
+            if nodes.parent(id).is_some_and(|p| nodes.kind(p) == K::OrNode) {
+                continue;
+            }
+            v.eq.forwarding = forwarding(nodes, id);
+            v.on_or(&node.as_or_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -293,65 +302,44 @@ impl Checker<'_> {
             ..Default::default()
         });
     }
-
-    /// Visits the children of a chain's `or` nodes without treating the
-    /// nested `or`s as roots.
-    fn visit_or_chain<'pr>(&mut self, node: &OrNode<'pr>) {
-        for child in [node.left(), node.right()] {
-            match child.as_or_node() {
-                Some(or) => self.visit_or_chain(&or),
-                None => self.visit(&child),
-            }
-        }
-    }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
-        self.on_or(node);
-        self.visit_or_chain(node);
+/// `forwarding` at node `id`: the anonymous parameters of the method whose
+/// body holds it, or none in a class, module or `class << self` body (a
+/// def's receiver and parameters, and a class's name and superclass, are
+/// outside the scope).
+fn forwarding(nodes: &NodeIndex<'_>, id: Id) -> u8 {
+    let is = |child: Id, body: Option<Node<'_>>| {
+        let l = nodes.node(child).location();
+        body.is_some_and(|b| {
+            let bl = b.location();
+            (bl.start(), bl.end()) == (l.start(), l.end())
+        })
+    };
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        match nodes.kind(a) {
+            K::DefNode => {
+                let d = n.as_def_node().unwrap();
+                if is(child, d.body()) {
+                    return parser_eq::def_forwarding(d.parameters());
+                }
+            }
+            K::ClassNode => {
+                if is(child, n.as_class_node().unwrap().body()) {
+                    return 0;
+                }
+            }
+            K::ModuleNode => return 0,
+            K::SingletonClassNode => {
+                if is(child, n.as_singleton_class_node().unwrap().body()) {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+        child = a;
     }
-
-    // `forwarding`: a method's anonymous parameters, none in class bodies.
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }
