@@ -26,10 +26,11 @@
 //! starts at that line's beginning) and ends where the closing delimiter's
 //! line begins.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Layout/TrailingWhitespace";
 
@@ -248,7 +249,18 @@ fn extract_heredocs(file: &super::FileContext<'_>) -> Vec<Heredoc> {
         src: file.source,
         heredocs: vec![],
     };
-    v.visit(&file.parse.node());
+    // The old walk's enter hooks: the string nodes it entered, in preorder.
+    let nodes = file.nodes();
+    for id in nodes.ids_of_any(&[
+        Kind::StringNode,
+        Kind::InterpolatedStringNode,
+        Kind::XStringNode,
+        Kind::InterpolatedXStringNode,
+    ]) {
+        if nodes.entered(id) {
+            v.node(nodes.node(id));
+        }
+    }
     v.heredocs
 }
 
@@ -298,15 +310,5 @@ impl HeredocCollector<'_> {
             body_end,
             single_quoted: opening.as_slice().ends_with(b"'"),
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for HeredocCollector<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.node(&node);
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.node(&node);
     }
 }

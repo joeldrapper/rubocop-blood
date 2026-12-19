@@ -45,12 +45,11 @@
 //! gives `instance_of?()`, as upstream does.
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::{Kind, NodeIndex};
 use super::util;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    CallNode, ClassNode, DefNode, InterpolatedStringNode, ModuleNode, Node, StringNode, Visit,
-};
+use ruby_prism::{CallNode, InterpolatedStringNode, Node, StringNode};
 
 pub const COP_NAME: &str = "Style/ClassEqualityComparison";
 
@@ -95,12 +94,12 @@ impl super::NativeCop for ClassEqualityComparison {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         source,
         cfg,
@@ -108,44 +107,38 @@ pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense>
         class_depth: 0,
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.calls() {
+        if !matches!(node.name().as_slice(), b"==" | b"equal?" | b"eql?") {
+            continue;
+        }
+        // The innermost enclosing `def` and whether any `class`/`module`
+        // encloses the call, as the old walk's stack held them.
+        v.defs.clear();
+        v.class_depth = 0;
+        for a in nodes.ancestors(id) {
+            match nodes.kind(a) {
+                Kind::DefNode if v.defs.is_empty() => {
+                    let def = nodes.node(a).as_def_node().expect("a DefNode");
+                    let name = String::from_utf8_lossy(def.name().as_slice());
+                    v.defs.push(cfg.allowed.allowed(&name));
+                }
+                Kind::ClassNode | Kind::ModuleNode => v.class_depth += 1,
+                _ => {}
+            }
+        }
+        v.on_send(&node);
+    }
     v.offenses
 }
 
 struct Checker<'a> {
     source: &'a SourceFile,
     cfg: &'a Config,
-    /// For each enclosing `def`, innermost last: whether its name is allowed.
+    /// The innermost enclosing `def`, if any: whether its name is allowed.
     defs: Vec<bool>,
     /// Enclosing `class`/`module` nodes.
     class_depth: usize,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let name = String::from_utf8_lossy(node.name().as_slice());
-        self.defs.push(self.cfg.allowed.allowed(&name));
-        ruby_prism::visit_def_node(self, node);
-        self.defs.pop();
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.class_depth += 1;
-        ruby_prism::visit_class_node(self, node);
-        self.class_depth -= 1;
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.class_depth += 1;
-        ruby_prism::visit_module_node(self, node);
-        self.class_depth -= 1;
-    }
 }
 
 /// A Parser `send` (no `&.`, no literal block).
@@ -411,7 +404,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), &cfg());
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), &cfg());
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

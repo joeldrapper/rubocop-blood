@@ -45,7 +45,7 @@
 
 use super::util::{column, line0, operator_method, parser_args, send_range, signed_numeric};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/FormatString";
 
@@ -134,7 +134,9 @@ impl super::ConfiguredCop for Configured {
             corrected_ranges: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -492,13 +494,6 @@ impl Checker<'_, '_> {
             operator_method(c.name().as_slice())
                 && !c.closing_loc().is_some_and(|l| l.as_slice() == b")")
         })
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
