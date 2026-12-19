@@ -14,11 +14,12 @@
 //! The keyword correction reads the buffer source, where CRLF is `\n`, and
 //! the `)` line as `Buffer#source_line` gives it; columns are characters.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{column, is_space, line0};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/MultilineMemoization";
 
@@ -88,18 +89,37 @@ impl super::NativeCop for MultilineMemoization {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.style, self.width)
+        check(file.source, file.nodes(), self.style, self.width)
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, style: Style, width: usize) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>, style: Style, width: usize) -> Vec<Offense> {
     let mut c = Checker {
         source,
         style,
         width,
         offenses: vec![],
     };
-    c.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::LocalVariableOrWriteNode,
+        Kind::InstanceVariableOrWriteNode,
+        Kind::ClassVariableOrWriteNode,
+        Kind::GlobalVariableOrWriteNode,
+        Kind::ConstantOrWriteNode,
+        Kind::ConstantPathOrWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::IndexOrWriteNode,
+    ]) {
+        // The old walk did its work in `visit_branch_node_enter`, which
+        // ruby-prism calls only for nodes it enters generically.
+        if !nodes.entered(id) {
+            continue;
+        }
+        let node = nodes.node(id);
+        if let Some(rhs) = or_asgn_value(node) {
+            c.on_or_asgn(node, &rhs);
+        }
+    }
     c.offenses
 }
 
@@ -233,14 +253,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(rhs) = or_asgn_value(&node) {
-            self.on_or_asgn(&node, &rhs);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,7 +261,7 @@ mod tests {
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&source, &result.node(), style, width)
+        check(&source, &NodeIndex::build(&result.node()), style, width)
             .into_iter()
             .map(|o| {
                 let edits = o

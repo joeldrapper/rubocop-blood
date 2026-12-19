@@ -28,6 +28,7 @@
 //!   whole) or `def`/`class`/`module`/`sclass` bounds the calls looked at,
 //!   and a call counts when its innermost scope is the block's.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
@@ -118,7 +119,7 @@ impl super::NativeCop for For {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(file.source, &file.parse.node(), self);
+        let mut offenses = check(file.source, file.nodes(), self);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -126,17 +127,32 @@ impl super::ConfiguredCop for Configured {
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, cfg: &Configured) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Configured) -> Vec<Offense> {
     match cfg.style {
         Style::Each => {
             let mut v = EachStyle {
                 source,
                 offenses: vec![],
             };
-            v.visit(root);
+            for (_, node) in nodes.of(Kind::ForNode) {
+                v.on_for(&node.as_for_node().unwrap());
+            }
             v.offenses
         }
         Style::For => {
+            // Every offense is an `each` call with a literal block, no
+            // arguments and a receiver (`on_block`): a file without one has
+            // none, so its walk (whose scope frames are intricate) is
+            // skipped.
+            if !nodes.calls().any(|(_, c)| {
+                c.name().as_slice() == b"each"
+                    && c.arguments().is_none()
+                    && c.receiver().is_some()
+                    && c.block().is_some_and(|b| b.as_block_node().is_some())
+            }) {
+                return vec![];
+            }
+            let root = nodes.node(nodes.root());
             let mut v = ForStyle {
                 source,
                 cfg,
@@ -212,13 +228,12 @@ struct EachStyle<'a> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for EachStyle<'_> {
-    fn visit_for_node(&mut self, node: &ForNode<'pr>) {
+impl EachStyle<'_> {
+    fn on_for(&mut self, node: &ForNode<'_>) {
         let (begin, end) = range(&node.location());
         let corrector = convertible_to_each(node).then(|| self.for_to_each(node));
         self.offenses
             .push(offense(begin, end, PREFER_EACH, corrector));
-        ruby_prism::visit_for_node(self, node);
     }
 }
 
@@ -958,7 +973,7 @@ mod tests {
             ruby27: ruby >= 2.7,
             ruby34: ruby >= 3.4,
         };
-        let mut offs = check(&file, &result.node(), &cfg);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), &cfg);
         crate::offense::sort(&mut offs);
         offs
     }

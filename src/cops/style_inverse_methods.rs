@@ -118,6 +118,9 @@ impl super::NativeCop for InverseMethods {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        if !may_offend(self, file.nodes()) {
+            return vec![];
+        }
         let enabled = |line0: usize| file.enabled_line(COP_NAME, line0);
         let (offenses, errors) = check(self, file.source, &file.parse.node(), &enabled);
         for e in errors {
@@ -125,6 +128,36 @@ impl super::ConfiguredCop for Configured {
         }
         offenses
     }
+}
+
+/// Whether any call passes the checks `on_send` and `on_block` make before
+/// they look at the call's context: a file without one has no offense and
+/// no error, so its walk (whose context stack is intricate) is skipped.
+fn may_offend(cfg: &Configured, nodes: &super::nodes::NodeIndex<'_>) -> bool {
+    let candidate =
+        |c: &CallNode<'_>| c.receiver().is_some() && cfg.methods.contains_key(c.name().as_slice());
+    nodes.calls().any(|(_, c)| {
+        let name = c.name().as_slice();
+        if name == b"!"
+            && let Some(recv) = c.receiver()
+        {
+            if let Some(m) = recv.as_call_node() {
+                if candidate(&m) {
+                    return true;
+                }
+            } else if let Some(children) = paren_children(&recv)
+                && let [only] = children.as_slice()
+                && let Some(m) = only.as_call_node()
+                && candidate(&m)
+            {
+                return true;
+            }
+        }
+        c.receiver().is_some()
+            && c.arguments().is_none()
+            && cfg.blocks.contains_key(name)
+            && super::util::literal_block(&c).is_some()
+    })
 }
 
 /// The cop's offenses on `root`, and the cop errors upstream raises;

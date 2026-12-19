@@ -28,8 +28,8 @@
 //! The [`regexp_tree`] module reproduces regexp_parser's scanner, lexer and
 //! parser for reuse by other regexp cops.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::Visit;
 
 pub const COP_NAME: &str = "Style/RedundantRegexpEscape";
 
@@ -72,13 +72,25 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
+        let ids = nodes.ids_of_any(&[
+            Kind::RegularExpressionNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]);
+        if ids.is_empty() {
+            return vec![];
+        }
         let buf = regexp_source::Buffer::new(file.source);
         let mut v = Walker {
             buf: &buf,
             offenses: vec![],
             seen: std::collections::HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        for id in ids {
+            v.visit(nodes.node(id));
+        }
         for o in &mut v.offenses {
             o.correction_safe = self.safe;
         }
@@ -183,53 +195,42 @@ fn begins_or_ends_with_escaped_hyphen(content: &[char], index: usize) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        let re = regexp_source::Regexp::literal(
-            self.buf,
-            &node.opening_loc(),
-            &node.content_loc(),
-            &node.closing_loc(),
-        );
+impl Walker<'_, '_> {
+    /// What the old visitor did for each regexp literal (the walk itself
+    /// is the shared one).
+    fn visit(&mut self, node: &ruby_prism::Node<'_>) {
+        let re = if let Some(node) = node.as_regular_expression_node() {
+            regexp_source::Regexp::literal(
+                self.buf,
+                &node.opening_loc(),
+                &node.content_loc(),
+                &node.closing_loc(),
+            )
+        } else if let Some(node) = node.as_match_last_line_node() {
+            regexp_source::Regexp::literal(
+                self.buf,
+                &node.opening_loc(),
+                &node.content_loc(),
+                &node.closing_loc(),
+            )
+        } else if let Some(node) = node.as_interpolated_regular_expression_node() {
+            regexp_source::Regexp::interpolated(
+                self.buf,
+                &node.opening_loc(),
+                node.parts().iter(),
+                &node.closing_loc(),
+            )
+        } else if let Some(node) = node.as_interpolated_match_last_line_node() {
+            regexp_source::Regexp::interpolated(
+                self.buf,
+                &node.opening_loc(),
+                node.parts().iter(),
+                &node.closing_loc(),
+            )
+        } else {
+            return;
+        };
         self.check(&re);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        let re = regexp_source::Regexp::literal(
-            self.buf,
-            &node.opening_loc(),
-            &node.content_loc(),
-            &node.closing_loc(),
-        );
-        self.check(&re);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        let re = regexp_source::Regexp::interpolated(
-            self.buf,
-            &node.opening_loc(),
-            node.parts().iter(),
-            &node.closing_loc(),
-        );
-        self.check(&re);
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        let re = regexp_source::Regexp::interpolated(
-            self.buf,
-            &node.opening_loc(),
-            node.parts().iter(),
-            &node.closing_loc(),
-        );
-        self.check(&re);
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 }
 

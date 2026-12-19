@@ -31,10 +31,11 @@
 //! replaces ranges, so it is a list of `edits` (including no-op
 //! replacements, which upstream makes too), in source order.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArgumentsNode, Location, Node, NodeList, Visit};
+use ruby_prism::{ArgumentsNode, Location, Node, NodeList};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -140,11 +141,40 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, cfg: &Configured) -> Vec<Offense> {
+/// The kinds `on_regexp` reads, besides the parents that record them.
+const REGEXP_KINDS: &[Kind] = &[
+    Kind::RegularExpressionNode,
+    Kind::InterpolatedRegularExpressionNode,
+    Kind::MatchLastLineNode,
+    Kind::InterpolatedMatchLastLineNode,
+];
+
+/// Every kind the walk handles, in the order a visitor reaches them.
+const KINDS: &[Kind] = &[
+    Kind::CallNode,
+    Kind::MatchWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::IndexTargetNode,
+    Kind::CallOperatorWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::CallTargetNode,
+    Kind::RegularExpressionNode,
+    Kind::InterpolatedRegularExpressionNode,
+    Kind::MatchLastLineNode,
+    Kind::InterpolatedMatchLastLineNode,
+];
+
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Configured) -> Vec<Offense> {
+    if REGEXP_KINDS.iter().all(|&k| nodes.ids_of(k).is_empty()) {
+        return vec![];
+    }
     let buffer = Buffer::new(source);
     let mut v = Checker {
         source,
@@ -153,7 +183,9 @@ fn check(source: &SourceFile, root: &Node<'_>, cfg: &Configured) -> Vec<Offense>
         parents: HashMap::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(KINDS) {
+        v.visit(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -266,11 +298,7 @@ fn string_parts(parts: NodeList<'_>) -> Vec<(usize, usize)> {
 fn regexp(node: &Node<'_>) -> Option<Regexp> {
     let content = |loc: Location<'_>| {
         let r = range(&loc);
-        if r.0 == r.1 {
-            vec![]
-        } else {
-            vec![r]
-        }
+        if r.0 == r.1 { vec![] } else { vec![r] }
     };
     if let Some(n) = node.as_regular_expression_node() {
         return Some(Regexp {
@@ -538,11 +566,7 @@ impl Checker<'_> {
                         let next = text.get(i + 2).copied();
                         let r: &[u8] =
                             if delimiter == b'#' && matches!(next, Some(b'{' | b'@' | b'$')) {
-                                if re.extended {
-                                    b"#\\"
-                                } else {
-                                    b"\\#"
-                                }
+                                if re.extended { b"#\\" } else { b"\\#" }
                             } else {
                                 std::slice::from_ref(&delimiter)
                             };
@@ -627,104 +651,62 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        let name = node.name().as_slice();
-        if let Some(r) = node.receiver() {
-            // `regexp =~ x` with a static regexp is a `match_with_lvasgn`.
-            let parent = if name == b"=~"
-                && node.call_operator_loc().is_none()
-                && r.as_regular_expression_node().is_some()
-            {
-                Parent::NotCall
-            } else {
-                Parent::Call {
-                    first_argument_of_command: false,
-                }
-            };
-            self.record(&r, parent);
+impl Checker<'_> {
+    /// What the old visitor's `visit_*` methods did for `node` before
+    /// recursing (the walk itself is the shared one).
+    fn visit(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let name = node.name().as_slice();
+            if let Some(r) = node.receiver() {
+                // `regexp =~ x` with a static regexp is a `match_with_lvasgn`.
+                let parent = if name == b"=~"
+                    && node.call_operator_loc().is_none()
+                    && r.as_regular_expression_node().is_some()
+                {
+                    Parent::NotCall
+                } else {
+                    Parent::Call {
+                        first_argument_of_command: false,
+                    }
+                };
+                self.record(&r, parent);
+            }
+            let parenthesized = node.closing_loc().is_some_and(|l| l.as_slice() == b")");
+            let command = !parenthesized
+                && !crate::cops::util::operator_method(name)
+                && !node.is_attribute_write();
+            self.record_args(node.arguments(), command);
+        } else if let Some(node) = node.as_match_write_node() {
+            if let Some(r) = node.call().receiver() {
+                self.record(&r, Parent::NotCall);
+            }
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            self.not_first(node.receiver());
+            self.record_args(node.arguments(), false);
+        } else if let Some(node) = node.as_index_or_write_node() {
+            self.not_first(node.receiver());
+            self.record_args(node.arguments(), false);
+        } else if let Some(node) = node.as_index_and_write_node() {
+            self.not_first(node.receiver());
+            self.record_args(node.arguments(), false);
+        } else if let Some(node) = node.as_index_target_node() {
+            self.not_first(Some(node.receiver()));
+            self.record_args(node.arguments(), false);
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            self.not_first(node.receiver());
+        } else if let Some(node) = node.as_call_or_write_node() {
+            self.not_first(node.receiver());
+        } else if let Some(node) = node.as_call_and_write_node() {
+            self.not_first(node.receiver());
+        } else if let Some(node) = node.as_call_target_node() {
+            self.not_first(Some(node.receiver()));
+        } else if node.as_regular_expression_node().is_some()
+            || node.as_interpolated_regular_expression_node().is_some()
+            || node.as_match_last_line_node().is_some()
+            || node.as_interpolated_match_last_line_node().is_some()
+        {
+            self.on_regexp(node);
         }
-        let parenthesized = node.closing_loc().is_some_and(|l| l.as_slice() == b")");
-        let command = !parenthesized
-            && !crate::cops::util::operator_method(name)
-            && !node.is_attribute_write();
-        self.record_args(node.arguments(), command);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        if let Some(r) = node.call().receiver() {
-            self.record(&r, Parent::NotCall);
-        }
-        ruby_prism::visit_match_write_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        self.record_args(node.arguments(), false);
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        self.record_args(node.arguments(), false);
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        self.record_args(node.arguments(), false);
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        self.not_first(Some(node.receiver()));
-        self.record_args(node.arguments(), false);
-        ruby_prism::visit_index_target_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.not_first(node.receiver());
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        self.not_first(Some(node.receiver()));
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        self.on_regexp(&node.as_node());
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        self.on_regexp(&node.as_node());
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 }
 
@@ -748,7 +730,8 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node(), cfg);
+        let idx = NodeIndex::build(&result.node());
+        let mut offs = check(&file, &idx, cfg);
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_string();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();

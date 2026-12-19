@@ -22,6 +22,7 @@
 //!   `send`s `[]= << =~ !~ <=> < >` or `...=`. A safe-navigation call is a
 //!   `csend`, a call with a literal block is a `block`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -108,11 +109,58 @@ impl super::NativeCop for ConditionalAssignment {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
-pub fn check(sf: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+/// The kinds `on_if`/`on_case` read (`assign_to_condition`).
+const CONDITION_KINDS: &[Kind] = &[
+    Kind::IfNode,
+    Kind::UnlessNode,
+    Kind::CaseNode,
+    Kind::CaseMatchNode,
+];
+
+/// The kinds the `assign_inside_condition` walk reads: rescue clauses and
+/// modifiers, and everything `on_assignment_like` can act on (`ptype`).
+const INSIDE_KINDS: &[Kind] = &[
+    Kind::RescueNode,
+    Kind::RescueModifierNode,
+    Kind::CallNode,
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::MultiWriteNode,
+];
+
+pub fn check(sf: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         s: Src::new(sf),
         cfg,
@@ -121,7 +169,22 @@ pub fn check(sf: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
         seen: HashSet::new(),
         resbody_bodies: HashSet::new(),
     };
-    v.visit(root);
+    let kinds = if cfg.inside {
+        INSIDE_KINDS
+    } else {
+        CONDITION_KINDS
+    };
+    for id in nodes.ids_of_any(kinds) {
+        let node = nodes.node(id);
+        // The old visitor's `visit_branch_node_enter` (only for nodes the
+        // visitor enters generically), then its `visit_rescue_node`.
+        if nodes.entered(id) {
+            v.enter(node);
+        }
+        if let Some(r) = node.as_rescue_node() {
+            v.rescue(&r);
+        }
+    }
     v.offenses
 }
 
@@ -799,28 +862,27 @@ fn some<T>(v: Option<T>) -> R<T> {
     v.ok_or(CorrectorError::Clobbering)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
+impl<'pr> Checker<'_, '_> {
     // Prism reaches a rescue clause through `visit_rescue_node`, without
     // `visit_branch_node_enter`.
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn rescue(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         if self.cfg.inside
             && let Some(b) = body(node.statements())
             && ptype(&b) != PType::Begin
         {
             self.resbody_bodies.insert(range(&b));
         }
-        ruby_prism::visit_rescue_node(self, node);
     }
 
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+    fn enter(&mut self, node: &Node<'pr>) {
         if self.cfg.inside {
             if let Some(r) = node.as_rescue_modifier_node() {
                 self.resbody_bodies.insert(range(&r.rescue_expression()));
             }
-            self.on_assignment_like(&node);
-        } else if let Some(c) = Cond::of(&node) {
+            self.on_assignment_like(node);
+        } else if let Some(c) = Cond::of(node) {
             self.on_if(c);
-        } else if let Some(c) = Case::of(&node) {
+        } else if let Some(c) = Case::of(node) {
             self.on_case(c);
         }
     }
@@ -1480,7 +1542,7 @@ mod tests {
         };
         let sf = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(src.as_bytes());
-        let mut offs = check(&sf, &parse.node(), &cfg);
+        let mut offs = check(&sf, &NodeIndex::build(&parse.node()), &cfg);
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {
