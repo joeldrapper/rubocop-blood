@@ -19,7 +19,7 @@ use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode, Location,
-    Node, Visit,
+    Node,
 };
 use std::collections::HashSet;
 
@@ -96,7 +96,7 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        v.walk(file.nodes());
         v.offenses
     }
 }
@@ -302,47 +302,70 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::CallOperatorWriteNode => {
+                    self.at_call_operator_write(&node.as_call_operator_write_node().unwrap())
+                }
+                Kind::CallOrWriteNode => {
+                    self.at_call_or_write(&node.as_call_or_write_node().unwrap())
+                }
+                Kind::CallAndWriteNode => {
+                    self.at_call_and_write(&node.as_call_and_write_node().unwrap())
+                }
+                Kind::CallTargetNode => self.at_call_target(&node.as_call_target_node().unwrap()),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn at_call(&mut self, node: &CallNode<'_>) {
         // `l.(1)` has no selector: the opening parenthesis stands in.
         let selector = node.message_loc().or_else(|| node.opening_loc());
         self.check(node.receiver(), node.call_operator_loc(), selector);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn at_call_operator_write(&mut self, node: &CallOperatorWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn at_call_or_write(&mut self, node: &CallOrWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn at_call_and_write(&mut self, node: &CallAndWriteNode<'_>) {
         self.check(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
+    fn at_call_target(&mut self, node: &CallTargetNode<'_>) {
         self.check(
             Some(node.receiver()),
             Some(node.call_operator_loc()),
             Some(node.message_loc()),
         );
-        ruby_prism::visit_call_target_node(self, node);
     }
 }

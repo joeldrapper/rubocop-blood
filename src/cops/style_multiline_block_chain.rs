@@ -22,6 +22,7 @@
 //!   with a range ending at the outer send, and a second chain in the same
 //!   send is not reported.
 
+use super::nodes::Kind;
 use super::util::send_range;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
@@ -68,7 +69,14 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::SuperNode]) {
+            let node = nodes.node(id);
+            match node.as_call_node() {
+                Some(call) => v.at_call(&call),
+                None => v.at_super(&node.as_super_node().unwrap()),
+            }
+        }
         v.offenses
     }
 }
@@ -105,8 +113,8 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn at_call(&mut self, node: &CallNode<'_>) {
         if node.block().is_some_and(|b| b.as_block_node().is_some()) {
             self.on_block(send_range(node).1, |f| {
                 // The send itself, then its receiver and arguments (a call
@@ -121,10 +129,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 }
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
+    fn at_super(&mut self, node: &SuperNode<'_>) {
         if node.block().is_some_and(|b| b.as_block_node().is_some()) {
             let mut end = node.keyword_loc().end() as usize;
             if let Some(a) = node.arguments() {
@@ -139,7 +146,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 }
             });
         }
-        ruby_prism::visit_super_node(self, node);
     }
 }
 

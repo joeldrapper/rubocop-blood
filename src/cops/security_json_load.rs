@@ -76,7 +76,7 @@ impl super::NativeCop for JsonLoad {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -150,8 +150,15 @@ fn insecure(call: &CallNode<'_>) -> bool {
     (args.len() == 2 && is_hash(last)) || !has_create_additions(last)
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::CallNode) {
+            self.at_call(&node.as_call_node().unwrap());
+        }
+    }
+
+    fn at_call(&mut self, node: &CallNode<'_>) {
         if insecure(node)
             && let Some(sel) = node.message_loc()
         {
@@ -174,6 +181,5 @@ impl<'pr> Visit<'pr> for Walker {
                 }]),
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

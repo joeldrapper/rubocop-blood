@@ -37,7 +37,7 @@ use super::util::{byte_at_char, offense};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ArrayNode, Node, Version, Visit};
+use ruby_prism::{ArrayNode, Node, Version};
 
 pub const COP_NAME: &str = "Lint/PercentStringArray";
 
@@ -98,7 +98,7 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -336,10 +336,16 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+impl Walker<'_, '_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::ArrayNode) {
+            self.at_array(&node.as_array_node().unwrap());
+        }
+    }
+
+    fn at_array(&mut self, node: &ArrayNode<'_>) {
         self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }
 

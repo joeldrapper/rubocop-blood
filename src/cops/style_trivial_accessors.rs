@@ -34,9 +34,8 @@
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode, ClassNode,
-    DefNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode,
-    ModuleNode, Node, SingletonClassNode, Visit,
+    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode, DefNode,
+    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node,
 };
 use std::collections::HashSet;
 
@@ -141,18 +140,23 @@ impl super::NativeCop for TrivialAccessors {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source.line_index(), &file.parse.node(), self)
+        check(file.source.line_index(), file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(idx: &crate::source::LineIndex, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(
+    idx: &crate::source::LineIndex,
+    nodes: &super::nodes::NodeIndex<'_>,
+    cfg: &Config,
+) -> Vec<Offense> {
+    let root = nodes.node(nodes.root());
     let mut v = Checker {
         cfg,
         idx,
         top_level: None,
         send_parent: HashSet::new(),
-        scopes: vec![],
+        scope: false,
         offenses: vec![],
     };
     // `top_level_node?`: the file is the def alone.
@@ -164,7 +168,7 @@ pub fn check(idx: &crate::source::LineIndex, root: &Node<'_>, cfg: &Config) -> V
             v.top_level = Some(d.location().start() as usize);
         }
     }
-    v.visit(root);
+    v.walk(nodes);
     v.offenses
 }
 
@@ -175,10 +179,28 @@ struct Checker<'c> {
     top_level: Option<usize>,
     /// Starts of defs whose Parser parent is a `send`.
     send_parent: HashSet<usize>,
-    /// `in_module_or_instance_eval?` answers of the enclosing `class`,
-    /// `sclass`, `module` and `instance_eval` blocks, innermost last.
-    scopes: Vec<bool>,
+    /// `in_module_or_instance_eval?` for the def being checked: the answer
+    /// of the innermost enclosing `class`, `sclass`, `module` or
+    /// `instance_eval` block (false outside them).
+    scope: bool,
     offenses: Vec<Offense>,
+}
+
+/// `in_module_or_instance_eval?`'s answer for a scope node: `class` and
+/// `sclass` say no, `module` and an `instance_eval` call with a literal
+/// block (which wraps the whole send in Parser) say yes; other nodes are
+/// not scopes.
+fn scope_answer(node: &Node<'_>) -> Option<bool> {
+    if node.as_class_node().is_some() || node.as_singleton_class_node().is_some() {
+        return Some(false);
+    }
+    if node.as_module_node().is_some() {
+        return Some(true);
+    }
+    let call = node.as_call_node()?;
+    (call.block().is_some_and(|b| b.as_block_node().is_some())
+        && call.name().as_slice() == b"instance_eval")
+        .then_some(true)
 }
 
 /// A trivial def's shape: the instance variable it reads or writes.
@@ -207,7 +229,7 @@ impl Checker<'_> {
         if self.top_level == Some(start) {
             return;
         }
-        if self.scopes.last().copied().unwrap_or(false) {
+        if self.scope {
             return;
         }
         if self.cfg.ignore_class_methods && node.receiver().is_some() {
@@ -376,105 +398,120 @@ fn is_self(node: &Node<'_>) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+impl Checker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::DefNode,
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::DefNode => {
+                    self.scope = nodes
+                        .ancestors(id)
+                        .find_map(|a| scope_answer(nodes.node(a)))
+                        .unwrap_or(false);
+                    self.at_def(&node.as_def_node().unwrap())
+                }
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::CallOperatorWriteNode => {
+                    self.at_call_operator_write(&node.as_call_operator_write_node().unwrap())
+                }
+                Kind::CallOrWriteNode => {
+                    self.at_call_or_write(&node.as_call_or_write_node().unwrap())
+                }
+                Kind::CallAndWriteNode => {
+                    self.at_call_and_write(&node.as_call_and_write_node().unwrap())
+                }
+                Kind::CallTargetNode => self.at_call_target(&node.as_call_target_node().unwrap()),
+                Kind::IndexOperatorWriteNode => {
+                    self.at_index_operator_write(&node.as_index_operator_write_node().unwrap())
+                }
+                Kind::IndexOrWriteNode => {
+                    self.at_index_or_write(&node.as_index_or_write_node().unwrap())
+                }
+                Kind::IndexAndWriteNode => {
+                    self.at_index_and_write(&node.as_index_and_write_node().unwrap())
+                }
+                Kind::IndexTargetNode => {
+                    self.at_index_target(&node.as_index_target_node().unwrap())
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn at_def(&mut self, node: &DefNode<'_>) {
         self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.scopes.push(false);
-        ruby_prism::visit_class_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        self.scopes.push(false);
-        ruby_prism::visit_singleton_class_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.scopes.push(true);
-        ruby_prism::visit_module_node(self, node);
-        self.scopes.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn at_call(&mut self, node: &CallNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
             self.mark_arguments(node.arguments());
         }
-        // A literal block wraps the whole send in Parser.
-        let instance_eval = node.block().is_some_and(|b| b.as_block_node().is_some())
-            && node.name().as_slice() == b"instance_eval";
-        if instance_eval {
-            self.scopes.push(true);
-        }
-        ruby_prism::visit_call_node(self, node);
-        if instance_eval {
-            self.scopes.pop();
-        }
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn at_call_operator_write(&mut self, node: &CallOperatorWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn at_call_or_write(&mut self, node: &CallOrWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn at_call_and_write(&mut self, node: &CallAndWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
+    fn at_call_target(&mut self, node: &CallTargetNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, Some(node.receiver()));
         }
-        ruby_prism::visit_call_target_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn at_index_operator_write(&mut self, node: &IndexOperatorWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
             self.mark_arguments(node.arguments());
         }
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn at_index_or_write(&mut self, node: &IndexOrWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
             self.mark_arguments(node.arguments());
         }
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn at_index_and_write(&mut self, node: &IndexAndWriteNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, node.receiver());
             self.mark_arguments(node.arguments());
         }
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
+    fn at_index_target(&mut self, node: &IndexTargetNode<'_>) {
         if !node.is_safe_navigation() {
             mark_send_child(&mut self.send_parent, Some(node.receiver()));
             self.mark_arguments(node.arguments());
         }
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 
@@ -485,17 +522,21 @@ mod tests {
     fn run(src: &str, cfg: &Config) -> Vec<(usize, usize, String, Vec<String>)> {
         let result = ruby_prism::parse(src.as_bytes());
         let idx = crate::source::LineIndex::new(src.as_bytes());
-        let mut out: Vec<_> = check(&idx, &result.node(), cfg)
-            .into_iter()
-            .map(|o| {
-                let edits = o
-                    .edits
-                    .iter()
-                    .map(|e| String::from_utf8(e.replacement.clone()).unwrap())
-                    .collect();
-                (o.begin, o.end, o.message, edits)
-            })
-            .collect();
+        let mut out: Vec<_> = check(
+            &idx,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            cfg,
+        )
+        .into_iter()
+        .map(|o| {
+            let edits = o
+                .edits
+                .iter()
+                .map(|e| String::from_utf8(e.replacement.clone()).unwrap())
+                .collect();
+            (o.begin, o.end, o.message, edits)
+        })
+        .collect();
         out.sort();
         out
     }

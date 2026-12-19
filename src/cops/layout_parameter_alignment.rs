@@ -30,7 +30,7 @@ use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::processed_lines_len;
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/ParameterAlignment";
@@ -105,7 +105,9 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.on_def(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -233,13 +235,6 @@ impl Checker<'_, '_> {
             corrector,
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

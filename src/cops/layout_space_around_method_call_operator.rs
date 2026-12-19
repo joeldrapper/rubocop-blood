@@ -20,8 +20,7 @@
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, Location, Node, Visit,
+    ConstantPathNode, Location, Node,
 };
 use std::collections::HashSet;
 
@@ -67,7 +66,7 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        v.walk(file.nodes());
         v.offenses
     }
 }
@@ -142,88 +141,107 @@ impl Checker<'_> {
             node.name_loc().start() as usize,
         );
     }
-
-    /// The target of a constant path write is a `casgn` in Parser: only its
-    /// scope is visited as a const.
-    fn visit_casgn_target(&mut self, target: &ConstantPathNode<'_>) {
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
-        }
-    }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+/// Whether `node` is the `target` of `parent`, a constant path write.
+fn is_casgn_target(parent: &Node<'_>, node: &Node<'_>) -> bool {
+    let target = if let Some(w) = parent.as_constant_path_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_operator_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_or_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_and_write_node() {
+        w.target()
+    } else {
+        return false;
+    };
+    let (t, n) = (target.location(), node.location());
+    (t.start(), t.end()) == (n.start(), n.end())
+}
+
+impl Checker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::ConstantPathNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::CallOperatorWriteNode => {
+                    self.at_call_operator_write(&node.as_call_operator_write_node().unwrap())
+                }
+                Kind::CallOrWriteNode => {
+                    self.at_call_or_write(&node.as_call_or_write_node().unwrap())
+                }
+                Kind::CallAndWriteNode => {
+                    self.at_call_and_write(&node.as_call_and_write_node().unwrap())
+                }
+                Kind::CallTargetNode => self.at_call_target(&node.as_call_target_node().unwrap()),
+                // The target of a constant path write is a `casgn` in
+                // Parser: only its scope is visited as a const.
+                Kind::ConstantPathNode => {
+                    if !nodes
+                        .parent_node(id)
+                        .is_some_and(|p| is_casgn_target(p, node))
+                    {
+                        self.at_constant_path(&node.as_constant_path_node().unwrap())
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn at_call(&mut self, node: &CallNode<'_>) {
         let selector = if node.message_loc().is_none() && node.name().as_slice() == b"call" {
             node.opening_loc()
         } else {
             node.message_loc()
         };
         self.check_send(node.receiver(), node.call_operator_loc(), selector);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn at_call_operator_write(&mut self, node: &CallOperatorWriteNode<'_>) {
         self.check_send(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn at_call_or_write(&mut self, node: &CallOrWriteNode<'_>) {
         self.check_send(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn at_call_and_write(&mut self, node: &CallAndWriteNode<'_>) {
         self.check_send(
             node.receiver(),
             node.call_operator_loc(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
+    fn at_call_target(&mut self, node: &CallTargetNode<'_>) {
         self.check_send(
             Some(node.receiver()),
             Some(node.call_operator_loc()),
             Some(node.message_loc()),
         );
-        ruby_prism::visit_call_target_node(self, node);
     }
 
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
+    fn at_constant_path(&mut self, node: &ConstantPathNode<'_>) {
         self.check_const(node);
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
     }
 }

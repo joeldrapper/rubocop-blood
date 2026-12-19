@@ -26,7 +26,7 @@ use crate::offense::{Offense, Severity};
 use ruby_prism::{
     BreakNode, CallNode, DefinedNode, IfNode, IndexAndWriteNode, IndexOperatorWriteNode,
     IndexOrWriteNode, IndexTargetNode, InterpolatedStringNode, InterpolatedXStringNode, Location,
-    NextNode, Node, ReturnNode, StringNode, SuperNode, Visit, XStringNode, YieldNode,
+    NextNode, Node, ReturnNode, StringNode, SuperNode, XStringNode, YieldNode,
 };
 use std::collections::HashSet;
 
@@ -83,6 +83,8 @@ struct Collector {
     ternaries: Vec<Ternary>,
     /// Ternaries currently being walked (indexes).
     open: Vec<usize>,
+    /// Where each of `open` ends in the shared walk (its subtree's end).
+    open_ends: Vec<u32>,
     /// Ranges of ternaries in a modifier position.
     modifier: HashSet<(usize, usize)>,
 }
@@ -131,11 +133,78 @@ fn is_paren(loc: Option<Location<'_>>) -> bool {
     loc.is_some_and(|l| l.as_slice() == b")")
 }
 
-impl<'pr> Visit<'pr> for Collector {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Collector {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::StringNode,
+            Kind::InterpolatedStringNode,
+            Kind::XStringNode,
+            Kind::InterpolatedXStringNode,
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::YieldNode,
+            Kind::DefinedNode,
+            Kind::ReturnNode,
+            Kind::BreakNode,
+            Kind::NextNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            // Leaving a ternary's subtree pops it, as the old walk did after
+            // recursing.
+            while self.open_ends.last().is_some_and(|&end| end <= id) {
+                self.open.pop();
+                self.open_ends.pop();
+            }
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::IfNode => {
+                    let open = self.open.len();
+                    self.at_if(&node.as_if_node().unwrap());
+                    if self.open.len() > open {
+                        self.open_ends.push(nodes.subtree(id).end);
+                    }
+                }
+                Kind::StringNode => self.at_string(&node.as_string_node().unwrap()),
+                Kind::InterpolatedStringNode => {
+                    self.at_interpolated_string(&node.as_interpolated_string_node().unwrap())
+                }
+                Kind::XStringNode => self.at_x_string(&node.as_x_string_node().unwrap()),
+                Kind::InterpolatedXStringNode => {
+                    self.at_interpolated_x_string(&node.as_interpolated_x_string_node().unwrap())
+                }
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::SuperNode => self.at_super(&node.as_super_node().unwrap()),
+                Kind::YieldNode => self.at_yield(&node.as_yield_node().unwrap()),
+                Kind::DefinedNode => self.at_defined(&node.as_defined_node().unwrap()),
+                Kind::ReturnNode => self.at_return(&node.as_return_node().unwrap()),
+                Kind::BreakNode => self.at_break(&node.as_break_node().unwrap()),
+                Kind::NextNode => self.at_next(&node.as_next_node().unwrap()),
+                Kind::IndexOperatorWriteNode => {
+                    self.at_index_operator_write(&node.as_index_operator_write_node().unwrap())
+                }
+                Kind::IndexOrWriteNode => {
+                    self.at_index_or_write(&node.as_index_or_write_node().unwrap())
+                }
+                Kind::IndexAndWriteNode => {
+                    self.at_index_and_write(&node.as_index_and_write_node().unwrap())
+                }
+                Kind::IndexTargetNode => {
+                    self.at_index_target(&node.as_index_target_node().unwrap())
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn at_if(&mut self, node: &IfNode<'_>) {
         let n = node.as_node();
         let Some(t) = ternary(&n) else {
-            ruby_prism::visit_if_node(self, node);
             return;
         };
         let (begin, end) = range(&t.location());
@@ -167,31 +236,25 @@ impl<'pr> Visit<'pr> for Collector {
             heredoc: false,
         });
         self.open.push(idx);
-        ruby_prism::visit_if_node(self, node);
-        self.open.pop();
     }
 
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+    fn at_string(&mut self, node: &StringNode<'_>) {
         self.heredoc(node.opening_loc());
-        ruby_prism::visit_string_node(self, node);
     }
 
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+    fn at_interpolated_string(&mut self, node: &InterpolatedStringNode<'_>) {
         self.heredoc(node.opening_loc());
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 
-    fn visit_x_string_node(&mut self, node: &XStringNode<'pr>) {
+    fn at_x_string(&mut self, node: &XStringNode<'_>) {
         self.heredoc(Some(node.opening_loc()));
-        ruby_prism::visit_x_string_node(self, node);
     }
 
-    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
+    fn at_interpolated_x_string(&mut self, node: &InterpolatedXStringNode<'_>) {
         self.heredoc(Some(node.opening_loc()));
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn at_call(&mut self, node: &CallNode<'_>) {
         if !is_paren(node.closing_loc()) {
             // `prefix_not?`: `not x` (the receiver), else the first argument.
             if node.name().as_slice() == b"!"
@@ -201,77 +264,66 @@ impl<'pr> Visit<'pr> for Collector {
             }
             self.mark(Self::first_arg(node.arguments()));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
+    fn at_super(&mut self, node: &SuperNode<'_>) {
         if !is_paren(node.rparen_loc()) {
             self.mark(Self::first_arg(node.arguments()));
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
+    fn at_yield(&mut self, node: &YieldNode<'_>) {
         if !is_paren(node.rparen_loc()) {
             self.mark(Self::first_arg(node.arguments()));
         }
-        ruby_prism::visit_yield_node(self, node);
     }
 
-    fn visit_defined_node(&mut self, node: &DefinedNode<'pr>) {
+    fn at_defined(&mut self, node: &DefinedNode<'_>) {
         if !is_paren(node.rparen_loc()) {
             self.mark(Some(node.value()));
         }
-        ruby_prism::visit_defined_node(self, node);
     }
 
-    fn visit_return_node(&mut self, node: &ReturnNode<'pr>) {
+    fn at_return(&mut self, node: &ReturnNode<'_>) {
         if let Some(a) = node.arguments() {
             for arg in a.arguments().iter() {
                 self.mark(Some(arg));
             }
         }
-        ruby_prism::visit_return_node(self, node);
     }
 
-    fn visit_break_node(&mut self, node: &BreakNode<'pr>) {
+    fn at_break(&mut self, node: &BreakNode<'_>) {
         if let Some(a) = node.arguments() {
             for arg in a.arguments().iter() {
                 self.mark(Some(arg));
             }
         }
-        ruby_prism::visit_break_node(self, node);
     }
 
-    fn visit_next_node(&mut self, node: &NextNode<'pr>) {
+    fn at_next(&mut self, node: &NextNode<'_>) {
         if let Some(a) = node.arguments() {
             for arg in a.arguments().iter() {
                 self.mark(Some(arg));
             }
         }
-        ruby_prism::visit_next_node(self, node);
     }
 
     // Parser's `op_asgn`/`or_asgn`/`and_asgn` and `mlhs` hold a plain
     // `send :[]` / `send :[]=` here, whose `]` is not a `)`.
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn at_index_operator_write(&mut self, node: &IndexOperatorWriteNode<'_>) {
         self.mark(Self::first_arg(node.arguments()));
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn at_index_or_write(&mut self, node: &IndexOrWriteNode<'_>) {
         self.mark(Self::first_arg(node.arguments()));
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn at_index_and_write(&mut self, node: &IndexAndWriteNode<'_>) {
         self.mark(Self::first_arg(node.arguments()));
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
+    fn at_index_target(&mut self, node: &IndexTargetNode<'_>) {
         self.mark(Self::first_arg(node.arguments()));
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 
@@ -311,9 +363,10 @@ impl super::ConfiguredCop for Configured {
         let mut col = Collector {
             ternaries: vec![],
             open: vec![],
+            open_ends: vec![],
             modifier: HashSet::new(),
         };
-        col.visit(&file.parse.node());
+        col.walk(file.nodes());
 
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         let mut ignored: Vec<(usize, usize)> = vec![];

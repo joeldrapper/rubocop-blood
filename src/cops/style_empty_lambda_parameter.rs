@@ -16,7 +16,7 @@
 //! parentheses (`-> (# c\n) {}` becomes `-> {}`).
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{LambdaNode, Node, Visit};
+use ruby_prism::LambdaNode;
 
 pub const COP_NAME: &str = "Style/EmptyLambdaParameter";
 
@@ -58,14 +58,14 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    v.walk(nodes);
     v.offenses
 }
 
@@ -73,10 +73,16 @@ struct Checker {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+impl Checker {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::LambdaNode) {
+            self.at_lambda(&node.as_lambda_node().unwrap());
+        }
+    }
+
+    fn at_lambda(&mut self, node: &LambdaNode<'_>) {
         self.on_lambda(node);
-        ruby_prism::visit_lambda_node(self, node);
     }
 }
 
@@ -126,7 +132,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&crate::cops::nodes::NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];

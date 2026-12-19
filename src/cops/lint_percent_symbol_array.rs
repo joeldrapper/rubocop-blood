@@ -30,7 +30,7 @@
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, Node, Visit};
+use ruby_prism::ArrayNode;
 
 pub const COP_NAME: &str = "Lint/PercentSymbolArray";
 
@@ -67,17 +67,17 @@ impl super::NativeCop for PercentSymbolArray {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut w = Walker {
         source,
         offenses: vec![],
     };
-    w.visit(root);
+    w.walk(nodes);
     w.offenses
 }
 
@@ -215,10 +215,16 @@ fn reparse(text: &[u8]) -> Option<Vec<Option<Value>>> {
     )
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+impl Walker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::ArrayNode) {
+            self.at_array(&node.as_array_node().unwrap());
+        }
+    }
+
+    fn at_array(&mut self, node: &ArrayNode<'_>) {
         self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }
 
@@ -232,7 +238,7 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.to_vec());
         let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node());
+        let mut offs = check(&file, &crate::cops::nodes::NodeIndex::build(&result.node()));
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_vec();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();
