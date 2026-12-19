@@ -37,13 +37,12 @@
 //!   a non-constant namespace gives `::Name` (`"#{nil}::Name"`), anything
 //!   else `nil` (which only a `~` entry in `AllowedCompactTypes` matches).
 
+use super::nodes::Kind as NodeKind;
 use super::util::parser_args;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    ArgumentsNode, CallNode, ElseNode, EnsureNode, Node, RescueNode, StatementsNode, Visit,
-};
+use ruby_prism::{CallNode, Node, Visit};
 
 pub const COP_NAME: &str = "Style/RaiseArgs";
 
@@ -133,7 +132,77 @@ impl super::ConfiguredCop for Configured {
             ignored: 0,
             offenses: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // Id ranges (arguments and a `&blk`) below ignored raises.
+        let mut ignored: Vec<std::ops::Range<u32>> = vec![];
+        for (id, call) in nodes.calls() {
+            let name = call.name();
+            if call.receiver().is_some() || !matches!(name.as_slice(), b"raise" | b"fail") {
+                continue;
+            }
+            ignored.retain(|r| r.end > id);
+            w.ignored = ignored.iter().filter(|r| r.contains(&id)).count();
+            // The old walk's stack: the branch nodes entered through
+            // `visit`, the `ArgumentsNode`s, `StatementsNode`s, `ElseNode`s,
+            // `RescueNode`s and `EnsureNode`s reached through typed fields
+            // (unless the same frame was on top), and calls reached
+            // through typed fields (as `Kind::Other`), outermost first, with
+            // the raise itself on top.
+            let mut chain: Vec<u32> = nodes.ancestors(id).collect();
+            chain.reverse();
+            w.stack.clear();
+            for a in chain {
+                let node = nodes.node(a);
+                if nodes.entered(a) {
+                    w.stack.push(frame_of(node));
+                    continue;
+                }
+                match nodes.kind(a) {
+                    NodeKind::ArgumentsNode
+                    | NodeKind::StatementsNode
+                    | NodeKind::ElseNode
+                    | NodeKind::RescueNode
+                    | NodeKind::EnsureNode => {
+                        let frame = frame_of(node);
+                        if w.stack.last() != Some(&frame) {
+                            w.stack.push(frame);
+                        }
+                    }
+                    NodeKind::CallNode => {
+                        let own = frame_of(node);
+                        if w.stack.last() != Some(&own) {
+                            w.stack.push(Frame {
+                                kind: Kind::Other,
+                                ..own
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A raise is always reached through `visit` (only
+            // `MatchWriteNode#call`, an `=~`, is a typed field).
+            w.stack.push(frame_of(&call.as_node()));
+            let parent = w.stack.len().checked_sub(2);
+            if w.check(&call, parent) {
+                // Arguments (and a `&blk`) are below the ignored send; a
+                // literal block is not.
+                let mut c = id + 1;
+                let end = nodes.subtree(id).end;
+                while c < end {
+                    let sub = nodes.subtree(c);
+                    if nodes.parent(c) == Some(id)
+                        && matches!(
+                            nodes.kind(c),
+                            NodeKind::ArgumentsNode | NodeKind::BlockArgumentNode
+                        )
+                    {
+                        ignored.push(sub.clone());
+                    }
+                    c = sub.end;
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -333,20 +402,6 @@ impl Walker<'_, '_> {
         self.src.text(b, e).into_owned()
     }
 
-    /// Visits a node reached through a typed field (not through `visit`, so
-    /// without `visit_branch_node_enter`), with its frame pushed.
-    fn framed(&mut self, node: Node<'_>, f: impl FnOnce(&mut Self)) {
-        let frame = frame_of(&node);
-        let pushed = self.stack.last() != Some(&frame);
-        if pushed {
-            self.stack.push(frame);
-        }
-        f(self);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
     /// `parenthesize?` for the raise whose parent frame is at `parent`.
     fn parenthesize(&self, call: &CallNode<'_>, parent: Option<usize>) -> bool {
         if parenthesized(call) {
@@ -536,81 +591,4 @@ impl Walker<'_, '_> {
 /// `parenthesized?`: `loc.end` is `)`.
 fn parenthesized(call: &CallNode<'_>) -> bool {
     call.closing_loc().is_some_and(|l| l.as_slice() == b")")
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(frame_of(&node));
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_arguments_node(&mut self, node: &ArgumentsNode<'pr>) {
-        self.framed(node.as_node(), |w| {
-            ruby_prism::visit_arguments_node(w, node)
-        });
-    }
-
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        self.framed(node.as_node(), |w| {
-            ruby_prism::visit_statements_node(w, node)
-        });
-    }
-
-    fn visit_else_node(&mut self, node: &ElseNode<'pr>) {
-        self.framed(node.as_node(), |w| ruby_prism::visit_else_node(w, node));
-    }
-
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        self.framed(node.as_node(), |w| ruby_prism::visit_rescue_node(w, node));
-    }
-
-    fn visit_ensure_node(&mut self, node: &EnsureNode<'pr>) {
-        self.framed(node.as_node(), |w| ruby_prism::visit_ensure_node(w, node));
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // Reached through `visit`, the call's own frame is on top; through a
-        // typed field (`MatchWriteNode#call`, Parser's `match_with_lvasgn`)
-        // it is not, and it is no Parser `send`.
-        let own = frame_of(&node.as_node());
-        let via_visit = self.stack.last() == Some(&own);
-        if !via_visit {
-            self.stack.push(Frame {
-                kind: Kind::Other,
-                ..own
-            });
-        }
-        let parent = self.stack.len().checked_sub(2);
-        let name = node.name().as_slice();
-        let ignored = node.receiver().is_none()
-            && (name == b"raise" || name == b"fail")
-            && self.check(node, parent);
-        if ignored {
-            // Arguments (and a `&blk`) are below the ignored send; a literal
-            // block is not.
-            self.ignored += 1;
-            if let Some(a) = node.arguments() {
-                self.visit_arguments_node(&a);
-            }
-            let block = node.block();
-            if let Some(b) = block
-                .as_ref()
-                .filter(|b| b.as_block_argument_node().is_some())
-            {
-                self.visit(b);
-            }
-            self.ignored -= 1;
-            if let Some(b) = block.filter(|b| b.as_block_node().is_some()) {
-                self.visit(&b);
-            }
-        } else {
-            ruby_prism::visit_call_node(self, node);
-        }
-        if !via_visit {
-            self.stack.pop();
-        }
-    }
 }

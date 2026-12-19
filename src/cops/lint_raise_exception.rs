@@ -38,7 +38,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, ModuleNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/RaiseException";
 
@@ -105,12 +105,27 @@ impl super::NativeCop for RaiseException {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             cfg: self,
             modules: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (id, call) in nodes.calls() {
+            let name = call.name();
+            if call.receiver().is_some() || !matches!(name.as_slice(), b"raise" | b"fail") {
+                continue;
+            }
+            // The enclosing `module`s (the old walk's stack; only `any` reads it).
+            w.modules.clear();
+            w.modules.extend(nodes.ancestors(id).filter_map(|a| {
+                nodes
+                    .node(a)
+                    .as_module_node()
+                    .map(|m| m.constant_path().location().as_slice())
+            }));
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -197,19 +212,5 @@ impl<'c, 'pr> Walker<'c, 'pr> {
             end,
             Some(vec![edit]),
         ));
-    }
-}
-
-impl<'c, 'pr> Visit<'pr> for Walker<'c, 'pr> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        let id = node.constant_path().location().as_slice();
-        self.modules.push(id);
-        ruby_prism::visit_module_node(self, node);
-        self.modules.pop();
     }
 }

@@ -75,10 +75,11 @@
 //! exact for strings, symbols and numbers, arrays of up to 64 elements and
 //! the custom `<=>`s recorded in the table, and identity/`==` otherwise.
 
+use super::nodes::Kind;
 use super::util::{column, line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BeginNode, Node, RescueNode, Visit};
+use ruby_prism::{BeginNode, Node, RescueNode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -148,7 +149,12 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::BeginNode) {
+            let node = node.as_begin_node().unwrap();
+            if let Some(first) = node.rescue_clause() {
+                w.on_rescue(&node, first);
+            }
+        }
         w.offenses
     }
 }
@@ -158,15 +164,6 @@ struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        if let Some(first) = node.rescue_clause() {
-            self.on_rescue(node, first);
-        }
-        ruby_prism::visit_begin_node(self, node);
-    }
 }
 
 impl Walker<'_, '_> {

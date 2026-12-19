@@ -51,6 +51,7 @@
 //! with a non-ASCII `PreferredName` too, upstream's `format` raises
 //! `Encoding::CompatibilityError` (reproduced as a cop error).
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -113,7 +114,64 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             errors: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(Kind::RescueNode) {
+            // The old walk's `depth` and stack where it reached this
+            // `resbody` (before pushing it). Its stack held the branch nodes
+            // entered through `visit` and, reached through typed fields,
+            // the kinds it overrode (unless the same node was on top). A
+            // `RescueNode` is popped before its `subsequent` is visited and
+            // adds no depth to it; a `RescueModifierNode` adds depth to its
+            // `rescue_expression` only.
+            let mut depth = 0;
+            let mut chain = vec![];
+            let mut child = id;
+            for a in nodes.ancestors(id) {
+                let an = nodes.node(a);
+                match nodes.kind(a) {
+                    Kind::RescueNode if nodes.kind(child) == Kind::RescueNode => {}
+                    Kind::RescueNode => {
+                        depth += 1;
+                        chain.push(a);
+                    }
+                    Kind::RescueModifierNode => {
+                        let r = an.as_rescue_modifier_node().unwrap();
+                        if same(&r.rescue_expression(), nodes.node(child)) {
+                            depth += 1;
+                        }
+                        chain.push(a);
+                    }
+                    _ => chain.push(a),
+                }
+                child = a;
+            }
+            if depth > 0 {
+                continue;
+            }
+            w.stack.clear();
+            for &a in chain.iter().rev() {
+                let an = dup(nodes.node(a));
+                if nodes.entered(a) {
+                    w.stack.push(an);
+                } else if matches!(
+                    nodes.kind(a),
+                    Kind::RescueNode
+                        | Kind::StatementsNode
+                        | Kind::ArgumentsNode
+                        | Kind::ElseNode
+                        | Kind::EnsureNode
+                        | Kind::BlockNode
+                        | Kind::BlockArgumentNode
+                        | Kind::ConstantPathNode
+                        | Kind::CallNode
+                        | Kind::ParametersNode
+                ) {
+                    w.push(an);
+                }
+            }
+            w.depth = depth;
+            w.on_resbody(&node.as_rescue_node().unwrap());
+        }
         if !w.errors.is_empty() {
             let idx = file.source.line_index();
             for begin in w.errors {
@@ -380,6 +438,13 @@ fn edit(begin: usize, end: usize, text: String) -> Edit {
         replacement: text.into_bytes(),
         replacement_json: None,
     }
+}
+
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    unsafe { std::ptr::read(n) }
 }
 
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
@@ -797,117 +862,6 @@ impl<'pr> Walker<'_, 'pr> {
             end,
             Some(edits),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        self.on_resbody(node);
-        let pushed = self.push(node.as_node());
-        self.depth += 1;
-        for e in node.exceptions().iter() {
-            self.visit(&e);
-        }
-        if let Some(r) = node.reference() {
-            self.visit(&r);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-        self.depth -= 1;
-        if pushed {
-            self.stack.pop();
-        }
-        if let Some(s) = node.subsequent() {
-            self.visit_rescue_node(&s);
-        }
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        self.visit(&node.expression());
-        self.depth += 1;
-        self.visit(&node.rescue_expression());
-        self.depth -= 1;
-    }
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_statements_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_arguments_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_else_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_ensure_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_block_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_block_argument_node(&mut self, node: &ruby_prism::BlockArgumentNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_block_argument_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_constant_path_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_call_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_parameters_node(&mut self, node: &ruby_prism::ParametersNode<'pr>) {
-        let pushed = self.push(node.as_node());
-        ruby_prism::visit_parameters_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
     }
 }
 

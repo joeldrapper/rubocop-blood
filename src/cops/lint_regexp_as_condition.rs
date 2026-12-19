@@ -29,14 +29,11 @@
 //!   `!`/`not` CallNode (`not(/re/)` too; `!(/re/)` has a `begin` parent).
 //!   `/re/.!` is a method call Parser never converts.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, CaseMatchNode, CaseNode, IfNode, InNode, InterpolatedMatchLastLineNode,
-    InterpolatedRegularExpressionNode, MatchLastLineNode, Node, RegularExpressionNode, UnlessNode,
-    UntilNode, Visit, WhileNode,
-};
+use ruby_prism::{CallNode, IfNode, InNode, Node, UnlessNode, UntilNode, WhileNode};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/RegexpAsCondition";
@@ -82,7 +79,65 @@ impl super::ConfiguredCop for Cfg {
             guards: vec![],
             ignored: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // Only regexps are flagged.
+        if nodes.ids_of(Kind::MatchLastLineNode).is_empty()
+            && nodes.ids_of(Kind::InterpolatedMatchLastLineNode).is_empty()
+            && nodes.ids_of(Kind::RegularExpressionNode).is_empty()
+            && nodes
+                .ids_of(Kind::InterpolatedRegularExpressionNode)
+                .is_empty()
+        {
+            return vec![];
+        }
+        // The old walk's `conditionals += n` around a node's children, undone
+        // when the walk leaves it: (end of the node's subtree, n).
+        let mut open: Vec<(u32, usize)> = vec![];
+        for id in nodes.ids_of_any(&[
+            Kind::InNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::CaseNode,
+            Kind::CaseMatchNode,
+            Kind::CallNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedMatchLastLineNode,
+            Kind::RegularExpressionNode,
+            Kind::InterpolatedRegularExpressionNode,
+        ]) {
+            while let Some(&(end, n)) = open.last()
+                && end <= id
+            {
+                w.conditionals -= n;
+                open.pop();
+            }
+            let node = nodes.node(id);
+            let n = match nodes.kind(id) {
+                Kind::InNode => {
+                    w.on_in(&node.as_in_node().unwrap());
+                    0
+                }
+                Kind::IfNode => w.on_if(&node.as_if_node().unwrap()),
+                Kind::UnlessNode => w.on_unless(&node.as_unless_node().unwrap()),
+                Kind::WhileNode => w.on_while(&node.as_while_node().unwrap()),
+                Kind::UntilNode => w.on_until(&node.as_until_node().unwrap()),
+                Kind::CaseNode | Kind::CaseMatchNode => 1,
+                Kind::CallNode => {
+                    w.on_call(&node.as_call_node().unwrap());
+                    0
+                }
+                _ => {
+                    w.on_regexp(node);
+                    0
+                }
+            };
+            if n > 0 {
+                w.conditionals += n;
+                open.push((nodes.subtree(id).end, n));
+            }
+        }
         w.offenses
     }
 }
@@ -197,66 +252,43 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
+impl Walker<'_> {
+    fn on_in(&mut self, node: &InNode<'_>) {
         let pattern = node.pattern();
         if pattern.as_if_node().is_some() || pattern.as_unless_node().is_some() {
             self.guards.push(pattern.location().start() as usize);
         }
-        ruby_prism::visit_in_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+    /// Checks an `if`; returns how much it adds to `conditionals` while its
+    /// children are visited.
+    fn on_if(&mut self, node: &IfNode<'_>) -> usize {
         if self.is_guard(&node.as_node()) {
-            ruby_prism::visit_if_node(self, node);
-            return;
+            return 0;
         }
         self.check_condition(&node.predicate(), None);
-        self.conditionals += 1;
-        ruby_prism::visit_if_node(self, node);
-        self.conditionals -= 1;
+        1
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn on_unless(&mut self, node: &UnlessNode<'_>) -> usize {
         if self.is_guard(&node.as_node()) {
-            ruby_prism::visit_unless_node(self, node);
-            return;
+            return 0;
         }
         self.check_condition(&node.predicate(), None);
-        self.conditionals += 1;
-        ruby_prism::visit_unless_node(self, node);
-        self.conditionals -= 1;
+        1
     }
 
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
+    fn on_while(&mut self, node: &WhileNode<'_>) -> usize {
         self.check_condition(&node.predicate(), None);
-        let cond = usize::from(!node.is_begin_modifier());
-        self.conditionals += cond;
-        ruby_prism::visit_while_node(self, node);
-        self.conditionals -= cond;
+        usize::from(!node.is_begin_modifier())
     }
 
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
+    fn on_until(&mut self, node: &UntilNode<'_>) -> usize {
         self.check_condition(&node.predicate(), None);
-        let cond = usize::from(!node.is_begin_modifier());
-        self.conditionals += cond;
-        ruby_prism::visit_until_node(self, node);
-        self.conditionals -= cond;
+        usize::from(!node.is_begin_modifier())
     }
 
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.conditionals += 1;
-        ruby_prism::visit_case_node(self, node);
-        self.conditionals -= 1;
-    }
-
-    fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
-        self.conditionals += 1;
-        ruby_prism::visit_case_match_node(self, node);
-        self.conditionals -= 1;
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         // Parser's `not_op`: a prefix `!x` or `not x` (no dot, the selector
         // before the receiver).
         if node.name().as_slice() == b"!"
@@ -268,32 +300,5 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             let direct = regexp(&recv).then_some(send);
             self.check_condition(&recv, direct);
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &MatchLastLineNode<'pr>) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_match_last_line_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
-
-    fn visit_regular_expression_node(&mut self, node: &RegularExpressionNode<'pr>) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.on_regexp(&node.as_node());
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
     }
 }
