@@ -131,6 +131,9 @@ impl super::NativeCop for Debugger {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        if !self.may_offend(file.nodes()) {
+            return vec![];
+        }
         let mut w = Walker {
             src: file.source,
             cfg: self,
@@ -143,6 +146,56 @@ impl super::ConfiguredCop for Cfg {
         };
         w.visit(&file.parse.node());
         w.offenses
+    }
+}
+
+impl Cfg {
+    /// Whether any node the walk below builds a Parser `send` for has a
+    /// name [`Walker::check`] can flag: the last segment of a
+    /// `DebuggerMethods` entry, or `require` with one string argument in
+    /// `DebuggerRequires`. When none has, the walk finds nothing (it reports
+    /// nothing else), so the file's index is enough to skip it.
+    fn may_offend(&self, nodes: &super::nodes::NodeIndex<'_>) -> bool {
+        use super::nodes::Kind;
+        let name = |n: &[u8]| self.last_names.contains(n);
+        nodes.calls().any(|(_, c)| {
+            let n = c.name().as_slice();
+            name(n)
+                || n == b"require" && {
+                    let block_arg = c.block().filter(|b| b.as_block_argument_node().is_some());
+                    let args = call_args(c.arguments(), block_arg);
+                    args.len() == 1
+                        && args[0]
+                            .as_string_node()
+                            .is_some_and(|s| self.requires.contains(s.unescaped()))
+                }
+        }) || (!nodes.ids_of(Kind::LambdaNode).is_empty() && name(b"lambda"))
+            || nodes.of(Kind::CallOperatorWriteNode).any(|(_, n)| {
+                name(
+                    n.as_call_operator_write_node()
+                        .unwrap()
+                        .read_name()
+                        .as_slice(),
+                )
+            })
+            || nodes
+                .of(Kind::CallOrWriteNode)
+                .any(|(_, n)| name(n.as_call_or_write_node().unwrap().read_name().as_slice()))
+            || nodes
+                .of(Kind::CallAndWriteNode)
+                .any(|(_, n)| name(n.as_call_and_write_node().unwrap().read_name().as_slice()))
+            || nodes
+                .of(Kind::CallTargetNode)
+                .any(|(_, n)| name(n.as_call_target_node().unwrap().name().as_slice()))
+            || (name(b"[]")
+                && !nodes
+                    .ids_of_any(&[
+                        Kind::IndexOperatorWriteNode,
+                        Kind::IndexOrWriteNode,
+                        Kind::IndexAndWriteNode,
+                    ])
+                    .is_empty())
+            || (name(b"[]=") && !nodes.ids_of(Kind::IndexTargetNode).is_empty())
     }
 }
 

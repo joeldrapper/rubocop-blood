@@ -40,6 +40,7 @@
 //! The corrector is built with the calls upstream's makes, so the tree
 //! (and a `ClobberingError`, reported as the cop's error) matches.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::style_redundant_self_assignment::parser_eq;
 use super::util::{column, is_space, line_end_of, line_start_of, line0, whole_lines_removal};
 use super::{CopError, FileContext};
@@ -49,8 +50,7 @@ use crate::offense::{Offense, Severity};
 use crate::rstring::{State, unspell};
 use crate::source::Quote;
 use ruby_prism::{
-    BlockArgumentNode, BlockNode, CallNode, DefNode, ElseNode, EnsureNode, IfNode, InNode,
-    MatchPredicateNode, MatchRequiredNode, MatchWriteNode, Node, ParametersNode, RescueNode,
+    ElseNode, IfNode, InNode, MatchPredicateNode, MatchRequiredNode, MatchWriteNode, Node,
     StatementsNode, UnlessNode, Visit,
 };
 use std::collections::HashSet;
@@ -134,12 +134,12 @@ pub fn check(file: &FileContext<'_>, cfg: &Cfg) -> Vec<Offense> {
     let mut w = Walker {
         file,
         cfg,
-        stack: vec![],
-        forwarding: vec![],
+        nodes: file.nodes(),
+        cur: 0,
         offenses: vec![],
         seen: HashSet::new(),
     };
-    w.visit(&file.parse.node());
+    w.walk();
     w.offenses
 }
 
@@ -401,136 +401,97 @@ struct Raised;
 struct Walker<'f, 'a> {
     file: &'f FileContext<'a>,
     cfg: &'f Cfg,
-    /// Prism ancestors (and the node itself) of the node being visited;
-    /// `None` for the enter hook of a node whose typed visit pushes it.
-    stack: Vec<Option<Node<'a>>>,
-    /// `parser_eq::def_forwarding` of the enclosing `def`s.
-    forwarding: Vec<u8>,
+    nodes: &'f NodeIndex<'a>,
+    /// The node being visited.
+    cur: Id,
     offenses: Vec<Offense>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
 }
 
 /// Node types a default visit reaches through their typed `visit_*`
-/// method as well as through `visit` (which runs the enter hook).
-fn pushed_by_typed_visit(node: &Node<'_>) -> bool {
-    node.as_statements_node().is_some()
-        || node.as_else_node().is_some()
-        || node.as_ensure_node().is_some()
-        || node.as_rescue_node().is_some()
-        || node.as_block_node().is_some()
-        || node.as_arguments_node().is_some()
-        || node.as_block_argument_node().is_some()
-        || node.as_parameters_node().is_some()
-}
-
-impl<'a> Visit<'a> for Walker<'_, 'a> {
-    fn visit_branch_node_enter(&mut self, node: Node<'a>) {
-        if pushed_by_typed_visit(&node) {
-            self.stack.push(None);
-        } else {
-            self.stack.push(Some(node));
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_statements_node(&mut self, node: &StatementsNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_statements_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_else_node(&mut self, node: &ElseNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_else_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_ensure_node(&mut self, node: &EnsureNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_ensure_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_rescue_node(&mut self, node: &RescueNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_rescue_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_block_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_arguments_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_block_argument_node(&mut self, node: &BlockArgumentNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_block_argument_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_parameters_node(&mut self, node: &ParametersNode<'a>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_parameters_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'a>) {
-        // `on_def`/`on_defs`.
-        let endless = node.end_keyword_loc().is_none();
-        let start = node.location().start() as usize;
-        self.forwarding
-            .push(parser_eq::def_forwarding(node.parameters()));
-        self.on_def(body_pnode(node.body()), !endless, start);
-        ruby_prism::visit_def_node(self, node);
-        self.forwarding.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'a>) {
-        // `on_block` for `define_method`/`define_singleton_method`.
-        if matches!(
-            node.name().as_slice(),
-            b"define_method" | b"define_singleton_method"
-        ) && let Some(block) = node.block().and_then(|b| b.as_block_node())
-        {
-            let start = node.location().start() as usize;
-            self.on_def(body_pnode(block.body()), true, start);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'a>) {
-        if !self.is_pattern_guard(&node.as_node()) {
-            self.on_if(IfLike::If(node.as_node().as_if_node().expect("if")));
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'a>) {
-        if !self.is_pattern_guard(&node.as_node()) {
-            self.on_if(IfLike::Unless(
-                node.as_node().as_unless_node().expect("unless"),
-            ));
-        }
-        ruby_prism::visit_unless_node(self, node);
-    }
+/// method as well as through `visit` (which runs the enter hook): the old
+/// walk's stack held them however they were reached, any other node only
+/// when `visit_branch_node_enter` ran for it ([`NodeIndex::entered`]).
+fn pushed_by_typed_visit(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::StatementsNode
+            | Kind::ElseNode
+            | Kind::EnsureNode
+            | Kind::RescueNode
+            | Kind::BlockNode
+            | Kind::ArgumentsNode
+            | Kind::BlockArgumentNode
+            | Kind::ParametersNode
+    )
 }
 
 impl<'f, 'a> Walker<'f, 'a> {
+    fn walk(&mut self) {
+        let nodes = self.nodes;
+        for id in nodes.ids_of_any(&[
+            Kind::DefNode,
+            Kind::CallNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+        ]) {
+            self.cur = id;
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::DefNode => {
+                    // `on_def`/`on_defs`.
+                    let node = node.as_def_node().unwrap();
+                    let endless = node.end_keyword_loc().is_none();
+                    let start = node.location().start() as usize;
+                    self.on_def(body_pnode(node.body()), !endless, start);
+                }
+                Kind::CallNode => {
+                    // `on_block` for `define_method`/`define_singleton_method`.
+                    let node = node.as_call_node().unwrap();
+                    if matches!(
+                        node.name().as_slice(),
+                        b"define_method" | b"define_singleton_method"
+                    ) && let Some(block) = node.block().and_then(|b| b.as_block_node())
+                    {
+                        let start = node.location().start() as usize;
+                        self.on_def(body_pnode(block.body()), true, start);
+                    }
+                }
+                Kind::IfNode => {
+                    if !self.is_pattern_guard(node) {
+                        self.on_if(IfLike::If(node.as_if_node().expect("if")));
+                    }
+                }
+                _ => {
+                    if !self.is_pattern_guard(node) {
+                        self.on_if(IfLike::Unless(node.as_unless_node().expect("unless")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `parser_eq::def_forwarding` of the innermost `def` around (or at)
+    /// the node being visited.
+    fn forwarding(&self) -> u8 {
+        let nodes = self.nodes;
+        std::iter::once(self.cur)
+            .chain(nodes.ancestors(self.cur))
+            .find_map(|a| nodes.node(a).as_def_node())
+            .map_or(0, |d| parser_eq::def_forwarding(d.parameters()))
+    }
+
     /// The Prism ancestors of the node being visited, nearest first (the
     /// node itself excluded).
     fn ancestors(&self) -> impl Iterator<Item = &Node<'a>> {
-        self.stack.iter().rev().flatten().skip(1)
+        let (nodes, id) = (self.nodes, self.cur);
+        let held = move |a: Id| nodes.entered(a) || pushed_by_typed_visit(nodes.kind(a));
+        std::iter::once(id)
+            .filter(move |&a| held(a))
+            .chain(nodes.ancestors(id).filter(move |&a| held(a)))
+            .skip(1)
+            .map(move |a| nodes.node(a))
     }
 
     /// An `IfNode`/`UnlessNode` that is an `InNode`'s pattern is Parser's
@@ -680,7 +641,7 @@ impl<'f, 'a> Walker<'f, 'a> {
             source: &self.file.source.raw,
             path: self.file.path.as_os_str().as_bytes(),
             engine: self.cfg.engine,
-            forwarding: self.forwarding.last().copied().unwrap_or(0),
+            forwarding: self.forwarding(),
         };
         parser_eq::equal(&o, Some(a), Some(b))
     }

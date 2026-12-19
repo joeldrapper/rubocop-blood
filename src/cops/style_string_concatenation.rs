@@ -36,6 +36,7 @@
 //! [`super::FileContext::cop_error`]; `String#inspect` depends on the
 //! default external encoding (non-ASCII escaped under a non-UTF-8 locale).
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util as shapes;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, StringNode, Visit};
@@ -97,12 +98,11 @@ impl super::ConfiguredCop for Configured {
             values: ValueEncoding::of(file.source),
             utf8_external: utf8_external(),
             stack: vec![],
-            pending: None,
             locations: HashSet::new(),
             corrected: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        c.walk(file.nodes());
         let mut offenses = c.offenses;
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -170,9 +170,6 @@ struct Checker<'a, 'f> {
     values: ValueEncoding,
     utf8_external: bool,
     stack: Vec<Entry>,
-    /// Set just before visiting a call that is a direct child (receiver or
-    /// argument) of a `+` send: the stack index of that send's topmost.
-    pending: Option<usize>,
     /// `current_offense_locations`.
     locations: HashSet<(usize, usize)>,
     /// `@corrected_nodes`, by range.
@@ -410,36 +407,57 @@ fn plus_before_newline(src: &[u8]) -> bool {
     })
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let parent_top = self.pending.take();
-        if !is_plus(node) {
-            ruby_prism::visit_call_node(self, node);
-            return;
-        }
-        let block = shapes::literal_block(node);
-        let idx = self.stack.len();
-        let top = match parent_top {
-            Some(t) if block.is_none() => t,
-            _ => idx,
-        };
-        let info = (top == idx && chain_has_match(node)).then(|| self.top_info(node));
-        self.stack.push(Entry {
-            range: shapes::send_range(node),
-            info,
-        });
-        self.on_send(node, top);
-        send_children(node, &mut |child| {
-            if let Some(call) = child.as_call_node() {
-                self.pending = Some(top);
-                self.visit_call_node(&call);
-            } else {
-                self.visit(&child);
+impl Checker<'_, '_> {
+    /// The old walk visited every call in preorder; a `+` send pushed an
+    /// [`Entry`] while its receiver and arguments (not its literal block)
+    /// were visited, and passed its topmost's index to a call that is its
+    /// direct receiver or argument.
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        // Per entry of `self.stack`: the node's id, where the part of its
+        // subtree the entry covers ends, and its topmost's index.
+        let mut path: Vec<(Id, Id, usize)> = vec![];
+        for (id, node) in nodes.calls() {
+            if !is_plus(&node) {
+                continue;
             }
-        });
-        self.stack.pop();
-        if let Some(b) = block {
-            self.visit_block_node(&b);
+            while path.last().is_some_and(|&(_, end, _)| end <= id) {
+                path.pop();
+                self.stack.pop();
+            }
+            // A direct child (receiver or argument) of the innermost `+`.
+            let parent_top = path.last().and_then(|&(p, _, top)| {
+                let parent = nodes.parent(id)?;
+                let direct = parent == p
+                    || (nodes.kind(parent) == Kind::ArgumentsNode
+                        && nodes.parent(parent) == Some(p));
+                direct.then_some(top)
+            });
+            let block = shapes::literal_block(&node);
+            let idx = self.stack.len();
+            let top = match parent_top {
+                Some(t) if block.is_none() => t,
+                _ => idx,
+            };
+            let info = (top == idx && chain_has_match(&node)).then(|| self.top_info(&node));
+            let sub = nodes.subtree(id);
+            let end = if block.is_some() {
+                let blocks = nodes.ids_of(Kind::BlockNode);
+                let from = blocks.partition_point(|&b| b <= id);
+                blocks[from..]
+                    .iter()
+                    .copied()
+                    .take_while(|&b| b < sub.end)
+                    .find(|&b| nodes.parent(b) == Some(id))
+                    .expect("the literal block")
+            } else {
+                sub.end
+            };
+            path.push((id, end, top));
+            self.stack.push(Entry {
+                range: shapes::send_range(&node),
+                info,
+            });
+            self.on_send(&node, top);
         }
     }
 }

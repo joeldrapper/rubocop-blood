@@ -51,6 +51,7 @@
 //!   line is shorter than the block's column; upstream's callback then
 //!   records the error and adds no offense, reproduced with `cop_error`.
 
+use super::nodes::Kind;
 use super::util::{BlockKind, begins_its_line, block_kind, column, offense, whole_lines_removal};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -89,6 +90,28 @@ impl super::NativeCop for UselessTimes {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
+        // Only a `times` send is ever reported (`on_send`,
+        // `on_op_asgn_send`); without one the walk finds nothing.
+        let times = |n: &[u8]| n == b"times";
+        if !nodes.calls().any(|(_, c)| times(c.name().as_slice()))
+            && !nodes.of(Kind::CallOperatorWriteNode).any(|(_, n)| {
+                times(
+                    n.as_call_operator_write_node()
+                        .unwrap()
+                        .read_name()
+                        .as_slice(),
+                )
+            })
+            && !nodes
+                .of(Kind::CallOrWriteNode)
+                .any(|(_, n)| times(n.as_call_or_write_node().unwrap().read_name().as_slice()))
+            && !nodes
+                .of(Kind::CallAndWriteNode)
+                .any(|(_, n)| times(n.as_call_and_write_node().unwrap().read_name().as_slice()))
+        {
+            return vec![];
+        }
         let mut w = Walker {
             file,
             offenses: vec![],
@@ -96,7 +119,51 @@ impl super::ConfiguredCop for Cfg {
             whitequark: file.config.parser_engine() == "parser_whitequark",
             signs: HashMap::new(),
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+            Kind::CallTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => {
+                    // A `MatchWriteNode`'s call (Parser's `match_with_lvasgn`)
+                    // was walked into without `visit_call_node`: its operands'
+                    // parent is not a `send`.
+                    if nodes.parent(id).map(|p| nodes.kind(p)) != Some(Kind::MatchWriteNode) {
+                        w.walk_call_node(&node.as_call_node().unwrap());
+                    }
+                }
+                Kind::CallOperatorWriteNode => {
+                    w.walk_call_operator_write_node(&node.as_call_operator_write_node().unwrap())
+                }
+                Kind::CallOrWriteNode => {
+                    w.walk_call_or_write_node(&node.as_call_or_write_node().unwrap())
+                }
+                Kind::CallAndWriteNode => {
+                    w.walk_call_and_write_node(&node.as_call_and_write_node().unwrap())
+                }
+                Kind::IndexOperatorWriteNode => {
+                    w.walk_index_operator_write_node(&node.as_index_operator_write_node().unwrap())
+                }
+                Kind::IndexOrWriteNode => {
+                    w.walk_index_or_write_node(&node.as_index_or_write_node().unwrap())
+                }
+                Kind::IndexAndWriteNode => {
+                    w.walk_index_and_write_node(&node.as_index_and_write_node().unwrap())
+                }
+                Kind::IndexTargetNode => {
+                    w.walk_index_target_node(&node.as_index_target_node().unwrap())
+                }
+                _ => w.walk_call_target_node(&node.as_call_target_node().unwrap()),
+            }
+        }
         w.offenses
     }
 }
@@ -663,8 +730,9 @@ impl<'pr> Visit<'pr> for ReassignFinder<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+/// The old walk's `visit_*` overrides, in the index's preorder.
+impl<'pr> Walker<'_, '_> {
+    fn walk_call_node(&mut self, node: &CallNode<'pr>) {
         // Parser folds a spaced sign into the literal under a postfix chain
         // (`- 1.times` is `(send (int -1) :times)`): the sign call is Parser's
         // operand, whose range starts at the sign, so the operand is not a
@@ -686,18 +754,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             self.register_args(node.arguments());
         }
         self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // Parser's `match_with_lvasgn`: its operands' parent is not a `send`.
-        ruby_prism::visit_call_node(self, &node.call());
-        for t in node.targets().iter() {
-            self.visit(&t);
-        }
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn walk_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
         if let Some(r) = node.receiver().filter(|_| !node.is_safe_navigation()) {
             self.register(&r);
         }
@@ -707,10 +766,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn walk_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
         if let Some(r) = node.receiver().filter(|_| !node.is_safe_navigation()) {
             self.register(&r);
         }
@@ -720,10 +778,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn walk_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
         if let Some(r) = node.receiver().filter(|_| !node.is_safe_navigation()) {
             self.register(&r);
         }
@@ -733,51 +790,45 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+    fn walk_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
         if !node.is_safe_navigation() {
             if let Some(r) = node.receiver() {
                 self.register(&r);
             }
             self.register_args(node.arguments());
         }
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn walk_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
         if !node.is_safe_navigation() {
             if let Some(r) = node.receiver() {
                 self.register(&r);
             }
             self.register_args(node.arguments());
         }
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+    fn walk_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
         if !node.is_safe_navigation() {
             if let Some(r) = node.receiver() {
                 self.register(&r);
             }
             self.register_args(node.arguments());
         }
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+    fn walk_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
         if !node.is_safe_navigation() {
             self.register(&node.receiver());
             self.register_args(node.arguments());
         }
-        ruby_prism::visit_index_target_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+    fn walk_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
         if !node.is_safe_navigation() {
             self.register(&node.receiver());
         }
-        ruby_prism::visit_call_target_node(self, node);
     }
 }

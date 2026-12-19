@@ -26,10 +26,11 @@
 //! * An offense at a location already reported is dropped
 //!   (`current_offense_locations`), so the investigation's correction wins.
 
+use super::nodes::{Id, Kind as NodeKind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::{Kind, Token, Tokens};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 use std::collections::{HashMap, HashSet};
 
 pub const COP: super::Cop = super::Cop {
@@ -76,8 +77,7 @@ impl super::ConfiguredCop for Configured {
             return vec![];
         }
         let root = file.parse.node();
-        let mut ast = Ast::default();
-        ast.visit(&root);
+        let ast = Ast::build(file.nodes());
         let tokens = file.tokens();
         let mut cx = Cx {
             file,
@@ -102,8 +102,7 @@ impl super::ConfiguredCop for Configured {
 
 /// What the cop reads off the AST.
 #[derive(Default)]
-struct Ast<'pr> {
-    stack: Vec<Node<'pr>>,
+struct Ast {
     /// Parser `begin` nodes with two or more children: the node's source
     /// range and each child's end.
     begins: Vec<((usize, usize), Vec<usize>)>,
@@ -132,18 +131,68 @@ enum HashParent {
     Other,
 }
 
-impl<'pr> Visit<'pr> for Ast<'pr> {
-    /// Called directly (without `visit_branch_node_enter`) where the field
-    /// is typed `StatementsNode`, and after it where the field is any node
-    /// (the stack's top is then the node itself).
-    fn visit_statements_node(&mut self, st: &ruby_prism::StatementsNode<'pr>) {
-        let children: Vec<Node<'pr>> = st.body().iter().collect();
+impl Ast {
+    /// Reads the AST off the file's index. The old walk kept a stack of the
+    /// nodes `visit_branch_node_enter` pushed (those ruby-prism's visitor
+    /// reaches through `visit`, not through a typed field): `entered`
+    /// ancestors here.
+    fn build(nodes: &NodeIndex<'_>) -> Ast {
+        let mut ast = Ast::default();
+        let stack = |id: Id| nodes.ancestors(id).filter(|&a| nodes.entered(a));
+        for id in nodes.ids_of_any(&[
+            NodeKind::StatementsNode,
+            NodeKind::RangeNode,
+            NodeKind::AssocNode,
+            NodeKind::StringNode,
+            NodeKind::InterpolatedStringNode,
+            NodeKind::XStringNode,
+            NodeKind::InterpolatedXStringNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                NodeKind::StatementsNode => {
+                    // Reached directly (without `visit_branch_node_enter`)
+                    // where the field is typed `StatementsNode`, and after
+                    // it where the field is any node (the stack's top is
+                    // then the node itself).
+                    let mut st = nodes.entered(id).then_some(id).into_iter().chain(stack(id));
+                    let parent = match st.next() {
+                        Some(p) if nodes.kind(p) == NodeKind::StatementsNode => st.next(),
+                        other => other,
+                    };
+                    ast.statements(
+                        node.as_statements_node().unwrap(),
+                        parent.map(|p| nodes.node(p)),
+                    );
+                }
+                _ if !nodes.entered(id) => {}
+                NodeKind::RangeNode => ast.ranges.push(loc(node)),
+                NodeKind::AssocNode => {
+                    let mut st = stack(id);
+                    let (hash, gp, ggp) = (st.next(), st.next(), st.next());
+                    let implicit = node
+                        .as_assoc_node()
+                        .unwrap()
+                        .value()
+                        .as_implicit_node()
+                        .is_some();
+                    ast.assoc(
+                        node,
+                        implicit,
+                        hash.map(|h| nodes.node(h)),
+                        gp.map(|h| nodes.node(h)),
+                        ggp.map(|h| nodes.node(h)),
+                    );
+                }
+                _ => ast.heredoc(node),
+            }
+        }
+        ast
+    }
+
+    fn statements(&mut self, st: ruby_prism::StatementsNode<'_>, parent: Option<&Node<'_>>) {
+        let children: Vec<Node<'_>> = st.body().iter().collect();
         if children.len() >= 2 {
-            let n = self.stack.len();
-            let parent = match self.stack.last() {
-                Some(p) if p.as_statements_node().is_some() => self.stack.get(n.wrapping_sub(2)),
-                other => other,
-            };
             // A parent seen here is the nearest one `visit_branch_node_enter`
             // pushed; the nodes it skips (`RescueNode`, `ElseNode`, ...) are
             // never a `kwbegin`, parentheses or interpolation.
@@ -167,31 +216,9 @@ impl<'pr> Visit<'pr> for Ast<'pr> {
                 self.begins.push((src, ends));
             }
         }
-        ruby_prism::visit_statements_node(self, st);
     }
 
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if node.as_range_node().is_some() {
-            self.ranges.push(loc(&node));
-        } else if let Some(assoc) = node.as_assoc_node() {
-            self.assoc(&node, assoc.value().as_implicit_node().is_some());
-        } else {
-            self.heredoc(&node);
-        }
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.heredoc(&node);
-    }
-}
-
-impl<'pr> Ast<'pr> {
-    fn heredoc(&mut self, node: &Node<'pr>) {
+    fn heredoc(&mut self, node: &Node<'_>) {
         let opening = if let Some(s) = node.as_string_node() {
             s.opening_loc()
         } else if let Some(s) = node.as_interpolated_string_node() {
@@ -207,10 +234,18 @@ impl<'pr> Ast<'pr> {
         }
     }
 
-    /// An `AssocNode` (its parent is the stack's top): a Parser `pair`
-    /// unless it is a hash pattern's `key:` (`match_var`).
-    fn assoc(&mut self, node: &Node<'pr>, implicit_value: bool) {
-        let Some(hash) = self.stack.last() else {
+    /// An `AssocNode` (`hash` is its parent on the old stack, `gp` and `ggp`
+    /// the next two): a Parser `pair` unless it is a hash pattern's `key:`
+    /// (`match_var`).
+    fn assoc(
+        &mut self,
+        node: &Node<'_>,
+        implicit_value: bool,
+        hash: Option<&Node<'_>>,
+        gp: Option<&Node<'_>>,
+        ggp: Option<&Node<'_>>,
+    ) {
+        let Some(hash) = hash else {
             return;
         };
         let in_pattern = hash.as_hash_pattern_node().is_some();
@@ -225,9 +260,8 @@ impl<'pr> Ast<'pr> {
             HashParent::Other
         } else {
             // Parser has no `ArgumentsNode`: the hash's parent is the call.
-            let n = self.stack.len();
-            let gp = match self.stack.get(n.wrapping_sub(2)) {
-                Some(p) if p.as_arguments_node().is_some() => self.stack.get(n.wrapping_sub(3)),
+            let gp = match gp {
+                Some(p) if p.as_arguments_node().is_some() => ggp,
                 other => other,
             };
             gp.map_or(HashParent::Other, hash_parent)
@@ -293,7 +327,7 @@ fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
 struct Cx<'a, 'f> {
     file: &'a super::FileContext<'f>,
     tokens: &'a Tokens<'f>,
-    ast: &'a Ast<'a>,
+    ast: &'a Ast,
     /// `current_offense_locations` (semicolon offsets).
     seen: HashSet<usize>,
     offenses: Vec<Offense>,

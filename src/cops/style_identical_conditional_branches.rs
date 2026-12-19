@@ -34,6 +34,7 @@
 //! conditional is not a statement or the hoisted expression would jump out
 //! of a used value.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::style_redundant_self_assignment::parser_eq;
 use super::util::{ParserEq, literal_block, parser_args, whole_lines_removal};
 use crate::corrector::Corrector;
@@ -110,7 +111,7 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        c.walk(file.nodes());
         for o in &mut c.offenses {
             o.correction_safe = self.safe;
         }
@@ -2289,77 +2290,71 @@ impl<'f, 't, 'pr> Checker<'f, 't, 'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        self.on_if(&node.as_node());
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        self.on_if(&node.as_node());
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
-        self.on_case(&node.as_node());
-        ruby_prism::visit_case_node(self, node);
-    }
-
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
-        self.on_case(&node.as_node());
-        ruby_prism::visit_case_match_node(self, node);
-    }
-
-    // `forwarding`: a method's anonymous parameters, none in class bodies.
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
+impl<'pr> Checker<'_, '_, 'pr> {
+    /// The old walk ran `on_if`/`on_case` before visiting each conditional's
+    /// children; this rebuilds what it held at that point.
+    fn walk(&mut self, nodes: &NodeIndex<'pr>) {
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::CaseNode,
+            Kind::CaseMatchNode,
+        ]) {
+            // The stack held the nodes reached through `visit` (the enter
+            // hook ran): `entered` ones, and a `def`'s parameters, which its
+            // `visit_def_node` visited that way.
+            let held = |a: Id| {
+                nodes.entered(a)
+                    || (nodes.kind(a) == Kind::ParametersNode
+                        && nodes
+                            .parent(a)
+                            .is_some_and(|d| nodes.kind(d) == Kind::DefNode))
+            };
+            let mut stack: Vec<Node<'pr>> = std::iter::once(id)
+                .chain(nodes.ancestors(id))
+                .filter(|&a| held(a))
+                .map(|a| dup(nodes.node(a)))
+                .collect();
+            stack.reverse();
+            self.stack = stack;
+            self.eq.forwarding = forwarding(nodes, id);
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::IfNode | Kind::UnlessNode => self.on_if(node),
+                _ => self.on_case(node),
+            }
         }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
     }
+}
 
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
+/// `forwarding`: the anonymous parameters of the method whose body holds
+/// `id`, none in a class, module or singleton class body (a `def`'s
+/// receiver and parameters, a class's name and superclass and a singleton
+/// class's expression belong to the scope outside).
+fn forwarding(nodes: &NodeIndex<'_>, id: Id) -> u8 {
+    let is = |body: Option<Node<'_>>, child: Id| {
+        body.is_some_and(|b| range(&b) == range(nodes.node(child)))
+    };
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        match nodes.kind(a) {
+            Kind::DefNode => {
+                let d = n.as_def_node().unwrap();
+                if is(d.body(), child) {
+                    return parser_eq::def_forwarding(d.parameters());
+                }
+            }
+            Kind::ClassNode if is(n.as_class_node().unwrap().body(), child) => return 0,
+            Kind::ModuleNode => return 0,
+            Kind::SingletonClassNode if is(n.as_singleton_class_node().unwrap().body(), child) => {
+                return 0;
+            }
+            _ => {}
         }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
+        child = a;
     }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }
 
 #[cfg(test)]
