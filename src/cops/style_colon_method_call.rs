@@ -17,11 +17,9 @@
 //! `yield` and `defined?` (their `node_parts` start with nil), lambdas,
 //! parentheses and constants (`Java::Foo::bar` is flagged).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode, Location,
-    Node, Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/ColonMethodCall";
 
@@ -58,13 +56,52 @@ impl super::NativeCop for ColonMethodCall {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::CallTargetNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_call_node() {
+            v.check(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.name().as_slice(),
+            );
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            v.check(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.read_name().as_slice(),
+            );
+        } else if let Some(node) = node.as_call_or_write_node() {
+            v.check(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.read_name().as_slice(),
+            );
+        } else if let Some(node) = node.as_call_and_write_node() {
+            v.check(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.read_name().as_slice(),
+            );
+        } else if let Some(node) = node.as_call_target_node() {
+            v.check(
+                Some(node.receiver()),
+                Some(node.call_operator_loc()),
+                node.name().as_slice(),
+            );
+        }
+    }
     v.offenses
 }
 
@@ -127,53 +164,6 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.name().as_slice(),
-        );
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.check(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.read_name().as_slice(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.check(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.read_name().as_slice(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.check(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.read_name().as_slice(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        self.check(
-            Some(node.receiver()),
-            Some(node.call_operator_loc()),
-            node.name().as_slice(),
-        );
-        ruby_prism::visit_call_target_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,7 +171,10 @@ mod tests {
     fn run(src: &str) -> Vec<usize> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs: Vec<usize> = check(&result.node()).into_iter().map(|o| o.begin).collect();
+        let mut offs: Vec<usize> = check(&NodeIndex::build(&result.node()))
+            .into_iter()
+            .map(|o| o.begin)
+            .collect();
         offs.sort();
         offs
     }

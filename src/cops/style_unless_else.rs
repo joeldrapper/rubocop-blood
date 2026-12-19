@@ -25,8 +25,9 @@
 //! disables the offense, so a disabled outer offense still blocks its inner
 //! corrections.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{UnlessNode, Visit};
+use ruby_prism::UnlessNode;
 
 pub const COP_NAME: &str = "Style/UnlessElse";
 pub const COP: super::Cop = super::Cop {
@@ -71,14 +72,14 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.prism)
+        check(file.source, file.nodes(), self.prism)
     }
 }
 
 /// Runs the cop over one parsed file.
 pub fn check(
     source: &crate::source::SourceFile,
-    root: &ruby_prism::Node<'_>,
+    nodes: &NodeIndex<'_>,
     prism: bool,
 ) -> Vec<Offense> {
     let mut v = Checker {
@@ -89,7 +90,9 @@ pub fn check(
         ignored: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.of(Kind::UnlessNode) {
+        v.on_unless(&node.as_unless_node().unwrap());
+    }
     v.offenses
 }
 
@@ -196,13 +199,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::source::SourceFile;
@@ -210,7 +206,11 @@ mod tests {
     fn run_with(src: &str, prism: bool) -> Vec<crate::offense::Offense> {
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
-        super::check(&source, &parse.node(), prism)
+        super::check(
+            &source,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+            prism,
+        )
     }
 
     fn run(src: &str) -> Vec<crate::offense::Offense> {

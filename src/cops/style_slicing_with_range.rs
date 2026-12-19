@@ -39,10 +39,11 @@
 //!
 //! Messages quote sources from Parser's CRLF-normalized buffer.
 
+use super::nodes::{Kind as NodeKind, NodeIndex};
 use crate::cops::util;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, RangeNode, Visit};
+use ruby_prism::{CallNode, Location, Node, RangeNode};
 
 pub const COP_NAME: &str = "Style/SlicingWithRange";
 
@@ -89,18 +90,34 @@ impl super::NativeCop for SlicingWithRange {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         source,
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        NodeKind::CallNode,
+        NodeKind::IndexOperatorWriteNode,
+        NodeKind::IndexOrWriteNode,
+        NodeKind::IndexAndWriteNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_call_node() {
+            v.visit_call_node(&node);
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            v.visit_index_operator_write_node(&node);
+        } else if let Some(node) = node.as_index_or_write_node() {
+            v.visit_index_or_write_node(&node);
+        } else if let Some(node) = node.as_index_and_write_node() {
+            v.visit_index_and_write_node(&node);
+        }
+    }
     v.offenses
 }
 
@@ -139,8 +156,8 @@ fn span(l: &Location<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"[]" {
             let dot = node.call_operator_loc();
             let selector = match (node.opening_loc(), node.closing_loc()) {
@@ -156,10 +173,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             };
             self.on_send(&send);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'_>) {
         let (o, c) = (node.opening_loc(), node.closing_loc());
         self.on_index_write(
             node.arguments(),
@@ -167,10 +183,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             o.start() as usize,
             c.end() as usize,
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'_>) {
         let (o, c) = (node.opening_loc(), node.closing_loc());
         self.on_index_write(
             node.arguments(),
@@ -178,10 +193,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             o.start() as usize,
             c.end() as usize,
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'_>) {
         let (o, c) = (node.opening_loc(), node.closing_loc());
         self.on_index_write(
             node.arguments(),
@@ -189,7 +203,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             o.start() as usize,
             c.end() as usize,
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }
 
@@ -365,7 +378,11 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), &Config { ruby27, whitequark });
+        let mut offs = check(
+            &file,
+            &NodeIndex::build(&result.node()),
+            &Config { ruby27, whitequark },
+        );
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

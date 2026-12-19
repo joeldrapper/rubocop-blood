@@ -48,10 +48,11 @@
 //!   branches or the else body. A branch is Parser's body: the single
 //!   statement of a Prism StatementsNode (several make a `begin`, none nil).
 
+use super::nodes::Kind;
 use super::util::{BlockKind, block_kind, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, StatementsNode, Visit};
+use ruby_prism::{Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Naming/ConstantName";
@@ -102,7 +103,61 @@ impl super::ConfiguredCop for Cfg {
             or_values: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ConstantWriteNode,
+            Kind::ConstantPathWriteNode,
+            Kind::ConstantOrWriteNode,
+            Kind::ConstantPathOrWriteNode,
+            Kind::ConstantAndWriteNode,
+            Kind::ConstantPathAndWriteNode,
+            Kind::ConstantOperatorWriteNode,
+            Kind::ConstantPathOperatorWriteNode,
+            Kind::ConstantTargetNode,
+            Kind::ConstantPathTargetNode,
+            Kind::LocalVariableOrWriteNode,
+            Kind::InstanceVariableOrWriteNode,
+            Kind::ClassVariableOrWriteNode,
+            Kind::GlobalVariableOrWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::IndexOrWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_constant_write_node() {
+                w.visit_constant_write_node(&node);
+            } else if let Some(node) = node.as_constant_path_write_node() {
+                w.visit_constant_path_write_node(&node);
+            } else if let Some(node) = node.as_constant_or_write_node() {
+                w.visit_constant_or_write_node(&node);
+            } else if let Some(node) = node.as_constant_path_or_write_node() {
+                w.visit_constant_path_or_write_node(&node);
+            } else if let Some(node) = node.as_constant_and_write_node() {
+                w.visit_constant_and_write_node(&node);
+            } else if let Some(node) = node.as_constant_path_and_write_node() {
+                w.visit_constant_path_and_write_node(&node);
+            } else if let Some(node) = node.as_constant_operator_write_node() {
+                w.visit_constant_operator_write_node(&node);
+            } else if let Some(node) = node.as_constant_path_operator_write_node() {
+                w.visit_constant_path_operator_write_node(&node);
+            } else if let Some(node) = node.as_constant_target_node() {
+                w.visit_constant_target_node(&node);
+            } else if let Some(node) = node.as_constant_path_target_node() {
+                w.visit_constant_path_target_node(&node);
+            } else if let Some(node) = node.as_local_variable_or_write_node() {
+                w.visit_local_variable_or_write_node(&node);
+            } else if let Some(node) = node.as_instance_variable_or_write_node() {
+                w.visit_instance_variable_or_write_node(&node);
+            } else if let Some(node) = node.as_class_variable_or_write_node() {
+                w.visit_class_variable_or_write_node(&node);
+            } else if let Some(node) = node.as_global_variable_or_write_node() {
+                w.visit_global_variable_or_write_node(&node);
+            } else if let Some(node) = node.as_call_or_write_node() {
+                w.visit_call_or_write_node(&node);
+            } else if let Some(node) = node.as_index_or_write_node() {
+                w.visit_index_or_write_node(&node);
+            }
+        }
+
         w.offenses
     }
 }
@@ -325,118 +380,102 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+impl Walker<'_, '_> {
+    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'_>) {
         let value = node.value();
         if self.or_values.contains(&(node.location().start() as usize)) {
             // The parent `or_asgn`'s expression is this casgn: allowed.
         } else {
             self.check(node.name_loc(), Some(value));
         }
-        ruby_prism::visit_constant_write_node(self, node);
     }
 
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'_>) {
         if !self.or_values.contains(&(node.location().start() as usize)) {
             self.check(node.target().name_loc(), Some(node.value()));
         }
-        ruby_prism::visit_constant_path_write_node(self, node);
     }
 
-    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
+    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'_>) {
         let value = node.value();
         self.check(node.name_loc(), Some(value));
         self.note_or_value(&node.value());
-        ruby_prism::visit_constant_or_write_node(self, node);
     }
 
     fn visit_constant_path_or_write_node(
         &mut self,
-        node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
+        node: &ruby_prism::ConstantPathOrWriteNode<'_>,
     ) {
         self.check(node.target().name_loc(), Some(node.value()));
         self.note_or_value(&node.value());
-        ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 
-    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'pr>) {
+    fn visit_constant_and_write_node(&mut self, node: &ruby_prism::ConstantAndWriteNode<'_>) {
         self.check(node.name_loc(), None);
-        ruby_prism::visit_constant_and_write_node(self, node);
     }
 
     fn visit_constant_path_and_write_node(
         &mut self,
-        node: &ruby_prism::ConstantPathAndWriteNode<'pr>,
+        node: &ruby_prism::ConstantPathAndWriteNode<'_>,
     ) {
         self.check(node.target().name_loc(), None);
-        ruby_prism::visit_constant_path_and_write_node(self, node);
     }
 
     fn visit_constant_operator_write_node(
         &mut self,
-        node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
+        node: &ruby_prism::ConstantOperatorWriteNode<'_>,
     ) {
         self.check(node.name_loc(), None);
-        ruby_prism::visit_constant_operator_write_node(self, node);
     }
 
     fn visit_constant_path_operator_write_node(
         &mut self,
-        node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
+        node: &ruby_prism::ConstantPathOperatorWriteNode<'_>,
     ) {
         self.check(node.target().name_loc(), None);
-        ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
 
-    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'pr>) {
+    fn visit_constant_target_node(&mut self, node: &ruby_prism::ConstantTargetNode<'_>) {
         self.check(node.location(), None);
-        ruby_prism::visit_constant_target_node(self, node);
     }
 
-    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
+    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'_>) {
         self.check(node.name_loc(), None);
-        ruby_prism::visit_constant_path_target_node(self, node);
     }
 
     fn visit_local_variable_or_write_node(
         &mut self,
-        node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
+        node: &ruby_prism::LocalVariableOrWriteNode<'_>,
     ) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_local_variable_or_write_node(self, node);
     }
 
     fn visit_instance_variable_or_write_node(
         &mut self,
-        node: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
+        node: &ruby_prism::InstanceVariableOrWriteNode<'_>,
     ) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_instance_variable_or_write_node(self, node);
     }
 
     fn visit_class_variable_or_write_node(
         &mut self,
-        node: &ruby_prism::ClassVariableOrWriteNode<'pr>,
+        node: &ruby_prism::ClassVariableOrWriteNode<'_>,
     ) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_class_variable_or_write_node(self, node);
     }
 
     fn visit_global_variable_or_write_node(
         &mut self,
-        node: &ruby_prism::GlobalVariableOrWriteNode<'pr>,
+        node: &ruby_prism::GlobalVariableOrWriteNode<'_>,
     ) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_global_variable_or_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'_>) {
         self.note_or_value(&node.value());
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 }

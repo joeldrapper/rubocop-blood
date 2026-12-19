@@ -51,13 +51,14 @@
 //! a `send` is); with `encoding: binary` a `%w` element that is invalid
 //! UTF-8 is corrected to a single-quoted literal holding the raw bytes.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::config::value::Regexp;
 use crate::cops::style_percent_literal_delimiters::percent_literal::line_chunks;
 use crate::cops::style_symbol_array::percent_array::{self, Part, StrEnc, ValueEnc, Word};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, CallNode, Node, NodeList, RescueNode, Visit};
+use ruby_prism::{ArrayNode, CallNode, Node, NodeList, RescueNode};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -161,7 +162,7 @@ impl super::NativeCop for WordArray {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, file.parse, file.path, self)
+        check(file.source, file.parse, file.nodes(), file.path, self)
     }
 }
 
@@ -169,6 +170,7 @@ impl super::ConfiguredCop for Config {
 pub fn check(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
     path: &std::path::Path,
     cfg: &Config,
 ) -> Vec<Offense> {
@@ -183,7 +185,17 @@ pub fn check(
         in_complex_matrix: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for id in nodes.ids_of_any(&[Kind::CallNode, Kind::ArrayNode, Kind::RescueNode]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_call_node() {
+            v.visit_call_node(&node);
+        } else if let Some(node) = node.as_array_node() {
+            v.visit_array_node(&node);
+        } else if let Some(node) = node.as_rescue_node() {
+            v.visit_rescue_node(&node);
+        }
+    }
+
     v.offenses
 }
 
@@ -561,12 +573,12 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         if percent_array::ambiguous_block_call(node)
             && let Some(args) = node.arguments()
         {
-            let args: Vec<Node<'pr>> = args.arguments().iter().collect();
+            let args: Vec<Node<'_>> = args.arguments().iter().collect();
             for a in &args {
                 if a.as_array_node().is_some() {
                     self.invalid_context.insert(range(a));
@@ -582,19 +594,16 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.invalid_context.insert(range(&r));
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+    fn visit_array_node(&mut self, node: &ArrayNode<'_>) {
         self.mark_matrix(&node.elements());
         self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
+    fn visit_rescue_node(&mut self, node: &RescueNode<'_>) {
         // Parser wraps the exception list in an `array`.
         self.mark_matrix(&node.exceptions());
-        ruby_prism::visit_rescue_node(self, node);
     }
 }
 
@@ -619,7 +628,13 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result, Path::new("/t/x.rb"), cfg);
+        let mut offs = check(
+            &file,
+            &result,
+            &NodeIndex::build(&result.node()),
+            Path::new("/t/x.rb"),
+            cfg,
+        );
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_string();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();

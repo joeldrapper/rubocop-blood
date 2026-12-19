@@ -24,11 +24,12 @@
 //!   LocalVariableTargetNode, and its key is skipped. A hash literal's
 //!   shorthand (`{ true: }`) stays a `pair` and is flagged.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, AssocNode, Node, SymbolNode, Visit};
+use ruby_prism::SymbolNode;
 
 pub const COP_NAME: &str = "Lint/BooleanSymbol";
 
@@ -70,7 +71,34 @@ impl super::ConfiguredCop for Cfg {
             src: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(Kind::SymbolNode) {
+            let sym = node.as_symbol_node().unwrap();
+            let parent = nodes.parent_node(id);
+            // `%i`/`%I` elements are not checked.
+            if let Some(array) = parent.and_then(|p| p.as_array_node())
+                && array.opening_loc().is_some_and(|o| {
+                    o.as_slice().starts_with(b"%i") || o.as_slice().starts_with(b"%I")
+                })
+            {
+                continue;
+            }
+            // A pair's key, unless it is a hash pattern's shorthand
+            // (`in { true: }`), which binds a variable.
+            if let Some(pair) = parent.and_then(|p| p.as_assoc_node())
+                && pair.key().location().start() == sym.location().start()
+            {
+                let match_var = pair
+                    .value()
+                    .as_implicit_node()
+                    .is_some_and(|i| i.value().as_local_variable_target_node().is_some());
+                if !match_var {
+                    w.on_sym(&sym, true);
+                }
+                continue;
+            }
+            w.on_sym(&sym, false);
+        }
         w.offenses
     }
 }
@@ -126,39 +154,5 @@ impl Walker<'_> {
             end,
             Some(edits),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
-        self.on_sym(node, false);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        let percent_symbols = node
-            .opening_loc()
-            .is_some_and(|o| o.as_slice().starts_with(b"%i") || o.as_slice().starts_with(b"%I"));
-        if !percent_symbols {
-            return ruby_prism::visit_array_node(self, node);
-        }
-        for element in node.elements().iter() {
-            if element.as_symbol_node().is_none() {
-                self.visit(&element);
-            }
-        }
-    }
-
-    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
-        let key: Node<'pr> = node.key();
-        let value = node.value();
-        let match_var = value
-            .as_implicit_node()
-            .is_some_and(|i| i.value().as_local_variable_target_node().is_some());
-        match key.as_symbol_node() {
-            Some(_) if match_var => {}
-            Some(sym) => self.on_sym(&sym, true),
-            None => self.visit(&key),
-        }
-        self.visit(&value);
     }
 }
