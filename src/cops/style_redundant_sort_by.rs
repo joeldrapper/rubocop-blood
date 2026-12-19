@@ -17,11 +17,12 @@
 //! coexist with a literal block), any receiver, `.`, `&.` or `::`.
 
 use crate::config::{Config, CopConfig};
+use crate::cops::nodes::NodeIndex;
 use crate::cops::util::{BlockKind, block_kind, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::{Quote, SourceFile};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantSortBy";
 
@@ -65,18 +66,20 @@ impl super::NativeCop for RedundantSortBy {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), file.source, self)
+        check(file.nodes(), file.source, self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, source: &SourceFile, cfg: &Cfg) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, source: &SourceFile, cfg: &Cfg) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         source,
         offenses: Vec::new(),
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -195,13 +198,6 @@ fn single_statement<'pr>(block: &BlockNode<'pr>) -> Option<Node<'pr>> {
     it.next().is_none().then_some(first)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,7 +214,7 @@ mod tests {
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
         };
-        check(&result.node(), &source, &cfg)
+        check(&NodeIndex::build(&result.node()), &source, &cfg)
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()
@@ -268,7 +264,7 @@ mod tests {
             numblock: true,
             itblock: false,
         };
-        let o = check(&result.node(), &source, &cfg).remove(0);
+        let o = check(&NodeIndex::build(&result.node()), &source, &cfg).remove(0);
         assert_eq!(
             &*o.message_bytes(),
             b"Use `sort` instead of `sort_by { |\xe9| \xe9 }`."

@@ -36,7 +36,7 @@ use super::util::{literal_block, parser_args, parser_sexp, send_range, signed_nu
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/YodaCondition";
 
@@ -112,7 +112,9 @@ impl super::ConfiguredCop for Configured {
             fold: file.config.parser_engine() == "parser_whitequark",
             out: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.out
     }
 }
@@ -327,12 +329,5 @@ fn recursive_literal(node: &Node<'_>, fold: bool) -> bool {
         | Node::SourceFileNode { .. }
         | Node::SourceLineNode { .. } => true,
         _ => false,
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

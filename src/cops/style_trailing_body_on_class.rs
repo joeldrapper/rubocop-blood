@@ -21,9 +21,10 @@
 //!   `begin_body`), whose range [`trailing_body::body`] rebuilds as each
 //!   parser engine does.
 
+use super::nodes::Kind;
 use super::style_trailing_body_on_method_definition::trailing_body;
 use crate::offense::Offense;
-use ruby_prism::{ClassNode, Node, SingletonClassNode, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/TrailingBodyOnClass";
 
@@ -71,7 +72,25 @@ impl super::ConfiguredCop for Config {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::SingletonClassNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_class_node() {
+                let l = node.location();
+                v.on_class(
+                    node.body(),
+                    (l.start() as usize, l.end() as usize),
+                    node.class_keyword_loc().start() as usize,
+                );
+            } else if let Some(node) = n.as_singleton_class_node() {
+                let l = node.location();
+                v.on_class(
+                    node.body(),
+                    (l.start() as usize, l.end() as usize),
+                    node.class_keyword_loc().start() as usize,
+                );
+            }
+        }
         v.offenses
     }
 }
@@ -80,28 +99,6 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Config,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        let l = node.location();
-        self.on_class(
-            node.body(),
-            (l.start() as usize, l.end() as usize),
-            node.class_keyword_loc().start() as usize,
-        );
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        let l = node.location();
-        self.on_class(
-            node.body(),
-            (l.start() as usize, l.end() as usize),
-            node.class_keyword_loc().start() as usize,
-        );
-        ruby_prism::visit_singleton_class_node(self, node);
-    }
 }
 
 impl Checker<'_, '_> {

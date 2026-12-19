@@ -34,6 +34,7 @@
 //!   whitespace or a comment follows it, else the call plus the spaces and
 //!   tabs after it.
 
+use super::nodes::Kind;
 use super::util::{
     ParserEq, begins_its_line, is_space, offense, parser_args, signed_numeric, whole_lines_removal,
 };
@@ -93,7 +94,12 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::StatementsNode) {
+            let node = n.as_statements_node().unwrap();
+            if node.body().len() >= 2 {
+                c.on_statements(&node);
+            }
+        }
         c.offenses
     }
 }
@@ -239,14 +245,5 @@ impl<'pr> Visit<'pr> for ZeroFloats {
 
     fn visit_float_node(&mut self, node: &FloatNode<'pr>) {
         self.float(node, false);
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        if node.body().len() >= 2 {
-            self.on_statements(node);
-        }
-        ruby_prism::visit_statements_node(self, node);
     }
 }

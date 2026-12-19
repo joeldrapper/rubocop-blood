@@ -11,10 +11,11 @@
 //! statement's). The offense is the `do` keyword; the correction removes
 //! from the end of the condition through `do`.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{line0, offense};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, StatementsNode, UntilNode, Visit, WhileNode};
+use ruby_prism::{Location, Node, StatementsNode};
 
 pub const COP_NAME: &str = "Style/WhileUntilDo";
 
@@ -49,16 +50,39 @@ impl super::NativeCop for WhileUntilDoCop {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::WhileNode, Kind::UntilNode]) {
+        let n = nodes.node(id);
+        if let Some(node) = n.as_while_node() {
+            if !node.is_begin_modifier() {
+                v.check_loop(
+                    "while",
+                    node.location(),
+                    node.do_keyword_loc(),
+                    node.predicate(),
+                    node.statements(),
+                );
+            }
+        } else if let Some(node) = n.as_until_node()
+            && !node.is_begin_modifier()
+        {
+            v.check_loop(
+                "until",
+                node.location(),
+                node.do_keyword_loc(),
+                node.predicate(),
+                node.statements(),
+            );
+        }
+    }
     v.offenses
 }
 
@@ -109,34 +133,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.check_loop(
-                "while",
-                node.location(),
-                node.do_keyword_loc(),
-                node.predicate(),
-                node.statements(),
-            );
-        }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.check_loop(
-                "until",
-                node.location(),
-                node.do_keyword_loc(),
-                node.predicate(),
-                node.statements(),
-            );
-        }
-        ruby_prism::visit_until_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,7 +141,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&file, &result.node())
+        check(&file, &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];

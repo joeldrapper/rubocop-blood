@@ -21,9 +21,10 @@
 //! `TargetRubyVersion` 2.0 (`minimum_target_ruby_version`) is the lowest
 //! upstream accepts, and the runner applies it anyway.
 
+use super::nodes::NodeIndex;
 use super::util::{is_global_const, offense, send_range};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/Dir";
 
@@ -60,13 +61,15 @@ impl super::NativeCop for DirCop {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.check_call(&node);
+    }
     v.offenses
 }
 
@@ -115,8 +118,8 @@ fn dir_replacement(call: &CallNode<'_>) -> bool {
     file_call_arg(&inner, inner_name, false).is_some_and(|a| a.as_source_file_node().is_some())
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker {
+    fn check_call(&mut self, node: &CallNode<'_>) {
         if dir_replacement(node) {
             let (begin, end) = send_range(node);
             self.offenses.push(offense(
@@ -133,7 +136,6 @@ impl<'pr> Visit<'pr> for Checker {
                 }]),
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -144,7 +146,7 @@ mod tests {
     fn run(src: &str) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| src[o.begin..o.end].to_string())
             .collect()

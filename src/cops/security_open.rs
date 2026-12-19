@@ -48,7 +48,7 @@
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, InterpolatedStringNode, Node, StringNode, Visit};
+use ruby_prism::{CallNode, InterpolatedStringNode, Node, StringNode};
 
 pub const COP_NAME: &str = "Security/Open";
 
@@ -83,7 +83,9 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check_call(&node);
+        }
         w.offenses
     }
 }
@@ -257,8 +259,8 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_, '_> {
+    fn check_call(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"open"
             && !node.is_safe_navigation()
             && node
@@ -304,6 +306,5 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

@@ -27,13 +27,14 @@ use super::mixins::multiline_element_indentation::{
     IndentBase, Literal, ParentPair, Style, check_first, configured_indentation_width,
     each_argument_node, indent_base, parent_pairs,
 };
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{column, is_space, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, CallNode, Node, Visit};
+use ruby_prism::{ArrayNode, CallNode, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/FirstArrayElementIndentation";
@@ -121,7 +122,15 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::ArrayNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_call_node() {
+                v.on_send(&node);
+            } else if let Some(node) = n.as_array_node() {
+                v.on_array(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -379,17 +388,5 @@ fn message_for_right_bracket(ty: IndentBase) -> &'static str {
         IndentBase::StartOfLine => {
             "Indent the right bracket the same as the start of the line where the left bracket is."
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }

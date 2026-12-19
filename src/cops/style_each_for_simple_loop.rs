@@ -20,8 +20,9 @@
 //! is `(range (int -1) (int 3))`), where Prism has a `-@`/`+@` CallNode
 //! (`util::signed_numeric`).
 
+use crate::cops::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/EachForSimpleLoop";
 
@@ -75,7 +76,7 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         check(
             &file.source.raw,
-            &file.parse.node(),
+            file.nodes(),
             self.ruby27,
             self.ruby34,
             self.whitequark,
@@ -85,7 +86,7 @@ impl super::ConfiguredCop for Configured {
 
 pub fn check(
     src: &[u8],
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     ruby27: bool,
     ruby34: bool,
     whitequark: bool,
@@ -97,7 +98,9 @@ pub fn check(
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -317,13 +320,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,15 +336,21 @@ mod tests {
     ) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), ruby27, ruby34, whitequark)
-            .into_iter()
-            .map(|o| {
-                (
-                    src[o.begin..o.end].to_string(),
-                    String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            src.as_bytes(),
+            &NodeIndex::build(&result.node()),
+            ruby27,
+            ruby34,
+            whitequark,
+        )
+        .into_iter()
+        .map(|o| {
+            (
+                src[o.begin..o.end].to_string(),
+                String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn run(src: &str) -> Vec<(String, String)> {
