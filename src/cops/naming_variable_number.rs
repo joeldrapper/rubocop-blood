@@ -34,8 +34,9 @@ use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::allowed_methods::AllowedMethods;
 use super::mixins::configurable_formatting::{class_emitter_method, enforced_style};
 use super::mixins::configurable_numbering::NumberingStyle;
+use super::nodes::{Id, Kind as NodeKind};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Naming/VariableNumber";
@@ -90,7 +91,46 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             errors: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        let index = file.nodes();
+        // The old walk's stack: the branch nodes its enter hooks saw, plus
+        // the `StatementsNode`s and `RescueNode`s it reached through typed
+        // fields (it pushed those itself), outermost first.
+        let on_stack = |a: Id| {
+            index.entered(a)
+                || matches!(
+                    index.kind(a),
+                    NodeKind::StatementsNode | NodeKind::RescueNode
+                )
+        };
+        for id in index.ids_of_any(KINDS) {
+            let node = index.node(id);
+            w.stack.clear();
+            if index.kind(id) == NodeKind::DefNode {
+                // A branch node: on the stack itself (when entered), and
+                // `class_emitter_method` reads the whole stack.
+                w.stack.extend(
+                    index
+                        .ancestors(id)
+                        .filter(|&a| on_stack(a))
+                        .map(|a| dup(index.node(a))),
+                );
+                w.stack.reverse();
+                if index.entered(id) {
+                    w.stack.push(dup(node));
+                }
+            } else {
+                // The rest read at most their parent and grandparent there.
+                w.stack.extend(
+                    index
+                        .ancestors(id)
+                        .filter(|&a| on_stack(a))
+                        .take(2)
+                        .map(|a| dup(index.node(a))),
+                );
+                w.stack.reverse();
+            }
+            w.on_node(node);
+        }
         if !w.errors.is_empty() {
             let idx = file.source.line_index();
             for begin in w.errors {
@@ -127,7 +167,8 @@ impl IdentifierType {
 
 struct Walker<'a, 'pr> {
     cfg: &'a Settings,
-    /// Every Prism branch node from the root down to the current one.
+    /// The old walk's stack at the current node (see `investigate`),
+    /// outermost first: the whole of it for a `def`, else the innermost two.
     stack: Vec<Node<'pr>>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
@@ -233,54 +274,118 @@ fn multiline_dsym(opening: &[u8], content: &[u8]) -> bool {
     chunks > 1
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
+/// Another handle to `n` (the old walk's stack held owned nodes).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    unsafe { std::ptr::read(n) }
+}
 
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
+/// The kinds the old visitor overrode (`Walker::on_node`).
+const KINDS: &[NodeKind] = &[
+    NodeKind::RequiredParameterNode,
+    NodeKind::LocalVariableWriteNode,
+    NodeKind::LocalVariableOperatorWriteNode,
+    NodeKind::LocalVariableOrWriteNode,
+    NodeKind::LocalVariableAndWriteNode,
+    NodeKind::LocalVariableTargetNode,
+    NodeKind::InstanceVariableWriteNode,
+    NodeKind::InstanceVariableOperatorWriteNode,
+    NodeKind::InstanceVariableOrWriteNode,
+    NodeKind::InstanceVariableAndWriteNode,
+    NodeKind::InstanceVariableTargetNode,
+    NodeKind::ClassVariableWriteNode,
+    NodeKind::ClassVariableOperatorWriteNode,
+    NodeKind::ClassVariableOrWriteNode,
+    NodeKind::ClassVariableAndWriteNode,
+    NodeKind::ClassVariableTargetNode,
+    NodeKind::GlobalVariableWriteNode,
+    NodeKind::GlobalVariableOperatorWriteNode,
+    NodeKind::GlobalVariableOrWriteNode,
+    NodeKind::GlobalVariableAndWriteNode,
+    NodeKind::GlobalVariableTargetNode,
+    NodeKind::DefNode,
+    NodeKind::SymbolNode,
+];
 
-    // Prism's walker reaches a child of a concrete type (the statements of
-    // a program, `if`, `begin` and the like; a `rescue` clause) without the
-    // enter/leave hooks: put those two on the stack here.
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let loc = node.location();
-        let pushed = self.stack.last().is_some_and(|n| {
-            n.as_statements_node().is_some_and(|s| {
-                s.location().start() == loc.start() && s.location().end() == loc.end()
-            })
-        });
-        if pushed {
-            ruby_prism::visit_statements_node(self, node);
-        } else {
-            self.stack.push(node.as_node());
-            ruby_prism::visit_statements_node(self, node);
-            self.stack.pop();
-        }
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let loc = node.location();
-        let pushed = self.stack.last().is_some_and(|n| {
-            n.as_rescue_node().is_some_and(|s| {
-                s.location().start() == loc.start() && s.location().end() == loc.end()
-            })
-        });
-        if pushed {
-            ruby_prism::visit_rescue_node(self, node);
-        } else {
-            self.stack.push(node.as_node());
-            ruby_prism::visit_rescue_node(self, node);
-            self.stack.pop();
+impl<'pr> Walker<'_, 'pr> {
+    /// The old visitor's `visit_*` overrides, for a node of one of `KINDS`.
+    fn on_node(&mut self, node: &Node<'pr>) {
+        match node {
+            Node::RequiredParameterNode { .. } => {
+                self.on_required_parameter_node(&node.as_required_parameter_node().unwrap())
+            }
+            Node::LocalVariableWriteNode { .. } => {
+                self.on_local_variable_write_node(&node.as_local_variable_write_node().unwrap())
+            }
+            Node::LocalVariableOperatorWriteNode { .. } => self
+                .on_local_variable_operator_write_node(
+                    &node.as_local_variable_operator_write_node().unwrap(),
+                ),
+            Node::LocalVariableOrWriteNode { .. } => self
+                .on_local_variable_or_write_node(&node.as_local_variable_or_write_node().unwrap()),
+            Node::LocalVariableAndWriteNode { .. } => self.on_local_variable_and_write_node(
+                &node.as_local_variable_and_write_node().unwrap(),
+            ),
+            Node::LocalVariableTargetNode { .. } => {
+                self.on_local_variable_target_node(&node.as_local_variable_target_node().unwrap())
+            }
+            Node::InstanceVariableWriteNode { .. } => self
+                .on_instance_variable_write_node(&node.as_instance_variable_write_node().unwrap()),
+            Node::InstanceVariableOperatorWriteNode { .. } => self
+                .on_instance_variable_operator_write_node(
+                    &node.as_instance_variable_operator_write_node().unwrap(),
+                ),
+            Node::InstanceVariableOrWriteNode { .. } => self.on_instance_variable_or_write_node(
+                &node.as_instance_variable_or_write_node().unwrap(),
+            ),
+            Node::InstanceVariableAndWriteNode { .. } => self.on_instance_variable_and_write_node(
+                &node.as_instance_variable_and_write_node().unwrap(),
+            ),
+            Node::InstanceVariableTargetNode { .. } => self.on_instance_variable_target_node(
+                &node.as_instance_variable_target_node().unwrap(),
+            ),
+            Node::ClassVariableWriteNode { .. } => {
+                self.on_class_variable_write_node(&node.as_class_variable_write_node().unwrap())
+            }
+            Node::ClassVariableOperatorWriteNode { .. } => self
+                .on_class_variable_operator_write_node(
+                    &node.as_class_variable_operator_write_node().unwrap(),
+                ),
+            Node::ClassVariableOrWriteNode { .. } => self
+                .on_class_variable_or_write_node(&node.as_class_variable_or_write_node().unwrap()),
+            Node::ClassVariableAndWriteNode { .. } => self.on_class_variable_and_write_node(
+                &node.as_class_variable_and_write_node().unwrap(),
+            ),
+            Node::ClassVariableTargetNode { .. } => {
+                self.on_class_variable_target_node(&node.as_class_variable_target_node().unwrap())
+            }
+            Node::GlobalVariableWriteNode { .. } => {
+                self.on_global_variable_write_node(&node.as_global_variable_write_node().unwrap())
+            }
+            Node::GlobalVariableOperatorWriteNode { .. } => self
+                .on_global_variable_operator_write_node(
+                    &node.as_global_variable_operator_write_node().unwrap(),
+                ),
+            Node::GlobalVariableOrWriteNode { .. } => self.on_global_variable_or_write_node(
+                &node.as_global_variable_or_write_node().unwrap(),
+            ),
+            Node::GlobalVariableAndWriteNode { .. } => self.on_global_variable_and_write_node(
+                &node.as_global_variable_and_write_node().unwrap(),
+            ),
+            Node::GlobalVariableTargetNode { .. } => {
+                self.on_global_variable_target_node(&node.as_global_variable_target_node().unwrap())
+            }
+            Node::DefNode { .. } => self.on_def_node(&node.as_def_node().unwrap()),
+            Node::SymbolNode { .. } => self.on_symbol_node(&node.as_symbol_node().unwrap()),
+            _ => {}
         }
     }
 
     // `arg`
 
-    fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
+    fn on_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
         // `(a, *b)` in parameters: `b` is a `restarg`.
         if self
             .ancestor(1)
@@ -293,39 +398,32 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
 
     // `lvasgn`
 
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+    fn on_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_write_node(self, node);
     }
 
-    fn visit_local_variable_operator_write_node(
+    fn on_local_variable_operator_write_node(
         &mut self,
         node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_operator_write_node(self, node);
     }
 
-    fn visit_local_variable_or_write_node(
+    fn on_local_variable_or_write_node(
         &mut self,
         node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_or_write_node(self, node);
     }
 
-    fn visit_local_variable_and_write_node(
+    fn on_local_variable_and_write_node(
         &mut self,
         node: &ruby_prism::LocalVariableAndWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_and_write_node(self, node);
     }
 
-    fn visit_local_variable_target_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableTargetNode<'pr>,
-    ) {
+    fn on_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
         if lvasgn_target(self.ancestor(1), self.ancestor(2)) {
             self.variable(node.name().as_slice(), node.location());
         }
@@ -333,39 +431,35 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
 
     // `ivasgn`
 
-    fn visit_instance_variable_write_node(
+    fn on_instance_variable_write_node(
         &mut self,
         node: &ruby_prism::InstanceVariableWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_instance_variable_write_node(self, node);
     }
 
-    fn visit_instance_variable_operator_write_node(
+    fn on_instance_variable_operator_write_node(
         &mut self,
         node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_instance_variable_operator_write_node(self, node);
     }
 
-    fn visit_instance_variable_or_write_node(
+    fn on_instance_variable_or_write_node(
         &mut self,
         node: &ruby_prism::InstanceVariableOrWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_instance_variable_or_write_node(self, node);
     }
 
-    fn visit_instance_variable_and_write_node(
+    fn on_instance_variable_and_write_node(
         &mut self,
         node: &ruby_prism::InstanceVariableAndWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_instance_variable_and_write_node(self, node);
     }
 
-    fn visit_instance_variable_target_node(
+    fn on_instance_variable_target_node(
         &mut self,
         node: &ruby_prism::InstanceVariableTargetNode<'pr>,
     ) {
@@ -374,86 +468,69 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
 
     // `cvasgn`
 
-    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+    fn on_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_class_variable_write_node(self, node);
     }
 
-    fn visit_class_variable_operator_write_node(
+    fn on_class_variable_operator_write_node(
         &mut self,
         node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_class_variable_operator_write_node(self, node);
     }
 
-    fn visit_class_variable_or_write_node(
+    fn on_class_variable_or_write_node(
         &mut self,
         node: &ruby_prism::ClassVariableOrWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_class_variable_or_write_node(self, node);
     }
 
-    fn visit_class_variable_and_write_node(
+    fn on_class_variable_and_write_node(
         &mut self,
         node: &ruby_prism::ClassVariableAndWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_class_variable_and_write_node(self, node);
     }
 
-    fn visit_class_variable_target_node(
-        &mut self,
-        node: &ruby_prism::ClassVariableTargetNode<'pr>,
-    ) {
+    fn on_class_variable_target_node(&mut self, node: &ruby_prism::ClassVariableTargetNode<'pr>) {
         self.variable(node.name().as_slice(), node.location());
     }
 
     // `gvasgn`
 
-    fn visit_global_variable_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableWriteNode<'pr>,
-    ) {
+    fn on_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'pr>) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_write_node(self, node);
     }
 
-    fn visit_global_variable_operator_write_node(
+    fn on_global_variable_operator_write_node(
         &mut self,
         node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_operator_write_node(self, node);
     }
 
-    fn visit_global_variable_or_write_node(
+    fn on_global_variable_or_write_node(
         &mut self,
         node: &ruby_prism::GlobalVariableOrWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_or_write_node(self, node);
     }
 
-    fn visit_global_variable_and_write_node(
+    fn on_global_variable_and_write_node(
         &mut self,
         node: &ruby_prism::GlobalVariableAndWriteNode<'pr>,
     ) {
         self.variable(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_and_write_node(self, node);
     }
 
-    fn visit_global_variable_target_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableTargetNode<'pr>,
-    ) {
+    fn on_global_variable_target_node(&mut self, node: &ruby_prism::GlobalVariableTargetNode<'pr>) {
         self.variable(node.name().as_slice(), node.location());
     }
 
     // `def` / `defs`
 
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+    fn on_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
         let name = node.name().as_slice();
         if !self.allowed_identifier(name)
             && self.cfg.check_method_names
@@ -476,12 +553,11 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                 }
             }
         }
-        ruby_prism::visit_def_node(self, node);
     }
 
     // `sym`
 
-    fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
+    fn on_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
         let value = node.unescaped();
         // Prism parses a quoted empty hash key (`{ "": value }`) as an empty
         // symbol node (and `:""` is a `dsym` in Parser).

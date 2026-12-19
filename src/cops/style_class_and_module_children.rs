@@ -11,6 +11,7 @@
 //!
 //! The project index (`AllCops: UseProjectIndex`) is left to the bridge.
 
+use super::nodes::{Id, Kind};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, column, line0, offense};
 use crate::offense::{Edit, Offense, Severity};
@@ -128,7 +129,41 @@ impl super::ConfiguredCop for Settings {
             strings: OnceCell::new(),
             comments: OnceCell::new(),
         };
-        v.visit(&file.parse.node());
+        let index = file.nodes();
+        // The old walk's stack: the nodes its enter hooks saw, plus the
+        // `StatementsNode`/`ElseNode`/`EnsureNode`/`RescueNode`/`WhenNode`s
+        // it reached through typed fields (it pushed those itself), the
+        // current node last.
+        let on_stack = |a: Id| {
+            index.entered(a)
+                || matches!(
+                    index.kind(a),
+                    Kind::StatementsNode
+                        | Kind::ElseNode
+                        | Kind::EnsureNode
+                        | Kind::RescueNode
+                        | Kind::WhenNode
+                )
+        };
+        for id in index.ids_of_any(&[Kind::ClassNode, Kind::ModuleNode]) {
+            v.stack.clear();
+            v.stack.extend(
+                index
+                    .ancestors(id)
+                    .filter(|&a| on_stack(a))
+                    .map(|a| dup(index.node(a))),
+            );
+            v.stack.reverse();
+            let node = index.node(id);
+            if on_stack(id) {
+                v.stack.push(dup(node));
+            }
+            if let Some(node) = node.as_class_node() {
+                v.on_class(&node);
+            } else if let Some(node) = node.as_module_node() {
+                v.on_module(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -318,94 +353,32 @@ struct Checker<'a, 'pr> {
     comments: OnceCell<Vec<(usize, usize, usize, bool)>>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Children Prism types concretely are visited without
-    // `visit_branch_node_enter`; these put them on the stack.
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let pushed = self.push_concrete(node.as_node(), |n| n.as_statements_node().is_some());
-        ruby_prism::visit_statements_node(self, node);
-        self.pop_concrete(pushed);
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        let pushed = self.push_concrete(node.as_node(), |n| n.as_else_node().is_some());
-        ruby_prism::visit_else_node(self, node);
-        self.pop_concrete(pushed);
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        let pushed = self.push_concrete(node.as_node(), |n| n.as_ensure_node().is_some());
-        ruby_prism::visit_ensure_node(self, node);
-        self.pop_concrete(pushed);
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let pushed = self.push_concrete(node.as_node(), |n| n.as_rescue_node().is_some());
-        ruby_prism::visit_rescue_node(self, node);
-        self.pop_concrete(pushed);
-    }
-
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
-        let pushed = self.push_concrete(node.as_node(), |n| n.as_when_node().is_some());
-        ruby_prism::visit_when_node(self, node);
-        self.pop_concrete(pushed);
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+impl<'pr> Checker<'_, 'pr> {
+    fn on_class(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         let def = Def::Class(node.as_node().as_class_node().unwrap());
         // `return if node.parent_class && style_for_classes != :nested`
         if !(node.superclass().is_some() && self.settings.classes != Style::Nested) {
             self.check_style(def, self.settings.classes);
         }
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+    fn on_module(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
         self.check_style(
             Def::Module(node.as_node().as_module_node().unwrap()),
             self.settings.modules,
         );
-        ruby_prism::visit_module_node(self, node);
     }
 }
 
+/// Another handle to `n` (the old walk's stack held owned nodes).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    unsafe { std::ptr::read(n) }
+}
+
 impl<'a, 'pr> Checker<'a, 'pr> {
-    /// Pushes `node` unless `visit_branch_node_enter` already did.
-    fn push_concrete(&mut self, node: Node<'pr>, kind: impl Fn(&Node<'pr>) -> bool) -> bool {
-        let r = range(&node.location());
-        if self
-            .stack
-            .last()
-            .is_some_and(|top| kind(top) && range(&top.location()) == r)
-        {
-            return false;
-        }
-        self.stack.push(node);
-        true
-    }
-
-    fn pop_concrete(&mut self, pushed: bool) {
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
     fn style_for(&self, class: bool) -> Style {
         if class {
             self.settings.classes

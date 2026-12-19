@@ -105,12 +105,16 @@ impl Default for Config {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    nodes: &super::nodes::NodeIndex<'_>,
+    cfg: &Config,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         src: &source.raw,
@@ -118,7 +122,9 @@ pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense>
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -130,8 +136,8 @@ struct Checker<'a> {
     seen: HashSet<(usize, usize)>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         if let Some(block) = node.block() {
             if let Some(b) = block.as_block_node() {
                 self.on_block(node, &b);
@@ -139,7 +145,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.on_block_pass(node);
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -678,7 +683,11 @@ mod tests {
 
     fn run(src: &str) -> Vec<(String, String, Vec<(usize, usize, String)>)> {
         let result = ruby_prism::parse(src.as_bytes());
-        let mut offs = check(&file(src.as_bytes()), &result.node(), &Config::default());
+        let mut offs = check(
+            &file(src.as_bytes()),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            &Config::default(),
+        );
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {
@@ -696,7 +705,11 @@ mod tests {
 
     fn corrected(src: &str) -> String {
         let result = ruby_prism::parse(src.as_bytes());
-        let offs = check(&file(src.as_bytes()), &result.node(), &Config::default());
+        let offs = check(
+            &file(src.as_bytes()),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            &Config::default(),
+        );
         let mut edits: Vec<Edit> = offs.into_iter().flat_map(|o| o.edits).collect();
         edits.sort_by_key(|e| std::cmp::Reverse(e.begin));
         let mut s = src.as_bytes().to_vec();
@@ -762,7 +775,11 @@ mod tests {
     fn legacy_encoding_receiver_is_transcoded() {
         let src = b"# encoding: iso-8859-1\ncaf\xe9.keys.each { |k| p k }\n";
         let result = ruby_prism::parse(src);
-        let offs = check(&file(src), &result.node(), &Config::default());
+        let offs = check(
+            &file(src),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            &Config::default(),
+        );
         assert_eq!(offs.len(), 1);
         assert_eq!(offs[0].message, "Use `each_key` instead of `keys.each`.");
         assert_eq!(

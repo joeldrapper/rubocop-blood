@@ -48,11 +48,12 @@
 //! The correction inserts `case <target>\n<indent>` before the `if` and
 //! replaces each branch's keyword through its condition by `when <conds>`.
 
+use super::nodes::{Id, Kind, NodeIndex, kind};
 use super::style_redundant_self_assignment::parser_eq;
 use super::util;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/CaseLikeIf";
 pub const COP: super::Cop = super::Cop {
@@ -121,7 +122,11 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let index = file.nodes();
+        for (id, node) in index.of(Kind::IfNode) {
+            v.eq.forwarding = forwarding(index, id);
+            v.check(&node.as_if_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -664,53 +669,39 @@ fn group_name(rest: &[char], close: char) -> bool {
     len > 0 && rest.get(len) == Some(&close)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_if_node(self, node);
+/// What the old walk's `eq.forwarding` was at node `id`: the innermost
+/// method body's [`parser_eq::def_forwarding`], 0 inside a class, module or
+/// singleton class body (a module's constant too) and at the top level. A
+/// `def`'s receiver and parameters, a class's constant and superclass and a
+/// singleton class's expression keep the value from outside.
+fn forwarding(index: &NodeIndex<'_>, id: Id) -> u8 {
+    let same = |child: Id, body: Option<Node<'_>>| {
+        body.is_some_and(|b| {
+            let (l, c) = (b.location(), index.node(child).location());
+            l.start() == c.start() && l.end() == c.end() && kind(&b) == index.kind(child)
+        })
+    };
+    let mut child = id;
+    for a in index.ancestors(id) {
+        let node = index.node(a);
+        if let Some(d) = node.as_def_node() {
+            if same(child, d.body()) {
+                return parser_eq::def_forwarding(d.parameters());
+            }
+        } else if let Some(c) = node.as_class_node() {
+            if same(child, c.body()) {
+                return 0;
+            }
+        } else if node.as_module_node().is_some() {
+            return 0;
+        } else if let Some(c) = node.as_singleton_class_node()
+            && same(child, c.body())
+        {
+            return 0;
+        }
+        child = a;
     }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }
 
 #[cfg(test)]

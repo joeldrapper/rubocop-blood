@@ -27,10 +27,11 @@
 //! * `sclass` = a SingletonClassNode.
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::Kind;
 use super::util::{is_class_constructor_send, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Node, Visit};
+use ruby_prism::{CallNode, DefNode, Node};
 
 pub const COP_NAME: &str = "Lint/NestedMethodDefinition";
 
@@ -83,7 +84,22 @@ impl super::ConfiguredCop for Cfg {
             scoping: 0,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let index = file.nodes();
+        for (id, node) in index.of(Kind::DefNode) {
+            // What the old walk counted on its way down: every Prism
+            // ancestor (its overrides ran however a node was reached).
+            w.defs = 0;
+            w.scoping = 0;
+            for a in index.ancestors(id) {
+                let a = index.node(a);
+                if a.as_def_node().is_some() {
+                    w.defs += 1;
+                } else if w.scoping_ancestor(a) {
+                    w.scoping += 1;
+                }
+            }
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -91,9 +107,9 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'a> {
     allowed: &'a AllowedMethods,
     source: &'a crate::source::SourceFile,
-    /// `def`/`defs` ancestors of the current node.
+    /// `def`/`defs` ancestors of the current `def`.
     defs: usize,
-    /// Scoping `any_block`/`sclass` ancestors of the current node.
+    /// Scoping `any_block`/`sclass` ancestors of the current `def`.
     scoping: usize,
     offenses: Vec<Offense>,
 }
@@ -159,57 +175,28 @@ impl Walker<'_> {
         std::str::from_utf8(name).is_ok_and(|n| self.allowed.allowed(n))
     }
 
-    /// Runs `f` with one more `any_block`/`sclass` ancestor, scoping or not.
-    fn within<F: FnOnce(&mut Self)>(&mut self, scoping: bool, f: F) {
-        self.scoping += usize::from(scoping);
-        f(self);
-        self.scoping -= usize::from(scoping);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        self.defs += 1;
-        ruby_prism::visit_def_node(self, node);
-        self.defs -= 1;
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            let scoping = self.scoping_call(node);
-            self.within(scoping, |w| ruby_prism::visit_call_node(w, node));
-        } else {
-            ruby_prism::visit_call_node(self, node);
+    /// Whether `node` is a scoping `any_block`/`sclass` (what the old
+    /// walk's `visit_*` overrides counted in `scoping` while visiting its
+    /// children).
+    fn scoping_ancestor(&self, node: &Node<'_>) -> bool {
+        match node {
+            Node::CallNode { .. } => {
+                let call = node.as_call_node().unwrap();
+                call.block().is_some_and(|b| b.as_block_node().is_some())
+                    && self.scoping_call(&call)
+            }
+            Node::SuperNode { .. } => {
+                let s = node.as_super_node().unwrap();
+                s.block().is_some_and(|b| b.as_block_node().is_some())
+                    && self.allowed_name(b"super")
+            }
+            Node::ForwardingSuperNode { .. } => {
+                let s = node.as_forwarding_super_node().unwrap();
+                s.block().is_some() && self.allowed_name(b"super")
+            }
+            Node::LambdaNode { .. } => self.allowed_name(b"lambda"),
+            Node::SingletonClassNode { .. } => true,
+            _ => false,
         }
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            let scoping = self.allowed_name(b"super");
-            self.within(scoping, |w| ruby_prism::visit_super_node(w, node));
-        } else {
-            ruby_prism::visit_super_node(self, node);
-        }
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        if node.block().is_some() {
-            let scoping = self.allowed_name(b"super");
-            self.within(scoping, |w| {
-                ruby_prism::visit_forwarding_super_node(w, node)
-            });
-        } else {
-            ruby_prism::visit_forwarding_super_node(self, node);
-        }
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        let scoping = self.allowed_name(b"lambda");
-        self.within(scoping, |w| ruby_prism::visit_lambda_node(w, node));
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.within(true, |w| ruby_prism::visit_singleton_class_node(w, node));
     }
 }
