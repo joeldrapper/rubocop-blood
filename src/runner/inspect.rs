@@ -1328,6 +1328,29 @@ impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
         self.check(node.content_loc().as_slice(), node.is_extended(), other);
     }
 
+    /// A regexp whose interpolations are all string literals is compiled
+    /// by upstream's parsers too (`/#{"("}/` is a syntax error), which
+    /// `check` can't do for it.
+    fn visit_interpolated_regular_expression_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+    ) {
+        if self.doubt.is_none() && super::old_syntax::only_literals(node.parts().iter()) {
+            self.doubt = Some("a regexp interpolating only literals");
+        }
+        ruby_prism::visit_interpolated_regular_expression_node(self, node);
+    }
+
+    fn visit_interpolated_match_last_line_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
+    ) {
+        if self.doubt.is_none() && super::old_syntax::only_literals(node.parts().iter()) {
+            self.doubt = Some("a regexp interpolating only literals");
+        }
+        ruby_prism::visit_interpolated_match_last_line_node(self, node);
+    }
+
     /// Not a regexp, but a doubt of the same kind: a symbol whose value is
     /// not valid UTF-8 that Prism accepts (an element of `%I[\xe9]`) makes
     /// the AST builder's `String#to_sym` raise `EncodingError`, which

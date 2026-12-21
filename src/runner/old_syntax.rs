@@ -181,20 +181,14 @@ impl Needs<'_> {
             // literal; be sure of any interpolation of a literal.
             Node::InterpolatedRegularExpressionNode { .. } => {
                 let r = node.as_interpolated_regular_expression_node().unwrap();
-                if r.parts()
-                    .iter()
-                    .all(|p| match p.as_embedded_statements_node() {
-                        Some(e) => e.statements().is_none_or(|s| {
-                            s.body().iter().all(|n| {
-                                matches!(
-                                    n,
-                                    Node::StringNode { .. } | Node::InterpolatedStringNode { .. }
-                                )
-                            })
-                        }),
-                        None => true,
-                    })
-                {
+                if only_literals(r.parts().iter()) {
+                    self.doubt = Some("a regexp interpolating only literals");
+                }
+            }
+            // The same regexp as a condition (`if /#{"("}/`).
+            Node::InterpolatedMatchLastLineNode { .. } => {
+                let r = node.as_interpolated_match_last_line_node().unwrap();
+                if only_literals(r.parts().iter()) {
                     self.doubt = Some("a regexp interpolating only literals");
                 }
             }
@@ -327,6 +321,21 @@ fn escape_doubt(source: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Whether every interpolation among `parts` holds only string literals.
+pub(super) fn only_literals<'pr>(mut parts: impl Iterator<Item = Node<'pr>>) -> bool {
+    parts.all(|p| match p.as_embedded_statements_node() {
+        Some(e) => e.statements().is_none_or(|s| {
+            s.body().iter().all(|n| {
+                matches!(
+                    n,
+                    Node::StringNode { .. } | Node::InterpolatedStringNode { .. }
+                )
+            })
+        }),
+        None => true,
+    })
+}
+
 /// A call with arguments and no parentheses (a command).
 fn command_call(node: &Node<'_>) -> bool {
     let node = match node.as_statements_node() {
@@ -389,5 +398,47 @@ impl<'pr> ruby_prism::Visit<'pr> for Needs<'_> {
 
     fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
         self.check(&node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn needs(src: &str) -> Result<u32, &'static str> {
+        let opts = ruby_prism::Options::default()
+            .version(ruby_prism::Version::CRuby3_3)
+            .partial_script(true)
+            .build();
+        let parse = ruby_prism::parse_with_options(src.as_bytes(), &opts);
+        assert!(parse.errors().next().is_none(), "{src}");
+        required(&parse.node(), src.as_bytes())
+    }
+
+    #[test]
+    fn versions_of_constructs() {
+        assert_eq!(needs("a&.b\n"), Ok(27));
+        assert_eq!(needs("def f = 1\n"), Ok(30));
+        assert_eq!(needs("x => [a]\n"), Ok(30));
+        assert_eq!(needs("x => a, b\n"), Ok(31));
+        assert_eq!(needs("{x:}\n"), Ok(31));
+        assert_eq!(needs("def f ...\n  g(...)\nend\n"), Ok(31));
+        assert_eq!(needs("def f(*) = g(*)\n"), Ok(32));
+        assert_eq!(needs("p { [_1 **2] }\n"), Ok(32));
+    }
+
+    #[test]
+    fn constructs_parser_always_rejects() {
+        for src in [
+            "def ({}).foo; end\n",
+            "Foo::Bar { |a| 42 }\n",
+            "a.b (x;)\n",
+            "def foo = not bar\n",
+            "foo = /\\U/\n",
+            "/#{\"\"}?/\n",
+            "if /#{\"(\"}/; end\n",
+        ] {
+            assert!(needs(src).is_err(), "{src}");
+        }
     }
 }
