@@ -23,9 +23,10 @@
 //! * `a.()` is a `send` of `call` without a selector: `add_offense(nil)`
 //!   raises `RuntimeError`, reported as the same cop error.
 
+use super::nodes::Kind;
 use super::util::static_regexp;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::Visit;
+use ruby_prism::Node;
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/StringMethods";
@@ -155,7 +156,53 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             errors: vec![],
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+            Kind::ItLocalVariableReadNode,
+            Kind::LocalVariableReadNode,
+            Kind::CallTargetNode,
+        ]) {
+            match nodes.node(id) {
+                Node::CallNode { .. } => {
+                    finder.on_call_node(&nodes.node(id).as_call_node().unwrap())
+                }
+                n @ Node::CallOperatorWriteNode { .. } => {
+                    finder.on_call_operator_write_node(&n.as_call_operator_write_node().unwrap())
+                }
+                n @ Node::CallOrWriteNode { .. } => {
+                    finder.on_call_or_write_node(&n.as_call_or_write_node().unwrap())
+                }
+                n @ Node::CallAndWriteNode { .. } => {
+                    finder.on_call_and_write_node(&n.as_call_and_write_node().unwrap())
+                }
+                n @ Node::IndexOperatorWriteNode { .. } => {
+                    finder.on_index_operator_write_node(&n.as_index_operator_write_node().unwrap())
+                }
+                n @ Node::IndexOrWriteNode { .. } => {
+                    finder.on_index_or_write_node(&n.as_index_or_write_node().unwrap())
+                }
+                n @ Node::IndexAndWriteNode { .. } => {
+                    finder.on_index_and_write_node(&n.as_index_and_write_node().unwrap())
+                }
+                n @ Node::IndexTargetNode { .. } => {
+                    finder.on_index_target_node(&n.as_index_target_node().unwrap())
+                }
+                n @ Node::ItLocalVariableReadNode { .. } => finder
+                    .on_it_local_variable_read_node(&n.as_it_local_variable_read_node().unwrap()),
+                n @ Node::LocalVariableReadNode { .. } => {
+                    finder.on_local_variable_read_node(&n.as_local_variable_read_node().unwrap())
+                }
+                n => finder.on_call_target_node(&n.as_call_target_node().unwrap()),
+            }
+        }
         if !finder.errors.is_empty() {
             let index = file.source.line_index();
             for at in finder.errors {
@@ -221,8 +268,8 @@ impl Finder<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Finder<'_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+impl Finder<'_> {
+    fn on_call_node(&mut self, node: &ruby_prism::CallNode<'_>) {
         // `match_with_lvasgn` (Parser's `match_op` with a static regexp
         // receiver, Prism `MatchWriteNode` or not) is not a send.
         let match_op = node.name().as_slice() == b"=~"
@@ -239,83 +286,72 @@ impl<'pr> Visit<'pr> for Finder<'_> {
                 node.message_loc(),
             );
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
+    fn on_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'_>) {
         self.on_send(
             node.read_name().as_slice(),
             node.location().start() as usize,
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
+    fn on_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
         self.on_send(
             node.read_name().as_slice(),
             node.location().start() as usize,
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
+    fn on_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'_>) {
         self.on_send(
             node.read_name().as_slice(),
             node.location().start() as usize,
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
+    fn on_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'_>) {
         let sel = (
             node.opening_loc().start() as usize,
             node.closing_loc().end() as usize,
         );
         self.on_send_range(b"[]", sel);
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
+    fn on_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'_>) {
         let sel = (
             node.opening_loc().start() as usize,
             node.closing_loc().end() as usize,
         );
         self.on_send_range(b"[]", sel);
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
+    fn on_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'_>) {
         let sel = (
             node.opening_loc().start() as usize,
             node.closing_loc().end() as usize,
         );
         self.on_send_range(b"[]", sel);
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
+    fn on_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'_>) {
         let sel = (
             node.opening_loc().start() as usize,
             node.closing_loc().end() as usize,
         );
         self.on_send_range(b"[]=", sel);
-        ruby_prism::visit_index_target_node(self, node);
     }
 
-    fn visit_it_local_variable_read_node(
-        &mut self,
-        node: &ruby_prism::ItLocalVariableReadNode<'pr>,
-    ) {
+    fn on_it_local_variable_read_node(&mut self, node: &ruby_prism::ItLocalVariableReadNode<'_>) {
         if self.cfg.it_send {
             let loc = node.location();
             self.on_send(b"it", loc.start() as usize, Some(loc));
         }
     }
 
-    fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+    fn on_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'_>) {
         // Prism reads `_1` only as a numbered parameter (a local of that
         // name is a syntax error at its version).
         let name = node.name();
@@ -330,13 +366,12 @@ impl<'pr> Visit<'pr> for Finder<'_> {
         }
     }
 
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+    fn on_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'_>) {
         self.on_send(
             node.name().as_slice(),
             node.location().start() as usize,
             Some(node.message_loc()),
         );
-        ruby_prism::visit_call_target_node(self, node);
     }
 }
 

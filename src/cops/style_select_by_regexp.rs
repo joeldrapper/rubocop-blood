@@ -22,8 +22,9 @@
 //! receiver makes the argument the "regexp" (`y =~ _1` corrects to
 //! `grep(_1)`).
 
+use super::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 use super::util::{BlockKind, block_kind, literal_block};
 
@@ -70,18 +71,24 @@ impl super::NativeCop for SelectByRegexp {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(self, file.source, &file.parse.node())
+        check(self, file.source, file.nodes())
     }
 }
 
-fn check(cfg: &Configured, source: &crate::source::SourceFile, root: &Node<'_>) -> Vec<Offense> {
+fn check(
+    cfg: &Configured,
+    source: &crate::source::SourceFile,
+    nodes: &NodeIndex<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         source,
         src: &source.raw,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -90,13 +97,6 @@ struct Checker<'a> {
     source: &'a crate::source::SourceFile,
     src: &'a [u8],
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];
@@ -456,7 +456,7 @@ mod tests {
             itblock: ruby >= 3.4,
             safe: false,
         };
-        check(&cfg, &file, &result.node())
+        check(&cfg, &file, &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 let fix = o

@@ -18,9 +18,10 @@
 //! top-down: from each matching call to the hashes that are Parser children
 //! of it ([`hash_children`]).
 
+use super::nodes::Kind;
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, NodeList, StringNode, Visit};
+use ruby_prism::{CallNode, Node, NodeList, StringNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/StringHashKeys";
@@ -70,7 +71,15 @@ impl super::ConfiguredCop for Configured {
             exempt: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::HashNode, Kind::KeywordHashNode]) {
+            let node = nodes.node(id);
+            match node {
+                Node::CallNode { .. } => c.on_call(&node.as_call_node().unwrap()),
+                Node::HashNode { .. } => c.on_hash(node, node.as_hash_node().unwrap().elements()),
+                _ => c.on_hash(node, node.as_keyword_hash_node().unwrap().elements()),
+            }
+        }
         for o in &mut c.offenses {
             o.correction_safe = self.safe;
         }
@@ -498,23 +507,6 @@ impl Checker<'_, '_> {
                 .unwrap_or_else(|| String::from_utf8_lossy(value).into_owned().into_bytes());
         }
         value.to_vec()
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_hash_node(&mut self, node: &ruby_prism::HashNode<'pr>) {
-        self.on_hash(&node.as_node(), node.elements());
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &ruby_prism::KeywordHashNode<'pr>) {
-        self.on_hash(&node.as_node(), node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
     }
 }
 

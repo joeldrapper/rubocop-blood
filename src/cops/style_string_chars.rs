@@ -21,11 +21,12 @@
 //!
 //! No options. Autocorrect only replaces, so it is an `edits` correction.
 
+use super::nodes::NodeIndex;
 use super::util::send_range;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/StringChars";
 
@@ -62,17 +63,19 @@ impl super::NativeCop for StringChars {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         src: &source.raw,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.check_call(&node);
+    }
     v.offenses
 }
 
@@ -134,13 +137,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,7 +145,7 @@ mod tests {
         let parse = ruby_prism::parse(src.as_bytes());
         assert!(parse.errors().next().is_none(), "syntax error in {src:?}");
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&source, &parse.node())
+        check(&source, &NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()
@@ -180,7 +176,7 @@ mod tests {
         let src = b"# encoding: binary\ns.split( # \xFF\n'')\n";
         let parse = ruby_prism::parse(src);
         let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
-        let offenses = check(&source, &parse.node());
+        let offenses = check(&source, &NodeIndex::build(&parse.node()));
         assert_eq!(offenses.len(), 1);
         assert_eq!(
             &offenses[0].message_bytes()[..],

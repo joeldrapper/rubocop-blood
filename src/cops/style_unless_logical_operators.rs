@@ -27,9 +27,10 @@
 //! `x unless (a && b)` are accepted), while the spelling checks still see
 //! the descendants (`x unless (a && b and c)` is an offense).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{AndNode, InNode, Node, OrNode, UnlessNode, Visit};
+use ruby_prism::{AndNode, OrNode, UnlessNode, Visit};
 
 pub const COP_NAME: &str = "Style/UnlessLogicalOperators";
 
@@ -92,16 +93,26 @@ impl super::NativeCop for UnlessLogicalOperators {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.style)
+        check(file.nodes(), self.style)
     }
 }
 
-fn check(root: &Node<'_>, style: Style) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         style,
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::UnlessNode) {
+        // A guard (`in x unless y`, the `InNode`'s pattern) is Parser's
+        // `unless_guard`, not an `if` node.
+        if nodes
+            .parent(id)
+            .is_some_and(|p| nodes.kind(p) == Kind::InNode)
+        {
+            continue;
+        }
+        v.check(&node.as_unless_node().unwrap());
+    }
     v.offenses
 }
 
@@ -178,26 +189,6 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        // A guard is Parser's `unless_guard`, not an `if` node.
-        let pattern = node.pattern();
-        if let Some(guard) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &guard);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,7 +196,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offenses = check(&result.node(), style);
+        let mut offenses = check(&NodeIndex::build(&result.node()), style);
         offenses.sort_by_key(|o| o.begin);
         offenses
             .into_iter()

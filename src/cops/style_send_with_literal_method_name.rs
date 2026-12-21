@@ -24,10 +24,11 @@
 //! name; otherwise the selector does, and the range from the first
 //! argument to the second is removed.
 
+use super::nodes::NodeIndex;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/SendWithLiteralMethodName";
 
@@ -107,17 +108,19 @@ impl super::NativeCop for SendWithLiteralMethodName {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.allow_send, file.source.raw.len())
+        check(file.nodes(), self.allow_send, file.source.raw.len())
     }
 }
 
-fn check(root: &Node<'_>, allow_send: bool, len: usize) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>, allow_send: bool, len: usize) -> Vec<Offense> {
     let mut v = Checker {
         allow_send,
         len,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -221,20 +224,13 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn run(src: &str, allow_send: bool) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node(), allow_send, src.len())
+        check(&NodeIndex::build(&parse.node()), allow_send, src.len())
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()

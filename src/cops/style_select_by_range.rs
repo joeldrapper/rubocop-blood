@@ -25,7 +25,7 @@
 //!   holds them (a binary file's bytes unchanged).
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 use super::util::{BlockKind, block_kind, literal_block, parser_args};
 
@@ -81,7 +81,9 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -90,13 +92,6 @@ struct Checker<'a, 'f> {
     cfg: &'a Configured,
     file: &'a super::FileContext<'f>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];

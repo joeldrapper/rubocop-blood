@@ -27,11 +27,12 @@
 //! inserts `"\nmodule_function\n"` after the name, removes each `defs`
 //! receiver through its dot and each `sclass`'s `class << expr` and `end`.
 
+use super::nodes::Kind;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/StaticClass";
 
@@ -77,7 +78,9 @@ impl super::ConfiguredCop for Cfg {
             len: file.source.raw.len(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::ClassNode) {
+            w.check(&node.as_class_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -85,13 +88,6 @@ impl super::ConfiguredCop for Cfg {
 struct Walker {
     len: usize,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_class_node(self, node);
-    }
 }
 
 impl Walker {

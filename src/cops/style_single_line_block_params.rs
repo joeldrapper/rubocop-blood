@@ -90,7 +90,9 @@ impl super::ConfiguredCop for Configured {
             methods: &self.methods,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_block(&node);
+        }
         v.offenses
     }
 }
@@ -225,13 +227,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_block(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 /// Byte ranges of Parser's `lvar` nodes under a node.
 struct LvarCollector {
     ranges: Vec<(usize, usize)>,
@@ -276,7 +271,9 @@ mod tests {
             methods: &methods,
             offenses: vec![],
         };
-        v.visit(&result.node());
+        for (_, node) in crate::cops::nodes::NodeIndex::build(&result.node()).calls() {
+            v.on_block(&node);
+        }
         v.offenses
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
