@@ -29,10 +29,10 @@
 
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    BlockLocalVariableNode, CallNode, DefNode, ForwardingSuperNode, InNode, LambdaNode,
-    LocalVariableAndWriteNode, LocalVariableOperatorWriteNode, LocalVariableOrWriteNode,
-    LocalVariableTargetNode, LocalVariableWriteNode, MatchPredicateNode, MatchRequiredNode,
-    MatchWriteNode, Node, ParametersNode, PinnedExpressionNode, SuperNode, Visit,
+    BlockLocalVariableNode, DefNode, InNode, LocalVariableAndWriteNode,
+    LocalVariableOperatorWriteNode, LocalVariableOrWriteNode, LocalVariableTargetNode,
+    LocalVariableWriteNode, MatchPredicateNode, MatchRequiredNode, MatchWriteNode, Node,
+    ParametersNode, PinnedExpressionNode, SuperNode, Visit,
 };
 
 pub const COP_NAME: &str = "Style/SuperArguments";
@@ -72,18 +72,62 @@ impl super::NativeCop for SuperArguments {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check_nodes(&file.source.raw, file.nodes())
     }
 }
 
+#[cfg(test)]
 pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+    check_nodes(src, &super::nodes::NodeIndex::build(root))
+}
+
+fn check_nodes<'pr>(src: &[u8], nodes: &super::nodes::NodeIndex<'pr>) -> Vec<Offense> {
+    use super::nodes::Kind;
     let mut v = Checker {
         src,
         frames: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::SuperNode) {
+        // The old walk's frames: the `def`, lambda and literal-block
+        // ancestors (a block of a call, `super` or zsuper), outermost first.
+        v.frames.clear();
+        for a in nodes.ancestors(id) {
+            match nodes.kind(a) {
+                Kind::DefNode => v
+                    .frames
+                    .push(Frame::Def(nodes.node(a).as_def_node().unwrap().as_node())),
+                Kind::LambdaNode => v.frames.push(Frame::Lambda),
+                Kind::BlockNode => {
+                    let p = nodes.parent(a).expect("a block's call");
+                    if matches!(
+                        nodes.kind(p),
+                        Kind::CallNode | Kind::SuperNode | Kind::ForwardingSuperNode
+                    ) {
+                        v.frames.push(Frame::Block {
+                            call: owned(nodes.node(p)),
+                            sole: sole_statement(nodes.node(a)),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        v.frames.reverse();
+        v.on_super(&node.as_super_node().expect("a SuperNode"));
+    }
     v.offenses
+}
+
+/// An owned copy of a call, `super` or zsuper node.
+fn owned<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    if let Some(c) = n.as_call_node() {
+        c.as_node()
+    } else if let Some(s) = n.as_super_node() {
+        s.as_node()
+    } else {
+        n.as_forwarding_super_node().unwrap().as_node()
+    }
 }
 
 /// A Parser `def`/`block` ancestor that `find_def_node` stops at.
@@ -620,71 +664,6 @@ fn sole_statement(block: &Node<'_>) -> Option<(usize, usize)> {
     let only = list.iter().next()?;
     let l = only.location();
     Some((l.start() as usize, l.end() as usize))
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.frames.push(Frame::Def(node.as_node()));
-        ruby_prism::visit_def_node(self, node);
-        self.frames.pop();
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.frames.push(Frame::Lambda);
-        ruby_prism::visit_lambda_node(self, node);
-        self.frames.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let Some(block) = node.block().filter(|b| b.as_block_node().is_some()) else {
-            ruby_prism::visit_call_node(self, node);
-            return;
-        };
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        self.frames.push(Frame::Block {
-            call: node.as_node(),
-            sole: sole_statement(&block),
-        });
-        self.visit(&block);
-        self.frames.pop();
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        self.on_super(node);
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        if let Some(block) = node.block() {
-            let literal = block.as_block_node().is_some();
-            if literal {
-                self.frames.push(Frame::Block {
-                    call: node.as_node(),
-                    sole: sole_statement(&block),
-                });
-            }
-            self.visit(&block);
-            if literal {
-                self.frames.pop();
-            }
-        }
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        let Some(block) = node.block() else {
-            return;
-        };
-        self.frames.push(Frame::Block {
-            call: node.as_node(),
-            sole: sole_statement(&block.as_node()),
-        });
-        self.visit_block_node(&block);
-        self.frames.pop();
-    }
 }
 
 #[cfg(test)]

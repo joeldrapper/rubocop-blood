@@ -30,7 +30,7 @@
 use super::util::signed_numeric;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/YodaExpression";
 pub const COP: super::Cop = super::Cop {
@@ -107,7 +107,38 @@ impl super::ConfiguredCop for Configured {
             offended_depth: 0,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        // The old walk counted the offended sends a node was inside of,
+        // leaving a send's literal block out (in Parser it wraps the send):
+        // each offended send's subtree, less its `BlockNode`'s.
+        let nodes = file.nodes();
+        let mut offended: Vec<(super::nodes::Id, std::ops::Range<super::nodes::Id>)> = vec![];
+        for (id, call) in nodes.calls() {
+            offended.retain(|(end, _)| id < *end);
+            v.offended_depth = offended
+                .iter()
+                .filter(|(_, block)| !block.contains(&id))
+                .count();
+            if v.on_send(&call) {
+                let block = match call.block() {
+                    Some(b) if b.as_block_node().is_some() => {
+                        let start = b.location().start();
+                        // The block is the call's last child.
+                        let bid = nodes
+                            .subtree(id)
+                            .rev()
+                            .find(|&d| {
+                                nodes.parent(d) == Some(id)
+                                    && nodes.kind(d) == super::nodes::Kind::BlockNode
+                                    && nodes.node(d).location().start() == start
+                            })
+                            .expect("the call's block");
+                        nodes.subtree(bid)
+                    }
+                    _ => 0..0,
+                };
+                offended.push((nodes.subtree(id).end, block));
+            }
+        }
         for o in &mut v.offenses {
             o.correction_safe = self.safe;
         }
@@ -244,37 +275,6 @@ impl Checker<'_> {
         }
         self.offenses.push(offense);
         true
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let offended = self.on_send(node);
-        if offended {
-            self.offended_depth += 1;
-        }
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        match node.block() {
-            Some(b) if b.as_block_argument_node().is_some() => self.visit(&b),
-            Some(b) => {
-                // A literal block wraps its send in Parser: its body is not
-                // inside the send.
-                if offended {
-                    self.offended_depth -= 1;
-                }
-                self.visit(&b);
-                return;
-            }
-            None => {}
-        }
-        if offended {
-            self.offended_depth -= 1;
-        }
     }
 }
 
