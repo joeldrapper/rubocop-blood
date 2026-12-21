@@ -1750,7 +1750,9 @@ fn pass(
     let mut syntax_why: Option<String> = None;
     if only_syntax_bridged || rejected_core_team {
         match prism_syntax(plan, path, src) {
-            SyntaxVerdict::Clean if prism_ok => bridged.clear(),
+            // Not when the Parser gem reads the file differently
+            // (`parser_reads_differently`): its verdict may differ too.
+            SyntaxVerdict::Clean if prism_ok && !parser_differs => bridged.clear(),
             SyntaxVerdict::Unknown(why) => syntax_why = Some(why),
             SyntaxVerdict::Invalid(errors) => {
                 bridged.clear();
