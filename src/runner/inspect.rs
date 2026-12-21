@@ -1619,7 +1619,12 @@ fn pass(
     let ac = plan.autocorrect;
     let pstr = path_str(path);
     let decodable = src.encoding_error().is_none();
-    let parse = super::profile::time("(Prism parse)", || ruby_prism::parse(&src.raw));
+    // `partial_script`, as upstream's parsers: a template's top-level
+    // `yield` (`.builder`, `.rabl`) or `break` is no error.
+    let opts = ruby_prism::Options::default().partial_script(true).build();
+    let parse = super::profile::time("(Prism parse)", || {
+        ruby_prism::parse_with_options(&src.raw, &opts)
+    });
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
     // A plugin may turn a file that isn't Ruby into Ruby first (rubocop-md
