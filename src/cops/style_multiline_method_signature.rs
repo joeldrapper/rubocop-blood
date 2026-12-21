@@ -17,11 +17,12 @@
 //! between the keyword and `(` with a space and its stripped self; remove
 //! the parameters; insert the joined parameters after `(`.
 
+use super::nodes::Kind;
 use crate::config::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Style/MultilineMethodSignature";
 
@@ -81,7 +82,9 @@ impl super::ConfiguredCop for Configured {
             max_line_length: self.max_line_length,
             offenses: Vec::new(),
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            v.check(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -259,12 +262,5 @@ impl Visitor<'_> {
             end + 1
         };
         (start, next.min(raw.len()))
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }

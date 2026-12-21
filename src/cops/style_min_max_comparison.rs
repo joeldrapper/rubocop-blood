@@ -33,9 +33,10 @@
 //! `remove`, so the correction is `edits`. Replacement and message text are
 //! the operands' buffer source (CRLF as LF, re-encoded to UTF-8).
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, offense, parser_args};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ElseNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{ElseNode, IfNode, Node, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/MinMaxComparison";
 
@@ -90,7 +91,17 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_if_node() {
+                let shape = c.if_shape(&node);
+                c.on_if(shape);
+            } else if let Some(node) = node.as_unless_node() {
+                let shape = c.unless_shape(&node);
+                c.on_if(shape);
+            }
+        }
         c.offenses
     }
 }
@@ -351,19 +362,5 @@ fn preferred_method(
         Some(if greater { "min" } else { "max" })
     } else {
         None
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        let shape = self.if_shape(node);
-        self.on_if(shape);
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        let shape = self.unless_shape(node);
-        self.on_if(shape);
-        ruby_prism::visit_unless_node(self, node);
     }
 }

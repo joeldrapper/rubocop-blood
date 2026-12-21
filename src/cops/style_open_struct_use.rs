@@ -20,12 +20,9 @@
 //! Scopes are still Parser `const`s: `OpenStruct::Foo` and
 //! `class OpenStruct::Foo` flag the inner `OpenStruct`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    ClassNode, ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, ConstantReadNode, Location, ModuleNode, Node,
-    Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/OpenStructUse";
 
@@ -59,16 +56,42 @@ impl super::NativeCop for OpenStructUse {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         offenses: vec![],
         skip: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::ConstantReadNode,
+        Kind::ConstantPathNode,
+        Kind::ClassNode,
+        Kind::ModuleNode,
+        Kind::ConstantPathWriteNode,
+        Kind::ConstantPathOperatorWriteNode,
+        Kind::ConstantPathOrWriteNode,
+        Kind::ConstantPathAndWriteNode,
+    ]) {
+        let node = nodes.node(id);
+        if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+            v.on_const(node);
+        } else if let Some(n) = node.as_class_node() {
+            v.skip_node(&n.constant_path());
+        } else if let Some(n) = node.as_module_node() {
+            v.skip_node(&n.constant_path());
+        } else if let Some(n) = node.as_constant_path_write_node() {
+            v.skip_node(&n.target().as_node());
+        } else if let Some(n) = node.as_constant_path_operator_write_node() {
+            v.skip_node(&n.target().as_node());
+        } else if let Some(n) = node.as_constant_path_or_write_node() {
+            v.skip_node(&n.target().as_node());
+        } else if let Some(n) = node.as_constant_path_and_write_node() {
+            v.skip_node(&n.target().as_node());
+        }
+    }
     v.offenses
 }
 
@@ -116,51 +139,6 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
-        self.on_const(&node.as_node());
-        ruby_prism::visit_constant_read_node(self, node);
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
-        self.on_const(&node.as_node());
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.skip_node(&node.constant_path());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.skip_node(&node.constant_path());
-        ruby_prism::visit_module_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.skip_node(&node.target().as_node());
-        ruby_prism::visit_constant_path_write_node(self, node);
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.skip_node(&node.target().as_node());
-        ruby_prism::visit_constant_path_operator_write_node(self, node);
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.skip_node(&node.target().as_node());
-        ruby_prism::visit_constant_path_or_write_node(self, node);
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.skip_node(&node.target().as_node());
-        ruby_prism::visit_constant_path_and_write_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +146,7 @@ mod tests {
     fn found(src: &str) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut o: Vec<_> = check(&result.node())
+        let mut o: Vec<_> = check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (o.begin, src[o.begin..o.end].to_string()))
             .collect();

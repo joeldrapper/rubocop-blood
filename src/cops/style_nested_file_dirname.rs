@@ -42,9 +42,10 @@
 //! * The message and replacement quote `source` from Parser's
 //!   CRLF-normalized buffer.
 
+use super::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 use super::util::{column, is_global_const, line0, literal_block, parser_args, send_range};
@@ -91,7 +92,7 @@ impl super::ConfiguredCop for Configured {
             skip: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        v.walk(file.nodes());
         v.offenses
     }
 }
@@ -99,13 +100,14 @@ impl super::ConfiguredCop for Configured {
 /// Runs the cop over one parsed file (without cop-error reporting).
 #[cfg(test)]
 fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+    let nodes = NodeIndex::build(root);
     let mut v = Checker {
         source,
         file: None,
         skip: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    v.walk(&nodes);
     v.offenses
 }
 
@@ -142,19 +144,20 @@ fn first_argument<'pr>(call: &CallNode<'pr>) -> Option<Node<'pr>> {
         .next()
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // Record which direct Parser children have this send as parent.
-        if is_file_dirname_send(node) {
-            for arg in parser_args(node.arguments(), node.block()) {
-                let loc = arg.location();
-                self.skip.insert((loc.start() as usize, loc.end() as usize));
+impl Checker<'_, '_, '_> {
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for (_, node) in nodes.calls() {
+            // Record which direct Parser children have this send as parent.
+            if is_file_dirname_send(&node) {
+                for arg in parser_args(node.arguments(), node.block()) {
+                    let loc = arg.location();
+                    self.skip.insert((loc.start() as usize, loc.end() as usize));
+                }
+            }
+            if node.name().as_slice() == b"dirname" && !node.is_safe_navigation() {
+                self.on_send(&node);
             }
         }
-        if node.name().as_slice() == b"dirname" && !node.is_safe_navigation() {
-            self.on_send(node);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

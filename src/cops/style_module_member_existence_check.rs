@@ -39,7 +39,7 @@
 use super::util::{literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ModuleMemberExistenceCheck";
 
@@ -78,7 +78,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check_parent(&node);
+        }
         w.offenses
     }
 }
@@ -252,12 +254,5 @@ impl Walker<'_, '_> {
             }
             _ => format!("{method}({member})"),
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_parent(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
