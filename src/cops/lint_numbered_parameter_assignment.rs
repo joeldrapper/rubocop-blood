@@ -23,10 +23,11 @@
 //! whole (upstream reports them at 2.7, only `Lint/Syntax` at 3.0+).
 //! Natively the "reserved" message is seen only for names like `_01`.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/NumberedParameterAssignment";
 
@@ -59,11 +60,37 @@ impl super::NativeCop for NumberedParameterAssignment {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            offenses: vec![],
-            stack: vec![],
-        };
-        w.visit(&file.parse.node());
+        let mut w = Walker { offenses: vec![] };
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::LocalVariableWriteNode,
+            Kind::LocalVariableOperatorWriteNode,
+            Kind::LocalVariableOrWriteNode,
+            Kind::LocalVariableAndWriteNode,
+            Kind::LocalVariableTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_local_variable_write_node() {
+                w.lvasgn(n.name().as_slice(), n.location());
+            } else if let Some(n) = node.as_local_variable_operator_write_node() {
+                w.lvasgn(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_or_write_node() {
+                w.lvasgn(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_and_write_node() {
+                w.lvasgn(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_target_node() {
+                // Only a `_<digits>` name can be flagged: skip the stack.
+                if message(n.name().as_slice()).is_none() {
+                    continue;
+                }
+                let mut stack = old_stack(nodes, id);
+                let parent = stack.next();
+                let grand = stack.next();
+                if lvasgn_target(parent, grand) {
+                    w.lvasgn(n.name().as_slice(), n.location());
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -98,12 +125,25 @@ fn lvasgn_target(parent: Option<&Node<'_>>, grand: Option<&Node<'_>>) -> bool {
     }
 }
 
-struct Walker<'pr> {
-    offenses: Vec<Offense>,
-    stack: Vec<Node<'pr>>,
+/// The old walk's stack above `id`, innermost first: each ancestor the
+/// branch enter hook pushed (those ruby-prism's visitor enters), and each
+/// `RescueNode` (which it reaches through typed fields, pushed by its own
+/// `visit_rescue_node`; one it entered would have been pushed twice).
+fn old_stack<'a, 'pr>(
+    nodes: &'a NodeIndex<'pr>,
+    id: Id,
+) -> impl Iterator<Item = &'a Node<'pr>> + 'a {
+    nodes.ancestors(id).flat_map(move |a| {
+        let times = usize::from(nodes.entered(a)) + usize::from(nodes.kind(a) == Kind::RescueNode);
+        std::iter::repeat_n(nodes.node(a), times)
+    })
 }
 
-impl<'pr> Walker<'pr> {
+struct Walker {
+    offenses: Vec<Offense>,
+}
+
+impl Walker {
     fn lvasgn(&mut self, name: &[u8], loc: Location<'_>) {
         let Some(msg) = message(name) else {
             return;
@@ -118,67 +158,5 @@ impl<'pr> Walker<'pr> {
         }
         self.offenses
             .push(offense(COP_NAME, Severity::Warning, msg, begin, end, None));
-    }
-
-    /// The Prism parent of a leaf node (`n == 1`), and further up.
-    fn ancestor(&self, n: usize) -> Option<&Node<'pr>> {
-        self.stack.len().checked_sub(n).map(|i| &self.stack[i])
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    /// Prism's visitor reaches a `rescue` clause (and its `subsequent`)
-    /// through `visit_rescue_node` directly, without the branch hooks, so
-    /// it is pushed here to be the parent of its `=> x` target.
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_rescue_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        self.lvasgn(node.name().as_slice(), node.location());
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        self.lvasgn(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_operator_write_node(self, node);
-    }
-
-    fn visit_local_variable_or_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
-    ) {
-        self.lvasgn(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_or_write_node(self, node);
-    }
-
-    fn visit_local_variable_and_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableAndWriteNode<'pr>,
-    ) {
-        self.lvasgn(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_local_variable_and_write_node(self, node);
-    }
-
-    fn visit_local_variable_target_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableTargetNode<'pr>,
-    ) {
-        if lvasgn_target(self.ancestor(1), self.ancestor(2)) {
-            self.lvasgn(node.name().as_slice(), node.location());
-        }
     }
 }

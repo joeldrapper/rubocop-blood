@@ -35,10 +35,11 @@
 //!   `a.[]=(i, v)`), whose receiver or argument the call is.
 //! * `source`: Parser's `Range#source` (`SourceFile::text`: CRLF as LF).
 
+use super::nodes::Kind;
 use super::util::{is_global_const, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/IncompatibleIoSelectWithFiberScheduler";
@@ -80,7 +81,28 @@ impl super::ConfiguredCop for Cfg {
             assigned: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // Only `select` can be flagged: without one there is nothing to do.
+        if !nodes.calls().any(|(_, c)| c.name().as_slice() == b"select") {
+            return vec![];
+        }
+        // The old walk in order: `visit_branch_node_enter` (the nodes
+        // ruby-prism's visitor enters) recorded assignment values, and
+        // `visit_call_node` (every call) setter operands, then `on_send`.
+        let mut kinds = ASSIGNMENTS.to_vec();
+        kinds.push(Kind::CallNode);
+        for id in nodes.ids_of_any(&kinds) {
+            let node = nodes.node(id);
+            if nodes.entered(id)
+                && let Some(value) = assignment_value(node)
+                && is_send_without_block(&value)
+            {
+                w.assigned.insert(loc(&value));
+            }
+            if let Some(call) = node.as_call_node() {
+                w.on_call(&call);
+            }
+        }
         w.offenses
     }
 }
@@ -96,6 +118,41 @@ fn loc(node: &Node<'_>) -> (usize, usize) {
     let l = node.location();
     (l.start() as usize, l.end() as usize)
 }
+
+/// The kinds [`assignment_value`] matches.
+const ASSIGNMENTS: &[Kind] = &[
+    Kind::LocalVariableWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::MultiWriteNode,
+];
 
 /// The value of a Prism node that Parser builds as an assignment
 /// (`AST::Node#assignment?`).
@@ -304,16 +361,9 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(value) = assignment_value(&node)
-            && is_send_without_block(&value)
-        {
-            self.assigned.insert(loc(&value));
-        }
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_, '_> {
+    /// The old `visit_call_node`.
+    fn on_call(&mut self, node: &CallNode<'_>) {
         // A setter (`a.b = v`, `a[i] = v`: Parser's `operator` location) is
         // `assignment?` too (`MethodDispatchNode#setter_method?`), for its
         // receiver and every argument.
@@ -329,6 +379,5 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             }
         }
         self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

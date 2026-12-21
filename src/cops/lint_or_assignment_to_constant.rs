@@ -15,10 +15,11 @@
 //!   def's parameters and singleton receiver as well as its body, as
 //!   Parser's ancestors do. Blocks (`define_method`) do not count.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ConstantOrWriteNode, ConstantPathOrWriteNode, DefNode, Location, Visit};
+use ruby_prism::Location;
 
 pub const COP_NAME: &str = "Lint/OrAssignmentToConstant";
 
@@ -58,7 +59,22 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             def_depth: 0,
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ConstantOrWriteNode, Kind::ConstantPathOrWriteNode]) {
+            w.def_depth = nodes
+                .ancestors(id)
+                .filter(|&a| nodes.kind(a) == Kind::DefNode)
+                .count();
+            let node = nodes.node(id);
+            let operator = match node.as_constant_or_write_node() {
+                Some(n) => n.operator_loc(),
+                None => node
+                    .as_constant_path_or_write_node()
+                    .expect("a ConstantPathOrWriteNode")
+                    .operator_loc(),
+            };
+            w.on_or_asgn(operator);
+        }
         w.offenses
     }
 }
@@ -88,23 +104,5 @@ impl Walker {
             end,
             edits,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.def_depth += 1;
-        ruby_prism::visit_def_node(self, node);
-        self.def_depth -= 1;
-    }
-
-    fn visit_constant_or_write_node(&mut self, node: &ConstantOrWriteNode<'pr>) {
-        self.on_or_asgn(node.operator_loc());
-        ruby_prism::visit_constant_or_write_node(self, node);
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.on_or_asgn(node.operator_loc());
-        ruby_prism::visit_constant_path_or_write_node(self, node);
     }
 }
