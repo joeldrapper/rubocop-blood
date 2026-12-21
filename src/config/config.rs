@@ -82,15 +82,44 @@ pub struct Config {
     badges: OnceLock<HashMap<String, Arc<CopConfig>>>,
     /// [`CopFilter`]s by cop, built on first use.
     filters: RwLock<HashMap<String, Arc<CopFilter>>>,
+    path_patterns: Mutex<Vec<Arc<PathPatterns>>>,
 }
 
-/// What [`Config::cop_filter`] caches for a cop.
-struct CopFilter {
+/// What [`Config::cop_filter`] caches for a cop: the path-independent
+/// parts of `Cop::Base#relevant_file?` and `Team#roundup_relevant_cops`.
+pub struct CopFilter {
     gems_ok: bool,
     ruby_ok: bool,
     rails_ok: bool,
+    /// The cop's Include/Exclude, when it has either: shared by the cops
+    /// that have the same ones.
+    paths: Option<Arc<PathPatterns>>,
+}
+
+/// A cop's Include and Exclude, interned per configuration so that a file
+/// is matched once against each distinct pair.
+pub struct PathPatterns {
+    /// Distinct for each distinct pair of one configuration.
+    pub id: usize,
     include: Option<Value>,
     exclude: Option<Value>,
+}
+
+impl CopFilter {
+    /// Whether the cop's class supports the target Ruby and Rails versions.
+    pub fn supports_targets(&self) -> bool {
+        self.ruby_ok && self.rails_ok
+    }
+
+    /// Whether the target satisfies the cop's `requires_gem` declarations.
+    pub fn gems_ok(&self) -> bool {
+        self.gems_ok
+    }
+
+    /// Its Include/Exclude, when it has either.
+    pub fn paths(&self) -> Option<&PathPatterns> {
+        self.paths.as_deref()
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -118,6 +147,7 @@ impl Config {
             cops: OnceLock::new(),
             badges: OnceLock::new(),
             filters: RwLock::new(HashMap::new()),
+            path_patterns: Mutex::new(vec![]),
         }
     }
 
@@ -622,25 +652,27 @@ impl Config {
     /// `Cop::Base#relevant_file?` for `cop` (Include/Exclude of its badge
     /// configuration, and its `requires_gem` declarations).
     pub fn cop_relevant_file(&self, cop: &str, path: &Path) -> bool {
-        let f = self.cop_filter(cop);
-        if !f.gems_ok {
-            return false;
-        }
-        let (include, exclude) = (f.include.as_ref(), f.exclude.as_ref());
-        if include.is_none() && exclude.is_none() {
-            return true;
-        }
-        let file = os_text(path.as_os_str());
+        self.filter_relevant_file(&self.cop_filter(cop), &os_text(path.as_os_str()))
+    }
+
+    /// [`Self::cop_relevant_file`] for a cop's [`Self::cop_filter`] and a
+    /// path as text ([`path_text`]), for callers asking it of many cops.
+    pub fn filter_relevant_file(&self, f: &CopFilter, file: &str) -> bool {
+        f.gems_ok && f.paths().is_none_or(|p| self.paths_select(p, file))
+    }
+
+    /// Whether a cop with these Include/Exclude patterns inspects `file`.
+    pub fn paths_select(&self, p: &PathPatterns, file: &str) -> bool {
         file == "(string)"
-            || (self.file_name_matches_any(&file, include, true)
-                && !self.file_name_matches_any(&file, exclude, false))
+            || (self.file_name_matches_any(file, p.include.as_ref(), true)
+                && !self.file_name_matches_any(file, p.exclude.as_ref(), false))
     }
 
     /// The path-independent parts of [`Self::cop_relevant_file`],
     /// [`Self::cop_supports_target_ruby`] and
     /// [`Self::cop_supports_target_rails`], computed once per cop: the
     /// runner asks them for every cop on every file.
-    fn cop_filter(&self, cop: &str) -> Arc<CopFilter> {
+    pub fn cop_filter(&self, cop: &str) -> Arc<CopFilter> {
         if let Some(f) = self
             .filters
             .read()
@@ -668,8 +700,10 @@ impl Config {
                 Some(min) => self.target_rails_version() >= min,
                 None => true,
             },
-            include: cfg.get("Include").filter(|v| v.truthy()).cloned(),
-            exclude: cfg.get("Exclude").filter(|v| v.truthy()).cloned(),
+            paths: self.path_patterns(
+                cfg.get("Include").filter(|v| v.truthy()).cloned(),
+                cfg.get("Exclude").filter(|v| v.truthy()).cloned(),
+            ),
         });
         self.filters
             .write()
@@ -677,6 +711,30 @@ impl Config {
             .entry(cop.to_string())
             .or_insert(f)
             .clone()
+    }
+
+    fn path_patterns(
+        &self,
+        include: Option<Value>,
+        exclude: Option<Value>,
+    ) -> Option<Arc<PathPatterns>> {
+        if include.is_none() && exclude.is_none() {
+            return None;
+        }
+        let mut all = self.path_patterns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = all
+            .iter()
+            .find(|p| p.include == include && p.exclude == exclude)
+        {
+            return Some(p.clone());
+        }
+        let p = Arc::new(PathPatterns {
+            id: all.len(),
+            include,
+            exclude,
+        });
+        all.push(p.clone());
+        Some(p)
     }
 
     fn file_name_matches_any(&self, file: &str, patterns: Option<&Value>, default: bool) -> bool {

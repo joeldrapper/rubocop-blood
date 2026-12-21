@@ -127,10 +127,11 @@ pub fn pending_cops_notice(opts: &Options, config: &Config, color: bool) -> Stri
         return String::new();
     }
     let names = config.registry_names();
+    let qualified = QualifiedCops::new(&names);
     let pending: Vec<String> = config
         .pending_cops()
         .into_iter()
-        .filter(|c| qualified_cop(&names, c))
+        .filter(|c| qualified.qualified(c))
         .collect();
     if pending.is_empty() {
         return String::new();
@@ -161,30 +162,54 @@ pub fn pending_cops_notice(opts: &Options, config: &Config, color: bool) -> Stri
     out
 }
 
-/// `Registry.qualified_cop?`: a registered name that qualifies to itself.
-fn qualified_cop(names: &[String], name: &str) -> bool {
-    let Some(i) = name.rfind('/') else {
-        return false;
-    };
-    if !names.iter().any(|n| n == name) {
-        return false;
-    }
-    // `qualify_badge(badge).first == badge`: the first department (in
-    // registry order) that has a cop of this base name is the cop's own.
-    let base = &name[i + 1..];
-    let mut depts: Vec<&str> = vec![];
-    for n in names {
-        if let Some(j) = n.rfind('/') {
-            let d = &n[..j];
-            if !depts.contains(&d) {
-                depts.push(d);
+/// `Registry.qualified_cop?` over the registry's names: a registered name
+/// that qualifies to itself. `qualify_badge(badge).first == badge`: the
+/// first department (in registry order) that has a cop of this base name
+/// is the cop's own.
+struct QualifiedCops<'a> {
+    names: std::collections::HashSet<&'a str>,
+    /// Each base name's first department, in registry order of departments.
+    first_dept: std::collections::HashMap<&'a str, &'a str>,
+}
+
+impl<'a> QualifiedCops<'a> {
+    fn new(names: &'a [String]) -> Self {
+        let mut depts: Vec<&str> = vec![];
+        for n in names {
+            if let Some(j) = n.rfind('/') {
+                let d = &n[..j];
+                if !depts.contains(&d) {
+                    depts.push(d);
+                }
             }
         }
+        let rank = |d: &str| depts.iter().position(|x| *x == d).unwrap_or(usize::MAX);
+        let mut first_dept: std::collections::HashMap<&str, &str> = Default::default();
+        for n in names {
+            if let Some(j) = n.rfind('/') {
+                let (d, base) = (&n[..j], &n[j + 1..]);
+                first_dept
+                    .entry(base)
+                    .and_modify(|f| {
+                        if rank(d) < rank(f) {
+                            *f = d;
+                        }
+                    })
+                    .or_insert(d);
+            }
+        }
+        QualifiedCops {
+            names: names.iter().map(String::as_str).collect(),
+            first_dept,
+        }
     }
-    let first = depts
-        .iter()
-        .find(|d| names.iter().any(|n| *n == format!("{d}/{base}")));
-    first.is_some_and(|d| *d == &name[..i])
+
+    fn qualified(&self, name: &str) -> bool {
+        let Some(i) = name.rfind('/') else {
+            return false;
+        };
+        self.names.contains(name) && self.first_dept.get(&name[i + 1..]) == Some(&&name[..i])
+    }
 }
 
 /// Ruby's `warn`: adds a newline unless the text ends with one.

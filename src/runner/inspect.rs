@@ -22,7 +22,9 @@
 //!    Prism parses cleanly at the target version skips the bridge; and when
 //!    every cop is a core one, a file Prism rejects at the target version
 //!    gets `Lint/Syntax`'s offenses from Prism's errors
-//!    (`cops::lint_syntax`) and skips the bridge too.
+//!    (`cops::lint_syntax`) and skips the bridge too. At targets 2.7 to
+//!    3.2, where upstream parses with the Parser gem, a file `old_syntax`
+//!    finds that gem accepts skips the bridge as well.
 //! 4. `Severity`/`AutoCorrect` overrides for Rust's offenses; annotation of
 //!    every message; directives mark disabled offenses. For a file a plugin
 //!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
@@ -35,7 +37,9 @@
 use super::annotate::{Annotator, apply_overrides};
 use super::correct::{self, CopCorrection};
 use super::processed::LineMap;
-use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP};
+use super::selection::{
+    ConfigPlan, FileDirectiveConfig, PlanCop, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP,
+};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
 use crate::cops::mixins::variable_force::JOINING_COPS;
@@ -43,7 +47,7 @@ use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
 use crate::offense::{Edit, Effect, Offense, Severity};
 use crate::source::SourceFile;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -789,9 +793,14 @@ enum SyntaxVerdict {
 /// files count, since a plugin may turn other files into Ruby first
 /// (rubocop-md does).
 fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdict {
-    let Some(version) = plan.prism_version else {
-        return SyntaxVerdict::Unknown("upstream parses with the Parser gem".into());
+    let old_target = match plan.prism_version {
+        Some(_) => None,
+        None => match old_syntax_target(plan) {
+            Ok(t) => Some(t),
+            Err(why) => return SyntaxVerdict::Unknown(why.into()),
+        },
     };
+    let version = plan.prism_version.unwrap_or(ruby_prism::Version::CRuby3_3);
     // Extensions are process-wide and load with each configuration, so a
     // plan made before discovery can't know them; read them now.
     if plan.config.extensions_loaded() && !core_ruby_file(path) {
@@ -807,6 +816,11 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     match crate::source::encodings::recognize_encoding(raw) {
         Ok(None) => {}
         Ok(Some(e)) if e == utf8 => {}
+        Ok(Some(_)) if old_target.is_some() => {
+            return SyntaxVerdict::Unknown(
+                "the Parser gem reads it in the encoding its magic comment names".into(),
+            );
+        }
         Ok(Some(e)) => return other_encoding_syntax(version, raw, e),
         Err(_) => {
             return SyntaxVerdict::Unknown("its magic comment names an unknown encoding".into());
@@ -829,6 +843,16 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     let result = super::profile::time("(Prism parse for Lint/Syntax)", || {
         ruby_prism::parse_with_options(buffer, &opts)
     });
+    if let Some(target) = old_target {
+        if result.errors().next().is_some() {
+            return SyntaxVerdict::Unknown("Prism rejects it at Ruby 3.3".into());
+        }
+        return match super::old_syntax::required(&result.node(), buffer) {
+            Ok(v) if v <= target => regexp_verdict(&result.node(), false),
+            Ok(_) => SyntaxVerdict::Unknown("it has syntax newer than the target Ruby".into()),
+            Err(why) => SyntaxVerdict::Unknown(why.into()),
+        };
+    }
     if result.errors().next().is_some() {
         let ruby_version = plan.config.target_ruby_version();
         return match crate::cops::lint_syntax::prism_offenses(buffer, version, ruby_version) {
@@ -846,6 +870,19 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
         };
     }
     regexp_verdict(&result.node(), false)
+}
+
+/// The target (see [`super::old_syntax`]) when upstream parses with the
+/// Parser gem at a target this runner decides syntax for natively.
+fn old_syntax_target(plan: &ConfigPlan) -> Result<u32, &'static str> {
+    if plan.config.parser_engine() != "parser_whitequark" {
+        return Err("upstream parses with an engine the runner doesn't check");
+    }
+    let target = super::old_syntax::target(plan.config.target_ruby_version());
+    if !(super::old_syntax::OLDEST..33).contains(&target) {
+        return Err("upstream parses with the Parser gem at a target the runner doesn't check");
+    }
+    Ok(target)
 }
 
 /// `Clean` unless [`RegexpCheck`] doubts a regexp or symbol in the tree.
@@ -870,12 +907,14 @@ fn syntax_offenses_of(
     plan: &ConfigPlan,
     path: &Path,
     cc: Option<&CommentConfig>,
-    order: &HashMap<&str, usize>,
+    order: &[usize],
     errors: Vec<crate::cops::lint_syntax::SyntaxOffense>,
 ) -> Vec<Offense> {
     let config = &plan.config;
     let opted_in = cc.is_some_and(|c| c.cop_opted_in(SYNTAX_COP));
-    let runs = order.contains_key(SYNTAX_COP)
+    let runs = plan
+        .cop(SYNTAX_COP)
+        .is_some_and(|c| order[c.ix] != usize::MAX)
         && config.cop_relevant_file(SYNTAX_COP, path)
         && (opted_in
             || (config.cop_supports_target_ruby(SYNTAX_COP)
@@ -1289,6 +1328,29 @@ impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
         self.check(node.content_loc().as_slice(), node.is_extended(), other);
     }
 
+    /// A regexp whose interpolations are all string literals is compiled
+    /// by upstream's parsers too (`/#{"("}/` is a syntax error), which
+    /// `check` can't do for it.
+    fn visit_interpolated_regular_expression_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
+    ) {
+        if self.doubt.is_none() && super::old_syntax::only_literals(node.parts().iter()) {
+            self.doubt = Some("a regexp interpolating only literals");
+        }
+        ruby_prism::visit_interpolated_regular_expression_node(self, node);
+    }
+
+    fn visit_interpolated_match_last_line_node(
+        &mut self,
+        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
+    ) {
+        if self.doubt.is_none() && super::old_syntax::only_literals(node.parts().iter()) {
+            self.doubt = Some("a regexp interpolating only literals");
+        }
+        ruby_prism::visit_interpolated_match_last_line_node(self, node);
+    }
+
     /// Not a regexp, but a doubt of the same kind: a symbol whose value is
     /// not valid UTF-8 that Prism accepts (an element of `%I[\xe9]`) makes
     /// the AST builder's `String#to_sym` raise `EncodingError`, which
@@ -1315,48 +1377,60 @@ fn run_native(
     plan: &ConfigPlan,
     fctx: &FileContext<'_>,
     cc: Option<&CommentConfig>,
-    names: &[&str],
+    cops: &[&PlanCop],
     correcting: bool,
-    order: &HashMap<&str, usize>,
+    order: &[usize],
     offenses: &mut Vec<Offense>,
     corrections: &mut Vec<CopCorrection>,
     rep: &mut FileReport,
 ) {
     let config = &plan.config;
-    let path = fctx.path;
     let len = fctx.source.raw.len();
     // The shared walk, timed on its own rather than charged to the first
     // cop that reads it.
     super::profile::time("(node index)", || {
         fctx.nodes();
     });
-    let runs = |name: &str| {
-        let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
-        config.cop_relevant_file(name, path)
-            && (opted_in
-                || (config.cop_supports_target_ruby(name)
-                    && config.cop_supports_target_rails(name)))
+    let file = crate::rstring::os_text(fctx.path.as_os_str());
+    let opt_in = cc.map(CommentConfig::opt_in_cops).filter(|o| !o.is_empty());
+    // Cops share Include/Exclude patterns: each distinct pair is matched
+    // against the file once.
+    let matched: std::cell::RefCell<Vec<(usize, bool)>> = Default::default();
+    let runs = |cop: &PlanCop| {
+        let f = cop.filter(config);
+        let selects = |p: &crate::config::PathPatterns| {
+            if let Some(&(_, m)) = matched.borrow().iter().find(|(id, _)| *id == p.id) {
+                return m;
+            }
+            let m = config.paths_select(p, &file);
+            matched.borrow_mut().push((p.id, m));
+            m
+        };
+        f.gems_ok()
+            && f.paths().is_none_or(selects)
+            && (f.supports_targets() || opt_in.is_some_and(|o| o.contains(&cop.name)))
     };
     // The cops sharing this group's `VariableForce` (upstream's one force
     // per `Commissioner`), in team order.
-    *fctx.force_cops.borrow_mut() = names
+    *fctx.force_cops.borrow_mut() = cops
         .iter()
-        .filter_map(|n| JOINING_COPS.iter().find(|j| **j == *n).copied())
-        .filter(|n| runs(n) && plan.native(n).is_some())
+        .filter(|c| c.joining && c.native.is_some() && runs(c))
+        .map(|c| JOINING_COPS.iter().copied().find(|j| *j == c.name).unwrap())
         .collect();
     // The errors each cop raised before its walk (whether in the force),
     // and those of its walk, in team order.
     let mut before_walk = vec![];
     let mut walks = vec![];
     let mut after_walk = vec![];
-    for &name in names {
-        if !super::profile::time("(cop selection)", || runs(name)) {
+    for &pc in cops {
+        if !super::profile::time("(cop selection)", || runs(pc)) {
             continue;
         }
-        let Some(cop) = plan.native(name) else {
+        let Some(cop) = &pc.native else {
             continue;
         };
-        let cop_config = super::profile::time("(cop config)", || plan.badge_config(name));
+        let name = pc.name.as_str();
+        let cop_config = super::profile::time("(cop config)", || plan.cop_badge_config(pc));
         let mut cop_corrector = Corrector::new(len);
         // Where each `ClobberingError` was raised (the visited node).
         let mut clobbers: Vec<(usize, usize)> = vec![];
@@ -1436,14 +1510,21 @@ fn run_native(
         after_walk.extend(fctx.end_errors.take().into_iter().map(Raised::Error));
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
-                order: order.get(name).copied().unwrap_or(usize::MAX),
+                order: order[pc.ix],
                 cop: name.to_string(),
                 corrector: cop_corrector,
                 incompatible: correct::incompatible_with(name),
             });
         }
     }
-    report_raised(ctx, rep, &path_str(path), before_walk, walks, after_walk);
+    report_raised(
+        ctx,
+        rep,
+        &path_str(fctx.path),
+        before_walk,
+        walks,
+        after_walk,
+    );
 }
 
 /// An error a native cop's investigation raised.
@@ -1561,7 +1642,12 @@ fn pass(
     let ac = plan.autocorrect;
     let pstr = path_str(path);
     let decodable = src.encoding_error().is_none();
-    let parse = super::profile::time("(Prism parse)", || ruby_prism::parse(&src.raw));
+    // `partial_script`, as upstream's parsers: a template's top-level
+    // `yield` (`.builder`, `.rabl`) or `break` is no error.
+    let opts = ruby_prism::Options::default().partial_script(true).build();
+    let parse = super::profile::time("(Prism parse)", || {
+        ruby_prism::parse_with_options(&src.raw, &opts)
+    });
     let prism_ok = decodable && parse.errors().next().is_none();
     // Native cops see Prism's tree: only when Parser's reads the same.
     // A plugin may turn a file that isn't Ruby into Ruby first (rubocop-md
@@ -1617,35 +1703,34 @@ fn pass(
 
     // The team, in order, split between native cops and the bridge, and
     // the native ones between correcting cops and the rest.
-    let team: Vec<&str> = plan
-        .enabled
-        .iter()
-        .chain(standby.iter())
-        .map(String::as_str)
-        .filter(|n| *n != REDUNDANT_DIRECTIVE_COP)
-        .collect();
-    let order: HashMap<&str, usize> = team.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-    let mut native_correcting: Vec<&str> = vec![];
-    let mut native_others: Vec<&str> = vec![];
+    let team = plan.team(&standby);
+    let order = plan.team_order(&team);
+    let mut native_correcting: Vec<&PlanCop> = vec![];
+    let mut native_others: Vec<&PlanCop> = vec![];
     let mut bridged: Vec<String> = vec![];
-    for &name in &team {
-        if let Some(why) = plan.expected_bridged.get(name)
-            && plan.config.cop_relevant_file(name, path)
+    for &cop in &team {
+        if let Some(why) = &cop.expected_bridged
+            && plan.config.cop_relevant_file(&cop.name, path)
         {
-            super::selection::expected_native_failed(name, why, &plan.config);
+            super::selection::expected_native_failed(&cop.name, why, &plan.config);
         }
-        if native_tree && plan.native(name).is_some_and(|c| !c.bridges_file(&src.raw)) {
+        if native_tree
+            && cop
+                .native
+                .as_ref()
+                .is_some_and(|c| !c.bridges_file(&src.raw))
+        {
             let correcting = ac.is_some_and(|m| {
-                correct::supports_autocorrect(name)
-                    && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
+                correct::supports_autocorrect(&cop.name)
+                    && correct::autocorrect_enabled(plan.cop_badge_config(cop), m, ctx.editor_mode)
             });
             if correcting {
-                native_correcting.push(name);
+                native_correcting.push(cop);
             } else {
-                native_others.push(name);
+                native_others.push(cop);
             }
         } else {
-            bridged.push(name.to_string());
+            bridged.push(cop.name.clone());
         }
     }
     // `Lint/Syntax` alone would send every file to the bridge, for an
@@ -1659,13 +1744,15 @@ fn pass(
         && decodable
         && !ctx.sel.bridge_only
         && ac.is_none_or(|m| !m.disable_uncorrectable)
-        && team.iter().all(|n| core_cop(n));
+        && team.iter().all(|c| core_cop(&c.name));
     let mut syntax_offenses: Option<Vec<Offense>> = None;
     // Why `Lint/Syntax` still goes to Ruby, for `RUBOCOP_NATIVE_STATS`.
     let mut syntax_why: Option<String> = None;
     if only_syntax_bridged || rejected_core_team {
         match prism_syntax(plan, path, src) {
-            SyntaxVerdict::Clean if prism_ok => bridged.clear(),
+            // Not when the Parser gem reads the file differently
+            // (`parser_reads_differently`): its verdict may differ too.
+            SyntaxVerdict::Clean if prism_ok && !parser_differs => bridged.clear(),
             SyntaxVerdict::Unknown(why) => syntax_why = Some(why),
             SyntaxVerdict::Invalid(errors) => {
                 bridged.clear();
@@ -1876,7 +1963,7 @@ fn pass(
         }
         for c in result.correctors {
             corrections.push(CopCorrection {
-                order: order.get(c.cop.as_str()).copied().unwrap_or(usize::MAX),
+                order: plan.cop(&c.cop).map_or(usize::MAX, |p| order[p.ix]),
                 incompatible: if c.incompatible.is_empty() {
                     correct::incompatible_with(&c.cop)
                 } else {

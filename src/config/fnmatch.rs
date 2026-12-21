@@ -196,6 +196,17 @@ fn helper(p: &[u8], mut pi: usize, s: &[u8], mut si: usize, flags: u32) -> (bool
 }
 
 fn fnmatch_bytes(p: &[u8], s: &[u8], flags: u32) -> bool {
+    // A match ends with the pattern's literal tail (after its last
+    // wildcard, bracket, escape or slash): most patterns (`**/*.rb`) fail
+    // on that alone, without the walk below.
+    let tail = p.len()
+        - p.iter()
+            .rev()
+            .take_while(|&&b| !matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'{' | b'}' | b'/'))
+            .count();
+    if !s.ends_with(&p[tail..]) {
+        return false;
+    }
     let period = flags & FNM_DOTMATCH == 0;
     let pathname = flags & FNM_PATHNAME != 0;
     if !pathname {
@@ -322,13 +333,54 @@ pub fn brace_expand(pattern: &str, flags: u32, f: &mut dyn FnMut(&str) -> bool) 
 
 /// `File.fnmatch?(pattern, path, flags)`.
 pub fn fnmatch(pattern: &str, path: &str, flags: u32) -> bool {
-    if flags & FNM_EXTGLOB != 0 {
-        brace_expand(pattern, flags, &mut |p| {
-            fnmatch_bytes(p.as_bytes(), path.as_bytes(), flags)
-        })
+    if flags & FNM_EXTGLOB != 0 && pattern.contains('{') {
+        expansions(pattern, flags)
+            .iter()
+            .any(|p| fnmatch_bytes(p.as_bytes(), path.as_bytes(), flags))
     } else {
         fnmatch_bytes(pattern.as_bytes(), path.as_bytes(), flags)
     }
+}
+
+/// Every expansion of a pattern's braces ([`brace_expand`]), in order,
+/// remembered per thread: discovery and the runner match the same few
+/// configuration patterns against every file.
+fn expansions(pattern: &str, flags: u32) -> std::rc::Rc<Vec<String>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    // By flags, then by pattern.
+    type Cache = Vec<(u32, HashMap<String, Rc<Vec<String>>>)>;
+    thread_local! {
+        static CACHE: RefCell<Cache> = const { RefCell::new(Vec::new()) };
+    }
+    let cached = CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(f, _)| *f == flags)
+            .and_then(|(_, m)| m.get(pattern).cloned())
+    });
+    if let Some(e) = cached {
+        return e;
+    }
+    let mut all = vec![];
+    brace_expand(pattern, flags, &mut |p| {
+        all.push(p.to_string());
+        false
+    });
+    let all = Rc::new(all);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = match c.iter().position(|(f, _)| *f == flags) {
+            Some(i) => i,
+            None => {
+                c.push((flags, HashMap::new()));
+                c.len() - 1
+            }
+        };
+        c[i].1.insert(pattern.to_string(), all.clone());
+    });
+    all
 }
 
 fn has_magic(seg: &str, flags: u32) -> bool {

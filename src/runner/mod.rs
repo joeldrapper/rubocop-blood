@@ -29,6 +29,7 @@ pub mod annotate;
 pub mod commands;
 pub mod correct;
 pub mod inspect;
+mod old_syntax;
 mod processed;
 mod profile;
 pub mod selection;
