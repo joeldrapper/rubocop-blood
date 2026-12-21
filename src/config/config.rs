@@ -84,13 +84,21 @@ pub struct Config {
     filters: RwLock<HashMap<String, Arc<CopFilter>>>,
 }
 
-/// What [`Config::cop_filter`] caches for a cop.
-struct CopFilter {
+/// What [`Config::cop_filter`] caches for a cop: the path-independent
+/// parts of `Cop::Base#relevant_file?` and `Team#roundup_relevant_cops`.
+pub struct CopFilter {
     gems_ok: bool,
     ruby_ok: bool,
     rails_ok: bool,
     include: Option<Value>,
     exclude: Option<Value>,
+}
+
+impl CopFilter {
+    /// Whether the cop's class supports the target Ruby and Rails versions.
+    pub fn supports_targets(&self) -> bool {
+        self.ruby_ok && self.rails_ok
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -622,7 +630,12 @@ impl Config {
     /// `Cop::Base#relevant_file?` for `cop` (Include/Exclude of its badge
     /// configuration, and its `requires_gem` declarations).
     pub fn cop_relevant_file(&self, cop: &str, path: &Path) -> bool {
-        let f = self.cop_filter(cop);
+        self.filter_relevant_file(&self.cop_filter(cop), &os_text(path.as_os_str()))
+    }
+
+    /// [`Self::cop_relevant_file`] for a cop's [`Self::cop_filter`] and a
+    /// path as text ([`path_text`]), for callers asking it of many cops.
+    pub fn filter_relevant_file(&self, f: &CopFilter, file: &str) -> bool {
         if !f.gems_ok {
             return false;
         }
@@ -630,17 +643,16 @@ impl Config {
         if include.is_none() && exclude.is_none() {
             return true;
         }
-        let file = os_text(path.as_os_str());
         file == "(string)"
-            || (self.file_name_matches_any(&file, include, true)
-                && !self.file_name_matches_any(&file, exclude, false))
+            || (self.file_name_matches_any(file, include, true)
+                && !self.file_name_matches_any(file, exclude, false))
     }
 
     /// The path-independent parts of [`Self::cop_relevant_file`],
     /// [`Self::cop_supports_target_ruby`] and
     /// [`Self::cop_supports_target_rails`], computed once per cop: the
     /// runner asks them for every cop on every file.
-    fn cop_filter(&self, cop: &str) -> Arc<CopFilter> {
+    pub fn cop_filter(&self, cop: &str) -> Arc<CopFilter> {
         if let Some(f) = self
             .filters
             .read()

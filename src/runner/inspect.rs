@@ -35,7 +35,9 @@
 use super::annotate::{Annotator, apply_overrides};
 use super::correct::{self, CopCorrection};
 use super::processed::LineMap;
-use super::selection::{ConfigPlan, FileDirectiveConfig, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP};
+use super::selection::{
+    ConfigPlan, FileDirectiveConfig, PlanCop, REDUNDANT_DIRECTIVE_COP, SYNTAX_COP,
+};
 use super::{Fatal, RunCtx};
 use crate::cops::FileContext;
 use crate::cops::mixins::variable_force::JOINING_COPS;
@@ -43,7 +45,7 @@ use crate::corrector::Corrector;
 use crate::directives::{self, Comment, CommentConfig, NEG_INF, POS_INF, RedundantOptions};
 use crate::offense::{Edit, Effect, Offense, Severity};
 use crate::source::SourceFile;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -870,12 +872,14 @@ fn syntax_offenses_of(
     plan: &ConfigPlan,
     path: &Path,
     cc: Option<&CommentConfig>,
-    order: &HashMap<&str, usize>,
+    order: &[usize],
     errors: Vec<crate::cops::lint_syntax::SyntaxOffense>,
 ) -> Vec<Offense> {
     let config = &plan.config;
     let opted_in = cc.is_some_and(|c| c.cop_opted_in(SYNTAX_COP));
-    let runs = order.contains_key(SYNTAX_COP)
+    let runs = plan
+        .cop(SYNTAX_COP)
+        .is_some_and(|c| order[c.ix] != usize::MAX)
         && config.cop_relevant_file(SYNTAX_COP, path)
         && (opted_in
             || (config.cop_supports_target_ruby(SYNTAX_COP)
@@ -1315,48 +1319,48 @@ fn run_native(
     plan: &ConfigPlan,
     fctx: &FileContext<'_>,
     cc: Option<&CommentConfig>,
-    names: &[&str],
+    cops: &[&PlanCop],
     correcting: bool,
-    order: &HashMap<&str, usize>,
+    order: &[usize],
     offenses: &mut Vec<Offense>,
     corrections: &mut Vec<CopCorrection>,
     rep: &mut FileReport,
 ) {
     let config = &plan.config;
-    let path = fctx.path;
     let len = fctx.source.raw.len();
     // The shared walk, timed on its own rather than charged to the first
     // cop that reads it.
     super::profile::time("(node index)", || {
         fctx.nodes();
     });
-    let runs = |name: &str| {
-        let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
-        config.cop_relevant_file(name, path)
-            && (opted_in
-                || (config.cop_supports_target_ruby(name)
-                    && config.cop_supports_target_rails(name)))
+    let file = crate::rstring::os_text(fctx.path.as_os_str());
+    let opt_in = cc.map(CommentConfig::opt_in_cops).filter(|o| !o.is_empty());
+    let runs = |cop: &PlanCop| {
+        let f = cop.filter(config);
+        config.filter_relevant_file(f, &file)
+            && (f.supports_targets() || opt_in.is_some_and(|o| o.contains(&cop.name)))
     };
     // The cops sharing this group's `VariableForce` (upstream's one force
     // per `Commissioner`), in team order.
-    *fctx.force_cops.borrow_mut() = names
+    *fctx.force_cops.borrow_mut() = cops
         .iter()
-        .filter_map(|n| JOINING_COPS.iter().find(|j| **j == *n).copied())
-        .filter(|n| runs(n) && plan.native(n).is_some())
+        .filter(|c| c.joining && c.native.is_some() && runs(c))
+        .map(|c| JOINING_COPS.iter().copied().find(|j| *j == c.name).unwrap())
         .collect();
     // The errors each cop raised before its walk (whether in the force),
     // and those of its walk, in team order.
     let mut before_walk = vec![];
     let mut walks = vec![];
     let mut after_walk = vec![];
-    for &name in names {
-        if !super::profile::time("(cop selection)", || runs(name)) {
+    for &pc in cops {
+        if !super::profile::time("(cop selection)", || runs(pc)) {
             continue;
         }
-        let Some(cop) = plan.native(name) else {
+        let Some(cop) = &pc.native else {
             continue;
         };
-        let cop_config = super::profile::time("(cop config)", || plan.badge_config(name));
+        let name = pc.name.as_str();
+        let cop_config = super::profile::time("(cop config)", || plan.cop_badge_config(pc));
         let mut cop_corrector = Corrector::new(len);
         // Where each `ClobberingError` was raised (the visited node).
         let mut clobbers: Vec<(usize, usize)> = vec![];
@@ -1436,14 +1440,21 @@ fn run_native(
         after_walk.extend(fctx.end_errors.take().into_iter().map(Raised::Error));
         if !cop_corrector.is_empty() {
             corrections.push(CopCorrection {
-                order: order.get(name).copied().unwrap_or(usize::MAX),
+                order: order[pc.ix],
                 cop: name.to_string(),
                 corrector: cop_corrector,
                 incompatible: correct::incompatible_with(name),
             });
         }
     }
-    report_raised(ctx, rep, &path_str(path), before_walk, walks, after_walk);
+    report_raised(
+        ctx,
+        rep,
+        &path_str(fctx.path),
+        before_walk,
+        walks,
+        after_walk,
+    );
 }
 
 /// An error a native cop's investigation raised.
@@ -1617,35 +1628,34 @@ fn pass(
 
     // The team, in order, split between native cops and the bridge, and
     // the native ones between correcting cops and the rest.
-    let team: Vec<&str> = plan
-        .enabled
-        .iter()
-        .chain(standby.iter())
-        .map(String::as_str)
-        .filter(|n| *n != REDUNDANT_DIRECTIVE_COP)
-        .collect();
-    let order: HashMap<&str, usize> = team.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-    let mut native_correcting: Vec<&str> = vec![];
-    let mut native_others: Vec<&str> = vec![];
+    let team = plan.team(&standby);
+    let order = plan.team_order(&team);
+    let mut native_correcting: Vec<&PlanCop> = vec![];
+    let mut native_others: Vec<&PlanCop> = vec![];
     let mut bridged: Vec<String> = vec![];
-    for &name in &team {
-        if let Some(why) = plan.expected_bridged.get(name)
-            && plan.config.cop_relevant_file(name, path)
+    for &cop in &team {
+        if let Some(why) = &cop.expected_bridged
+            && plan.config.cop_relevant_file(&cop.name, path)
         {
-            super::selection::expected_native_failed(name, why, &plan.config);
+            super::selection::expected_native_failed(&cop.name, why, &plan.config);
         }
-        if native_tree && plan.native(name).is_some_and(|c| !c.bridges_file(&src.raw)) {
+        if native_tree
+            && cop
+                .native
+                .as_ref()
+                .is_some_and(|c| !c.bridges_file(&src.raw))
+        {
             let correcting = ac.is_some_and(|m| {
-                correct::supports_autocorrect(name)
-                    && correct::autocorrect_enabled(&plan.badge_config(name), m, ctx.editor_mode)
+                correct::supports_autocorrect(&cop.name)
+                    && correct::autocorrect_enabled(plan.cop_badge_config(cop), m, ctx.editor_mode)
             });
             if correcting {
-                native_correcting.push(name);
+                native_correcting.push(cop);
             } else {
-                native_others.push(name);
+                native_others.push(cop);
             }
         } else {
-            bridged.push(name.to_string());
+            bridged.push(cop.name.clone());
         }
     }
     // `Lint/Syntax` alone would send every file to the bridge, for an
@@ -1659,7 +1669,7 @@ fn pass(
         && decodable
         && !ctx.sel.bridge_only
         && ac.is_none_or(|m| !m.disable_uncorrectable)
-        && team.iter().all(|n| core_cop(n));
+        && team.iter().all(|c| core_cop(&c.name));
     let mut syntax_offenses: Option<Vec<Offense>> = None;
     // Why `Lint/Syntax` still goes to Ruby, for `RUBOCOP_NATIVE_STATS`.
     let mut syntax_why: Option<String> = None;
@@ -1876,7 +1886,7 @@ fn pass(
         }
         for c in result.correctors {
             corrections.push(CopCorrection {
-                order: order.get(c.cop.as_str()).copied().unwrap_or(usize::MAX),
+                order: plan.cop(&c.cop).map_or(usize::MAX, |p| order[p.ix]),
                 incompatible: if c.incompatible.is_empty() {
                     correct::incompatible_with(&c.cop)
                 } else {
