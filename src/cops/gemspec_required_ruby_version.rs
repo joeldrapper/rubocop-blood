@@ -39,6 +39,7 @@
 //!   comes from [`super::util::ParserEq`]; `__FILE__` is a `str` holding the
 //!   path.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, offense, signed_numeric};
 use crate::config::value::ruby_float_to_s;
 use crate::config::{Config, CopConfig};
@@ -102,7 +103,15 @@ impl super::ConfiguredCop for Cfg {
             found: false,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::CallTargetNode]) {
+            let node = nodes.node(id);
+            if let Some(c) = node.as_call_node() {
+                w.on_call(&c);
+            } else if let Some(t) = node.as_call_target_node() {
+                w.on_call_target(&t);
+            }
+        }
         if !w.found {
             w.offenses.push(Offense {
                 cop_name: COP_NAME.to_string(),
@@ -353,8 +362,8 @@ impl Descendants {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_, '_> {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         if !node.is_safe_navigation() && node.name().as_slice() == b"required_ruby_version=" {
             let args = parser_args(node);
             if args.len() == 1 {
@@ -362,13 +371,11 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             }
             self.on_send(node.location().start() as usize, args.into_iter().next());
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
+    fn on_call_target(&mut self, node: &ruby_prism::CallTargetNode<'_>) {
         if !node.is_safe_navigation() && node.name().as_slice() == b"required_ruby_version=" {
             self.on_send(node.location().start() as usize, None);
         }
-        ruby_prism::visit_call_target_node(self, node);
     }
 }

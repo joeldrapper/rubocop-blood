@@ -21,11 +21,12 @@
 //! * The correction inserts `"\n"` after the last line, or after the enable
 //!   directive comment on the line after it.
 
+use super::nodes::{Id, NodeIndex};
 use crate::corrector::Corrector;
 use crate::directives::{Comment, DirectiveComment};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArgumentsNode, CallNode, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Node, StatementsNode, Visit};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -79,20 +80,23 @@ impl super::ConfiguredCop for Cfg {
         let mut walker = Walker {
             file,
             src: file.source,
-            stack: Vec::new(),
             heredocs: None,
             comments: None,
             offenses: Vec::new(),
         };
-        walker.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            walker.on_send(nodes, id, &call);
+        }
         walker.offenses
     }
 }
 
-/// An ancestor of the node being visited. `StatementsNode` and
-/// `ArgumentsNode` are pushed by their own `visit_*` (the generated visitor
-/// often calls those directly); when `visit` enters them too, a
-/// `Transparent` frame keeps the stack balanced.
+/// An ancestor of the node being visited, as the old walk's stack held
+/// them: `StatementsNode` and `ArgumentsNode` were pushed by their own
+/// `visit_*` (the generated visitor often calls those directly), and when
+/// `visit` entered them too, a `Transparent` frame was pushed under them;
+/// any other node was pushed when entered through `visit` ([`frames`]).
 enum Frame<'pr> {
     Node(Node<'pr>),
     /// A `StatementsNode`.
@@ -124,10 +128,9 @@ enum Role<'pr> {
     Sibling(Next<'pr>),
 }
 
-struct Walker<'a, 'f, 'pr> {
+struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     src: &'a SourceFile,
-    stack: Vec<Frame<'pr>>,
     /// `heredoc_end_lines`, 0-based, built on first use.
     heredocs: Option<HashMap<usize, usize>>,
     /// `processed_source.comments`, built on first use.
@@ -188,9 +191,9 @@ fn block_pass_tail<'pr>(block: Option<Node<'pr>>) -> Next<'pr> {
     }
 }
 
-impl<'pr> Walker<'_, '_, 'pr> {
+impl<'pr> Walker<'_, '_> {
     /// `on_send`.
-    fn on_send(&mut self, call: &CallNode<'pr>) {
+    fn on_send(&mut self, nodes: &NodeIndex<'pr>, id: Id, call: &CallNode<'pr>) {
         if call.receiver().is_some()
             || call.is_safe_navigation()
             || !METHODS.contains(&call.name().as_slice())
@@ -204,7 +207,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             return;
         }
         let node = call.as_node();
-        let Some(role) = self.role(&node) else {
+        let Some(role) = self.role(nodes, id, &node) else {
             return;
         };
 
@@ -248,13 +251,14 @@ impl<'pr> Walker<'_, '_, 'pr> {
     /// The call's Parser parent and right sibling, rebuilt from the Prism
     /// ancestors (the call is the top frame). `None` when upstream returns
     /// before looking (`send`, `any_block` or `array` parent).
-    fn role(&self, node: &Node<'pr>) -> Option<Role<'pr>> {
-        let mut frames = self.stack[..self.stack.len().saturating_sub(1)]
-            .iter()
-            .rev()
+    fn role(&self, nodes: &NodeIndex<'pr>, id: Id, node: &Node<'pr>) -> Option<Role<'pr>> {
+        // The stack below the call's own frame (there when it was entered).
+        let mut frames = frames(nodes, id)
+            .skip(usize::from(!nodes.entered(id)))
             .filter(|f| !matches!(f, Frame::Transparent));
-        let parent = frames.next()?;
+        let parent = &frames.next()?;
         let grand = frames.next();
+        let grand = grand.as_ref();
         Some(Role::Sibling(match parent {
             Frame::Stmts(s) => {
                 let body = s.as_statements_node()?.body();
@@ -645,34 +649,27 @@ fn blank(line: &[u8]) -> bool {
         .all(|b| matches!(b, b'\0' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' '))
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(match node {
-            Node::StatementsNode { .. } | Node::ArgumentsNode { .. } => Frame::Transparent,
-            _ => Frame::Node(node),
-        });
-    }
+/// The old walk's stack frames for the ancestors of node `id`, innermost
+/// first.
+fn frames<'a, 'pr>(nodes: &'a NodeIndex<'pr>, id: Id) -> impl Iterator<Item = Frame<'pr>> + 'a {
+    nodes.ancestors(id).flat_map(move |a| {
+        let n = nodes.node(a);
+        let entered = nodes.entered(a);
+        let (own, under) = match n {
+            Node::StatementsNode { .. } => (Some(Frame::Stmts(dup(n))), entered),
+            Node::ArgumentsNode { .. } => (Some(Frame::Args(dup(n))), entered),
+            _ => (entered.then(|| Frame::Node(dup(n))), false),
+        };
+        own.into_iter().chain(under.then_some(Frame::Transparent))
+    })
+}
 
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        self.stack.push(Frame::Stmts(node.as_node()));
-        ruby_prism::visit_statements_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_arguments_node(&mut self, node: &ArgumentsNode<'pr>) {
-        self.stack.push(Frame::Args(node.as_node()));
-        ruby_prism::visit_arguments_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
+/// A copy of a Prism node handle (Prism nodes are pointers into the parse
+/// result without `Drop`, but not `Clone`).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the parse
+    // result's lifetime and has no `Drop`; a bitwise copy is another handle.
+    unsafe { std::ptr::read(n) }
 }
 
 /// `heredoc_end_lines`: for each line a heredoc opens on (0-based), the

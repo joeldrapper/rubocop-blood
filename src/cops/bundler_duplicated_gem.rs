@@ -52,6 +52,7 @@
 //!   explicitly (a call with a literal block, `begin`/`rescue`, `rescue`
 //!   modifiers, attribute op-assigns, `super` with a block).
 
+use super::nodes::{Id, NodeIndex};
 use super::util::{ParserEq, literal_block, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -160,12 +161,21 @@ impl super::ConfiguredCop for Cfg {
                 utf8_escapes: whitequark && enc.is_binary(),
                 path_ascii: path.is_ascii(),
             },
-            stack: vec![],
             decls: vec![],
             keys: HashMap::new(),
             groups: vec![],
         };
-        w.visit(&root);
+        // The shared walk, or (for the transcoded parse) one of its own.
+        let own;
+        let nodes = if transcoded {
+            own = NodeIndex::build(&root);
+            &own
+        } else {
+            file.nodes()
+        };
+        for (id, call) in nodes.calls() {
+            w.check(nodes, id, &call);
+        }
 
         let mut offenses: Vec<Offense> = vec![];
         for (name, group) in &w.groups {
@@ -239,7 +249,6 @@ struct Walker<'a, 'pr> {
     utf8: bool,
     /// See [`EncSig`].
     sig: EncSig,
-    stack: Vec<Node<'pr>>,
     decls: Vec<Decl<'pr>>,
     /// Grouping key -> index into `groups`.
     keys: HashMap<Vec<u8>, usize>,
@@ -249,15 +258,19 @@ struct Walker<'a, 'pr> {
 }
 
 impl<'pr> Walker<'_, 'pr> {
-    /// The conditional root for a declaration, from the ancestor stack (the
-    /// call itself on top).
-    fn root(&self, call: &CallNode<'pr>) -> Option<Node<'pr>> {
+    /// The conditional root for a declaration, from its ancestors as the
+    /// old walk's stack held them: those entered through `Visit::visit`.
+    fn root(&self, nodes: &NodeIndex<'pr>, id: Id, call: &CallNode<'pr>) -> Option<Node<'pr>> {
         if literal_block(call).is_some() {
             // The Parser parent of the `send` is its `block`.
             return None;
         }
-        let ancestors = &self.stack[..self.stack.len().saturating_sub(1)];
-        let mut it = ancestors.iter().rev();
+        // The stack had the call itself on top only if it was entered.
+        let mut it = nodes
+            .ancestors(id)
+            .filter(|&a| nodes.entered(a))
+            .skip(usize::from(!nodes.entered(id)))
+            .map(|a| nodes.node(a));
         let parent = it.find(|a| {
             a.as_statements_node().is_none()
                 && a.as_parentheses_node().is_none()
@@ -287,16 +300,8 @@ fn dup_root<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl<'pr> Walker<'_, 'pr> {
+    fn check(&mut self, nodes: &NodeIndex<'pr>, id: Id, node: &CallNode<'pr>) {
         if node.receiver().is_none()
             && node.name().as_slice() == b"gem"
             && let Some(first) = parser_args(node.arguments(), node.block())
@@ -327,7 +332,7 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                 let i = self.decls.len();
                 self.decls.push(Decl {
                     call: node.as_node().as_call_node().expect("call"),
-                    root: self.root(node),
+                    root: self.root(nodes, id, node),
                 });
                 match self.keys.get(&key) {
                     Some(&g) => self.groups[g].1.push(i),
@@ -338,7 +343,6 @@ impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

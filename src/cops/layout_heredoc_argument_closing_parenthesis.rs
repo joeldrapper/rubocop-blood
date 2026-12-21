@@ -23,6 +23,7 @@
 //! `super` without arguments and the call of a `=~` match write, which the
 //! Prism visitor enters without the hook, are pushed by hand).
 
+use super::nodes::{Id, Kind};
 use super::util::{column, line_end_of, line_start_of, line0, parser_args, send_range};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -75,7 +76,49 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            // The old walk's stack: the branch nodes it entered through the
+            // hook, plus those pushed by hand.
+            let pushed = |n: Id| {
+                nodes.entered(n)
+                    || nodes.parent(n).is_some_and(|p| {
+                        matches!(
+                            nodes.kind(p),
+                            Kind::ForwardingSuperNode | Kind::MatchWriteNode
+                        )
+                    })
+            };
+            let Some(top) = std::iter::once(id)
+                .chain(nodes.ancestors(id))
+                .find(|&n| pushed(n))
+            else {
+                continue;
+            };
+            let top_node = nodes.node(top);
+            if parser_call(top_node).is_none() || range(top_node) != range(&call.as_node()) {
+                continue;
+            }
+            // `on_send` returns without a heredoc argument: skip building
+            // the stack.
+            if !parser_args(call.arguments(), call.block())
+                .iter()
+                .any(|a| v.extract_heredoc(a))
+            {
+                continue;
+            }
+            v.stack.clear();
+            v.stack.extend(
+                nodes
+                    .ancestors(top)
+                    .filter(|&n| pushed(n))
+                    .map(|n| dup(nodes.node(n))),
+            );
+            v.stack.reverse();
+            v.stack.push(dup(top_node));
+            let idx = v.stack.len() - 1;
+            v.on_send(&call, idx);
+        }
         v.offenses
     }
 }
@@ -83,7 +126,8 @@ impl super::ConfiguredCop for Settings {
 struct Checker<'a, 'pr> {
     src: &'a SourceFile,
     raw: &'a [u8],
-    /// The branch nodes from the root down to the node being visited.
+    /// The branch nodes from the root down to the call being checked, as
+    /// the old walk's stack held them.
     stack: Vec<Node<'pr>>,
     offenses: Vec<Offense>,
     /// `Cop::Base#add_offense` drops a second offense at a reported range.
@@ -580,42 +624,10 @@ fn block_with_end(node: &Node<'_>) -> bool {
     block.is_some_and(|b| b.closing_loc().as_slice() == b"end")
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(idx) = self.stack.len().checked_sub(1)
-            && parser_call(&self.stack[idx]).is_some()
-            && range(&self.stack[idx]) == range(&node.as_node())
-        {
-            self.on_send(node, idx);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    /// The visitor enters a zsuper's block without the hook.
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        if let Some(block) = node.block() {
-            self.stack.push(block.as_node());
-            self.visit_block_node(&block);
-            self.stack.pop();
-        }
-    }
-
-    /// The visitor enters a match write's call without the hook.
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        let call = node.call();
-        self.stack.push(call.as_node());
-        self.visit_call_node(&call);
-        self.stack.pop();
-        for target in node.targets().iter() {
-            self.visit(&target);
-        }
-    }
+/// A copy of a Prism node handle (Prism nodes are pointers into the parse
+/// result without `Drop`, but not `Clone`).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the parse
+    // result's lifetime and has no `Drop`; a bitwise copy is another handle.
+    unsafe { std::ptr::read(n) }
 }
