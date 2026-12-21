@@ -23,12 +23,13 @@
 //!   on it: Prism's `-@(1.foo)` is Parser's `(send (int -1) :foo)`, while
 //!   `- 1 ** 2` stays `-@(1 ** 2)` in both. See [`Checker::whitequark_unfold`].
 
+use super::nodes::Kind;
 use super::util::{operator_method, parser_sexp, signed_numeric};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, RangeNode, SymbolNode, Visit};
+use ruby_prism::{CallNode, Node, RangeNode, SymbolNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/AmbiguousRange";
@@ -82,7 +83,9 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::RangeNode) {
+            c.on_irange(&node.as_range_node().unwrap());
+        }
         c.offenses
     }
 }
@@ -93,13 +96,6 @@ struct Checker<'a> {
     whitequark: bool,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_range_node(&mut self, node: &RangeNode<'pr>) {
-        self.on_irange(node);
-        ruby_prism::visit_range_node(self, node);
-    }
 }
 
 impl Checker<'_> {

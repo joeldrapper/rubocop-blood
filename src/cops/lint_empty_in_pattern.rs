@@ -18,10 +18,11 @@
 //!   statement count); for the last branch without `else`, the `end`
 //!   keyword's line. The range is `in`'s line up to that line, exclusive.
 
+use super::nodes::Kind;
 use super::util::{line0, offense};
 use crate::config::value::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseMatchNode, Visit};
+use ruby_prism::CaseMatchNode;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/EmptyInPattern";
@@ -80,7 +81,9 @@ impl super::ConfiguredCop for Settings {
             },
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::CaseMatchNode) {
+            w.on_case_match(&node.as_case_match_node().unwrap());
+        }
         w.out
     }
 }
@@ -159,13 +162,6 @@ impl Walker<'_, '_> {
                 })
             });
         !disabled
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
-        self.on_case_match(node);
-        ruby_prism::visit_case_match_node(self, node);
     }
 }
 

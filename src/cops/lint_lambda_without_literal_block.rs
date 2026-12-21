@@ -32,10 +32,11 @@
 //!   BlockArgumentNode whose expression is a SymbolNode (`:"a#{b}"` is an
 //!   InterpolatedSymbolNode, Parser's `dsym`).
 
-use super::util::{block_kind, literal_block, offense, send_range, BlockKind};
+use super::nodes::Kind;
+use super::util::{BlockKind, block_kind, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, LambdaNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, LambdaNode, Node};
 
 pub const COP_NAME: &str = "Lint/LambdaWithoutLiteralBlock";
 
@@ -90,7 +91,17 @@ impl super::ConfiguredCop for Cfg {
             block_bodies: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::BlockNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                w.on_send(&node);
+            } else if let Some(node) = node.as_block_node() {
+                w.on_block(&node);
+            } else if let Some(node) = node.as_lambda_node() {
+                w.on_lambda(&node);
+            }
+        }
         w.offenses
     }
 }
@@ -175,7 +186,11 @@ impl Walker<'_> {
         let (fb, fe) = loc(&first);
         // The argument's text as Parser's buffer holds it (UTF-8, LF), like
         // the unchanged parts of the corrected file.
-        let fb = if self.src.get(fb) == Some(&b'&') { fb + 1 } else { fb };
+        let fb = if self.src.get(fb) == Some(&b'&') {
+            fb + 1
+        } else {
+            fb
+        };
         let mut replacement = Vec::new();
         self.source.buffer_bytes(fb, fe.max(fb), &mut replacement);
         self.offenses.push(offense(
@@ -194,24 +209,17 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
+impl Walker<'_> {
+    fn on_block(&mut self, node: &BlockNode<'_>) {
         self.note_body(block_kind(node), node.body());
-        ruby_prism::visit_block_node(self, node);
     }
 
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+    fn on_lambda(&mut self, node: &LambdaNode<'_>) {
         let kind = match node.parameters() {
             Some(p) if p.as_numbered_parameters_node().is_some() => BlockKind::Numblock,
             Some(p) if p.as_it_parameters_node().is_some() => BlockKind::Itblock,
             _ => BlockKind::Block,
         };
         self.note_body(kind, node.body());
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

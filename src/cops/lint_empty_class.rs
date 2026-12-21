@@ -15,11 +15,12 @@
 //! upstream never reports it. Prism's comments are Parser's (`#` comments and
 //! `=begin`/`=end` docs; `__END__` data is not a comment in either).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ClassNode, Location, SingletonClassNode, Visit};
+use ruby_prism::{ClassNode, Location, SingletonClassNode};
 
 pub const COP_NAME: &str = "Lint/EmptyClass";
 
@@ -62,11 +63,21 @@ impl super::NativeCop for EmptyClass {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, file.parse, self.allow_comments)
+        check(
+            &file.source.raw,
+            file.parse,
+            file.nodes(),
+            self.allow_comments,
+        )
     }
 }
 
-fn check(src: &[u8], parse: &ruby_prism::ParseResult<'_>, allow_comments: bool) -> Vec<Offense> {
+fn check(
+    src: &[u8],
+    parse: &ruby_prism::ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
+    allow_comments: bool,
+) -> Vec<Offense> {
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(
             src.iter()
@@ -89,7 +100,14 @@ fn check(src: &[u8], parse: &ruby_prism::ParseResult<'_>, allow_comments: bool) 
         lines.sort_unstable();
         w.comment_lines = lines;
     }
-    w.visit(&parse.node());
+    for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::SingletonClassNode]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_class_node() {
+            w.on_class(&node);
+        } else if let Some(node) = node.as_singleton_class_node() {
+            w.on_sclass(&node);
+        }
+    }
     w.out
 }
 
@@ -130,21 +148,19 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
+impl Walker {
+    fn on_class(&mut self, node: &ClassNode<'_>) {
         let loc = node.location();
         if node.body().is_none() && node.superclass().is_none() && !self.allowed_comment(&loc) {
             self.add(&loc, CLASS_MSG);
         }
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
+    fn on_sclass(&mut self, node: &SingletonClassNode<'_>) {
         let loc = node.location();
         if node.body().is_none() && !self.allowed_comment(&loc) {
             self.add(&loc, METACLASS_MSG);
         }
-        ruby_prism::visit_singleton_class_node(self, node);
     }
 }
 
@@ -154,10 +170,15 @@ mod tests {
 
     fn run(code: &str, allow: bool) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(code.as_bytes());
-        let mut v: Vec<_> = check(code.as_bytes(), &parse, allow)
-            .into_iter()
-            .map(|o| (o.begin, o.end, o.message))
-            .collect();
+        let mut v: Vec<_> = check(
+            code.as_bytes(),
+            &parse,
+            &NodeIndex::build(&parse.node()),
+            allow,
+        )
+        .into_iter()
+        .map(|o| (o.begin, o.end, o.message))
+        .collect();
         v.sort();
         v
     }

@@ -22,10 +22,11 @@
 //! is Parser's expression for an operator call: it never has a literal
 //! block).
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{AndNode, CallNode, Node, OrNode, Visit};
+use ruby_prism::{AndNode, CallNode, Node, OrNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/AmbiguousOperatorPrecedence";
@@ -79,7 +80,17 @@ impl super::ConfiguredCop for AmbiguousOperatorPrecedence {
             src: &file.source.raw,
             found: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::AndNode, Kind::OrNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                w.on_call(&node);
+            } else if let Some(node) = node.as_and_node() {
+                w.on_and(&node);
+            } else if let Some(node) = node.as_or_node() {
+                w.on_or(&node);
+            }
+        }
         // Pre-order, as the commissioner adds them; one per range
         // (`current_offense_locations`).
         w.found.sort_by_key(|&(b, e)| (b, std::cmp::Reverse(e)));
@@ -141,8 +152,8 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_> {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         // `operator?(parent)`: a `send` (not a `csend`) named in `PRECEDENCE`.
         if !node.is_safe_navigation()
             && let Some(parent) = precedence(node.name().as_slice())
@@ -156,17 +167,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
+    fn on_and(&mut self, node: &AndNode<'_>) {
         let parent = self.keyword_precedence(node.operator_loc());
         self.check_send(&node.left(), parent);
         self.check_send(&node.right(), parent);
-        ruby_prism::visit_and_node(self, node);
     }
 
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
+    fn on_or(&mut self, node: &OrNode<'_>) {
         let parent = self.keyword_precedence(node.operator_loc());
         for child in [node.left(), node.right()] {
             self.check_send(&child, parent);
@@ -175,6 +184,5 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 self.found.push(Self::range(&child));
             }
         }
-        ruby_prism::visit_or_node(self, node);
     }
 }

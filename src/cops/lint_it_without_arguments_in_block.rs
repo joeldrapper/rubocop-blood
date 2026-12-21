@@ -34,12 +34,11 @@
 //!   ancestor, while Prism nests the BlockNode inside the CallNode or
 //!   SuperNode: those children are visited under the call's block.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallNode, ItLocalVariableReadNode, LambdaNode, Node, SuperNode, Visit,
-};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/ItWithoutArgumentsInBlock";
 
@@ -76,7 +75,7 @@ impl super::NativeCop for ItWithoutArgumentsInBlock {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker::default();
-        w.visit(&file.parse.node());
+        w.check(file.nodes());
         if !w.saw_it_local {
             return w.offenses;
         }
@@ -88,7 +87,7 @@ impl super::ConfiguredCop for Cfg {
             return w.offenses;
         }
         let mut w = Walker::default();
-        w.visit(&reparse.node());
+        w.check(&NodeIndex::build(&reparse.node()));
         w.offenses
     }
 }
@@ -103,14 +102,74 @@ struct Walker {
     saw_it_local: bool,
 }
 
+/// The state inside a block with these parameters: `None` for a
+/// `numblock`, which is not a Parser `block`, so it keeps the enclosing one.
+fn block_state(params: Option<Node<'_>>) -> Option<bool> {
+    match params {
+        None => Some(true),
+        Some(p) if p.as_numbered_parameters_node().is_some() => None,
+        Some(p) => Some(p.as_it_parameters_node().is_some()),
+    }
+}
+
+/// [`Walker::block`] at node `id`: the state of its nearest Parser `block`.
+/// A BlockNode or LambdaNode holds its own children; a call's or `super`'s
+/// literal block also holds the call's receiver and arguments (but not the
+/// call itself).
+fn block_at(nodes: &NodeIndex<'_>, id: Id) -> Option<bool> {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        let params = if let Some(b) = n.as_block_node() {
+            Some(b.parameters())
+        } else if let Some(l) = n.as_lambda_node() {
+            Some(l.parameters())
+        } else if nodes.kind(child) == Kind::BlockNode {
+            // The call's block itself: visited outside it.
+            None
+        } else if let Some(c) = n.as_call_node() {
+            c.block()
+                .and_then(|b| b.as_block_node())
+                .map(|b| b.parameters())
+        } else if let Some(c) = n.as_super_node() {
+            c.block()
+                .and_then(|b| b.as_block_node())
+                .map(|b| b.parameters())
+        } else {
+            None
+        };
+        if let Some(params) = params
+            && let Some(state) = block_state(params)
+        {
+            return Some(state);
+        }
+        child = a;
+    }
+    None
+}
+
 impl Walker {
-    /// The state inside a block with these parameters (a `numblock` is not a
-    /// Parser `block`, so it keeps the enclosing one).
-    fn block_state(&self, params: Option<Node<'_>>) -> Option<bool> {
-        match params {
-            None => Some(true),
-            Some(p) if p.as_numbered_parameters_node().is_some() => self.block,
-            Some(p) => Some(p.as_it_parameters_node().is_some()),
+    /// `on_send` for `it`, in walk order.
+    fn check(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::ItLocalVariableReadNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if node.name().as_slice() == b"it"
+                    && node.receiver().is_none()
+                    && node.arguments().is_none()
+                    && node.opening_loc().is_none()
+                    && node.block().is_none()
+                {
+                    self.block = block_at(nodes, id);
+                    let loc = node.location();
+                    self.add(loc.start() as usize, loc.end() as usize);
+                }
+            } else {
+                self.saw_it_local = true;
+                self.block = block_at(nodes, id);
+                let loc = node.location();
+                self.add(loc.start() as usize, loc.end() as usize);
+            }
         }
     }
 
@@ -132,67 +191,5 @@ impl Walker {
                 None,
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"it"
-            && node.receiver().is_none()
-            && node.arguments().is_none()
-            && node.opening_loc().is_none()
-            && node.block().is_none()
-        {
-            let loc = node.location();
-            self.add(loc.start() as usize, loc.end() as usize);
-        }
-        let outer = self.block;
-        if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
-            self.block = self.block_state(b.parameters());
-        }
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        self.block = outer;
-        if let Some(b) = node.block() {
-            self.visit(&b);
-        }
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let outer = self.block;
-        if let Some(b) = node.block().and_then(|b| b.as_block_node()) {
-            self.block = self.block_state(b.parameters());
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        self.block = outer;
-        if let Some(b) = node.block() {
-            self.visit(&b);
-        }
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        let outer = self.block;
-        self.block = self.block_state(node.parameters());
-        ruby_prism::visit_block_node(self, node);
-        self.block = outer;
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let outer = self.block;
-        self.block = self.block_state(node.parameters());
-        ruby_prism::visit_lambda_node(self, node);
-        self.block = outer;
-    }
-
-    fn visit_it_local_variable_read_node(&mut self, node: &ItLocalVariableReadNode<'pr>) {
-        self.saw_it_local = true;
-        let loc = node.location();
-        self.add(loc.start() as usize, loc.end() as usize);
     }
 }

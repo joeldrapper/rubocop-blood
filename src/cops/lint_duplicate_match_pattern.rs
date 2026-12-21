@@ -40,10 +40,11 @@
 //! autocorrection; `minimum_target_ruby_version 2.7` is applied by the
 //! runner.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseMatchNode, Node, Visit};
+use ruby_prism::{CaseMatchNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/DuplicateMatchPattern";
@@ -85,7 +86,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::CaseMatchNode) {
+            w.on_case_match(&node.as_case_match_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -165,8 +168,8 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
+impl Walker<'_, '_> {
+    fn on_case_match(&mut self, node: &CaseMatchNode<'_>) {
         let mut previous: HashSet<String> = HashSet::new();
         for branch in node.conditions().iter() {
             let Some(in_node) = branch.as_in_node() else {
@@ -193,7 +196,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 ));
             }
         }
-        ruby_prism::visit_case_match_node(self, node);
     }
 }
 

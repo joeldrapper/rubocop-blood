@@ -19,11 +19,12 @@
 //! parameters, and `LambdaNode`s without them; the offense is the whole
 //! node (receiver through the closing `}`/`end`), as Prism's location is.
 
+use super::nodes::Kind;
 use super::util::{line0, offense};
 use crate::config::value::Value;
 use crate::directives::{Comment, CopIndex, DirectiveComment, comments};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Location, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Location, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/EmptyBlock";
@@ -79,7 +80,39 @@ impl super::ConfiguredCop for Settings {
             comment_index: None,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if let Some(block) = node.block().and_then(|b| b.as_block_node())
+                    && let Some(body) = Walker::block_body(&block)
+                {
+                    let lp = node.name().as_slice() == b"lambda" || proc_call(&node);
+                    w.on_block(&node.location(), body, lp);
+                }
+            } else if let Some(node) = node.as_super_node() {
+                if let Some(block) = node.block().and_then(|b| b.as_block_node())
+                    && let Some(body) = Walker::block_body(&block)
+                {
+                    w.on_block(&node.location(), body, false);
+                }
+            } else if let Some(node) = node.as_forwarding_super_node() {
+                if let Some(block) = node.block()
+                    && let Some(body) = Walker::block_body(&block)
+                {
+                    w.on_block(&node.location(), body, false);
+                }
+            } else if let Some(node) = node.as_lambda_node()
+                && plain_block(node.parameters())
+            {
+                w.on_block(&node.location(), node.body(), true);
+            }
+        }
         w.out
     }
 }
@@ -179,46 +212,10 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node())
-            && let Some(body) = Self::block_body(&block)
-        {
-            let lp = node.name().as_slice() == b"lambda" || proc_call(node);
-            self.on_block(&node.location(), body, lp);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node())
-            && let Some(body) = Self::block_body(&block)
-        {
-            self.on_block(&node.location(), body, false);
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        if let Some(block) = node.block()
-            && let Some(body) = Self::block_body(&block)
-        {
-            self.on_block(&node.location(), body, false);
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        if plain_block(node.parameters()) {
-            self.on_block(&node.location(), node.body(), true);
-        }
-        ruby_prism::visit_lambda_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruby_prism::Visit;
 
     /// `proc?` of the outermost call carrying a block in `code`.
     fn is_proc(code: &str) -> bool {

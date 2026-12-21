@@ -16,11 +16,9 @@
 //!
 //! No tokens: the cop and `RangeHelp#range_between` only use node locations.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode,
-    Location, Node, Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Layout/SpaceBeforeBrackets";
 
@@ -60,7 +58,38 @@ impl super::NativeCop for SpaceBeforeBrackets {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker { offenses: vec![] };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                // `RESTRICT_ON_SEND = %i[[] []=]`; `return if node.loc.dot` (which
+                // also leaves out every `csend`).
+                let name = node.name().as_slice();
+                if (name == b"[]" || name == b"[]=") && node.call_operator_loc().is_none() {
+                    v.check(node.receiver(), node.opening_loc());
+                }
+            } else if let Some(node) = node.as_index_operator_write_node() {
+                if node.call_operator_loc().is_none() {
+                    v.check(node.receiver(), Some(node.opening_loc()));
+                }
+            } else if let Some(node) = node.as_index_or_write_node() {
+                if node.call_operator_loc().is_none() {
+                    v.check(node.receiver(), Some(node.opening_loc()));
+                }
+            } else if let Some(node) = node.as_index_and_write_node() {
+                if node.call_operator_loc().is_none() {
+                    v.check(node.receiver(), Some(node.opening_loc()));
+                }
+            } else if let Some(node) = node.as_index_target_node() {
+                v.check(Some(node.receiver()), Some(node.opening_loc()));
+            }
+        }
         v.offenses
     }
 }
@@ -98,43 +127,5 @@ impl Checker {
             }],
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // `RESTRICT_ON_SEND = %i[[] []=]`; `return if node.loc.dot` (which
-        // also leaves out every `csend`).
-        let name = node.name().as_slice();
-        if (name == b"[]" || name == b"[]=") && node.call_operator_loc().is_none() {
-            self.check(node.receiver(), node.opening_loc());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        if node.call_operator_loc().is_none() {
-            self.check(node.receiver(), Some(node.opening_loc()));
-        }
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        if node.call_operator_loc().is_none() {
-            self.check(node.receiver(), Some(node.opening_loc()));
-        }
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        if node.call_operator_loc().is_none() {
-            self.check(node.receiver(), Some(node.opening_loc()));
-        }
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        self.check(Some(node.receiver()), Some(node.opening_loc()));
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

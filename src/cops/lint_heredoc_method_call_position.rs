@@ -34,12 +34,13 @@
 //! chain (visited first, as in Parser's pre-order walk) reports; the others
 //! are dropped as `add_offense` drops a repeated range, corrector unrun.
 
+use super::nodes::Kind;
 use super::util::{line_end_of, line_start_of, line0, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/HeredocMethodCallPosition";
@@ -84,7 +85,20 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            w.visit_send(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -338,93 +352,71 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(from_call(node));
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.on_send(attr_send(
-            node.location(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        ));
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.on_send(attr_send(
-            node.location(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        ));
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.on_send(attr_send(
-            node.location(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        ));
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        self.on_send(attr_send(
-            node.location(),
-            Some(node.receiver()),
-            Some(node.call_operator_loc()),
-            Some(node.message_loc()),
-        ));
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.on_send(index_send(
-            node.location(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc(),
-        ));
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.on_send(index_send(
-            node.location(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc(),
-        ));
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.on_send(index_send(
-            node.location(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc(),
-        ));
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        self.on_send(index_send(
-            node.location(),
-            Some(node.receiver()),
-            node.arguments(),
-            node.block(),
-            node.closing_loc(),
-        ));
-        ruby_prism::visit_index_target_node(self, node);
+impl Walker<'_> {
+    /// `on_send` for each Parser `send`/`csend` shape.
+    fn visit_send(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            self.on_send(from_call(&node));
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            self.on_send(attr_send(
+                node.location(),
+                node.receiver(),
+                node.call_operator_loc(),
+                node.message_loc(),
+            ));
+        } else if let Some(node) = node.as_call_or_write_node() {
+            self.on_send(attr_send(
+                node.location(),
+                node.receiver(),
+                node.call_operator_loc(),
+                node.message_loc(),
+            ));
+        } else if let Some(node) = node.as_call_and_write_node() {
+            self.on_send(attr_send(
+                node.location(),
+                node.receiver(),
+                node.call_operator_loc(),
+                node.message_loc(),
+            ));
+        } else if let Some(node) = node.as_call_target_node() {
+            self.on_send(attr_send(
+                node.location(),
+                Some(node.receiver()),
+                Some(node.call_operator_loc()),
+                Some(node.message_loc()),
+            ));
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            self.on_send(index_send(
+                node.location(),
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc(),
+            ));
+        } else if let Some(node) = node.as_index_or_write_node() {
+            self.on_send(index_send(
+                node.location(),
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc(),
+            ));
+        } else if let Some(node) = node.as_index_and_write_node() {
+            self.on_send(index_send(
+                node.location(),
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc(),
+            ));
+        } else if let Some(node) = node.as_index_target_node() {
+            self.on_send(index_send(
+                node.location(),
+                Some(node.receiver()),
+                node.arguments(),
+                node.block(),
+                node.closing_loc(),
+            ));
+        }
     }
 }

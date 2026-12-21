@@ -37,6 +37,7 @@
 //!   body followed only by empty `elsif`/`else` clauses is skipped too; a
 //!   `when`/`in`/`rescue` body's parent has no `else?`.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::style_redundant_self_assignment::parser_eq::{self, Val};
 use super::util::{ParserEq, offense};
 use crate::config::{Config, CopConfig};
@@ -132,7 +133,9 @@ impl super::ConfiguredCop for Cfg {
             reported: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&root);
+        // Parser's buffer is walked from its own parse.
+        let local = reparse.is_some().then(|| NodeIndex::build(&root));
+        w.check(local.as_ref().unwrap_or_else(|| file.nodes()));
         if let Some((_, map)) = &buffer {
             for o in &mut w.offenses {
                 (o.begin, o.end) = (map[o.begin] as usize, map[o.end] as usize);
@@ -404,80 +407,73 @@ fn elsif_end(n: &IfNode<'_>) -> usize {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        // `elsif` nodes are checked with their outermost conditional.
-        if !node
-            .if_keyword_loc()
-            .is_some_and(|k| k.as_slice() == b"elsif")
+impl Walker<'_> {
+    /// The branching statements, in walk order.
+    fn check(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::CaseNode,
+            Kind::CaseMatchNode,
+            Kind::BeginNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_if_node() {
+                // `elsif` nodes are checked with their outermost conditional.
+                if node
+                    .if_keyword_loc()
+                    .is_some_and(|k| k.as_slice() == b"elsif")
+                {
+                    continue;
+                }
+                self.eq.forwarding = forwarding_at(nodes, id);
+                self.on_if(&node);
+            } else if let Some(node) = node.as_unless_node() {
+                self.eq.forwarding = forwarding_at(nodes, id);
+                self.on_unless(&node);
+            } else if let Some(node) = node.as_case_node() {
+                self.eq.forwarding = forwarding_at(nodes, id);
+                self.on_case(&node);
+            } else if let Some(node) = node.as_case_match_node() {
+                self.eq.forwarding = forwarding_at(nodes, id);
+                self.on_case_match(&node);
+            } else if let Some(node) = node.as_begin_node() {
+                self.eq.forwarding = forwarding_at(nodes, id);
+                self.on_rescue(&node);
+            }
+        }
+    }
+}
+
+/// `forwarding` at node `id`: the anonymous parameters of the method whose
+/// body holds it, none in a class, module or singleton class body (or a
+/// module's name) nearer than that, nor outside every method.
+fn forwarding_at(nodes: &NodeIndex<'_>, id: Id) -> u8 {
+    let same = |a: &Node<'_>, b: Id| {
+        let (a, b) = (a.location(), nodes.node(b).location());
+        (a.start(), a.end()) == (b.start(), b.end())
+    };
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        if let Some(d) = n.as_def_node() {
+            if d.body().is_some_and(|b| same(&b, child)) {
+                return parser_eq::def_forwarding(d.parameters());
+            }
+        } else if let Some(c) = n.as_class_node() {
+            if c.body().is_some_and(|b| same(&b, child)) {
+                return 0;
+            }
+        } else if n.as_module_node().is_some() {
+            return 0;
+        } else if let Some(c) = n.as_singleton_class_node()
+            && c.body().is_some_and(|b| same(&b, child))
         {
-            self.on_if(node);
+            return 0;
         }
-        ruby_prism::visit_if_node(self, node);
+        child = a;
     }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.on_case(node);
-        ruby_prism::visit_case_node(self, node);
-    }
-
-    fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
-        self.on_case_match(node);
-        ruby_prism::visit_case_match_node(self, node);
-    }
-
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        self.on_rescue(node);
-        ruby_prism::visit_begin_node(self, node);
-    }
-
-    // `forwarding`: a method's anonymous parameters, none in class bodies.
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }
 
 /// `eql?` on Parser ASTs: `==`, except that a `complex` literal's

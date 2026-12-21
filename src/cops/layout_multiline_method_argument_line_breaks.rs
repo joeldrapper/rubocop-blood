@@ -18,11 +18,9 @@
 //! not `send`s in Parser.
 
 use super::mixins::multiline_element_line_breaks::ElementLineBreaks;
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{
-    ArgumentsNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, Node,
-    Visit,
-};
+use ruby_prism::{ArgumentsNode, Node};
 
 pub const COP_NAME: &str = "Layout/MultilineMethodArgumentLineBreaks";
 
@@ -71,7 +69,33 @@ impl super::ConfiguredCop for Settings {
             mixin: ElementLineBreaks::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                // `on_send` / `on_csend`. return if node.method?(:[]=)
+                if node.name().as_slice() != b"[]=" {
+                    let block_pass = node
+                        .block()
+                        .filter(|b| b.as_block_argument_node().is_some());
+                    v.check(node.arguments(), block_pass);
+                }
+            } else if let Some(node) = node.as_index_operator_write_node() {
+                // `on_send` for the `(send recv :[] ...)` of `recv[...] op= value`.
+                v.check(node.arguments(), node.block().map(|b| b.as_node()));
+            } else if let Some(node) = node.as_index_or_write_node() {
+                // `on_send` for the `(send recv :[] ...)` of `recv[...] ||= value`.
+                v.check(node.arguments(), node.block().map(|b| b.as_node()));
+            } else if let Some(node) = node.as_index_and_write_node() {
+                // `on_send` for the `(send recv :[] ...)` of `recv[...] &&= value`.
+                v.check(node.arguments(), node.block().map(|b| b.as_node()));
+            }
+        }
         v.mixin.into_offenses()
     }
 }
@@ -100,37 +124,5 @@ impl Checker<'_> {
         }
 
         self.mixin.check_line_breaks(&args, self.ignore_last);
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    /// `on_send` / `on_csend`.
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // return if node.method?(:[]=)
-        if node.name().as_slice() != b"[]=" {
-            let block_pass = node
-                .block()
-                .filter(|b| b.as_block_argument_node().is_some());
-            self.check(node.arguments(), block_pass);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    /// `on_send` for the `(send recv :[] ...)` of `recv[...] op= value`.
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        self.check(node.arguments(), node.block().map(|b| b.as_node()));
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    /// `on_send` for the `(send recv :[] ...)` of `recv[...] ||= value`.
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        self.check(node.arguments(), node.block().map(|b| b.as_node()));
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    /// `on_send` for the `(send recv :[] ...)` of `recv[...] &&= value`.
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        self.check(node.arguments(), node.block().map(|b| b.as_node()));
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }

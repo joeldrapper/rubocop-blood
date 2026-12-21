@@ -16,13 +16,10 @@
 //! (non-hash `DeprecatedConstants`, non-hash entries, non-string
 //! `Alternative`, versions that are not plain numbers) go to the bridge.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::value::{Hash, Value, hget, ruby_float_to_s};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, ConstantReadNode, ImplicitNode, Location,
-    SourceEncodingNode, Visit,
-};
+use ruby_prism::{Location, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/DeprecatedConstants";
@@ -142,7 +139,7 @@ impl super::ConfiguredCop for Configured {
             entries: &self.entries,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        v.check(file.nodes());
         v.offenses
     }
 }
@@ -195,62 +192,72 @@ impl Checker<'_> {
         });
     }
 
-    /// A constant-path write target is a `casgn`; its scope is a `const`.
-    fn visit_target_scope(&mut self, target: &ConstantPathNode<'_>) {
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
+    /// Every Parser `const`, in walk order.
+    fn check(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            Kind::ConstantReadNode,
+            Kind::ImplicitNode,
+            Kind::ConstantPathNode,
+            Kind::SourceEncodingNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::ConstantReadNode => {
+                    // The value of a `{NIL:}` shorthand pair is checked at
+                    // its `ImplicitNode`.
+                    if nodes
+                        .parent_node(id)
+                        .and_then(|p| p.as_implicit_node())
+                        .is_none()
+                    {
+                        self.on_const(&node.location());
+                    }
+                }
+                Kind::ImplicitNode => {
+                    // The value of a `{NIL:}` shorthand pair: Parser's `const` is
+                    // the label without its colon, where Prism's
+                    // `ConstantReadNode` includes it.
+                    if let Some(c) = node
+                        .as_implicit_node()
+                        .unwrap()
+                        .value()
+                        .as_constant_read_node()
+                    {
+                        let loc = c.location();
+                        self.on_const_range(loc.start() as usize, loc.end() as usize - 1);
+                    }
+                }
+                Kind::ConstantPathNode => {
+                    // A constant-path write target is a `casgn`; its scope is
+                    // still a `const`.
+                    if !nodes
+                        .parent_node(id)
+                        .is_some_and(|p| is_write_target(p, node))
+                    {
+                        self.on_const(&node.location());
+                    }
+                }
+                _ => self.on_const(&node.location()),
+            }
         }
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
-        self.on_const(&node.location());
-    }
-
-    /// The value of a `{NIL:}` shorthand pair: Parser's `const` is the label
-    /// without its colon, where Prism's `ConstantReadNode` includes it.
-    fn visit_implicit_node(&mut self, node: &ImplicitNode<'pr>) {
-        match node.value().as_constant_read_node() {
-            Some(c) => {
-                let loc = c.location();
-                self.on_const_range(loc.start() as usize, loc.end() as usize - 1);
-            }
-            None => ruby_prism::visit_implicit_node(self, node),
-        }
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
-        self.on_const(&node.location());
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_source_encoding_node(&mut self, node: &SourceEncodingNode<'pr>) {
-        self.on_const(&node.location());
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.visit_target_scope(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.visit_target_scope(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.visit_target_scope(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_target_scope(&node.target());
-        self.visit(&node.value());
-    }
+/// Whether `node` is the `target` of the constant-path write `parent`.
+fn is_write_target(parent: &Node<'_>, node: &Node<'_>) -> bool {
+    let target = if let Some(w) = parent.as_constant_path_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_or_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_and_write_node() {
+        w.target()
+    } else if let Some(w) = parent.as_constant_path_operator_write_node() {
+        w.target()
+    } else {
+        return false;
+    };
+    let (a, b) = (target.location(), node.location());
+    (a.start(), a.end()) == (b.start(), b.end())
 }
 
 #[cfg(test)]
@@ -295,7 +302,7 @@ mod tests {
             entries: &entries,
             offenses: vec![],
         };
-        v.visit(&result.node());
+        v.check(&NodeIndex::build(&result.node()));
         let mut out: Vec<_> = v
             .offenses
             .into_iter()

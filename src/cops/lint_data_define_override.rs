@@ -25,7 +25,7 @@ use super::style_string_hash_keys::symbol::{utf8_external, utf8_inspect};
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use super::util::{is_global_const, offense};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Location, StringNode, SymbolNode, Visit};
+use ruby_prism::{CallNode, Location, StringNode, SymbolNode};
 
 pub const COP_NAME: &str = "Lint/DataDefineOverride";
 
@@ -122,7 +122,9 @@ impl super::ConfiguredCop for Configured {
             enc: ValueEncoding::of(file.source),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.on_send(&call);
+        }
         v.offenses
     }
 }
@@ -269,13 +271,6 @@ impl Checker<'_, '_> {
                 utf8_inspect(value, utf8_external())
             ),
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
