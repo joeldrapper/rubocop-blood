@@ -36,7 +36,7 @@ use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, line0, processed_lines_len};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, ParseResult, Visit};
+use ruby_prism::{Location, Node, ParseResult};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/AssignmentIndentation";
@@ -100,8 +100,13 @@ impl super::NativeCop for AssignmentIndentation {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let (offenses, raised) =
-            check_file(self, file.source, file.parse, processed_lines_len(file));
+        let (offenses, raised) = check_file(
+            self,
+            file.source,
+            file.parse,
+            file.nodes(),
+            processed_lines_len(file),
+        );
         for at in raised {
             raise_display_column_error(file, COP_NAME, at);
         }
@@ -116,6 +121,7 @@ fn check_file(
     cfg: &Config,
     source: &SourceFile,
     parse: &ParseResult<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     lines_len: usize,
 ) -> (Vec<Offense>, Vec<usize>) {
     let mut c = Checker {
@@ -129,7 +135,13 @@ fn check_file(
         offenses: vec![],
         raised: vec![],
     };
-    c.visit(&parse.node());
+    // `visit_branch_node_enter`: every node the visitor's enter hooks see
+    // (a leaf is neither a call nor an assignment).
+    for (id, node) in nodes.iter() {
+        if nodes.entered(id) {
+            c.enter(node);
+        }
+    }
     (c.offenses, c.raised)
 }
 
@@ -342,8 +354,8 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+impl Checker<'_, '_> {
+    fn enter(&mut self, node: &Node<'_>) {
         // A setter `send`/`csend` is `assignment?` (`setter_method?`) as a
         // parent of its receiver and arguments.
         if let Some(call) = node.as_call_node()
@@ -360,8 +372,8 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                     .insert(alignment_corrector::node_range(&child), start);
             }
         }
-        if let Some(a) = assignment(&node) {
-            self.check(&node, &a);
+        if let Some(a) = assignment(node) {
+            self.check(node, &a);
         }
     }
 }
@@ -380,7 +392,13 @@ mod tests {
             width: 2,
             using_tabs: false,
         };
-        let (offenses, raised) = check_file(&cfg, &file, &parse, usize::MAX);
+        let (offenses, raised) = check_file(
+            &cfg,
+            &file,
+            &parse,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+            usize::MAX,
+        );
         assert!(raised.is_empty());
         let mut v: Vec<Found> = offenses
             .into_iter()

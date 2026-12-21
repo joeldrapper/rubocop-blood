@@ -27,14 +27,12 @@
 //!   (`insert_before`/`insert_after`/`replace`/`remove`) in upstream's
 //!   order, and handed to the runner as `Offense::corrector`.
 
+use super::nodes::{Id, Kind as NK, NodeIndex};
 use crate::corrector::Corrector;
 use crate::directives::Comment;
 use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
-use ruby_prism::{
-    ArgumentsNode, BlockArgumentNode, BlockNode, CallNode, ConstantPathNode, ElseNode, EnsureNode,
-    LocalVariableTargetNode, Node, ParametersNode, RescueNode, SplatNode, StatementsNode, Visit,
-};
+use ruby_prism::{Node, RescueNode, StatementsNode, Visit};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/BlockDelimiters";
@@ -174,7 +172,7 @@ impl super::ConfiguredCop for Configured {
         check(
             &file.source.raw,
             file.source.line_index(),
-            &file.parse.node(),
+            file.nodes(),
             &comments,
             self,
             &|b, e| file.enabled_lines(COP_NAME, b, e),
@@ -189,10 +187,10 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(
+pub fn check<'pr>(
     src: &[u8],
     lines: &LineIndex,
-    root: &Node<'_>,
+    nodes: &'pr NodeIndex<'pr>,
     comments: &[Comment],
     cfg: &Configured,
     enabled: &dyn Fn(usize, usize) -> bool,
@@ -217,7 +215,52 @@ pub fn check(
         ignored: vec![],
         offenses: vec![],
     };
-    w.visit(root);
+    // Replay the old walk's stack: the enter hook pushed every node it saw
+    // (and processed it), the typed `visit_*`s below pushed their node unless
+    // it was already on top; each push was popped when its node was left.
+    let mut ends: Vec<Id> = vec![];
+    for (id, node) in nodes.iter() {
+        while ends.last().is_some_and(|&end| end <= id) {
+            ends.pop();
+            w.stack.pop();
+        }
+        let end = nodes.subtree(id).end;
+        if nodes.entered(id) {
+            w.stack.push(node);
+            ends.push(end);
+            if matches!(
+                nodes.kind(id),
+                NK::CallNode
+                    | NK::LambdaNode
+                    | NK::SuperNode
+                    | NK::ForwardingSuperNode
+                    | NK::YieldNode
+                    | NK::IndexOperatorWriteNode
+                    | NK::IndexOrWriteNode
+                    | NK::IndexAndWriteNode
+            ) {
+                w.process(w.stack.len() - 1);
+            }
+        }
+        if matches!(
+            nodes.kind(id),
+            NK::StatementsNode
+                | NK::ArgumentsNode
+                | NK::BlockNode
+                | NK::ElseNode
+                | NK::EnsureNode
+                | NK::RescueNode
+                | NK::ParametersNode
+                | NK::BlockArgumentNode
+                | NK::CallNode
+                | NK::ConstantPathNode
+                | NK::LocalVariableTargetNode
+                | NK::SplatNode
+        ) && w.push_if_new(node)
+        {
+            ends.push(end);
+        }
+    }
     w.offenses
 }
 
@@ -321,60 +364,9 @@ struct Walker<'a, 'pr> {
     itblocks: bool,
     /// The source is neither UTF-8 nor binary (Parser sees it transcoded).
     transcoded: bool,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'pr Node<'pr>>,
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-macro_rules! typed_visit {
-    ($name:ident, $default:ident, $ty:ident) => {
-        fn $name(&mut self, node: &$ty<'pr>) {
-            let pushed = self.push_if_new(node.as_node());
-            ruby_prism::$default(self, node);
-            if pushed {
-                self.stack.pop();
-            }
-        }
-    };
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-        self.process(self.stack.len() - 1);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Typed children are visited without the enter/leave hooks; keep them
-    // on the stack anyway. (`MatchWriteNode#call` lands here without being
-    // processed, which is right: Parser's `match_with_lvasgn` is no send.)
-    typed_visit!(visit_statements_node, visit_statements_node, StatementsNode);
-    typed_visit!(visit_arguments_node, visit_arguments_node, ArgumentsNode);
-    typed_visit!(visit_block_node, visit_block_node, BlockNode);
-    typed_visit!(visit_else_node, visit_else_node, ElseNode);
-    typed_visit!(visit_ensure_node, visit_ensure_node, EnsureNode);
-    typed_visit!(visit_rescue_node, visit_rescue_node, RescueNode);
-    typed_visit!(visit_parameters_node, visit_parameters_node, ParametersNode);
-    typed_visit!(
-        visit_block_argument_node,
-        visit_block_argument_node,
-        BlockArgumentNode
-    );
-    typed_visit!(visit_call_node, visit_call_node, CallNode);
-    typed_visit!(
-        visit_constant_path_node,
-        visit_constant_path_node,
-        ConstantPathNode
-    );
-    typed_visit!(
-        visit_local_variable_target_node,
-        visit_local_variable_target_node,
-        LocalVariableTargetNode
-    );
-    typed_visit!(visit_splat_node, visit_splat_node, SplatNode);
 }
 
 /// The block-like Prism node's `BlockNode` parameters, if it is a Parser
@@ -396,8 +388,8 @@ fn block_params<'pr>(n: &Node<'pr>) -> Option<Option<Node<'pr>>> {
 }
 
 impl<'a, 'pr> Walker<'a, 'pr> {
-    fn push_if_new(&mut self, node: Node<'pr>) -> bool {
-        if self.stack.last().is_some_and(|top| same(top, &node)) {
+    fn push_if_new(&mut self, node: &'pr Node<'pr>) -> bool {
+        if self.stack.last().is_some_and(|top| same(top, node)) {
             return false;
         }
         self.stack.push(node);
@@ -1583,7 +1575,7 @@ mod tests {
         let mut v: Vec<_> = check(
             src.as_bytes(),
             &lines,
-            &parse.node(),
+            &NodeIndex::build(&parse.node()),
             &comments,
             &cfg(style),
             &|_, _| true,

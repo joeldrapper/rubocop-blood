@@ -141,6 +141,19 @@
 //! Cops that inspect the directives themselves (`Style/DirectiveScope`,
 //! the redundant-directive cops) read [`FileContext::comment_config`].
 //!
+//! # The shared walk
+//!
+//! Walking the whole tree costs about as much as a typical cop's own
+//! work, so cops don't walk it themselves: [`FileContext::nodes`] gives
+//! every node of the file, walked once ([`nodes::NodeIndex`]), in the order
+//! a `ruby_prism::Visit` reaches them, with each node's Prism parent and
+//! subtree. A cop that upstream runs `on_send` for loops over
+//! `file.nodes().of(nodes::Kind::CallNode)`; one with callbacks for several
+//! types loops over `ids_of_any(&[..])`, which merges them in walk order.
+//! `parent`/`ancestors` replace an ancestor stack, and `subtree`/`contains`
+//! replace skipping a subtree. Cops still run one at a time in team order,
+//! so a cop's offenses, errors and corrections come out as before.
+//!
 //! # Tokens
 //!
 //! A cop that walks `processed_source.tokens` (most of `Layout`) calls
@@ -177,6 +190,9 @@ pub struct FileContext<'a> {
     /// Prism's parse of `source.raw`, without errors.
     pub parse: &'a ruby_prism::ParseResult<'a>,
     pub config: &'a Config,
+    /// Every node of the tree, walked once per file on first use by
+    /// [`Self::nodes`] (the shared walk, [`nodes`]).
+    pub nodes: std::cell::OnceCell<nodes::NodeIndex<'a>>,
     /// `processed_source.tokens`, built on first use by [`Self::tokens`].
     pub tokens: std::cell::OnceCell<crate::tokens::Tokens<'a>>,
     /// The Parser-shaped tree the `VariableForce` cops share, built on
@@ -262,6 +278,7 @@ impl<'a> FileContext<'a> {
             source,
             parse,
             config,
+            nodes: std::cell::OnceCell::new(),
             tokens: std::cell::OnceCell::new(),
             variable_force_tree: std::cell::OnceCell::new(),
             errors: std::cell::RefCell::new(Vec::new()),
@@ -343,6 +360,14 @@ impl<'a> FileContext<'a> {
     pub fn cop_enabled_at_line(&self, cop: &str, line0: usize) -> bool {
         self.comment_config
             .is_none_or(|cc| cc.cop_enabled_at_line(cop, line0))
+    }
+
+    /// The file's nodes ([`nodes::NodeIndex`]), walked once per file on
+    /// first use. Prefer this to walking `parse.node()` with a visitor of
+    /// the cop's own: see "The shared walk" in the module docs.
+    pub fn nodes(&self) -> &nodes::NodeIndex<'a> {
+        self.nodes
+            .get_or_init(|| nodes::NodeIndex::build(&self.parse.node()))
     }
 
     /// The file's tokens as upstream's cops see them (Parser gem types and
@@ -464,6 +489,7 @@ pub fn bridge_only() -> bool {
 
 /// Mixins shared by native cops.
 pub mod mixins;
+pub mod nodes;
 /// Helpers shared by native cops.
 pub mod util;
 

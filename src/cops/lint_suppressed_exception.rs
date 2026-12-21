@@ -35,13 +35,11 @@
 //! * `AllowComments`/`AllowNil` are read with Ruby truthiness.
 //! * Other `ParserEngine`s go to the bridge.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::{line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BeginNode, BlockNode, CallNode, DefNode, ForwardingSuperNode, LambdaNode, RescueNode,
-    StatementsNode, SuperNode, Visit,
-};
+use ruby_prism::{BeginNode, BlockNode, Node, RescueNode, StatementsNode};
 
 pub const COP_NAME: &str = "Lint/SuppressedException";
 
@@ -87,14 +85,34 @@ impl super::NativeCop for SuppressedException {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             file,
             cfg: self,
             src: file.source.raw.as_slice(),
-            ancestors: vec![],
+            nodes,
+            cur: 0,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[Kind::BeginNode, Kind::RescueModifierNode]) {
+            w.cur = id;
+            let node = nodes.node(id);
+            if let Some(node) = node.as_begin_node() {
+                let mut cur = node.rescue_clause();
+                while let Some(rc) = cur {
+                    let kw = rc.keyword_loc().start() as usize;
+                    let end = w.resbody_end(&rc, &node);
+                    w.on_resbody(kw, end, body_kind(rc.statements()));
+                    cur = rc.subsequent();
+                }
+            } else {
+                let node = node.as_rescue_modifier_node().unwrap();
+                let kw = node.keyword_loc().start() as usize;
+                let end = node.rescue_expression().location().end() as usize;
+                let nil_body = Some(node.rescue_expression().as_nil_node().is_some());
+                w.on_resbody(kw, end, nil_body);
+            }
+        }
         w.out
     }
 }
@@ -103,8 +121,9 @@ struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Settings,
     src: &'a [u8],
-    /// 0-based `end` line of each enclosing `kwbegin`/`def`/`block`.
-    ancestors: Vec<usize>,
+    nodes: &'a NodeIndex<'f>,
+    /// The `begin` or `rescue` modifier being checked.
+    cur: Id,
     out: Vec<Offense>,
 }
 
@@ -155,7 +174,7 @@ impl Walker<'_, '_> {
     }
 
     fn comment_between_rescue_and_end(&self, kw: usize) -> bool {
-        let Some(&end_line) = self.ancestors.last() else {
+        let Some(end_line) = self.enclosing_end_line() else {
             return false;
         };
         let first = self.line(kw) + 1;
@@ -229,92 +248,60 @@ impl Walker<'_, '_> {
         None
     }
 
-    fn with_ancestor(&mut self, end_line: usize, f: impl FnOnce(&mut Self)) {
-        self.ancestors.push(end_line);
-        f(self);
-        self.ancestors.pop();
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        let kwbegin = node.begin_keyword_loc().map(|_| {
-            node.end_keyword_loc()
-                .map_or(node.location().end() as usize, |e| e.start() as usize)
-        });
-        let run = |w: &mut Self| {
-            let mut cur = node.rescue_clause();
-            while let Some(rc) = cur {
-                let kw = rc.keyword_loc().start() as usize;
-                let end = w.resbody_end(&rc, node);
-                w.on_resbody(kw, end, body_kind(rc.statements()));
-                cur = rc.subsequent();
-            }
-            ruby_prism::visit_begin_node(w, node);
-        };
-        match kwbegin {
-            Some(e) => {
-                let l = self.line(e);
-                self.with_ancestor(l, run);
-            }
-            None => run(self),
-        }
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        let kw = node.keyword_loc().start() as usize;
-        let end = node.rescue_expression().location().end() as usize;
-        let nil_body = Some(node.rescue_expression().as_nil_node().is_some());
-        self.on_resbody(kw, end, nil_body);
-        ruby_prism::visit_rescue_modifier_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let l = match node.end_keyword_loc() {
-            Some(e) => self.line(e.start() as usize),
-            None => self.line((node.location().end() as usize).saturating_sub(1)),
-        };
-        self.with_ancestor(l, |w| ruby_prism::visit_def_node(w, node));
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        match node.block().and_then(|b| b.as_block_node()) {
-            Some(b) => {
-                let l = self.block_end_line(&b);
-                self.with_ancestor(l, |w| ruby_prism::visit_call_node(w, node));
-            }
-            None => ruby_prism::visit_call_node(self, node),
-        }
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        match node.block().and_then(|b| b.as_block_node()) {
-            Some(b) => {
-                let l = self.block_end_line(&b);
-                self.with_ancestor(l, |w| ruby_prism::visit_super_node(w, node));
-            }
-            None => ruby_prism::visit_super_node(self, node),
-        }
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        match node.block() {
-            Some(b) => {
-                let l = self.block_end_line(&b);
-                self.with_ancestor(l, |w| ruby_prism::visit_forwarding_super_node(w, node));
-            }
-            None => ruby_prism::visit_forwarding_super_node(self, node),
-        }
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        let l = self.block_end_line(node);
-        self.with_ancestor(l, |w| ruby_prism::visit_block_node(w, node));
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let l = self.line(node.closing_loc().start() as usize);
-        self.with_ancestor(l, |w| ruby_prism::visit_lambda_node(w, node));
+    /// 0-based `end` line of the innermost `kwbegin`/`def`/`block` around
+    /// (or at) the node being checked: a `BeginNode` with a `begin` keyword,
+    /// a `DefNode`, a `BlockNode`, a `LambdaNode`, or a call, `super` or
+    /// `zsuper` with a literal block (from its receiver and arguments on).
+    fn enclosing_end_line(&self) -> Option<usize> {
+        let n = self.nodes;
+        std::iter::once(self.cur)
+            .chain(n.ancestors(self.cur))
+            .find_map(|id| {
+                let node = n.node(id);
+                match node {
+                    Node::BeginNode { .. } => {
+                        let node = node.as_begin_node().unwrap();
+                        node.begin_keyword_loc().map(|_| {
+                            self.line(
+                                node.end_keyword_loc()
+                                    .map_or(node.location().end() as usize, |e| e.start() as usize),
+                            )
+                        })
+                    }
+                    Node::DefNode { .. } => {
+                        let node = node.as_def_node().unwrap();
+                        Some(match node.end_keyword_loc() {
+                            Some(e) => self.line(e.start() as usize),
+                            None => self.line((node.location().end() as usize).saturating_sub(1)),
+                        })
+                    }
+                    Node::CallNode { .. } => node
+                        .as_call_node()
+                        .unwrap()
+                        .block()
+                        .and_then(|b| b.as_block_node())
+                        .map(|b| self.block_end_line(&b)),
+                    Node::SuperNode { .. } => node
+                        .as_super_node()
+                        .unwrap()
+                        .block()
+                        .and_then(|b| b.as_block_node())
+                        .map(|b| self.block_end_line(&b)),
+                    Node::ForwardingSuperNode { .. } => node
+                        .as_forwarding_super_node()
+                        .unwrap()
+                        .block()
+                        .map(|b| self.block_end_line(&b)),
+                    Node::BlockNode { .. } => {
+                        Some(self.block_end_line(&node.as_block_node().unwrap()))
+                    }
+                    Node::LambdaNode { .. } => {
+                        let node = node.as_lambda_node().unwrap();
+                        Some(self.line(node.closing_loc().start() as usize))
+                    }
+                    _ => None,
+                }
+            })
     }
 }
 

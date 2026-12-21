@@ -39,7 +39,7 @@ use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::{Quote, SourceFile};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 use super::util;
 
@@ -87,18 +87,20 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.fold_signed_numeric)
+        check(file.source, file.nodes(), self.fold_signed_numeric)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, fold: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>, fold: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         fold,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, call) in nodes.calls() {
+        v.on_send(&call);
+    }
     v.offenses
 }
 
@@ -106,13 +108,6 @@ struct Checker<'a> {
     source: &'a SourceFile,
     fold: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// `special_file_keyword?`: a `str` whose source is `__FILE__`.

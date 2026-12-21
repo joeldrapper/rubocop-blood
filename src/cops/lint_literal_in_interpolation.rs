@@ -24,12 +24,13 @@
 //! when it is `[[:print:]]` ([`crate::unicode::is_print`]), and only ASCII
 //! ones when the external encoding is not UTF-8.
 
+use super::nodes::Kind;
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
     ArrayNode, EmbeddedStatementsNode, InterpolatedMatchLastLineNode,
     InterpolatedRegularExpressionNode, InterpolatedStringNode, InterpolatedSymbolNode,
-    InterpolatedXStringNode, Location, Node, NodeList, StringNode, SymbolNode, Visit,
+    InterpolatedXStringNode, Location, Node, NodeList, StringNode, SymbolNode,
 };
 
 pub const COP_NAME: &str = "Lint/LiteralInInterpolation";
@@ -79,7 +80,62 @@ impl super::ConfiguredCop for Configured {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        checker.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let ids = nodes.ids_of_any(&[
+            Kind::InterpolatedStringNode,
+            Kind::InterpolatedSymbolNode,
+            Kind::InterpolatedXStringNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]);
+        for id in ids {
+            let node = nodes.node(id);
+            // An element of a `%W`/`%I` array: the array gives its delimiters.
+            if matches!(
+                node,
+                Node::InterpolatedStringNode { .. } | Node::InterpolatedSymbolNode { .. }
+            ) && let Some(array) = nodes.parent_node(id).and_then(|p| p.as_array_node())
+                && let Some(lit) = percent_array_lit(&array)
+            {
+                if let Some(s) = node.as_interpolated_string_node() {
+                    checker.on_literal(
+                        &s.parts(),
+                        Lit {
+                            kind: LitKind::Dstr,
+                            ..lit
+                        },
+                    );
+                } else if let Some(s) = node.as_interpolated_symbol_node() {
+                    checker.on_literal(
+                        &s.parts(),
+                        Lit {
+                            kind: LitKind::Dsym,
+                            ..lit
+                        },
+                    );
+                }
+                continue;
+            }
+            match node {
+                Node::InterpolatedStringNode { .. } => {
+                    checker.on_interpolated_string(&node.as_interpolated_string_node().unwrap())
+                }
+                Node::InterpolatedSymbolNode { .. } => {
+                    checker.on_interpolated_symbol(&node.as_interpolated_symbol_node().unwrap())
+                }
+                Node::InterpolatedXStringNode { .. } => {
+                    checker.on_interpolated_x_string(&node.as_interpolated_x_string_node().unwrap())
+                }
+                Node::InterpolatedRegularExpressionNode { .. } => checker.on_interpolated_regexp(
+                    &node.as_interpolated_regular_expression_node().unwrap(),
+                ),
+                Node::InterpolatedMatchLastLineNode { .. } => checker
+                    .on_interpolated_match_last_line(
+                        &node.as_interpolated_match_last_line_node().unwrap(),
+                    ),
+                _ => {}
+            }
+        }
         checker.offenses
     }
 }
@@ -998,8 +1054,26 @@ fn special_global_name(rest: &[u8]) -> bool {
     first.is_ascii_digit() && rest.iter().all(u8::is_ascii_digit)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+/// The `Lit` of an element of a `%W`/`%I` array (`kind` set by the caller),
+/// if `node` is such an array.
+fn percent_array_lit(node: &ArrayNode<'_>) -> Option<Lit> {
+    let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc()) else {
+        return None;
+    };
+    if !open.as_slice().starts_with(b"%") {
+        return None;
+    }
+    Some(Lit {
+        kind: LitKind::Dstr,
+        heredoc: false,
+        slash: false,
+        delims: delims(&open, &close),
+        percent_array: true,
+    })
+}
+
+impl Checker<'_, '_> {
+    fn on_interpolated_string(&mut self, node: &InterpolatedStringNode<'_>) {
         let heredoc = node
             .opening_loc()
             .is_some_and(|o| o.as_slice().starts_with(b"<<"));
@@ -1015,10 +1089,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             percent_array: false,
         };
         self.on_literal(&node.parts(), lit);
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
+    fn on_interpolated_symbol(&mut self, node: &InterpolatedSymbolNode<'_>) {
         let d = match (node.opening_loc(), node.closing_loc()) {
             (Some(o), Some(c)) => delims(&o, &c),
             _ => None,
@@ -1031,10 +1104,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             percent_array: false,
         };
         self.on_literal(&node.parts(), lit);
-        ruby_prism::visit_interpolated_symbol_node(self, node);
     }
 
-    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
+    fn on_interpolated_x_string(&mut self, node: &InterpolatedXStringNode<'_>) {
         let open = node.opening_loc();
         let d = if open.as_slice().starts_with(b"<<") {
             None
@@ -1049,13 +1121,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             percent_array: false,
         };
         self.on_literal(&node.parts(), lit);
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
+    fn on_interpolated_regexp(&mut self, node: &InterpolatedRegularExpressionNode<'_>) {
         let open = node.opening_loc();
         let lit = Lit {
             kind: LitKind::Regexp,
@@ -1065,13 +1133,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             percent_array: false,
         };
         self.on_literal(&node.parts(), lit);
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
     }
 
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
+    fn on_interpolated_match_last_line(&mut self, node: &InterpolatedMatchLastLineNode<'_>) {
         let open = node.opening_loc();
         let lit = Lit {
             kind: LitKind::Regexp,
@@ -1081,36 +1145,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             percent_array: false,
         };
         self.on_literal(&node.parts(), lit);
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc()) else {
-            return ruby_prism::visit_array_node(self, node);
-        };
-        if !open.as_slice().starts_with(b"%") {
-            return ruby_prism::visit_array_node(self, node);
-        }
-        let mut lit = Lit {
-            kind: LitKind::Dstr,
-            heredoc: false,
-            slash: false,
-            delims: delims(&open, &close),
-            percent_array: true,
-        };
-        for element in node.elements().iter() {
-            if let Some(s) = element.as_interpolated_string_node() {
-                lit.kind = LitKind::Dstr;
-                self.on_literal(&s.parts(), lit);
-                ruby_prism::visit_interpolated_string_node(self, &s);
-            } else if let Some(s) = element.as_interpolated_symbol_node() {
-                lit.kind = LitKind::Dsym;
-                self.on_literal(&s.parts(), lit);
-                ruby_prism::visit_interpolated_symbol_node(self, &s);
-            } else {
-                self.visit(&element);
-            }
-        }
     }
 }
 

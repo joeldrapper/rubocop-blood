@@ -55,11 +55,12 @@
 //!
 //! `ParserEngine: prism` (rubocop-ast's `PrismParser`) goes to the bridge.
 
+use super::nodes::Kind as NodeKind;
 use super::util::{has_parser_args, literal_block, parser_sexp, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Version, Visit};
+use ruby_prism::{Node, Version};
 
 pub const COP_NAME: &str = "Lint/AmbiguousRegexpLiteral";
 
@@ -148,7 +149,13 @@ impl super::ConfiguredCop for Cfg {
             numparam_command: self.numparam_command,
             numparam_slashes: vec![],
         };
-        candidates.visit(&file.parse.node());
+        let index = file.nodes();
+        // The old walk checked the nodes its enter hooks saw.
+        for id in index.ids_of_any(CANDIDATE_KINDS) {
+            if index.entered(id) {
+                candidates.check(index.node(id));
+            }
+        }
         let numparam = candidates.numparam_slashes;
         if !candidates.found && numparam.is_empty() {
             return vec![];
@@ -182,7 +189,22 @@ impl super::ConfiguredCop for Cfg {
             plans: vec![],
             legacy_static: self.legacy_static,
         };
-        walker.visit(&file.parse.node());
+        // The old walk's stack held the ancestors its enter hooks saw,
+        // outermost first; only regexps get past `check`'s first test.
+        for id in index.ids_of_any(REGEXP_KINDS) {
+            if !index.entered(id) {
+                continue;
+            }
+            walker.stack.clear();
+            walker.stack.extend(
+                index
+                    .ancestors(id)
+                    .filter(|&a| index.entered(a))
+                    .map(|a| dup(index.node(a))),
+            );
+            walker.stack.reverse();
+            walker.check(index.node(id));
+        }
         let mut plans = walker.plans;
         for (slash, call) in numparam {
             plans.push((slash, numparam_plan(src, slash, call)));
@@ -272,20 +294,30 @@ struct Walker<'a, 'pr> {
     legacy_static: bool,
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.check(&node);
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.check(&node);
-    }
+/// Another handle to `n` (the old walk's stack held owned nodes).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    unsafe { std::ptr::read(n) }
 }
+
+/// The kinds `regexp_start` recognizes.
+const REGEXP_KINDS: &[NodeKind] = &[
+    NodeKind::RegularExpressionNode,
+    NodeKind::InterpolatedRegularExpressionNode,
+    NodeKind::MatchLastLineNode,
+    NodeKind::InterpolatedMatchLastLineNode,
+];
+
+/// The kinds `Candidates::check` looks at.
+const CANDIDATE_KINDS: &[NodeKind] = &[
+    NodeKind::CallNode,
+    NodeKind::RegularExpressionNode,
+    NodeKind::InterpolatedRegularExpressionNode,
+    NodeKind::MatchLastLineNode,
+    NodeKind::InterpolatedMatchLastLineNode,
+];
 
 /// The `/` a regexp node starts with, and whether Prism made it a
 /// `MatchLastLineNode` (Parser: `match_current_line` around the regexp).
@@ -338,16 +370,6 @@ impl Candidates<'_> {
         {
             self.found = true;
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Candidates<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.check(&node);
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.check(&node);
     }
 }
 

@@ -13,10 +13,11 @@
 //! `PreferredDelimiters` (`%x`, else `default`), `chars` of the string:
 //! upstream joins the first two characters (a missing one is `''`).
 
+use super::nodes::Kind;
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Visit};
+use ruby_prism::Location;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/CommandLiteral";
@@ -125,7 +126,15 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::XStringNode, Kind::InterpolatedXStringNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_x_string_node() {
+                v.on_xstr(&node.location(), &node.opening_loc(), &node.closing_loc());
+            } else if let Some(node) = n.as_interpolated_x_string_node() {
+                v.on_xstr(&node.location(), &node.opening_loc(), &node.closing_loc());
+            }
+        }
         v.offenses
     }
 }
@@ -207,19 +216,5 @@ impl Checker<'_> {
             edits,
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.on_xstr(&node.location(), &node.opening_loc(), &node.closing_loc());
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        self.on_xstr(&node.location(), &node.opening_loc(), &node.closing_loc());
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 }

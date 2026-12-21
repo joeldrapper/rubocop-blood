@@ -26,7 +26,7 @@
 use crate::config::{Config, CopConfig};
 use crate::cops::mixins::allowed_methods::AllowedMethods;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Style/OptionalBooleanParameter";
 pub const COP: super::Cop = super::Cop {
@@ -65,7 +65,9 @@ impl super::ConfiguredCop for Configured {
             allowed: &self.allowed,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.on_def(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -119,12 +121,5 @@ impl Checker<'_> {
                 ..Default::default()
             });
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }

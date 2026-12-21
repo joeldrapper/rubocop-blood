@@ -35,14 +35,12 @@
 //!   which rubocop-native has no equivalent of, so upstream's
 //!   `project_index` is always `nil` here, as it is upstream without the gem.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    CallNode, ClassNode, DefNode, ForwardingSuperNode, LambdaNode, ModuleNode, Node,
-    SingletonClassNode, SuperNode, Visit,
-};
+use ruby_prism::{CallNode, DefNode, Node};
 
 pub const COP_NAME: &str = "Lint/MissingSuper";
 
@@ -111,7 +109,29 @@ impl super::ConfiguredCop for Cfg {
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, n) in nodes.of(Kind::DefNode) {
+            let def = n.as_def_node().unwrap();
+            // `on_def` looks no further at any other method.
+            let name = def.name();
+            if name.as_slice() != b"initialize" && !CALLBACKS.contains(&name.as_slice()) {
+                continue;
+            }
+            // The frames the old walk had pushed, outermost first.
+            w.stack.clear();
+            w.stack
+                .extend(nodes.ancestors(id).filter_map(|a| frame(nodes.node(a))));
+            w.stack.reverse();
+            let range = id + 1..nodes.subtree(id).end;
+            let has_super = [Kind::SuperNode, Kind::ForwardingSuperNode]
+                .iter()
+                .any(|&k| {
+                    let ids = nodes.ids_of(k);
+                    let i = ids.partition_point(|&s| s < range.start);
+                    ids.get(i).is_some_and(|s| range.contains(s))
+                });
+            w.on_def(&def, has_super);
+        }
         w.offenses
     }
 }
@@ -187,27 +207,6 @@ fn class_new_arg(call: &CallNode<'_>) -> Option<Option<String>> {
     Some(const_name(&arg))
 }
 
-#[derive(Default)]
-struct SuperFinder {
-    found: bool,
-}
-
-impl<'pr> Visit<'pr> for SuperFinder {
-    fn visit_super_node(&mut self, _node: &SuperNode<'pr>) {
-        self.found = true;
-    }
-
-    fn visit_forwarding_super_node(&mut self, _node: &ForwardingSuperNode<'pr>) {
-        self.found = true;
-    }
-}
-
-fn contains_super(node: &DefNode<'_>) -> bool {
-    let mut f = SuperFinder::default();
-    ruby_prism::visit_def_node(&mut f, node);
-    f.found
-}
-
 impl Walker<'_> {
     fn allowed(&self, name: &Option<String>) -> bool {
         name.as_ref()
@@ -247,13 +246,13 @@ impl Walker<'_> {
         }
     }
 
-    fn on_def(&mut self, node: &DefNode<'_>) {
+    fn on_def(&mut self, node: &DefNode<'_>, has_super: bool) {
         let name = node.name();
         let name = name.as_slice();
         let message = if node.receiver().is_none() {
             let initialize = name == b"initialize";
             let callback = self.callback_method_def(name);
-            if !(initialize || callback) || contains_super(node) {
+            if !(initialize || callback) || has_super {
                 return;
             }
             if initialize && self.inside_class_with_stateful_parent() {
@@ -264,7 +263,7 @@ impl Walker<'_> {
                 return;
             }
         } else {
-            if !self.callback_method_def(name) || contains_super(node) {
+            if !self.callback_method_def(name) || has_super {
                 return;
             }
             CALLBACK_MSG
@@ -279,69 +278,30 @@ impl Walker<'_> {
             None,
         ));
     }
-
-    fn with_frame(&mut self, frame: Frame, f: impl FnOnce(&mut Self)) {
-        self.stack.push(frame);
-        f(self);
-        self.stack.pop();
-    }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
+/// The frame the old walk pushed while visiting `node`, if any.
+fn frame(node: &Node<'_>) -> Option<Frame> {
+    if let Some(c) = node.as_class_node() {
+        return Some(Frame::Class(c.superclass().map(|s| const_name(&s))));
     }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        let parent = node.superclass().map(|s| const_name(&s));
-        self.with_frame(Frame::Class(parent), |w| {
-            ruby_prism::visit_class_node(w, node)
-        });
+    if node.as_module_node().is_some() || node.as_singleton_class_node().is_some() {
+        return Some(Frame::Scope);
     }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.with_frame(Frame::Scope, |w| ruby_prism::visit_module_node(w, node));
+    if let Some(c) = node.as_call_node() {
+        return c
+            .block()
+            .is_some_and(|b| b.as_block_node().is_some())
+            .then(|| Frame::Block(class_new_arg(&c)));
     }
-
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        self.with_frame(Frame::Scope, |w| {
-            ruby_prism::visit_singleton_class_node(w, node)
-        });
+    if let Some(c) = node.as_super_node() {
+        return c
+            .block()
+            .is_some_and(|b| b.as_block_node().is_some())
+            .then_some(Frame::Block(None));
     }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            let frame = Frame::Block(class_new_arg(node));
-            self.with_frame(frame, |w| ruby_prism::visit_call_node(w, node));
-        } else {
-            ruby_prism::visit_call_node(self, node);
-        }
+    if let Some(c) = node.as_forwarding_super_node() {
+        return c.block().is_some().then_some(Frame::Block(None));
     }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            self.with_frame(Frame::Block(None), |w| {
-                ruby_prism::visit_super_node(w, node)
-            });
-        } else {
-            ruby_prism::visit_super_node(self, node);
-        }
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if node.block().is_some() {
-            self.with_frame(Frame::Block(None), |w| {
-                ruby_prism::visit_forwarding_super_node(w, node)
-            });
-        } else {
-            ruby_prism::visit_forwarding_super_node(self, node);
-        }
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.with_frame(Frame::Block(None), |w| {
-            ruby_prism::visit_lambda_node(w, node)
-        });
-    }
+    node.as_lambda_node().map(|_| Frame::Block(None))
 }

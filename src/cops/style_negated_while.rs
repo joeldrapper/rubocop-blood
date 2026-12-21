@@ -24,9 +24,10 @@
 //! unwrapping loop call `begin_type?` on `nil`; upstream's `NoMethodError`
 //! is reported as a cop error at the loop node, with no offense.
 
+use super::nodes::Kind;
 use super::style_negated_if::negative_conditional::{self, Negation};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, UntilNode, Visit, WhileNode};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/NegatedWhile";
 
@@ -65,7 +66,29 @@ impl super::ConfiguredCop for Config {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::WhileNode, Kind::UntilNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_while_node() {
+                if !node.is_begin_modifier() {
+                    v.check(
+                        node.location(),
+                        node.while_keyword_loc(),
+                        node.predicate(),
+                        ("while", "until"),
+                    );
+                }
+            } else if let Some(node) = n.as_until_node()
+                && !node.is_begin_modifier()
+            {
+                v.check(
+                    node.location(),
+                    node.until_keyword_loc(),
+                    node.predicate(),
+                    ("until", "while"),
+                );
+            }
+        }
         v.offenses
     }
 }
@@ -113,31 +136,5 @@ impl Checker<'_, '_> {
                 });
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.check(
-                node.location(),
-                node.while_keyword_loc(),
-                node.predicate(),
-                ("while", "until"),
-            );
-        }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.check(
-                node.location(),
-                node.until_keyword_loc(),
-                node.predicate(),
-                ("until", "while"),
-            );
-        }
-        ruby_prism::visit_until_node(self, node);
     }
 }

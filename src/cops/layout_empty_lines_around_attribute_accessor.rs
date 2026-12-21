@@ -35,12 +35,13 @@
 
 use super::FileContext;
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::Kind as NodeKind;
 use super::util::{has_parser_args, line_end_of, send_range};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::directives::{Comment, DirectiveComment};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Node, StatementsNode};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
@@ -108,7 +109,80 @@ impl super::ConfiguredCop for Cfg {
             next: HashMap::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            NodeKind::ProgramNode,
+            NodeKind::StatementsNode,
+            NodeKind::BeginNode,
+            NodeKind::CallNode,
+            NodeKind::SuperNode,
+            NodeKind::YieldNode,
+            NodeKind::ReturnNode,
+            NodeKind::NextNode,
+            NodeKind::BreakNode,
+            NodeKind::ArrayNode,
+            NodeKind::AssocNode,
+            NodeKind::AndNode,
+            NodeKind::OrNode,
+            NodeKind::RangeNode,
+            NodeKind::FlipFlopNode,
+            NodeKind::WhileNode,
+            NodeKind::UntilNode,
+            NodeKind::ForNode,
+            NodeKind::CaseNode,
+            NodeKind::CaseMatchNode,
+            NodeKind::WhenNode,
+            NodeKind::RescueModifierNode,
+            NodeKind::RescueNode,
+            NodeKind::MatchPredicateNode,
+            NodeKind::MatchRequiredNode,
+            NodeKind::ClassNode,
+            NodeKind::SingletonClassNode,
+            NodeKind::IfNode,
+            NodeKind::UnlessNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                NodeKind::ProgramNode => v.enter_program(&node.as_program_node().unwrap()),
+                NodeKind::StatementsNode => v.enter_statements(&node.as_statements_node().unwrap()),
+                NodeKind::BeginNode => v.enter_begin(&node.as_begin_node().unwrap()),
+                NodeKind::CallNode => v.enter_call(&node.as_call_node().unwrap()),
+                NodeKind::SuperNode => v.enter_super(&node.as_super_node().unwrap()),
+                NodeKind::YieldNode => v.enter_yield(&node.as_yield_node().unwrap()),
+                NodeKind::ReturnNode => v.enter_return(&node.as_return_node().unwrap()),
+                NodeKind::NextNode => v.enter_next(&node.as_next_node().unwrap()),
+                NodeKind::BreakNode => v.enter_break(&node.as_break_node().unwrap()),
+                NodeKind::ArrayNode => v.enter_array(&node.as_array_node().unwrap()),
+                NodeKind::AssocNode => v.enter_assoc(&node.as_assoc_node().unwrap()),
+                NodeKind::AndNode => v.enter_and(&node.as_and_node().unwrap()),
+                NodeKind::OrNode => v.enter_or(&node.as_or_node().unwrap()),
+                NodeKind::RangeNode => v.enter_range(&node.as_range_node().unwrap()),
+                NodeKind::FlipFlopNode => v.enter_flip_flop(&node.as_flip_flop_node().unwrap()),
+                NodeKind::WhileNode => v.enter_while(&node.as_while_node().unwrap()),
+                NodeKind::UntilNode => v.enter_until(&node.as_until_node().unwrap()),
+                NodeKind::ForNode => v.enter_for(&node.as_for_node().unwrap()),
+                NodeKind::CaseNode => v.enter_case(&node.as_case_node().unwrap()),
+                NodeKind::CaseMatchNode => v.enter_case_match(&node.as_case_match_node().unwrap()),
+                NodeKind::WhenNode => v.enter_when(&node.as_when_node().unwrap()),
+                NodeKind::RescueModifierNode => {
+                    v.enter_rescue_modifier(&node.as_rescue_modifier_node().unwrap())
+                }
+                NodeKind::RescueNode => v.enter_rescue(&node.as_rescue_node().unwrap()),
+                NodeKind::MatchPredicateNode => {
+                    v.enter_match_predicate(&node.as_match_predicate_node().unwrap())
+                }
+                NodeKind::MatchRequiredNode => {
+                    v.enter_match_required(&node.as_match_required_node().unwrap())
+                }
+                NodeKind::ClassNode => v.enter_class(&node.as_class_node().unwrap()),
+                NodeKind::SingletonClassNode => {
+                    v.enter_singleton_class(&node.as_singleton_class_node().unwrap())
+                }
+                NodeKind::IfNode => v.enter_if(&node.as_if_node().unwrap()),
+                NodeKind::UnlessNode => v.enter_unless(&node.as_unless_node().unwrap()),
+                _ => unreachable!(),
+            }
+        }
         v.offenses
     }
 }
@@ -380,22 +454,20 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
+impl Checker<'_, '_> {
+    fn enter_program<'pr>(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
         let stmts = node.statements().body();
         if stmts.len() == 1 {
             self.set(&stmts.iter().next().unwrap(), Some(Next::Root));
         }
-        ruby_prism::visit_program_node(self, node);
     }
 
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+    fn enter_statements<'pr>(&mut self, node: &StatementsNode<'pr>) {
         let stmts: Vec<Node<'pr>> = node.body().iter().collect();
         self.set_list(&stmts);
-        ruby_prism::visit_statements_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+    fn enter_begin<'pr>(&mut self, node: &ruby_prism::BeginNode<'pr>) {
         if let Some(body) = node.statements()
             && body.body().len() == 1
         {
@@ -412,174 +484,147 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             };
             self.set(&stmt, next);
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn enter_call<'pr>(&mut self, node: &CallNode<'pr>) {
         self.set_args(node.arguments(), node.block());
         self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+    fn enter_super<'pr>(&mut self, node: &ruby_prism::SuperNode<'pr>) {
         self.set_args(node.arguments(), node.block());
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+    fn enter_yield<'pr>(&mut self, node: &ruby_prism::YieldNode<'pr>) {
         self.set_args(node.arguments(), None);
-        ruby_prism::visit_yield_node(self, node);
     }
 
-    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+    fn enter_return<'pr>(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
         self.set_args(node.arguments(), None);
-        ruby_prism::visit_return_node(self, node);
     }
 
-    fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+    fn enter_next<'pr>(&mut self, node: &ruby_prism::NextNode<'pr>) {
         self.set_args(node.arguments(), None);
-        ruby_prism::visit_next_node(self, node);
     }
 
-    fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+    fn enter_break<'pr>(&mut self, node: &ruby_prism::BreakNode<'pr>) {
         self.set_args(node.arguments(), None);
-        ruby_prism::visit_break_node(self, node);
     }
 
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
+    fn enter_array<'pr>(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
         let elems: Vec<Node<'pr>> = node.elements().iter().collect();
         self.set_list(&elems);
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_assoc_node(&mut self, node: &ruby_prism::AssocNode<'pr>) {
+    fn enter_assoc<'pr>(&mut self, node: &ruby_prism::AssocNode<'pr>) {
         self.set_list(&[node.key(), node.value()]);
-        ruby_prism::visit_assoc_node(self, node);
     }
 
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+    fn enter_and<'pr>(&mut self, node: &ruby_prism::AndNode<'pr>) {
         self.set_list(&[node.left(), node.right()]);
-        ruby_prism::visit_and_node(self, node);
     }
 
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+    fn enter_or<'pr>(&mut self, node: &ruby_prism::OrNode<'pr>) {
         self.set_list(&[node.left(), node.right()]);
-        ruby_prism::visit_or_node(self, node);
     }
 
-    fn visit_range_node(&mut self, node: &ruby_prism::RangeNode<'pr>) {
+    fn enter_range<'pr>(&mut self, node: &ruby_prism::RangeNode<'pr>) {
         if let (Some(l), Some(r)) = (node.left(), node.right()) {
             self.set_list(&[l, r]);
         }
-        ruby_prism::visit_range_node(self, node);
     }
 
-    fn visit_flip_flop_node(&mut self, node: &ruby_prism::FlipFlopNode<'pr>) {
+    fn enter_flip_flop<'pr>(&mut self, node: &ruby_prism::FlipFlopNode<'pr>) {
         if let (Some(l), Some(r)) = (node.left(), node.right()) {
             self.set_list(&[l, r]);
         }
-        ruby_prism::visit_flip_flop_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+    fn enter_while<'pr>(&mut self, node: &ruby_prism::WhileNode<'pr>) {
         let next = self.body_info(node.statements());
         self.set(&node.predicate(), next);
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+    fn enter_until<'pr>(&mut self, node: &ruby_prism::UntilNode<'pr>) {
         let next = self.body_info(node.statements());
         self.set(&node.predicate(), next);
-        ruby_prism::visit_until_node(self, node);
     }
 
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+    fn enter_for<'pr>(&mut self, node: &ruby_prism::ForNode<'pr>) {
         let next = self.body_info(node.statements());
         self.set(&node.collection(), next);
-        ruby_prism::visit_for_node(self, node);
     }
 
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+    fn enter_case<'pr>(&mut self, node: &ruby_prism::CaseNode<'pr>) {
         if let (Some(p), Some(w)) = (node.predicate(), node.conditions().iter().next()) {
             let next = Next::Node(self.line0(w.location().start() as usize), Kind::Other);
             self.set(&p, Some(next));
         }
-        ruby_prism::visit_case_node(self, node);
     }
 
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+    fn enter_case_match<'pr>(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
         if let (Some(p), Some(w)) = (node.predicate(), node.conditions().iter().next()) {
             let next = Next::Node(self.line0(w.location().start() as usize), Kind::Other);
             self.set(&p, Some(next));
         }
-        ruby_prism::visit_case_match_node(self, node);
     }
 
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
+    fn enter_when<'pr>(&mut self, node: &ruby_prism::WhenNode<'pr>) {
         let conds: Vec<Node<'pr>> = node.conditions().iter().collect();
         self.set_list(&conds);
         if let Some(last) = conds.last() {
             let next = self.body_info(node.statements());
             self.set(last, next);
         }
-        ruby_prism::visit_when_node(self, node);
     }
 
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
+    fn enter_rescue_modifier<'pr>(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
         let next = Next::Node(self.line0(node.keyword_loc().start() as usize), Kind::Other);
         self.set(&node.expression(), Some(next));
-        ruby_prism::visit_rescue_modifier_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn enter_rescue<'pr>(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         // `(resbody (array exc...) var body)`
         let excs: Vec<Node<'pr>> = node.exceptions().iter().collect();
         self.set_list(&excs);
-        ruby_prism::visit_rescue_node(self, node);
     }
 
-    fn visit_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
+    fn enter_match_predicate<'pr>(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
         self.set_list(&[node.value(), node.pattern()]);
-        ruby_prism::visit_match_predicate_node(self, node);
     }
 
-    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
+    fn enter_match_required<'pr>(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
         self.set_list(&[node.value(), node.pattern()]);
-        ruby_prism::visit_match_required_node(self, node);
     }
 
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+    fn enter_class<'pr>(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         // `(class name superclass body)`
         if let Some(sup) = node.superclass() {
             let next = self.node_body_info(node.body());
             self.set(&sup, next);
         }
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+    fn enter_singleton_class<'pr>(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
         // `(sclass expr body)`
         let next = self.node_body_info(node.body());
         self.set(&node.expression(), next);
-        ruby_prism::visit_singleton_class_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+    fn enter_if<'pr>(&mut self, node: &ruby_prism::IfNode<'pr>) {
         self.set(&node.predicate(), Some(Next::If));
         self.set_if_body(node.statements());
         if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
             self.set_if_body(e.statements());
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn enter_unless<'pr>(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         self.set(&node.predicate(), Some(Next::If));
         self.set_if_body(node.statements());
         if let Some(e) = node.else_clause() {
             self.set_if_body(e.statements());
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 }
 

@@ -14,10 +14,10 @@
 //!   same as Parser's expression (from the left operand, or the operator when
 //!   there is none, to the right operand, or the operator when there is none).
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{FlipFlopNode, Visit};
 
 pub const COP_NAME: &str = "Lint/FlipFlop";
 
@@ -49,34 +49,21 @@ impl super::NativeCop for FlipFlop {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
-        w.offenses
-    }
-}
-
-struct Walker {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_flip_flop_node(&mut self, node: &FlipFlopNode<'pr>) {
-        let loc = node.location();
-        let (begin, end) = (loc.start() as usize, loc.end() as usize);
-        if !self
-            .offenses
-            .iter()
-            .any(|o| o.begin == begin && o.end == end)
-        {
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                MSG.to_string(),
-                begin,
-                end,
-                None,
-            ));
+        let mut offenses: Vec<Offense> = vec![];
+        for (_, node) in file.nodes().of(Kind::FlipFlopNode) {
+            let loc = node.location();
+            let (begin, end) = (loc.start() as usize, loc.end() as usize);
+            if !offenses.iter().any(|o| o.begin == begin && o.end == end) {
+                offenses.push(offense(
+                    COP_NAME,
+                    Severity::Warning,
+                    MSG.to_string(),
+                    begin,
+                    end,
+                    None,
+                ));
+            }
         }
-        ruby_prism::visit_flip_flop_node(self, node);
+        offenses
     }
 }

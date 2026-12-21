@@ -54,13 +54,14 @@ use super::mixins::allowed_identifiers::Identifiers;
 use super::mixins::configurable_formatting::class_emitter_method;
 use super::mixins::configurable_naming::NamingStyle;
 use super::mixins::forbidden_pattern::ForbiddenPatterns;
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::{self, is_global_const, offense, send_range};
 use crate::config::value::{Regexp, inspect_str};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
 use crate::source::{Quote, SourceFile};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -187,18 +188,37 @@ impl super::ConfiguredCop for Cfg {
         } else {
             Enc::Transcoded
         };
+        let nodes = file.nodes();
         let mut w = Walker {
             cfg: self,
             source: file.source,
             enc,
             src: &file.source.raw,
             path: file.path.to_string_lossy().into_owned(),
-            stack: Vec::new(),
+            nodes,
+            cur: 0,
             offenses: Vec::new(),
             seen: HashSet::new(),
             errors: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::AliasMethodNode, Kind::CallNode]) {
+            w.cur = id;
+            let n = nodes.node(id);
+            if let Some(d) = n.as_def_node() {
+                w.on_def(&d);
+            } else if let Some(node) = n.as_alias_method_node() {
+                if let Some(lit) = node
+                    .new_name()
+                    .as_symbol_node()
+                    .and_then(|_| w.literal(&node.new_name()))
+                {
+                    let at = node.location().start() as usize;
+                    let _ = w.handle_method_name(Target::Lit(&lit), at);
+                }
+            } else if let Some(c) = n.as_call_node() {
+                w.on_send(&c);
+            }
+        }
         if !w.errors.is_empty() {
             let idx = file.source.line_index();
             for (begin, class) in w.errors {
@@ -304,8 +324,9 @@ struct Walker<'a, 'pr> {
     src: &'a [u8],
     /// `__FILE__`'s value.
     path: String,
-    /// Every Prism branch node from the root down to the current one.
-    stack: Vec<Node<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
+    /// The node whose callback runs.
+    cur: Id,
     offenses: Vec<Offense>,
     /// Ranges already reported (`Base#add_offense` drops repeats).
     seen: HashSet<(usize, usize)>,
@@ -543,6 +564,44 @@ impl<'pr> Walker<'_, 'pr> {
         })
     }
 
+    /// The old walk's ancestor stack for the def at `self.cur` (every node
+    /// `visit_branch_node_enter` saw, plus the `StatementsNode`s and
+    /// `RescueNode`s the visitor reaches through typed fields), root first,
+    /// as far as `class_emitter_method` reads it. It reads down from the
+    /// def only through statements, programs and defs, and stops at the
+    /// first other node, so the stack starts there, with the def's receiver
+    /// standing in for that node: it is neither of those kinds either (a
+    /// def as receiver needs parentheses). Without a receiver the def alone
+    /// is enough: it is not a `defs`.
+    fn emitter_stack(&self, def: &ruby_prism::DefNode<'pr>) -> Vec<Node<'pr>> {
+        let nodes = self.nodes;
+        let mut stack = vec![def.as_node()];
+        let Some(stand_in) = def.receiver() else {
+            return stack;
+        };
+        let mut stand_in = Some(stand_in);
+        for a in nodes.ancestors(self.cur) {
+            if !(nodes.entered(a)
+                || matches!(nodes.kind(a), Kind::StatementsNode | Kind::RescueNode))
+            {
+                continue;
+            }
+            let n = nodes.node(a);
+            if let Some(s) = n.as_statements_node() {
+                stack.push(s.as_node());
+            } else if let Some(p) = n.as_program_node() {
+                stack.push(p.as_node());
+            } else if let Some(d) = n.as_def_node() {
+                stack.push(d.as_node());
+            } else {
+                stack.extend(stand_in.take());
+                break;
+            }
+        }
+        stack.reverse();
+        stack
+    }
+
     /// `on_def` / `on_defs`.
     fn on_def(&mut self, node: &ruby_prism::DefNode<'pr>) {
         let name_bytes = node.name().as_slice();
@@ -576,7 +635,7 @@ impl<'pr> Walker<'_, 'pr> {
         if self.format_match(&name) {
             return;
         }
-        match class_emitter_method(&self.stack, name_bytes) {
+        match class_emitter_method(&self.emitter_stack(node), name_bytes) {
             Err(()) => self.errors.push((at, ErrClass::NoMethod)),
             Ok(true) => {}
             Ok(false) => self.add_style(begin, end),
@@ -849,74 +908,6 @@ fn parser_dsym(src: &[u8], s: &ruby_prism::SymbolNode<'_>) -> bool {
     let content = s.content_loc();
     let (begin, end) = (content.start() as usize, content.end() as usize);
     begin == end || splits_lines(src, begin, end, opening.starts_with(b":\""))
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Prism's walker reaches a child of a concrete type (the statements of
-    // a program, `if`, `begin` and the like; a `rescue` clause) without the
-    // enter/leave hooks: put those two on the stack here.
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let loc = node.location();
-        let pushed = self.stack.last().is_some_and(|n| {
-            n.as_statements_node().is_some_and(|s| {
-                s.location().start() == loc.start() && s.location().end() == loc.end()
-            })
-        });
-        if pushed {
-            ruby_prism::visit_statements_node(self, node);
-        } else {
-            self.stack.push(node.as_node());
-            ruby_prism::visit_statements_node(self, node);
-            self.stack.pop();
-        }
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let loc = node.location();
-        let pushed = self.stack.last().is_some_and(|n| {
-            n.as_rescue_node().is_some_and(|s| {
-                s.location().start() == loc.start() && s.location().end() == loc.end()
-            })
-        });
-        if pushed {
-            ruby_prism::visit_rescue_node(self, node);
-        } else {
-            self.stack.push(node.as_node());
-            ruby_prism::visit_rescue_node(self, node);
-            self.stack.pop();
-        }
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_alias_method_node(&mut self, node: &ruby_prism::AliasMethodNode<'pr>) {
-        if let Some(lit) = node
-            .new_name()
-            .as_symbol_node()
-            .and_then(|_| self.literal(&node.new_name()))
-        {
-            let at = node.location().start() as usize;
-            let _ = self.handle_method_name(Target::Lit(&lit), at);
-        }
-        ruby_prism::visit_alias_method_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

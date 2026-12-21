@@ -11,10 +11,10 @@
 //! all the optionals exactly when some `posts` entry is a
 //! `RequiredParameterNode`. No correction; the cop has no options.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{DefNode, Visit};
 
 pub const COP_NAME: &str = "Style/OptionalArguments";
 const MSG: &str = "Optional arguments should appear at the end of the argument list.";
@@ -48,22 +48,14 @@ impl super::NativeCop for OptionalArguments {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &ruby_prism::Node<'_>) -> Vec<Offense> {
-    let mut v = Visitor { offenses: vec![] };
-    v.visit(root);
-    v.offenses
-}
-
-struct Visitor {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Visitor {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for (_, node) in nodes.of(Kind::DefNode) {
+        let node = node.as_def_node().unwrap();
         if let Some(params) = node.parameters() {
             let arg_after = params
                 .posts()
@@ -72,7 +64,7 @@ impl<'pr> Visit<'pr> for Visitor {
             if arg_after {
                 for opt in params.optionals().iter() {
                     let loc = opt.location();
-                    self.offenses.push(offense(
+                    offenses.push(offense(
                         COP_NAME,
                         Severity::Convention,
                         MSG.to_string(),
@@ -83,8 +75,8 @@ impl<'pr> Visit<'pr> for Visitor {
                 }
             }
         }
-        ruby_prism::visit_def_node(self, node);
     }
+    offenses
 }
 
 #[cfg(test)]
@@ -93,7 +85,7 @@ mod tests {
 
     fn offsets(code: &str) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(code.as_bytes());
-        let mut v: Vec<_> = check(&parse.node())
+        let mut v: Vec<_> = check(&NodeIndex::build(&parse.node()))
             .iter()
             .map(|o| (o.begin, o.end))
             .collect();

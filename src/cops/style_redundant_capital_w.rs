@@ -11,7 +11,7 @@
 use super::style_string_literals::double_quotes_required;
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ArrayNode, Node, Visit};
+use ruby_prism::ArrayNode;
 
 pub const COP_NAME: &str = "Style/RedundantCapitalW";
 
@@ -48,13 +48,13 @@ impl super::NativeCop for RedundantCapitalW {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+pub fn check(nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    v.walk(nodes);
     v.offenses
 }
 
@@ -101,9 +101,15 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+impl Checker {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::ArrayNode) {
+            self.at_array(&node.as_array_node().unwrap());
+        }
+    }
+
+    fn at_array(&mut self, node: &ArrayNode<'_>) {
         self.check(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }

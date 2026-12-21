@@ -94,14 +94,24 @@ impl super::NativeCop for DuplicateElsifCondition {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, file.parse, self.ruby34, self.whitequark)
+        let index = file.nodes();
+        let ifs = index.of(super::nodes::Kind::IfNode).map(|(_, n)| n);
+        check(
+            &file.source.raw,
+            file.parse,
+            ifs,
+            self.ruby34,
+            self.whitequark,
+        )
     }
 }
 
-/// Runs the cop over one parsed file.
-pub fn check(
+/// Runs the cop over one parsed file, whose `IfNode`s are `ifs` (in
+/// preorder: the order the old walk's `visit_if_node` reached them).
+pub fn check<'n, 'pr: 'n>(
     src: &[u8],
     parse: &ruby_prism::ParseResult<'_>,
+    ifs: impl IntoIterator<Item = &'n Node<'pr>>,
     ruby34: bool,
     whitequark: bool,
 ) -> Vec<Offense> {
@@ -117,7 +127,11 @@ pub fn check(
         offenses: vec![],
         seen: HashSet::new(),
     };
-    w.visit(&parse.node());
+    for node in ifs {
+        if let Some(n) = node.as_if_node() {
+            w.on_if(&n);
+        }
+    }
     w.offenses
 }
 
@@ -177,13 +191,6 @@ impl Walker<'_> {
             previous.push(fp);
             cur = else_if(&n);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
     }
 }
 
@@ -868,7 +875,9 @@ mod tests {
 
     fn offsets_engine(code: &str, whitequark: bool) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(code.as_bytes());
-        let mut v: Vec<_> = check(code.as_bytes(), &parse, true, whitequark)
+        let index = crate::cops::nodes::NodeIndex::build(&parse.node());
+        let ifs = index.of(crate::cops::nodes::Kind::IfNode).map(|(_, n)| n);
+        let mut v: Vec<_> = check(code.as_bytes(), &parse, ifs, true, whitequark)
             .iter()
             .map(|o| (o.begin, o.end))
             .collect();

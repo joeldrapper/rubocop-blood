@@ -33,7 +33,7 @@
 use super::util::{BlockKind, block_kind, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/RedundantWithIndex";
 
@@ -79,7 +79,11 @@ impl super::ConfiguredCop for Cfg {
             numblock: self.numblock,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if let Some(block) = literal_block(&node) {
+                w.on_block(&node, &block);
+            }
+        }
         w.offenses
     }
 }
@@ -191,14 +195,5 @@ fn remove(begin: usize, end: usize) -> Edit {
         end,
         replacement: vec![],
         replacement_json: None,
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = literal_block(node) {
-            self.on_block(node, &block);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }

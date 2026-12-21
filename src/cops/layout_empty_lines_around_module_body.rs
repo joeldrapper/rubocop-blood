@@ -11,9 +11,8 @@
 //! [`Body::from_prism`] maps onto Parser's body node.
 
 use super::mixins::empty_lines_around_body::{Body, Checker, Style, Target, first_line, last_line};
+use super::nodes::Kind;
 use crate::offense::Offense;
-use crate::source::SourceFile;
-use ruby_prism::{ModuleNode, Visit};
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundModuleBody";
 /// `KIND`.
@@ -62,35 +61,23 @@ impl super::NativeCop for EmptyLinesAroundModuleBody {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut v = Visitor {
-            src: file.source,
-            checker: Checker::new(file, COP_NAME, KIND, self.style),
-        };
-        v.visit(&file.parse.node());
-        v.checker.into_offenses()
-    }
-}
-
-struct Visitor<'a, 'f> {
-    src: &'a SourceFile,
-    checker: Checker<'a, 'f>,
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    /// `on_module(node)`.
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        let src = self.src;
-        let loc = node.location();
-        let first = first_line(src, &loc);
-        let last = last_line(src, &loc);
-        let target = Target {
-            first_line: first,
-            last_line: last,
-            single_line: first == last,
-        };
-        let body = Body::from_prism(src, node.body());
-        self.checker.check(target, body.as_ref(), None);
-        ruby_prism::visit_module_node(self, node);
+        let src = file.source;
+        let mut checker = Checker::new(file, COP_NAME, KIND, self.style);
+        // `on_module(node)`.
+        for (_, node) in file.nodes().of(Kind::ModuleNode) {
+            let node = node.as_module_node().unwrap();
+            let loc = node.location();
+            let first = first_line(src, &loc);
+            let last = last_line(src, &loc);
+            let target = Target {
+                first_line: first,
+                last_line: last,
+                single_line: first == last,
+            };
+            let body = Body::from_prism(src, node.body());
+            checker.check(target, body.as_ref(), None);
+        }
+        checker.into_offenses()
     }
 }
 

@@ -46,11 +46,12 @@
 //! still pops elements for later candidates; the `+` substitution runs
 //! after the extension is removed.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::value::Regexp;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Naming/FileName";
 
@@ -269,7 +270,7 @@ impl Cfg {
             found: false,
             error: None,
         };
-        s.visit(&file.parse.node());
+        s.run(file.nodes());
         match s.error {
             Some(class) => Err(class),
             None => Ok(s.found),
@@ -979,68 +980,60 @@ fn const_def(src: &SourceFile, path: &Node<'_>) -> Option<Def> {
     })
 }
 
-impl<'pr> Visit<'pr> for Search<'_> {
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        if self.done() {
-            return;
+impl Search<'_> {
+    /// The old walk: every class, module, `class << x` and constant
+    /// assignment in preorder, each one's `Ancestor` on the stack while its
+    /// subtree is searched, stopping once `done`.
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        // Where the subtree of each `self.ancestors` entry ends.
+        let mut open: Vec<Id> = vec![];
+        for id in nodes.ids_of_any(&[
+            Kind::ClassNode,
+            Kind::ModuleNode,
+            Kind::SingletonClassNode,
+            Kind::ConstantWriteNode,
+            Kind::ConstantPathWriteNode,
+        ]) {
+            if self.done() {
+                return;
+            }
+            while open.last().is_some_and(|&end| end <= id) {
+                open.pop();
+                self.ancestors.pop();
+            }
+            let n = nodes.node(id);
+            let anc = if let Some(node) = n.as_class_node() {
+                let def = const_def(self.src, &node.constant_path());
+                self.candidate(def.as_ref());
+                Ancestor::Module(def)
+            } else if let Some(node) = n.as_module_node() {
+                let def = const_def(self.src, &node.constant_path());
+                self.candidate(def.as_ref());
+                Ancestor::Module(def)
+            } else if n.as_singleton_class_node().is_some() {
+                Ancestor::Sclass
+            } else if let Some(node) = n.as_constant_write_node() {
+                self.casgn(
+                    name_of(self.src, node.name()),
+                    Chain::default(),
+                    &node.value(),
+                )
+            } else if let Some(node) = n.as_constant_path_write_node() {
+                let target = node.target();
+                match target.name() {
+                    Some(name) => self.casgn(
+                        name_of(self.src, name),
+                        chain(self.src, target.parent()),
+                        &node.value(),
+                    ),
+                    None => Ancestor::Module(None),
+                }
+            } else {
+                continue;
+            };
+            open.push(nodes.subtree(id).end);
+            self.ancestors.push(anc);
         }
-        let def = const_def(self.src, &node.constant_path());
-        self.candidate(def.as_ref());
-        self.ancestors.push(Ancestor::Module(def));
-        ruby_prism::visit_class_node(self, node);
-        self.ancestors.pop();
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        if self.done() {
-            return;
-        }
-        let def = const_def(self.src, &node.constant_path());
-        self.candidate(def.as_ref());
-        self.ancestors.push(Ancestor::Module(def));
-        ruby_prism::visit_module_node(self, node);
-        self.ancestors.pop();
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        if self.done() {
-            return;
-        }
-        self.ancestors.push(Ancestor::Sclass);
-        ruby_prism::visit_singleton_class_node(self, node);
-        self.ancestors.pop();
-    }
-
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        if self.done() {
-            return;
-        }
-        let anc = self.casgn(
-            name_of(self.src, node.name()),
-            Chain::default(),
-            &node.value(),
-        );
-        self.ancestors.push(anc);
-        ruby_prism::visit_constant_write_node(self, node);
-        self.ancestors.pop();
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        if self.done() {
-            return;
-        }
-        let target = node.target();
-        let anc = match target.name() {
-            Some(name) => self.casgn(
-                name_of(self.src, name),
-                chain(self.src, target.parent()),
-                &node.value(),
-            ),
-            None => Ancestor::Module(None),
-        };
-        self.ancestors.push(anc);
-        ruby_prism::visit_constant_path_write_node(self, node);
-        self.ancestors.pop();
     }
 }
 

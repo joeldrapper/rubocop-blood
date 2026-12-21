@@ -123,6 +123,18 @@ impl super::NativeCop for RedundantBegin {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Every offense is a `kwbegin`: without one the walk (with its
+        // stack, `unless` order and replay) has nothing to report.
+        let kwbegin = file
+            .nodes()
+            .of(super::nodes::Kind::BeginNode)
+            .any(|(_, n)| {
+                n.as_begin_node()
+                    .is_some_and(|b| b.begin_keyword_loc().is_some())
+            });
+        if !kwbegin {
+            return vec![];
+        }
         let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
         let (offenses, errors) = check(file.source, &file.parse.node(), self, &enabled);
         let idx = file.source.line_index();

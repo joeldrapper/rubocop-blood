@@ -119,6 +119,15 @@ impl Config {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Only bare access modifiers are flagged: without one, skip the walk
+        // (its `in_macro_scope?` state machine stays as it is).
+        if !file
+            .nodes()
+            .of(super::nodes::Kind::CallNode)
+            .any(|(_, n)| bare_access_modifier_declaration(n))
+        {
+            return vec![];
+        }
         let mut v = Checker {
             cfg: self,
             file,

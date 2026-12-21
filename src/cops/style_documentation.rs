@@ -50,6 +50,7 @@
 //! `docs/project-index.md`); without an index upstream is file-local, which
 //! is what runs here.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::config::{Config as RcConfig, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -156,8 +157,9 @@ impl super::ConfiguredCop for Configured {
         let lines = file.source.line_index();
         // Names and source text as Parser's buffer has them: in UTF-8.
         let decode = |b: &[u8]| file.source.decode_bytes(b).into_owned();
-        let (offenses, raised) = check(
+        let (offenses, raised) = check_indexed(
             &file.source.raw,
+            file.nodes(),
             &file.parse.node(),
             &comments,
             lines,
@@ -1605,27 +1607,82 @@ struct Ctx<'a, 'pr, 's> {
 /// Re-encodes bytes of the file's source encoding to UTF-8.
 pub type Decode<'a> = dyn Fn(&[u8]) -> String + Sync + 'a;
 
-/// Whether the file has a class or module at all.
-/// Whether the file has a class or module at all, and how deep it nests.
-#[derive(Default)]
-struct Scan {
-    namespace: bool,
-    depth: usize,
-    max_depth: usize,
+/// How deep the file's Prism tree nests, counted as ruby-prism's `Visit`
+/// counts `visit_branch_node_enter` calls: leaves and the nodes a parent
+/// visits through a typed field (`StatementsNode`, `ArgumentsNode`, ...)
+/// add no level. Below [`DEEP`] it may return any bound not above it.
+fn visit_depth(nodes: &NodeIndex<'_>) -> usize {
+    // Every node counted: a bound that settles almost every file.
+    let mut depth = vec![0u32; nodes.len()];
+    let mut max = 0;
+    for id in 1..nodes.len() as u32 {
+        let p = nodes.parent(id).unwrap_or(0);
+        let d = depth[p as usize] + 1;
+        depth[id as usize] = d;
+        max = max.max(d);
+    }
+    if max as usize + 1 <= DEEP {
+        return max as usize + 1;
+    }
+    let mut max = 0;
+    for (id, _) in nodes.iter() {
+        let up = nodes.parent(id).map_or(0, |p| depth[p as usize]);
+        let d = up + u32::from(!is_leaf(nodes.kind(id)) && nodes.entered(id));
+        depth[id as usize] = d;
+        max = max.max(d);
+    }
+    max as usize
 }
 
-impl<'pr> Visit<'pr> for Scan {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if matches!(node, Node::ClassNode { .. } | Node::ModuleNode { .. }) {
-            self.namespace = true;
-        }
-        self.depth += 1;
-        self.max_depth = self.max_depth.max(self.depth);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.depth -= 1;
-    }
+/// The node kinds ruby-prism's `Visit::visit` enters with
+/// `visit_leaf_node_enter`.
+fn is_leaf(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::BackReferenceReadNode
+            | Kind::BlockLocalVariableNode
+            | Kind::BlockParameterNode
+            | Kind::ClassVariableReadNode
+            | Kind::ClassVariableTargetNode
+            | Kind::ConstantReadNode
+            | Kind::ConstantTargetNode
+            | Kind::FalseNode
+            | Kind::FloatNode
+            | Kind::ForwardingArgumentsNode
+            | Kind::ForwardingParameterNode
+            | Kind::GlobalVariableReadNode
+            | Kind::GlobalVariableTargetNode
+            | Kind::ImplicitRestNode
+            | Kind::InstanceVariableReadNode
+            | Kind::InstanceVariableTargetNode
+            | Kind::IntegerNode
+            | Kind::ItLocalVariableReadNode
+            | Kind::ItParametersNode
+            | Kind::KeywordRestParameterNode
+            | Kind::LocalVariableReadNode
+            | Kind::LocalVariableTargetNode
+            | Kind::MatchLastLineNode
+            | Kind::NilNode
+            | Kind::NoBlockParameterNode
+            | Kind::NoKeywordsParameterNode
+            | Kind::NumberedParametersNode
+            | Kind::NumberedReferenceReadNode
+            | Kind::RationalNode
+            | Kind::RedoNode
+            | Kind::RegularExpressionNode
+            | Kind::RequiredKeywordParameterNode
+            | Kind::RequiredParameterNode
+            | Kind::RestParameterNode
+            | Kind::RetryNode
+            | Kind::SelfNode
+            | Kind::SourceEncodingNode
+            | Kind::SourceFileNode
+            | Kind::SourceLineNode
+            | Kind::StringNode
+            | Kind::SymbolNode
+            | Kind::TrueNode
+            | Kind::XStringNode
+    )
 }
 
 /// Prism nesting beyond which the tree is built on a thread of its own:
@@ -1644,6 +1701,7 @@ pub struct Raised {
 
 /// Runs the cop over one parsed file: its offenses and the nodes it raises
 /// at.
+#[cfg(test)]
 pub fn check(
     src: &[u8],
     root: &Node<'_>,
@@ -1652,12 +1710,31 @@ pub fn check(
     cop: &Configured,
     decode: &Decode<'_>,
 ) -> (Vec<Offense>, Vec<Raised>) {
-    let mut scan = Scan::default();
-    scan.visit(root);
-    if !scan.namespace {
+    check_indexed(
+        src,
+        &NodeIndex::build(root),
+        root,
+        comments,
+        lines,
+        cop,
+        decode,
+    )
+}
+
+/// [`check`] with the file's node index.
+fn check_indexed(
+    src: &[u8],
+    nodes: &NodeIndex<'_>,
+    root: &Node<'_>,
+    comments: &[crate::directives::Comment],
+    lines: &crate::source::LineIndex,
+    cop: &Configured,
+    decode: &Decode<'_>,
+) -> (Vec<Offense>, Vec<Raised>) {
+    if nodes.ids_of(Kind::ClassNode).is_empty() && nodes.ids_of(Kind::ModuleNode).is_empty() {
         return (vec![], vec![]);
     }
-    if scan.max_depth > DEEP {
+    if visit_depth(nodes) > DEEP {
         // Prism's nodes cannot cross threads: parse the bytes again there.
         let deep = std::thread::scope(|s| {
             std::thread::Builder::new()

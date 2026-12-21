@@ -20,10 +20,11 @@
 //! `util::ParserEq::equal` (`==`, not `eql?`: `1i == 1.0i`); node kinds
 //! without a dedicated case compare by source text.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{AndNode, CallNode, Node, OrNode, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/BinaryOperatorWithIdenticalOperands";
 
@@ -73,7 +74,19 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::AndNode, Kind::OrNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                c.check_send(&n);
+            } else if let Some(n) = node.as_and_node() {
+                let op = n.operator_loc();
+                c.check_logical(&n.left(), &n.right(), op.as_slice(), node);
+            } else if let Some(n) = node.as_or_node() {
+                let op = n.operator_loc();
+                c.check_logical(&n.left(), &n.right(), op.as_slice(), node);
+            }
+        }
         c.offenses
     }
 }
@@ -127,24 +140,5 @@ impl Checker<'_> {
             let loc = node.location();
             self.add(op, loc.start() as usize, loc.end() as usize);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
-        let op = node.operator_loc();
-        self.check_logical(&node.left(), &node.right(), op.as_slice(), &node.as_node());
-        ruby_prism::visit_and_node(self, node);
-    }
-
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
-        let op = node.operator_loc();
-        self.check_logical(&node.left(), &node.right(), op.as_slice(), &node.as_node());
-        ruby_prism::visit_or_node(self, node);
     }
 }

@@ -133,6 +133,12 @@ impl super::ConfiguredCop for Config {
 
 /// Runs the cop over one parsed file.
 pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+    // Every offense is a format sequence scanned from the source text, and
+    // every sequence starts with a `%`: a file without one has none (this
+    // cop keeps its own walk, whose send and dstr context is intricate).
+    if !src.contains(&b'%') {
+        return vec![];
+    }
     let mut v = Checker {
         src,
         cfg,

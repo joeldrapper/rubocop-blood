@@ -30,11 +30,12 @@ use super::mixins::alignment::{
     Raised, checked_display_column, configured_indentation_width, line_indentation,
     raise_display_column_error, try_each_bad_alignment, using_tabs,
 };
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::processed_lines_len;
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/ArgumentAlignment";
@@ -147,7 +148,15 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ]) {
+            v.check_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -363,50 +372,42 @@ fn binary_operator_call(send: &Send<'_>) -> bool {
         && !send.dot
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        self.on_send(&Send {
-            name: node.name().as_slice(),
-            args: args_of(node.arguments(), node.block()),
-            selector: node.message_loc().map(|l| l.start() as usize),
-            opening: node.opening_loc().map(|l| l.start() as usize),
-            dot: node.call_operator_loc().is_some(),
-            start: node.location().start() as usize,
-        });
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.on_send(&index_send(
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.arguments(),
-            node.block(),
-            node.location().start() as usize,
-        ));
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.on_send(&index_send(
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.arguments(),
-            node.block(),
-            node.location().start() as usize,
-        ));
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.on_send(&index_send(
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.arguments(),
-            node.block(),
-            node.location().start() as usize,
-        ));
-        ruby_prism::visit_index_and_write_node(self, node);
+impl Checker<'_, '_> {
+    fn check_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            self.on_send(&Send {
+                name: node.name().as_slice(),
+                args: args_of(node.arguments(), node.block()),
+                selector: node.message_loc().map(|l| l.start() as usize),
+                opening: node.opening_loc().map(|l| l.start() as usize),
+                dot: node.call_operator_loc().is_some(),
+                start: node.location().start() as usize,
+            });
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            self.on_send(&index_send(
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.arguments(),
+                node.block(),
+                node.location().start() as usize,
+            ));
+        } else if let Some(node) = node.as_index_or_write_node() {
+            self.on_send(&index_send(
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.arguments(),
+                node.block(),
+                node.location().start() as usize,
+            ));
+        } else if let Some(node) = node.as_index_and_write_node() {
+            self.on_send(&index_send(
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.arguments(),
+                node.block(),
+                node.location().start() as usize,
+            ));
+        }
     }
 }
 

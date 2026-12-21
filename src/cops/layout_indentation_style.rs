@@ -20,10 +20,11 @@
 //!   spaces, or the spaces by `size / IndentationWidth` tabs (nothing when
 //!   fewer spaces than the width).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Visit};
+use ruby_prism::Location;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -226,8 +227,7 @@ impl super::ConfiguredCop for Configured {
             };
             let begin = idx.line_start(line0);
             let end = begin + len;
-            let ranges =
-                ranges.get_or_insert_with(|| StringRanges::new(&src.raw, &file.parse.node()));
+            let ranges = ranges.get_or_insert_with(|| StringRanges::new(&src.raw, file.nodes()));
             if ranges.contains(begin, end) {
                 continue;
             }
@@ -321,12 +321,19 @@ struct StringRanges {
 }
 
 impl StringRanges {
-    fn new(src: &[u8], root: &ruby_prism::Node<'_>) -> StringRanges {
+    fn new(src: &[u8], nodes: &NodeIndex<'_>) -> StringRanges {
         let mut v = Collector {
             src,
             ranges: vec![],
         };
-        v.visit(root);
+        for id in nodes.ids_of_any(&[
+            Kind::StringNode,
+            Kind::InterpolatedStringNode,
+            Kind::XStringNode,
+            Kind::InterpolatedXStringNode,
+        ]) {
+            v.check_node(nodes.node(id));
+        }
         let mut ranges = v.ranges;
         ranges.sort_unstable();
         let mut max = 0;
@@ -395,58 +402,47 @@ fn line_start(src: &[u8], pos: usize) -> usize {
         .map_or(0, |p| p + 1)
 }
 
-impl<'pr> Visit<'pr> for Collector<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.add(
-            node.location(),
-            node.opening_loc(),
-            Some(node.content_loc().start() as usize),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(
-            node.location(),
-            node.opening_loc(),
-            first,
-            node.closing_loc(),
-        );
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.add(
-            node.location(),
-            Some(node.opening_loc()),
-            Some(node.content_loc().start() as usize),
-            Some(node.closing_loc()),
-        );
-        ruby_prism::visit_x_string_node(self, node);
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(
-            node.location(),
-            Some(node.opening_loc()),
-            first,
-            Some(node.closing_loc()),
-        );
-        ruby_prism::visit_interpolated_x_string_node(self, node);
+impl Collector<'_> {
+    fn check_node(&mut self, node: &ruby_prism::Node<'_>) {
+        if let Some(node) = node.as_string_node() {
+            self.add(
+                node.location(),
+                node.opening_loc(),
+                Some(node.content_loc().start() as usize),
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_interpolated_string_node() {
+            let first = node
+                .parts()
+                .iter()
+                .next()
+                .map(|p| p.location().start() as usize);
+            self.add(
+                node.location(),
+                node.opening_loc(),
+                first,
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_x_string_node() {
+            self.add(
+                node.location(),
+                Some(node.opening_loc()),
+                Some(node.content_loc().start() as usize),
+                Some(node.closing_loc()),
+            );
+        } else if let Some(node) = node.as_interpolated_x_string_node() {
+            let first = node
+                .parts()
+                .iter()
+                .next()
+                .map(|p| p.location().start() as usize);
+            self.add(
+                node.location(),
+                Some(node.opening_loc()),
+                first,
+                Some(node.closing_loc()),
+            );
+        }
     }
 }
 

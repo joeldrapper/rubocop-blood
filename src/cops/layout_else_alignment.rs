@@ -35,12 +35,13 @@
 //! that one check. (A `rescue` whose parent is none of the above would
 //! raise too, but is unreachable in valid Ruby.)
 
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::is_space;
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
 use crate::source::{LineIndex, Quote};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -127,10 +128,67 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             offenses: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The node kinds `enter` acts on, which the old walk entered through
+        // `visit_branch_node_enter` in preorder. The one typed-field node
+        // among them, the `=~` call of a `MatchWriteNode`, is skipped by
+        // `match_calls` (its `MatchWriteNode` comes first).
+        for id in nodes.ids_of_any(&ENTERED_KINDS) {
+            w.enter(nodes.node(id));
+        }
         w.offenses
     }
 }
+
+/// The kinds [`Walker::enter`] handles.
+const ENTERED_KINDS: [Kind; 46] = [
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::MatchWriteNode,
+    Kind::CallNode,
+    Kind::IndexTargetNode,
+    Kind::IfNode,
+    Kind::UnlessNode,
+    Kind::BeginNode,
+    Kind::DefNode,
+    Kind::LambdaNode,
+    Kind::SuperNode,
+    Kind::ForwardingSuperNode,
+    Kind::ClassNode,
+    Kind::ModuleNode,
+    Kind::SingletonClassNode,
+    Kind::CaseNode,
+    Kind::CaseMatchNode,
+];
 
 /// A byte range; also a node's identity (unique among the node kinds keyed).
 type Key = (usize, usize);
@@ -604,11 +662,5 @@ impl Walker<'_, '_> {
             corrector,
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.enter(&node);
     }
 }

@@ -24,7 +24,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, EnsureNode, LambdaNode, ReturnNode, Visit};
+use ruby_prism::{CallNode, DefNode, LambdaNode, Node, ReturnNode, Visit};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/EnsureReturn";
@@ -58,7 +58,9 @@ impl super::NativeCop for EnsureReturn {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker::default();
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::EnsureNode) {
+            w.on_node(node);
+        }
         w.ranges
             .into_iter()
             .map(|(b, e)| offense(COP_NAME, Severity::Warning, MSG.to_string(), b, e, None))
@@ -73,18 +75,20 @@ struct Walker {
     seen: HashSet<(usize, usize)>,
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_ensure_node(&mut self, node: &EnsureNode<'pr>) {
-        if let Some(branch) = node.statements() {
-            let mut returns = Returns { found: vec![] };
-            returns.visit_statements_node(&branch);
-            for r in returns.found {
-                if self.seen.insert(r) {
-                    self.ranges.push(r);
+impl Walker {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_ensure_node() {
+            let node = &node;
+            if let Some(branch) = node.statements() {
+                let mut returns = Returns { found: vec![] };
+                returns.visit_statements_node(&branch);
+                for r in returns.found {
+                    if self.seen.insert(r) {
+                        self.ranges.push(r);
+                    }
                 }
             }
         }
-        ruby_prism::visit_ensure_node(self, node);
     }
 }
 

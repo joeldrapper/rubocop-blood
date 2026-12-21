@@ -18,11 +18,12 @@ use super::FileContext;
 use super::mixins::preceding_following_alignment::{
     Alignment, EqualsAlignment, LineRange, Rng, assignment_or_comparison,
 };
+use super::nodes::Kind as NodeKind;
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::Kind;
-use ruby_prism::{AssocNode, HashNode, HashPatternNode, KeywordHashNode, Node, NodeList, Visit};
+use ruby_prism::{AssocNode, HashNode, HashPatternNode, KeywordHashNode, Node, NodeList};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -476,7 +477,21 @@ impl<'a, 'f, 'c> Checker<'a, 'f, 'c> {
                     idx: self.src.line_index(),
                     ranges: vec![],
                 };
-                v.visit(self.a.root());
+                let nodes = self.file.nodes();
+                for id in nodes.ids_of_any(&[
+                    NodeKind::HashNode,
+                    NodeKind::KeywordHashNode,
+                    NodeKind::HashPatternNode,
+                ]) {
+                    let node = nodes.node(id);
+                    if let Some(n) = node.as_hash_node() {
+                        v.visit_hash(&n);
+                    } else if let Some(n) = node.as_keyword_hash_node() {
+                        v.visit_keyword_hash(&n);
+                    } else if let Some(n) = node.as_hash_pattern_node() {
+                        v.visit_hash_pattern(&n);
+                    }
+                }
                 v.ranges
             })
             .iter()
@@ -533,20 +548,18 @@ impl Pairs<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Pairs<'_> {
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
+impl Pairs<'_> {
+    fn visit_hash(&mut self, node: &HashNode<'_>) {
         let loc = node.location();
         self.add(loc.start() as usize, loc.end() as usize, &node.elements());
-        ruby_prism::visit_hash_node(self, node);
     }
 
-    fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
+    fn visit_keyword_hash(&mut self, node: &KeywordHashNode<'_>) {
         let loc = node.location();
         self.add(loc.start() as usize, loc.end() as usize, &node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
     }
 
-    fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
+    fn visit_hash_pattern(&mut self, node: &HashPatternNode<'_>) {
         let elements = node.elements();
         if node.constant().is_some() {
             // `Foo(a: 1)`: Parser's `hash_pattern` sits inside a
@@ -564,7 +577,6 @@ impl<'pr> Visit<'pr> for Pairs<'_> {
             let loc = node.location();
             self.add(loc.start() as usize, loc.end() as usize, &elements);
         }
-        ruby_prism::visit_hash_pattern_node(self, node);
     }
 }
 

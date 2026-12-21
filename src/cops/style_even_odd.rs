@@ -29,7 +29,7 @@
 //! signed literal) of an operator method other than `[]`.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/EvenOdd";
 pub const COP: super::Cop = super::Cop {
@@ -73,7 +73,7 @@ struct Configured {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        let mut offenses = check(file.source, &file.parse.node(), whitequark);
+        let mut offenses = check(file.source, file.nodes(), whitequark);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -85,7 +85,7 @@ impl super::ConfiguredCop for Configured {
 /// parser_whitequark (signed numeric literals fold).
 pub fn check(
     source: &crate::source::SourceFile,
-    root: &Node<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     whitequark: bool,
 ) -> Vec<Offense> {
     let mut v = Checker {
@@ -95,7 +95,9 @@ pub fn check(
         buffer: std::cell::OnceCell::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -285,11 +287,4 @@ fn small_int(i: &ruby_prism::Integer<'_>, negate: bool) -> Option<i64> {
     }
     let mag = if len == 0 { 0 } else { digits[0] as i64 };
     Some(if neg != negate { -mag } else { mag })
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }

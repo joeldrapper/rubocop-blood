@@ -18,10 +18,11 @@
 //! * `MinBranchesCount` must be a positive integer (`nil`/`false` mean 3);
 //!   anything else upstream raises on, so it runs in the bridge.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseNode, Node, Visit};
+use ruby_prism::{CaseNode, Node};
 
 pub const COP_NAME: &str = "Style/HashLikeCase";
 const MSG: &str = "Consider replacing `case-when` with a hash lookup.";
@@ -65,7 +66,7 @@ impl super::ConfiguredCop for Cfg {
             min_branches: self.min_branches,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        v.run(file.nodes());
         v.offenses
     }
 }
@@ -78,6 +79,12 @@ struct Visitor<'a> {
 }
 
 impl Visitor<'_> {
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for (_, n) in nodes.of(Kind::CaseNode) {
+            self.on_case(&n.as_case_node().unwrap());
+        }
+    }
+
     fn on_case(&mut self, node: &CaseNode<'_>) {
         let whens = node.conditions();
         if whens.iter().count() < self.min_branches {
@@ -139,13 +146,6 @@ impl Visitor<'_> {
             l.end() as usize,
             None,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.on_case(node);
-        ruby_prism::visit_case_node(self, node);
     }
 }
 
@@ -343,7 +343,7 @@ mod tests {
             min_branches: min,
             offenses: vec![],
         };
-        v.visit(&result.node());
+        v.run(&NodeIndex::build(&result.node()));
         v.offenses.len()
     }
 

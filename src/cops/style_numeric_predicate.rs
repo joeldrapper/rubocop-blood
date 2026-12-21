@@ -143,7 +143,20 @@ impl super::ConfiguredCop for Config {
             locations: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        // Only `on_send` adds offenses, for a non-`&.` call that `check`
+        // matches (pure, configuration only): a file without one has none,
+        // and the ancestor walk is skipped.
+        let candidate = file.nodes().calls().any(|(_, call)| {
+            !call.is_safe_navigation()
+                && matches!(
+                    call.name().as_slice(),
+                    b"==" | b">" | b"<" | b"positive?" | b"negative?" | b"zero?"
+                )
+                && v.check(&call).is_some()
+        });
+        if candidate {
+            v.visit(&file.parse.node());
+        }
         v.offenses
     }
 }

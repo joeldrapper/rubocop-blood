@@ -25,8 +25,9 @@
 //! a call (`Kernel.raise ||= x`, `&&=`, `+=`) hold a `send` named `raise` in
 //! Parser: Prism's `Call{Or,And,Operator}WriteNode`, reported the same way.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/SignalException";
 pub const COP: super::Cop = super::Cop {
@@ -91,7 +92,7 @@ impl super::NativeCop for SignalException {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(&file.parse.node(), self.style);
+        let mut offenses = check(file.nodes(), self.style);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -100,14 +101,14 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, style: Style) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         style,
         scope: Scope::Outside,
         fail_defined: false,
         offenses: vec![],
     };
-    v.visit(root);
+    v.walk(nodes);
     if style == Style::OnlyRaise && v.fail_defined {
         // `custom_fail_defined?`
         return vec![];
@@ -179,99 +180,91 @@ impl Checker {
             ..Default::default()
         });
     }
-
-    fn with_scope(&mut self, scope: Scope, f: impl FnOnce(&mut Self)) {
-        let outer = std::mem::replace(&mut self.scope, scope);
-        f(self);
-        self.scope = outer;
-    }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        self.on_send(
-            node.name().as_slice(),
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.on_send(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.on_send(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.on_send(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        // `{(def :fail ...) (defs _ :fail ...)}`
-        if node.name().as_slice() == b"fail" {
-            self.fail_defined = true;
-        }
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
-        let Some(first) = node.rescue_clause() else {
-            ruby_prism::visit_begin_node(self, node);
-            return;
-        };
-        self.with_scope(Scope::Body, |v| {
-            if let Some(s) = node.statements() {
-                v.visit_statements_node(&s);
+impl Checker {
+    /// The scope the old walk was in at node `id`: the part of the nearest
+    /// enclosing Parser `rescue` (a `BeginNode` with a rescue clause, its
+    /// `RescueNode`s, a `RescueModifierNode`) that holds it. A rescue's
+    /// `else` belongs to no scope; its `ensure` keeps the outer one.
+    fn scope_at(nodes: &NodeIndex<'_>, id: Id) -> Scope {
+        let mut child = id;
+        for p in nodes.ancestors(id) {
+            match nodes.kind(p) {
+                Kind::BeginNode
+                    if nodes
+                        .node(p)
+                        .as_begin_node()
+                        .is_some_and(|b| b.rescue_clause().is_some()) =>
+                {
+                    match nodes.kind(child) {
+                        Kind::StatementsNode => return Scope::Body,
+                        Kind::ElseNode => return Scope::Outside,
+                        _ => {}
+                    }
+                }
+                Kind::RescueNode if nodes.kind(child) != Kind::RescueNode => {
+                    return Scope::Resbody;
+                }
+                // The expression is the modifier's first child.
+                Kind::RescueModifierNode if child == p + 1 => return Scope::Body,
+                Kind::RescueModifierNode => return Scope::Resbody,
+                _ => {}
             }
-        });
-        let mut clause = Some(first);
-        while let Some(rc) = clause {
-            self.with_scope(Scope::Resbody, |v| {
-                for e in rc.exceptions().iter() {
-                    v.visit(&e);
-                }
-                if let Some(r) = rc.reference() {
-                    v.visit(&r);
-                }
-                if let Some(s) = rc.statements() {
-                    v.visit_statements_node(&s);
-                }
-            });
-            clause = rc.subsequent();
+            child = p;
         }
-        if let Some(e) = node.else_clause() {
-            self.with_scope(Scope::Outside, |v| v.visit_else_node(&e));
-        }
-        if let Some(e) = node.ensure_clause() {
-            self.visit_ensure_node(&e);
-        }
+        Scope::Outside
     }
 
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        self.with_scope(Scope::Body, |v| v.visit(&node.expression()));
-        self.with_scope(Scope::Resbody, |v| v.visit(&node.rescue_expression()));
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallOperatorWriteNode,
+            Kind::DefNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_def_node() {
+                // `{(def :fail ...) (defs _ :fail ...)}`
+                if node.name().as_slice() == b"fail" {
+                    self.fail_defined = true;
+                }
+                continue;
+            }
+            if self.style == Style::Semantic {
+                self.scope = Self::scope_at(nodes, id);
+            }
+            if let Some(node) = node.as_call_node() {
+                self.on_send(
+                    node.name().as_slice(),
+                    node.receiver(),
+                    node.is_safe_navigation(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_or_write_node() {
+                self.on_send(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.is_safe_navigation(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_and_write_node() {
+                self.on_send(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.is_safe_navigation(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_operator_write_node() {
+                self.on_send(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.is_safe_navigation(),
+                    node.message_loc(),
+                );
+            }
+        }
     }
 }
 
@@ -281,7 +274,7 @@ mod tests {
 
     fn run(src: &str, style: Style) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
-        let mut out: Vec<_> = check(&result.node(), style)
+        let mut out: Vec<_> = check(&NodeIndex::build(&result.node()), style)
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect();

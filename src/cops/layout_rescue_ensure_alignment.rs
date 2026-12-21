@@ -89,6 +89,14 @@ impl super::NativeCop for RescueEnsureAlignment {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Offenses and errors only come from `rescue`/`ensure` clauses
+        // (`check_body`): without one there is nothing to walk for.
+        let nodes = file.nodes();
+        if nodes.ids_of(super::nodes::Kind::RescueNode).is_empty()
+            && nodes.ids_of(super::nodes::Kind::EnsureNode).is_empty()
+        {
+            return vec![];
+        }
         let mut w = Walker {
             file,
             src: &file.source.raw,

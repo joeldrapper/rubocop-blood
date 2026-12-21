@@ -63,7 +63,7 @@ use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Node, StatementsNode, SymbolNode, Visit};
+use ruby_prism::{CallNode, DefNode, Node, StatementsNode, SymbolNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Naming/PredicatePrefix";
@@ -245,7 +245,7 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             boolean_sig_defs: HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -491,82 +491,133 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
+impl Walker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::DefNode,
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::YieldNode,
+            Kind::StatementsNode,
+            Kind::AndNode,
+            Kind::OrNode,
+            Kind::ArrayNode,
+            Kind::AssocNode,
+            Kind::ClassNode,
+            Kind::SingletonClassNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::WhenNode,
+            Kind::ReturnNode,
+            Kind::NextNode,
+            Kind::BreakNode,
+            Kind::RangeNode,
+            Kind::FlipFlopNode,
+            Kind::ForNode,
+            Kind::BeginNode,
+            Kind::RescueNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::DefNode => self.at_def(&node.as_def_node().unwrap()),
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::SuperNode => self.at_super(&node.as_super_node().unwrap()),
+                Kind::YieldNode => self.at_yield(&node.as_yield_node().unwrap()),
+                Kind::StatementsNode => self.at_statements(&node.as_statements_node().unwrap()),
+                Kind::AndNode => self.at_and(&node.as_and_node().unwrap()),
+                Kind::OrNode => self.at_or(&node.as_or_node().unwrap()),
+                Kind::ArrayNode => self.at_array(&node.as_array_node().unwrap()),
+                Kind::AssocNode => self.at_assoc(&node.as_assoc_node().unwrap()),
+                Kind::ClassNode => self.at_class(&node.as_class_node().unwrap()),
+                Kind::SingletonClassNode => {
+                    self.at_singleton_class(&node.as_singleton_class_node().unwrap())
+                }
+                Kind::IfNode => self.at_if(&node.as_if_node().unwrap()),
+                Kind::UnlessNode => self.at_unless(&node.as_unless_node().unwrap()),
+                Kind::WhileNode => self.at_while(&node.as_while_node().unwrap()),
+                Kind::UntilNode => self.at_until(&node.as_until_node().unwrap()),
+                Kind::WhenNode => self.at_when(&node.as_when_node().unwrap()),
+                Kind::ReturnNode => self.at_return(&node.as_return_node().unwrap()),
+                Kind::NextNode => self.at_next(&node.as_next_node().unwrap()),
+                Kind::BreakNode => self.at_break(&node.as_break_node().unwrap()),
+                Kind::RangeNode => self.at_range(&node.as_range_node().unwrap()),
+                Kind::FlipFlopNode => self.at_flip_flop(&node.as_flip_flop_node().unwrap()),
+                Kind::ForNode => self.at_for(&node.as_for_node().unwrap()),
+                Kind::BeginNode => self.at_begin(&node.as_begin_node().unwrap()),
+                Kind::RescueNode => self.at_rescue(&node.as_rescue_node().unwrap()),
+                _ => unreachable!(),
+            }
+        }
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn at_def(&mut self, node: &DefNode<'_>) {
+        self.on_def(node);
+    }
+
+    fn at_call(&mut self, node: &CallNode<'_>) {
         self.on_send(node);
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+    fn at_super(&mut self, node: &ruby_prism::SuperNode<'_>) {
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+    fn at_yield(&mut self, node: &ruby_prism::YieldNode<'_>) {
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_yield_node(self, node);
     }
 
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+    fn at_statements(&mut self, node: &StatementsNode<'_>) {
         if node.body().len() >= 2 {
             self.pairs(node.body().iter());
         }
-        ruby_prism::visit_statements_node(self, node);
     }
 
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+    fn at_and(&mut self, node: &ruby_prism::AndNode<'_>) {
         self.pairs([node.left(), node.right()].into_iter());
-        ruby_prism::visit_and_node(self, node);
     }
 
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+    fn at_or(&mut self, node: &ruby_prism::OrNode<'_>) {
         self.pairs([node.left(), node.right()].into_iter());
-        ruby_prism::visit_or_node(self, node);
     }
 
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
+    fn at_array(&mut self, node: &ruby_prism::ArrayNode<'_>) {
         self.pairs(node.elements().iter());
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_assoc_node(&mut self, node: &ruby_prism::AssocNode<'pr>) {
+    fn at_assoc(&mut self, node: &ruby_prism::AssocNode<'_>) {
         self.pairs([node.key(), node.value()].into_iter());
-        ruby_prism::visit_assoc_node(self, node);
     }
 
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+    fn at_class(&mut self, node: &ruby_prism::ClassNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             self.pair(
                 node.superclass().as_ref(),
                 single_body_statement(node.body()).as_ref(),
             );
         }
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+    fn at_singleton_class(&mut self, node: &ruby_prism::SingletonClassNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             self.pair(
                 Some(&node.expression()),
                 single_body_statement(node.body()).as_ref(),
             );
         }
-        ruby_prism::visit_singleton_class_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+    fn at_if(&mut self, node: &ruby_prism::IfNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             // `(if cond then else)`.
             let then = single_statement(node.statements());
@@ -575,10 +626,9 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 self.pair(then.as_ref(), single_statement(els.statements()).as_ref());
             }
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn at_unless(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             // `(if cond else_body body)`.
             let els = node
@@ -587,77 +637,68 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             self.pair(Some(&node.predicate()), els.as_ref());
             self.pair(els.as_ref(), single_statement(node.statements()).as_ref());
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+    fn at_while(&mut self, node: &ruby_prism::WhileNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             self.pair(
                 Some(&node.predicate()),
                 single_statement(node.statements()).as_ref(),
             );
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+    fn at_until(&mut self, node: &ruby_prism::UntilNode<'_>) {
         if self.cfg.use_sorbet_sigs {
             self.pair(
                 Some(&node.predicate()),
                 single_statement(node.statements()).as_ref(),
             );
         }
-        ruby_prism::visit_until_node(self, node);
     }
 
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
+    fn at_when(&mut self, node: &ruby_prism::WhenNode<'_>) {
         // `(when conds... body)`.
         self.pairs(
             node.conditions()
                 .iter()
                 .chain(single_statement(node.statements())),
         );
-        ruby_prism::visit_when_node(self, node);
     }
 
-    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+    fn at_return(&mut self, node: &ruby_prism::ReturnNode<'_>) {
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_return_node(self, node);
     }
 
-    fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+    fn at_next(&mut self, node: &ruby_prism::NextNode<'_>) {
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_next_node(self, node);
     }
 
-    fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+    fn at_break(&mut self, node: &ruby_prism::BreakNode<'_>) {
         if let Some(args) = node.arguments() {
             self.pairs(args.arguments().iter());
         }
-        ruby_prism::visit_break_node(self, node);
     }
 
-    fn visit_range_node(&mut self, node: &ruby_prism::RangeNode<'pr>) {
+    fn at_range(&mut self, node: &ruby_prism::RangeNode<'_>) {
         // `(irange lhs rhs)`.
         if self.cfg.use_sorbet_sigs {
             self.pair(node.left().as_ref(), node.right().as_ref());
         }
-        ruby_prism::visit_range_node(self, node);
     }
 
-    fn visit_flip_flop_node(&mut self, node: &ruby_prism::FlipFlopNode<'pr>) {
+    fn at_flip_flop(&mut self, node: &ruby_prism::FlipFlopNode<'_>) {
         // `(iflipflop lhs rhs)`.
         if self.cfg.use_sorbet_sigs {
             self.pair(node.left().as_ref(), node.right().as_ref());
         }
-        ruby_prism::visit_flip_flop_node(self, node);
     }
 
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+    fn at_for(&mut self, node: &ruby_prism::ForNode<'_>) {
         // `(for var iter body)`.
         if self.cfg.use_sorbet_sigs {
             self.pair(
@@ -665,10 +706,9 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 single_statement(node.statements()).as_ref(),
             );
         }
-        ruby_prism::visit_for_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+    fn at_begin(&mut self, node: &ruby_prism::BeginNode<'_>) {
         // Without a `rescue`, `(ensure body ensure_body)`.
         if self.cfg.use_sorbet_sigs
             && node.rescue_clause().is_none()
@@ -679,13 +719,11 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 single_statement(ensure.statements()).as_ref(),
             );
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn at_rescue(&mut self, node: &ruby_prism::RescueNode<'_>) {
         // `rescue a, b` is `(resbody (array a b) ...)`.
         self.pairs(node.exceptions().iter());
-        ruby_prism::visit_rescue_node(self, node);
     }
 }
 
@@ -723,7 +761,7 @@ mod tests {
             offenses: vec![],
             boolean_sig_defs: HashSet::new(),
         };
-        w.visit(&result.node());
+        w.walk(&crate::cops::nodes::NodeIndex::build(&result.node()));
         w.offenses
             .iter()
             .map(|o| src[o.begin..o.end].to_string())

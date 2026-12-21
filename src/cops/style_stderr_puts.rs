@@ -10,7 +10,7 @@
 
 use super::util::{is_global_const, offense};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/StderrPuts";
 
@@ -45,18 +45,16 @@ impl super::NativeCop for StderrPuts {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
-    let mut v = Checker { offenses: vec![] };
-    v.visit(root);
-    v.offenses
-}
-
-struct Checker {
-    offenses: Vec<Offense>,
+pub fn check(nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for (_, node) in nodes.calls() {
+        check_call(&node, &mut offenses);
+    }
+    offenses
 }
 
 fn stderr_puts(call: &CallNode<'_>) -> bool {
@@ -73,33 +71,30 @@ fn stderr_puts(call: &CallNode<'_>) -> bool {
         })
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if stderr_puts(node)
-            && let (Some(receiver), Some(selector)) = (node.receiver(), node.message_loc())
-        {
-            let begin = node.location().start() as usize;
-            let end = selector.end() as usize;
-            let recv = receiver.location();
-            let message = format!(
-                "Use `warn` instead of `{}.puts` to allow such output to be disabled.",
-                String::from_utf8_lossy(recv.as_slice())
-            );
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Convention,
-                message,
+fn check_call(node: &CallNode<'_>, offenses: &mut Vec<Offense>) {
+    if stderr_puts(node)
+        && let (Some(receiver), Some(selector)) = (node.receiver(), node.message_loc())
+    {
+        let begin = node.location().start() as usize;
+        let end = selector.end() as usize;
+        let recv = receiver.location();
+        let message = format!(
+            "Use `warn` instead of `{}.puts` to allow such output to be disabled.",
+            String::from_utf8_lossy(recv.as_slice())
+        );
+        offenses.push(offense(
+            COP_NAME,
+            Severity::Convention,
+            message,
+            begin,
+            end,
+            Some(vec![Edit {
                 begin,
                 end,
-                Some(vec![Edit {
-                    begin,
-                    end,
-                    replacement: b"warn".to_vec(),
-                    replacement_json: None,
-                }]),
-            ));
-        }
-        ruby_prism::visit_call_node(self, node);
+                replacement: b"warn".to_vec(),
+                replacement_json: None,
+            }]),
+        ));
     }
 }
 
@@ -110,7 +105,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&crate::cops::nodes::NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

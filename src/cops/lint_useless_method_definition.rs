@@ -42,10 +42,11 @@
 //!   StatementsNode and ElseNode are transparent; anything else is not.
 //! * The removed `send` range is the Parser `send` (`util::send_range`).
 
+use super::nodes::Kind;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Location, Node, Visit};
+use ruby_prism::{CallNode, DefNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/UselessMethodDefinition";
 
@@ -83,21 +84,36 @@ impl super::NativeCop for UselessMethodDefinition {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             src: &file.source.raw,
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (id, node) in nodes.of(Kind::DefNode) {
+            // The old walk's stack: the ancestors its `visit_branch_node_enter`
+            // saw, outermost first, then the def.
+            w.stack.clear();
+            w.stack.extend(
+                nodes
+                    .ancestors(id)
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            w.stack.push(node);
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
 
 struct Walker<'s, 'pr> {
     src: &'s [u8],
-    /// The nodes entered through `Visit::visit`, outermost first (typed
-    /// children such as StatementsNode/ArgumentsNode are not entered).
-    stack: Vec<Node<'pr>>,
+    /// The nodes a `Visit` walk enters through `Visit::visit` on the way to
+    /// the def, outermost first (typed children such as
+    /// StatementsNode/ArgumentsNode are not entered: [`entered`]).
+    stack: Vec<&'s Node<'pr>>,
     offenses: Vec<Offense>,
 }
 
@@ -373,20 +389,5 @@ fn send_unless(not_send: bool) -> Parent {
         Parent::Other
     } else {
         Parent::OtherSend
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }

@@ -30,9 +30,10 @@
 //! `config_to_allow_offenses` only matter for `--auto-gen-config`, which
 //! the runner does not support natively.
 
-use crate::config::value::{inspect_str, Regexp, Value};
+use super::nodes::Kind;
+use crate::config::value::{Regexp, Value, inspect_str};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, FloatNode, ImaginaryNode, IntegerNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -149,7 +150,29 @@ impl super::ConfiguredCop for Configured {
             begins: HashMap::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // `1i` is a Parser `complex`, with no `int` or `float` child.
+        let mut skip_until = 0;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IntegerNode,
+            Kind::FloatNode,
+            Kind::ImaginaryNode,
+        ]) {
+            if id < skip_until {
+                continue;
+            }
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => {
+                    if self.whitequark {
+                        v.whitequark_call(&node.as_call_node().unwrap());
+                    }
+                }
+                Kind::ImaginaryNode => skip_until = nodes.subtree(id).end,
+                _ => v.check(node),
+            }
+        }
         v.offenses
     }
 }
@@ -442,26 +465,6 @@ fn ruby_integer(s: &str) -> Option<(bool, String)> {
         .map(|d| char::from_digit(*d, 10).unwrap())
         .collect();
     Some((neg && !zero, text))
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if self.cop.whitequark {
-            self.whitequark_call(node);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_integer_node(&mut self, node: &IntegerNode<'pr>) {
-        self.check(&node.as_node());
-    }
-
-    fn visit_float_node(&mut self, node: &FloatNode<'pr>) {
-        self.check(&node.as_node());
-    }
-
-    /// `1i` is a Parser `complex`, with no `int` or `float` child.
-    fn visit_imaginary_node(&mut self, _node: &ImaginaryNode<'pr>) {}
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@
 //! (`when_node.parent.parent` is nil), replaces ` then` after the
 //! conditions with a line break.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
@@ -68,12 +69,16 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, file.parse)
+        check(file.source, file.parse, file.nodes())
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, parse: &ruby_prism::ParseResult<'_>) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    parse: &ruby_prism::ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
+) -> Vec<Offense> {
     let root = parse.node();
     // The Parser root: the program's only statement, or a `begin`.
     let root_case = root.as_program_node().and_then(|p| {
@@ -99,7 +104,25 @@ pub fn check(source: &SourceFile, parse: &ruby_prism::ParseResult<'_>) -> Vec<Of
         unsupported_parent: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&root);
+    for id in nodes.ids_of_any(&[
+        Kind::CaseNode,
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::CallTargetNode,
+        Kind::IndexOperatorWriteNode,
+        Kind::IndexOrWriteNode,
+        Kind::IndexAndWriteNode,
+        Kind::IndexTargetNode,
+        Kind::ReturnNode,
+        Kind::BreakNode,
+        Kind::NextNode,
+        Kind::YieldNode,
+        Kind::SuperNode,
+    ]) {
+        v.on_node(nodes, id);
+    }
     v.offenses
 }
 
@@ -314,112 +337,73 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.on_case(node);
-        ruby_prism::visit_case_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        self.mark_args(node.arguments());
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // `match_with_lvasgn(regexp, value)`: its operands' parent is not a
-        // `send`.
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(args) = call.arguments() {
-            for a in args.arguments().iter() {
-                self.visit(&a);
+impl Checker<'_> {
+    /// The node callbacks, in walk order. Every node's children are
+    /// walked; the one exception is a `match_with_lvasgn`'s call, whose
+    /// operands' parent is not a `send` (only the receiver and arguments are
+    /// walked, which hold everything below it but its targets).
+    fn on_node(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        let node = nodes.node(id);
+        match nodes.kind(id) {
+            Kind::CaseNode => self.on_case(&node.as_case_node().unwrap()),
+            Kind::CallNode => {
+                if nodes.parent(id).map(|p| nodes.kind(p)) == Some(Kind::MatchWriteNode) {
+                    return;
+                }
+                let node = node.as_call_node().unwrap();
+                if let Some(r) = node.receiver() {
+                    self.mark(&r);
+                }
+                self.mark_args(node.arguments());
             }
+            Kind::CallOperatorWriteNode => {
+                if let Some(r) = node.as_call_operator_write_node().unwrap().receiver() {
+                    self.mark(&r);
+                }
+            }
+            Kind::CallOrWriteNode => {
+                if let Some(r) = node.as_call_or_write_node().unwrap().receiver() {
+                    self.mark(&r);
+                }
+            }
+            Kind::CallAndWriteNode => {
+                if let Some(r) = node.as_call_and_write_node().unwrap().receiver() {
+                    self.mark(&r);
+                }
+            }
+            Kind::CallTargetNode => self.mark(&node.as_call_target_node().unwrap().receiver()),
+            Kind::IndexOperatorWriteNode => {
+                let node = node.as_index_operator_write_node().unwrap();
+                if let Some(r) = node.receiver() {
+                    self.mark(&r);
+                }
+                self.mark_args(node.arguments());
+            }
+            Kind::IndexOrWriteNode => {
+                let node = node.as_index_or_write_node().unwrap();
+                if let Some(r) = node.receiver() {
+                    self.mark(&r);
+                }
+                self.mark_args(node.arguments());
+            }
+            Kind::IndexAndWriteNode => {
+                let node = node.as_index_and_write_node().unwrap();
+                if let Some(r) = node.receiver() {
+                    self.mark(&r);
+                }
+                self.mark_args(node.arguments());
+            }
+            Kind::IndexTargetNode => {
+                let node = node.as_index_target_node().unwrap();
+                self.mark(&node.receiver());
+                self.mark_args(node.arguments());
+            }
+            Kind::ReturnNode => self.mark_args(node.as_return_node().unwrap().arguments()),
+            Kind::BreakNode => self.mark_args(node.as_break_node().unwrap().arguments()),
+            Kind::NextNode => self.mark_args(node.as_next_node().unwrap().arguments()),
+            Kind::YieldNode => self.mark_args(node.as_yield_node().unwrap().arguments()),
+            Kind::SuperNode => self.mark_args(node.as_super_node().unwrap().arguments()),
+            _ => {}
         }
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        self.mark(&node.receiver());
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        self.mark_args(node.arguments());
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        self.mark_args(node.arguments());
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        if let Some(r) = node.receiver() {
-            self.mark(&r);
-        }
-        self.mark_args(node.arguments());
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        self.mark(&node.receiver());
-        self.mark_args(node.arguments());
-        ruby_prism::visit_index_target_node(self, node);
-    }
-
-    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
-        self.mark_args(node.arguments());
-        ruby_prism::visit_return_node(self, node);
-    }
-
-    fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
-        self.mark_args(node.arguments());
-        ruby_prism::visit_break_node(self, node);
-    }
-
-    fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
-        self.mark_args(node.arguments());
-        ruby_prism::visit_next_node(self, node);
-    }
-
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
-        self.mark_args(node.arguments());
-        ruby_prism::visit_yield_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        self.mark_args(node.arguments());
-        ruby_prism::visit_super_node(self, node);
     }
 }

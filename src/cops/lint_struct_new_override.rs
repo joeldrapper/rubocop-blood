@@ -26,7 +26,7 @@
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Lint/StructNewOverride";
 
@@ -80,7 +80,9 @@ impl super::NativeCop for StructNewOverride {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            w.check(&call);
+        }
         w.offenses
     }
 }
@@ -133,12 +135,5 @@ impl Walker {
                 None,
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

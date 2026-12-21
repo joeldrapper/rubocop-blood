@@ -104,6 +104,17 @@ impl super::NativeCop for EmptyLinesAroundAccessModifier {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Every candidate (and every error) is a bare access modifier call:
+        // a file without one has nothing to walk for. The walk itself keeps
+        // scope state across enter/leave hooks and stays as it is.
+        let index = file.nodes();
+        if !index
+            .ids_of(super::nodes::Kind::CallNode)
+            .iter()
+            .any(|&id| bare_call(index.node(id)).is_some())
+        {
+            return vec![];
+        }
         let src = file.source;
         let idx = src.line_index();
         let enabled = |line0: usize| file.enabled_line(COP_NAME, line0);

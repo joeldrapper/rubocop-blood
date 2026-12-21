@@ -10,14 +10,12 @@
 //! strings are Parser `str`s is as in `Style/StringLiterals`: a `'`/`"`
 //! literal whose content spans several physical lines is a `dstr` there.
 
+use super::nodes::{Kind, NodeIndex};
 use super::style_string_literals::{
     EnforcedStyle, ValueEncoding, line_chunks, node_correction, wrong_quotes,
 };
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode,
-    InterpolatedSymbolNode, Node, NodeList, StringNode, Visit,
-};
+use ruby_prism::StringNode;
 
 pub const COP_NAME: &str = "Style/StringLiteralsInInterpolation";
 
@@ -70,7 +68,7 @@ impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         check(
             &file.source.raw,
-            &file.parse.node(),
+            file.nodes(),
             self.style,
             ValueEncoding::of(file.source),
         )
@@ -79,7 +77,7 @@ impl super::ConfiguredCop for Configured {
 
 pub fn check(
     src: &[u8],
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     style: EnforcedStyle,
     enc: ValueEncoding<'_>,
 ) -> Vec<Offense> {
@@ -87,10 +85,27 @@ pub fn check(
         src,
         style,
         enc,
-        interpolation: 0,
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::StringNode) {
+        // Inside an interpolation of a `dstr`/`dsym`/`regexp`: an
+        // `EmbeddedStatementsNode` that is one of their parts.
+        let inside = nodes.ancestors(id).any(|a| {
+            nodes.kind(a) == Kind::EmbeddedStatementsNode
+                && nodes.parent(a).is_some_and(|p| {
+                    matches!(
+                        nodes.kind(p),
+                        Kind::InterpolatedStringNode
+                            | Kind::InterpolatedSymbolNode
+                            | Kind::InterpolatedRegularExpressionNode
+                            | Kind::InterpolatedMatchLastLineNode
+                    )
+                })
+        });
+        if inside {
+            v.on_string(&node.as_string_node().unwrap());
+        }
+    }
     v.offenses
 }
 
@@ -98,29 +113,11 @@ struct Checker<'a> {
     src: &'a [u8],
     style: EnforcedStyle,
     enc: ValueEncoding<'a>,
-    /// Depth of interpolations of `dstr`/`dsym`/`regexp` nodes we are in.
-    interpolation: u32,
     offenses: Vec<Offense>,
 }
 
 impl Checker<'_> {
-    fn visit_parts(&mut self, parts: &NodeList<'_>) {
-        for part in parts {
-            let interp = part.as_embedded_statements_node().is_some();
-            if interp {
-                self.interpolation += 1;
-            }
-            self.visit(&part);
-            if interp {
-                self.interpolation -= 1;
-            }
-        }
-    }
-
     fn on_string(&mut self, node: &StringNode<'_>) {
-        if self.interpolation == 0 {
-            return;
-        }
         let Some(opening) = node.opening_loc() else {
             return;
         };
@@ -173,34 +170,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.on_string(node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        self.visit_parts(&node.parts());
-    }
-
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
-        self.visit_parts(&node.parts());
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.visit_parts(&node.parts());
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.visit_parts(&node.parts());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,10 +177,15 @@ mod tests {
     fn run(src: &str, style: EnforcedStyle) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), style, ValueEncoding::Utf8)
-            .into_iter()
-            .map(|o| src[o.begin..o.end].to_string())
-            .collect()
+        check(
+            src.as_bytes(),
+            &NodeIndex::build(&result.node()),
+            style,
+            ValueEncoding::Utf8,
+        )
+        .into_iter()
+        .map(|o| src[o.begin..o.end].to_string())
+        .collect()
     }
 
     #[test]

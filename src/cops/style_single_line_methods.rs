@@ -21,6 +21,7 @@
 //!   `ensure` and `kwbegin`, a call with a literal block into `send` and
 //!   `block`.
 
+use super::nodes::Kind as NodeKind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{BeginNode, CallNode, DefNode, Node, RescueNode, Visit};
@@ -106,7 +107,24 @@ impl super::ConfiguredCop for Configured {
             ignored: Vec::new(),
             offenses: Vec::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for &id in nodes.ids_of(NodeKind::DefNode) {
+            // The old walk's stack at `on_def`: the Prism ancestors it
+            // pushed (those entered through `Visit::visit`, and those of
+            // the kinds it pushed when reached through a typed field), then
+            // the def itself.
+            let mut stack: Vec<&Node<'_>> = nodes
+                .ancestors(id)
+                .filter(|&a| nodes.entered(a) || TYPED_PUSHED.contains(&nodes.kind(a)))
+                .map(|a| nodes.node(a))
+                .collect();
+            stack.reverse();
+            if nodes.entered(id) {
+                stack.push(nodes.node(id));
+            }
+            v.stack = stack;
+            v.on_def(&nodes.node(id).as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -492,66 +510,32 @@ impl<'pr> Visit<'pr> for Scan {
 struct Checker<'a, 'f, 'pr> {
     cfg: &'a Configured,
     file: &'a super::FileContext<'f>,
-    /// Prism ancestors of the node being visited, itself included.
-    stack: Vec<Node<'pr>>,
+    /// Prism ancestors of the def being checked, itself included, as the
+    /// old walk's stack held them.
+    stack: Vec<&'a Node<'pr>>,
     /// Ranges of the defs corrected to endless methods (`ignore_node`).
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
 }
 
-macro_rules! typed_visit {
-    ($($name:ident, $default:ident, $ty:ident;)*) => {
-        $(
-            fn $name(&mut self, node: &ruby_prism::$ty<'pr>) {
-                let pushed = self.enter(node.as_node());
-                ruby_prism::$default(self, node);
-                if pushed {
-                    self.stack.pop();
-                }
-            }
-        )*
-    };
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    typed_visit! {
-        visit_arguments_node, visit_arguments_node, ArgumentsNode;
-        visit_block_argument_node, visit_block_argument_node, BlockArgumentNode;
-        visit_block_node, visit_block_node, BlockNode;
-        visit_call_node, visit_call_node, CallNode;
-        visit_constant_path_node, visit_constant_path_node, ConstantPathNode;
-        visit_else_node, visit_else_node, ElseNode;
-        visit_ensure_node, visit_ensure_node, EnsureNode;
-        visit_parameters_node, visit_parameters_node, ParametersNode;
-        visit_rescue_node, visit_rescue_node, RescueNode;
-        visit_splat_node, visit_splat_node, SplatNode;
-        visit_statements_node, visit_statements_node, StatementsNode;
-    }
-}
+/// The kinds the old walk pushed on its stack also when ruby-prism's
+/// visitor reached them through a typed field (`visit_*_node` without
+/// `visit_branch_node_enter`).
+const TYPED_PUSHED: [NodeKind; 11] = [
+    NodeKind::ArgumentsNode,
+    NodeKind::BlockArgumentNode,
+    NodeKind::BlockNode,
+    NodeKind::CallNode,
+    NodeKind::ConstantPathNode,
+    NodeKind::ElseNode,
+    NodeKind::EnsureNode,
+    NodeKind::ParametersNode,
+    NodeKind::RescueNode,
+    NodeKind::SplatNode,
+    NodeKind::StatementsNode,
+];
 
 impl<'pr> Checker<'_, '_, 'pr> {
-    /// Pushes a node visited through a typed call (no `visit_branch_node_enter`).
-    fn enter(&mut self, node: Node<'pr>) -> bool {
-        if self.stack.last().is_some_and(|t| same(t, &node)) {
-            return false;
-        }
-        self.stack.push(node);
-        true
-    }
-
     fn on_def(&mut self, def: &DefNode<'pr>) {
         let src = self.file.source;
         let loc = def.location();
@@ -866,7 +850,11 @@ impl<'pr> Checker<'_, '_, 'pr> {
             }
             if let Some(blk) = a.as_block_node() {
                 let in_body = is(c, blk.body());
-                push(Kind::Stmt { in_body }, parent.map_or(r, range), false);
+                push(
+                    Kind::Stmt { in_body },
+                    parent.map_or(r, |p| range(p)),
+                    false,
+                );
                 continue;
             }
             if let Some(l) = a.as_lambda_node() {

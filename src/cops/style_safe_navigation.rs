@@ -34,9 +34,10 @@
 //! `range_with_surrounding_space`; a correction that clobbers raises
 //! `Parser::ClobberingError`; both are reported as cop errors.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -119,7 +120,15 @@ impl super::NativeCop for SafeNavigation {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let root = file.parse.node();
+        let nodes = file.nodes();
+        // `on_if` and `on_and` are all the cop has: nothing to build for
+        // without an `if` or an `and`.
+        if nodes.ids_of(Kind::AndNode).is_empty()
+            && nodes.ids_of(Kind::IfNode).is_empty()
+            && nodes.ids_of(Kind::UnlessNode).is_empty()
+        {
+            return vec![];
+        }
         let mut b = Builder {
             nodes: vec![],
             stack: vec![],
@@ -129,7 +138,22 @@ impl super::ConfiguredCop for Config {
             numblock: self.numblock,
             itblock: self.itblock,
         };
-        b.visit(&root);
+        // Replay the old walk's enter and leave hooks: every node the
+        // visitor entered, in preorder, left when its subtree ends.
+        let mut open: Vec<u32> = vec![];
+        for (id, node) in nodes.iter() {
+            while open.last().is_some_and(|&end| end <= id) {
+                open.pop();
+                b.leave();
+            }
+            if nodes.entered(id) {
+                b.enter(node);
+                open.push(nodes.subtree(id).end);
+            }
+        }
+        for _ in open {
+            b.leave();
+        }
         if !b.nodes.iter().any(|n| matches!(n.kind, K::If | K::And)) {
             return vec![];
         }
@@ -206,7 +230,7 @@ struct PN<'pr> {
     children: Vec<Id>,
     /// The Prism node this Parser node is (for a call with a literal block,
     /// the `block`); `None` for the `send` of such a call.
-    prism: Option<Node<'pr>>,
+    prism: Option<&'pr Node<'pr>>,
     /// The call of a `send`/`csend`.
     call: Option<CallNode<'pr>>,
     /// Sends: an explicit receiver (the first child).
@@ -267,7 +291,7 @@ impl<'pr> Builder<'pr> {
         *self.fwd.last().unwrap_or(&0)
     }
 
-    fn add(&mut self, kind: K, s: usize, e: usize, prism: Option<Node<'pr>>) -> Id {
+    fn add(&mut self, kind: K, s: usize, e: usize, prism: Option<&'pr Node<'pr>>) -> Id {
         let parent = self.top();
         let id = self.nodes.len();
         self.nodes.push(PN {
@@ -300,7 +324,7 @@ impl<'pr> Builder<'pr> {
         }
     }
 
-    fn enter_call(&mut self, node: Node<'pr>, c: CallNode<'pr>, s: usize, e: usize) -> Id {
+    fn enter_call(&mut self, node: &'pr Node<'pr>, c: CallNode<'pr>, s: usize, e: usize) -> Id {
         let kind = if c.is_safe_navigation() {
             K::Csend
         } else {
@@ -332,7 +356,13 @@ impl<'pr> Builder<'pr> {
     }
 
     /// `super` with a literal block: a `block` around the `super`.
-    fn enter_super(&mut self, node: Node<'pr>, block: Option<Node<'pr>>, s: usize, e: usize) -> Id {
+    fn enter_super(
+        &mut self,
+        node: &'pr Node<'pr>,
+        block: Option<Node<'pr>>,
+        s: usize,
+        e: usize,
+    ) -> Id {
         match block.and_then(|b| b.as_block_node()) {
             Some(bn) => {
                 let bk = self.block_kind(bn.parameters());
@@ -347,7 +377,7 @@ impl<'pr> Builder<'pr> {
         }
     }
 
-    fn enter(&mut self, node: Node<'pr>) {
+    fn enter(&mut self, node: &'pr Node<'pr>) {
         let (s, e) = lr(node.location());
         let mut fwd = self.cur_fwd();
         let id = match node {
@@ -445,21 +475,6 @@ impl<'pr> Builder<'pr> {
     fn leave(&mut self) {
         self.stack.pop();
         self.fwd.pop();
-    }
-}
-
-impl<'pr> Visit<'pr> for Builder<'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.enter(node);
-    }
-    fn visit_branch_node_leave(&mut self) {
-        self.leave();
-    }
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.enter(node);
-    }
-    fn visit_leaf_node_leave(&mut self) {
-        self.leave();
     }
 }
 

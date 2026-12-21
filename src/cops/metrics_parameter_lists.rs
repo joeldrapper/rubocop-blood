@@ -21,9 +21,10 @@
 //!   body's only statement (a body of two statements is a `begin`, so the
 //!   method is checked; `rescue`/`ensure` bodies likewise).
 
+use super::nodes::Kind;
 use super::util::is_global_const;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, BlockParametersNode, CallNode, DefNode, ParametersNode, Visit};
+use ruby_prism::{BlockNode, BlockParametersNode, CallNode, DefNode, ParametersNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Metrics/ParameterLists";
@@ -80,7 +81,17 @@ impl super::ConfiguredCop for Configured {
             exempt_defs: HashSet::new(),
             exempt_blocks: HashSet::new(),
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::CallNode, Kind::BlockNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_def_node() {
+                finder.on_def(&n);
+            } else if let Some(n) = node.as_call_node() {
+                finder.on_call(&n);
+            } else if let Some(n) = node.as_block_node() {
+                finder.on_block(&n);
+            }
+        }
         finder.offenses
     }
 }
@@ -232,8 +243,8 @@ fn lambda_or_proc(call: &CallNode<'_>) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Finder<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+impl Finder<'_> {
+    fn on_def<'pr>(&mut self, node: &DefNode<'pr>) {
         let loc = node.location();
         let params = node.parameters();
         let optargs = params.as_ref().map_or(0, |p| p.optionals().iter().count()) as i64;
@@ -258,10 +269,9 @@ impl<'pr> Visit<'pr> for Finder<'_> {
                 self.check_args(count, begin, end);
             }
         }
-        ruby_prism::visit_def_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn on_call<'pr>(&mut self, node: &CallNode<'pr>) {
         if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
             if lambda_or_proc(node) {
                 self.exempt_blocks.insert(block.location().start() as usize);
@@ -269,10 +279,9 @@ impl<'pr> Visit<'pr> for Finder<'_> {
                 self.mark_struct_initialize(&block);
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
+    fn on_block<'pr>(&mut self, node: &BlockNode<'pr>) {
         let exempt = self
             .exempt_blocks
             .contains(&(node.location().start() as usize));
@@ -281,7 +290,6 @@ impl<'pr> Visit<'pr> for Finder<'_> {
         {
             self.check_block_params(&bp);
         }
-        ruby_prism::visit_block_node(self, node);
     }
 
     // A stabby lambda is `(block (send nil :lambda) (args ...))` upstream:

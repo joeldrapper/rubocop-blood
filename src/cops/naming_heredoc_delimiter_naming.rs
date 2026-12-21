@@ -32,7 +32,7 @@ use super::util::offense;
 use crate::config::value::{Regexp, Value};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Visit};
+use ruby_prism::{Location, Node};
 use std::sync::Arc;
 
 pub const COP_NAME: &str = "Naming/HeredocDelimiterNaming";
@@ -79,7 +79,7 @@ impl super::NativeCop for HeredocDelimiterNaming {
                     return Err(format!(
                         "unsupported ForbiddenDelimiters entry {}",
                         other.inspect()
-                    ))
+                    ));
                 }
             };
             if r.compiled().is_none() {
@@ -98,7 +98,15 @@ impl super::ConfiguredCop for Cfg {
             raw: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::StringNode,
+            super::nodes::Kind::InterpolatedStringNode,
+            super::nodes::Kind::XStringNode,
+            super::nodes::Kind::InterpolatedXStringNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -175,31 +183,24 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        let empty = node.content_loc().start() == node.content_loc().end();
-        self.on_string(node.opening_loc(), node.closing_loc(), empty);
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let empty = node.parts().iter().next().is_none();
-        self.on_string(node.opening_loc(), node.closing_loc(), empty);
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        let empty = node.content_loc().start() == node.content_loc().end();
-        self.on_string(Some(node.opening_loc()), Some(node.closing_loc()), empty);
-        ruby_prism::visit_x_string_node(self, node);
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let empty = node.parts().iter().next().is_none();
-        self.on_string(Some(node.opening_loc()), Some(node.closing_loc()), empty);
-        ruby_prism::visit_interpolated_x_string_node(self, node);
+impl Walker<'_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_string_node() {
+            let node = &node;
+            let empty = node.content_loc().start() == node.content_loc().end();
+            self.on_string(node.opening_loc(), node.closing_loc(), empty);
+        } else if let Some(node) = node.as_interpolated_string_node() {
+            let node = &node;
+            let empty = node.parts().iter().next().is_none();
+            self.on_string(node.opening_loc(), node.closing_loc(), empty);
+        } else if let Some(node) = node.as_x_string_node() {
+            let node = &node;
+            let empty = node.content_loc().start() == node.content_loc().end();
+            self.on_string(Some(node.opening_loc()), Some(node.closing_loc()), empty);
+        } else if let Some(node) = node.as_interpolated_x_string_node() {
+            let node = &node;
+            let empty = node.parts().iter().next().is_none();
+            self.on_string(Some(node.opening_loc()), Some(node.closing_loc()), empty);
+        }
     }
 }

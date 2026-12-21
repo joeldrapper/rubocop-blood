@@ -96,7 +96,9 @@ impl super::ConfiguredCop for Cfg {
             numblock: self.numblock,
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            c.on_call(&call);
+        }
         c.offenses
     }
 }
@@ -107,13 +109,6 @@ struct Checker<'a> {
     eq: ParserEq<'a>,
     numblock: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// A Parser `args` child of a block's parameters: its range and name.
@@ -589,7 +584,9 @@ mod tests {
             numblock,
             offenses: vec![],
         };
-        c.visit(&result.node());
+        for (_, call) in crate::cops::nodes::NodeIndex::build(&result.node()).calls() {
+            c.on_call(&call);
+        }
         c.offenses
             .iter()
             .map(|o| {

@@ -13,11 +13,10 @@
 //! encoding concern is that `node.source` is the UTF-8 re-encoded text
 //! (characters counted as such), or the raw bytes in a binary source.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, Node, StringNode, Visit,
-};
+use ruby_prism::StringNode;
 
 pub const COP_NAME: &str = "Style/CharacterLiteral";
 
@@ -54,37 +53,43 @@ impl super::NativeCop for CharacterLiteral {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         binary: source.encoding().is_binary(),
-        regexp: 0,
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::StringNode) {
+        let node = node.as_string_node().unwrap();
+        if node.opening_loc().is_none_or(|o| o.as_slice() != b"?") {
+            continue;
+        }
+        // Strings inside a regexp are ignored.
+        if nodes.ancestors(id).any(|a| {
+            matches!(
+                nodes.kind(a),
+                Kind::InterpolatedRegularExpressionNode | Kind::InterpolatedMatchLastLineNode
+            )
+        }) {
+            continue;
+        }
+        v.on_string(&node);
+    }
     v.offenses
 }
 
 struct Checker<'a> {
     source: &'a SourceFile,
     binary: bool,
-    /// Depth of regexps we are in (their strings are ignored).
-    regexp: u32,
     offenses: Vec<Offense>,
 }
 
 impl Checker<'_> {
     fn on_string(&mut self, node: &StringNode<'_>) {
-        if self.regexp > 0 {
-            return;
-        }
-        if node.opening_loc().is_none_or(|o| o.as_slice() != b"?") {
-            return;
-        }
         let loc = node.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let size = self.source.line_index().char_len(begin, end);
@@ -126,30 +131,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.on_string(node);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.regexp += 1;
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-        self.regexp -= 1;
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.regexp += 1;
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-        self.regexp -= 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,7 +141,7 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.to_vec());
         let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node());
+        let mut offs = check(&file, &NodeIndex::build(&result.node()));
         crate::offense::sort(&mut offs);
         offs.into_iter()
             .map(|o| {

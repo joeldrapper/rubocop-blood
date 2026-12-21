@@ -33,10 +33,11 @@
 //!   `ArgumentError`, as `Integer('__LINE__')` does: reproduced as cop
 //!   errors. parser_prism keeps the `-@` send, as Prism does.
 
+use super::nodes::Kind;
 use super::util::{offense, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, CaseNode, Node, Visit};
+use ruby_prism::{CallNode, CaseNode, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/FloatComparison";
@@ -92,7 +93,15 @@ impl super::ConfiguredCop for Cfg {
             folded: HashMap::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::CaseNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.visit_call_node(&n);
+            } else if let Some(n) = node.as_case_node() {
+                w.visit_case_node(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -461,7 +470,7 @@ impl<'pr> Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
+impl<'pr> Walker<'_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if let Some((sign, r)) = self.fold(node) {
             let mut n = r;
@@ -474,11 +483,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             let sign = self.folded.get(&loc(&node.as_node())).copied();
             self.on_send(node, sign);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
         self.on_case(node);
-        ruby_prism::visit_case_node(self, node);
     }
 }

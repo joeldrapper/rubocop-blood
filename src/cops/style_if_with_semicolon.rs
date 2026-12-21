@@ -34,7 +34,7 @@
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Location, Node, StatementsNode};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/IfWithSemicolon";
@@ -92,19 +92,19 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
-            file.source,
-            &file.parse.node(),
-            self.prism,
-            self.legacy_regexp,
-        )
+        check(file.source, file.nodes(), self.prism, self.legacy_regexp)
     }
 }
 
 /// Runs the cop over one parsed file; `prism` selects the `parser_prism`
 /// engine's `loc.begin`, `legacy_regexp` the Parser gem's static regexps
 /// below Ruby 3.3.
-pub fn check(src: &SourceFile, root: &Node<'_>, prism: bool, legacy_regexp: bool) -> Vec<Offense> {
+pub fn check<'pr>(
+    src: &SourceFile,
+    nodes: &super::nodes::NodeIndex<'pr>,
+    prism: bool,
+    legacy_regexp: bool,
+) -> Vec<Offense> {
     let mut c = Checker {
         src,
         prism,
@@ -115,7 +115,53 @@ pub fn check(src: &SourceFile, root: &Node<'_>, prism: bool, legacy_regexp: bool
         offenses: vec![],
         _p: std::marker::PhantomData,
     };
-    c.visit(root);
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::IfNode,
+        super::nodes::Kind::UnlessNode,
+        super::nodes::Kind::InNode,
+        super::nodes::Kind::AndNode,
+        super::nodes::Kind::OrNode,
+        super::nodes::Kind::CallNode,
+        super::nodes::Kind::CallOperatorWriteNode,
+        super::nodes::Kind::CallOrWriteNode,
+        super::nodes::Kind::CallAndWriteNode,
+        super::nodes::Kind::IndexOperatorWriteNode,
+        super::nodes::Kind::IndexOrWriteNode,
+        super::nodes::Kind::IndexAndWriteNode,
+        super::nodes::Kind::CallTargetNode,
+        super::nodes::Kind::IndexTargetNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(n) = n.as_if_node() {
+            c.visit_if_node(&n);
+        } else if let Some(n) = n.as_unless_node() {
+            c.visit_unless_node(&n);
+        } else if let Some(n) = n.as_in_node() {
+            c.visit_in_node(&n);
+        } else if let Some(n) = n.as_and_node() {
+            c.visit_and_node(&n);
+        } else if let Some(n) = n.as_or_node() {
+            c.visit_or_node(&n);
+        } else if let Some(n) = n.as_call_node() {
+            c.visit_call_node(&n);
+        } else if let Some(n) = n.as_call_operator_write_node() {
+            c.visit_call_operator_write_node(&n);
+        } else if let Some(n) = n.as_call_or_write_node() {
+            c.visit_call_or_write_node(&n);
+        } else if let Some(n) = n.as_call_and_write_node() {
+            c.visit_call_and_write_node(&n);
+        } else if let Some(n) = n.as_index_operator_write_node() {
+            c.visit_index_operator_write_node(&n);
+        } else if let Some(n) = n.as_index_or_write_node() {
+            c.visit_index_or_write_node(&n);
+        } else if let Some(n) = n.as_index_and_write_node() {
+            c.visit_index_and_write_node(&n);
+        } else if let Some(n) = n.as_call_target_node() {
+            c.visit_call_target_node(&n);
+        } else if let Some(n) = n.as_index_target_node() {
+            c.visit_index_target_node(&n);
+        }
+    }
     c.offenses
 }
 
@@ -871,19 +917,17 @@ fn chop(mut s: String) -> String {
     s
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
+impl<'pr> Checker<'_, 'pr> {
     fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
         let n = node.as_node();
         self.on_if(&n);
         self.mark_if_children(&n);
-        ruby_prism::visit_if_node(self, node);
     }
 
     fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         let n = node.as_node();
         self.on_if(&n);
         self.mark_if_children(&n);
-        ruby_prism::visit_unless_node(self, node);
     }
 
     fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
@@ -891,19 +935,16 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
         if is_if_like(&p) {
             self.guards.insert(key(&p));
         }
-        ruby_prism::visit_in_node(self, node);
     }
 
     fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
         self.mark(&node.left(), Parent::OperatorKeyword);
         self.mark(&node.right(), Parent::OperatorKeyword);
-        ruby_prism::visit_and_node(self, node);
     }
 
     fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
         self.mark(&node.left(), Parent::OperatorKeyword);
         self.mark(&node.right(), Parent::OperatorKeyword);
-        ruby_prism::visit_or_node(self, node);
     }
 
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
@@ -920,59 +961,50 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
     fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
     fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
     fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
     fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
     fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
         if let Some(r) = node.receiver() {
             self.mark(&r, RECEIVER);
         }
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
     fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
         self.mark(&node.receiver(), RECEIVER);
-        ruby_prism::visit_call_target_node(self, node);
     }
 
     fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
         self.mark(&node.receiver(), RECEIVER);
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 
@@ -992,20 +1024,25 @@ mod tests {
     fn run_with(src: &str, prism: bool) -> Vec<(String, String, String)> {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&file.raw);
-        check(&file, &parse.node(), prism, !prism)
-            .into_iter()
-            .map(|o| {
-                let e = &o.edits[0];
-                let mut out = file.raw[..e.begin].to_vec();
-                out.extend_from_slice(&e.replacement);
-                out.extend_from_slice(&file.raw[e.end..]);
-                (
-                    src[o.begin..o.end].to_string(),
-                    o.message,
-                    String::from_utf8(out).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            &file,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+            prism,
+            !prism,
+        )
+        .into_iter()
+        .map(|o| {
+            let e = &o.edits[0];
+            let mut out = file.raw[..e.begin].to_vec();
+            out.extend_from_slice(&e.replacement);
+            out.extend_from_slice(&file.raw[e.end..]);
+            (
+                src[o.begin..o.end].to_string(),
+                o.message,
+                String::from_utf8(out).unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn run(src: &str) -> Vec<(String, String, String)> {

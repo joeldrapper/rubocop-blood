@@ -18,7 +18,7 @@ use super::FileContext;
 use super::mixins::preceding_following_alignment::{Alignment, Rng};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
@@ -87,7 +87,9 @@ pub fn check(file: &FileContext<'_>, cfg: &Cfg) -> Vec<Offense> {
         seen: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&file.parse.node());
+    for (_, node) in file.nodes().calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -182,13 +184,6 @@ fn first_argument(call: &CallNode<'_>) -> Option<Rng> {
         begin: loc.start() as usize,
         end: loc.end() as usize,
     })
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

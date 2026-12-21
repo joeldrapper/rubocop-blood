@@ -7,9 +7,10 @@
 //! and no safe navigation. The offense is the `send` range (empty parens
 //! included), corrected to `proc`.
 
+use super::nodes::NodeIndex;
 use super::util::{is_global_const, literal_block, offense, send_range};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/Proc";
 
@@ -53,35 +54,16 @@ impl super::NativeCop for ProcCop {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
-    let mut v = Checker { offenses: vec![] };
-    v.visit(root);
-    v.offenses
-}
-
-struct Checker {
-    offenses: Vec<Offense>,
-}
-
-fn proc_new(call: &CallNode<'_>) -> bool {
-    call.name().as_slice() == b"new"
-        && !call.is_safe_navigation()
-        && call.arguments().is_none()
-        && literal_block(call).is_some()
-        && call
-            .receiver()
-            .is_some_and(|r| is_global_const(&r, &[b"Proc"]))
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if proc_new(node) {
-            let (begin, end) = send_range(node);
-            self.offenses.push(offense(
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for (_, node) in nodes.calls() {
+        if proc_new(&node) {
+            let (begin, end) = send_range(&node);
+            offenses.push(offense(
                 COP_NAME,
                 Severity::Convention,
                 MSG.to_string(),
@@ -95,8 +77,18 @@ impl<'pr> Visit<'pr> for Checker {
                 }]),
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
+    offenses
+}
+
+fn proc_new(call: &CallNode<'_>) -> bool {
+    call.name().as_slice() == b"new"
+        && !call.is_safe_navigation()
+        && call.arguments().is_none()
+        && literal_block(call).is_some()
+        && call
+            .receiver()
+            .is_some_and(|r| is_global_const(&r, &[b"Proc"]))
 }
 
 #[cfg(test)]
@@ -106,7 +98,7 @@ mod tests {
     fn run(src: &str) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| src[o.begin..o.end].to_string())
             .collect()

@@ -20,7 +20,7 @@
 use super::style_percent_literal_delimiters::percent_literal::{Kind, percent_literal};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/PercentQLiterals";
 
@@ -89,18 +89,24 @@ pub struct Settings {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), *self)
+        check(file.source, file.nodes(), *self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: Settings) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    nodes: &super::nodes::NodeIndex<'_>,
+    cfg: Settings,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.of(super::nodes::Kind::StringNode) {
+        v.on_str(node);
+    }
     v.offenses
 }
 
@@ -211,12 +217,6 @@ fn digit_var(body: &[u8]) -> bool {
     false
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.on_str(&node.as_node());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,7 +236,9 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node(), cfg);
+        let root = result.node();
+        let nodes = crate::cops::nodes::NodeIndex::build(&root);
+        let mut offs = check(&file, &nodes, cfg);
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_string();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();

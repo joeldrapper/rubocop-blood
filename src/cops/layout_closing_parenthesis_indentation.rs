@@ -16,11 +16,12 @@
 //! The correction is `AlignmentCorrector.correct` on the `)` range (not a
 //! node), so every string of the file is taboo, not just the node's own.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, column, is_space, line0};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, ParseResult, Visit};
+use ruby_prism::{Location, Node, ParseResult};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/ClosingParenthesisIndentation";
@@ -84,11 +85,16 @@ impl super::NativeCop for ClosingParenthesisIndentation {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check_file(self, file.source, file.parse)
+        check_file(self, file.source, file.parse, file.nodes())
     }
 }
 
-fn check_file(cfg: &Config, source: &SourceFile, parse: &ParseResult<'_>) -> Vec<Offense> {
+fn check_file(
+    cfg: &Config,
+    source: &SourceFile,
+    parse: &ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         source,
@@ -98,7 +104,26 @@ fn check_file(cfg: &Config, source: &SourceFile, parse: &ParseResult<'_>) -> Vec
         seen: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::ParenthesesNode,
+        Kind::EmbeddedStatementsNode,
+        Kind::PinnedExpressionNode,
+        Kind::DefNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(node) = n.as_call_node() {
+            v.call_node(&node);
+        } else if let Some(node) = n.as_parentheses_node() {
+            v.parentheses_node(&node);
+        } else if let Some(node) = n.as_embedded_statements_node() {
+            v.embedded_statements_node(&node);
+        } else if let Some(node) = n.as_pinned_expression_node() {
+            v.pinned_expression_node(&node);
+        } else if let Some(node) = n.as_def_node() {
+            v.def_node(&node);
+        }
+    }
     v.offenses
 }
 
@@ -267,8 +292,8 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+impl Checker<'_, '_> {
+    fn call_node(&mut self, node: &ruby_prism::CallNode<'_>) {
         if let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc())
             && open.as_slice() == b"("
         {
@@ -283,10 +308,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             }
             self.check_locs(start(&node.as_node()), open, close, &elements);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'pr>) {
+    fn parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'_>) {
         let s = node.location().start() as usize;
         if self.skip_paren != Some(s) {
             let elements: Vec<Element> = match node.body() {
@@ -298,10 +322,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             };
             self.check_locs(s, node.opening_loc(), node.closing_loc(), &elements);
         }
-        ruby_prism::visit_parentheses_node(self, node);
     }
 
-    fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+    fn embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'_>) {
         let elements: Vec<Element> = node
             .statements()
             .map(|st| st.body().iter().map(|e| element(&e)).collect())
@@ -312,10 +335,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.closing_loc(),
             &elements,
         );
-        ruby_prism::visit_embedded_statements_node(self, node);
     }
 
-    fn visit_pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'pr>) {
+    fn pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'_>) {
         let lparen = node.lparen_loc();
         let elements = [element(&node.expression())];
         self.check_locs(
@@ -324,10 +346,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.rparen_loc(),
             &elements,
         );
-        ruby_prism::visit_pinned_expression_node(self, node);
     }
 
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+    fn def_node<'pr>(&mut self, node: &ruby_prism::DefNode<'pr>) {
         if let Some(r) = node.receiver()
             && r.as_parentheses_node().is_some()
         {
@@ -349,7 +370,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             // The `args` node starts at its `(`.
             self.check_locs(open.start() as usize, open, close, &elements);
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }
 
@@ -367,7 +387,7 @@ mod tests {
             width: 2,
             using_tabs,
         };
-        let mut v: Vec<_> = check_file(&cfg, &file, &parse)
+        let mut v: Vec<_> = check_file(&cfg, &file, &parse, &NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| {
                 assert_eq!(o.correctable, !o.edits.is_empty());

@@ -35,11 +35,12 @@
 //!   takes here ends in `\s`, so `\r\n` needs no special casing.
 //! * `enabled_lines?` is `FileContext::offense_enabled`.
 
+use super::nodes::Kind;
 use super::util::{BlockParams, ParserEq, literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BeginNode, BlockNode, CallNode, ForNode, Node, StatementsNode, Visit};
+use ruby_prism::{BeginNode, BlockNode, CallNode, ForNode, Node, StatementsNode};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/CombinableLoops";
@@ -112,7 +113,15 @@ impl super::ConfiguredCop for Cfg {
             kwbegin: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::BeginNode, Kind::StatementsNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_begin_node() {
+                v.on_begin(&n);
+            } else if let Some(n) = node.as_statements_node() {
+                v.on_statements(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -411,8 +420,8 @@ fn start_with_marker(text: &[u8]) -> bool {
     skip(rest).starts_with(b":")
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+impl Checker<'_, '_> {
+    fn on_begin(&mut self, node: &BeginNode<'_>) {
         if node.rescue_clause().is_none()
             && node.ensure_clause().is_none()
             && let Some(s) = node.statements()
@@ -420,10 +429,9 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             let l = s.location();
             self.kwbegin.insert((l.start() as usize, l.end() as usize));
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+    fn on_statements<'pr>(&mut self, node: &StatementsNode<'pr>) {
         let l = node.location();
         if !self
             .kwbegin
@@ -434,6 +442,5 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 self.check_statements(&list);
             }
         }
-        ruby_prism::visit_statements_node(self, node);
     }
 }

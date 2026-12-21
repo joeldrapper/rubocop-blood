@@ -41,6 +41,7 @@
 //! (single statements collapse, nested sequences splice) and same-operator
 //! `&&`/`||` chains are rotated to the left.
 
+use super::nodes::Kind;
 use super::style_method_call_without_args_parentheses::reparsed_equivalence::Parser;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
@@ -166,9 +167,30 @@ impl super::ConfiguredCop for Configured {
             pending: vec![],
             keys: HashMap::new(),
             errors: vec![],
-            hooks: vec![],
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // `on_begin` for every ParenthesesNode and PinnedExpressionNode (both
+        // always entered through `Visit::visit`), in preorder, with the old
+        // walk's stack: the ancestors it pushed (every entered node but
+        // those of the [`typed`] kinds, which it pushed in their typed
+        // visits however reached), then the node itself.
+        for id in nodes.ids_of_any(&[Kind::ParenthesesNode, Kind::PinnedExpressionNode]) {
+            if !nodes.entered(id) {
+                continue;
+            }
+            let mut stack: Vec<Node<'_>> = nodes
+                .ancestors(id)
+                .filter(|&a| nodes.entered(a) || typed(nodes.node(a)))
+                .map(|a| dup(nodes.node(a)))
+                .collect();
+            stack.reverse();
+            stack.push(dup(nodes.node(id)));
+            finder.stack = stack;
+            let i = finder.stack.len() - 1;
+            if let Some(x) = finder.begin_x(i) {
+                finder.on_begin(&x);
+            }
+        }
         let idx = file.source.line_index();
         for begin in &finder.errors {
             let (line, column) = idx.line_col(*begin);
@@ -616,14 +638,13 @@ struct Finder<'a, 'pr> {
     src: &'a [u8],
     idx: &'a crate::source::LineIndex,
     buf: &'a Buf,
-    /// The Prism ancestors of the node being visited, itself included.
+    /// The Prism ancestors of the node being checked, itself included, as
+    /// the old walk's stack held them.
     stack: Vec<Node<'pr>>,
     pending: Vec<Pending>,
     keys: HashMap<(usize, usize), usize>,
     /// Starts of the `begin` nodes whose `on_begin` raised.
     errors: Vec<usize>,
-    /// Whether each open enter hook pushed onto `stack`.
-    hooks: Vec<bool>,
 }
 
 const MSG_KEYWORD: &str = "a keyword";
@@ -1829,14 +1850,6 @@ impl<'a, 'pr> Finder<'a, 'pr> {
         }
         scope
     }
-
-    fn push(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn pop(&mut self) {
-        self.stack.pop();
-    }
 }
 
 /// The send-like node `check_send`/`check_unary` look at.
@@ -2234,72 +2247,6 @@ fn typed(n: &Node<'_>) -> bool {
             | Node::SplatNode { .. }
             | Node::StatementsNode { .. }
     )
-}
-
-/// Visits of the typed child kinds, each wrapped in `push`/`pop`.
-macro_rules! typed_visits {
-    ($($m:ident, $t:ident;)*) => {$(
-        fn $m(&mut self, node: &ruby_prism::$t<'pr>) {
-            self.push(node.as_node());
-            ruby_prism::$m(self, node);
-            self.pop();
-        }
-    )*};
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if typed(&node) {
-            self.hooks.push(false);
-            return;
-        }
-        self.hooks.push(true);
-        let interesting =
-            node.as_parentheses_node().is_some() || node.as_pinned_expression_node().is_some();
-        self.push(node);
-        if interesting {
-            let i = self.stack.len() - 1;
-            if let Some(x) = self.begin_x(i) {
-                self.on_begin(&x);
-            }
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        if self.hooks.pop() == Some(true) {
-            self.pop();
-        }
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        if typed(&node) {
-            self.hooks.push(false);
-            return;
-        }
-        self.hooks.push(true);
-        self.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        if self.hooks.pop() == Some(true) {
-            self.pop();
-        }
-    }
-
-    typed_visits! {
-        visit_arguments_node, ArgumentsNode;
-        visit_block_argument_node, BlockArgumentNode;
-        visit_block_node, BlockNode;
-        visit_call_node, CallNode;
-        visit_constant_path_node, ConstantPathNode;
-        visit_else_node, ElseNode;
-        visit_ensure_node, EnsureNode;
-        visit_local_variable_target_node, LocalVariableTargetNode;
-        visit_parameters_node, ParametersNode;
-        visit_rescue_node, RescueNode;
-        visit_splat_node, SplatNode;
-        visit_statements_node, StatementsNode;
-    }
 }
 
 // ---------------------------------------------------------------------------

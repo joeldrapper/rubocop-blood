@@ -28,7 +28,7 @@ use super::util::{column, line0, offense};
 use crate::config::value::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{IfNode, Location, Node, UnlessNode, Visit};
+use ruby_prism::{IfNode, Location, Node, UnlessNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/ElseLayout";
@@ -96,7 +96,21 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            let node = nodes.node(id);
+            let c = if let Some(n) = node.as_if_node() {
+                Cond::of_if(&n)
+            } else if let Some(n) = node.as_unless_node() {
+                Cond::of_unless(&n)
+            } else {
+                None
+            };
+            if let Some(c) = c {
+                w.on_if(&c);
+            }
+        }
         w.out
     }
 }
@@ -294,21 +308,5 @@ impl Walker<'_, '_> {
             o.corrector = Some(corrector);
         }
         self.out.push(o);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        if let Some(c) = Cond::of_if(node) {
-            self.on_if(&c);
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        if let Some(c) = Cond::of_unless(node) {
-            self.on_if(&c);
-        }
-        ruby_prism::visit_unless_node(self, node);
     }
 }

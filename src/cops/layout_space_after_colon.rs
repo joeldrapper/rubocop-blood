@@ -20,7 +20,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{AssocNode, OptionalKeywordParameterNode, Visit};
+use ruby_prism::{AssocNode, OptionalKeywordParameterNode};
 
 pub const COP_NAME: &str = "Layout/SpaceAfterColon";
 
@@ -63,7 +63,16 @@ impl super::ConfiguredCop for Settings {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::AssocNode, Kind::OptionalKeywordParameterNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_assoc_node() {
+                v.on_pair(&node);
+            } else if let Some(node) = node.as_optional_keyword_parameter_node() {
+                v.on_kwoptarg(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -105,18 +114,16 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl Checker<'_> {
     /// `on_pair`: `return if !node.colon? || node.value_omission?`.
-    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
+    fn on_pair(&mut self, node: &AssocNode<'_>) {
         if node.operator_loc().is_none() && node.value().as_implicit_node().is_none() {
             self.check_colon(node.key().location().end() as usize - 1);
         }
-        ruby_prism::visit_assoc_node(self, node);
     }
 
     /// `on_kwoptarg`: `node.loc.name.end.resize(1)`.
-    fn visit_optional_keyword_parameter_node(&mut self, node: &OptionalKeywordParameterNode<'pr>) {
+    fn on_kwoptarg(&mut self, node: &OptionalKeywordParameterNode<'_>) {
         self.check_colon(node.name_loc().end() as usize - 1);
-        ruby_prism::visit_optional_keyword_parameter_node(self, node);
     }
 }

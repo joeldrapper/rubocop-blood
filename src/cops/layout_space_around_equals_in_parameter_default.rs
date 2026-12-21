@@ -17,7 +17,7 @@
 use super::FileContext;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{OptionalParameterNode, Visit};
+use ruby_prism::OptionalParameterNode;
 use std::collections::HashSet;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
@@ -78,7 +78,9 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(super::nodes::Kind::OptionalParameterNode) {
+            v.on_optarg(&n.as_optional_parameter_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -167,13 +169,6 @@ fn rest_after_equals(src: &[u8]) -> &[u8] {
         }
     }
     &[]
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_optional_parameter_node(&mut self, node: &OptionalParameterNode<'pr>) {
-        self.on_optarg(node);
-        ruby_prism::visit_optional_parameter_node(self, node);
-    }
 }
 
 #[cfg(test)]

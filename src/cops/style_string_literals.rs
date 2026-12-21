@@ -20,11 +20,9 @@
 //!   it inspected; `part_of_ignored_node?` is a position check, which for the
 //!   nodes this cop reports is equivalent to having that node as an ancestor.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, InterpolatedStringNode,
-    InterpolatedSymbolNode, Node, NodeList, StringNode, Visit,
-};
+use ruby_prism::{InterpolatedStringNode, Node, StringNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/StringLiterals";
@@ -146,7 +144,7 @@ impl super::ConfiguredCop for Config {
         let masked = mask_multibyte(file.source);
         check_with(
             masked.as_deref().unwrap_or(&file.source.raw),
-            &file.parse.node(),
+            file.nodes(),
             self,
             ValueEncoding::of(file.source),
         )
@@ -184,10 +182,15 @@ fn mask_multibyte(source: &crate::source::SourceFile) -> Option<Vec<u8>> {
 
 /// Runs the cop over one parsed file.
 pub fn check(src: &[u8], root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
-    check_with(src, root, cfg, ValueEncoding::Utf8)
+    check_with(src, &NodeIndex::build(root), cfg, ValueEncoding::Utf8)
 }
 
-fn check_with(src: &[u8], root: &Node<'_>, cfg: &Config, enc: ValueEncoding<'_>) -> Vec<Offense> {
+fn check_with(
+    src: &[u8],
+    nodes: &NodeIndex<'_>,
+    cfg: &Config,
+    enc: ValueEncoding<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         src,
         cfg,
@@ -197,7 +200,63 @@ fn check_with(src: &[u8], root: &Node<'_>, cfg: &Config, enc: ValueEncoding<'_>)
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(root);
+    // The nodes we are in that count: `(end of subtree, whether it is an
+    // interpolation rather than an ignored node)`.
+    let mut open: Vec<(Id, bool)> = vec![];
+    for id in nodes.ids_of_any(&[
+        Kind::StringNode,
+        Kind::InterpolatedStringNode,
+        Kind::InterpolatedSymbolNode,
+        Kind::InterpolatedRegularExpressionNode,
+        Kind::InterpolatedMatchLastLineNode,
+        Kind::EmbeddedStatementsNode,
+    ]) {
+        while let Some(&(end, interp)) = open.last() {
+            if id < end {
+                break;
+            }
+            open.pop();
+            if interp {
+                v.interpolation -= 1;
+            } else {
+                v.ignored -= 1;
+            }
+        }
+        let node = nodes.node(id);
+        let end = nodes.subtree(id).end;
+        let ignore = match nodes.kind(id) {
+            Kind::StringNode => {
+                v.on_string(&node.as_string_node().unwrap());
+                false
+            }
+            Kind::InterpolatedStringNode => {
+                v.on_interpolated_string(&node.as_interpolated_string_node().unwrap())
+            }
+            Kind::InterpolatedRegularExpressionNode | Kind::InterpolatedMatchLastLineNode => true,
+            Kind::EmbeddedStatementsNode => {
+                // `#{}` parts of these nodes are interpolations for
+                // `inside_interpolation?`.
+                if nodes.parent(id).is_some_and(|p| {
+                    matches!(
+                        nodes.kind(p),
+                        Kind::InterpolatedStringNode
+                            | Kind::InterpolatedSymbolNode
+                            | Kind::InterpolatedRegularExpressionNode
+                            | Kind::InterpolatedMatchLastLineNode
+                    )
+                }) {
+                    v.interpolation += 1;
+                    open.push((end, true));
+                }
+                false
+            }
+            _ => false,
+        };
+        if ignore {
+            v.ignored += 1;
+            open.push((end, false));
+        }
+    }
     v.offenses
 }
 
@@ -260,21 +319,6 @@ impl<'a> Checker<'a> {
         match self.cfg.style {
             EnforcedStyle::SingleQuotes => MSG_SINGLE,
             EnforcedStyle::DoubleQuotes => MSG_DOUBLE,
-        }
-    }
-
-    /// Visits the parts of an interpolated node; `counts` says whether its
-    /// `#{}` parts are interpolations for `inside_interpolation?`.
-    fn visit_parts(&mut self, parts: &NodeList<'_>, counts: bool) {
-        for part in parts {
-            let interp = counts && part.as_embedded_statements_node().is_some();
-            if interp {
-                self.interpolation += 1;
-            }
-            self.visit(&part);
-            if interp {
-                self.interpolation -= 1;
-            }
         }
     }
 
@@ -461,45 +505,14 @@ impl<'a> Checker<'a> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.on_string(node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+impl Checker<'_> {
+    /// An `InterpolatedStringNode`; returns whether its subtree is now
+    /// ignored.
+    fn on_interpolated_string(&mut self, node: &InterpolatedStringNode<'_>) -> bool {
         let heredoc = node
             .opening_loc()
             .is_some_and(|o| o.as_slice().starts_with(b"<<"));
-        let ignore = !heredoc && self.cfg.consistent_quotes_in_multiline && self.on_dstr(node);
-        if ignore {
-            self.ignored += 1;
-        }
-        self.visit_parts(&node.parts(), true);
-        if ignore {
-            self.ignored -= 1;
-        }
-    }
-
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
-        self.visit_parts(&node.parts(), true);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.ignored += 1;
-        self.visit_parts(&node.parts(), true);
-        self.ignored -= 1;
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.ignored += 1;
-        self.visit_parts(&node.parts(), true);
-        self.ignored -= 1;
+        !heredoc && self.cfg.consistent_quotes_in_multiline && self.on_dstr(node)
     }
 }
 
@@ -891,10 +904,15 @@ mod tests {
         let result = ruby_prism::parse(raw);
         let masked = mask_multibyte(&source);
         let src = masked.as_deref().unwrap_or(raw);
-        check_with(src, &result.node(), cfg, ValueEncoding::of(&source))
-            .into_iter()
-            .map(|o| raw[o.begin..o.end].to_vec())
-            .collect()
+        check_with(
+            src,
+            &NodeIndex::build(&result.node()),
+            cfg,
+            ValueEncoding::of(&source),
+        )
+        .into_iter()
+        .map(|o| raw[o.begin..o.end].to_vec())
+        .collect()
     }
 
     #[test]

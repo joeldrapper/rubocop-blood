@@ -16,9 +16,9 @@
 //! `full_length` characters, minus its quantifier's text, and its source
 //! (message and replacement) is whatever the buffer holds there.
 
+use super::nodes::Kind;
 use super::style_redundant_regexp_escape::{regexp_source, regexp_tree};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::Visit;
 
 pub const COP_NAME: &str = "Style/RedundantRegexpCharacterClass";
 
@@ -71,7 +71,24 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             seen: std::collections::HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::RegularExpressionNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_regular_expression_node() {
+                v.visit_regular_expression_node(&n);
+            } else if let Some(n) = node.as_match_last_line_node() {
+                v.visit_match_last_line_node(&n);
+            } else if let Some(n) = node.as_interpolated_regular_expression_node() {
+                v.visit_interpolated_regular_expression_node(&n);
+            } else if let Some(n) = node.as_interpolated_match_last_line_node() {
+                v.visit_interpolated_match_last_line_node(&n);
+            }
+        }
         for o in &mut v.offenses {
             o.correction_safe = self.safe;
         }
@@ -217,7 +234,7 @@ fn redundant(extended: bool, elem: &[u8]) -> bool {
     !(whitespace || backslash_b || backref || requires_escape)
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
+impl<'pr> Walker<'_, '_> {
     fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
         let re = regexp_source::Regexp::literal(
             self.buf,
@@ -249,7 +266,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             &node.closing_loc(),
         );
         self.check(&re, node.location().start() as usize);
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
     }
 
     fn visit_interpolated_match_last_line_node(
@@ -263,7 +279,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             &node.closing_loc(),
         );
         self.check(&re, node.location().start() as usize);
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 }
 

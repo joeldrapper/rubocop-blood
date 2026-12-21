@@ -36,6 +36,7 @@
 //! upstream calls `remove` and `insert_after`). No correction when a
 //! descendant block ending on the same line would take the heredoc path.
 
+use super::nodes::Kind as NodeKind;
 use super::util::{begins_its_line, column, is_space, line_end_of, line0};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Node, Visit};
@@ -89,7 +90,19 @@ impl super::ConfiguredCop for Settings {
             prism: self.prism,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let kinds = [
+            NodeKind::CallNode,
+            NodeKind::SuperNode,
+            NodeKind::ForwardingSuperNode,
+            NodeKind::LambdaNode,
+        ];
+        for id in nodes.ids_of_any(&kinds) {
+            // The old walk looked at nodes in `visit_branch_node_enter`.
+            if nodes.entered(id) {
+                with_block(nodes.node(id), |blk| w.on_block(blk));
+            }
+        }
         w.offenses
     }
 }
@@ -200,12 +213,6 @@ struct Walker<'f, 'a> {
     file: &'f super::FileContext<'a>,
     prism: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        with_block(&node, |blk| self.on_block(blk));
-    }
 }
 
 impl Walker<'_, '_> {

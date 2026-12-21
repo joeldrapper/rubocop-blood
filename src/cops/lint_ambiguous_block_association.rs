@@ -173,7 +173,10 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.on_send(&node);
+            w.on_block(&node);
+        }
         w.offenses
     }
 }
@@ -403,13 +406,5 @@ impl Walker<'_, '_> {
             inner.text, outer.text,
         );
         self.add(range, message, &[&inner, &outer], None);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        self.on_block(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

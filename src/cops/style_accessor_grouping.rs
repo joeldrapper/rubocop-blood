@@ -102,7 +102,7 @@ impl super::NativeCop for AccessorGrouping {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let (offenses, errors) = run(file.source, file.parse, self);
+        let (offenses, errors) = run(file.source, file.parse, file.nodes(), self);
         for e in errors {
             file.cop_error(e);
         }
@@ -115,6 +115,7 @@ impl super::ConfiguredCop for Config {
 pub fn run(
     source: &SourceFile,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     cfg: &Config,
 ) -> (Vec<Offense>, Vec<super::CopError>) {
     // `processed_source.lines`: the buffer's lines up to a `__END__`.
@@ -124,7 +125,7 @@ pub fn run(
     };
     let mut v = Checker {
         cfg,
-        root: parse.node(),
+        nodes,
         ends: std::cell::OnceCell::new(),
         src: source,
         raw: &source.raw,
@@ -133,7 +134,24 @@ pub fn run(
         offenses: vec![],
         errors: vec![],
     };
-    v.visit(&parse.node());
+    use super::nodes::Kind;
+    let kinds = [Kind::ClassNode, Kind::ModuleNode, Kind::SingletonClassNode];
+    for id in nodes.ids_of_any(&kinds) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_class_node() {
+            let header = vec![
+                Ch::N(node.constant_path()),
+                node.superclass().map_or(Ch::Nil, Ch::N),
+            ];
+            v.on_class(node.location().start() as usize, header, node.body());
+        } else if let Some(node) = node.as_module_node() {
+            let begin = node.location().start() as usize;
+            v.on_class(begin, vec![Ch::N(node.constant_path())], node.body());
+        } else if let Some(node) = node.as_singleton_class_node() {
+            let begin = node.location().start() as usize;
+            v.on_class(begin, vec![Ch::N(node.expression())], node.body());
+        }
+    }
     (v.offenses, v.errors)
 }
 
@@ -641,7 +659,7 @@ fn logical_assignment<'pr>(x: &Node<'pr>) -> Option<(Ch<'pr>, Node<'pr>)> {
 
 struct Checker<'a> {
     cfg: &'a Config,
-    root: Node<'a>,
+    nodes: &'a super::nodes::NodeIndex<'a>,
     /// [`parser_node_ends`], computed on first use.
     ends: std::cell::OnceCell<Vec<usize>>,
     src: &'a SourceFile,
@@ -654,29 +672,6 @@ struct Checker<'a> {
 
 /// The class of the non-node `groupable_accessor?` called `block_type?` on.
 type Raised = &'static str;
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        let header = vec![
-            Ch::N(node.constant_path()),
-            node.superclass().map_or(Ch::Nil, Ch::N),
-        ];
-        self.on_class(node.location().start() as usize, header, node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let begin = node.location().start() as usize;
-        self.on_class(begin, vec![Ch::N(node.constant_path())], node.body());
-        ruby_prism::visit_module_node(self, node);
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        let begin = node.location().start() as usize;
-        self.on_class(begin, vec![Ch::N(node.expression())], node.body());
-        ruby_prism::visit_singleton_class_node(self, node);
-    }
-}
 
 impl Checker<'_> {
     fn line(&self, byte: usize) -> usize {
@@ -1053,7 +1048,7 @@ impl<'pr> Ctx<'_, '_, 'pr> {
         let mut ptr = comments.partition_point(|c| c.begin < p.begin);
         let first_line = self.line(p.begin);
         let line_start = super::util::line_start_of(self.ck.src, p.begin);
-        let ends = self.ck.ends.get_or_init(|| parser_node_ends(&self.ck.root));
+        let ends = self.ck.ends.get_or_init(|| parser_node_ends(self.ck.nodes));
         let k = ends.partition_point(|&e| e < line_start);
         let node_before = ends.get(k).is_some_and(|&e| e <= p.begin);
         // A node that ends on this line before the send decorates itself
@@ -1137,7 +1132,7 @@ impl Associator<'_, '_> {
 /// (whose ends are Parser's, but for the parameters of numbered and `it`
 /// blocks, which Parser does not have), plus the Parser-only `send` or
 /// `super` of a call with a literal block and `->`'s `(send nil :lambda)`.
-fn parser_node_ends(root: &Node<'_>) -> Vec<usize> {
+fn parser_node_ends(nodes: &super::nodes::NodeIndex<'_>) -> Vec<usize> {
     struct Ends(Vec<usize>);
     impl Ends {
         fn add(&mut self, node: &Node<'_>) {
@@ -1167,17 +1162,14 @@ fn parser_node_ends(root: &Node<'_>) -> Vec<usize> {
             }
         }
     }
-    impl<'pr> Visit<'pr> for Ends {
-        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-            self.add(&node);
-        }
-
-        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-            self.add(&node);
+    let mut e = Ends(vec![]);
+    // The nodes the old walk's enter hooks saw (sorted below, so the
+    // order is moot).
+    for (id, node) in nodes.iter() {
+        if nodes.entered(id) {
+            e.add(node);
         }
     }
-    let mut e = Ends(vec![]);
-    e.visit(root);
     e.0.sort_unstable();
     e.0.dedup();
     e.0
@@ -1254,16 +1246,21 @@ mod tests {
             numblock: true,
             itblock: false,
         };
-        let mut offs: Vec<_> = run(&source, &parse, &cfg)
-            .0
-            .into_iter()
-            .map(|o| {
-                let e = &o.edits[0];
-                let mut fixed = src.as_bytes().to_vec();
-                fixed.splice(e.begin..e.end, e.replacement.iter().copied());
-                (o.begin, o.end, o.message, String::from_utf8(fixed).unwrap())
-            })
-            .collect();
+        let mut offs: Vec<_> = run(
+            &source,
+            &parse,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+            &cfg,
+        )
+        .0
+        .into_iter()
+        .map(|o| {
+            let e = &o.edits[0];
+            let mut fixed = src.as_bytes().to_vec();
+            fixed.splice(e.begin..e.end, e.replacement.iter().copied());
+            (o.begin, o.end, o.message, String::from_utf8(fixed).unwrap())
+        })
+        .collect();
         offs.sort();
         offs
     }
@@ -1330,7 +1327,12 @@ mod tests {
             numblock: true,
             itblock: false,
         };
-        let (offs, errs) = run(&source, &parse, &cfg);
+        let (offs, errs) = run(
+            &source,
+            &parse,
+            &crate::cops::nodes::NodeIndex::build(&parse.node()),
+            &cfg,
+        );
         assert!(offs.is_empty());
         assert_eq!(errs.len(), 1);
         assert_eq!((errs[0].line, errs[0].column), (Some(1), Some(0)));

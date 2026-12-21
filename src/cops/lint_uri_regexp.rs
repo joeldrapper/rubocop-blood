@@ -25,9 +25,7 @@
 use super::util::{is_global_const, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node, Visit,
-};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/UriRegexp";
 
@@ -73,7 +71,15 @@ impl super::ConfiguredCop for Cfg {
             parser: self.parser,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -157,49 +163,45 @@ fn first_argument<'pr>(call: &CallNode<'pr>) -> Option<Node<'pr>> {
         })
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"regexp"
-            && !node.is_safe_navigation()
-            && let Some(selector) = node.message_loc()
-        {
-            self.on_send(
+impl Walker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            if node.name().as_slice() == b"regexp"
+                && !node.is_safe_navigation()
+                && let Some(selector) = node.message_loc()
+            {
+                self.on_send(
+                    node.receiver(),
+                    selector,
+                    first_argument(node),
+                    send_range(node),
+                );
+            }
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            let node = &node;
+            self.on_write_target(
                 node.receiver(),
-                selector,
-                first_argument(node),
-                send_range(node),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = node.as_call_or_write_node() {
+            let node = &node;
+            self.on_write_target(
+                node.receiver(),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = node.as_call_and_write_node() {
+            let node = &node;
+            self.on_write_target(
+                node.receiver(),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.message_loc(),
             );
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.on_write_target(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.on_write_target(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.on_write_target(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }

@@ -35,7 +35,7 @@ use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     ArrayNode, CallNode, ElseNode, EmbeddedStatementsNode, InterpolatedStringNode, Location, Node,
-    RescueNode, StatementsNode, Visit,
+    RescueNode, StatementsNode,
 };
 use std::collections::HashSet;
 
@@ -86,7 +86,7 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(file.source, &file.parse.node(), self.ruby30);
+        let mut offenses = check(file.source, file.nodes(), self.ruby30);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -94,14 +94,22 @@ impl super::ConfiguredCop for Configured {
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, ruby30: bool) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &super::nodes::NodeIndex<'_>, ruby30: bool) -> Vec<Offense> {
     let mut checker = Checker {
         source,
         ruby30,
         skip: HashSet::new(),
         offenses: vec![],
     };
-    checker.visit(root);
+    use super::nodes::Kind;
+    for id in nodes.ids_of_any(&[Kind::InterpolatedStringNode, Kind::ArrayNode]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_interpolated_string_node() {
+            checker.on_interpolated_string_node(&n);
+        } else if let Some(n) = node.as_array_node() {
+            checker.on_array_node(&n);
+        }
+    }
     checker.offenses
 }
 
@@ -384,18 +392,17 @@ fn other_edits(node: &InterpolatedStringNode<'_>, emb: &EmbeddedStatementsNode<'
     ]
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
+impl Checker<'_> {
+    fn on_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'_>) {
         self.on_dstr(node);
         for part in node.parts().iter() {
             if let Some(s) = part.as_interpolated_string_node() {
                 self.skip.insert(range(&s.location()));
             }
         }
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+    fn on_array_node(&mut self, node: &ArrayNode<'_>) {
         if node
             .opening_loc()
             .is_some_and(|o| o.as_slice().starts_with(b"%"))
@@ -406,7 +413,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 }
             }
         }
-        ruby_prism::visit_array_node(self, node);
     }
 }
 
@@ -419,7 +425,11 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), ruby30);
+        let mut offs = check(
+            &file,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            ruby30,
+        );
         crate::offense::sort(&mut offs);
         offs
     }

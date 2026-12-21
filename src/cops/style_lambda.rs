@@ -32,10 +32,11 @@
 //!   ignores the corrected lambda's arguments: a lambda inside them (a
 //!   default value) gets no correction.
 
+use super::nodes::{Kind as NodeKind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, LambdaNode, Node, Visit};
+use ruby_prism::{CallNode, LambdaNode, Node};
 
 pub const COP_NAME: &str = "Style/Lambda";
 
@@ -125,7 +126,7 @@ impl super::NativeCop for Lambda {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(self, file.source, &file.parse.node(), &|line0| {
+        check(self, file.source, file.nodes(), &|line0| {
             file.enabled_line(COP_NAME, line0)
         })
     }
@@ -134,18 +135,36 @@ impl super::ConfiguredCop for Configured {
 fn check(
     cfg: &Configured,
     source: &SourceFile,
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     enabled_line: &dyn Fn(usize) -> bool,
 ) -> Vec<Offense> {
     let mut finder = Finder {
         cfg,
         source,
         enabled_line,
-        stack: vec![],
         ignored: vec![],
         offenses: vec![],
+        _pr: std::marker::PhantomData,
     };
-    finder.visit(root);
+    for id in nodes.ids_of_any(&[NodeKind::LambdaNode, NodeKind::CallNode]) {
+        let node = nodes.node(id);
+        let blk = match node.as_lambda_node() {
+            Some(l) => Some(finder.lambda_literal(&l)),
+            None => finder.lambda_method(&node.as_call_node().unwrap()),
+        };
+        let Some(blk) = blk else {
+            continue;
+        };
+        // The old walk's stack below the node: the ancestors it entered
+        // through `Visit::visit`, outermost first.
+        let mut ancestors: Vec<&Node<'_>> = nodes
+            .ancestors(id)
+            .filter(|&a| nodes.entered(a))
+            .map(|a| nodes.node(a))
+            .collect();
+        ancestors.reverse();
+        finder.on_block(blk, &ancestors);
+    }
     finder.offenses
 }
 
@@ -205,20 +224,14 @@ fn node_range(n: &Node<'_>) -> (usize, usize) {
     loc(&n.location())
 }
 
-fn same_node(a: &Node<'_>, b: &Node<'_>) -> bool {
-    node_range(a) == node_range(b) && std::mem::discriminant(a) == std::mem::discriminant(b)
-}
-
 struct Finder<'a, 'pr> {
     cfg: &'a Configured,
     source: &'a SourceFile,
     enabled_line: &'a dyn Fn(usize) -> bool,
-    /// Prism ancestors of the node being visited, itself included (nodes a
-    /// parent visits as typed fields, like `ArgumentsNode`, are left out).
-    stack: Vec<Node<'pr>>,
     /// Ranges of ignored `args` nodes (`ignore_node(node.arguments)`).
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
+    _pr: std::marker::PhantomData<Node<'pr>>,
 }
 
 impl<'pr> Finder<'_, 'pr> {
@@ -321,7 +334,7 @@ impl<'pr> Finder<'_, 'pr> {
     }
 
     /// `on_block` for a lambda; `ancestors` are the block's Prism ancestors.
-    fn on_block(&mut self, blk: Blk<'pr>, ancestors: &[Node<'pr>]) {
+    fn on_block(&mut self, blk: Blk<'pr>, ancestors: &[&Node<'pr>]) {
         let multiline = self.line(blk.begin.0) != self.line(blk.end.0);
         let selector = if blk.literal { "->" } else { "lambda" };
         let offending = match (self.cfg.style, multiline) {
@@ -380,7 +393,7 @@ impl<'pr> Finder<'_, 'pr> {
             .any(|&(b, e)| b <= blk.range.0 && blk.range.1 <= e)
     }
 
-    fn uncorrectable_lambda_literal(&self, blk: &Blk<'pr>, ancestors: &[Node<'pr>]) -> bool {
+    fn uncorrectable_lambda_literal(&self, blk: &Blk<'pr>, ancestors: &[&Node<'pr>]) -> bool {
         if !blk.literal {
             return false;
         }
@@ -394,7 +407,7 @@ impl<'pr> Finder<'_, 'pr> {
     }
 
     /// `LambdaLiteralToMethodCorrector#replace_delimiters?`.
-    fn replace_delimiters(&self, blk: &Blk<'pr>, ancestors: &[Node<'pr>]) -> bool {
+    fn replace_delimiters(&self, blk: &Blk<'pr>, ancestors: &[&Node<'pr>]) -> bool {
         &self.source.raw[blk.end.0..blk.end.1] != b"}"
             && arg_to_unparenthesized_call(blk.range, ancestors)
     }
@@ -404,7 +417,7 @@ impl<'pr> Finder<'_, 'pr> {
         &self,
         c: &mut Corrector,
         blk: &Blk<'pr>,
-        ancestors: &[Node<'pr>],
+        ancestors: &[&Node<'pr>],
     ) -> Result<(), crate::corrector::CorrectorError> {
         let (s0, s1) = blk.send;
         let (b0, b1) = blk.begin;
@@ -518,18 +531,6 @@ impl<'pr> Finder<'_, 'pr> {
         let (v0, v1) = node_range(&value);
         format!("{}({})", self.text((a0, v0)), self.text((v0, v1)))
     }
-
-    /// Runs `on_block` with the Prism ancestors of `node` (`node` itself
-    /// left out when it is on the stack).
-    fn check_block(&mut self, blk: Blk<'pr>, node: &Node<'pr>) {
-        let stack = std::mem::take(&mut self.stack);
-        let n = match stack.last() {
-            Some(l) if same_node(l, node) => stack.len() - 1,
-            _ => stack.len(),
-        };
-        self.on_block(blk, &stack[..n]);
-        self.stack = stack;
-    }
 }
 
 /// `operator_expression?` of `LambdaLiteralToMethodCorrector`.
@@ -597,7 +598,7 @@ fn rescue_or_ensure_clause(body: Option<&Node<'_>>) -> bool {
 }
 
 /// `PatternMatchingHelp#in_pattern?` for a `->` block.
-fn in_pattern(blk: &Blk<'_>, ancestors: &[Node<'_>]) -> bool {
+fn in_pattern(blk: &Blk<'_>, ancestors: &[&Node<'_>]) -> bool {
     let mut child = blk.range;
     for (i, anc) in ancestors.iter().enumerate().rev() {
         let pattern = match anc {
@@ -643,7 +644,7 @@ fn in_pattern(blk: &Blk<'_>, ancestors: &[Node<'_>]) -> bool {
 
 /// `arg_to_unparenthesized_call?` for the lambda at `lambda` with these
 /// Prism ancestors.
-fn arg_to_unparenthesized_call(lambda: (usize, usize), ancestors: &[Node<'_>]) -> bool {
+fn arg_to_unparenthesized_call(lambda: (usize, usize), ancestors: &[&Node<'_>]) -> bool {
     let mut up = ancestors
         .iter()
         .rev()
@@ -693,37 +694,6 @@ fn arg_to_unparenthesized_call(lambda: (usize, usize), ancestors: &[Node<'_>]) -
     args.is_some_and(|a| a.arguments().iter().any(|x| is_current(&x)))
 }
 
-impl<'pr> Visit<'pr> for Finder<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let blk = self.lambda_literal(node);
-        self.check_block(blk, &node.as_node());
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(blk) = self.lambda_method(node) {
-            self.check_block(blk, &node.as_node());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,7 +714,8 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let offs = check(&cfg(style), &file, &result.node(), &|_| true);
+        let nodes = NodeIndex::build(&result.node());
+        let offs = check(&cfg(style), &file, &nodes, &|_| true);
         let mut all = Corrector::new(src.len());
         for o in &offs {
             if let Some(c) = &o.corrector {

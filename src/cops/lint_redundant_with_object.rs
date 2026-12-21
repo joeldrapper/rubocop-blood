@@ -43,7 +43,7 @@
 use super::util::{BlockKind, block_kind, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Visit};
+use ruby_prism::{BlockNode, CallNode};
 
 pub const COP_NAME: &str = "Lint/RedundantWithObject";
 
@@ -96,7 +96,9 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -215,12 +217,5 @@ impl Walker<'_, '_> {
             end,
             Some(edits),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

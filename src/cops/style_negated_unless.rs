@@ -20,9 +20,10 @@
 //! (`x unless (())`, `x unless (a; ())`) raises `NoMethodError`
 //! (`begin_type?` on `nil`), reported as a cop error at the `unless` node.
 
+use super::nodes::{Kind, NodeIndex};
 use super::style_negated_if::negative_conditional::{self, Negation, Style};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{InNode, UnlessNode, Visit};
+use ruby_prism::UnlessNode;
 
 pub const COP_NAME: &str = "Style/NegatedUnless";
 
@@ -66,7 +67,7 @@ impl super::NativeCop for NegatedUnless {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let (offenses, errors) = check(file.source, &file.parse.node(), self.style);
+        let (offenses, errors) = check(file.source, file.nodes(), self.style);
         for begin in errors {
             file.cop_error(negative_conditional::begin_type_error(
                 COP_NAME,
@@ -82,7 +83,7 @@ impl super::ConfiguredCop for Config {
 /// `unless` node whose `on_if` raised upstream.
 pub fn check(
     source: &crate::source::SourceFile,
-    root: &ruby_prism::Node<'_>,
+    nodes: &NodeIndex<'_>,
     style: Style,
 ) -> (Vec<Offense>, Vec<usize>) {
     let mut v = Checker {
@@ -91,7 +92,17 @@ pub fn check(
         offenses: vec![],
         errors: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::UnlessNode) {
+        // A guard (an `in` pattern's `unless`) is Parser's `unless_guard`,
+        // not an `if` node.
+        if nodes
+            .parent(id)
+            .is_some_and(|p| nodes.kind(p) == Kind::InNode)
+        {
+            continue;
+        }
+        v.check(&node.as_unless_node().unwrap());
+    }
     (v.offenses, v.errors)
 }
 
@@ -139,26 +150,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        // A guard is Parser's `unless_guard`, not an `if` node.
-        let pattern = node.pattern();
-        if let Some(guard) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &guard);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +159,11 @@ mod tests {
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let (mut offenses, errors) = check(&file, &result.node(), style);
+        let (mut offenses, errors) = check(
+            &file,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            style,
+        );
         offenses.sort_by_key(|o| o.begin);
         let found = offenses
             .into_iter()

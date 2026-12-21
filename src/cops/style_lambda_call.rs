@@ -28,6 +28,7 @@
 //!   local that is `nil` there, so `a.call` prefers `a.()`; an op-assign
 //!   (`a.call += 1`) is corrected to `a.() += 1`, which does not parse.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{CallNode, Location, Node, Visit};
 
@@ -110,7 +111,39 @@ impl super::ConfiguredCop for Configured {
             ignored: vec![],
             offenses: vec![],
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                finder.check_call(&n);
+            } else if let Some(n) = node.as_call_operator_write_node() {
+                finder.check_write(
+                    n.read_name().as_slice(),
+                    n.receiver(),
+                    n.call_operator_loc(),
+                    n.message_loc(),
+                );
+            } else if let Some(n) = node.as_call_or_write_node() {
+                finder.check_write(
+                    n.read_name().as_slice(),
+                    n.receiver(),
+                    n.call_operator_loc(),
+                    n.message_loc(),
+                );
+            } else if let Some(n) = node.as_call_and_write_node() {
+                finder.check_write(
+                    n.read_name().as_slice(),
+                    n.receiver(),
+                    n.call_operator_loc(),
+                    n.message_loc(),
+                );
+            }
+        }
         finder.offenses
     }
 }
@@ -350,43 +383,6 @@ impl<'pr> Finder<'_, '_> {
             selector: message.is_some(),
             args: vec![],
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.check_write(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.check_write(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.check_write(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 

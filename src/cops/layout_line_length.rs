@@ -44,6 +44,7 @@
 
 mod uri_regexps;
 
+use super::nodes::Kind as NodeKind;
 use super::util::{self, display_column};
 use crate::config::Value;
 use crate::config::value::Regexp;
@@ -802,7 +803,26 @@ impl Prep {
             openers: vec![],
             endless: HashMap::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let kinds = [
+            NodeKind::StringNode,
+            NodeKind::XStringNode,
+            NodeKind::InterpolatedStringNode,
+            NodeKind::InterpolatedXStringNode,
+            NodeKind::DefNode,
+        ];
+        // In the old walk's order: heredocs from the enter hooks, endless
+        // defs from `visit_def_node`.
+        for id in nodes.ids_of_any(&kinds) {
+            let n = nodes.node(id);
+            if let Some(d) = n.as_def_node() {
+                if d.equal_loc().is_some() {
+                    v.endless_def(&d);
+                }
+            } else if nodes.entered(id) {
+                v.node(n);
+            }
+        }
         let idx = file.source.line_index();
         let mut openers = v.openers;
         openers.sort_unstable();
@@ -988,23 +1008,6 @@ impl PrepVisitor<'_> {
             replacement: r,
             replacement_json: None,
         })
-    }
-}
-
-impl<'pr> Visit<'pr> for PrepVisitor<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.node(&node);
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.node(&node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        if node.equal_loc().is_some() {
-            self.endless_def(node);
-        }
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

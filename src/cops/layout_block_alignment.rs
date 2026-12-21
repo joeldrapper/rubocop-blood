@@ -34,6 +34,7 @@
 //!
 //! The corrector has no side effects, so it runs for every offense.
 
+use super::nodes::Kind as NodeKind;
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
@@ -118,6 +119,28 @@ impl super::NativeCop for BlockAlignment {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // `check_block_alignment` returns unless the block's `end` (or `}`)
+        // begins its line. Every block it checks is a BlockNode (of a call,
+        // `super` or `zsuper`) or a LambdaNode: without such a closing the
+        // walk (with its frames) has nothing to report.
+        let nodes = file.nodes();
+        let closing_begins_line =
+            |l: Location<'_>| super::util::begins_its_line(file.source, l.start() as usize);
+        let candidate = nodes
+            .ids_of_any(&[NodeKind::BlockNode, NodeKind::LambdaNode])
+            .into_iter()
+            .any(|id| {
+                let n = nodes.node(id);
+                if let Some(b) = n.as_block_node() {
+                    closing_begins_line(b.closing_loc())
+                } else {
+                    n.as_lambda_node()
+                        .is_some_and(|l| closing_begins_line(l.closing_loc()))
+                }
+            });
+        if !candidate {
+            return vec![];
+        }
         let mut w = Walker {
             file,
             src: &file.source.raw,

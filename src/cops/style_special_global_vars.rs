@@ -26,9 +26,10 @@
 //! itself, the insertion falls inside the replaced range and upstream raises
 //! `Parser::ClobberingError`, reproduced as a cop error.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, GlobalVariableReadNode, Node, Visit};
+use ruby_prism::{CallNode, GlobalVariableReadNode, Node};
 
 pub const COP_NAME: &str = "Style/SpecialGlobalVars";
 
@@ -144,7 +145,13 @@ impl super::NativeCop for SpecialGlobalVars {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
-        let (offenses, errors) = check(&file.source.raw, &file.parse.node(), self, &enabled);
+        let (offenses, errors) = check(
+            &file.source.raw,
+            &file.parse.node(),
+            file.nodes(),
+            self,
+            &enabled,
+        );
         let idx = file.source.line_index();
         for begin in errors {
             let (line, column) = idx.line_col(begin);
@@ -162,11 +169,12 @@ impl super::ConfiguredCop for Settings {
 
 /// The offenses, and the start of each `gvar` whose correction raised
 /// `Parser::ClobberingError` (upstream adds no offense for those).
-pub fn check(
-    src: &[u8],
+pub fn check<'a, 'pr>(
+    src: &'a [u8],
     root: &Node<'_>,
-    settings: &Settings,
-    enabled: &dyn Fn(usize, usize) -> bool,
+    nodes: &'a NodeIndex<'pr>,
+    settings: &'a Settings,
+    enabled: &'a dyn Fn(usize, usize) -> bool,
 ) -> (Vec<Offense>, Vec<usize>) {
     let mut v = Checker {
         src,
@@ -178,7 +186,23 @@ pub fn check(
         offenses: vec![],
         errors: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::GlobalVariableReadNode) {
+        // The old walk's stack: the ancestors it entered (through
+        // `visit_branch_node_enter`), outermost first.
+        v.stack.clear();
+        v.stack.extend(
+            nodes
+                .ancestors(id)
+                .filter(|&a| nodes.entered(a))
+                .map(|a| nodes.node(a)),
+        );
+        v.stack.reverse();
+        v.on_gvar(
+            &node
+                .as_global_variable_read_node()
+                .expect("a GlobalVariableReadNode"),
+        );
+    }
     (v.offenses, v.errors)
 }
 
@@ -298,7 +322,7 @@ struct Checker<'a, 'pr> {
     enabled: &'a dyn Fn(usize, usize) -> bool,
     root: RootInfo,
     /// The generic (`visit(&Node)`) ancestors of the node being visited.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     /// `@required_english`.
     required_english: bool,
     offenses: Vec<Offense>,
@@ -524,20 +548,6 @@ fn message(style: Style, global: &str, preferred: &[&str]) -> String {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_global_variable_read_node(&mut self, node: &GlobalVariableReadNode<'pr>) {
-        self.on_gvar(node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,10 +564,11 @@ mod tests {
     fn run(src: &str, style: Style) -> (Vec<(String, String)>, Vec<usize>) {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let (offenses, errors) =
-            check(src.as_bytes(), &result.node(), &settings(style), &|_, _| {
-                true
-            });
+        let root = result.node();
+        let nodes = NodeIndex::build(&root);
+        let (offenses, errors) = check(src.as_bytes(), &root, &nodes, &settings(style), &|_, _| {
+            true
+        });
         let out = offenses
             .into_iter()
             .map(|o| {

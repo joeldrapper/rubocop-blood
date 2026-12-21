@@ -26,10 +26,11 @@
 use super::mixins::empty_lines_around_body::{
     Checker, MSG_EXTRA, Style, Target, first_line, last_line,
 };
+use super::nodes::Kind;
 use super::util::column;
 use crate::offense::Offense;
 use crate::source::SourceFile;
-use ruby_prism::{BeginNode, Visit};
+use ruby_prism::BeginNode;
 
 pub const COP_NAME: &str = "Layout/EmptyLinesAroundBeginBody";
 /// `KIND`.
@@ -74,7 +75,9 @@ impl super::ConfiguredCop for Settings {
             lines_len: lines_len(file),
             checker: Checker::new(file, COP_NAME, KIND, Style::NoEmptyLines),
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::BeginNode) {
+            v.on_kwbegin(&node.as_begin_node().unwrap());
+        }
         v.checker.into_offenses()
     }
 }
@@ -140,9 +143,9 @@ impl Visitor<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
+impl Visitor<'_, '_> {
     /// `on_kwbegin(node)`: `check(node, nil)`.
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+    fn on_kwbegin<'pr>(&mut self, node: &BeginNode<'pr>) {
         if node.begin_keyword_loc().is_some() {
             let loc = node.location();
             let first = first_line(self.src, &loc);
@@ -154,7 +157,6 @@ impl<'pr> Visit<'pr> for Visitor<'_, '_> {
             };
             self.check(target, loc.start() as usize);
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 }
 

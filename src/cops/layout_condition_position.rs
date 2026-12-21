@@ -22,7 +22,7 @@
 use super::util::{line0, whole_lines_removal};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, UntilNode, Visit, WhileNode};
+use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, UntilNode, WhileNode};
 
 pub const COP_NAME: &str = "Layout/ConditionPosition";
 
@@ -61,7 +61,24 @@ impl super::NativeCop for ConditionPosition {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { file, out: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::IfNode,
+            super::nodes::Kind::UnlessNode,
+            super::nodes::Kind::WhileNode,
+            super::nodes::Kind::UntilNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_if_node() {
+                w.visit_if_node(&n);
+            } else if let Some(n) = n.as_unless_node() {
+                w.visit_unless_node(&n);
+            } else if let Some(n) = n.as_while_node() {
+                w.visit_while_node(&n);
+            } else if let Some(n) = n.as_until_node() {
+                w.visit_until_node(&n);
+            }
+        }
         w.out
     }
 }
@@ -121,38 +138,34 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Walker<'_, '_> {
+    fn visit_if_node(&mut self, node: &IfNode<'_>) {
         // Ternaries have no keyword; modifiers don't start with theirs.
         if let Some(kw) = node.if_keyword_loc()
             && kw.start() == node.location().start()
         {
             self.check(&kw, &node.predicate(), first_statement(node.statements()));
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn visit_unless_node(&mut self, node: &UnlessNode<'_>) {
         let kw = node.unless_keyword_loc();
         if kw.start() == node.location().start() {
             self.check(&kw, &node.predicate(), first_statement(node.statements()));
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
+    fn visit_while_node(&mut self, node: &WhileNode<'_>) {
         let kw = node.while_keyword_loc();
         if kw.start() == node.location().start() {
             self.check(&kw, &node.predicate(), first_statement(node.statements()));
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
+    fn visit_until_node(&mut self, node: &UntilNode<'_>) {
         let kw = node.until_keyword_loc();
         if kw.start() == node.location().start() {
             self.check(&kw, &node.predicate(), first_statement(node.statements()));
         }
-        ruby_prism::visit_until_node(self, node);
     }
 }

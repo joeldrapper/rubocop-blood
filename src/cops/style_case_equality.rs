@@ -15,9 +15,10 @@
 //! (`include?`/`cover?`), a constant or `self.class` (`is_a?`),
 //! parenthesizing the argument when `requires_parentheses?` says so.
 
+use super::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/CaseEquality";
 
@@ -74,17 +75,19 @@ impl super::NativeCop for CaseEquality {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), *self)
+        check(file.source, file.nodes(), *self)
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, cfg: Configured) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: Configured) -> Vec<Offense> {
     let mut v = Checker {
         source,
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -348,13 +351,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +360,7 @@ mod tests {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&source, &result.node(), cfg)
+        check(&source, &NodeIndex::build(&result.node()), cfg)
             .into_iter()
             .map(|o| {
                 let fix = o.edits.first().map(|e| {

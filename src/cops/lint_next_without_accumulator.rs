@@ -30,6 +30,7 @@
 //!   `unless ... else`, which Parser stores as `(if cond else_body body)`;
 //!   `visit_unless_node` visits the else branch first.
 
+use super::nodes::Kind;
 use super::util::{literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -67,6 +68,16 @@ impl super::NativeCop for NextWithoutAccumulator {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // The walk's frames and the `unless` order are kept as they are; it
+        // only runs when the file has both a bare `next` and a matched
+        // reduce block, without which nothing can be flagged.
+        let nodes = file.nodes();
+        let bare_next = nodes
+            .of(Kind::NextNode)
+            .any(|(_, n)| n.as_next_node().is_some_and(|n| n.arguments().is_none()));
+        if !bare_next || !nodes.calls().any(|(_, c)| reduce_block(&c).is_some()) {
+            return vec![];
+        }
         let mut w = Walker {
             frames: vec![],
             offenses: vec![],

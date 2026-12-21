@@ -33,12 +33,13 @@
 use super::mixins::alignment::{
     Raised, checked_display_column, raise_display_column_error, try_each_bad_alignment,
 };
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{is_space, line_start_of, processed_lines_len};
 use crate::config::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/ArrayAlignment";
@@ -136,37 +137,50 @@ impl super::ConfiguredCop for Settings {
         let mut v = Checker {
             cfg: self,
             file,
-            strings: StringRanges::new(&file.source.raw, file.parse),
+            strings: std::cell::OnceCell::new(),
             lines_len: processed_lines_len(file),
             offenses: vec![],
             seen: HashSet::new(),
-            stack: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ArrayNode, Kind::RescueNode]) {
+            let node = nodes.node(id);
+            match node.as_array_node() {
+                Some(array) => {
+                    // The old walk's stack held the branch nodes entered
+                    // through `visit` (an `ArrayNode` always is): its parent
+                    // there is the innermost such ancestor.
+                    let parent = nodes
+                        .ancestors(id)
+                        .find(|&a| nodes.entered(a))
+                        .map(|a| nodes.node(a));
+                    v.on_array_node(&array, parent);
+                }
+                None => v.on_rescue_node(&node.as_rescue_node().unwrap()),
+            }
+        }
         v.offenses
     }
 }
 
-struct Checker<'a, 'f, 'pr> {
+struct Checker<'a, 'f> {
     cfg: &'a Settings,
     file: &'a super::FileContext<'f>,
-    strings: StringRanges,
+    /// Built on first use (it walks the tree).
+    strings: std::cell::OnceCell<StringRanges>,
     /// `processed_source.lines.size` (see [`processed_lines_len`]).
     lines_len: usize,
     /// `@current_offenses`.
     offenses: Vec<Offense>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
-    /// The branch nodes entered, innermost last (the array itself on top
-    /// while it is visited).
-    stack: Vec<Node<'pr>>,
 }
 
-impl<'pr> Checker<'_, '_, 'pr> {
+impl Checker<'_, '_> {
     /// `on_array` with the array's start (where an error is reported; its
     /// first child's when `None`), its children and the start of the line
     /// `target_method_lineno` names.
-    fn on_array(&mut self, at: Option<usize>, children: &[Node<'pr>], anchor: usize) {
+    fn on_array(&mut self, at: Option<usize>, children: &[Node<'_>], anchor: usize) {
         if children.len() < 2 {
             return;
         }
@@ -220,7 +234,8 @@ impl<'pr> Checker<'_, '_, 'pr> {
         } else {
             alignment_corrector::correct(
                 raw,
-                &self.strings,
+                self.strings
+                    .get_or_init(|| StringRanges::new(raw, self.file.parse)),
                 begin,
                 end,
                 delta,
@@ -260,17 +275,12 @@ impl<'pr> Checker<'_, '_, 'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
-        let parent = self.stack.len().checked_sub(2).map(|i| &self.stack[i]);
+impl Checker<'_, '_> {
+    fn on_array_node<'pr>(
+        &mut self,
+        node: &ruby_prism::ArrayNode<'pr>,
+        parent: Option<&Node<'pr>>,
+    ) {
         let masgn = parent.is_some_and(|p| p.as_multi_write_node().is_some());
         if !masgn {
             // `target_method_lineno`: the array's line when bracketed,
@@ -282,15 +292,13 @@ impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
             let children: Vec<Node<'pr>> = node.elements().iter().collect();
             self.on_array(Some(node.location().start() as usize), &children, anchor);
         }
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn on_rescue_node<'pr>(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         // The `resbody`'s `array`, which starts at its first exception; its
         // parent's line is the `rescue`'s.
         let children: Vec<Node<'pr>> = node.exceptions().iter().collect();
         self.on_array(None, &children, node.location().start() as usize);
-        ruby_prism::visit_rescue_node(self, node);
     }
 }
 

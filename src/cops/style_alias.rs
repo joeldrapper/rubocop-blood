@@ -19,9 +19,10 @@
 //! - `sym_type?`: a Prism symbol whose content spans source lines is a
 //!   `dsym` in Parser (a `\`-newline in `:"..."` does not split).
 
+use super::nodes::{Kind, NodeIndex};
 use super::style_string_literals::line_chunks;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{AliasMethodNode, CallNode, Node, SymbolNode, Visit};
+use ruby_prism::{AliasMethodNode, CallNode, Node, SymbolNode};
 
 pub const COP_NAME: &str = "Style/Alias";
 
@@ -74,18 +75,47 @@ impl super::NativeCop for Alias {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node(), self.style)
+        check(&file.source.raw, file.nodes(), self.style)
     }
 }
 
-fn check(src: &[u8], root: &Node<'_>, style: Style) -> Vec<Offense> {
+fn check<'a, 'pr>(src: &'a [u8], nodes: &'a NodeIndex<'pr>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         src,
         style,
         stack: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::CallNode, Kind::AliasMethodNode]) {
+        // The old walk did its work in `visit_branch_node_enter`, which
+        // ruby-prism calls only for nodes it enters generically.
+        if !nodes.entered(id) {
+            continue;
+        }
+        let node = nodes.node(id);
+        // `on_alias_method_call` looks at nothing else.
+        if let Some(call) = node.as_call_node()
+            && (call.receiver().is_some() || call.name().as_slice() != b"alias_method")
+        {
+            continue;
+        }
+        // The old stack: every entered ancestor, outermost first, then the
+        // node itself.
+        v.stack.clear();
+        v.stack.extend(
+            nodes
+                .ancestors(id)
+                .filter(|&a| nodes.entered(a))
+                .map(|a| nodes.node(a)),
+        );
+        v.stack.reverse();
+        v.stack.push(node);
+        if let Some(call) = node.as_call_node() {
+            v.on_alias_method_call(&call);
+        } else if let Some(alias) = node.as_alias_method_node() {
+            v.on_alias(&alias);
+        }
+    }
     v.offenses
 }
 
@@ -99,8 +129,9 @@ enum Scope {
 struct Checker<'a, 'pr> {
     src: &'a [u8],
     style: Style,
-    /// The nodes being visited, outermost first (the current one last).
-    stack: Vec<Node<'pr>>,
+    /// The entered ancestors of the node at hand, outermost first, then
+    /// the node itself (the old walk's stack).
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
 }
 
@@ -431,22 +462,6 @@ fn assignment_value<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
     None
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-        let node = self.stack.last().unwrap();
-        if let Some(call) = node.as_call_node() {
-            self.on_alias_method_call(&call);
-        } else if let Some(alias) = node.as_alias_method_node() {
-            self.on_alias(&alias);
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +469,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), style)
+        check(src.as_bytes(), &NodeIndex::build(&result.node()), style)
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

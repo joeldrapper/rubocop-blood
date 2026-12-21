@@ -22,7 +22,7 @@
 
 use super::util::{offense, parser_begin_children};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, ModuleNode, Node, Visit};
+use ruby_prism::{CallNode, ModuleNode, Node};
 
 pub const COP_NAME: &str = "Style/ModuleFunction";
 
@@ -79,16 +79,18 @@ impl super::NativeCop for ModuleFunction {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.style)
+        check(file.nodes(), self.style)
     }
 }
 
-pub fn check(root: &Node<'_>, style: Style) -> Vec<Offense> {
+pub fn check(nodes: &super::nodes::NodeIndex<'_>, style: Style) -> Vec<Offense> {
     let mut v = Checker {
         style,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.of(super::nodes::Kind::ModuleNode) {
+        v.on_module(&node.as_module_node().unwrap());
+    }
     v.offenses
 }
 
@@ -197,13 +199,6 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.on_module(node);
-        ruby_prism::visit_module_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +206,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node(), style)
+        check(&crate::cops::nodes::NodeIndex::build(&result.node()), style)
             .into_iter()
             .map(|o| src[o.begin..o.end].to_string())
             .collect()
@@ -270,6 +265,6 @@ mod tests {
             vec!["module_function", "extend self"]
         );
         let r = ruby_prism::parse(b"module T\n  extend self\nend");
-        assert!(!check(&r.node(), f)[0].correctable);
+        assert!(!check(&crate::cops::nodes::NodeIndex::build(&r.node()), f)[0].correctable);
     }
 }

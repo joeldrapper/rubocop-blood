@@ -20,10 +20,11 @@
 //!   expression) is never an offense, so other `begin` sources (bodies
 //!   with several statements) need no reconstruction.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{EmbeddedStatementsNode, Location, ParenthesesNode, Visit};
+use ruby_prism::{EmbeddedStatementsNode, Location, ParenthesesNode};
 
 pub const COP_NAME: &str = "Lint/EmptyExpression";
 
@@ -56,7 +57,15 @@ impl super::NativeCop for EmptyExpression {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ParenthesesNode, Kind::EmbeddedStatementsNode]) {
+            let n = nodes.node(id);
+            if let Some(p) = n.as_parentheses_node() {
+                w.check_parentheses(&p);
+            } else if let Some(e) = n.as_embedded_statements_node() {
+                w.check_embedded_statements(&e);
+            }
+        }
         w.offenses
     }
 }
@@ -85,8 +94,8 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_parentheses_node(&mut self, node: &ParenthesesNode<'pr>) {
+impl Walker {
+    fn check_parentheses(&mut self, node: &ParenthesesNode<'_>) {
         let empty = match node.body() {
             None => true,
             Some(body) => body
@@ -96,16 +105,14 @@ impl<'pr> Visit<'pr> for Walker {
         if empty {
             self.add(node.location());
         }
-        ruby_prism::visit_parentheses_node(self, node);
     }
 
-    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
+    fn check_embedded_statements(&mut self, node: &EmbeddedStatementsNode<'_>) {
         let empty = node
             .statements()
             .is_none_or(|s| s.body().iter().next().is_none());
         if empty {
             self.add(node.location());
         }
-        ruby_prism::visit_embedded_statements_node(self, node);
     }
 }

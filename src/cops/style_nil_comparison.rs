@@ -18,7 +18,7 @@
 //!   Parser argument: `x.nil?(&b)` and `x.==(nil, &b)` do not match.
 //! * The patterns' `nil` is a `NilNode` as the only argument; `(nil)` is a
 //!   `begin` and does not match.
-//! * `node.parent` is found on a stack of Prism ancestors. Prism's
+//! * `node.parent` is found among the Prism ancestors. Prism's
 //!   `StatementsNode` and `ArgumentsNode` are not Parser nodes: a lone
 //!   statement's Parser parent is the enclosing construct (only a ternary
 //!   `if`, possibly through its `ElseNode`, matters here; any other body
@@ -52,11 +52,12 @@
 //!   ([`SourceFile::buffer_bytes`]): transcoded to UTF-8 from the magic
 //!   comment's encoding, CRLF as LF.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 use super::util::{literal_block, operator_method, send_range};
@@ -144,7 +145,7 @@ impl super::ConfiguredCop for Config {
         } else {
             HashSet::new()
         };
-        check(file.source, &file.parse.node(), self, &comment_lines)
+        check(file.source, file.nodes(), self, &comment_lines)
     }
 }
 
@@ -152,7 +153,7 @@ impl super::ConfiguredCop for Config {
 /// line of each comment's start (only read in the comparison style).
 pub fn check(
     source: &SourceFile,
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     cfg: &Config,
     comment_lines: &HashSet<usize>,
 ) -> Vec<Offense> {
@@ -160,10 +161,15 @@ pub fn check(
         source,
         cfg,
         comment_lines,
-        stack: vec![],
+        nodes,
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.calls() {
+        // `on_send` only: a `csend` is never checked.
+        if !node.is_safe_navigation() {
+            v.on_send(id, &node);
+        }
+    }
     v.offenses
 }
 
@@ -171,68 +177,24 @@ struct Checker<'a, 'pr> {
     source: &'a SourceFile,
     cfg: &'a Config,
     comment_lines: &'a HashSet<usize>,
-    /// Prism ancestors of the node being visited, innermost last. The
-    /// generated visitor calls `visit_branch_node_enter` only for children
-    /// it reaches through `visit`; a typed field (`CallNode#arguments`,
-    /// `IfNode#statements`, `MatchWriteNode#call`, a constant path
-    /// assignment's `target`) skips it. The kinds this cop inspects push
-    /// themselves in their own `visit_*`, and `enter` pushes `None` for them.
-    stack: Vec<Option<Node<'pr>>>,
+    nodes: &'a NodeIndex<'pr>,
     offenses: Vec<Offense>,
 }
 
-/// The node kinds that push themselves on [`Checker::stack`].
-fn self_pushed(node: &Node<'_>) -> bool {
+/// The kinds that count as ancestors even when the generated visitor
+/// reaches them through a typed field (`CallNode#arguments`,
+/// `IfNode#statements`, a constant path assignment's `target`), which skips
+/// `visit_branch_node_enter`; any other ancestor counts only when it was
+/// entered (`MatchWriteNode#call` does not).
+fn self_pushed(kind: Kind) -> bool {
     matches!(
-        node,
-        Node::StatementsNode { .. }
-            | Node::ArgumentsNode { .. }
-            | Node::ConstantPathNode { .. }
-            | Node::CallNode { .. }
+        kind,
+        Kind::StatementsNode | Kind::ArgumentsNode | Kind::ConstantPathNode | Kind::CallNode
     )
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        let entry = if self_pushed(&node) { None } else { Some(node) };
-        self.stack.push(entry);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_statements_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_arguments_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_constant_path_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // `on_send` only: a `csend` is never checked.
-        if !node.is_safe_navigation() {
-            self.on_send(node);
-        }
-        self.stack.push(Some(node.as_node()));
-        ruby_prism::visit_call_node(self, node);
-        self.stack.pop();
-    }
-}
-
 impl Checker<'_, '_> {
-    fn on_send(&mut self, node: &CallNode<'_>) {
+    fn on_send(&mut self, id: Id, node: &CallNode<'_>) {
         let Some(receiver) = node.receiver() else {
             return;
         };
@@ -272,7 +234,7 @@ impl Checker<'_, '_> {
             // `autocorrect_to_comparison`.
             let mut c = Corrector::new(self.source.raw.len());
             let _ = c.replace(recv_end, sel_end, " == nil");
-            if self.parent_needs_parens(node) {
+            if self.parent_needs_parens(id, node) {
                 let _ = c.wrap(node_begin, node_end, "(", ")");
             }
             offense.corrector = Some(c);
@@ -320,12 +282,18 @@ impl Checker<'_, '_> {
 
     /// `operator_expression?(node.parent) || receiver_of_parent?(node)`,
     /// with the Parser parent reconstructed from the Prism ancestors.
-    fn parent_needs_parens(&self, node: &CallNode<'_>) -> bool {
+    fn parent_needs_parens(&self, id: Id, node: &CallNode<'_>) -> bool {
         // The Parser parent of a send with a literal block is the `block`.
         if literal_block(node).is_some() {
             return false;
         }
-        let ancestors: Vec<&Node<'_>> = self.stack.iter().rev().flatten().take(3).collect();
+        let nodes = self.nodes;
+        let ancestors: Vec<&Node<'_>> = nodes
+            .ancestors(id)
+            .filter(|&a| nodes.entered(a) || self_pushed(nodes.kind(a)))
+            .take(3)
+            .map(|a| nodes.node(a))
+            .collect();
         let at = |i: usize| ancestors.get(i - 1).copied();
         let Some(parent) = at(1) else {
             return false;
@@ -486,7 +454,12 @@ mod tests {
             .comments()
             .map(|c| index.line_of(c.location().start() as usize))
             .collect();
-        let mut offs = check(&file, &result.node(), &Config { style }, &lines);
+        let mut offs = check(
+            &file,
+            &NodeIndex::build(&result.node()),
+            &Config { style },
+            &lines,
+        );
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

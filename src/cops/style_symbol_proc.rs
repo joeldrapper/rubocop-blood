@@ -51,11 +51,12 @@
 //!   buffer (a `\r\n` counts as one newline).
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::{Id, Kind};
 use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/SymbolProc";
@@ -122,19 +123,32 @@ impl super::ConfiguredCop for Cfg {
             file,
             cfg: self,
             comment_lines,
-            stack: vec![],
+            id: 0,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // `visit_branch_node_enter`: the nodes the visitor's enter hook saw.
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::LambdaNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+        ]) {
+            if nodes.entered(id) {
+                w.id = id;
+                w.on_block(nodes.node(id));
+            }
+        }
         w.offenses
     }
 }
 
-struct Walker<'a, 'f, 'pr> {
+struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Cfg,
     comment_lines: HashSet<usize>,
-    stack: Vec<Node<'pr>>,
+    /// The node `on_block` is looking at.
+    id: Id,
     offenses: Vec<Offense>,
 }
 
@@ -235,18 +249,7 @@ impl<'pr> Dispatch<'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.on_block(&node);
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-}
-
-impl<'pr> Walker<'_, '_, 'pr> {
+impl<'pr> Walker<'_, 'pr> {
     fn symbol_proc(&self, b: &BlockLike<'pr>) -> Option<Match> {
         let stmts = b.body.as_ref()?.as_statements_node()?;
         let body = stmts.body();
@@ -362,11 +365,20 @@ impl<'pr> Walker<'_, '_, 'pr> {
 
     /// `PatternMatchingHelp#in_pattern?` over the ancestor stack.
     fn in_pattern(&self, node: &Node<'pr>) -> bool {
+        // The old visitor's stack: the ancestors its enter hook saw,
+        // outermost first.
+        let nodes = self.file.nodes();
+        let mut stack: Vec<&Node<'pr>> = nodes
+            .ancestors(self.id)
+            .filter(|&a| nodes.entered(a))
+            .map(|a| nodes.node(a))
+            .collect();
+        stack.reverse();
         let mut child = range(node);
-        let mut i = self.stack.len();
+        let mut i = stack.len();
         while i > 0 {
             i -= 1;
-            let a = &self.stack[i];
+            let a = stack[i];
             if let Some(n) = a.as_in_node() {
                 return range(&n.pattern()) == child;
             }
@@ -399,7 +411,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 return false;
             };
             let guard = i > 0
-                && self.stack[i - 1]
+                && stack[i - 1]
                     .as_in_node()
                     .is_some_and(|n| range(&n.pattern()) == range(a));
             return guard && range(&predicate) != child;

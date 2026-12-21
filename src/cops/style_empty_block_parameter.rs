@@ -21,10 +21,10 @@
 //!   also for `| |` or a `||` token); `block.loc.begin` = the BlockNode's
 //!   `opening_loc`.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, Visit};
 
 pub const COP_NAME: &str = "Style/EmptyBlockParameter";
 const MSG: &str = "Omit pipes for the empty block parameters.";
@@ -81,22 +81,14 @@ impl super::NativeCop for EmptyBlockParameter {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &ruby_prism::Node<'_>) -> Vec<Offense> {
-    let mut v = Visitor { offenses: vec![] };
-    v.visit(root);
-    v.offenses
-}
-
-struct Visitor {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Visitor {
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for (_, node) in nodes.of(Kind::BlockNode) {
+        let node = node.as_block_node().unwrap();
         if let Some((begin, end)) = empty_parameter::empty_args_range(node.parameters()) {
             // `range_between(block.loc.begin.end_pos, args.end_pos)`.
             let edit = Edit {
@@ -105,7 +97,7 @@ impl<'pr> Visit<'pr> for Visitor {
                 replacement: vec![],
                 replacement_json: None,
             };
-            self.offenses.push(offense(
+            offenses.push(offense(
                 COP_NAME,
                 Severity::Convention,
                 MSG.to_string(),
@@ -114,8 +106,8 @@ impl<'pr> Visit<'pr> for Visitor {
                 Some(vec![edit]),
             ));
         }
-        ruby_prism::visit_block_node(self, node);
     }
+    offenses
 }
 
 #[cfg(test)]
@@ -125,7 +117,7 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, usize)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs: Vec<_> = check(&result.node())
+        let mut offs: Vec<_> = check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (o.begin, o.end, o.edits[0].begin))
             .collect();

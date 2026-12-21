@@ -29,7 +29,7 @@ use super::util::signed_numeric;
 use super::util::{literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::cell::OnceCell;
 
 pub const COP_NAME: &str = "Style/RedundantFetchBlock";
@@ -88,7 +88,9 @@ impl super::ConfiguredCop for Configured {
             frozen: OnceCell::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            c.on_call(&node);
+        }
         c.offenses
     }
 }
@@ -429,13 +431,6 @@ fn simple_value(line: &str) -> Option<String> {
     let rest = skip_space(strip_keyword(rest, true)?.strip_prefix(':')?);
     let n = token_len(rest);
     (n > 0 && skip_space(&rest[n..]).is_empty()).then(|| rest[..n].to_string())
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

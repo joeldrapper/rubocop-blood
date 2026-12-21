@@ -21,10 +21,11 @@
 //! "Space after last ... missing" is dropped for a single `|a|`).
 
 use super::FileContext;
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockParametersNode, Node, Visit};
+use ruby_prism::{BlockParametersNode, Node};
 use std::collections::HashSet;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
@@ -96,7 +97,17 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for id in file
+            .nodes()
+            .ids_of_any(&[Kind::BlockNode, Kind::LambdaNode])
+        {
+            let node = file.nodes().node(id);
+            if let Some(b) = node.as_block_node() {
+                v.on_block(b.parameters(), b.body());
+            } else if let Some(l) = node.as_lambda_node() {
+                v.on_block(l.parameters(), l.body());
+            }
+        }
         v.offenses
     }
 }
@@ -342,17 +353,5 @@ impl Checker<'_, '_> {
             corrector: Some(corrector),
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.on_block(node.parameters(), node.body());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.on_block(node.parameters(), node.body());
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

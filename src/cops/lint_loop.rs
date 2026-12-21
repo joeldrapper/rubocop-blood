@@ -29,11 +29,12 @@
 //! cop's `IndentationWidth`, else `Layout/IndentationWidth: Width`, else 2;
 //! a value other than a non-negative integer goes to the bridge.
 
+use super::nodes::Kind;
 use super::util::{column, line0, offense};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, UntilNode, Visit, WhileNode};
+use ruby_prism::{Location, Node, UntilNode, WhileNode};
 
 pub const COP_NAME: &str = "Lint/Loop";
 
@@ -96,7 +97,15 @@ impl super::ConfiguredCop for Cfg {
             width: self.width,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::WhileNode, Kind::UntilNode]) {
+            let n = nodes.node(id);
+            if let Some(n) = n.as_while_node() {
+                w.check_while(&n);
+            } else if let Some(n) = n.as_until_node() {
+                w.check_until(&n);
+            }
+        }
         w.out
     }
 }
@@ -181,8 +190,8 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
+impl Walker<'_, '_> {
+    fn check_while(&mut self, node: &WhileNode<'_>) {
         if node.is_begin_modifier() {
             self.register_offense(
                 true,
@@ -192,10 +201,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 node.statements(),
             );
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
+    fn check_until(&mut self, node: &UntilNode<'_>) {
         if node.is_begin_modifier() {
             self.register_offense(
                 false,
@@ -205,6 +213,5 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 node.statements(),
             );
         }
-        ruby_prism::visit_until_node(self, node);
     }
 }

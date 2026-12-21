@@ -31,7 +31,7 @@
 
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/SingleArgumentDig";
@@ -73,12 +73,16 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.dig_chain)
+        check(file.source, file.nodes(), self.dig_chain)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, dig_chain: bool) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    nodes: &super::nodes::NodeIndex<'_>,
+    dig_chain: bool,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         dig_chain,
@@ -86,7 +90,9 @@ pub fn check(source: &SourceFile, root: &Node<'_>, dig_chain: bool) -> Vec<Offen
         ignored: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.visit_call_node(&node);
+    }
     v.offenses
 }
 
@@ -127,8 +133,8 @@ fn dig_node(node: &Node<'_>) -> bool {
         .is_some_and(|c| super::util::literal_block(&c).is_none() && dig_send(&c))
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         if self.dig_chain && dig_send(node) {
             // A call with a literal block is a Parser `block`: its `send`'s
             // parent is that block.
@@ -146,7 +152,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             }
         }
         self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -231,10 +236,14 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&file, &result.node(), dig_chain)
-            .into_iter()
-            .map(|o| (src[o.begin..o.end].to_string(), o.correctable))
-            .collect()
+        check(
+            &file,
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            dig_chain,
+        )
+        .into_iter()
+        .map(|o| (src[o.begin..o.end].to_string(), o.correctable))
+        .collect()
     }
 
     #[test]

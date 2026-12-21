@@ -23,9 +23,10 @@
 //!
 //! No tokens: the cop and `RangeHelp#range_between` only use node locations.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{LambdaNode, Visit};
+use ruby_prism::LambdaNode;
 
 pub const COP_NAME: &str = "Layout/SpaceInLambdaLiteral";
 
@@ -85,7 +86,9 @@ impl super::ConfiguredCop for Settings {
             len: file.source.raw.len(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::LambdaNode) {
+            v.check(&node.as_lambda_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -154,12 +157,5 @@ impl Checker {
             }
             _ => {}
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

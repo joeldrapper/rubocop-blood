@@ -28,6 +28,7 @@
 //! in the `if` branch an offense; group corrections insert before the `end`
 //! of the nearest `class`/`module`/`sclass` ancestor, however far up.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::{LineIndex, SourceFile};
@@ -113,6 +114,9 @@ impl super::NativeCop for AccessModifierDeclarations {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        if !file.nodes().calls().any(|(_, c)| candidate(&c)) {
+            return vec![];
+        }
         let src = file.source;
         let idx = src.line_index();
         let comments = associated_comments(&src.raw, &crate::directives::comments(file.parse), idx);
@@ -126,7 +130,39 @@ impl super::ConfiguredCop for Configured {
             out: vec![],
             errors: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            if !candidate(&call) {
+                continue;
+            }
+            // The old walk's stack: the branch nodes entered through
+            // `visit`, plus the kinds it pushed when reached through typed
+            // fields (unless the same node was on top), outermost first,
+            // with the call (always entered: only `MatchWriteNode#call`, an
+            // `=~`, is a typed field) on top.
+            let mut chain: Vec<u32> = nodes.ancestors(id).collect();
+            chain.reverse();
+            chain.push(id);
+            w.stack.clear();
+            for a in chain {
+                let n = nodes.node(a);
+                let typed = matches!(
+                    nodes.kind(a),
+                    Kind::StatementsNode
+                        | Kind::ArgumentsNode
+                        | Kind::ElseNode
+                        | Kind::BlockNode
+                        | Kind::BlockArgumentNode
+                        | Kind::EnsureNode
+                        | Kind::RescueNode
+                        | Kind::ParametersNode
+                );
+                if nodes.entered(a) || (typed && !w.stack.last().is_some_and(|t| same(t, n))) {
+                    w.stack.push(dup(n));
+                }
+            }
+            w.check(&call);
+        }
         for begin in w.errors {
             if !file.enabled_lines(COP_NAME, begin.0, begin.1) {
                 continue;
@@ -249,6 +285,20 @@ fn loc(n: &Node<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
+/// Whether `check` gets past its first returns (before it reads the stack).
+fn candidate(call: &CallNode<'_>) -> bool {
+    MODIFIERS.contains(&call.name().as_slice())
+        && call.receiver().is_none()
+        && !call.block().is_some_and(|b| b.as_block_node().is_some())
+}
+
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    unsafe { std::ptr::read(n) }
+}
+
 fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
     loc(a) == loc(b) && std::mem::discriminant(a) == std::mem::discriminant(b)
 }
@@ -358,50 +408,6 @@ struct Parent<'pr> {
     first_bound: Bound,
     /// A Parser `begin` (not `kwbegin`).
     begin_type: bool,
-}
-
-macro_rules! typed_visit {
-    ($name:ident, $ty:ident, $default:ident) => {
-        fn $name(&mut self, node: &ruby_prism::$ty<'pr>) {
-            let n = node.as_node();
-            let pushed = !self.stack.last().is_some_and(|t| same(t, &n));
-            if pushed {
-                self.stack.push(n);
-            }
-            ruby_prism::$default(self, node);
-            if pushed {
-                self.stack.pop();
-            }
-        }
-    };
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    typed_visit!(visit_statements_node, StatementsNode, visit_statements_node);
-    typed_visit!(visit_arguments_node, ArgumentsNode, visit_arguments_node);
-    typed_visit!(visit_else_node, ElseNode, visit_else_node);
-    typed_visit!(visit_block_node, BlockNode, visit_block_node);
-    typed_visit!(
-        visit_block_argument_node,
-        BlockArgumentNode,
-        visit_block_argument_node
-    );
-    typed_visit!(visit_ensure_node, EnsureNode, visit_ensure_node);
-    typed_visit!(visit_rescue_node, RescueNode, visit_rescue_node);
-    typed_visit!(visit_parameters_node, ParametersNode, visit_parameters_node);
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 impl<'a, 'pr> Walker<'a, 'pr> {

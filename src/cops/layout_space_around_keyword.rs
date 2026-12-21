@@ -35,9 +35,10 @@
 //! only the first offense per range (`Cop::Base#add_offense`), so a keyword
 //! missing both spaces reports only the space before.
 
+use super::nodes::{Id, Kind as NK, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 use std::mem::Discriminant;
 
@@ -98,14 +99,98 @@ impl super::ConfiguredCop for Settings {
             file: file.source,
             src: &file.source.raw,
             decode_before: enc.name != "UTF-8" && !enc.is_binary(),
-            stack: vec![],
+            nodes: file.nodes(),
+            cur: 0,
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = v.nodes;
+        for id in nodes.ids_of_any(CHECKED) {
+            v.cur = id;
+            let n = nodes.node(id);
+            match nodes.kind(id) {
+                NK::AndNode => v.on_and_node(&n.as_and_node().expect("a AndNode")),
+                NK::OrNode => v.on_or_node(&n.as_or_node().expect("a OrNode")),
+                NK::BlockNode => v.on_block_node(&n.as_block_node().expect("a BlockNode")),
+                NK::LambdaNode => v.on_lambda_node(&n.as_lambda_node().expect("a LambdaNode")),
+                NK::BreakNode => v.on_break_node(&n.as_break_node().expect("a BreakNode")),
+                NK::NextNode => v.on_next_node(&n.as_next_node().expect("a NextNode")),
+                NK::ReturnNode => v.on_return_node(&n.as_return_node().expect("a ReturnNode")),
+                NK::YieldNode => v.on_yield_node(&n.as_yield_node().expect("a YieldNode")),
+                NK::DefinedNode => v.on_defined_node(&n.as_defined_node().expect("a DefinedNode")),
+                NK::PreExecutionNode => {
+                    v.on_pre_execution_node(&n.as_pre_execution_node().expect("a PreExecutionNode"))
+                }
+                NK::PostExecutionNode => v.on_post_execution_node(
+                    &n.as_post_execution_node().expect("a PostExecutionNode"),
+                ),
+                NK::SuperNode => v.on_super_node(&n.as_super_node().expect("a SuperNode")),
+                NK::ForwardingSuperNode => v.on_forwarding_super_node(
+                    &n.as_forwarding_super_node().expect("a ForwardingSuperNode"),
+                ),
+                NK::CaseNode => v.on_case_node(&n.as_case_node().expect("a CaseNode")),
+                NK::CaseMatchNode => {
+                    v.on_case_match_node(&n.as_case_match_node().expect("a CaseMatchNode"))
+                }
+                NK::WhenNode => v.on_when_node(&n.as_when_node().expect("a WhenNode")),
+                NK::InNode => v.on_in_node(&n.as_in_node().expect("a InNode")),
+                NK::EnsureNode => v.on_ensure_node(&n.as_ensure_node().expect("a EnsureNode")),
+                NK::RescueNode => v.on_rescue_node(&n.as_rescue_node().expect("a RescueNode")),
+                NK::RescueModifierNode => v.on_rescue_modifier_node(
+                    &n.as_rescue_modifier_node().expect("a RescueModifierNode"),
+                ),
+                NK::BeginNode => v.on_begin_node(&n.as_begin_node().expect("a BeginNode")),
+                NK::ForNode => v.on_for_node(&n.as_for_node().expect("a ForNode")),
+                NK::IfNode => v.on_if_node(&n.as_if_node().expect("a IfNode")),
+                NK::UnlessNode => v.on_unless_node(&n.as_unless_node().expect("a UnlessNode")),
+                NK::WhileNode => v.on_while_node(&n.as_while_node().expect("a WhileNode")),
+                NK::UntilNode => v.on_until_node(&n.as_until_node().expect("a UntilNode")),
+                NK::MatchPredicateNode => v.on_match_predicate_node(
+                    &n.as_match_predicate_node().expect("a MatchPredicateNode"),
+                ),
+                NK::MatchRequiredNode => v.on_match_required_node(
+                    &n.as_match_required_node().expect("a MatchRequiredNode"),
+                ),
+                NK::CallNode => v.on_call_node(&n.as_call_node().expect("a CallNode")),
+                _ => unreachable!(),
+            }
+        }
         v.offenses
     }
 }
+
+/// The kinds whose `visit_*` the old walk overrode to check keywords.
+const CHECKED: &[NK] = &[
+    NK::AndNode,
+    NK::OrNode,
+    NK::BlockNode,
+    NK::LambdaNode,
+    NK::BreakNode,
+    NK::NextNode,
+    NK::ReturnNode,
+    NK::YieldNode,
+    NK::DefinedNode,
+    NK::PreExecutionNode,
+    NK::PostExecutionNode,
+    NK::SuperNode,
+    NK::ForwardingSuperNode,
+    NK::CaseNode,
+    NK::CaseMatchNode,
+    NK::WhenNode,
+    NK::InNode,
+    NK::EnsureNode,
+    NK::RescueNode,
+    NK::RescueModifierNode,
+    NK::BeginNode,
+    NK::ForNode,
+    NK::IfNode,
+    NK::UnlessNode,
+    NK::WhileNode,
+    NK::UntilNode,
+    NK::MatchPredicateNode,
+    NK::MatchRequiredNode,
+    NK::CallNode,
+];
 
 /// A Prism ancestor as `preceded_by_operator?` sees its Parser node.
 #[derive(Clone, Copy)]
@@ -153,7 +238,9 @@ struct Checker<'a, 'pr> {
     /// The file's encoding may have ASCII bytes inside multibyte
     /// characters: find the character before a keyword by decoding.
     decode_before: bool,
-    stack: Vec<Entry<'pr>>,
+    nodes: &'a NodeIndex<'pr>,
+    /// The node whose keywords are being checked.
+    cur: Id,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
 }
@@ -204,14 +291,59 @@ fn classify(node: &Node<'_>) -> Kind {
 }
 
 impl<'pr> Checker<'_, 'pr> {
-    fn push(&mut self, node: &Node<'pr>, kind: Kind) {
-        let (start, end) = range(&node.location());
-        self.stack.push(Entry {
-            kind,
-            start,
-            end,
-            tag: std::mem::discriminant(node),
-        });
+    /// The old walk's stack when it visited `self.cur`: every node it
+    /// entered (`visit_branch_node_enter`, classified), an extra `Other` for
+    /// each `BlockArgumentNode`/`SplatNode` on the way (pushed by their
+    /// `visit_*`), and for an `Index*WriteNode` whose receiver, arguments or
+    /// block-pass the path goes through, an operator `send` (the hidden
+    /// `a[i]`, which does not hold the value).
+    fn stack(&self) -> Vec<Entry<'pr>> {
+        let nodes = self.nodes;
+        let mut path: Vec<Id> = nodes.ancestors(self.cur).collect();
+        path.reverse();
+        path.push(self.cur);
+        let mut stack = Vec::with_capacity(path.len() + 2);
+        let entry = |node: &Node<'pr>, kind: Kind| {
+            let (start, end) = range(&node.location());
+            Entry {
+                kind,
+                start,
+                end,
+                tag: std::mem::discriminant(node),
+            }
+        };
+        for (i, &id) in path.iter().enumerate() {
+            if i + 1 == path.len() {
+                // `self.cur` itself: only the enter hook has run.
+                if nodes.entered(id) {
+                    stack.push(entry(nodes.node(id), classify(nodes.node(id))));
+                }
+                break;
+            }
+            let node = nodes.node(id);
+            if nodes.entered(id) {
+                stack.push(entry(node, classify(node)));
+            }
+            match nodes.kind(id) {
+                NK::BlockArgumentNode | NK::SplatNode => stack.push(entry(node, Kind::Other)),
+                NK::IndexOperatorWriteNode | NK::IndexOrWriteNode | NK::IndexAndWriteNode => {
+                    let value = node
+                        .as_index_operator_write_node()
+                        .map(|n| n.value())
+                        .or_else(|| node.as_index_or_write_node().map(|n| n.value()))
+                        .or_else(|| node.as_index_and_write_node().map(|n| n.value()))
+                        .expect("an Index*WriteNode");
+                    let child = nodes.node(path[i + 1]);
+                    let in_value = std::mem::discriminant(child) == std::mem::discriminant(&value)
+                        && range(&child.location()) == range(&value.location());
+                    if !in_value {
+                        stack.push(entry(node, Kind::Send(true)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        stack
     }
 
     fn prec(node: &Node<'pr>, skip_owner: bool) -> Prec<'pr> {
@@ -235,9 +367,10 @@ impl<'pr> Checker<'_, 'pr> {
         else {
             return false;
         };
-        let mut i = self.stack.len();
+        let stack = self.stack();
+        let mut i = stack.len();
         while i > 0 {
-            let e = &self.stack[i - 1];
+            let e = &stack[i - 1];
             if e.start == start && e.end == end && e.tag == tag {
                 i -= 1;
             } else {
@@ -247,7 +380,7 @@ impl<'pr> Checker<'_, 'pr> {
         if skip_owner && i > 0 {
             i -= 1;
         }
-        for e in self.stack[..i].iter().rev() {
+        for e in stack[..i].iter().rev() {
             match e.kind {
                 Kind::OpStop => return true,
                 Kind::Transparent | Kind::Send(false) => {}
@@ -456,184 +589,96 @@ impl<'pr> Checker<'_, 'pr> {
         self.check_do_end(do_loc, end_loc, prec);
         self.check_keyword(&keyword, prec, None);
     }
-
-    /// The hidden `a[i]` send of `a[i] op= x`: its receiver and arguments
-    /// sit under an operator send; the value under the `op_asgn`.
-    fn visit_index_write(
-        &mut self,
-        node: &Node<'pr>,
-        receiver: Option<Node<'pr>>,
-        arguments: Option<ruby_prism::ArgumentsNode<'pr>>,
-        block: Option<ruby_prism::BlockArgumentNode<'pr>>,
-        value: Node<'pr>,
-    ) {
-        self.push(node, Kind::Send(true));
-        if let Some(r) = receiver {
-            self.visit(&r);
-        }
-        if let Some(a) = arguments {
-            self.visit_arguments_node(&a);
-        }
-        if let Some(b) = block {
-            self.visit_block_argument_node(&b);
-        }
-        self.stack.pop();
-        self.visit(&value);
-    }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        let kind = classify(&node);
-        self.push(&node, kind);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Reached without the enter hook from their parents' typed fields;
-    // Parser's `block_pass`/`splat` stop the ancestor walk.
-    fn visit_block_argument_node(&mut self, node: &ruby_prism::BlockArgumentNode<'pr>) {
-        self.push(&node.as_node(), Kind::Other);
-        ruby_prism::visit_block_argument_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_splat_node(&mut self, node: &ruby_prism::SplatNode<'pr>) {
-        self.push(&node.as_node(), Kind::Other);
-        ruby_prism::visit_splat_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.visit_index_write(
-            &node.as_node(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.value(),
-        );
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.visit_index_write(
-            &node.as_node(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.value(),
-        );
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.visit_index_write(
-            &node.as_node(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.value(),
-        );
-    }
-
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
+impl<'pr> Checker<'_, 'pr> {
+    fn on_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
         let op = node.operator_loc();
         if op.as_slice() == b"and" {
             self.check_keyword(&op, Self::prec(&node.as_node(), false), None);
         }
-        ruby_prism::visit_and_node(self, node);
     }
 
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
+    fn on_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
         let op = node.operator_loc();
         if op.as_slice() == b"or" {
             self.check_keyword(&op, Self::prec(&node.as_node(), false), None);
         }
-        ruby_prism::visit_or_node(self, node);
     }
 
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+    fn on_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
         self.check_do_end(
             Some(node.opening_loc()),
             Some(node.closing_loc()),
             Self::prec(&node.as_node(), true),
         );
-        ruby_prism::visit_block_node(self, node);
     }
 
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+    fn on_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
         self.check_do_end(
             Some(node.opening_loc()),
             Some(node.closing_loc()),
             Self::prec(&node.as_node(), false),
         );
-        ruby_prism::visit_lambda_node(self, node);
     }
 
-    fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+    fn on_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_break_node(self, node);
     }
 
-    fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+    fn on_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_next_node(self, node);
     }
 
-    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+    fn on_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_return_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
+    fn on_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_yield_node(self, node);
     }
 
-    fn visit_defined_node(&mut self, node: &ruby_prism::DefinedNode<'pr>) {
+    fn on_defined_node(&mut self, node: &ruby_prism::DefinedNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_defined_node(self, node);
     }
 
-    fn visit_pre_execution_node(&mut self, node: &ruby_prism::PreExecutionNode<'pr>) {
+    fn on_pre_execution_node(&mut self, node: &ruby_prism::PreExecutionNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_pre_execution_node(self, node);
     }
 
-    fn visit_post_execution_node(&mut self, node: &ruby_prism::PostExecutionNode<'pr>) {
+    fn on_post_execution_node(&mut self, node: &ruby_prism::PostExecutionNode<'pr>) {
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_post_execution_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+    fn on_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
         let brace = node
             .block()
             .and_then(|b| b.as_block_node())
@@ -643,63 +688,54 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
             Self::prec(&node.as_node(), false),
             brace,
         );
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
+    fn on_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
         let brace = node.block().map(|b| b.opening_loc().start() as usize);
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             brace,
         );
-        ruby_prism::visit_forwarding_super_node(self, node);
     }
 
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+    fn on_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
         let prec = Self::prec(&node.as_node(), false);
         self.check_keyword(&node.case_keyword_loc(), prec, None);
         if let Some(e) = node.else_clause() {
             self.check_keyword(&e.else_keyword_loc(), prec, None);
         }
-        ruby_prism::visit_case_node(self, node);
     }
 
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+    fn on_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
         let prec = Self::prec(&node.as_node(), false);
         self.check_keyword(&node.case_keyword_loc(), prec, None);
         if let Some(e) = node.else_clause() {
             self.check_keyword(&e.else_keyword_loc(), prec, None);
         }
-        ruby_prism::visit_case_match_node(self, node);
     }
 
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
+    fn on_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
         self.check_keyword(&node.when_keyword_loc(), Prec::Never, None);
-        ruby_prism::visit_when_node(self, node);
     }
 
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
+    fn on_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
         self.check_keyword(&node.in_keyword_loc(), Prec::Never, None);
-        ruby_prism::visit_in_node(self, node);
     }
 
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
+    fn on_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
         self.check_keyword(&node.ensure_keyword_loc(), Prec::Never, None);
-        ruby_prism::visit_ensure_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn on_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         self.check_keyword(&node.keyword_loc(), Prec::Never, None);
-        ruby_prism::visit_rescue_node(self, node);
     }
 
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
+    fn on_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
         self.check_keyword(&node.keyword_loc(), Prec::Never, None);
-        ruby_prism::visit_rescue_modifier_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+    fn on_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
         if let Some(b) = node.begin_keyword_loc() {
             // `on_kwbegin`: `check(node, %i[begin end], nil)`
             self.check_keyword(&b, Self::prec(&node.as_node(), false), None);
@@ -713,19 +749,17 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
         {
             self.check_keyword(&e.else_keyword_loc(), Prec::Never, None);
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
+    fn on_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
         self.check_do_end(
             node.do_keyword_loc(),
             Some(node.end_keyword_loc()),
             Self::prec(&node.as_node(), false),
         );
-        ruby_prism::visit_for_node(self, node);
     }
 
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+    fn on_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
         // A ternary has no keyword.
         if let Some(keyword) = node.if_keyword_loc() {
             self.check_if(
@@ -736,10 +770,9 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
                 node.end_keyword_loc(),
             );
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn on_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         self.check_if(
             &node.as_node(),
             node.unless_keyword_loc(),
@@ -747,10 +780,9 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
             node.then_keyword_loc(),
             node.end_keyword_loc(),
         );
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+    fn on_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
         if !node.is_begin_modifier() {
             self.check_loop(
                 &node.as_node(),
@@ -759,10 +791,9 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
                 node.end_keyword_loc(),
             );
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+    fn on_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
         if !node.is_begin_modifier() {
             self.check_loop(
                 &node.as_node(),
@@ -771,20 +802,18 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
                 node.end_keyword_loc(),
             );
         }
-        ruby_prism::visit_until_node(self, node);
     }
 
-    fn visit_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
+    fn on_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
         // `match_pattern_p`, or `match_pattern` for Ruby 2.7.
         self.check_keyword(
             &node.keyword_loc(),
             Self::prec(&node.as_node(), false),
             None,
         );
-        ruby_prism::visit_match_predicate_node(self, node);
     }
 
-    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
+    fn on_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
         if !self.settings.ruby30 {
             self.check_keyword(
                 &node.operator_loc(),
@@ -792,10 +821,9 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
                 None,
             );
         }
-        ruby_prism::visit_match_required_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+    fn on_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         // `on_send` for `prefix_not?`: `!` with a receiver, spelled `not`.
         if node.name().as_slice() == b"!"
             && node.receiver().is_some()
@@ -805,6 +833,5 @@ impl<'pr> Visit<'pr> for Checker<'_, 'pr> {
         {
             self.check_keyword(&sel, Self::prec(&node.as_node(), false), None);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

@@ -23,7 +23,7 @@ use crate::offense::Offense;
 use crate::source::LineIndex;
 use ruby_prism::{
     BlockArgumentNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    Location, Node, Visit,
+    Location, Node,
 };
 use std::collections::HashSet;
 use trailing_comma::{CallShape, Ctx, Item, Style, Subject};
@@ -72,6 +72,7 @@ impl super::ConfiguredCop for Config {
             &file.source.raw,
             file.source.line_index(),
             file.parse,
+            file.nodes(),
             self.style,
         )
     }
@@ -82,6 +83,7 @@ pub fn check(
     src: &[u8],
     lines: &LineIndex,
     parse: &ruby_prism::ParseResult<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     style: Style,
 ) -> Vec<Offense> {
     let comments = trailing_comma::comment_index(parse, lines);
@@ -96,7 +98,23 @@ pub fn check(
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(&parse.node());
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::CallNode,
+        super::nodes::Kind::IndexOperatorWriteNode,
+        super::nodes::Kind::IndexAndWriteNode,
+        super::nodes::Kind::IndexOrWriteNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(n) = n.as_call_node() {
+            v.visit_call_node(&n);
+        } else if let Some(n) = n.as_index_operator_write_node() {
+            v.visit_index_operator_write_node(&n);
+        } else if let Some(n) = n.as_index_and_write_node() {
+            v.visit_index_and_write_node(&n);
+        } else if let Some(n) = n.as_index_or_write_node() {
+            v.visit_index_or_write_node(&n);
+        }
+    }
     v.offenses
 }
 
@@ -234,13 +252,12 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'_>) {
         self.on_index_write(
             node.location(),
             node.receiver(),
@@ -249,10 +266,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.closing_loc(),
             node.block(),
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'_>) {
         self.on_index_write(
             node.location(),
             node.receiver(),
@@ -261,10 +277,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.closing_loc(),
             node.block(),
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'_>) {
         self.on_index_write(
             node.location(),
             node.receiver(),
@@ -273,7 +288,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.closing_loc(),
             node.block(),
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 }
 
@@ -286,7 +300,8 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let lines = LineIndex::new(src.as_bytes());
-        let mut offs = check(src.as_bytes(), &lines, &result, style);
+        let nodes = crate::cops::nodes::NodeIndex::build(&result.node());
+        let mut offs = check(src.as_bytes(), &lines, &result, &nodes, style);
         offs.sort_by_key(|o| o.begin);
         offs.into_iter()
             .map(|o| {

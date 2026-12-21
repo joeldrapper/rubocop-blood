@@ -29,7 +29,7 @@
 
 use crate::config::{Config, CopConfig};
 use crate::offense::Offense;
-use ruby_prism::{BlockNode, LambdaNode, Node, Visit};
+use ruby_prism::Node;
 
 use super::naming_method_parameter_name::uncommunicative_name::{self, Param, ParamKind};
 
@@ -70,7 +70,16 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::BlockNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_block_node() {
+                w.check(n.parameters());
+            } else if let Some(n) = node.as_lambda_node() {
+                w.check(n.parameters());
+            }
+        }
         w.offenses
     }
 }
@@ -111,17 +120,5 @@ impl Walker<'_, '_> {
             &params,
             &mut self.offenses,
         );
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        self.check(node.parameters());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.check(node.parameters());
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

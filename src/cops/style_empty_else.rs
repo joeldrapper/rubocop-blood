@@ -25,8 +25,9 @@
 //! `elsif` too, `case`): the corrector is then empty, so the offense is not
 //! correctable.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ElseNode, IfNode, Node, StatementsNode, Visit};
+use ruby_prism::{ElseNode, IfNode, Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/EmptyElse";
@@ -131,7 +132,17 @@ impl super::ConfiguredCop for Configured {
             comment_lines,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode, Kind::CaseNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_if_node() {
+                v.visit_if(&node);
+            } else if let Some(node) = n.as_unless_node() {
+                v.visit_unless(&node);
+            } else if let Some(node) = n.as_case_node() {
+                v.visit_case(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -302,8 +313,8 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Checker<'_> {
+    fn visit_if(&mut self, node: &IfNode<'_>) {
         // Ternaries have no keyword; `elsif` nodes are checked with their
         // chain's root; modifiers have no `end`.
         if let Some(kw) = node.if_keyword_loc()
@@ -311,10 +322,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         {
             self.check_if_chain(node);
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn visit_unless(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         if let Some(end_kw) = node.end_keyword_loc() {
             let (else_kw, else_branch) = else_clause(node.else_clause());
             self.check(Cond {
@@ -326,10 +336,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 base_end: end_kw.start() as usize,
             });
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+    fn visit_case(&mut self, node: &ruby_prism::CaseNode<'_>) {
         let (else_kw, else_branch) = else_clause(node.else_clause());
         self.check(Cond {
             else_kw,
@@ -339,6 +348,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             root_end: node.location().end() as usize,
             base_end: node.end_keyword_loc().start() as usize,
         });
-        ruby_prism::visit_case_node(self, node);
     }
 }

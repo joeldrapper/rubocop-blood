@@ -36,6 +36,7 @@
 //! Indexing past the lines is `nil.blank?`, a `NoMethodError` reported as a
 //! cop error. `blank?` is `empty? || lstrip.empty?` (NUL counts as space).
 
+use super::nodes::Kind;
 use super::util::{column, line_end_of, line_start_of, line0, literal_block, parser_args};
 use crate::corrector::Corrector;
 use crate::directives::{Comment, DirectiveComment};
@@ -100,7 +101,27 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             errors: vec![],
         };
-        v.visit(&file.parse.node());
+        // The old walk's `visit_statements_node`: each `if`/`unless` in a
+        // `StatementsNode` with a right sibling (the next node in preorder
+        // after its subtree, when it has the same parent), in preorder.
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            let Some(parent) = nodes.parent(id) else {
+                continue;
+            };
+            if nodes.kind(parent) != Kind::StatementsNode {
+                continue;
+            }
+            let next = nodes.subtree(id).end;
+            if next as usize >= nodes.len() || nodes.parent(next) != Some(parent) {
+                continue;
+            }
+            let el = nodes.node(id);
+            let start = el.location().start() as usize;
+            if let Err(Raised(m)) = v.on_if(el, nodes.node(next)) {
+                v.errors.push((start, m));
+            }
+        }
         for (byte, message) in v.errors {
             file.cop_error(super::CopError {
                 cop: COP_NAME,
@@ -484,23 +505,6 @@ struct Checker<'a> {
 
 /// An upstream `NoMethodError`, by its message.
 struct Raised(String);
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        let body: Vec<Node<'pr>> = node.body().iter().collect();
-        for (i, el) in body.iter().enumerate() {
-            if let Some(sibling) = body.get(i + 1)
-                && is_if(el)
-            {
-                let start = el.location().start() as usize;
-                if let Err(Raised(m)) = self.on_if(el, sibling) {
-                    self.errors.push((start, m));
-                }
-            }
-            self.visit(el);
-        }
-    }
-}
 
 impl Checker<'_> {
     fn on_if<'pr>(&mut self, node: &Node<'pr>, sibling: &Node<'pr>) -> Result<(), Raised> {

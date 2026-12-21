@@ -28,8 +28,9 @@
 //! newlines (a CRLF is one newline of the buffer), to its left
 //! (`range_with_surrounding_space(side: :left)`).
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{IfNode, Location, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/MultilineIfThen";
 
@@ -65,18 +66,25 @@ impl super::NativeCop for MultilineIfThen {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let prism = file.config.parser_engine() != "parser_whitequark";
-        check(&file.source.raw, &file.parse.node(), prism)
+        check(&file.source.raw, file.nodes(), prism)
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, prism: bool) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &super::nodes::NodeIndex<'_>, prism: bool) -> Vec<Offense> {
     let mut v = Checker {
         src,
         prism,
         line_starts: line_starts(src),
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_if_node() {
+            v.on_if(&n);
+        } else if let Some(n) = node.as_unless_node() {
+            v.on_unless(&n);
+        }
+    }
     v.offenses
 }
 
@@ -218,8 +226,8 @@ fn own_then<'pr>(node: &IfNode<'pr>) -> Option<Location<'pr>> {
     (then.start() >= start).then_some(then)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
+impl Checker<'_> {
+    fn on_if<'pr>(&mut self, node: &IfNode<'pr>) {
         if let (Some(kw), Some(then)) = (node.if_keyword_loc(), node.then_keyword_loc()) {
             let keyword = kw.as_slice();
             let expr = if keyword == b"elsif" {
@@ -233,10 +241,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.on_normal_if_unless(keyword, expr, then, node.statements());
             }
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
+    fn on_unless<'pr>(&mut self, node: &UnlessNode<'pr>) {
         if let (Some(then), Some(end)) = (node.then_keyword_loc(), node.end_keyword_loc()) {
             let kw = node.unless_keyword_loc();
             self.on_normal_if_unless(
@@ -246,7 +253,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 node.statements(),
             );
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 }
 
@@ -261,17 +267,21 @@ mod tests {
     fn run_with(src: &str, prism: bool) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), prism)
-            .into_iter()
-            .map(|o| {
-                let e = &o.edits[0];
-                (
-                    src[o.begin..o.end].to_string(),
-                    o.message,
-                    src[e.begin..e.end].to_string(),
-                )
-            })
-            .collect()
+        check(
+            src.as_bytes(),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
+            prism,
+        )
+        .into_iter()
+        .map(|o| {
+            let e = &o.edits[0];
+            (
+                src[o.begin..o.end].to_string(),
+                o.message,
+                src[e.begin..e.end].to_string(),
+            )
+        })
+        .collect()
     }
 
     fn msg(kw: &str) -> String {

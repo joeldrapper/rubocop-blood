@@ -30,6 +30,7 @@
 //! * The edits are the heredoc removals and the node's replacement, in
 //!   source order (as `Corrector#as_replacements`).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{column, line0, offense, whole_lines_removal};
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
@@ -89,18 +90,49 @@ impl super::NativeCop for MultilineIfModifier {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.width)
+        check(file.source, file.nodes(), self.width)
     }
 }
 
-fn check(src: &crate::source::SourceFile, root: &Node<'_>, width: usize) -> Vec<Offense> {
+fn check(src: &crate::source::SourceFile, nodes: &NodeIndex<'_>, width: usize) -> Vec<Offense> {
     let mut w = Walker {
         src,
         width,
         ignored: vec![],
         out: vec![],
     };
-    w.visit(root);
+    // An `in` guard (`in pat if cond`) is not an `if`; the walk visits its
+    // pattern before its condition, so when both hold an `if`/`unless`
+    // that is not preorder, and the cop walks the tree itself.
+    let guard = |id| {
+        matches!(nodes.kind(id), Kind::IfNode | Kind::UnlessNode)
+            && nodes
+                .parent(id)
+                .is_some_and(|p| nodes.kind(p) == Kind::InNode && p + 1 == id)
+    };
+    let ids = nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]);
+    let reordered = ids.iter().any(|&id| {
+        guard(id)
+            && nodes
+                .subtree(id)
+                .skip(1)
+                .any(|d| matches!(nodes.kind(d), Kind::IfNode | Kind::UnlessNode))
+    });
+    if reordered {
+        w.visit(nodes.node(nodes.root()));
+        return w.out;
+    }
+    for id in ids {
+        if guard(id) {
+            continue;
+        }
+        let node = nodes.node(id);
+        if let Some(n) = node.as_if_node() {
+            w.on_if_node(&n);
+        } else if let Some(n) = node.as_unless_node() {
+            w.on_unless_node(&n);
+        }
+    }
     w.out
 }
 
@@ -375,8 +407,8 @@ impl<'pr> Visit<'pr> for Strings {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+impl Walker<'_> {
+    fn on_if_node(&mut self, node: &ruby_prism::IfNode<'_>) {
         if let Some(kw) = node.if_keyword_loc()
             && kw.as_slice() == b"if"
             && node.end_keyword_loc().is_none()
@@ -384,15 +416,26 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         {
             self.on_if("if", range(&node.location()), &node.predicate(), &body);
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn on_unless_node(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         if node.end_keyword_loc().is_none()
             && let Some(body) = node.statements().and_then(|s| s.body().iter().next())
         {
             self.on_if("unless", range(&node.location()), &node.predicate(), &body);
         }
+    }
+}
+
+/// The old walk, for a file whose `in` guards reorder it.
+impl<'pr> Visit<'pr> for Walker<'_> {
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        self.on_if_node(node);
+        ruby_prism::visit_if_node(self, node);
+    }
+
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        self.on_unless_node(node);
         ruby_prism::visit_unless_node(self, node);
     }
 
@@ -427,7 +470,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&file, &result.node(), width)
+        check(&file, &NodeIndex::build(&result.node()), width)
     }
 
     fn corrected(src: &str) -> String {

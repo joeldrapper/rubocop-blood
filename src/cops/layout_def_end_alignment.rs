@@ -22,11 +22,12 @@
 //! No `Alignment` mixin code is needed beyond `align_end` (whose
 //! `using_tabs?` is a plain config read) and `effective_column`.
 
+use super::nodes::Kind;
 use super::util::alignment_corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::LineIndex;
-use ruby_prism::{CallNode, DefNode, Node, Visit};
+use ruby_prism::{CallNode, DefNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/DefEndAlignment";
@@ -109,7 +110,21 @@ impl super::ConfiguredCop for Settings {
             ignored: HashSet::new(),
             offenses: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk's `visit_branch_node_enter`: only the nodes the
+        // visitor entered (not the `=~` call of a `MatchWriteNode`, a
+        // typed field).
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::DefNode]) {
+            if !nodes.entered(id) {
+                continue;
+            }
+            let node = nodes.node(id);
+            if let Some(c) = node.as_call_node() {
+                w.on_send(&c);
+            } else if let Some(d) = node.as_def_node() {
+                w.on_def(&d);
+            }
+        }
         w.offenses
     }
 }
@@ -269,15 +284,5 @@ impl<'a> Walker<'a> {
             }),
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(c) = node.as_call_node() {
-            self.on_send(&c);
-        } else if let Some(d) = node.as_def_node() {
-            self.on_def(&d);
-        }
     }
 }

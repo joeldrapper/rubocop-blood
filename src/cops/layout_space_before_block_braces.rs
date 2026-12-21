@@ -16,10 +16,11 @@
 //! offense is not correctable, as upstream's.
 
 use super::FileContext;
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, LambdaNode, Location, Visit};
+use ruby_prism::Location;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -108,7 +109,15 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::BlockNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_block_node() {
+                v.on_block(&n.opening_loc(), &n.closing_loc());
+            } else if let Some(n) = node.as_lambda_node() {
+                v.on_block(&n.opening_loc(), &n.closing_loc());
+            }
+        }
         v.offenses
     }
 }
@@ -209,18 +218,6 @@ fn surrounding_space_begin(raw: &[u8], brace: usize) -> usize {
         }
     }
     p
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        self.on_block(&node.opening_loc(), &node.closing_loc());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.on_block(&node.opening_loc(), &node.closing_loc());
-        ruby_prism::visit_lambda_node(self, node);
-    }
 }
 
 #[cfg(test)]

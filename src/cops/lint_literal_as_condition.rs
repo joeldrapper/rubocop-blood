@@ -43,6 +43,7 @@
 //!   do-while body outside any block (a call with a literal block, a
 //!   lambda) or loop.
 
+use super::nodes::Kind;
 use super::util::{literal_block, offense, parser_sexp, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -116,7 +117,41 @@ impl super::ConfiguredCop for Cfg {
             ignored: HashSet::new(),
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::AndNode,
+            Kind::OrNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::CaseNode,
+            Kind::CaseMatchNode,
+            Kind::CallNode,
+        ]) {
+            // The old walk did its work in `visit_branch_node_enter`, which
+            // ruby-prism calls only for nodes it enters generically.
+            if !nodes.entered(id) {
+                continue;
+            }
+            let node = nodes.node(id);
+            // `on_send` looks at nothing else.
+            if let Some(c) = node.as_call_node()
+                && (c.name().as_slice() != b"!" || c.is_safe_navigation())
+            {
+                continue;
+            }
+            // The old stack: every entered ancestor, outermost first.
+            w.stack.clear();
+            w.stack.extend(
+                nodes
+                    .ancestors(id)
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            w.enter(node);
+        }
         w.out
     }
 }
@@ -620,7 +655,9 @@ struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     fold: bool,
     comments: Vec<(usize, usize)>,
-    stack: Vec<Node<'pr>>,
+    /// The entered ancestors of the node at hand, outermost first (the
+    /// old walk's stack).
+    stack: Vec<&'a Node<'pr>>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
     /// `ignore_node`.
@@ -770,7 +807,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
     }
 
     fn removable(&self, node: &Node<'pr>) -> bool {
-        let mut path: Vec<&Node<'_>> = self.stack.iter().collect();
+        let mut path: Vec<&Node<'_>> = self.stack.to_vec();
         path.push(node);
         removable(&path)
     }
@@ -1028,16 +1065,16 @@ impl<'pr> Walker<'_, '_, 'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+impl<'pr> Walker<'_, '_, 'pr> {
+    fn enter(&mut self, node: &Node<'pr>) {
         match node {
             Node::AndNode { .. } => {
                 let n = node.as_and_node().unwrap();
-                self.on_and_or(&node, n.left(), n.right(), Lit::Truthy);
+                self.on_and_or(node, n.left(), n.right(), Lit::Truthy);
             }
             Node::OrNode { .. } => {
                 let n = node.as_or_node().unwrap();
-                self.on_and_or(&node, n.left(), n.right(), Lit::Falsey);
+                self.on_and_or(node, n.left(), n.right(), Lit::Falsey);
             }
             // A guard (`in pattern if cond`) is Parser's `if_guard` /
             // `unless_guard`, which `on_if` never sees.
@@ -1047,18 +1084,13 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
                         .is_some_and(|i| i.pattern().location().start() == node.location().start())
                 }) =>
             {
-                self.on_if(&node)
+                self.on_if(node)
             }
-            Node::WhileNode { .. } | Node::UntilNode { .. } => self.on_while(&node),
-            Node::CaseNode { .. } => self.on_case(&node),
-            Node::CaseMatchNode { .. } => self.on_case_match(&node),
+            Node::WhileNode { .. } | Node::UntilNode { .. } => self.on_while(node),
+            Node::CaseNode { .. } => self.on_case(node),
+            Node::CaseMatchNode { .. } => self.on_case_match(node),
             Node::CallNode { .. } => self.on_send(&node.as_call_node().unwrap()),
             _ => {}
         }
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
     }
 }

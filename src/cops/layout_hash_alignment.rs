@@ -23,11 +23,12 @@
 //! entry. The port keys it by the pairs' Parser serialization
 //! ([`super::util::ParserEq`]).
 
+use super::nodes::Kind;
 use super::util::{ParserEq, begins_its_line, byte_at_char, column, line0};
 use crate::config::Value;
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/HashAlignment";
@@ -168,7 +169,64 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::YieldNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::HashNode,
+            Kind::KeywordHashNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => {
+                    // A MatchWriteNode's call is a `match_with_lvasgn`, not
+                    // a send (its receiver and arguments still are visited).
+                    if nodes.parent(id).map(|p| nodes.kind(p)) != Some(Kind::MatchWriteNode) {
+                        v.visit_call_node(&node.as_call_node().unwrap());
+                    }
+                }
+                Kind::SuperNode => v.visit_super_node(&node.as_super_node().unwrap()),
+                Kind::YieldNode => v.visit_yield_node(&node.as_yield_node().unwrap()),
+                Kind::IndexOperatorWriteNode => {
+                    v.visit_index_operator_write_node(&node.as_index_operator_write_node().unwrap())
+                }
+                Kind::IndexOrWriteNode => {
+                    v.visit_index_or_write_node(&node.as_index_or_write_node().unwrap())
+                }
+                Kind::IndexAndWriteNode => {
+                    v.visit_index_and_write_node(&node.as_index_and_write_node().unwrap())
+                }
+                Kind::IndexTargetNode => {
+                    v.visit_index_target_node(&node.as_index_target_node().unwrap())
+                }
+                Kind::CallOperatorWriteNode => {
+                    v.visit_call_operator_write_node(&node.as_call_operator_write_node().unwrap())
+                }
+                Kind::CallOrWriteNode => {
+                    v.visit_call_or_write_node(&node.as_call_or_write_node().unwrap())
+                }
+                Kind::CallAndWriteNode => {
+                    v.visit_call_and_write_node(&node.as_call_and_write_node().unwrap())
+                }
+                Kind::CallTargetNode => {
+                    v.visit_call_target_node(&node.as_call_target_node().unwrap())
+                }
+                Kind::HashNode => v.visit_hash_node(&node.as_hash_node().unwrap()),
+                Kind::KeywordHashNode => {
+                    v.visit_keyword_hash_node(&node.as_keyword_hash_node().unwrap())
+                }
+                _ => {}
+            }
+        }
         v.offenses
     }
 }
@@ -831,7 +889,7 @@ struct State {
     unalignable: Vec<Style>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
+impl<'pr> Checker<'_, '_> {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         let args = args_of(node.arguments(), node.block());
         self.on_send(&args);
@@ -840,30 +898,16 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             .map(|l| loc(&l))
             .unwrap_or_else(|| super::util::send_range(node));
         self.send_children(node.receiver(), &args, selector);
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
         let args = args_of(node.arguments(), node.block());
         self.on_send(&args);
-        ruby_prism::visit_super_node(self, node);
     }
 
     fn visit_yield_node(&mut self, node: &ruby_prism::YieldNode<'pr>) {
         let args = args_of(node.arguments(), None);
         self.on_send(&args);
-        ruby_prism::visit_yield_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // `match_with_lvasgn`: not a send.
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
     }
 
     fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
@@ -874,7 +918,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.opening_loc(),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
     fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
@@ -885,7 +928,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.opening_loc(),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
     fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
@@ -896,7 +938,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.opening_loc(),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
     fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
@@ -907,43 +948,36 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             node.opening_loc(),
             node.closing_loc(),
         );
-        ruby_prism::visit_index_target_node(self, node);
     }
 
     fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
         if let Some(m) = node.message_loc() {
             self.send_children(node.receiver(), &[], loc(&m));
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
     fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
         if let Some(m) = node.message_loc() {
             self.send_children(node.receiver(), &[], loc(&m));
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
     fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
         if let Some(m) = node.message_loc() {
             self.send_children(node.receiver(), &[], loc(&m));
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
     fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
         self.send_children(Some(node.receiver()), &[], loc(&node.message_loc()));
-        ruby_prism::visit_call_target_node(self, node);
     }
 
     fn visit_hash_node(&mut self, node: &ruby_prism::HashNode<'pr>) {
         self.on_hash(loc(&node.location()), node.elements());
-        ruby_prism::visit_hash_node(self, node);
     }
 
     fn visit_keyword_hash_node(&mut self, node: &ruby_prism::KeywordHashNode<'pr>) {
         self.on_hash(loc(&node.location()), node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
     }
 }
 

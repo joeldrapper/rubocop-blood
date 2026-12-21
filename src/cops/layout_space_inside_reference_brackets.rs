@@ -22,10 +22,11 @@ use super::FileContext;
 use super::mixins::surrounding_space::{
     SurroundingSpace, add_space, empty_brackets, empty_corrections, index_of, remove_space,
 };
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::tokens::Token;
-use ruby_prism::{CallNode, Location, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -89,7 +90,16 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             ss: SurroundingSpace::new(file, COP_NAME, Severity::Convention),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            v.visit(nodes.node(id));
+        }
         v.ss.offenses
     }
 }
@@ -220,60 +230,51 @@ fn send_end(call: &CallNode<'_>) -> usize {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let name = node.name().as_slice();
-        if (name == b"[]" || name == b"[]=")
-            && !node.is_safe_navigation()
-            && let Some(selector) = node.message_loc()
-        {
-            self.on_send(
-                node.location().start() as usize,
-                send_end(node),
-                selector.start() as usize,
+impl Checker<'_, '_> {
+    /// What the old visitor did for each node before recursing (the walk
+    /// itself is the shared one).
+    fn visit(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let name = node.name().as_slice();
+            if (name == b"[]" || name == b"[]=")
+                && !node.is_safe_navigation()
+                && let Some(selector) = node.message_loc()
+            {
+                self.on_send(
+                    node.location().start() as usize,
+                    send_end(&node),
+                    selector.start() as usize,
+                );
+            }
+        } else if let Some(node) = node.as_index_operator_write_node() {
+            self.on_index(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_index_or_write_node() {
+            self.on_index(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_index_and_write_node() {
+            self.on_index(
+                node.receiver(),
+                node.call_operator_loc(),
+                node.opening_loc(),
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_index_target_node() {
+            self.on_index(
+                Some(node.receiver()),
+                None,
+                node.opening_loc(),
+                node.closing_loc(),
             );
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.on_index(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.on_index(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.on_index(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.opening_loc(),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        self.on_index(
-            Some(node.receiver()),
-            None,
-            node.opening_loc(),
-            node.closing_loc(),
-        );
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 

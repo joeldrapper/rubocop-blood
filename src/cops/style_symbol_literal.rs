@@ -13,7 +13,7 @@
 //! quotes (`:"foo'`), which no valid source has.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Node, SymbolNode, Visit};
+use ruby_prism::SymbolNode;
 
 pub const COP_NAME: &str = "Style/SymbolLiteral";
 pub const COP: super::Cop = super::Cop {
@@ -51,17 +51,19 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(&file.source.raw, file.nodes())
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &super::nodes::NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, n) in nodes.of(super::nodes::Kind::SymbolNode) {
+        v.visit_symbol_node(&n.as_symbol_node().unwrap());
+    }
     v.offenses
 }
 
@@ -82,8 +84,8 @@ fn word_like(s: &[u8]) -> bool {
         && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+impl Checker<'_> {
+    fn visit_symbol_node(&mut self, node: &SymbolNode<'_>) {
         let loc = node.location();
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let source = &self.src[begin..end];

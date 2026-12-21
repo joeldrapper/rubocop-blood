@@ -26,10 +26,11 @@
 //!   (`-\n1e5`) passes when one line matches. The source is taken with
 //!   CRLF normalized, as Parser's buffer does.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, FloatNode, ImaginaryNode, Node, Visit};
+use ruby_prism::{CallNode, FloatNode, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/ExponentialNotation";
@@ -122,7 +123,22 @@ impl super::ConfiguredCop for Cfg {
             sign_starts: HashMap::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let mut skip_until = 0;
+        for id in nodes.ids_of_any(&[Kind::FloatNode, Kind::ImaginaryNode, Kind::CallNode]) {
+            if id < skip_until {
+                continue;
+            }
+            let node = nodes.node(id);
+            if let Some(f) = node.as_float_node() {
+                w.on_float(&f);
+            } else if node.as_imaginary_node().is_some() {
+                // A Parser `complex`, not a `float`; it has no other children.
+                skip_until = nodes.subtree(id).end;
+            } else if let Some(c) = node.as_call_node() {
+                w.on_unary(&c);
+            }
+        }
         w.offenses
     }
 }
@@ -375,21 +391,6 @@ fn ruby_to_i_divisible_by_3(s: &str) -> bool {
         i += 1;
     }
     rem == 0
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_float_node(&mut self, node: &FloatNode<'pr>) {
-        self.on_float(node);
-    }
-
-    fn visit_imaginary_node(&mut self, _node: &ImaginaryNode<'pr>) {
-        // A Parser `complex`, not a `float`; it has no other children.
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_unary(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

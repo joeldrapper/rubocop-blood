@@ -33,13 +33,9 @@
 //! (Prism's `ClassNode`/`ModuleNode`, their name and superclass included;
 //! `class << self` is an `sclass`, which does not count).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    AliasGlobalVariableNode, BackReferenceReadNode, ClassNode, EmbeddedVariableNode,
-    GlobalVariableReadNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
-    InterpolatedStringNode, InterpolatedSymbolNode, InterpolatedXStringNode, Location, ModuleNode,
-    Node, NumberedReferenceReadNode, Visit,
-};
+use ruby_prism::Location;
 
 pub const COP_NAME: &str = "Style/PerlBackrefs";
 
@@ -75,29 +71,51 @@ impl super::NativeCop for PerlBackrefs {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.source.raw, &file.parse.node())
+        check(&file.source.raw, file.nodes())
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         src,
-        class_depth: 0,
-        embed_braces: false,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::NumberedReferenceReadNode,
+        Kind::BackReferenceReadNode,
+        Kind::GlobalVariableReadNode,
+    ]) {
+        let parent = nodes.parent(id).map(|p| nodes.kind(p));
+        // `alias $MATCH $&` names the variables, it does not read them.
+        if parent == Some(Kind::AliasGlobalVariableNode) {
+            continue;
+        }
+        // A braceless interpolation's parent is a `dstr`/`regexp`/`xstr`
+        // when the innermost interpolated node is one (upstream's list has
+        // no `dsym`; see the module docs).
+        let braceless = parent == Some(Kind::EmbeddedVariableNode)
+            && nodes
+                .ancestors(id)
+                .find_map(|a| match nodes.kind(a) {
+                    Kind::InterpolatedStringNode
+                    | Kind::InterpolatedXStringNode
+                    | Kind::InterpolatedRegularExpressionNode
+                    | Kind::InterpolatedMatchLastLineNode => Some(true),
+                    Kind::InterpolatedSymbolNode => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let in_class = nodes
+            .ancestors(id)
+            .any(|a| matches!(nodes.kind(a), Kind::ClassNode | Kind::ModuleNode));
+        let numbered = nodes.kind(id) == Kind::NumberedReferenceReadNode;
+        v.on_variable(&nodes.node(id).location(), numbered, braceless, in_class);
+    }
     v.offenses
 }
 
 struct Checker<'a> {
     src: &'a [u8],
-    /// Depth of `class`/`module` nodes we are in.
-    class_depth: u32,
-    /// Whether a braceless interpolation's parent is a `dstr`/`regexp`/`xstr`
-    /// (set by the innermost interpolated node, the only possible parent of
-    /// an `EmbeddedVariableNode`).
-    embed_braces: bool,
     offenses: Vec<Offense>,
 }
 
@@ -113,7 +131,7 @@ fn preferred_expression(name: &[u8]) -> Option<String> {
 }
 
 impl Checker<'_> {
-    fn on_variable(&mut self, loc: &Location<'_>, numbered: bool, braceless: bool) {
+    fn on_variable(&mut self, loc: &Location<'_>, numbered: bool, braceless: bool, in_class: bool) {
         let (begin, end) = (loc.start() as usize, loc.end() as usize);
         let text = &self.src[begin..end];
         let expression = if numbered {
@@ -124,7 +142,7 @@ impl Checker<'_> {
                 None => return,
             }
         };
-        let prefix = if self.class_depth > 0 { "::" } else { "" };
+        let prefix = if in_class { "::" } else { "" };
         let preferred = format!("{prefix}{expression}");
         let message = format!(
             "Prefer `{preferred}` over `{}`.",
@@ -151,93 +169,6 @@ impl Checker<'_> {
             ..Default::default()
         });
     }
-
-    fn with_braces(&mut self, braces: bool, f: impl FnOnce(&mut Self)) {
-        let saved = std::mem::replace(&mut self.embed_braces, braces);
-        f(self);
-        self.embed_braces = saved;
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_numbered_reference_read_node(&mut self, node: &NumberedReferenceReadNode<'pr>) {
-        self.on_variable(&node.location(), true, false);
-    }
-
-    fn visit_back_reference_read_node(&mut self, node: &BackReferenceReadNode<'pr>) {
-        self.on_variable(&node.location(), false, false);
-    }
-
-    fn visit_global_variable_read_node(&mut self, node: &GlobalVariableReadNode<'pr>) {
-        self.on_variable(&node.location(), false, false);
-    }
-
-    fn visit_alias_global_variable_node(&mut self, _node: &AliasGlobalVariableNode<'pr>) {
-        // `alias $MATCH $&` names the variables, it does not read them.
-    }
-
-    fn visit_embedded_variable_node(&mut self, node: &EmbeddedVariableNode<'pr>) {
-        let var = node.variable();
-        let braces = self.embed_braces;
-        if var.as_numbered_reference_read_node().is_some() {
-            self.on_variable(&var.location(), true, braces);
-        } else if var.as_back_reference_read_node().is_some()
-            || var.as_global_variable_read_node().is_some()
-        {
-            self.on_variable(&var.location(), false, braces);
-        } else {
-            self.visit(&var);
-        }
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.class_depth += 1;
-        ruby_prism::visit_class_node(self, node);
-        self.class_depth -= 1;
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.class_depth += 1;
-        ruby_prism::visit_module_node(self, node);
-        self.class_depth -= 1;
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        self.with_braces(true, |v| {
-            ruby_prism::visit_interpolated_string_node(v, node)
-        });
-    }
-
-    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
-        self.with_braces(true, |v| {
-            ruby_prism::visit_interpolated_x_string_node(v, node)
-        });
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.with_braces(true, |v| {
-            ruby_prism::visit_interpolated_regular_expression_node(v, node)
-        });
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.with_braces(true, |v| {
-            ruby_prism::visit_interpolated_match_last_line_node(v, node)
-        });
-    }
-
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
-        // Upstream's list has no `dsym` (see the module docs).
-        self.with_braces(false, |v| {
-            ruby_prism::visit_interpolated_symbol_node(v, node)
-        });
-    }
 }
 
 #[cfg(test)]
@@ -247,7 +178,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node())
+        check(src.as_bytes(), &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 (

@@ -27,7 +27,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Lint/TrailingCommaInAttributeDeclaration";
 
@@ -70,7 +70,9 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -145,12 +147,5 @@ fn char_len(src: &[u8], pos: usize) -> usize {
         Some(&b) if b >= 0xE0 => 3,
         Some(&b) if b >= 0xC0 => 2,
         Some(_) => 1,
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

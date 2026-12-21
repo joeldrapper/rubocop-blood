@@ -25,11 +25,12 @@
 //! * `node.parent&.assignment?` for `class`/`sclass`/`module`: the value of
 //!   a write node.
 
+use super::nodes::Kind;
 use super::util::alignment_corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::LineIndex;
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/EndAlignment";
@@ -107,10 +108,66 @@ impl super::ConfiguredCop for Settings {
             match_calls: HashSet::new(),
             offenses: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        // The old walk's `visit_branch_node_enter`: the nodes it entered of
+        // every kind `enter` acts on, in preorder.
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(WALKED) {
+            if nodes.entered(id) {
+                w.enter(nodes.node(id));
+            }
+        }
         w.offenses
     }
 }
+
+/// The kinds [`Walker::enter`] acts on: Parser's assignments
+/// ([`assignment_value`]), `match_with_lvasgn`, sends, the hidden index
+/// sends and the checked nodes ([`target`]).
+const WALKED: &[Kind] = &[
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::MatchWriteNode,
+    Kind::CallNode,
+    Kind::IndexTargetNode,
+    Kind::IfNode,
+    Kind::UnlessNode,
+    Kind::WhileNode,
+    Kind::UntilNode,
+    Kind::CaseNode,
+    Kind::CaseMatchNode,
+    Kind::ClassNode,
+    Kind::SingletonClassNode,
+    Kind::ModuleNode,
+];
 
 /// A node's identity: its byte range (unique among the node kinds keyed).
 type Key = (usize, usize);
@@ -517,11 +574,5 @@ impl<'a> Walker<'a> {
             Some(&a) if node_line <= self.line(a) => self.col(a),
             _ => self.col(t.key.0),
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.enter(&node);
     }
 }

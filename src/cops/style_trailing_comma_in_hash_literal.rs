@@ -7,10 +7,11 @@
 //! ported here (a hash is never `call_type?`, so `elements` are the hash's
 //! children and `method_name_and_arguments_on_same_line?` is false).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
-use ruby_prism::{HashNode, Node, Visit};
+use ruby_prism::{HashNode, Node};
 
 pub const COP_NAME: &str = "Style/TrailingCommaInHashLiteral";
 
@@ -111,18 +112,18 @@ impl super::ConfiguredCop for Configured {
             &file.source.raw,
             file.source.line_index(),
             &comments,
-            &file.parse.node(),
+            file.nodes(),
             self.style,
         )
     }
 }
 
-/// The offenses for `root`; `comments` are the comments' start offsets.
+/// The offenses for the file `nodes` indexes; `comments` are the comments' start offsets.
 pub fn check(
     src: &[u8],
     lines: &LineIndex,
     comments: &[usize],
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     style: Style,
 ) -> Vec<Offense> {
     let mut v = Checker {
@@ -132,7 +133,9 @@ pub fn check(
         style,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, n) in nodes.of(Kind::HashNode) {
+        v.on_hash(&n.as_hash_node().unwrap());
+    }
     v.offenses
 }
 
@@ -352,13 +355,6 @@ fn heredoc_send(call: &ruby_prism::CallNode<'_>) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        self.on_hash(node);
-        ruby_prism::visit_hash_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,14 +367,19 @@ mod tests {
             .map(|c| c.location().start() as usize)
             .collect();
         let lines = LineIndex::new(src.as_bytes());
-        check(src.as_bytes(), &lines, &comments, &result.node(), style)
-            .into_iter()
-            .map(|o| {
-                let fixed =
-                    String::from_utf8(o.corrector.unwrap().rewrite(src.as_bytes())).unwrap();
-                (src[o.begin..o.end].to_string(), o.message, fixed)
-            })
-            .collect()
+        check(
+            src.as_bytes(),
+            &lines,
+            &comments,
+            &NodeIndex::build(&result.node()),
+            style,
+        )
+        .into_iter()
+        .map(|o| {
+            let fixed = String::from_utf8(o.corrector.unwrap().rewrite(src.as_bytes())).unwrap();
+            (src[o.begin..o.end].to_string(), o.message, fixed)
+        })
+        .collect()
     }
 
     #[test]

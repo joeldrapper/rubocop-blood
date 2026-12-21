@@ -35,7 +35,7 @@
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -123,13 +123,8 @@ impl super::ConfiguredCop for Cfg {
                 .map(|t| file.source.line_index().line_of(t.begin))
         };
         let enabled = |b: usize, e: usize| file.enabled_lines(COP_NAME, b, e);
-        let (offenses, errors) = check(
-            file.source,
-            &file.parse.node(),
-            *self,
-            &first_code_line,
-            &enabled,
-        );
+        let (offenses, errors) =
+            check(file.source, file.nodes(), *self, &first_code_line, &enabled);
         for e in errors {
             file.cop_error(e);
         }
@@ -150,7 +145,7 @@ impl super::ConfiguredCop for Cfg {
 
 pub fn check(
     source: &SourceFile,
-    root: &Node<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     cfg: Cfg,
     first_code_line: &dyn Fn() -> Option<usize>,
     enabled_lines: &dyn Fn(usize, usize) -> bool,
@@ -166,7 +161,14 @@ pub fn check(
         offenses: vec![],
         errors: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::ConstantWriteNode,
+        super::nodes::Kind::ConstantPathWriteNode,
+        super::nodes::Kind::ConstantOrWriteNode,
+        super::nodes::Kind::ConstantPathOrWriteNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     (v.offenses, v.errors)
 }
 
@@ -1308,28 +1310,21 @@ fn shareable_constant_value_setting(line: &str) -> Option<String> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
-        self.on_assignment(node.location().start() as usize, node.value());
-        ruby_prism::visit_constant_write_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
-        self.on_assignment(node.location().start() as usize, node.value());
-        ruby_prism::visit_constant_path_write_node(self, node);
-    }
-
-    fn visit_constant_or_write_node(&mut self, node: &ruby_prism::ConstantOrWriteNode<'pr>) {
-        self.on_assignment(node.location().start() as usize, node.value());
-        ruby_prism::visit_constant_or_write_node(self, node);
-    }
-
-    fn visit_constant_path_or_write_node(
-        &mut self,
-        node: &ruby_prism::ConstantPathOrWriteNode<'pr>,
-    ) {
-        self.on_assignment(node.location().start() as usize, node.value());
-        ruby_prism::visit_constant_path_or_write_node(self, node);
+impl Checker<'_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_constant_write_node() {
+            let node = &node;
+            self.on_assignment(node.location().start() as usize, node.value());
+        } else if let Some(node) = node.as_constant_path_write_node() {
+            let node = &node;
+            self.on_assignment(node.location().start() as usize, node.value());
+        } else if let Some(node) = node.as_constant_or_write_node() {
+            let node = &node;
+            self.on_assignment(node.location().start() as usize, node.value());
+        } else if let Some(node) = node.as_constant_path_or_write_node() {
+            let node = &node;
+            self.on_assignment(node.location().start() as usize, node.value());
+        }
     }
 }
 
@@ -1362,18 +1357,23 @@ mod tests {
                 .find(|t| !t.comment())
                 .map(|t| file.line_index().line_of(t.begin))
         };
-        let mut out: Vec<(String, String)> =
-            check(&file, &result.node(), cfg, &first, &|_, _| true)
-                .0
-                .into_iter()
-                .map(|o| {
-                    let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
-                    (
-                        src[o.begin..o.end].to_string(),
-                        String::from_utf8(fixed).unwrap(),
-                    )
-                })
-                .collect();
+        let mut out: Vec<(String, String)> = check(
+            &file,
+            &super::super::nodes::NodeIndex::build(&result.node()),
+            cfg,
+            &first,
+            &|_, _| true,
+        )
+        .0
+        .into_iter()
+        .map(|o| {
+            let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());
+            (
+                src[o.begin..o.end].to_string(),
+                String::from_utf8(fixed).unwrap(),
+            )
+        })
+        .collect();
         out.sort();
         out
     }

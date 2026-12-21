@@ -25,10 +25,11 @@
 //! source and `.rand` (or `rand`), the bounds computed with Ruby's
 //! arbitrary-precision integers.
 
+use super::nodes::NodeIndex;
 use super::util::{is_global_const, offense, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RandomWithOffset";
 
@@ -66,17 +67,19 @@ impl super::NativeCop for RandomWithOffset {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        check(&file.source.raw, &file.parse.node(), whitequark)
+        check(&file.source.raw, file.nodes(), whitequark)
     }
 }
 
-pub fn check(src: &[u8], root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
+pub fn check(src: &[u8], nodes: &NodeIndex<'_>, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         src,
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -248,13 +251,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 /// A signed arbitrary-precision integer: sign and little-endian `u32`
 /// magnitude without high zero digits (zero is never negative).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,15 +364,19 @@ mod tests {
     fn run_with(src: &str, whitequark: bool) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(src.as_bytes(), &result.node(), whitequark)
-            .into_iter()
-            .map(|o| {
-                (
-                    src[o.begin..o.end].to_string(),
-                    String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
-                )
-            })
-            .collect()
+        check(
+            src.as_bytes(),
+            &NodeIndex::build(&result.node()),
+            whitequark,
+        )
+        .into_iter()
+        .map(|o| {
+            (
+                src[o.begin..o.end].to_string(),
+                String::from_utf8(o.edits[0].replacement.clone()).unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn one(src: &str, range: &str, repl: &str) {

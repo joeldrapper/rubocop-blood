@@ -1325,6 +1325,11 @@ fn run_native(
     let config = &plan.config;
     let path = fctx.path;
     let len = fctx.source.raw.len();
+    // The shared walk, timed on its own rather than charged to the first
+    // cop that reads it.
+    super::profile::time("(node index)", || {
+        fctx.nodes();
+    });
     let runs = |name: &str| {
         let opted_in = cc.is_some_and(|c| c.cop_opted_in(name));
         config.cop_relevant_file(name, path)

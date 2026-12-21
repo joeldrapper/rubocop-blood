@@ -17,10 +17,11 @@
 use super::mixins::multiline_expression_indentation::{
     self as mei, ArgKind, Expr, Id, K, OPERATOR_METHODS, Rg, begins_line,
 };
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{AndNode, CallNode, IndexTargetNode, Node, OrNode, Visit};
+use ruby_prism::Node;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/MultilineOperationIndentation";
@@ -110,7 +111,18 @@ impl super::ConfiguredCop for Settings {
         let src = &file.source.raw[..];
         let root = file.parse.node();
         let mut pre = Precheck { src, found: false };
-        pre.visit(&root);
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexTargetNode,
+            Kind::AndNode,
+            Kind::OrNode,
+        ]) {
+            pre.check(nodes.node(id));
+            if pre.found {
+                break;
+            }
+        }
         if !pre.found {
             return vec![];
         }
@@ -203,30 +215,21 @@ impl Precheck<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Precheck<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !self.found && node.receiver().is_some() && node.call_operator_loc().is_none() {
+impl Precheck<'_> {
+    /// What the old walk's `visit_call_node`, `visit_index_target_node`,
+    /// `visit_and_node` and `visit_or_node` checked.
+    fn check(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            if node.receiver().is_some() && node.call_operator_loc().is_none() {
+                self.operand(node.arguments().and_then(|a| a.arguments().iter().next()));
+            }
+        } else if let Some(node) = node.as_index_target_node() {
             self.operand(node.arguments().and_then(|a| a.arguments().iter().next()));
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        if !self.found {
-            self.operand(node.arguments().and_then(|a| a.arguments().iter().next()));
-        }
-        ruby_prism::visit_index_target_node(self, node);
-    }
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
-        if !self.found {
+        } else if let Some(node) = node.as_and_node() {
+            self.operand(Some(node.right()));
+        } else if let Some(node) = node.as_or_node() {
             self.operand(Some(node.right()));
         }
-        ruby_prism::visit_and_node(self, node);
-    }
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
-        if !self.found {
-            self.operand(Some(node.right()));
-        }
-        ruby_prism::visit_or_node(self, node);
     }
 }
 

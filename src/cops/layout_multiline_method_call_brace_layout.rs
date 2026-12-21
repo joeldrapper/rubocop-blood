@@ -28,13 +28,10 @@
 use super::mixins::multiline_literal_brace_layout::{
     BraceLayout, Element, Literal, Messages, Style,
 };
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::cops::util;
 use crate::offense::Offense;
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Location, Node,
-    Visit,
-};
+use ruby_prism::{CallNode, Location, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Layout/MultilineMethodCallBraceLayout";
@@ -93,7 +90,7 @@ impl super::ConfiguredCop for Settings {
             extra: vec![],
             relations: HashMap::new(),
         };
-        c.visit(&file.parse.node());
+        c.collect(file.nodes());
         let layout = BraceLayout::new(
             file,
             COP_NAME,
@@ -362,8 +359,93 @@ impl<'pr> Collector<'pr, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'pr, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl<'pr> Collector<'pr, '_> {
+    /// The callbacks, in walk order.
+    fn collect(&mut self, nodes: &NodeIndex<'pr>) {
+        // Each recorded call's id, and where its Parser descendants end: its
+        // literal block, if any, is its parent instead.
+        let mut ids: Vec<Id> = vec![];
+        let mut bounds: Vec<Id> = vec![];
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => {
+                    let node = node.as_call_node().unwrap();
+                    if self.on_send(&node).is_some() {
+                        ids.push(id);
+                        bounds.push(descendants_end(nodes, id, &node));
+                    }
+                }
+                Kind::CallOperatorWriteNode => {
+                    let node = node.as_call_operator_write_node().unwrap();
+                    let end = node.message_loc().map_or(0, |m| m.end() as usize);
+                    self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
+                }
+                Kind::CallOrWriteNode => {
+                    let node = node.as_call_or_write_node().unwrap();
+                    let end = node.message_loc().map_or(0, |m| m.end() as usize);
+                    self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
+                }
+                Kind::CallAndWriteNode => {
+                    let node = node.as_call_and_write_node().unwrap();
+                    let end = node.message_loc().map_or(0, |m| m.end() as usize);
+                    self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
+                }
+                Kind::CallTargetNode => {
+                    let node = node.as_call_target_node().unwrap();
+                    let end = node.message_loc().end() as usize;
+                    self.receiver(
+                        Some(node.receiver()),
+                        Some(node.call_operator_loc().start() as usize),
+                        end,
+                    );
+                }
+                Kind::IndexOperatorWriteNode => {
+                    let node = node.as_index_operator_write_node().unwrap();
+                    let end = node.closing_loc().end() as usize;
+                    let dot = dot_of(node.call_operator_loc());
+                    self.receiver(node.receiver(), dot, end);
+                    self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
+                }
+                Kind::IndexOrWriteNode => {
+                    let node = node.as_index_or_write_node().unwrap();
+                    let end = node.closing_loc().end() as usize;
+                    let dot = dot_of(node.call_operator_loc());
+                    self.receiver(node.receiver(), dot, end);
+                    self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
+                }
+                Kind::IndexAndWriteNode => {
+                    let node = node.as_index_and_write_node().unwrap();
+                    let end = node.closing_loc().end() as usize;
+                    let dot = dot_of(node.call_operator_loc());
+                    self.receiver(node.receiver(), dot, end);
+                    self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
+                }
+                Kind::IndexTargetNode => {
+                    let node = node.as_index_target_node().unwrap();
+                    let end = node.closing_loc().end() as usize;
+                    self.receiver(Some(node.receiver()), None, end);
+                    self.arguments(node.arguments(), false, None, end);
+                }
+                _ => {}
+            }
+        }
+        for (i, bound) in bounds.into_iter().enumerate() {
+            self.extra[i].subtree_end = ids.partition_point(|&x| x < bound);
+        }
+    }
+
+    fn on_send(&mut self, node: &CallNode<'pr>) -> Option<usize> {
         let rel = self
             .relations
             .remove(&range(&node.as_node()))
@@ -372,87 +454,25 @@ impl<'pr> Visit<'pr> for Collector<'pr, '_> {
         let dot = dot_of(node.call_operator_loc());
         self.receiver(node.receiver(), dot, send_end);
         self.arguments(node.arguments(), node.is_safe_navigation(), dot, send_end);
-        let i = self.push(node, rel);
-        // The receiver and arguments (a block-pass included) are the send's
-        // Parser descendants; a literal block is its parent.
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        let block = node.block();
-        if let Some(b) = &block
-            && b.as_block_argument_node().is_some()
+        self.push(node, rel)
+    }
+}
+
+/// Where call `id`'s Parser descendants end: the receiver and arguments (a
+/// block-pass included) are the send's descendants; a literal block, the
+/// call's last child, is its parent.
+fn descendants_end(nodes: &NodeIndex<'_>, id: Id, node: &CallNode<'_>) -> Id {
+    let end = nodes.subtree(id).end;
+    if node.block().is_some_and(|b| b.as_block_node().is_some()) {
+        let blocks = nodes.ids_of(Kind::BlockNode);
+        let from = blocks.partition_point(|&b| b <= id);
+        if let Some(&b) = blocks[from..]
+            .iter()
+            .take_while(|&&b| b < end)
+            .find(|&&b| nodes.parent(b) == Some(id))
         {
-            self.visit(b);
-        }
-        if let Some(i) = i {
-            self.extra[i].subtree_end = self.calls.len();
-        }
-        if let Some(b) = &block
-            && b.as_block_node().is_some()
-        {
-            self.visit(b);
+            return b;
         }
     }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        let end = node.message_loc().map_or(0, |m| m.end() as usize);
-        self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        let end = node.message_loc().map_or(0, |m| m.end() as usize);
-        self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        let end = node.message_loc().map_or(0, |m| m.end() as usize);
-        self.receiver(node.receiver(), dot_of(node.call_operator_loc()), end);
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        let end = node.message_loc().end() as usize;
-        self.receiver(
-            Some(node.receiver()),
-            Some(node.call_operator_loc().start() as usize),
-            end,
-        );
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        let end = node.closing_loc().end() as usize;
-        let dot = dot_of(node.call_operator_loc());
-        self.receiver(node.receiver(), dot, end);
-        self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        let end = node.closing_loc().end() as usize;
-        let dot = dot_of(node.call_operator_loc());
-        self.receiver(node.receiver(), dot, end);
-        self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        let end = node.closing_loc().end() as usize;
-        let dot = dot_of(node.call_operator_loc());
-        self.receiver(node.receiver(), dot, end);
-        self.arguments(node.arguments(), node.is_safe_navigation(), dot, end);
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        let end = node.closing_loc().end() as usize;
-        self.receiver(Some(node.receiver()), None, end);
-        self.arguments(node.arguments(), false, None, end);
-        ruby_prism::visit_index_target_node(self, node);
-    }
+    end
 }

@@ -23,7 +23,7 @@
 use super::util::{offense, parser_args, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/EachWithObjectArgument";
 
@@ -59,7 +59,9 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check_call(&node);
+        }
         w.offenses
     }
 }
@@ -91,8 +93,8 @@ fn immutable_literal(node: &Node<'_>, fold_signed_numeric: bool) -> bool {
             .is_some_and(|c| signed_numeric(&c).is_some())
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker {
+    fn check_call(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"each_with_object" {
             let args = parser_args(node.arguments(), node.block());
             if let [arg] = args.as_slice()
@@ -109,6 +111,5 @@ impl<'pr> Visit<'pr> for Walker {
                 ));
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

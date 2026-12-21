@@ -34,11 +34,12 @@
 //! * `strip` removes ASCII whitespace and NUL, so padding of only those is
 //!   blank.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, BlockParametersNode, HashNode, LambdaNode, Node, Visit};
+use ruby_prism::{BlockNode, BlockParametersNode, HashNode, LambdaNode, Visit};
 
 pub const COP_NAME: &str = "Style/StabbyLambdaParentheses";
 const MSG_REQUIRE: &str = "Wrap stabby lambda arguments with parentheses.";
@@ -100,17 +101,19 @@ impl super::NativeCop for StabbyLambdaParentheses {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), &file.source.raw, self.style)
+        check(file.nodes(), &file.source.raw, self.style)
     }
 }
 
-fn check(root: &Node<'_>, src: &[u8], style: Style) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>, src: &[u8], style: Style) -> Vec<Offense> {
     let mut v = Visitor {
         src,
         style,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, n) in nodes.of(Kind::LambdaNode) {
+        v.check_lambda(&n.as_lambda_node().unwrap());
+    }
     v.offenses
 }
 
@@ -217,13 +220,6 @@ impl<'pr> Visit<'pr> for BlockOrBracedHash {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.check_lambda(node);
-        ruby_prism::visit_lambda_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,7 +227,7 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(usize, usize, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs: Vec<_> = check(&result.node(), src.as_bytes(), style)
+        let mut offs: Vec<_> = check(&NodeIndex::build(&result.node()), src.as_bytes(), style)
             .into_iter()
             .map(|o| {
                 let out = o.corrector.unwrap().rewrite(src.as_bytes());

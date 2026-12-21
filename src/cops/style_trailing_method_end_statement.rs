@@ -23,11 +23,12 @@
 //!   (`parser_prism`, `prism`) take only a `;` reached through whitespace
 //!   (`/\A\s*;/`, newlines included), never `then`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::LineIndex;
-use ruby_prism::{BeginNode, DefNode, Node, RescueNode, StatementsNode, Visit};
+use ruby_prism::{BeginNode, DefNode, Node, RescueNode, StatementsNode};
 
 pub const COP_NAME: &str = "Style/TrailingMethodEndStatement";
 
@@ -80,12 +81,12 @@ impl super::ConfiguredCop for Settings {
             whitequark: self.whitequark,
             offenses: Vec::new(),
             heredocs: if self.whitequark {
-                heredoc_bodies(&file.parse.node())
+                heredoc_bodies(file.nodes())
             } else {
                 Vec::new()
             },
         };
-        w.visit(&file.parse.node());
+        w.run(file.nodes());
         w.offenses
     }
 }
@@ -123,48 +124,44 @@ impl Heredocs {
     }
 }
 
-impl<'pr> Visit<'pr> for Heredocs {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.add(
-            node.opening_loc(),
-            Some(node.content_loc().start() as usize),
-            node.closing_loc(),
-        );
-    }
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.add(
-            Some(node.opening_loc()),
-            Some(node.content_loc().start() as usize),
-            Some(node.closing_loc()),
-        );
-    }
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(node.opening_loc(), first, node.closing_loc());
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        let first = node
-            .parts()
-            .iter()
-            .next()
-            .map(|p| p.location().start() as usize);
-        self.add(Some(node.opening_loc()), first, Some(node.closing_loc()));
-        ruby_prism::visit_interpolated_x_string_node(self, node);
-    }
-}
-
-/// The heredoc bodies of `root`.
-fn heredoc_bodies(root: &ruby_prism::Node<'_>) -> Vec<(usize, usize)> {
+/// The heredoc bodies of the file.
+fn heredoc_bodies(nodes: &NodeIndex<'_>) -> Vec<(usize, usize)> {
     let mut h = Heredocs::default();
-    h.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::StringNode,
+        Kind::XStringNode,
+        Kind::InterpolatedStringNode,
+        Kind::InterpolatedXStringNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_string_node() {
+            h.add(
+                node.opening_loc(),
+                Some(node.content_loc().start() as usize),
+                node.closing_loc(),
+            );
+        } else if let Some(node) = node.as_x_string_node() {
+            h.add(
+                Some(node.opening_loc()),
+                Some(node.content_loc().start() as usize),
+                Some(node.closing_loc()),
+            );
+        } else if let Some(node) = node.as_interpolated_string_node() {
+            let first = node
+                .parts()
+                .iter()
+                .next()
+                .map(|p| p.location().start() as usize);
+            h.add(node.opening_loc(), first, node.closing_loc());
+        } else if let Some(node) = node.as_interpolated_x_string_node() {
+            let first = node
+                .parts()
+                .iter()
+                .next()
+                .map(|p| p.location().start() as usize);
+            h.add(Some(node.opening_loc()), first, Some(node.closing_loc()));
+        }
+    }
     h.0
 }
 
@@ -356,10 +353,11 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
+impl Walker<'_> {
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for (_, node) in nodes.of(Kind::DefNode) {
+            self.on_def(&node.as_def_node().unwrap());
+        }
     }
 }
 
@@ -371,14 +369,15 @@ mod tests {
     fn run(src: &str, whitequark: bool) -> Vec<(usize, usize, Vec<(usize, usize, Vec<u8>)>)> {
         let file = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&file.raw);
+        let nodes = super::NodeIndex::build(&parse.node());
         let mut w = super::Walker {
             src: &file.raw,
             idx: file.line_index(),
             whitequark,
             offenses: Vec::new(),
-            heredocs: super::heredoc_bodies(&parse.node()),
+            heredocs: super::heredoc_bodies(&nodes),
         };
-        ruby_prism::Visit::visit(&mut w, &parse.node());
+        w.run(&nodes);
         w.offenses
             .into_iter()
             .map(|o| (o.begin, o.end, o.corrector.unwrap().as_replacements()))

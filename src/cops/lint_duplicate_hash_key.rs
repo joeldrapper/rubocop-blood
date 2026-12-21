@@ -23,10 +23,11 @@
 //! * The offense is the key's range; a label key (`a:`, `"a":`) ends
 //!   before its colon, as Parser's `pair_keyword`/`pair_quoted` maps it.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, offense, parser_args, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{HashNode, KeywordHashNode, Node, Visit};
+use ruby_prism::Node;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/DuplicateHashKey";
@@ -76,7 +77,15 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::HashNode, Kind::KeywordHashNode]) {
+            let n = nodes.node(id);
+            if let Some(h) = n.as_hash_node() {
+                c.on_hash(h.elements());
+            } else if let Some(h) = n.as_keyword_hash_node() {
+                c.on_hash(h.elements());
+            }
+        }
         c.offenses
     }
 }
@@ -114,18 +123,6 @@ impl Checker<'_> {
                 None,
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        self.on_hash(node.elements());
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
-        self.on_hash(node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
     }
 }
 

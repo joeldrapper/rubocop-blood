@@ -45,7 +45,7 @@ use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, IndexAndWriteNode,
-    IndexOperatorWriteNode, IndexOrWriteNode, Node, Visit,
+    IndexOperatorWriteNode, IndexOrWriteNode, Node,
 };
 
 pub const COP_NAME: &str = "Style/UnpackFirst";
@@ -89,18 +89,47 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.whitequark)
+        check(file.source, file.nodes(), self.whitequark)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    nodes: &super::nodes::NodeIndex<'_>,
+    whitequark: bool,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::CallNode,
+        super::nodes::Kind::CallOrWriteNode,
+        super::nodes::Kind::CallAndWriteNode,
+        super::nodes::Kind::CallOperatorWriteNode,
+        super::nodes::Kind::IndexOrWriteNode,
+        super::nodes::Kind::IndexAndWriteNode,
+        super::nodes::Kind::IndexOperatorWriteNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(n) = n.as_call_node() {
+            v.visit_call_node(&n);
+        } else if let Some(n) = n.as_call_or_write_node() {
+            v.visit_call_or_write_node(&n);
+        } else if let Some(n) = n.as_call_and_write_node() {
+            v.visit_call_and_write_node(&n);
+        } else if let Some(n) = n.as_call_operator_write_node() {
+            v.visit_call_operator_write_node(&n);
+        } else if let Some(n) = n.as_index_or_write_node() {
+            v.visit_index_or_write_node(&n);
+        } else if let Some(n) = n.as_index_and_write_node() {
+            v.visit_index_and_write_node(&n);
+        } else if let Some(n) = n.as_index_operator_write_node() {
+            v.visit_index_operator_write_node(&n);
+        }
+    }
     v.offenses
 }
 
@@ -135,15 +164,14 @@ fn is_int_zero(node: &Node<'_>, whitequark: bool) -> bool {
         .is_some_and(|n| n.value().to_u32_digits().1.iter().all(|&d| d == 0))
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         let args = parser_args(node.arguments(), node.block());
         let end = super::util::send_range(node).1;
         self.on_send(node.receiver(), node.name().as_slice(), &args, end);
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'_>) {
         if let Some(m) = node.message_loc() {
             self.on_send(
                 node.receiver(),
@@ -152,10 +180,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 m.end() as usize,
             );
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'_>) {
         if let Some(m) = node.message_loc() {
             self.on_send(
                 node.receiver(),
@@ -164,10 +191,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 m.end() as usize,
             );
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'_>) {
         if let Some(m) = node.message_loc() {
             self.on_send(
                 node.receiver(),
@@ -176,28 +202,24 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 m.end() as usize,
             );
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'_>) {
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         let end = node.closing_loc().end() as usize;
         self.on_send(node.receiver(), b"[]", &args, end);
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 }
 
@@ -277,7 +299,8 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), whitequark);
+        let nodes = crate::cops::nodes::NodeIndex::build(&result.node());
+        let mut offs = check(&file, &nodes, whitequark);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

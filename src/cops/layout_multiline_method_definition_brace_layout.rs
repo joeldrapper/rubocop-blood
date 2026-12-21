@@ -25,8 +25,10 @@
 use super::mixins::multiline_literal_brace_layout::{
     BraceLayout, Element, Literal, Messages, Style,
 };
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::offense::Offense;
-use ruby_prism::{DefNode, LambdaNode, Location, Node, ParametersNode, Visit};
+use ruby_prism::{Location, Node, ParametersNode};
+use std::ops::Range;
 
 pub const COP_NAME: &str = "Layout/MultilineMethodDefinitionBraceLayout";
 
@@ -78,8 +80,7 @@ impl super::NativeCop for MultilineMethodDefinitionBraceLayout {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut c = Collector::default();
-        c.visit(&file.parse.node());
+        let c = Collector::collect(file.nodes());
         let layout = BraceLayout::new(
             file,
             COP_NAME,
@@ -141,20 +142,100 @@ fn children<'pr>(
 }
 
 impl<'pr> Collector<'pr> {
-    /// Records a parenthesized `args` node, visits its subtree (`each_descendant`)
-    /// and closes it.
-    fn list(
-        &mut self,
+    /// Every parenthesized `args` node, in the order the old walk recorded
+    /// them: in pre-order, except that a `def`'s list comes after its
+    /// receiver's subtree (which was visited first), with each list's
+    /// nested lists (those inside its parameters, `each_descendant`)
+    /// right after it.
+    fn collect(nodes: &NodeIndex<'pr>) -> Self {
+        // (sort key, id, list, is_def, the ids of the parameters' subtree)
+        let mut found: Vec<(u64, Id, Literal<'pr>, bool, Range<Id>)> = vec![];
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_def_node() {
+                let (Some(open), Some(close)) = (node.lparen_loc(), node.rparen_loc()) else {
+                    continue;
+                };
+                // The receiver, when there is one, is the first child; the
+                // list was pushed once its subtree had been visited, before
+                // anything at or after its end.
+                let key = if node.receiver().is_some() {
+                    2 * nodes.subtree(id + 1).end as u64
+                } else {
+                    2 * id as u64 + 1
+                };
+                let params = match node.parameters() {
+                    Some(p) => {
+                        let pid = Self::find(nodes, id, &p.as_node());
+                        nodes.subtree(pid)
+                    }
+                    None => 0..0,
+                };
+                let kids = children(node.parameters(), std::iter::empty());
+                found.push((key, id, Self::literal(open, close, kids), true, params));
+            } else if let Some(node) = node.as_lambda_node() {
+                let Some(bp) = node.parameters().and_then(|p| p.as_block_parameters_node()) else {
+                    continue;
+                };
+                let (Some(open), Some(close)) = (bp.opening_loc(), bp.closing_loc()) else {
+                    continue;
+                };
+                if open.as_slice() != b"(" {
+                    continue;
+                }
+                let bid = Self::find(nodes, id, &bp.as_node());
+                let kids = children(bp.parameters(), bp.locals().iter());
+                found.push((
+                    2 * id as u64 + 1,
+                    id,
+                    Self::literal(open, close, kids),
+                    false,
+                    nodes.subtree(bid),
+                ));
+            }
+        }
+        // Equal keys: `def`s whose receivers end together, the inner one
+        // (a later id) pushed first.
+        found.sort_by_key(|f| (f.0, std::cmp::Reverse(f.1)));
+        let mut c = Collector::default();
+        let ranges: Vec<Range<Id>> = found.iter().map(|f| f.4.clone()).collect();
+        let ids: Vec<Id> = found.iter().map(|f| f.1).collect();
+        for (i, (_, _, lit, is_def, _)) in found.into_iter().enumerate() {
+            c.lists.push(lit);
+            c.is_def.push(is_def);
+            let r = &ranges[i];
+            let mut end = i + 1;
+            while end < ids.len() && r.contains(&ids[end]) {
+                end += 1;
+            }
+            c.subtree_end.push(end);
+        }
+        c
+    }
+
+    /// The id of `child`, a direct child of `parent` in the index.
+    fn find(nodes: &NodeIndex<'pr>, parent: Id, child: &Node<'_>) -> Id {
+        let (start, end) = loc_range(child.location());
+        let kind = super::nodes::kind(child);
+        let mut id = parent + 1;
+        while id < nodes.subtree(parent).end {
+            let n = nodes.node(id);
+            if nodes.kind(id) == kind && loc_range(n.location()) == (start, end) {
+                return id;
+            }
+            id = nodes.subtree(id).end;
+        }
+        unreachable!("a child is in its parent's subtree")
+    }
+
+    fn literal(
         open: Location<'pr>,
         close: Location<'pr>,
         children: Vec<Element<'pr>>,
-        is_def: bool,
-        visit: impl FnOnce(&mut Self),
-    ) {
+    ) -> Literal<'pr> {
         let open = loc_range(open);
         let close = loc_range(close);
-        let i = self.lists.len();
-        self.lists.push(Literal {
+        Literal {
             begin: open.0,
             end: close.1,
             open: Some(open),
@@ -164,54 +245,6 @@ impl<'pr> Collector<'pr> {
             chained: false,
             argument: false,
             heredoc_argument_method_chain: None,
-        });
-        self.is_def.push(is_def);
-        self.subtree_end.push(i + 1);
-        visit(self);
-        self.subtree_end[i] = self.lists.len();
-    }
-}
-
-impl<'pr> Visit<'pr> for Collector<'pr> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let (Some(open), Some(close)) = (node.lparen_loc(), node.rparen_loc()) else {
-            ruby_prism::visit_def_node(self, node);
-            return;
-        };
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        let params = node.parameters();
-        let kids = children(node.parameters(), std::iter::empty());
-        self.list(open, close, kids, true, |c| {
-            if let Some(p) = &params {
-                c.visit_parameters_node(p);
-            }
-        });
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let Some(bp) = node.parameters().and_then(|p| p.as_block_parameters_node()) else {
-            ruby_prism::visit_lambda_node(self, node);
-            return;
-        };
-        let (Some(open), Some(close)) = (bp.opening_loc(), bp.closing_loc()) else {
-            ruby_prism::visit_lambda_node(self, node);
-            return;
-        };
-        if open.as_slice() != b"(" {
-            ruby_prism::visit_lambda_node(self, node);
-            return;
-        }
-        let kids = children(bp.parameters(), bp.locals().iter());
-        self.list(open, close, kids, false, |c| {
-            c.visit_block_parameters_node(&bp);
-        });
-        if let Some(b) = node.body() {
-            self.visit(&b);
         }
     }
 }

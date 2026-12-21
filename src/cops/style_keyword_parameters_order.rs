@@ -30,7 +30,7 @@
 use super::util::{ParserEq, offense};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, ParametersNode, Visit};
+use ruby_prism::{Node, ParametersNode};
 
 pub const COP_NAME: &str = "Style/KeywordParametersOrder";
 
@@ -93,7 +93,20 @@ impl super::ConfiguredCop for Configured {
             comment_lines,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::BlockNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_def_node() {
+                if let Some(params) = n.parameters() {
+                    w.check(&params, &[], Owner::Def(n.rparen_loc().is_some()));
+                }
+            } else if let Some(n) = node.as_block_node() {
+                w.block_params(n.parameters());
+            } else if let Some(n) = node.as_lambda_node() {
+                w.block_params(n.parameters());
+            }
+        }
         w.out
     }
 }
@@ -253,25 +266,6 @@ fn removal_range(raw: &[u8], mut b: usize, mut e: usize) -> (usize, usize) {
         b -= 1;
     }
     (b, e)
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        if let Some(params) = node.parameters() {
-            self.check(&params, &[], Owner::Def(node.rparen_loc().is_some()));
-        }
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.block_params(node.parameters());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.block_params(node.parameters());
-        ruby_prism::visit_lambda_node(self, node);
-    }
 }
 
 impl Walker<'_, '_> {

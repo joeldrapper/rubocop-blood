@@ -17,7 +17,7 @@
 
 use crate::cops::util;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Layout/SpaceAfterNot";
 
@@ -57,7 +57,9 @@ impl super::NativeCop for SpaceAfterNot {
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut v = Checker { offenses: vec![] };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.check(&call);
+        }
         v.offenses
     }
 }
@@ -116,11 +118,4 @@ fn unary_tilde(receiver: &Node<'_>) -> bool {
         && call
             .message_loc()
             .is_some_and(|m| m.start() == call.location().start())
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }

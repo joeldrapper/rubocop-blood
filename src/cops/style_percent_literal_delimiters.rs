@@ -18,11 +18,12 @@
 //!
 //! The correction replaces `loc.begin` and `loc.end`, nothing else.
 
+use super::nodes::{Kind as NodeKind, NodeIndex};
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use percent_literal::{Kind, PercentLiteral, percent_literal};
-use ruby_prism::{Node, NodeList, Visit};
+use ruby_prism::{Node, NodeList};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -124,19 +125,32 @@ impl super::NativeCop for PercentLiteralDelimiters {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         source,
         cfg,
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        NodeKind::ArrayNode,
+        NodeKind::StringNode,
+        NodeKind::InterpolatedStringNode,
+        NodeKind::SymbolNode,
+        NodeKind::RegularExpressionNode,
+        NodeKind::InterpolatedRegularExpressionNode,
+        NodeKind::MatchLastLineNode,
+        NodeKind::InterpolatedMatchLastLineNode,
+        NodeKind::XStringNode,
+        NodeKind::InterpolatedXStringNode,
+    ]) {
+        v.on_percent_literal(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -360,62 +374,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-        ruby_prism::visit_array_node(self, node);
-    }
-
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-
-    fn visit_symbol_node(&mut self, node: &ruby_prism::SymbolNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-    }
-
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.on_percent_literal(&node.as_node());
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.on_percent_literal(&node.as_node());
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
-
-    fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
-        self.on_percent_literal(&node.as_node());
-    }
-
-    fn visit_interpolated_x_string_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedXStringNode<'pr>,
-    ) {
-        self.on_percent_literal(&node.as_node());
-        ruby_prism::visit_interpolated_x_string_node(self, node);
-    }
-}
-
 pub mod percent_literal {
     //! Upstream's `PercentLiteral` mixin (`percent_literal?`, `begin_source`,
     //! `type`), on Prism's AST.
@@ -618,7 +576,7 @@ mod tests {
         let file = SourceFile::from_bytes(PathBuf::from("x.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&file, &result.node(), cfg);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), cfg);
         offs.sort_by_key(|o| o.begin);
         let mut out = src.to_string();
         let mut edits: Vec<Edit> = offs.iter().flat_map(|o| o.edits.clone()).collect();

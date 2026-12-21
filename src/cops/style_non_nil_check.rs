@@ -21,8 +21,9 @@
 //!   with `rescue`/`ensure` is a `rescue`/`ensure` node (never a send).
 //! * `csend` is not visited (no `on_csend`) and never matches `send`.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Node, UnlessNode, Visit};
+use ruby_prism::{CallNode, DefNode, Node, UnlessNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/NonNilCheck";
@@ -93,7 +94,17 @@ impl super::ConfiguredCop for Configured {
             ignored: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::UnlessNode, Kind::DefNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                v.on_send(&n);
+            } else if let Some(n) = node.as_unless_node() {
+                v.on_unless(&n);
+            } else if let Some(n) = node.as_def_node() {
+                v.on_def(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -379,22 +390,5 @@ impl Checker<'_> {
         {
             self.ignored.insert(range(&last));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }

@@ -40,10 +40,11 @@
 //! `frozen_string_literal` parsing (Emacs, Vim and simple comments), on
 //! the lines before the first non-comment token.
 
+use super::nodes::Kind;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
@@ -105,7 +106,24 @@ impl super::ConfiguredCop for Cfg {
             signs: HashMap::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.visit_call_node(&n);
+            } else if let Some(n) = node.as_call_operator_write_node() {
+                w.visit_call_operator_write_node(&n);
+            } else if let Some(n) = node.as_call_or_write_node() {
+                w.visit_call_or_write_node(&n);
+            } else if let Some(n) = node.as_call_and_write_node() {
+                w.visit_call_and_write_node(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -445,7 +463,7 @@ impl Shape {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
+impl<'pr> Walker<'_, '_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if self.cfg.whitequark
             && let Some(lit) = folded_literal(node)
@@ -462,7 +480,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
                 send_range(node),
             );
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
@@ -473,7 +490,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
                 node.message_loc(),
             );
         }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
     fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
@@ -484,7 +500,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
                 node.message_loc(),
             );
         }
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
     fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
@@ -495,7 +510,6 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
                 node.message_loc(),
             );
         }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 

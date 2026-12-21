@@ -36,6 +36,7 @@
 //! `docs/project-index.md`); without an index upstream is file-local, which
 //! is what runs here.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::config::{Config as RcConfig, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -83,84 +84,66 @@ pub struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-/// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>) -> Vec<Offense> {
+/// Runs the cop over one file's node index.
+pub fn check<'pr>(nodes: &NodeIndex<'pr>) -> Vec<Offense> {
     let mut v = Checker {
         stack: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for (id, node) in nodes.of(Kind::DefNode) {
+        // The old walk ran `on_def` from `visit_branch_node_enter`.
+        if !nodes.entered(id) {
+            continue;
+        }
+        let def = node.as_def_node().unwrap();
+        if def.name().as_slice() != b"method_missing" {
+            continue;
+        }
+        v.stack = old_stack(nodes, id);
+        v.on_def(&def);
+    }
     v.offenses
 }
 
 /// Prism's generated visitor reaches a field of a fixed node type (a
 /// body's `StatementsNode`, a `RescueNode`, an `ElseNode`, ...) through its
-/// typed `visit_*` method, without `visit_branch_node_enter`: these push it
-/// on the stack unless `visit` already did.
-macro_rules! typed_fields {
-    ($($method:ident: $ty:ident,)*) => {
-        $(
-            fn $method(&mut self, node: &ruby_prism::$ty<'pr>) {
-                let as_node = node.as_node();
-                if self.on_top(&as_node) {
-                    ruby_prism::$method(self, node);
-                } else {
-                    self.stack.push(as_node);
-                    ruby_prism::$method(self, node);
-                    self.stack.pop();
-                }
-            }
-        )*
-    };
+/// typed `visit_*` method, without `visit_branch_node_enter`; the old
+/// walk pushed nodes of these types on its stack all the same.
+const TYPED_FIELDS: &[Kind] = &[
+    Kind::ArgumentsNode,
+    Kind::BlockArgumentNode,
+    Kind::BlockNode,
+    Kind::CallNode,
+    Kind::ConstantPathNode,
+    Kind::ElseNode,
+    Kind::EnsureNode,
+    Kind::LocalVariableTargetNode,
+    Kind::ParametersNode,
+    Kind::RescueNode,
+    Kind::SplatNode,
+    Kind::StatementsNode,
+];
+
+/// The old walk's stack at node `id`: the ancestors its enter hook saw,
+/// plus those of the [`TYPED_FIELDS`] types, outermost first.
+fn old_stack<'a, 'pr>(nodes: &'a NodeIndex<'pr>, id: Id) -> Vec<&'a Node<'pr>> {
+    let mut stack: Vec<&'a Node<'pr>> = nodes
+        .ancestors(id)
+        .filter(|&a| nodes.entered(a) || TYPED_FIELDS.contains(&nodes.kind(a)))
+        .map(|a| nodes.node(a))
+        .collect();
+    stack.reverse();
+    stack
 }
 
-struct Checker<'pr> {
+struct Checker<'a, 'pr> {
     /// The branch nodes enclosing the current node, outermost first.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(def) = node.as_def_node() {
-            self.on_def(&def);
-        }
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    typed_fields! {
-        visit_arguments_node: ArgumentsNode,
-        visit_block_argument_node: BlockArgumentNode,
-        visit_block_node: BlockNode,
-        visit_call_node: CallNode,
-        visit_constant_path_node: ConstantPathNode,
-        visit_else_node: ElseNode,
-        visit_ensure_node: EnsureNode,
-        visit_local_variable_target_node: LocalVariableTargetNode,
-        visit_parameters_node: ParametersNode,
-        visit_rescue_node: RescueNode,
-        visit_splat_node: SplatNode,
-        visit_statements_node: StatementsNode,
-    }
-}
-
-impl<'pr> Checker<'pr> {
-    /// Whether `node` is the top of the stack (entered through `visit`).
-    fn on_top(&self, node: &Node<'pr>) -> bool {
-        self.stack.last().is_some_and(|top| {
-            std::mem::discriminant(top) == std::mem::discriminant(node)
-                && top.location().start() == node.location().start()
-                && top.location().end() == node.location().end()
-        })
-    }
 }
 
 fn is_scope(node: &Node<'_>) -> bool {
@@ -177,7 +160,7 @@ enum Region<'a, 'pr> {
     Parts(Vec<Node<'pr>>),
 }
 
-impl<'pr> Checker<'pr> {
+impl<'a, 'pr> Checker<'a, 'pr> {
     fn on_def(&mut self, def: &DefNode<'pr>) {
         if def.name().as_slice() != b"method_missing" {
             return;

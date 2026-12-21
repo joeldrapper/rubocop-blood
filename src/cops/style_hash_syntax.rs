@@ -19,10 +19,11 @@
 //!   transparent unless they hold several statements (a `begin`), `unless`
 //!   swaps its branches, and so on.
 
+use super::nodes::{Id, Kind as NK, NodeIndex};
 use crate::config::regex;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{AssocNode, Node, NodeList, Visit};
+use ruby_prism::{AssocNode, Node, NodeList};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -190,12 +191,31 @@ impl super::NativeCop for HashSyntax {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
+/// Kinds ruby-prism's visitor can reach through a typed field (without
+/// `visit_branch_node_enter`) that the old walk still kept on its stack.
+const TYPED_PUSHED: &[NK] = &[
+    NK::StatementsNode,
+    NK::ArgumentsNode,
+    NK::ElseNode,
+    NK::BlockNode,
+    NK::BlockArgumentNode,
+    NK::ParametersNode,
+    NK::RescueNode,
+    NK::EnsureNode,
+    NK::SplatNode,
+    NK::CallNode,
+];
+
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check<'a, 'pr>(
+    source: &'a SourceFile,
+    nodes: &'a NodeIndex<'pr>,
+    cfg: &'a Config,
+) -> Vec<Offense> {
     let mut v = Checker {
         source,
         src: &source.raw,
@@ -204,7 +224,45 @@ pub fn check(source: &SourceFile, root: &Node<'_>, cfg: &Config) -> Vec<Offense>
         offenses: vec![],
         seen: HashSet::new(),
     };
-    v.visit(root);
+    let mut chain: Vec<Id> = vec![];
+    for id in nodes.ids_of_any(&[NK::HashNode, NK::KeywordHashNode]) {
+        let node = nodes.node(id);
+        let (elements, braces) = match node.as_hash_node() {
+            Some(h) => (h.elements(), true),
+            None => (
+                node.as_keyword_hash_node()
+                    .expect("a KeywordHashNode")
+                    .elements(),
+                false,
+            ),
+        };
+        if !elements.iter().any(|e| e.as_assoc_node().is_some()) {
+            // `on_hash` returns before looking at the stack.
+            continue;
+        }
+        // The old walk's stack: every node it entered (each ancestor is a
+        // branch node, pushed by `visit_branch_node_enter`), plus the
+        // `TYPED_PUSHED` nodes reached through a typed field, pushed unless
+        // the top of the stack was the same node; then the hash itself if
+        // entered.
+        chain.clear();
+        chain.extend(nodes.ancestors(id));
+        v.stack.clear();
+        for &a in chain.iter().rev() {
+            let n = nodes.node(a);
+            if nodes.entered(a) {
+                v.stack.push(n);
+            } else if TYPED_PUSHED.contains(&nodes.kind(a))
+                && !v.stack.last().is_some_and(|top| same(top, n))
+            {
+                v.stack.push(n);
+            }
+        }
+        if nodes.entered(id) {
+            v.stack.push(node);
+        }
+        v.on_hash(&elements, braces);
+    }
     v.offenses
 }
 
@@ -327,8 +385,9 @@ struct Checker<'pr, 'a> {
     source: &'a SourceFile,
     src: &'a [u8],
     cfg: &'a Config,
-    /// Prism ancestors of the node being visited (and the node itself).
-    stack: Vec<Node<'pr>>,
+    /// Prism ancestors of the node being visited (and the node itself), as
+    /// the old walk's stack held them ([`check`]).
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
     seen: HashSet<(usize, usize)>,
 }
@@ -348,14 +407,6 @@ impl<'pr> Checker<'pr, '_> {
             edits,
             ..Default::default()
         });
-    }
-
-    fn push_if_new(&mut self, node: Node<'pr>) -> bool {
-        if self.stack.last().is_some_and(|top| same(top, &node)) {
-            return false;
-        }
-        self.stack.push(node);
-        true
     }
 
     fn text(&self, b: usize, e: usize) -> &[u8] {
@@ -1455,114 +1506,6 @@ fn insertion_range(begin: usize, end: usize, text: &str) -> Edit {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'pr, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_hash_node(&mut self, node: &ruby_prism::HashNode<'pr>) {
-        self.on_hash(&node.elements(), true);
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &ruby_prism::KeywordHashNode<'pr>) {
-        self.on_hash(&node.elements(), false);
-        ruby_prism::visit_keyword_hash_node(self, node);
-    }
-
-    // Nodes the default visitor reaches without `visit_branch_node_enter`:
-    // keep them on the stack too.
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_statements_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_arguments_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_else_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_block_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_block_argument_node(&mut self, node: &ruby_prism::BlockArgumentNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_block_argument_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_parameters_node(&mut self, node: &ruby_prism::ParametersNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_parameters_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_rescue_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_ensure_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_splat_node(&mut self, node: &ruby_prism::SplatNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_splat_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        let pushed = self.push_if_new(node.as_node());
-        ruby_prism::visit_call_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_hash_pattern_node(&mut self, node: &ruby_prism::HashPatternNode<'pr>) {
-        // `on_pair` ignores `hash_pattern` pairs; nested values may still
-        // hold real hashes (`^(...)`), so keep visiting.
-        ruby_prism::visit_hash_pattern_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,7 +1515,9 @@ mod tests {
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file =
             SourceFile::from_bytes(std::path::PathBuf::from("t.rb"), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), cfg);
+        let root = result.node();
+        let nodes = NodeIndex::build(&root);
+        let mut offs = check(&file, &nodes, cfg);
         crate::offense::sort(&mut offs);
         offs.into_iter()
             .map(|o| {

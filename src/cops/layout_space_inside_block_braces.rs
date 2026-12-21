@@ -28,7 +28,7 @@ use super::util::{begins_its_line, byte_at_char, column, is_space};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
@@ -118,7 +118,15 @@ pub fn check(file: &FileContext<'_>, cfg: &Cfg) -> Vec<Offense> {
         seen: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(&file.parse.node());
+    let nodes = file.nodes();
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::CallNode,
+        super::nodes::Kind::SuperNode,
+        super::nodes::Kind::ForwardingSuperNode,
+        super::nodes::Kind::LambdaNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -430,34 +438,30 @@ fn args_delimiter(params: Option<Node<'_>>) -> Option<(usize, usize)> {
         .map(|l| range(&l))
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        let b = node.location().start() as usize;
-        self.block_node(b, node.block());
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        let b = node.location().start() as usize;
-        self.block_node(b, node.block());
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        let b = node.location().start() as usize;
-        self.block_node(b, node.block().map(|b| b.as_node()));
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.on_block(&Block {
-            begin: node.location().start() as usize,
-            lb: range(&node.opening_loc()),
-            rb: range(&node.closing_loc()),
-            body_nil: node.body().is_none(),
-            args_delimiter: args_delimiter(node.parameters()),
-        });
-        ruby_prism::visit_lambda_node(self, node);
+impl Checker<'_, '_> {
+    fn on_node(&mut self, node: &Node<'_>) {
+        if let Some(node) = node.as_call_node() {
+            let node = &node;
+            let b = node.location().start() as usize;
+            self.block_node(b, node.block());
+        } else if let Some(node) = node.as_super_node() {
+            let node = &node;
+            let b = node.location().start() as usize;
+            self.block_node(b, node.block());
+        } else if let Some(node) = node.as_forwarding_super_node() {
+            let node = &node;
+            let b = node.location().start() as usize;
+            self.block_node(b, node.block().map(|b| b.as_node()));
+        } else if let Some(node) = node.as_lambda_node() {
+            let node = &node;
+            self.on_block(&Block {
+                begin: node.location().start() as usize,
+                lb: range(&node.opening_loc()),
+                rb: range(&node.closing_loc()),
+                body_nil: node.body().is_none(),
+                args_delimiter: args_delimiter(node.parameters()),
+            });
+        }
     }
 }
 

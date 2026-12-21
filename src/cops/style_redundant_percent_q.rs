@@ -9,11 +9,12 @@
 //! here as byte scans. `node.str_type?` (in `acceptable_capital_q?`) is false
 //! for a multi-line static `%Q`, which Parser splits into a `dstr`.
 
+use super::nodes::{Kind, NodeIndex};
 use super::style_string_literals::{double_quotes_required, line_chunks};
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{InterpolatedStringNode, Location, Node, StringNode, Visit};
+use ruby_prism::Location;
 use std::cell::OnceCell;
 
 pub const COP_NAME: &str = "Style/RedundantPercentQ";
@@ -51,17 +52,28 @@ impl super::NativeCop for RedundantPercentQ {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         buffer: OnceCell::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::StringNode, Kind::InterpolatedStringNode]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_string_node() {
+            if let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc()) {
+                v.check(node.location(), opening, closing, Some(node.content_loc()));
+            }
+        } else if let Some(node) = node.as_interpolated_string_node()
+            && let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc())
+        {
+            v.check(node.location(), opening, closing, None);
+        }
+    }
     v.offenses
 }
 
@@ -232,21 +244,6 @@ fn double_quotes_delimiter(s: &[u8]) -> bool {
     s.starts_with(b"%Q") && quote_with_backslash_run(s, true)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        if let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc()) {
-            self.check(node.location(), opening, closing, Some(node.content_loc()));
-        }
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        if let (Some(opening), Some(closing)) = (node.opening_loc(), node.closing_loc()) {
-            self.check(node.location(), opening, closing, None);
-        }
-        ruby_prism::visit_interpolated_string_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +252,7 @@ mod tests {
         let result = ruby_prism::parse(src);
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let source = SourceFile::from_bytes("t.rb".into(), src.to_vec());
-        check(&source, &result.node())
+        check(&source, &NodeIndex::build(&result.node()))
     }
 
     fn run(src: &str) -> Vec<(String, String)> {

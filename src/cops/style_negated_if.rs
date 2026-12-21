@@ -34,7 +34,7 @@
 
 use crate::offense::{Offense, Severity};
 use negative_conditional::{Negation, Style};
-use ruby_prism::{IfNode, InNode, Visit};
+use ruby_prism::IfNode;
 
 pub const COP_NAME: &str = "Style/NegatedIf";
 
@@ -78,7 +78,18 @@ impl super::ConfiguredCop for Config {
             style: self.style,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(super::nodes::Kind::IfNode) {
+            // A guard (an `in` pattern's `IfNode`) is Parser's
+            // `if_guard`/`unless_guard`, not an `if`.
+            if nodes
+                .parent_node(id)
+                .is_some_and(|p| p.as_in_node().is_some())
+            {
+                continue;
+            }
+            v.check(&node.as_if_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -134,28 +145,6 @@ impl Checker<'_, '_> {
                     ..Default::default()
                 });
             }
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        // A guard is Parser's `if_guard`/`unless_guard`, not an `if`.
-        let pattern = node.pattern();
-        if let Some(guard) = pattern.as_if_node() {
-            ruby_prism::visit_if_node(self, &guard);
-        } else if let Some(guard) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &guard);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
         }
     }
 }

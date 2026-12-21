@@ -17,10 +17,11 @@
 //!   block parameters still compare by source text.
 //! * The offense is the condition's range.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseNode, Visit};
+use ruby_prism::CaseNode;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/DuplicateCaseCondition";
@@ -68,7 +69,9 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::CaseNode) {
+            c.check_case(&n.as_case_node().unwrap());
+        }
         c.offenses
     }
 }
@@ -78,8 +81,8 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
+impl Checker<'_> {
+    fn check_case(&mut self, node: &CaseNode<'_>) {
         let mut seen = HashSet::new();
         for w in node.conditions().iter().filter_map(|n| n.as_when_node()) {
             for cond in &w.conditions() {
@@ -97,6 +100,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 ));
             }
         }
-        ruby_prism::visit_case_node(self, node);
     }
 }

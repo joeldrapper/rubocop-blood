@@ -13,10 +13,10 @@
 //!   comments, `;` or newlines. Anything else (`nil`, `()`) is a node.
 //! * `loc.keyword` = `ensure_keyword_loc`.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{EnsureNode, Visit};
 
 pub const COP_NAME: &str = "Lint/EmptyEnsure";
 
@@ -55,36 +55,28 @@ impl super::NativeCop for EmptyEnsure {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
-        w.offenses
-    }
-}
-
-struct Walker {
-    offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_ensure_node(&mut self, node: &EnsureNode<'pr>) {
-        if node.statements().is_none() {
-            let kw = node.ensure_keyword_loc();
-            let (begin, end) = (kw.start() as usize, kw.end() as usize);
-            let edit = Edit {
-                begin,
-                end,
-                replacement: vec![],
-                replacement_json: None,
-            };
-            self.offenses.push(offense(
-                COP_NAME,
-                Severity::Warning,
-                MSG.to_string(),
-                begin,
-                end,
-                Some(vec![edit]),
-            ));
+        let mut offenses = vec![];
+        for (_, node) in file.nodes().of(Kind::EnsureNode) {
+            let node = node.as_ensure_node().unwrap();
+            if node.statements().is_none() {
+                let kw = node.ensure_keyword_loc();
+                let (begin, end) = (kw.start() as usize, kw.end() as usize);
+                let edit = Edit {
+                    begin,
+                    end,
+                    replacement: vec![],
+                    replacement_json: None,
+                };
+                offenses.push(offense(
+                    COP_NAME,
+                    Severity::Warning,
+                    MSG.to_string(),
+                    begin,
+                    end,
+                    Some(vec![edit]),
+                ));
+            }
         }
-        ruby_prism::visit_ensure_node(self, node);
+        offenses
     }
 }

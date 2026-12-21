@@ -27,13 +27,14 @@ use super::mixins::multiline_element_indentation::{
     IndentBase, Literal, ParentPair, Style, check_first, configured_indentation_width,
     each_argument_node, indent_base, parent_pairs,
 };
+use super::nodes::Kind;
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{begins_its_line, column, is_space, line_end_of, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, HashNode, Node, Visit};
+use ruby_prism::{CallNode, HashNode, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Layout/FirstHashElementIndentation";
@@ -129,7 +130,16 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::HashNode]) {
+            let node = nodes.node(id);
+            if let Some(call) = node.as_call_node() {
+                v.on_send(&call);
+            } else if let Some(hash) = node.as_hash_node() {
+                // `on_hash`: a Prism hash always has its braces.
+                v.check(&hash, None);
+            }
+        }
         v.offenses
     }
 }
@@ -463,18 +473,5 @@ fn message_for_right_brace(ty: IndentBase) -> &'static str {
         IndentBase::StartOfLine => {
             "Indent the right brace the same as the start of the line where the left brace is."
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        // `on_hash`: a Prism hash always has its braces.
-        self.check(node, None);
-        ruby_prism::visit_hash_node(self, node);
     }
 }

@@ -34,12 +34,12 @@
 //!   makes upstream raise `NoMethodError` (`nil.children`), reproduced with
 //!   `cop_error`; the `defined?` matcher just fails on `nil`.
 
+use super::nodes::Kind;
 use super::util::{offense, parser_sexp};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    BlockNode, CallNode, DefNode, DefinedNode, InstanceVariableOrWriteNode, Node, StatementsNode,
-    Visit,
+    BlockNode, CallNode, DefinedNode, InstanceVariableOrWriteNode, Node, StatementsNode,
 };
 
 pub const COP_NAME: &str = "Naming/MemoizedInstanceVariableName";
@@ -116,7 +116,33 @@ impl super::ConfiguredCop for Cfg {
             defs: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::InstanceVariableOrWriteNode, Kind::DefinedNode]) {
+            // The old walk's stack held every enclosing `def` and dynamic
+            // definition (the whole call); only its last entry is read.
+            w.defs.clear();
+            w.defs.extend(nodes.ancestors(id).find_map(|a| {
+                let n = nodes.node(a);
+                if let Some(d) = n.as_def_node() {
+                    return Some(Def {
+                        name: d.name().as_slice().to_vec(),
+                        from_str: false,
+                        body: body_node(d.body()),
+                    });
+                }
+                let (name, from_str, block) = w.dynamic_definition(&n.as_call_node()?)?;
+                Some(Def {
+                    name,
+                    from_str,
+                    body: body_node(block.body()),
+                })
+            }));
+            let node = nodes.node(id);
+            match node.as_instance_variable_or_write_node() {
+                Some(n) => w.on_or_asgn(&n),
+                None => w.on_defined(&node.as_defined_node().unwrap()),
+            }
+        }
         w.offenses
     }
 }
@@ -611,41 +637,4 @@ fn defined_memoized(body: Option<&PNode<'_>>, name: &[u8]) -> Option<(Range, Ran
     }
     let r = |l: ruby_prism::Location<'_>| (l.start() as usize, l.end() as usize);
     Some((r(div.location()), r(riv.location()), r(assign.name_loc())))
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.defs.push(Def {
-            name: node.name().as_slice().to_vec(),
-            from_str: false,
-            body: body_node(node.body()),
-        });
-        ruby_prism::visit_def_node(self, node);
-        self.defs.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        match self.dynamic_definition(node) {
-            Some((name, from_str, block)) => {
-                self.defs.push(Def {
-                    name,
-                    from_str,
-                    body: body_node(block.body()),
-                });
-                ruby_prism::visit_call_node(self, node);
-                self.defs.pop();
-            }
-            None => ruby_prism::visit_call_node(self, node),
-        }
-    }
-
-    fn visit_instance_variable_or_write_node(&mut self, node: &InstanceVariableOrWriteNode<'pr>) {
-        self.on_or_asgn(node);
-        ruby_prism::visit_instance_variable_or_write_node(self, node);
-    }
-
-    fn visit_defined_node(&mut self, node: &DefinedNode<'pr>) {
-        self.on_defined(node);
-        ruby_prism::visit_defined_node(self, node);
-    }
 }

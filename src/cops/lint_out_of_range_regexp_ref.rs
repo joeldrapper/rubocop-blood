@@ -111,6 +111,15 @@ impl super::NativeCop for OutOfRangeRegexpRef {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Only an `nth_ref` is ever flagged, and the walk has no other
+        // output: without one there is nothing to walk for.
+        if file
+            .nodes()
+            .ids_of(super::nodes::Kind::NumberedReferenceReadNode)
+            .is_empty()
+        {
+            return vec![];
+        }
         let mut w = Walker {
             source: file.source,
             static_begin: self.static_begin,

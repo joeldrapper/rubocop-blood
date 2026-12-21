@@ -23,7 +23,7 @@
 //!   (Prism's translation).
 
 use crate::offense::Offense;
-use ruby_prism::{DefNode, Visit};
+use ruby_prism::DefNode;
 
 pub const COP_NAME: &str = "Style/TrailingBodyOnMethodDefinition";
 
@@ -71,7 +71,9 @@ impl super::ConfiguredCop for Config {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            v.on_def(&node.as_def_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -80,13 +82,6 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Config,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
 }
 
 impl Checker<'_, '_> {

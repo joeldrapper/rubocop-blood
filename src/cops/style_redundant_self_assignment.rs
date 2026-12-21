@@ -27,7 +27,7 @@
 //!   setter's start to its argument.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/RedundantSelfAssignment";
 pub const COP: super::Cop = super::Cop {
@@ -75,13 +75,7 @@ impl super::ConfiguredCop for Configured {
         use std::os::unix::ffi::OsStrExt;
         let path = file.path.as_os_str().as_bytes();
         let mut errors = vec![];
-        let mut offenses = check(
-            file.source,
-            &file.parse.node(),
-            self.engine,
-            path,
-            &mut errors,
-        );
+        let mut offenses = check(file.source, file.nodes(), self.engine, path, &mut errors);
         let idx = file.source.line_index();
         for at in errors {
             let (line, column) = idx.line_col(at);
@@ -141,7 +135,7 @@ fn method_returning_self(name: &[u8]) -> bool {
 /// start of each setter whose callback raises upstream (`add_offense(nil)`).
 pub fn check(
     source: &crate::source::SourceFile,
-    root: &Node<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     engine: parser_eq::Engine,
     path: &[u8],
     errors: &mut Vec<usize>,
@@ -159,7 +153,32 @@ pub fn check(
             forwarding: 0,
         },
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        super::nodes::Kind::LocalVariableWriteNode,
+        super::nodes::Kind::InstanceVariableWriteNode,
+        super::nodes::Kind::ClassVariableWriteNode,
+        super::nodes::Kind::GlobalVariableWriteNode,
+        super::nodes::Kind::CallNode,
+    ]) {
+        let n = nodes.node(id);
+        // Only setters (`on_send`) compare receivers.
+        if n.as_call_node()
+            .is_some_and(|c| c.name().as_slice().ends_with(b"="))
+        {
+            v.eq.forwarding = forwarding_at(nodes, id);
+        }
+        if let Some(n) = n.as_local_variable_write_node() {
+            v.visit_local_variable_write_node(&n);
+        } else if let Some(n) = n.as_instance_variable_write_node() {
+            v.visit_instance_variable_write_node(&n);
+        } else if let Some(n) = n.as_class_variable_write_node() {
+            v.visit_class_variable_write_node(&n);
+        } else if let Some(n) = n.as_global_variable_write_node() {
+            v.visit_global_variable_write_node(&n);
+        } else if let Some(n) = n.as_call_node() {
+            v.visit_call_node(&n);
+        }
+    }
     v.offenses
 }
 
@@ -329,8 +348,8 @@ fn gvar_name(n: &Node<'_>) -> Option<Vec<u8>> {
         .map(|r| r.name().as_slice().to_vec())
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+impl Checker<'_> {
+    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'_>) {
         self.on_asgn(
             node.name().as_slice(),
             &node.location(),
@@ -338,12 +357,11 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             &node.value(),
             lvar_name,
         );
-        ruby_prism::visit_local_variable_write_node(self, node);
     }
 
     fn visit_instance_variable_write_node(
         &mut self,
-        node: &ruby_prism::InstanceVariableWriteNode<'pr>,
+        node: &ruby_prism::InstanceVariableWriteNode<'_>,
     ) {
         self.on_asgn(
             node.name().as_slice(),
@@ -352,10 +370,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             &node.value(),
             ivar_name,
         );
-        ruby_prism::visit_instance_variable_write_node(self, node);
     }
 
-    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'pr>) {
+    fn visit_class_variable_write_node(&mut self, node: &ruby_prism::ClassVariableWriteNode<'_>) {
         self.on_asgn(
             node.name().as_slice(),
             &node.location(),
@@ -363,13 +380,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             &node.value(),
             cvar_name,
         );
-        ruby_prism::visit_class_variable_write_node(self, node);
     }
 
-    fn visit_global_variable_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableWriteNode<'pr>,
-    ) {
+    fn visit_global_variable_write_node(&mut self, node: &ruby_prism::GlobalVariableWriteNode<'_>) {
         self.on_asgn(
             node.name().as_slice(),
             &node.location(),
@@ -377,56 +390,47 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             &node.value(),
             gvar_name,
         );
-        ruby_prism::visit_global_variable_write_node(self, node);
     }
 
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+    fn visit_call_node(&mut self, node: &CallNode<'_>) {
         self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
+}
 
-    // `forwarding`: a method's anonymous parameters, none in class bodies.
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
+/// `forwarding` at node `id`: the anonymous parameters of the innermost
+/// method whose body holds it, none in class, module and singleton class
+/// bodies (and anywhere in a module, constant path included). A method's
+/// receiver and parameters, a class's constant path and superclass and a
+/// singleton class's expression take the enclosing scope's.
+fn forwarding_at(nodes: &super::nodes::NodeIndex<'_>, id: super::nodes::Id) -> u8 {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let c = nodes.node(child).location();
+        let is_body = |body: Option<Node<'_>>| {
+            body.is_some_and(|b| {
+                let l = b.location();
+                (l.start(), l.end()) == (c.start(), c.end())
+            })
+        };
+        let n = nodes.node(a);
+        if let Some(d) = n.as_def_node() {
+            if is_body(d.body()) {
+                return parser_eq::def_forwarding(d.parameters());
+            }
+        } else if let Some(k) = n.as_class_node() {
+            if is_body(k.body()) {
+                return 0;
+            }
+        } else if n.as_module_node().is_some() {
+            return 0;
+        } else if let Some(k) = n.as_singleton_class_node()
+            && is_body(k.body())
+        {
+            return 0;
         }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
+        child = a;
     }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }
 
 /// Parser's structural node equality (`AST::Node#==`: same type, `==`
@@ -2900,7 +2904,8 @@ mod tests {
         let file = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let engine = parser_eq::Engine::Translation { it_blocks: false };
         let mut errors = vec![];
-        let mut offs = check(&file, &result.node(), engine, b"/x/t.rb", &mut errors);
+        let nodes = crate::cops::nodes::NodeIndex::build(&result.node());
+        let mut offs = check(&file, &nodes, engine, b"/x/t.rb", &mut errors);
         crate::offense::sort(&mut offs);
         (offs, errors)
     }

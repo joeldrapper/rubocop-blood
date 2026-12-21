@@ -97,6 +97,11 @@ impl super::ConfiguredCop for Cfg {
             decided: HashMap::new(),
             offenses: vec![],
         };
+        // Only a candidate `require` can be flagged; the walk (with its
+        // stack and statement contexts) runs only when the file has one.
+        if !file.nodes().calls().any(|(_, c)| w.candidate(&c)) {
+            return vec![];
+        }
         w.visit(&file.parse.node());
         w.offenses
     }

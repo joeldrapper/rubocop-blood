@@ -19,11 +19,12 @@
 //! No tokens: `RangeHelp#range_with_surrounding_space` reads the buffer's
 //! source only.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
     ArgumentsNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    IndexTargetNode, Location, MatchWriteNode, Node, Visit,
+    IndexTargetNode, Location, Node,
 };
 use std::collections::HashSet;
 
@@ -67,9 +68,36 @@ impl super::ConfiguredCop for Settings {
             src: file.source,
             offenses: vec![],
             seen: HashSet::new(),
-            match_write_call: None,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                // Parser's `match_with_lvasgn`, not a send.
+                Kind::CallNode => v.on_call(
+                    &node.as_call_node().unwrap(),
+                    nodes
+                        .parent_node(id)
+                        .is_some_and(|p| p.as_match_write_node().is_some()),
+                ),
+                Kind::IndexOperatorWriteNode => {
+                    v.on_index_operator_write(&node.as_index_operator_write_node().unwrap())
+                }
+                Kind::IndexOrWriteNode => {
+                    v.on_index_or_write(&node.as_index_or_write_node().unwrap())
+                }
+                Kind::IndexAndWriteNode => {
+                    v.on_index_and_write(&node.as_index_and_write_node().unwrap())
+                }
+                _ => v.on_index_target(&node.as_index_target_node().unwrap()),
+            }
+        }
         v.offenses
     }
 }
@@ -93,9 +121,6 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
     /// `Cop::Base#add_offense` drops a second offense at a reported range.
     seen: HashSet<(usize, usize)>,
-    /// The `CallNode` of the `MatchWriteNode` being visited (by range):
-    /// Parser has no send there.
-    match_write_call: Option<(usize, usize)>,
 }
 
 fn range(loc: &Location<'_>) -> (usize, usize) {
@@ -209,10 +234,10 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn on_call(&mut self, node: &CallNode<'_>, in_match_write: bool) {
         let loc = range(&node.location());
-        if self.match_write_call != Some(loc) {
+        if !in_match_write {
             let block = node.block();
             let block_arg = block
                 .as_ref()
@@ -251,18 +276,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 },
             });
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        let saved = self
-            .match_write_call
-            .replace(range(&node.call().location()));
-        ruby_prism::visit_match_write_node(self, node);
-        self.match_write_call = saved;
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
+    fn on_index_operator_write(&mut self, node: &IndexOperatorWriteNode<'_>) {
         self.check_index(
             node.receiver(),
             node.opening_loc(),
@@ -270,10 +286,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.location()),
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
+    fn on_index_or_write(&mut self, node: &IndexOrWriteNode<'_>) {
         self.check_index(
             node.receiver(),
             node.opening_loc(),
@@ -281,10 +296,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.location()),
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
+    fn on_index_and_write(&mut self, node: &IndexAndWriteNode<'_>) {
         self.check_index(
             node.receiver(),
             node.opening_loc(),
@@ -292,10 +306,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.location()),
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
+    fn on_index_target(&mut self, node: &IndexTargetNode<'_>) {
         self.check_index(
             Some(node.receiver()),
             node.opening_loc(),
@@ -303,6 +316,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.location()),
         );
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

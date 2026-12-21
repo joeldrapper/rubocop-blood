@@ -53,6 +53,7 @@
 //! followed by whitespace and another command argument start (`[`, `::`, a
 //! `%`/`/` literal, a heredoc) is a command call too: it declares nothing.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
@@ -200,8 +201,22 @@ impl Collector<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Collector<'_> {
+    /// The visit below, over the file's node index.
+    fn collect(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::SuperNode, Kind::YieldNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                self.on_call(&node);
+            } else if let Some(node) = node.as_super_node() {
+                self.on_super(&node);
+            } else if let Some(node) = node.as_yield_node() {
+                self.on_yield(&node);
+            }
+        }
+    }
+
+    fn on_call(&mut self, node: &CallNode<'_>) {
         // A receiver without a dot is an operator call (`a + -1`), after
         // which the lexer is in `expr_beg`.
         if node.opening_loc().is_none()
@@ -212,10 +227,9 @@ impl<'pr> Visit<'pr> for Collector<'_> {
             let send = !node.is_safe_navigation();
             self.add(m.end() as usize, end, send, node.arguments(), node.block());
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
+    fn on_super(&mut self, node: &SuperNode<'_>) {
         if node.lparen_loc().is_none() {
             let mut end = node.keyword_loc().end() as usize;
             if let Some(a) = node.arguments() {
@@ -236,10 +250,9 @@ impl<'pr> Visit<'pr> for Collector<'_> {
                 block,
             );
         }
-        ruby_prism::visit_super_node(self, node);
     }
 
-    fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
+    fn on_yield(&mut self, node: &YieldNode<'_>) {
         if node.lparen_loc().is_none() {
             let end = node.location().end() as usize;
             self.add(
@@ -250,6 +263,24 @@ impl<'pr> Visit<'pr> for Collector<'_> {
                 None,
             );
         }
+    }
+}
+
+/// For a reparsed tree (`_N` command calls under `parser_whitequark`),
+/// which has no node index.
+impl<'pr> Visit<'pr> for Collector<'_> {
+    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+        self.on_call(node);
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
+        self.on_super(node);
+        ruby_prism::visit_super_node(self, node);
+    }
+
+    fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
+        self.on_yield(node);
         ruby_prism::visit_yield_node(self, node);
     }
 }
@@ -628,7 +659,7 @@ impl super::ConfiguredCop for Cfg {
             commands = scan.commands(self.numparams);
         }
         if commands.is_empty() {
-            c.visit(&file.parse.node());
+            c.collect(file.nodes());
         } else {
             // A two-byte name that is no local or parameter anywhere in the
             // file (so it still reads as a method call), in ASCII (so valid
@@ -667,7 +698,7 @@ impl super::ConfiguredCop for Cfg {
             if let Some(reparse) = reparse.as_ref().filter(|r| r.errors().next().is_none()) {
                 c.visit(&reparse.node());
             } else {
-                c.visit(&file.parse.node());
+                c.collect(file.nodes());
             }
         }
         // The diagnostics, as (operator begin, prefix).

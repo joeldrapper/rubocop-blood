@@ -35,7 +35,7 @@
 
 use super::util::parser_args;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ZeroLengthPredicate";
 
@@ -87,7 +87,9 @@ impl super::ConfiguredCop for Configured {
             fold_signed: self.fold_signed,
             offenses: vec![],
         };
-        finder.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            finder.check(&node);
+        }
         for o in &mut finder.offenses {
             o.correction_safe = self.safe;
         }
@@ -99,13 +101,6 @@ struct Finder<'a, 'f> {
     file: &'a super::FileContext<'f>,
     fold_signed: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// A Parser `send`/`csend` node: a call without a literal block (with one,

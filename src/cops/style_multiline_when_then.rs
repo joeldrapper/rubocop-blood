@@ -63,7 +63,9 @@ impl super::ConfiguredCop for Configured {
             source: file.source,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::WhenNode) {
+            v.check(&node.as_when_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -148,11 +150,4 @@ fn ends_with_endless_range(node: &Node<'_>) -> bool {
     };
     f.visit(node);
     f.found
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_when_node(self, node);
-    }
 }

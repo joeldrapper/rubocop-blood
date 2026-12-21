@@ -26,6 +26,7 @@
 //!   offenses of a file, in traversal order; it changes only when the
 //!   corrector block runs (the offense's lines are enabled).
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::{Corrector, CorrectorError};
 use crate::offense::{Offense, Severity};
@@ -95,7 +96,24 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             reindented: HashMap::new(),
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::ForNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                c.visit_call_node(&n);
+            } else if let Some(n) = node.as_while_node() {
+                c.visit_while_node(&n);
+            } else if let Some(n) = node.as_until_node() {
+                c.visit_until_node(&n);
+            } else if let Some(n) = node.as_for_node() {
+                c.visit_for_node(&n);
+            }
+        }
         c.offenses
     }
 }
@@ -647,7 +665,7 @@ impl<'pr> Visit<'pr> for StringRanges {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
+impl<'pr> Checker<'_, '_> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if let Some(block) = node
             .block()
@@ -657,25 +675,21 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             let body = block.body().and_then(|b| b.as_statements_node());
             self.check(body, node.location().start() as usize);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
         if !node.is_begin_modifier() {
             self.check(node.statements(), node.location().start() as usize);
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
     fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
         if !node.is_begin_modifier() {
             self.check(node.statements(), node.location().start() as usize);
         }
-        ruby_prism::visit_until_node(self, node);
     }
 
     fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
         self.check(node.statements(), node.location().start() as usize);
-        ruby_prism::visit_for_node(self, node);
     }
 }

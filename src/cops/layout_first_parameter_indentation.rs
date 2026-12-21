@@ -17,12 +17,13 @@
 //! `AlignmentCorrector.correct` on the parameter node, made on a corrector
 //! call by call.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
-use super::util::{column, is_space, line0, line_start_of};
+use super::util::{column, is_space, line_start_of, line0};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, ParseResult, Visit};
+use ruby_prism::{DefNode, Node, ParseResult};
 
 pub const COP_NAME: &str = "Layout/FirstParameterIndentation";
 
@@ -122,11 +123,16 @@ impl super::NativeCop for FirstParameterIndentation {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check_file(self, file.source, file.parse)
+        check_file(self, file.source, file.parse, file.nodes())
     }
 }
 
-fn check_file(cfg: &Settings, source: &SourceFile, parse: &ParseResult<'_>) -> Vec<Offense> {
+fn check_file(
+    cfg: &Settings,
+    source: &SourceFile,
+    parse: &ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         source,
@@ -134,7 +140,9 @@ fn check_file(cfg: &Settings, source: &SourceFile, parse: &ParseResult<'_>) -> V
         strings: None,
         offenses: vec![],
     };
-    v.visit(&parse.node());
+    for (_, node) in nodes.of(Kind::DefNode) {
+        v.on_def(&node.as_def_node().unwrap());
+    }
     v.offenses
 }
 
@@ -243,13 +251,6 @@ impl Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,7 +270,7 @@ mod tests {
                 width: 2,
             },
         };
-        check_file(&cfg, &file, &parse)
+        check_file(&cfg, &file, &parse, &NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| {
                 assert_eq!(o.correctable, !o.edits.is_empty());
@@ -283,8 +284,7 @@ mod tests {
             .collect()
     }
 
-    const CONSISTENT: &str =
-        "Use 2 spaces for indentation in method args, relative to the start of the line where the left parenthesis is.";
+    const CONSISTENT: &str = "Use 2 spaces for indentation in method args, relative to the start of the line where the left parenthesis is.";
 
     #[test]
     fn consistent_style() {

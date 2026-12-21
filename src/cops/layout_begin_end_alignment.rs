@@ -13,11 +13,12 @@
 //! [`crate::corrector::Corrector`] because the non-blank case is an
 //! `insert_after` on the whole whitespace range.
 
+use super::nodes::Kind;
 use super::util::alignment_corrector;
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
 use crate::source::LineIndex;
-use ruby_prism::{BeginNode, Node, Visit};
+use ruby_prism::BeginNode;
 
 pub const COP_NAME: &str = "Layout/BeginEndAlignment";
 
@@ -96,7 +97,13 @@ impl super::ConfiguredCop for Settings {
             cfg: self,
             offenses: Vec::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk saw `BeginNode`s in `visit_branch_node_enter`.
+        for (id, node) in nodes.of(Kind::BeginNode) {
+            if nodes.entered(id) {
+                w.on_kwbegin(&node.as_begin_node().unwrap());
+            }
+        }
         w.offenses
     }
 }
@@ -210,13 +217,5 @@ impl<'a> Walker<'a> {
             corrector,
             ..Offense::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(b) = node.as_begin_node() {
-            self.on_kwbegin(&b);
-        }
     }
 }

@@ -24,13 +24,11 @@
 //! scalar, a hash, an array holding a non-string) makes upstream raise on the
 //! first non-built-in global, and goes to the bridge.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    GlobalVariableAndWriteNode, GlobalVariableOperatorWriteNode, GlobalVariableOrWriteNode,
-    GlobalVariableReadNode, GlobalVariableTargetNode, GlobalVariableWriteNode, Location, Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/GlobalVars";
 const MSG: &str = "Do not introduce global variables.";
@@ -152,7 +150,17 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::GlobalVariableReadNode,
+            Kind::GlobalVariableTargetNode,
+            Kind::GlobalVariableWriteNode,
+            Kind::GlobalVariableOperatorWriteNode,
+            Kind::GlobalVariableOrWriteNode,
+            Kind::GlobalVariableAndWriteNode,
+        ]) {
+            v.check_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -180,35 +188,20 @@ impl Visitor<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_global_variable_read_node(&mut self, node: &GlobalVariableReadNode<'pr>) {
-        self.check(node.name().as_slice(), node.location());
-    }
-
-    fn visit_global_variable_target_node(&mut self, node: &GlobalVariableTargetNode<'pr>) {
-        self.check(node.name().as_slice(), node.location());
-    }
-
-    fn visit_global_variable_write_node(&mut self, node: &GlobalVariableWriteNode<'pr>) {
-        self.check(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_write_node(self, node);
-    }
-
-    fn visit_global_variable_operator_write_node(
-        &mut self,
-        node: &GlobalVariableOperatorWriteNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_operator_write_node(self, node);
-    }
-
-    fn visit_global_variable_or_write_node(&mut self, node: &GlobalVariableOrWriteNode<'pr>) {
-        self.check(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_or_write_node(self, node);
-    }
-
-    fn visit_global_variable_and_write_node(&mut self, node: &GlobalVariableAndWriteNode<'pr>) {
-        self.check(node.name().as_slice(), node.name_loc());
-        ruby_prism::visit_global_variable_and_write_node(self, node);
+impl Visitor<'_> {
+    fn check_node(&mut self, node: &Node<'_>) {
+        if let Some(n) = node.as_global_variable_read_node() {
+            self.check(n.name().as_slice(), n.location());
+        } else if let Some(n) = node.as_global_variable_target_node() {
+            self.check(n.name().as_slice(), n.location());
+        } else if let Some(n) = node.as_global_variable_write_node() {
+            self.check(n.name().as_slice(), n.name_loc());
+        } else if let Some(n) = node.as_global_variable_operator_write_node() {
+            self.check(n.name().as_slice(), n.name_loc());
+        } else if let Some(n) = node.as_global_variable_or_write_node() {
+            self.check(n.name().as_slice(), n.name_loc());
+        } else if let Some(n) = node.as_global_variable_and_write_node() {
+            self.check(n.name().as_slice(), n.name_loc());
+        }
     }
 }

@@ -19,13 +19,11 @@
 //!   `object_id` is an `lvar` (Prism's LocalVariableReadNode). A
 //!   parenthesized argument is a `begin` and does not match.
 
+use super::nodes::Kind;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    ArgumentsNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    IndexTargetNode, Location, Node, Visit,
-};
+use ruby_prism::{ArgumentsNode, CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/HashCompareByIdentity";
 
@@ -60,7 +58,27 @@ impl super::NativeCop for HashCompareByIdentity {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.on_send(&n);
+            } else if let Some(n) = node.as_index_operator_write_node() {
+                w.on_index(n.location(), n.closing_loc(), n.arguments());
+            } else if let Some(n) = node.as_index_or_write_node() {
+                w.on_index(n.location(), n.closing_loc(), n.arguments());
+            } else if let Some(n) = node.as_index_and_write_node() {
+                w.on_index(n.location(), n.closing_loc(), n.arguments());
+            } else if let Some(n) = node.as_index_target_node() {
+                w.on_index(n.location(), n.closing_loc(), n.arguments());
+            }
+        }
         w.offenses
     }
 }
@@ -114,32 +132,5 @@ impl Walker {
         if first_arg_is_object_id(args) {
             self.add(loc.start() as usize, closing.end() as usize);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        self.on_index(node.location(), node.closing_loc(), node.arguments());
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        self.on_index(node.location(), node.closing_loc(), node.arguments());
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        self.on_index(node.location(), node.closing_loc(), node.arguments());
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        self.on_index(node.location(), node.closing_loc(), node.arguments());
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

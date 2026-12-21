@@ -28,10 +28,11 @@
 //!   `RESTRICT_ON_SEND`.
 //! * The message is `Range#source`: CRLF reads as LF (`SourceFile::text`).
 
+use super::nodes::Kind;
 use super::util::{has_parser_args, literal_block, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/Strip";
 
@@ -69,7 +70,36 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                w.on_send(&node);
+            } else if let Some(node) = node.as_call_operator_write_node() {
+                w.on_op_asgn(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.message_loc().map(|m| m.end() as usize),
+                );
+            } else if let Some(node) = node.as_call_or_write_node() {
+                w.on_op_asgn(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.message_loc().map(|m| m.end() as usize),
+                );
+            } else if let Some(node) = node.as_call_and_write_node() {
+                w.on_op_asgn(
+                    node.read_name().as_slice(),
+                    node.receiver(),
+                    node.message_loc().map(|m| m.end() as usize),
+                );
+            }
+        }
         w.offenses
     }
 }
@@ -147,39 +177,5 @@ impl Walker<'_, '_> {
         if let Some(end) = message_end {
             self.check(name, receiver, end);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.on_op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.on_op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.on_op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }

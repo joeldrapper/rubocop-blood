@@ -23,10 +23,11 @@
 //!   Blocks of `super`/`zsuper` (`method_name` `super`) never exempt, so they
 //!   need no tracking.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, LambdaNode, ReturnNode, Visit};
+use ruby_prism::{CallNode, DefNode};
 
 pub const COP_NAME: &str = "Lint/ReturnInVoidContext";
 
@@ -61,68 +62,36 @@ impl super::NativeCop for ReturnInVoidContext {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            file,
-            defs: vec![],
-            scope_blocks: 0,
-            offenses: vec![],
-        };
-        w.visit(&file.parse.node());
-        w.offenses
-    }
-}
-
-struct Walker<'f, 'a> {
-    file: &'f super::FileContext<'a>,
-    /// The enclosing defs, innermost last: the method name when the def is
-    /// a void context, `None` otherwise.
-    defs: Vec<Option<crate::source::Quote>>,
-    /// How many enclosing blocks are scope-changing.
-    scope_blocks: usize,
-    offenses: Vec<Offense>,
-}
-
-fn void_context(def: &DefNode<'_>) -> bool {
-    let name = def.name();
-    let name = name.as_slice();
-    (def.receiver().is_none() && name == b"initialize")
-        || (!COMPARISON_OPERATORS.contains(&name) && name.ends_with(b"="))
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        // The name as Parser's buffer has it (transcoded), not raw bytes.
-        let entry = void_context(node).then(|| {
-            let loc = node.name_loc();
-            let (b, e) = (loc.start() as usize, loc.end() as usize);
-            self.file.source.quote(b, e)
-        });
-        self.defs.push(entry);
-        ruby_prism::visit_def_node(self, node);
-        self.defs.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let scope_changing = node.block().is_some_and(|b| b.as_block_node().is_some())
-            && SCOPE_CHANGING_METHODS.contains(&node.name().as_slice());
-        self.scope_blocks += usize::from(scope_changing);
-        ruby_prism::visit_call_node(self, node);
-        self.scope_blocks -= usize::from(scope_changing);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.scope_blocks += 1;
-        ruby_prism::visit_lambda_node(self, node);
-        self.scope_blocks -= 1;
-    }
-
-    fn visit_return_node(&mut self, node: &ReturnNode<'pr>) {
-        if node.arguments().is_some()
-            && self.scope_blocks == 0
-            && let Some(Some(name)) = self.defs.last()
-        {
+        let nodes = file.nodes();
+        let mut offenses = vec![];
+        'returns: for (id, n) in nodes.of(Kind::ReturnNode) {
+            let node = n.as_return_node().unwrap();
+            if node.arguments().is_none() {
+                continue;
+            }
+            // The innermost enclosing def, unless a scope-changing block
+            // (anywhere above, defs included) encloses the return.
+            let mut def = None;
+            for a in nodes.ancestors(id) {
+                let an = nodes.node(a);
+                if an.as_lambda_node().is_some()
+                    || an.as_call_node().is_some_and(|c| scope_changing(&c))
+                {
+                    continue 'returns;
+                }
+                if def.is_none() {
+                    def = an.as_def_node();
+                }
+            }
+            let Some(def) = def else { continue };
+            if !void_context(&def) {
+                continue;
+            }
+            // The name as Parser's buffer has it (transcoded), not raw bytes.
+            let loc = def.name_loc();
+            let name = file.source.quote(loc.start() as usize, loc.end() as usize);
             let kw = node.keyword_loc();
-            self.offenses.push(
+            offenses.push(
                 offense(
                     COP_NAME,
                     Severity::Warning,
@@ -134,6 +103,18 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 .with_message_state(name.state(crate::rstring::State::FORMATTED_BINARY)),
             );
         }
-        ruby_prism::visit_return_node(self, node);
+        offenses
     }
+}
+
+fn scope_changing(node: &CallNode<'_>) -> bool {
+    node.block().is_some_and(|b| b.as_block_node().is_some())
+        && SCOPE_CHANGING_METHODS.contains(&node.name().as_slice())
+}
+
+fn void_context(def: &DefNode<'_>) -> bool {
+    let name = def.name();
+    let name = name.as_slice();
+    (def.receiver().is_none() && name == b"initialize")
+        || (!COMPARISON_OPERATORS.contains(&name) && name.ends_with(b"="))
 }

@@ -37,10 +37,11 @@
 //!   (`util::signed_numeric_operand`): that operand is the `to_s` call, and
 //!   it and its receiver start at the sign.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, EmbeddedStatementsNode, Visit};
+use ruby_prism::{CallNode, EmbeddedStatementsNode};
 
 pub const COP_NAME: &str = "Lint/RedundantStringCoercion";
 
@@ -87,7 +88,15 @@ impl super::ConfiguredCop for Cfg {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::EmbeddedStatementsNode, Kind::CallNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_embedded_statements_node() {
+                w.on_interpolation(&n);
+            } else if let Some(n) = node.as_call_node() {
+                w.on_send(&n);
+            }
+        }
         w.offenses
     }
 }
@@ -198,17 +207,5 @@ impl Walker<'_> {
                 self.register_offense(&child, sign, &context);
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
-        self.on_interpolation(node);
-        ruby_prism::visit_embedded_statements_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

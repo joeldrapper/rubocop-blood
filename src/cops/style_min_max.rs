@@ -28,6 +28,7 @@
 //!   the source with their signs moved onto their literals
 //!   ([`resolve_folded`]).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::ParserEq;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -81,18 +82,23 @@ impl super::ConfiguredCop for Cfg {
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
             numblock: true,
         };
-        check(file.source, &file.parse.node(), &eq)
+        check(file.source, &file.parse.node(), file.nodes(), &eq)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, eq: &ParserEq<'_>) -> Vec<Offense> {
+pub fn check(
+    source: &SourceFile,
+    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
+    eq: &ParserEq<'_>,
+) -> Vec<Offense> {
     let mut v = Checker {
         eq,
         found: vec![],
         folded: vec![],
     };
-    v.visit(root);
+    v.walk(nodes);
     let Checker {
         mut found, folded, ..
     } = v;
@@ -140,15 +146,29 @@ struct Checker<'a> {
     folded: Vec<Folded>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
+impl Checker<'_> {
+    /// The old walk's `visit_array_node`, `visit_rescue_node` and
+    /// `visit_return_node`, in preorder.
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::ArrayNode, Kind::RescueNode, Kind::ReturnNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_array_node() {
+                self.on_array(&n);
+            } else if let Some(n) = node.as_rescue_node() {
+                self.on_rescue(&n);
+            } else if let Some(n) = node.as_return_node() {
+                self.on_return(&n);
+            }
+        }
+    }
+
+    fn on_array<'pr>(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
         let loc = node.location();
         let children: Vec<Node<'pr>> = node.elements().iter().collect();
         self.candidate(&children, loc.start() as usize, loc.end() as usize);
-        ruby_prism::visit_array_node(self, node);
     }
 
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+    fn on_rescue<'pr>(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         // Parser's `resbody` holds the exceptions as a bracketless `array`.
         let children: Vec<Node<'pr>> = node.exceptions().iter().collect();
         if let (Some(first), Some(last)) = (children.first(), children.last()) {
@@ -158,10 +178,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             );
             self.candidate(&children, b, e);
         }
-        ruby_prism::visit_rescue_node(self, node);
     }
 
-    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+    fn on_return<'pr>(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
         let children: Vec<Node<'pr>> = node
             .arguments()
             .map(|a| a.arguments().iter().collect())
@@ -174,7 +193,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             );
             self.candidate(&children, b, e);
         }
-        ruby_prism::visit_return_node(self, node);
     }
 }
 
@@ -546,7 +564,8 @@ mod tests {
             transcoded: false,
             numblock: true,
         };
-        let mut offs = check(&file, &result.node(), &eq);
+        let root = result.node();
+        let mut offs = check(&file, &root, &NodeIndex::build(&root), &eq);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {
@@ -668,7 +687,7 @@ mod tests {
             found: vec![],
             folded: vec![],
         };
-        v.visit(&result.node());
+        v.walk(&NodeIndex::build(&result.node()));
         assert_eq!(v.folded.len(), 1);
         assert_eq!(v.found.len(), 1);
     }

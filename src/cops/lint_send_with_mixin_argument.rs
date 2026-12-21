@@ -40,10 +40,11 @@
 //!   - every other parent (`when`, `in`, `while`, `for`, `rescue`, `ensure`,
 //!     `case`'s and `begin`'s `else`, arguments, ...) is not.
 
+use super::nodes::Kind;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/SendWithMixinArgument";
@@ -93,7 +94,25 @@ impl super::ConfiguredCop for Cfg {
             // A single top-level statement has no parent; several are a `begin`.
             w.single(&program.statements());
         }
-        w.visit(&root);
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::StatementsNode,
+            Kind::ParenthesesNode,
+            Kind::EmbeddedStatementsNode,
+            Kind::PinnedExpressionNode,
+            Kind::BeginNode,
+            Kind::ClassNode,
+            Kind::ModuleNode,
+            Kind::SingletonClassNode,
+            Kind::DefNode,
+            Kind::BlockNode,
+            Kind::LambdaNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+        ]) {
+            w.enter(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -234,44 +253,68 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
+impl Walker<'_> {
+    /// What the old walk's `visit_*` did on reaching `node`, before
+    /// recursing (a node's marks are made before its descendants are
+    /// checked, as the walk reached them in preorder).
+    fn enter(&mut self, node: &Node<'_>) {
+        match node {
+            Node::CallNode { .. } => self.on_send(&node.as_call_node().unwrap()),
+            Node::StatementsNode { .. } => {
+                self.statements_node(&node.as_statements_node().unwrap())
+            }
+            Node::ParenthesesNode { .. } => {
+                self.parentheses_node(&node.as_parentheses_node().unwrap())
+            }
+            Node::EmbeddedStatementsNode { .. } => {
+                self.embedded_statements_node(&node.as_embedded_statements_node().unwrap())
+            }
+            Node::PinnedExpressionNode { .. } => {
+                self.pinned_expression_node(&node.as_pinned_expression_node().unwrap())
+            }
+            Node::BeginNode { .. } => self.begin_node(&node.as_begin_node().unwrap()),
+            Node::ClassNode { .. } => self.single_body(node.as_class_node().unwrap().body()),
+            Node::ModuleNode { .. } => self.single_body(node.as_module_node().unwrap().body()),
+            Node::SingletonClassNode { .. } => {
+                self.single_body(node.as_singleton_class_node().unwrap().body())
+            }
+            Node::DefNode { .. } => self.def_node(&node.as_def_node().unwrap()),
+            Node::BlockNode { .. } => self.single_body(node.as_block_node().unwrap().body()),
+            Node::LambdaNode { .. } => self.single_body(node.as_lambda_node().unwrap().body()),
+            Node::IfNode { .. } => self.if_node(&node.as_if_node().unwrap()),
+            Node::UnlessNode { .. } => self.unless_node(&node.as_unless_node().unwrap()),
+            _ => {}
+        }
     }
 
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
+    fn statements_node(&mut self, node: &ruby_prism::StatementsNode<'_>) {
         // Two or more statements are a Parser `begin`.
         if node.body().len() >= 2 {
             for n in node.body().iter() {
                 self.mark(&n);
             }
         }
-        ruby_prism::visit_statements_node(self, node);
     }
 
-    fn visit_parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'pr>) {
+    fn parentheses_node(&mut self, node: &ruby_prism::ParenthesesNode<'_>) {
         match node.body() {
             Some(b) if b.as_statements_node().is_some() => self.single_body(Some(b)),
             Some(b) => self.mark(&b),
             None => {}
         }
-        ruby_prism::visit_parentheses_node(self, node);
     }
 
-    fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+    fn embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'_>) {
         if let Some(s) = node.statements() {
             self.single(&s);
         }
-        ruby_prism::visit_embedded_statements_node(self, node);
     }
 
-    fn visit_pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'pr>) {
+    fn pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'_>) {
         self.mark(&node.expression());
-        ruby_prism::visit_pinned_expression_node(self, node);
     }
 
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
+    fn begin_node(&mut self, node: &ruby_prism::BeginNode<'_>) {
         if node.begin_keyword_loc().is_some()
             && node.rescue_clause().is_none()
             && node.ensure_clause().is_none()
@@ -279,42 +322,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         {
             self.single(&s);
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.single_body(node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.single_body(node.body());
-        ruby_prism::visit_module_node(self, node);
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.single_body(node.body());
-        ruby_prism::visit_singleton_class_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+    fn def_node(&mut self, node: &ruby_prism::DefNode<'_>) {
         if node.equal_loc().is_none() {
             self.single_body(node.body());
         }
-        ruby_prism::visit_def_node(self, node);
     }
 
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.single_body(node.body());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.single_body(node.body());
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+    fn if_node(&mut self, node: &ruby_prism::IfNode<'_>) {
         if node.if_keyword_loc().is_some() {
             if let Some(s) = node.statements() {
                 self.single(&s);
@@ -327,17 +343,15 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 self.single(&s);
             }
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn unless_node(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         if let Some(s) = node.statements() {
             self.single(&s);
         }
         if let Some(s) = node.else_clause().and_then(|e| e.statements()) {
             self.single(&s);
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 }
 

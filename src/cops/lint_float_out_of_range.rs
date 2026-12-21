@@ -29,7 +29,7 @@
 use super::util::{offense, signed_numeric_operand};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, FloatNode, ImaginaryNode, Visit};
+use ruby_prism::{CallNode, FloatNode};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Lint/FloatOutOfRange";
@@ -71,7 +71,7 @@ impl super::ConfiguredCop for Cfg {
             signs: HashMap::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -85,8 +85,29 @@ struct Walker<'s> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        let mut skip_until = None;
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::FloatNode, Kind::ImaginaryNode]) {
+            if let Some(s) = skip_until {
+                if id < s {
+                    continue;
+                }
+                skip_until = None;
+            }
+            let node = nodes.node(id);
+            match nodes.kind(id) {
+                Kind::CallNode => self.at_call(&node.as_call_node().unwrap()),
+                Kind::FloatNode => self.at_float(&node.as_float_node().unwrap()),
+                // Parser's `complex`: its float is not a `float` node.
+                _ => skip_until = Some(nodes.subtree(id).end),
+            }
+        }
+    }
+
+    fn at_call(&mut self, node: &CallNode<'_>) {
         if self.whitequark
             && let Some((_, lit)) = signed_numeric_operand(node)
         {
@@ -95,10 +116,9 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 node.location().start() as usize,
             );
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_float_node(&mut self, node: &FloatNode<'pr>) {
+    fn at_float(&mut self, node: &FloatNode<'_>) {
         let loc = node.location();
         let (literal, end) = (loc.start() as usize, loc.end() as usize);
         let begin = self.signs.get(&literal).copied().unwrap_or(literal);
@@ -122,9 +142,6 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             ));
         }
     }
-
-    // Parser's `complex`: its float is not a `float` node.
-    fn visit_imaginary_node(&mut self, _node: &ImaginaryNode<'pr>) {}
 }
 
 /// `DBL_DIG * 4` in Ruby's `object.c` and `dtoa.c`.

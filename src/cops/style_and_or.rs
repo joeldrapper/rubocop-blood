@@ -56,6 +56,7 @@
 //!   aborts the callback as upstream's raise does: the offense is dropped
 //!   (its range stays taken) and the cop error is recorded.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
@@ -131,10 +132,10 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        let root = file.parse.node();
+        let nodes = file.nodes();
         match self.style {
             Style::Always => {
-                for (node, parent_and) in logical_nodes(&root) {
+                for (node, parent_and) in logical_nodes(nodes, nodes.root()) {
                     // Each `on_and`/`on_or` is its own callback: an error
                     // stops only that one.
                     if let Err(e) = ck.process_logical_operator(&node, parent_and) {
@@ -142,9 +143,22 @@ impl super::ConfiguredCop for Configured {
                     }
                 }
             }
+            Style::Conditionals if preorder_conditionals(nodes) => {
+                for id in nodes.ids_of_any(&[
+                    Kind::IfNode,
+                    Kind::UnlessNode,
+                    Kind::WhileNode,
+                    Kind::UntilNode,
+                ]) {
+                    // The condition (`predicate`) is the first child each
+                    // of these visits.
+                    let mut v = CondVisitor { ck: &mut ck };
+                    v.on_conditionals_at(nodes, id, id + 1);
+                }
+            }
             Style::Conditionals => {
                 let mut v = CondVisitor { ck: &mut ck };
-                v.visit(&root);
+                v.visit(&file.parse.node());
             }
         }
         ck.offenses
@@ -157,9 +171,42 @@ enum Raised {
     UnaryNegation,
 }
 
-/// Every `and`/`or` node under (and including) `root`, pre-order, with
-/// whether its parent is an `and` node (`node.parent&.and_type?`).
-fn logical_nodes<'pr>(root: &Node<'pr>) -> Vec<(Node<'pr>, bool)> {
+/// Whether the `conditionals` walk reaches the conditionals in preorder:
+/// it does unless it reorders some children (an `unless` with an `else`,
+/// visited else-first, or an `in` pattern with a guard), and then the cop
+/// walks the tree itself ([`CondVisitor`]).
+fn preorder_conditionals(nodes: &NodeIndex<'_>) -> bool {
+    nodes
+        .of(Kind::UnlessNode)
+        .all(|(_, n)| n.as_unless_node().unwrap().else_clause().is_none())
+        && nodes.of(Kind::InNode).all(|(_, n)| {
+            let p = n.as_in_node().unwrap().pattern();
+            p.as_if_node().is_none() && p.as_unless_node().is_none()
+        })
+}
+
+/// Every `and`/`or` node in the subtree of `root`, pre-order, with
+/// whether its parent (in that subtree) is an `and` node
+/// (`node.parent&.and_type?`).
+fn logical_nodes<'pr>(nodes: &NodeIndex<'pr>, root: Id) -> Vec<(Node<'pr>, bool)> {
+    nodes
+        .subtree(root)
+        .filter_map(|id| match nodes.kind(id) {
+            Kind::AndNode => Some((nodes.node(id).as_and_node()?.as_node(), false)),
+            Kind::OrNode => {
+                let parent_and = id != root
+                    && nodes
+                        .parent(id)
+                        .is_some_and(|p| nodes.kind(p) == Kind::AndNode);
+                Some((nodes.node(id).as_or_node()?.as_node(), parent_and))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`logical_nodes`] for a tree the cop walks itself.
+fn logical_nodes_walk<'pr>(root: &Node<'pr>) -> Vec<(Node<'pr>, bool)> {
     let mut c = Collect {
         out: vec![],
         under_and: HashSet::new(),
@@ -205,8 +252,19 @@ struct CondVisitor<'c, 'a, 'f> {
 }
 
 impl<'pr> CondVisitor<'_, '_, '_> {
+    /// [`Self::on_conditionals`] for the node `id` of the index, whose
+    /// condition is `condition`.
+    fn on_conditionals_at(&mut self, nodes: &NodeIndex<'pr>, id: Id, condition: Id) {
+        for (op, parent_and) in logical_nodes(nodes, condition) {
+            if let Err(e) = self.ck.process_logical_operator(&op, parent_and) {
+                self.ck.error(nodes.node(id), e);
+                return;
+            }
+        }
+    }
+
     fn on_conditionals(&mut self, node: &Node<'pr>, condition: &Node<'pr>) {
-        for (op, parent_and) in logical_nodes(condition) {
+        for (op, parent_and) in logical_nodes_walk(condition) {
             if let Err(e) = self.ck.process_logical_operator(&op, parent_and) {
                 // The callback stops; the rest of this condition is not
                 // inspected by this node.

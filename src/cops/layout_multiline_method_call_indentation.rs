@@ -15,15 +15,13 @@ use super::mixins::multiline_expression_indentation::{
     self as mei, ArgKind, Expr, Id, K, OPERATOR_METHODS, Rg, begins_line, is_any_block, is_call,
     join, within,
 };
+use super::nodes::{Kind, NodeIndex};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
 use crate::source::{LineIndex, Quote, SourceFile};
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, ParseResult,
-    Visit,
-};
+use ruby_prism::{Location, ParseResult};
 
 pub const COP_NAME: &str = "Layout/MultilineMethodCallIndentation";
 
@@ -150,10 +148,11 @@ impl super::NativeCop for MultilineMethodCallIndentation {
 
 impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
+        check_indexed(
             &file.source.raw,
             file.source.line_index(),
             file.parse,
+            file.nodes(),
             self,
             Some(file.source),
         )
@@ -183,26 +182,33 @@ impl Precheck<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Precheck<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.call(node.call_operator_loc(), node.message_loc());
-        ruby_prism::visit_call_node(self, node);
-    }
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.call(node.call_operator_loc(), node.message_loc());
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.call(node.call_operator_loc(), node.message_loc());
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.call(node.call_operator_loc(), node.message_loc());
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        self.call(Some(node.call_operator_loc()), Some(node.message_loc()));
-        ruby_prism::visit_call_target_node(self, node);
+impl Precheck<'_> {
+    /// Every call-like node, as the old walk's `visit_call_*` reached them.
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        let kinds = [
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+        ];
+        for id in nodes.ids_of_any(&kinds) {
+            if self.found {
+                return;
+            }
+            let n = nodes.node(id);
+            if let Some(c) = n.as_call_node() {
+                self.call(c.call_operator_loc(), c.message_loc());
+            } else if let Some(c) = n.as_call_operator_write_node() {
+                self.call(c.call_operator_loc(), c.message_loc());
+            } else if let Some(c) = n.as_call_or_write_node() {
+                self.call(c.call_operator_loc(), c.message_loc());
+            } else if let Some(c) = n.as_call_and_write_node() {
+                self.call(c.call_operator_loc(), c.message_loc());
+            } else if let Some(c) = n.as_call_target_node() {
+                self.call(Some(c.call_operator_loc()), Some(c.message_loc()));
+            }
+        }
     }
 }
 
@@ -778,6 +784,7 @@ impl<'a, 'pr> Cop<'a, 'pr> {
 }
 
 /// Runs the cop over one parsed file.
+#[cfg(test)]
 pub fn check(
     src: &[u8],
     idx: &LineIndex,
@@ -786,8 +793,22 @@ pub fn check(
     source: Option<&SourceFile>,
 ) -> Vec<Offense> {
     let root = parse.node();
+    let nodes = NodeIndex::build(&root);
+    check_indexed(src, idx, parse, &nodes, cfg, source)
+}
+
+/// [`check`], given the file's node index.
+fn check_indexed(
+    src: &[u8],
+    idx: &LineIndex,
+    parse: &ParseResult<'_>,
+    nodes: &NodeIndex<'_>,
+    cfg: &Settings,
+    source: Option<&SourceFile>,
+) -> Vec<Offense> {
+    let root = parse.node();
     let mut pre = Precheck { src, found: false };
-    pre.visit(&root);
+    pre.run(nodes);
     if !pre.found {
         return vec![];
     }

@@ -35,6 +35,7 @@
 //!   kind with a name (including `|;x|` block-locals), but not `mlhs`
 //!   (`|(x, y)|`, a MultiTargetNode) or anonymous ones.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -80,7 +81,9 @@ impl super::ConfiguredCop for Cfg {
             source: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -97,10 +100,7 @@ fn op_method(name: &[u8], decoded: &str) -> bool {
     if EXCLUDED.contains(&name) {
         return false;
     }
-    let first_word = decoded
-        .chars()
-        .next()
-        .is_some_and(crate::unicode::is_word);
+    let first_word = decoded.chars().next().is_some_and(crate::unicode::is_word);
     !first_word || OP_LIKE_METHODS.contains(&name)
 }
 
@@ -179,13 +179,6 @@ fn edit(begin: usize, end: usize) -> Edit {
         end,
         replacement: b"other".to_vec(),
         replacement_json: None,
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

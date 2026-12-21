@@ -38,7 +38,7 @@
 
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BeginNode, DefNode, Node, StatementsNode, Visit};
+use ruby_prism::{BeginNode, DefNode, Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/RedundantAssignment";
@@ -80,7 +80,7 @@ impl super::ConfiguredCop for Cfg {
             comment_lines: None,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.offenses
     }
 }
@@ -258,14 +258,20 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+impl Walker<'_, '_> {
+    /// Runs the old visitor's checks over the shared walk, in its order.
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::DefNode) {
+            self.at_def(&node.as_def_node().unwrap());
+        }
+    }
+
+    fn at_def(&mut self, node: &DefNode<'_>) {
         if let Some(body) = node.body() {
             match body.as_statements_node() {
                 Some(s) => self.check_stmts(Some(s)),
                 None => self.check_branch(&body),
             }
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }

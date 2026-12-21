@@ -27,7 +27,7 @@
 
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/Not";
 
@@ -73,7 +73,7 @@ impl super::ConfiguredCop for Configured {
         use std::os::unix::ffi::OsStrExt;
         check(
             &file.source.raw,
-            &file.parse.node(),
+            file.nodes(),
             self.engine,
             file.path.as_os_str().as_bytes(),
         )
@@ -83,7 +83,7 @@ impl super::ConfiguredCop for Configured {
 /// Runs the cop over one parsed file of `raw` bytes.
 pub fn check(
     raw: &[u8],
-    root: &Node<'_>,
+    nodes: &super::nodes::NodeIndex<'_>,
     engine: super::style_redundant_self_assignment::parser_eq::Engine,
     path: &[u8],
 ) -> Vec<Offense> {
@@ -93,7 +93,9 @@ pub fn check(
         path,
         out: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.check_call(&node);
+    }
     v.out
 }
 
@@ -287,13 +289,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +299,7 @@ mod tests {
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         check(
             src.as_bytes(),
-            &result.node(),
+            &crate::cops::nodes::NodeIndex::build(&result.node()),
             Engine::Translation { it_blocks: false },
             b"/x/t.rb",
         )

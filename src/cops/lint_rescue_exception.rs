@@ -20,10 +20,11 @@
 //!   (never a newline); Prism's Parser translation (`parser_prism`) only
 //!   takes a `;` after any whitespace, never `then`.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BeginNode, Node, RescueNode, Visit};
+use ruby_prism::{BeginNode, Node, RescueNode};
 
 pub const COP_NAME: &str = "Lint/RescueException";
 
@@ -61,7 +62,9 @@ impl super::ConfiguredCop for Cfg {
             prism: file.config.parser_engine() == "parser_prism",
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::BeginNode) {
+            w.check_begin(&n.as_begin_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -147,8 +150,8 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+impl Walker<'_> {
+    fn check_begin(&mut self, node: &BeginNode<'_>) {
         let tail = node
             .else_clause()
             .map(|n| n.location().start() as usize)
@@ -170,6 +173,5 @@ impl<'pr> Visit<'pr> for Walker<'_> {
             }
             clause = r.subsequent();
         }
-        ruby_prism::visit_begin_node(self, node);
     }
 }
