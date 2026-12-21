@@ -32,6 +32,7 @@
 
 use super::mixins::allowed_methods::AllowedMethods;
 use super::mixins::reparsed_equivalence as re;
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::value::{Regexp, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
@@ -180,7 +181,7 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             pending: vec![],
         };
-        finder.visit(&file.parse.node());
+        finder.run(file.nodes());
         let mut offenses = finder.offenses;
         let pending = finder.pending;
         if pending.is_empty() {
@@ -480,7 +481,7 @@ struct Finder<'a, 'f, 'pr> {
     /// Sorted 0-based lines of the comments' starts.
     comment_lines: Vec<usize>,
     /// The Prism ancestors of the node being visited, itself included.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
     pending: Vec<Pending>,
 }
@@ -583,10 +584,10 @@ impl<'pr> Finder<'_, '_, 'pr> {
         let mut j = n - 1;
         while j > 0 {
             j -= 1;
-            let p = &stack[j];
-            let c = &stack[j + 1];
-            let gc = stack.get(j + 2);
-            let parent = if j > 0 { Some(&stack[j - 1]) } else { None };
+            let p = stack[j];
+            let c = stack[j + 1];
+            let gc = stack.get(j + 2).copied();
+            let parent = if j > 0 { Some(stack[j - 1]) } else { None };
             if p.as_program_node().is_some() {
                 break;
             }
@@ -1795,88 +1796,66 @@ impl<'pr> Visit<'pr> for Descendants {
     }
 }
 
-/// Overrides of `Visit` methods for node kinds that Prism's default
-/// visitors reach without `visit_branch_node_enter`: each pushes its node
-/// unless the enter hook already did.
-macro_rules! direct_visits {
-    ($($m:ident($t:ident)),* $(,)?) => {
-        $(
-            fn $m(&mut self, node: &ruby_prism::$t<'pr>) {
-                let pushed = self.push_if_new(node.as_node());
-                ruby_prism::$m(self, node);
-                if pushed {
-                    self.stack.pop();
-                }
-            }
-        )*
-    };
-}
-
-impl<'pr> Finder<'_, '_, 'pr> {
-    /// Pushes `node` unless it is already on top of the stack.
-    fn push_if_new(&mut self, node: Node<'pr>) -> bool {
+impl<'a, 'pr> Finder<'a, '_, 'pr> {
+    /// Checks every call and `yield` in walk order, each with the stack the
+    /// old walk held at it: every node ruby-prism's visitor entered (branch
+    /// or leaf), plus the nodes of the kinds below that it reaches through
+    /// typed fields unless the top is the same node (same range and kind),
+    /// outermost first, the call or `yield` itself last. The stack is kept
+    /// from one to the next: entries that do not contain the next node are
+    /// popped and its remaining ancestors pushed by the same rule.
+    fn run(&mut self, nodes: &'a NodeIndex<'pr>) {
         fn key<'n>(n: &Node<'n>) -> (u32, u32, std::mem::Discriminant<Node<'n>>) {
             let l = n.location();
             (l.start(), l.end(), std::mem::discriminant(n))
         }
-        if self.stack.last().is_some_and(|t| key(t) == key(&node)) {
-            return false;
+        let mut ids: Vec<Id> = vec![];
+        let mut path: Vec<Id> = vec![];
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::YieldNode]) {
+            while ids.last().is_some_and(|&t| !nodes.contains(t, id)) {
+                ids.pop();
+                self.stack.pop();
+            }
+            let top = ids.last().copied();
+            path.clear();
+            path.push(id);
+            path.extend(nodes.ancestors(id).take_while(|&a| Some(a) != top));
+            for &a in path.iter().rev() {
+                let node = nodes.node(a);
+                let push = nodes.entered(a)
+                    || (matches!(
+                        nodes.kind(a),
+                        Kind::CallNode
+                            | Kind::StatementsNode
+                            | Kind::ArgumentsNode
+                            | Kind::ElseNode
+                            | Kind::EnsureNode
+                            | Kind::RescueNode
+                            | Kind::BlockNode
+                            | Kind::BlockArgumentNode
+                            | Kind::ParametersNode
+                            | Kind::ConstantPathNode
+                            | Kind::SplatNode
+                            | Kind::LocalVariableTargetNode
+                    ) && !self.stack.last().is_some_and(|t| key(t) == key(node)));
+                if push {
+                    ids.push(a);
+                    self.stack.push(node);
+                }
+            }
+            let node = nodes.node(id);
+            if let Some(call) = node.as_call_node() {
+                // A `MatchWriteNode` visits its call directly.
+                let n = self.stack.len();
+                let match_write = n >= 2 && self.stack[n - 2].as_match_write_node().is_some();
+                if !match_write {
+                    self.visit_subject(Subject::Call(&call));
+                }
+            } else {
+                let y = node.as_yield_node().expect("a YieldNode");
+                self.visit_subject(Subject::Yield(&y));
+            }
         }
-        self.stack.push(node);
-        true
-    }
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // A `MatchWriteNode` visits its call directly.
-        let pushed = self.push_if_new(node.as_node());
-        let n = self.stack.len();
-        let match_write = n >= 2 && self.stack[n - 2].as_match_write_node().is_some();
-        if !match_write {
-            self.visit_subject(Subject::Call(node));
-        }
-        ruby_prism::visit_call_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    // Prism visits the children typed as these node kinds directly, without
-    // `visit_branch_node_enter`: keep them on the stack all the same.
-    direct_visits! {
-        visit_statements_node(StatementsNode),
-        visit_arguments_node(ArgumentsNode),
-        visit_else_node(ElseNode),
-        visit_ensure_node(EnsureNode),
-        visit_rescue_node(RescueNode),
-        visit_block_node(BlockNode),
-        visit_block_argument_node(BlockArgumentNode),
-        visit_parameters_node(ParametersNode),
-        visit_constant_path_node(ConstantPathNode),
-        visit_splat_node(SplatNode),
-        visit_local_variable_target_node(LocalVariableTargetNode),
-    }
-
-    fn visit_yield_node(&mut self, node: &YieldNode<'pr>) {
-        self.visit_subject(Subject::Yield(node));
-        ruby_prism::visit_yield_node(self, node);
     }
 }
 

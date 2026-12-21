@@ -27,10 +27,11 @@
 //!   the `block` as parent, an op-assign's receiver/index has its
 //!   synthesized `send`).
 
+use super::nodes::Kind;
 use super::util::{literal_block, offense, operator_method, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, RegularExpressionNode, Visit};
+use ruby_prism::{CallNode, Node, RegularExpressionNode};
 
 pub const COP_NAME: &str = "Style/ExactRegexpMatch";
 
@@ -75,7 +76,47 @@ impl super::ConfiguredCop for Cfg {
             stack: vec![],
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            // The old walk checked the calls it entered through
+            // `Visit::visit` (not `MatchWriteNode#call`), and only these
+            // names get past `check`'s first test.
+            if !nodes.entered(id)
+                || !(matches!(
+                    call.name().as_slice(),
+                    b"=~" | b"!~" | b"match" | b"match?" | b"==="
+                ))
+            {
+                continue;
+            }
+            // Its stack: every node ruby-prism's visitor entered, plus the
+            // statements, arguments, `else`, block-pass, splat, `rescue`,
+            // `ensure` and block nodes it reaches through typed fields
+            // (unless the top is the same node), outermost first.
+            let mut chain: Vec<_> = nodes.ancestors(id).collect();
+            chain.reverse();
+            w.stack.clear();
+            for a in chain {
+                let node = nodes.node(a);
+                if nodes.entered(a) {
+                    w.stack.push(node);
+                } else if matches!(
+                    nodes.kind(a),
+                    Kind::StatementsNode
+                        | Kind::ArgumentsNode
+                        | Kind::ElseNode
+                        | Kind::BlockArgumentNode
+                        | Kind::SplatNode
+                        | Kind::RescueNode
+                        | Kind::EnsureNode
+                        | Kind::BlockNode
+                ) && !w.stack.last().is_some_and(|t| same(t, node))
+                {
+                    w.stack.push(node);
+                }
+            }
+            w.check(&call, nodes.node(id));
+        }
         w.out
     }
 }
@@ -83,71 +124,11 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     parser_gem: bool,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     out: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(call) = node.as_call_node() {
-            self.check(&call, &node);
-        }
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Prism's default visitors call these directly for typed fields (a
-    // `for` body, an index target's arguments, ...), without the
-    // branch-node hooks: keep them on the ancestor stack all the same.
-    fn visit_statements_node(&mut self, n: &ruby_prism::StatementsNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_statements_node(w, n));
-    }
-
-    fn visit_arguments_node(&mut self, n: &ruby_prism::ArgumentsNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_arguments_node(w, n));
-    }
-
-    fn visit_else_node(&mut self, n: &ruby_prism::ElseNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_else_node(w, n));
-    }
-
-    fn visit_block_argument_node(&mut self, n: &ruby_prism::BlockArgumentNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_block_argument_node(w, n));
-    }
-
-    fn visit_splat_node(&mut self, n: &ruby_prism::SplatNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_splat_node(w, n));
-    }
-
-    fn visit_rescue_node(&mut self, n: &ruby_prism::RescueNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_rescue_node(w, n));
-    }
-
-    fn visit_ensure_node(&mut self, n: &ruby_prism::EnsureNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_ensure_node(w, n));
-    }
-
-    fn visit_block_node(&mut self, n: &ruby_prism::BlockNode<'pr>) {
-        self.typed(n.as_node(), |w| ruby_prism::visit_block_node(w, n));
-    }
-}
-
 impl<'pr> Walker<'_, '_, 'pr> {
-    /// Visits a typed child with `node` on the stack (unless the generic
-    /// hook already pushed it).
-    fn typed(&mut self, node: Node<'pr>, f: impl FnOnce(&mut Self)) {
-        if self.stack.last().is_some_and(|t| same(t, &node)) {
-            f(self);
-        } else {
-            self.stack.push(node);
-            f(self);
-            self.stack.pop();
-        }
-    }
-
     fn check(&mut self, call: &CallNode<'pr>, node: &Node<'pr>) {
         let name = call.name().as_slice();
         if !matches!(name, b"=~" | b"!~" | b"match" | b"match?" | b"===") {
@@ -191,7 +172,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
         let prefer = format!("{subject_src} {op} '{string}'");
         let (begin, end) = send_range(call);
 
-        let mut path: Vec<&Node<'pr>> = self.stack.iter().collect();
+        let mut path: Vec<&Node<'pr>> = self.stack.clone();
         path.push(node);
         let i = path.len() - 1;
         let boolean_result =

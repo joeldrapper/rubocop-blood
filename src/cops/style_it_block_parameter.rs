@@ -24,12 +24,13 @@
 //! * `ArgsNode#argument_list` is every argument node below the args,
 //!   including those of a lambda in a default value.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    AssocNode, BlockNode, BlockParametersNode, CallNode, ClassNode, DefNode, ForwardingSuperNode,
-    ItLocalVariableReadNode, LambdaNode, LocalVariableAndWriteNode, LocalVariableOperatorWriteNode,
-    LocalVariableOrWriteNode, LocalVariableReadNode, LocalVariableTargetNode,
-    LocalVariableWriteNode, MatchWriteNode, ModuleNode, Node, SingletonClassNode, SuperNode, Visit,
+    AssocNode, BlockNode, BlockParametersNode, ItLocalVariableReadNode, LambdaNode,
+    LocalVariableAndWriteNode, LocalVariableOperatorWriteNode, LocalVariableOrWriteNode,
+    LocalVariableReadNode, LocalVariableTargetNode, LocalVariableWriteNode, MatchWriteNode, Node,
+    Visit,
 };
 use std::collections::HashSet;
 
@@ -109,28 +110,69 @@ impl super::NativeCop for ItBlockParameter {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(
-            &file.source.raw,
-            &file.parse.node(),
-            self.style,
-            self.itblock,
-        )
+        check(&file.source.raw, file.nodes(), self.style, self.itblock)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(src: &[u8], root: &Node<'_>, style: Style, itblock: bool) -> Vec<Offense> {
-    let mut defs = Definitions {
-        scopes: vec![],
-        out: vec![],
+pub fn check(src: &[u8], nodes: &NodeIndex<'_>, style: Style, itblock: bool) -> Vec<Offense> {
+    // A scope (`def`, `defs`, `class`, `module`, `sclass`), by its start.
+    let is_scope = |id: Id| {
+        matches!(
+            nodes.kind(id),
+            Kind::DefNode | Kind::ClassNode | Kind::ModuleNode | Kind::SingletonClassNode
+        )
     };
-    defs.visit(root);
-    let it_defs = defs
-        .out
-        .into_iter()
-        .filter(|d| d.name == b"it")
-        .map(|d| (d.scope, d.begin, d.end))
-        .collect();
+    let nearest_scope = |id: Id| {
+        nodes
+            .ancestors(id)
+            .find(|&a| is_scope(a))
+            .map(|a| nodes.node(a).location().start() as usize)
+    };
+    // `it_variable_definitions`: every `lvasgn`, `match_var` and
+    // `match_with_lvasgn` named `it`, with its nearest scope and range (a
+    // `MatchWriteNode`'s targets are not definitions of their own).
+    let mut it_defs = vec![];
+    let def_kinds = [
+        Kind::LocalVariableWriteNode,
+        Kind::LocalVariableOperatorWriteNode,
+        Kind::LocalVariableOrWriteNode,
+        Kind::LocalVariableAndWriteNode,
+        Kind::LocalVariableTargetNode,
+        Kind::MatchWriteNode,
+    ];
+    for id in nodes.ids_of_any(&def_kinds) {
+        let node = nodes.node(id);
+        let mut found: Vec<(&[u8], ruby_prism::Location<'_>)> = vec![];
+        if let Some(n) = node.as_local_variable_write_node() {
+            found.push((n.name().as_slice(), n.location()));
+        } else if let Some(n) = node.as_local_variable_operator_write_node() {
+            found.push((n.name().as_slice(), n.name_loc()));
+        } else if let Some(n) = node.as_local_variable_or_write_node() {
+            found.push((n.name().as_slice(), n.name_loc()));
+        } else if let Some(n) = node.as_local_variable_and_write_node() {
+            found.push((n.name().as_slice(), n.name_loc()));
+        } else if let Some(n) = node.as_local_variable_target_node() {
+            if nodes
+                .parent(id)
+                .is_some_and(|p| nodes.kind(p) == Kind::MatchWriteNode)
+            {
+                continue;
+            }
+            found.push((n.name().as_slice(), n.location()));
+        } else if let Some(n) = node.as_match_write_node() {
+            for target in &n.targets() {
+                if let Some(t) = target.as_local_variable_target_node() {
+                    found.push((t.name().as_slice(), n.location()));
+                }
+            }
+        }
+        for (name, loc) in found {
+            if name == b"it" {
+                it_defs.push((nearest_scope(id), loc.start() as usize, loc.end() as usize));
+            }
+        }
+    }
     let mut checker = Checker {
         src,
         style,
@@ -141,8 +183,69 @@ pub fn check(src: &[u8], root: &Node<'_>, style: Style, itblock: bool) -> Vec<Of
         offenses: vec![],
         seen: HashSet::new(),
     };
-    checker.visit(root);
+    // The old walk's Parser blocks: a call, `super` or `zsuper` with a
+    // literal block, and a lambda, each seen with the scopes and blocks
+    // around it.
+    let block_kinds = [
+        Kind::CallNode,
+        Kind::SuperNode,
+        Kind::ForwardingSuperNode,
+        Kind::LambdaNode,
+    ];
+    for id in nodes.ids_of_any(&block_kinds) {
+        let Some(b) = parser_block(nodes.node(id)) else {
+            continue;
+        };
+        checker.scopes.clear();
+        checker.blocks.clear();
+        let mut chain: Vec<Id> = nodes.ancestors(id).collect();
+        chain.reverse();
+        for a in chain {
+            let node = nodes.node(a);
+            if is_scope(a) {
+                let def_with_it_arg = node.as_def_node().is_some_and(|d| {
+                    d.parameters()
+                        .is_some_and(|p| has_it_argument(&p.as_node()))
+                });
+                checker.scopes.push(Scope {
+                    id: node.location().start() as usize,
+                    def_with_it_arg,
+                });
+            } else if let Some(outer) = parser_block(node) {
+                let it_arg = outer
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.as_block_parameters_node())
+                    .is_some_and(|p| has_it_argument(&p.as_node()));
+                checker.blocks.push(BlockFrame {
+                    scope: checker.nearest_scope(),
+                    it_arg,
+                });
+            }
+        }
+        checker.on_any_block(&b);
+    }
     checker.offenses
+}
+
+/// The Parser block a call, `super` or `zsuper` with a literal block, or a
+/// lambda stands for.
+fn parser_block<'pr>(node: &Node<'pr>) -> Option<Block<'pr>> {
+    let (loc, block) = if let Some(n) = node.as_call_node() {
+        (n.location(), n.block().and_then(|b| b.as_block_node()))
+    } else if let Some(n) = node.as_super_node() {
+        (n.location(), n.block().and_then(|b| b.as_block_node()))
+    } else if let Some(n) = node.as_forwarding_super_node() {
+        (n.location(), n.block())
+    } else {
+        return node.as_lambda_node().map(|l| Block::of_lambda(&l));
+    };
+    let block = block?;
+    Some(Block::of_block_node(
+        loc.start() as usize,
+        loc.end() as usize,
+        &block,
+    ))
 }
 
 /// A scope node (`def`, `defs`, `class`, `module`, `sclass`), identified by
@@ -154,69 +257,21 @@ struct Scope {
     def_with_it_arg: bool,
 }
 
-struct Definition {
-    scope: Option<usize>,
-    name: Vec<u8>,
-    begin: usize,
-    end: usize,
-}
-
-/// `variable_definitions`: every `lvasgn`, `match_var` and
-/// `match_with_lvasgn` name, with its node's nearest scope and range.
+/// `variable_definitions`' names (in `reassigned?`): every `lvasgn`,
+/// `match_var` and `match_with_lvasgn` name in a block's body.
 struct Definitions {
-    scopes: Vec<usize>,
-    out: Vec<Definition>,
+    out: Vec<Vec<u8>>,
 }
 
 impl Definitions {
-    fn add(&mut self, name: &[u8], begin: usize, end: usize) {
-        self.out.push(Definition {
-            scope: self.scopes.last().copied(),
-            name: name.to_vec(),
-            begin,
-            end,
-        });
-    }
-
-    fn scoped(&mut self, id: usize, f: impl FnOnce(&mut Self)) {
-        self.scopes.push(id);
-        f(self);
-        self.scopes.pop();
+    fn add(&mut self, name: &[u8]) {
+        self.out.push(name.to_vec());
     }
 }
 
 impl<'pr> Visit<'pr> for Definitions {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.scoped(node.location().start() as usize, |v| {
-            ruby_prism::visit_def_node(v, node)
-        });
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.scoped(node.location().start() as usize, |v| {
-            ruby_prism::visit_class_node(v, node)
-        });
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.scoped(node.location().start() as usize, |v| {
-            ruby_prism::visit_module_node(v, node)
-        });
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        self.scoped(node.location().start() as usize, |v| {
-            ruby_prism::visit_singleton_class_node(v, node)
-        });
-    }
-
     fn visit_local_variable_write_node(&mut self, node: &LocalVariableWriteNode<'pr>) {
-        let loc = node.location();
-        self.add(
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
+        self.add(node.name().as_slice());
         ruby_prism::visit_local_variable_write_node(self, node);
     }
 
@@ -224,53 +279,28 @@ impl<'pr> Visit<'pr> for Definitions {
         &mut self,
         node: &LocalVariableOperatorWriteNode<'pr>,
     ) {
-        let loc = node.name_loc();
-        self.add(
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
+        self.add(node.name().as_slice());
         ruby_prism::visit_local_variable_operator_write_node(self, node);
     }
 
     fn visit_local_variable_or_write_node(&mut self, node: &LocalVariableOrWriteNode<'pr>) {
-        let loc = node.name_loc();
-        self.add(
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
+        self.add(node.name().as_slice());
         ruby_prism::visit_local_variable_or_write_node(self, node);
     }
 
     fn visit_local_variable_and_write_node(&mut self, node: &LocalVariableAndWriteNode<'pr>) {
-        let loc = node.name_loc();
-        self.add(
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
+        self.add(node.name().as_slice());
         ruby_prism::visit_local_variable_and_write_node(self, node);
     }
 
     fn visit_local_variable_target_node(&mut self, node: &LocalVariableTargetNode<'pr>) {
-        let loc = node.location();
-        self.add(
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
+        self.add(node.name().as_slice());
     }
 
     fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        let loc = node.location();
         for target in &node.targets() {
             if let Some(t) = target.as_local_variable_target_node() {
-                self.add(
-                    t.name().as_slice(),
-                    loc.start() as usize,
-                    loc.end() as usize,
-                );
+                self.add(t.name().as_slice());
             }
         }
         // The targets are not definitions of their own.
@@ -475,109 +505,9 @@ impl Checker<'_> {
             return true;
         }
         // `reassigned?`
-        let mut defs = Definitions {
-            scopes: vec![],
-            out: vec![],
-        };
+        let mut defs = Definitions { out: vec![] };
         defs.visit(body);
-        defs.out.iter().any(|d| d.name == name)
-    }
-
-    /// Visits a call (or `super`) that may carry a literal block: the
-    /// block's callbacks run with the call's ancestors, and the call's
-    /// receiver, arguments and block all lie inside the Parser block.
-    fn with_block<'pr>(
-        &mut self,
-        node_loc: ruby_prism::Location<'pr>,
-        block: Option<BlockNode<'pr>>,
-        visit: impl FnOnce(&mut Self),
-    ) {
-        let Some(block) = block else {
-            visit(self);
-            return;
-        };
-        let b = Block::of_block_node(node_loc.start() as usize, node_loc.end() as usize, &block);
-        self.enter_block(&b, visit);
-    }
-
-    fn enter_block(&mut self, b: &Block<'_>, visit: impl FnOnce(&mut Self)) {
-        self.on_any_block(b);
-        let it_arg = b
-            .parameters
-            .as_ref()
-            .and_then(|p| p.as_block_parameters_node())
-            .is_some_and(|p| has_it_argument(&p.as_node()));
-        self.blocks.push(BlockFrame {
-            scope: self.nearest_scope(),
-            it_arg,
-        });
-        visit(self);
-        self.blocks.pop();
-    }
-
-    fn scoped(&mut self, scope: Scope, visit: impl FnOnce(&mut Self)) {
-        self.scopes.push(scope);
-        visit(self);
-        self.scopes.pop();
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let block = node.block().and_then(|b| b.as_block_node());
-        self.with_block(node.location(), block, |v| {
-            ruby_prism::visit_call_node(v, node)
-        });
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let block = node.block().and_then(|b| b.as_block_node());
-        self.with_block(node.location(), block, |v| {
-            ruby_prism::visit_super_node(v, node)
-        });
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        self.with_block(node.location(), node.block(), |v| {
-            ruby_prism::visit_forwarding_super_node(v, node)
-        });
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let b = Block::of_lambda(node);
-        self.enter_block(&b, |v| ruby_prism::visit_lambda_node(v, node));
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let scope = Scope {
-            id: node.location().start() as usize,
-            def_with_it_arg: node
-                .parameters()
-                .is_some_and(|p| has_it_argument(&p.as_node())),
-        };
-        self.scoped(scope, |v| ruby_prism::visit_def_node(v, node));
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        let scope = plain_scope(node.location().start() as usize);
-        self.scoped(scope, |v| ruby_prism::visit_class_node(v, node));
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        let scope = plain_scope(node.location().start() as usize);
-        self.scoped(scope, |v| ruby_prism::visit_module_node(v, node));
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        let scope = plain_scope(node.location().start() as usize);
-        self.scoped(scope, |v| ruby_prism::visit_singleton_class_node(v, node));
-    }
-}
-
-fn plain_scope(id: usize) -> Scope {
-    Scope {
-        id,
-        def_with_it_arg: false,
+        defs.out.iter().any(|d| d == name)
     }
 }
 
@@ -783,7 +713,12 @@ mod tests {
     fn run(src: &str, style: Style) -> Vec<(usize, usize, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(src.as_bytes(), &result.node(), style, true);
+        let mut offs = check(
+            src.as_bytes(),
+            &NodeIndex::build(&result.node()),
+            style,
+            true,
+        );
         crate::offense::sort(&mut offs);
         offs.iter()
             .map(|o| (o.begin, o.end, src[o.begin..o.end].to_string()))
@@ -797,7 +732,15 @@ mod tests {
         let src = "block do\n  it\nend\nblock { foo(it) }\n";
         let result = ruby_prism::parse(src.as_bytes());
         for style in [Style::AllowSingleLine, Style::Disallow, Style::Always] {
-            assert!(check(src.as_bytes(), &result.node(), style, false).is_empty());
+            assert!(
+                check(
+                    src.as_bytes(),
+                    &NodeIndex::build(&result.node()),
+                    style,
+                    false
+                )
+                .is_empty()
+            );
         }
         assert_eq!(run(src, Style::AllowSingleLine).len(), 1);
         assert_eq!(run(src, Style::Disallow).len(), 1);

@@ -30,6 +30,7 @@
 //! tabs, so a `\r` of a CRLF stops it as the `\n` of Parser's normalized
 //! buffer does.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{BlockKind, block_kind, is_global_const, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
@@ -85,7 +86,7 @@ impl super::NativeCop for DataInheritance {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(&file.source.raw, &file.parse.node(), self);
+        let mut offenses = check(&file.source.raw, file.nodes(), self);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -93,13 +94,15 @@ impl super::ConfiguredCop for Cfg {
     }
 }
 
-fn check(src: &[u8], root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
+fn check(src: &[u8], nodes: &NodeIndex<'_>, cfg: &Cfg) -> Vec<Offense> {
     let mut v = Visitor {
         src,
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.of(Kind::ClassNode) {
+        v.on_class(&node.as_class_node().expect("a ClassNode"));
+    }
     v.offenses
 }
 
@@ -107,13 +110,6 @@ struct Visitor<'a> {
     src: &'a [u8],
     cfg: &'a Cfg,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.on_class(node);
-        ruby_prism::visit_class_node(self, node);
-    }
 }
 
 impl Visitor<'_> {
@@ -294,7 +290,7 @@ mod tests {
             itblock: ruby >= 3.4,
             safe: false,
         };
-        check(src.as_bytes(), &result.node(), &cfg)
+        check(src.as_bytes(), &NodeIndex::build(&result.node()), &cfg)
             .into_iter()
             .map(|o| {
                 let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());

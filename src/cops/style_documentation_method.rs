@@ -23,6 +23,7 @@
 //! `module_function`/`ruby2_keywords` send with several methods in it is
 //! reported once.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::config::{Config as RcConfig, CopConfig};
 use crate::offense::{Offense, Severity};
@@ -129,6 +130,7 @@ impl super::ConfiguredCop for Configured {
         check(
             &file.source.raw,
             &file.parse.node(),
+            file.nodes(),
             &comments,
             lines,
             self,
@@ -1613,26 +1615,22 @@ struct Ctx<'a, 'pr, 's> {
     source: Option<&'a crate::source::SourceFile>,
 }
 
-/// Whether the file has a method definition at all, and how deep it nests.
-#[derive(Default)]
-struct Scan {
-    def: bool,
-    depth: usize,
-    max_depth: usize,
-}
-
-impl<'pr> Visit<'pr> for Scan {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if matches!(node, Node::DefNode { .. }) {
-            self.def = true;
+/// How deep the nodes ruby-prism's visitor enters (through `Visit::visit`,
+/// not a typed field) nest. Leaf nodes count too, so this can exceed the
+/// branch-node nesting by one; it only picks the stack the tree is built on.
+fn max_depth(nodes: &NodeIndex<'_>) -> usize {
+    let mut ends: Vec<Id> = Vec::with_capacity(64);
+    let mut max = 0;
+    for id in 0..nodes.len() as Id {
+        while ends.last().is_some_and(|&e| e <= id) {
+            ends.pop();
         }
-        self.depth += 1;
-        self.max_depth = self.max_depth.max(self.depth);
+        if nodes.entered(id) {
+            ends.push(nodes.subtree(id).end);
+            max = max.max(ends.len());
+        }
     }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.depth -= 1;
-    }
+    max
 }
 
 /// Prism nesting beyond which the tree is built on a thread of its own:
@@ -1648,17 +1646,17 @@ const VISIBILITY_SCOPES: [&[u8]; 3] = [b"private", b"protected", b"public"];
 pub fn check(
     src: &[u8],
     root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     comments: &[crate::directives::Comment],
     lines: &crate::source::LineIndex,
     cop: &Configured,
     source: Option<&crate::source::SourceFile>,
 ) -> Vec<Offense> {
-    let mut scan = Scan::default();
-    scan.visit(root);
-    if !scan.def {
+    // Whether the file has a method definition at all.
+    if nodes.ids_of(Kind::DefNode).is_empty() {
         return vec![];
     }
-    if scan.max_depth > DEEP {
+    if max_depth(nodes) > DEEP {
         // Prism's nodes cannot cross threads: parse the bytes again there.
         let deep = std::thread::scope(|s| {
             std::thread::Builder::new()
@@ -1953,10 +1951,18 @@ mod tests {
         let comments = crate::directives::comments(&parse);
         let lines = crate::source::LineIndex::new(src);
         let cop = Configured::new(settings);
-        let mut v: Vec<(usize, usize)> = check(src, &parse.node(), &comments, &lines, &cop, None)
-            .iter()
-            .map(|o| (o.begin, o.end))
-            .collect();
+        let mut v: Vec<(usize, usize)> = check(
+            src,
+            &parse.node(),
+            &NodeIndex::build(&parse.node()),
+            &comments,
+            &lines,
+            &cop,
+            None,
+        )
+        .iter()
+        .map(|o| (o.begin, o.end))
+        .collect();
         v.sort();
         v
     }

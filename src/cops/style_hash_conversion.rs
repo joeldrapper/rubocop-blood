@@ -49,10 +49,11 @@
 //!   lost and the node is not ignored (on enabled lines only: a disabled
 //!   offense never runs its corrector block).
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 use super::util::{byte_at_char, has_parser_args, is_global_const, operator_method, send_range};
 
@@ -97,6 +98,20 @@ struct Configured {
     allow_splat: bool,
 }
 
+/// The `Hash[...]` of an index op-assignment (`Hash[x] += 1`), or the next
+/// node when it is none.
+macro_rules! index_write {
+    ($node:ident) => {{
+        if $node.is_safe_navigation() || !is_hash_receiver($node.receiver()) {
+            continue;
+        }
+        let begin = $node.location().start() as usize;
+        let end = $node.closing_loc().end() as usize;
+        let args = call_args($node.arguments(), $node.block().map(|b| b.as_node()));
+        Target { begin, end, args }
+    }};
+}
+
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut c = Checker {
@@ -108,7 +123,48 @@ impl super::ConfiguredCop for Configured {
             ignored: Vec::new(),
             offenses: Vec::new(),
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let kinds = [
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ];
+        for id in nodes.ids_of_any(&kinds) {
+            let node = nodes.node(id);
+            let target = if let Some(n) = node.as_call_node() {
+                if n.name().as_slice() != b"[]"
+                    || n.is_safe_navigation()
+                    || !is_hash_receiver(n.receiver())
+                {
+                    continue;
+                }
+                let (begin, end) = send_range(&n);
+                let args = call_args(n.arguments(), n.block());
+                Target { begin, end, args }
+            } else if let Some(n) = node.as_index_operator_write_node() {
+                index_write!(n)
+            } else if let Some(n) = node.as_index_or_write_node() {
+                index_write!(n)
+            } else {
+                let n = node
+                    .as_index_and_write_node()
+                    .expect("an IndexAndWriteNode");
+                index_write!(n)
+            };
+            // The old walk's stack: the nodes ruby-prism's visitor entered
+            // (branch or leaf), outermost first, the node itself last.
+            let mut chain: Vec<_> = std::iter::once(id).chain(nodes.ancestors(id)).collect();
+            chain.reverse();
+            c.stack.clear();
+            c.stack.extend(
+                chain
+                    .into_iter()
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| Anc::of(nodes.node(a))),
+            );
+            c.on_hash_send(target);
+        }
         c.offenses
     }
 }
@@ -466,59 +522,4 @@ fn requires_parens(node: &Node<'_>) -> bool {
 
 fn is_hash_receiver(recv: Option<Node<'_>>) -> bool {
     recv.is_some_and(|r| is_global_const(&r, &[b"Hash"]))
-}
-
-/// The `Hash[...]` of an index op-assignment (`Hash[x] += 1`).
-macro_rules! index_write {
-    ($self:ident, $node:ident, $walk:path) => {{
-        if !$node.is_safe_navigation() && is_hash_receiver($node.receiver()) {
-            let begin = $node.location().start() as usize;
-            let end = $node.closing_loc().end() as usize;
-            let args = call_args($node.arguments(), $node.block().map(|b| b.as_node()));
-            $self.on_hash_send(Target { begin, end, args });
-        }
-        $walk($self, $node);
-    }};
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(Anc::of(&node));
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.visit_branch_node_enter(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.visit_branch_node_leave();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"[]"
-            && !node.is_safe_navigation()
-            && is_hash_receiver(node.receiver())
-        {
-            let (begin, end) = send_range(node);
-            let args = call_args(node.arguments(), node.block());
-            self.on_hash_send(Target { begin, end, args });
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        index_write!(self, node, ruby_prism::visit_index_operator_write_node)
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        index_write!(self, node, ruby_prism::visit_index_or_write_node)
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        index_write!(self, node, ruby_prism::visit_index_and_write_node)
-    }
 }
