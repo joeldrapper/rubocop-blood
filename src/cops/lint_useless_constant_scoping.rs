@@ -83,6 +83,24 @@ impl super::NativeCop for UselessConstantScoping {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Offenses and errors come only from a `casgn` after a bare
+        // `private`: skip the walk when the file has no such pair.
+        let nodes = file.nodes();
+        if nodes
+            .ids_of(super::nodes::Kind::ConstantWriteNode)
+            .is_empty()
+            && nodes
+                .ids_of(super::nodes::Kind::ConstantPathWriteNode)
+                .is_empty()
+        {
+            return vec![];
+        }
+        if !nodes
+            .calls()
+            .any(|(_, c)| c.receiver().is_none() && c.name().as_slice() == b"private")
+        {
+            return vec![];
+        }
         let mut w = Walker {
             file,
             offenses: vec![],

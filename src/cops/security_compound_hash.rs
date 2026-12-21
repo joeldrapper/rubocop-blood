@@ -46,12 +46,7 @@
 use super::util::{BlockKind, block_kind, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode,
-    ClassVariableOperatorWriteNode, ConstantOperatorWriteNode, ConstantPathOperatorWriteNode,
-    DefNode, GlobalVariableOperatorWriteNode, IndexOperatorWriteNode,
-    InstanceVariableOperatorWriteNode, LocalVariableOperatorWriteNode, Location, Node, Visit,
-};
+use ruby_prism::{BlockNode, CallNode, Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Security/CompoundHash";
@@ -98,25 +93,37 @@ impl super::NativeCop for CompoundHash {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        use super::nodes::Kind;
+        let nodes = file.nodes();
         let mut w = Walker {
             cfg: self,
-            in_hash_def: 0,
-            combinators: 0,
+            nodes,
             redundant: HashSet::new(),
             seen: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::LocalVariableOperatorWriteNode,
+            Kind::InstanceVariableOperatorWriteNode,
+            Kind::ClassVariableOperatorWriteNode,
+            Kind::GlobalVariableOperatorWriteNode,
+            Kind::ConstantOperatorWriteNode,
+            Kind::ConstantPathOperatorWriteNode,
+        ]) {
+            w.on_node(id);
+        }
         w.offenses
     }
 }
 
-struct Walker<'a> {
+struct Walker<'a, 'pr> {
     cfg: &'a Cfg,
-    /// Enclosing hash method definitions.
-    in_hash_def: usize,
-    /// Enclosing combinators (Parser ancestors).
-    combinators: usize,
+    nodes: &'a super::nodes::NodeIndex<'pr>,
     /// Ranges of the elements of arrays hashed with `.hash`.
     redundant: HashSet<(usize, usize)>,
     /// Ranges already reported.
@@ -149,7 +156,7 @@ fn hash_send(call: &CallNode<'_>) -> bool {
     !call.is_safe_navigation() && call.name().as_slice() == b"hash" && parser_arg_count(call) == 0
 }
 
-impl Walker<'_> {
+impl Walker<'_, '_> {
     fn add(&mut self, (begin, end): (usize, usize), msg: &str) {
         if self.seen.insert((begin, end)) {
             self.offenses.push(offense(
@@ -163,12 +170,47 @@ impl Walker<'_> {
         }
     }
 
-    /// Check 1 for a combinator at `r`; returns whether it is one.
-    fn combinator(&mut self, is: bool, r: (usize, usize)) -> bool {
-        if is && self.in_hash_def > 0 && self.combinators == 0 {
+    /// Check 1 for node `id`, a combinator (`is`) at `r`.
+    fn combinator(&mut self, id: super::nodes::Id, is: bool, r: (usize, usize)) {
+        if is && self.in_hash_def(id) && !self.under_combinator(id) {
             self.add(r, COMBINATOR_IN_HASH_MSG);
         }
-        is
+    }
+
+    /// Whether an ancestor of `id` is a hash method definition: a `def`
+    /// (receiver included) or a `define_method` call (receiver, arguments
+    /// and block).
+    fn in_hash_def(&self, id: super::nodes::Id) -> bool {
+        self.nodes.ancestors(id).any(|a| {
+            let n = self.nodes.node(a);
+            if let Some(d) = n.as_def_node() {
+                d.name().as_slice() == b"hash" && d.parameters().is_none()
+            } else if let Some(c) = n.as_call_node() {
+                self.dynamic_hash_def(&c)
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Whether a combinator is a Parser ancestor of `id`: an op-assign, or a
+    /// combinator call from anywhere but its literal block.
+    fn under_combinator(&self, id: super::nodes::Id) -> bool {
+        let nodes = self.nodes;
+        let mut child = id;
+        for a in nodes.ancestors(id) {
+            let n = nodes.node(a);
+            let is = if let Some(c) = n.as_call_node() {
+                combinator_send(&c) && nodes.kind(child) != super::nodes::Kind::BlockNode
+            } else {
+                op_write_operator(n).is_some_and(|op| OPS.contains(&op))
+            };
+            if is {
+                return true;
+            }
+            child = a;
+        }
+        false
     }
 
     /// Checks 2 and 3 for the Parser `send` of `.hash` on `recv` (range
@@ -236,147 +278,76 @@ impl Walker<'_> {
             && self.plain_block_without_args(&block)
     }
 
-    fn op_write<'pr>(&mut self, op: &[u8], loc: Location<'pr>, visit: impl FnOnce(&mut Self)) {
-        let is = self.combinator(OPS.contains(&op), range(&loc));
-        self.combinators += usize::from(is);
-        visit(self);
-        self.combinators -= usize::from(is);
+    fn on_node(&mut self, id: super::nodes::Id) {
+        let node = self.nodes.node(id);
+        if let Some(call) = node.as_call_node() {
+            let r = send_range(&call);
+            self.combinator(id, combinator_send(&call), r);
+            if hash_send(&call) {
+                self.hash_on(call.receiver(), r);
+            }
+            self.redundant_element(&call);
+            return;
+        }
+        if let Some(op) = op_write_operator(node) {
+            self.combinator(id, OPS.contains(&op), range(&node.location()));
+        }
+        // `(op_asgn (send recv :hash) ...)` and the `||=`/`&&=` forms.
+        let read = if let Some(n) = node.as_call_operator_write_node() {
+            Some((
+                n.is_safe_navigation(),
+                n.read_name(),
+                n.receiver(),
+                n.message_loc(),
+            ))
+        } else if let Some(n) = node.as_call_or_write_node() {
+            Some((
+                n.is_safe_navigation(),
+                n.read_name(),
+                n.receiver(),
+                n.message_loc(),
+            ))
+        } else if let Some(n) = node.as_call_and_write_node() {
+            Some((
+                n.is_safe_navigation(),
+                n.read_name(),
+                n.receiver(),
+                n.message_loc(),
+            ))
+        } else {
+            None
+        };
+        if let Some((safe, name, recv, msg)) = read
+            && !safe
+            && name.as_slice() == b"hash"
+        {
+            let start = node.location().start() as usize;
+            let end = msg.map_or(start, |m| m.end() as usize);
+            self.hash_on(recv, (start, end));
+        }
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let r = send_range(node);
-        let is = self.combinator(combinator_send(node), r);
-        if hash_send(node) {
-            self.hash_on(node.receiver(), r);
-        }
-        self.redundant_element(node);
-
-        let hash_def = self.dynamic_hash_def(node);
-        self.in_hash_def += usize::from(hash_def);
-        self.combinators += usize::from(is);
-        if let Some(recv) = node.receiver() {
-            self.visit(&recv);
-        }
-        if let Some(args) = node.arguments() {
-            self.visit_arguments_node(&args);
-        }
-        let block = node.block();
-        if let Some(b) = block
-            .as_ref()
-            .filter(|b| b.as_block_argument_node().is_some())
-        {
-            self.visit(b);
-        }
-        self.combinators -= usize::from(is);
-        if let Some(b) = block
-            .as_ref()
-            .filter(|b| b.as_block_argument_node().is_none())
-        {
-            self.visit(b);
-        }
-        self.in_hash_def -= usize::from(hash_def);
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        let hash_def = node.name().as_slice() == b"hash" && node.parameters().is_none();
-        self.in_hash_def += usize::from(hash_def);
-        ruby_prism::visit_def_node(self, node);
-        self.in_hash_def -= usize::from(hash_def);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            if !node.is_safe_navigation() && node.read_name().as_slice() == b"hash" {
-                let start = node.location().start() as usize;
-                let end = node.message_loc().map_or(start, |m| m.end() as usize);
-                w.hash_on(node.receiver(), (start, end));
-            }
-            ruby_prism::visit_call_operator_write_node(w, node);
-        });
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if !node.is_safe_navigation() && node.read_name().as_slice() == b"hash" {
-            let start = node.location().start() as usize;
-            let end = node.message_loc().map_or(start, |m| m.end() as usize);
-            self.hash_on(node.receiver(), (start, end));
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if !node.is_safe_navigation() && node.read_name().as_slice() == b"hash" {
-            let start = node.location().start() as usize;
-            let end = node.message_loc().map_or(start, |m| m.end() as usize);
-            self.hash_on(node.receiver(), (start, end));
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_index_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_local_variable_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_instance_variable_operator_write_node(
-        &mut self,
-        node: &InstanceVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_instance_variable_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_class_variable_operator_write_node(
-        &mut self,
-        node: &ClassVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_class_variable_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_global_variable_operator_write_node(
-        &mut self,
-        node: &GlobalVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_global_variable_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_constant_operator_write_node(&mut self, node: &ConstantOperatorWriteNode<'pr>) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_constant_operator_write_node(w, node)
-        });
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.op_write(op.as_slice(), node.location(), |w| {
-            ruby_prism::visit_constant_path_operator_write_node(w, node)
-        });
-    }
+/// The operator of an `op_asgn` (a `*OperatorWriteNode`).
+fn op_write_operator<'pr>(node: &Node<'pr>) -> Option<&'pr [u8]> {
+    let op = if let Some(n) = node.as_call_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_index_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_local_variable_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_instance_variable_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_class_variable_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_global_variable_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_constant_operator_write_node() {
+        n.binary_operator()
+    } else if let Some(n) = node.as_constant_path_operator_write_node() {
+        n.binary_operator()
+    } else {
+        return None;
+    };
+    Some(op.as_slice())
 }

@@ -43,10 +43,7 @@
 
 use super::util::{send_range, signed_numeric};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node,
-    Visit,
-};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/ArrayFirstLast";
@@ -91,7 +88,37 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if matches!(node.name().as_slice(), b"[]" | b"[]=") && !node.is_safe_navigation() {
+                    v.mark_children(node.receiver(), node.arguments());
+                }
+                v.on_send(&node);
+            } else if let Some(node) = node.as_index_operator_write_node() {
+                if !node.is_safe_navigation() {
+                    v.mark_children(node.receiver(), node.arguments());
+                }
+            } else if let Some(node) = node.as_index_or_write_node() {
+                if !node.is_safe_navigation() {
+                    v.mark_children(node.receiver(), node.arguments());
+                }
+            } else if let Some(node) = node.as_index_and_write_node() {
+                if !node.is_safe_navigation() {
+                    v.mark_children(node.receiver(), node.arguments());
+                }
+            } else if let Some(node) = node.as_index_target_node() {
+                v.mark_children(Some(node.receiver()), node.arguments());
+            }
+        }
         v.offenses
     }
 }
@@ -245,41 +272,5 @@ impl Checker {
             }],
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if matches!(node.name().as_slice(), b"[]" | b"[]=") && !node.is_safe_navigation() {
-            self.mark_children(node.receiver(), node.arguments());
-        }
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.mark_children(node.receiver(), node.arguments());
-        }
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.mark_children(node.receiver(), node.arguments());
-        }
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.mark_children(node.receiver(), node.arguments());
-        }
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        self.mark_children(Some(node.receiver()), node.arguments());
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

@@ -92,7 +92,9 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::AndNode) {
+            v.on_and(&node.as_and_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -145,13 +147,6 @@ enum Removal {
     Range(usize, usize),
     /// `IndexError` from `check_range_validity`, with its message.
     IndexError(String),
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
-        self.on_and(node);
-        ruby_prism::visit_and_node(self, node);
-    }
 }
 
 impl Checker<'_, '_> {

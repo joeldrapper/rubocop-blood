@@ -51,7 +51,7 @@ use super::util::{ParserEq, offense, send_range, signed_numeric};
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/CollectionQuerying";
 
@@ -107,10 +107,22 @@ impl super::ConfiguredCop for Cfg {
                 transcoded: !enc.is_binary() && enc.name != "UTF-8",
                 numblock: true,
             },
-            stack: vec![],
+            parent: None,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            // The old walk ran `on_send` from the generic enter hook, with
+            // the stack of the nodes that hook had entered.
+            if !nodes.entered(id) {
+                continue;
+            }
+            w.parent = nodes
+                .ancestors(id)
+                .find(|&a| nodes.entered(a))
+                .map(|a| nodes.node(a));
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -119,21 +131,10 @@ struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     cfg: &'a Cfg,
     eq: ParserEq<'a>,
-    stack: Vec<Node<'pr>>,
+    /// The nearest ancestor ruby-prism's visitor entered through `visit`
+    /// (the top of the old walk's stack).
+    parent: Option<&'a Node<'pr>>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(call) = node.as_call_node() {
-            self.on_send(&call);
-        }
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
 }
 
 fn range(node: &Node<'_>) -> (usize, usize) {
@@ -264,8 +265,7 @@ impl<'pr> Walker<'_, '_, 'pr> {
             return false;
         }
         let me = range(&node.as_node());
-        let n = self.stack.len();
-        let Some(parent) = n.checked_sub(1).map(|i| &self.stack[i]) else {
+        let Some(parent) = self.parent else {
             return false;
         };
         let is_me = |r: Option<Node<'_>>| r.is_some_and(|r| range(&r) == me);
