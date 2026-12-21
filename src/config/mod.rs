@@ -35,7 +35,7 @@ mod difftest;
 #[cfg(test)]
 mod fixture_tests;
 
-pub use config::{Config, CopConfig, RegistryOptions};
+pub use config::{Config, CopConfig, CopFilter, PathPatterns, RegistryOptions};
 pub use context::{Color, ConfigOptions, OutputSink, RubyCommand, Stream};
 pub use error::{ConfigError, ConfigErrorKind};
 pub use loader::{CliLoad, ConfigStore};

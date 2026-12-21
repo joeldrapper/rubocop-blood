@@ -2600,7 +2600,11 @@ mod reparse {
     }
 
     fn options(parser: Parser, magic: bool) -> ruby_prism::ParseOptions {
-        let opts = ruby_prism::Options::default().version(parser.version);
+        // `partial_script`, as upstream's parsers: a top-level `yield` is
+        // no error.
+        let opts = ruby_prism::Options::default()
+            .version(parser.version)
+            .partial_script(true);
         if magic {
             opts.build()
         } else {

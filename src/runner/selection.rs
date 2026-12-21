@@ -6,7 +6,7 @@
 use crate::bridge::pool::{ConfigDoc, CopSet};
 use crate::config::bridge::BridgeRegistry;
 use crate::config::value::hget;
-use crate::config::{Config, CopConfig, RegistryOptions, Value};
+use crate::config::{Config, CopConfig, CopFilter, RegistryOptions, Value};
 use crate::cops::ConfiguredCop;
 use crate::cops::mixins::variable_force::JOINING_COPS;
 use crate::directives::{CopIndex, DirectiveConfig};
@@ -82,14 +82,41 @@ pub struct ConfigPlan {
     /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
     /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
     pub prism_version: Option<ruby_prism::Version>,
-    /// Cops `RUBOCOP_NATIVE_EXPECT_NATIVE` lists that this configuration
-    /// would bridge, and why. The run stops at the first file one of them
-    /// would inspect (`expected_native_failed`), so a cop excluded from every
-    /// file under this configuration doesn't stop it.
-    pub expected_bridged: HashMap<String, String>,
     /// Why each cop without a native implementation for this configuration
     /// runs in the bridge (`RUBOCOP_NATIVE_STATS` names them).
     pub bridge_reasons: HashMap<String, String>,
+    /// Every mobilized cop, in registry order, with what the runner asks
+    /// of it on every file (looking these up by name for each cop on each
+    /// file was a measurable share of a run).
+    cops: Vec<PlanCop>,
+    cop_ix: HashMap<String, usize>,
+    /// The team (`enabled` without `Lint/RedundantCopDisableDirective`,
+    /// which runs after the others), as indexes into `cops`.
+    team: Vec<usize>,
+}
+
+/// One mobilized cop of a [`ConfigPlan`].
+pub struct PlanCop {
+    pub name: String,
+    /// Its index in the plan's cops (see [`ConfigPlan::team_order`]).
+    pub ix: usize,
+    pub native: Option<Arc<dyn ConfiguredCop>>,
+    /// One of the cops sharing upstream's `VariableForce`.
+    pub joining: bool,
+    /// When `RUBOCOP_NATIVE_EXPECT_NATIVE` lists it and this configuration
+    /// bridges it, why. The run stops at the first file it would inspect
+    /// (`expected_native_failed`), so a cop excluded from every file under
+    /// this configuration doesn't stop it.
+    pub expected_bridged: Option<String>,
+    filter: OnceLock<Arc<CopFilter>>,
+    badge: OnceLock<Arc<CopConfig>>,
+}
+
+impl PlanCop {
+    /// [`Config::cop_filter`], cached.
+    pub fn filter(&self, config: &Config) -> &CopFilter {
+        self.filter.get_or_init(|| config.cop_filter(&self.name))
+    }
 }
 
 /// The Prism version `ProcessedSource#parser_class` picks for
@@ -279,9 +306,34 @@ impl ConfigPlan {
                 bridge_reasons.insert(n.clone(), why.to_string());
             }
         }
+        let cops: Vec<PlanCop> = names
+            .iter()
+            .enumerate()
+            .map(|(ix, n)| PlanCop {
+                name: n.clone(),
+                ix,
+                native: native.get(n).cloned(),
+                joining: JOINING_COPS.contains(&n.as_str()),
+                expected_bridged: expected_bridged.get(n).cloned(),
+                filter: OnceLock::new(),
+                badge: OnceLock::new(),
+            })
+            .collect();
+        let cop_ix: HashMap<String, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+        let team = enabled
+            .iter()
+            .filter(|n| *n != REDUNDANT_DIRECTIVE_COP)
+            .filter_map(|n| cop_ix.get(n).copied())
+            .collect();
         ConfigPlan {
+            cops,
+            cop_ix,
+            team,
             prism_version: prism,
-            expected_bridged,
             bridge_reasons,
             enabled_set: enabled.iter().cloned().collect(),
             mobilized: names,
@@ -297,6 +349,40 @@ impl ConfigPlan {
             autocorrect: sel.autocorrect,
             stdin: sel.stdin,
         }
+    }
+
+    /// A mobilized cop.
+    pub fn cop(&self, cop: &str) -> Option<&PlanCop> {
+        self.cop_ix.get(cop).map(|&i| &self.cops[i])
+    }
+
+    /// The team for a file with these opted-in standby cops, in order.
+    pub fn team(&self, standby: &[String]) -> Vec<&PlanCop> {
+        self.team
+            .iter()
+            .map(|&i| &self.cops[i])
+            .chain(
+                standby
+                    .iter()
+                    .filter(|n| *n != REDUNDANT_DIRECTIVE_COP)
+                    .filter_map(|n| self.cop(n)),
+            )
+            .collect()
+    }
+
+    /// Each cop's position in `team`, by [`PlanCop::ix`] (`usize::MAX`
+    /// for cops not in it).
+    pub fn team_order(&self, team: &[&PlanCop]) -> Vec<usize> {
+        let mut order = vec![usize::MAX; self.cops.len()];
+        for (i, c) in team.iter().enumerate() {
+            order[c.ix] = i;
+        }
+        order
+    }
+
+    /// [`Self::badge_config`], cached in the cop.
+    pub fn cop_badge_config<'a>(&self, cop: &'a PlanCop) -> &'a Arc<CopConfig> {
+        cop.badge.get_or_init(|| self.badge_config(&cop.name))
     }
 
     pub fn native(&self, cop: &str) -> Option<&Arc<dyn ConfiguredCop>> {

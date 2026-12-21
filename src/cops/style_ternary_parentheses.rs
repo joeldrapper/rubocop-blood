@@ -437,9 +437,12 @@ impl<'pr> Checker<'_, '_, 'pr> {
                 let from = byte_at_char(&corrected, bc, binary);
                 let to = byte_at_char(&corrected, ec, binary).max(from);
                 let frag = &corrected[from..to];
+                // `partial_script`, as upstream's parsers: a top-level
+                // `yield` is no error.
                 let opts = ruby_prism::Options::default()
                     .encoding("UTF-8")
                     .encoding_locked(true)
+                    .partial_script(true)
                     .build();
                 let parse = ruby_prism::parse_with_options(frag, &opts);
                 if parse.errors().next().is_some() {
@@ -482,7 +485,8 @@ impl<'pr> Checker<'_, '_, 'pr> {
                 } else {
                     &corrected
                 };
-                let parse = ruby_prism::parse(text);
+                let opts = ruby_prism::Options::default().partial_script(true).build();
+                let parse = ruby_prism::parse_with_options(text, &opts);
                 if parse.errors().next().is_some() {
                     return false;
                 }
