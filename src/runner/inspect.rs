@@ -1335,9 +1335,21 @@ fn run_native(
     });
     let file = crate::rstring::os_text(fctx.path.as_os_str());
     let opt_in = cc.map(CommentConfig::opt_in_cops).filter(|o| !o.is_empty());
+    // Cops share Include/Exclude patterns: each distinct pair is matched
+    // against the file once.
+    let matched: std::cell::RefCell<Vec<(usize, bool)>> = Default::default();
     let runs = |cop: &PlanCop| {
         let f = cop.filter(config);
-        config.filter_relevant_file(f, &file)
+        let selects = |p: &crate::config::PathPatterns| {
+            if let Some(&(_, m)) = matched.borrow().iter().find(|(id, _)| *id == p.id) {
+                return m;
+            }
+            let m = config.paths_select(p, &file);
+            matched.borrow_mut().push((p.id, m));
+            m
+        };
+        f.gems_ok()
+            && f.paths().is_none_or(selects)
             && (f.supports_targets() || opt_in.is_some_and(|o| o.contains(&cop.name)))
     };
     // The cops sharing this group's `VariableForce` (upstream's one force
