@@ -17,13 +17,10 @@
 //! correction (upstream's corrector block stays empty). Otherwise the
 //! correction replaces the receiver constant's name with `Time`.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{is_global_const, send_range};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ArgumentsNode, BlockArgumentNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
-    CallOrWriteNode, CallTargetNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    IndexTargetNode, Node, Visit,
-};
+use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/DateTime";
 
@@ -67,16 +64,28 @@ impl super::NativeCop for DateTime {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(self.disallow_coercion, &file.parse.node())
+        check(self.disallow_coercion, file.nodes())
     }
 }
 
-fn check(disallow_coercion: bool, root: &Node<'_>) -> Vec<Offense> {
+fn check(disallow_coercion: bool, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         disallow_coercion,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::IndexOperatorWriteNode,
+        Kind::IndexOrWriteNode,
+        Kind::IndexAndWriteNode,
+        Kind::CallTargetNode,
+        Kind::IndexTargetNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -229,109 +238,96 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let (begin, end) = send_range(node);
-        self.on_send(Send {
-            receiver: node.receiver(),
-            name: node.name().as_slice(),
-            args: node.arguments(),
-            block_arg: block_arg(node),
-            begin,
-            end,
-        });
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.on_call_write(
-            node.receiver(),
-            node.read_name().as_slice(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.on_call_write(
-            node.receiver(),
-            node.read_name().as_slice(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.on_call_write(
-            node.receiver(),
-            node.read_name().as_slice(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-            node.location().start() as usize,
-        );
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        let receiver = node.receiver();
-        let begin = receiver.location().start() as usize;
-        self.on_send(Send {
-            receiver: Some(receiver),
-            name: node.name().as_slice(),
-            args: None,
-            block_arg: None,
-            begin,
-            end: node.message_loc().end() as usize,
-        });
-        ruby_prism::visit_call_target_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        let receiver = node.receiver();
-        let begin = receiver.location().start() as usize;
-        self.on_send(Send {
-            receiver: Some(receiver),
-            name: b"[]=",
-            args: node.arguments(),
-            block_arg: node.block(),
-            begin,
-            end: node.closing_loc().end() as usize,
-        });
-        ruby_prism::visit_index_target_node(self, node);
+impl<'pr> Checker {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_call_node() {
+            let node = &node;
+            let (begin, end) = send_range(node);
+            self.on_send(Send {
+                receiver: node.receiver(),
+                name: node.name().as_slice(),
+                args: node.arguments(),
+                block_arg: block_arg(node),
+                begin,
+                end,
+            });
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            let node = &node;
+            self.on_call_write(
+                node.receiver(),
+                node.read_name().as_slice(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_call_or_write_node() {
+            let node = &node;
+            self.on_call_write(
+                node.receiver(),
+                node.read_name().as_slice(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            let node = &node;
+            self.on_call_write(
+                node.receiver(),
+                node.read_name().as_slice(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_index_operator_write_node() {
+            let node = &node;
+            self.on_index_write(
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc().end() as usize,
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_index_or_write_node() {
+            let node = &node;
+            self.on_index_write(
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc().end() as usize,
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_index_and_write_node() {
+            let node = &node;
+            self.on_index_write(
+                node.receiver(),
+                node.arguments(),
+                node.block(),
+                node.closing_loc().end() as usize,
+                node.location().start() as usize,
+            );
+        } else if let Some(node) = n.as_call_target_node() {
+            let node = &node;
+            let receiver = node.receiver();
+            let begin = receiver.location().start() as usize;
+            self.on_send(Send {
+                receiver: Some(receiver),
+                name: node.name().as_slice(),
+                args: None,
+                block_arg: None,
+                begin,
+                end: node.message_loc().end() as usize,
+            });
+        } else if let Some(node) = n.as_index_target_node() {
+            let node = &node;
+            let receiver = node.receiver();
+            let begin = receiver.location().start() as usize;
+            self.on_send(Send {
+                receiver: Some(receiver),
+                name: b"[]=",
+                args: node.arguments(),
+                block_arg: node.block(),
+                begin,
+                end: node.closing_loc().end() as usize,
+            });
+        }
     }
 }
 
@@ -341,7 +337,7 @@ mod tests {
 
     fn run(disallow: bool, src: &str) -> Vec<(usize, usize, &'static str, Option<String>)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(disallow, &parse.node())
+        check(disallow, &NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| {
                 let msg = if o.message == CLASS_MSG {

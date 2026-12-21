@@ -21,11 +21,12 @@
 //! configurations go to the bridge. `LengthThreshold` is obsolete (a
 //! warning) and ignored, as upstream ignores it.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ArgumentsNode, BlockArgumentNode, Location, Node, Visit};
+use ruby_prism::{ArgumentsNode, BlockArgumentNode, Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Metrics/CollectionLiteralLength";
@@ -78,10 +79,28 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(KINDS) {
+            check_node(&mut c, nodes.node(id));
+        }
         c.offenses
     }
 }
+
+/// The kinds the old walk's `visit_*` overrides checked.
+const KINDS: &[Kind] = &[
+    Kind::ArrayNode,
+    Kind::HashNode,
+    Kind::KeywordHashNode,
+    Kind::RescueNode,
+    Kind::CallNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::CallAndWriteNode,
+];
 
 struct Checker {
     max: f64,
@@ -168,109 +187,91 @@ fn call_end(node: &ruby_prism::CallNode<'_>) -> usize {
     end
 }
 
-macro_rules! call_write {
-    ($visit:ident, $walk:ident, $ty:ident) => {
-        fn $visit(&mut self, node: &ruby_prism::$ty<'pr>) {
-            if node.read_name().as_slice() == b"[]"
-                && let Some(m) = node.message_loc()
-            {
-                self.check_set_index(
-                    node.receiver(),
-                    node.is_safe_navigation(),
-                    None,
-                    None,
-                    m.end() as usize,
-                );
-            }
-            ruby_prism::$walk(self, node);
-        }
-    };
-}
-
-macro_rules! index_write {
-    ($visit:ident, $walk:ident, $ty:ident) => {
-        fn $visit(&mut self, node: &ruby_prism::$ty<'pr>) {
-            self.check_set_index(
-                node.receiver(),
-                node.is_safe_navigation(),
-                node.arguments(),
-                node.block(),
-                node.closing_loc().end() as usize,
-            );
-            ruby_prism::$walk(self, node);
-        }
-    };
-}
-
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
-        self.check_loc(node.elements().len(), node.location());
-        ruby_prism::visit_array_node(self, node);
-    }
-
-    fn visit_hash_node(&mut self, node: &ruby_prism::HashNode<'pr>) {
-        self.check_loc(node.elements().len(), node.location());
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &ruby_prism::KeywordHashNode<'pr>) {
-        self.check_loc(node.elements().len(), node.location());
-        ruby_prism::visit_keyword_hash_node(self, node);
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let exceptions = node.exceptions();
+/// Checks one node of the kinds the cop looks at ([`KINDS`]).
+fn check_node(c: &mut Checker, node: &Node<'_>) {
+    if let Some(n) = node.as_array_node() {
+        c.check_loc(n.elements().len(), n.location());
+    } else if let Some(n) = node.as_hash_node() {
+        c.check_loc(n.elements().len(), n.location());
+    } else if let Some(n) = node.as_keyword_hash_node() {
+        c.check_loc(n.elements().len(), n.location());
+    } else if let Some(n) = node.as_rescue_node() {
+        let exceptions = n.exceptions();
         let mut iter = exceptions.iter();
         if let Some(first) = iter.next() {
             let begin = first.location().start() as usize;
             let end = iter.last().unwrap_or(first).location().end() as usize;
-            self.check(exceptions.len(), begin, end);
+            c.check(exceptions.len(), begin, end);
         }
-        ruby_prism::visit_rescue_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if node.name().as_slice() == b"[]" {
-            let block_arg = node.block().and_then(|b| b.as_block_argument_node());
-            self.check_set_index(
-                node.receiver(),
-                node.is_safe_navigation(),
-                node.arguments(),
+    } else if let Some(n) = node.as_call_node() {
+        if n.name().as_slice() == b"[]" {
+            let block_arg = n.block().and_then(|b| b.as_block_argument_node());
+            c.check_set_index(
+                n.receiver(),
+                n.is_safe_navigation(),
+                n.arguments(),
                 block_arg,
-                call_end(node),
+                call_end(&n),
             );
         }
-        ruby_prism::visit_call_node(self, node);
+    } else if let Some(n) = node.as_index_operator_write_node() {
+        c.check_set_index(
+            n.receiver(),
+            n.is_safe_navigation(),
+            n.arguments(),
+            n.block(),
+            n.closing_loc().end() as usize,
+        );
+    } else if let Some(n) = node.as_index_or_write_node() {
+        c.check_set_index(
+            n.receiver(),
+            n.is_safe_navigation(),
+            n.arguments(),
+            n.block(),
+            n.closing_loc().end() as usize,
+        );
+    } else if let Some(n) = node.as_index_and_write_node() {
+        c.check_set_index(
+            n.receiver(),
+            n.is_safe_navigation(),
+            n.arguments(),
+            n.block(),
+            n.closing_loc().end() as usize,
+        );
+    } else if let Some(n) = node.as_call_operator_write_node() {
+        if n.read_name().as_slice() == b"[]"
+            && let Some(m) = n.message_loc()
+        {
+            c.check_set_index(
+                n.receiver(),
+                n.is_safe_navigation(),
+                None,
+                None,
+                m.end() as usize,
+            );
+        }
+    } else if let Some(n) = node.as_call_or_write_node() {
+        if n.read_name().as_slice() == b"[]"
+            && let Some(m) = n.message_loc()
+        {
+            c.check_set_index(
+                n.receiver(),
+                n.is_safe_navigation(),
+                None,
+                None,
+                m.end() as usize,
+            );
+        }
+    } else if let Some(n) = node.as_call_and_write_node()
+        && n.read_name().as_slice() == b"[]"
+        && let Some(m) = n.message_loc()
+    {
+        c.check_set_index(
+            n.receiver(),
+            n.is_safe_navigation(),
+            None,
+            None,
+            m.end() as usize,
+        );
     }
-
-    index_write!(
-        visit_index_operator_write_node,
-        visit_index_operator_write_node,
-        IndexOperatorWriteNode
-    );
-    index_write!(
-        visit_index_or_write_node,
-        visit_index_or_write_node,
-        IndexOrWriteNode
-    );
-    index_write!(
-        visit_index_and_write_node,
-        visit_index_and_write_node,
-        IndexAndWriteNode
-    );
-    call_write!(
-        visit_call_operator_write_node,
-        visit_call_operator_write_node,
-        CallOperatorWriteNode
-    );
-    call_write!(
-        visit_call_or_write_node,
-        visit_call_or_write_node,
-        CallOrWriteNode
-    );
-    call_write!(
-        visit_call_and_write_node,
-        visit_call_and_write_node,
-        CallAndWriteNode
-    );
 }

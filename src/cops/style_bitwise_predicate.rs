@@ -26,11 +26,12 @@
 //! sources (`Range#source`: UTF-8, CRLF as LF; a binary source's bytes
 //! kept, and its message a binary string as upstream's `format`).
 
+use super::nodes::NodeIndex;
 use super::util::send_range;
 use super::util::{ParserEq, parser_args, signed_numeric};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/BitwisePredicate";
 
@@ -85,7 +86,7 @@ impl super::ConfiguredCop for Configured {
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
             numblock: true,
         };
-        let mut offenses = check(file.source, &file.parse.node(), &eq, whitequark);
+        let mut offenses = check(file.source, file.nodes(), &eq, whitequark);
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -95,7 +96,7 @@ impl super::ConfiguredCop for Configured {
 
 pub fn check(
     source: &SourceFile,
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     eq: &ParserEq<'_>,
     whitequark: bool,
 ) -> Vec<Offense> {
@@ -105,7 +106,9 @@ pub fn check(
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.check_call(&node);
+    }
     v.offenses
 }
 
@@ -264,13 +267,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,7 +285,7 @@ mod tests {
             transcoded: false,
             numblock: true,
         };
-        let mut offs: Vec<_> = check(&source, &result.node(), &eq, true)
+        let mut offs: Vec<_> = check(&source, &NodeIndex::build(&result.node()), &eq, true)
             .into_iter()
             .map(|o| {
                 let r = String::from_utf8(o.edits[0].replacement.clone()).unwrap();

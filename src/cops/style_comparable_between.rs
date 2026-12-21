@@ -27,7 +27,7 @@
 
 use super::style_redundant_self_assignment::parser_eq;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{AndNode, CallNode, Node, Visit};
+use ruby_prism::{AndNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ComparableBetween";
 pub const COP: super::Cop = super::Cop {
@@ -82,7 +82,12 @@ impl super::ConfiguredCop for Configured {
                 forwarding: 0,
             },
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(super::nodes::Kind::AndNode) {
+            // The old walk's `forwarding`, set on entering each scope.
+            v.eq.forwarding = forwarding_at(nodes, id);
+            v.on_and(&node.as_and_node().unwrap());
+        }
         for o in &mut v.offenses {
             o.correction_safe = self.safe;
         }
@@ -220,52 +225,38 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
-        self.on_and(node);
-        ruby_prism::visit_and_node(self, node);
+/// `forwarding` at node `id`: the anonymous parameters of the innermost
+/// method whose body holds it, none in class, module and singleton class
+/// bodies (and anywhere in a module, constant path included). A method's
+/// receiver and parameters, a class's constant path and superclass and a
+/// singleton class's expression take the enclosing scope's.
+fn forwarding_at(nodes: &super::nodes::NodeIndex<'_>, id: super::nodes::Id) -> u8 {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let c = nodes.node(child).location();
+        let is_body = |body: Option<Node<'_>>| {
+            body.is_some_and(|b| {
+                let l = b.location();
+                (l.start(), l.end()) == (c.start(), c.end())
+            })
+        };
+        let n = nodes.node(a);
+        if let Some(d) = n.as_def_node() {
+            if is_body(d.body()) {
+                return parser_eq::def_forwarding(d.parameters());
+            }
+        } else if let Some(k) = n.as_class_node() {
+            if is_body(k.body()) {
+                return 0;
+            }
+        } else if n.as_module_node().is_some() {
+            return 0;
+        } else if let Some(k) = n.as_singleton_class_node()
+            && is_body(k.body())
+        {
+            return 0;
+        }
+        child = a;
     }
-
-    // `forwarding`: a method's anonymous parameters, none in class bodies.
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let outer = self.eq.forwarding;
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(p) = node.parameters() {
-            self.visit(&p.as_node());
-        }
-        self.eq.forwarding = parser_eq::def_forwarding(node.parameters());
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.visit(&node.constant_path());
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        ruby_prism::visit_module_node(self, node);
-        self.eq.forwarding = outer;
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.visit(&node.expression());
-        let outer = std::mem::take(&mut self.eq.forwarding);
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.eq.forwarding = outer;
-    }
+    0
 }

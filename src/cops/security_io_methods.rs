@@ -33,10 +33,11 @@
 //!   non-ASCII source is taken as valid (an invalid `\x` escape next to a
 //!   literal non-ASCII character in such a file is not reproduced).
 
+use super::nodes::Kind;
 use super::util::{offense, parser_sexp, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Security/IoMethods";
 
@@ -86,7 +87,15 @@ impl super::ConfiguredCop for Cfg {
             transcoded: !enc.is_binary() && enc.name != "UTF-8",
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -273,54 +282,51 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
-            let first = node
-                .arguments()
-                .and_then(|a| a.arguments().iter().next())
-                .or_else(|| {
-                    node.block()
-                        .filter(|b| b.as_block_argument_node().is_some())
-                });
-            self.check(
-                node.name().as_slice(),
+impl<'pr> Walker<'_, '_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_call_node() {
+            let node = &node;
+            if !node.is_safe_navigation() {
+                let first = node
+                    .arguments()
+                    .and_then(|a| a.arguments().iter().next())
+                    .or_else(|| {
+                        node.block()
+                            .filter(|b| b.as_block_argument_node().is_some())
+                    });
+                self.check(
+                    node.name().as_slice(),
+                    node.receiver(),
+                    first,
+                    send_range(node),
+                );
+            }
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            let node = &node;
+            self.op_asgn(
+                node.read_name().as_slice(),
                 node.receiver(),
-                first,
-                send_range(node),
+                node.call_operator_loc(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_or_write_node() {
+            let node = &node;
+            self.op_asgn(
+                node.read_name().as_slice(),
+                node.receiver(),
+                node.call_operator_loc(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            let node = &node;
+            self.op_asgn(
+                node.read_name().as_slice(),
+                node.receiver(),
+                node.call_operator_loc(),
+                node.message_loc(),
             );
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.op_asgn(
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 
