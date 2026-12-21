@@ -106,3 +106,22 @@ insertions at one position combine; two different replacements of one
 range clobber, and the whole cop's correction is dropped). Flat edits
 lose that, so Rust could not reproduce upstream's output. With trees,
 `-a` and `-A` give 0 diffs on the whole corpus and spec suites.
+
+## 2026-12-18: Shared walk as a per-file node index (Joel approved the pass, 2026-12-18)
+
+Native cops no longer walk the Prism tree themselves. `FileContext::nodes()`
+walks each file once into a `NodeIndex` (`src/cops/nodes/`): every node in
+ruby-prism's visit order, with its Prism parent, the end of its subtree,
+whether the visitor's enter hooks see it (`entered`), and per-kind lists in
+walk order. Cops loop over the kinds they need.
+
+Why an index rather than one walk calling every cop's callbacks (the
+Commissioner shape): cops still run one at a time in team order, so each
+cop's offenses, errors and corrections come out exactly as before and the
+runner did not change; cops could move over one by one, each with zero
+diffs. Measured on rails (4 cores, default config) before the change: a bare
+walk cost about as much as a typical cop's whole run, so ~10–12 s of 25 s of
+cop thread time was the same walk repeated. After converting 326 default cops
+(PR 477): rails 6.9 s → 3.6 s cold, corpus total 14.0 s → 8.4 s, index build
+0.08 s per rails run. Cops with scope machines or a visit order that isn't
+preorder keep their own walk, some behind an exact early exit.
