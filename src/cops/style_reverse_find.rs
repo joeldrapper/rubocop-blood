@@ -21,12 +21,11 @@
 //! (the dot, newlines, comments) is replaced too, as upstream does. The
 //! minimum target Ruby (4.0) is applied by the runner.
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node, Visit,
-};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/ReverseFind";
 const MSG: &str = "Use `rfind` instead.";
@@ -64,13 +63,20 @@ impl super::NativeCop for ReverseFind {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &Node<'_>) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Visitor { offenses: vec![] };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::CallOperatorWriteNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -131,31 +137,24 @@ impl Visitor {
     }
 }
 
-impl<'pr> Visit<'pr> for Visitor {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if is_find(node.read_name().as_slice()) {
+impl Visitor {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_call_node() {
+            self.on_call(&node);
+        } else if let Some(node) = n.as_call_or_write_node() {
+            if is_find(node.read_name().as_slice()) {
+                self.report(reverse_selector(node.receiver()), node.message_loc());
+            }
+        } else if let Some(node) = n.as_call_and_write_node() {
+            if is_find(node.read_name().as_slice()) {
+                self.report(reverse_selector(node.receiver()), node.message_loc());
+            }
+        } else if let Some(node) = n.as_call_operator_write_node()
+            && is_find(node.read_name().as_slice())
+        {
             self.report(reverse_selector(node.receiver()), node.message_loc());
         }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if is_find(node.read_name().as_slice()) {
-            self.report(reverse_selector(node.receiver()), node.message_loc());
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        if is_find(node.read_name().as_slice()) {
-            self.report(reverse_selector(node.receiver()), node.message_loc());
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 }
 
@@ -165,7 +164,7 @@ mod tests {
 
     fn run(src: &str) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node())
+        check(&NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| (o.begin, o.end))
             .collect()

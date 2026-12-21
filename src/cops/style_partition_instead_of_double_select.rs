@@ -30,12 +30,11 @@
 //! * `range_with_surrounding_space(side: :left)` runs on the raw source: a
 //!   `\r` before each `\n` it steps over goes with it.
 
+use super::nodes::Kind;
 use super::util::{BlockParams, ParserEq, column, line0, literal_block, offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    BeginNode, BlockNode, CallNode, LocalVariableWriteNode, Node, StatementsNode, Visit,
-};
+use ruby_prism::{BlockNode, CallNode, LocalVariableWriteNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/PartitionInsteadOfDoubleSelect";
@@ -101,7 +100,10 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::BeginNode, Kind::StatementsNode]) {
+            v.on_walk_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -547,29 +549,28 @@ fn build_partition_call(call: &CallNode<'_>, text: impl Fn(usize, usize) -> Vec<
     out
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        if node.rescue_clause().is_none()
-            && node.ensure_clause().is_none()
-            && let Some(s) = node.statements()
-        {
-            let l = s.location();
-            self.kwbegin.insert((l.start() as usize, l.end() as usize));
-        }
-        ruby_prism::visit_begin_node(self, node);
-    }
-
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        let l = node.location();
-        if !self
-            .kwbegin
-            .contains(&(l.start() as usize, l.end() as usize))
-        {
-            let list: Vec<Node<'pr>> = node.body().iter().collect();
-            if list.len() >= 2 {
-                self.check_statements(&list);
+impl<'pr> Checker<'_, '_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_walk_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_begin_node() {
+            if node.rescue_clause().is_none()
+                && node.ensure_clause().is_none()
+                && let Some(s) = node.statements()
+            {
+                let l = s.location();
+                self.kwbegin.insert((l.start() as usize, l.end() as usize));
+            }
+        } else if let Some(node) = n.as_statements_node() {
+            let l = node.location();
+            if !self
+                .kwbegin
+                .contains(&(l.start() as usize, l.end() as usize))
+            {
+                let list: Vec<Node<'pr>> = node.body().iter().collect();
+                if list.len() >= 2 {
+                    self.check_statements(&list);
+                }
             }
         }
-        ruby_prism::visit_statements_node(self, node);
     }
 }

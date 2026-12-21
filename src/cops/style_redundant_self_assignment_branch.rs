@@ -28,8 +28,9 @@
 //!   body are true; ternary branches, parentheses, `#{}`, `BEGIN`/`END`, a
 //!   rescue modifier's rescue value and every expression position are false.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Node, StatementsNode, Visit};
+use ruby_prism::{Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/RedundantSelfAssignmentBranch";
@@ -72,7 +73,7 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(file.source, &file.parse.node());
+        let mut offenses = check(file.source, file.nodes());
         for o in &mut offenses {
             o.correction_safe = self.safe;
         }
@@ -81,7 +82,7 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &crate::source::SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &crate::source::SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         src: &source.raw,
@@ -89,7 +90,34 @@ pub fn check(source: &crate::source::SourceFile, root: &Node<'_>) -> Vec<Offense
         statements: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    // Every container marks its statements before they are reached.
+    for id in nodes.ids_of_any(&[
+        Kind::LocalVariableWriteNode,
+        Kind::ProgramNode,
+        Kind::BeginNode,
+        Kind::RescueNode,
+        Kind::EnsureNode,
+        Kind::RescueModifierNode,
+        Kind::DefNode,
+        Kind::BlockNode,
+        Kind::LambdaNode,
+        Kind::ClassNode,
+        Kind::ModuleNode,
+        Kind::SingletonClassNode,
+        Kind::IfNode,
+        Kind::UnlessNode,
+        Kind::CaseNode,
+        Kind::CaseMatchNode,
+        Kind::WhenNode,
+        Kind::InNode,
+        Kind::WhileNode,
+        Kind::UntilNode,
+        Kind::ForNode,
+        Kind::PreExecutionNode,
+        Kind::PostExecutionNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -298,140 +326,76 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        self.on_lvasgn(node);
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-
-    fn visit_program_node(&mut self, node: &ruby_prism::ProgramNode<'pr>) {
-        self.mark(Some(node.statements()), true);
-        ruby_prism::visit_program_node(self, node);
-    }
-
-    fn visit_begin_node(&mut self, node: &ruby_prism::BeginNode<'pr>) {
-        self.mark(node.statements(), true);
-        if let Some(e) = node.else_clause() {
-            self.mark(e.statements(), true);
-        }
-        ruby_prism::visit_begin_node(self, node);
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_rescue_node(self, node);
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_ensure_node(self, node);
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &ruby_prism::RescueModifierNode<'pr>) {
-        // Parser: `(rescue body (resbody nil nil value) nil)`; only the body's
-        // parent is a statement body.
-        if let Some(w) = node.expression().as_local_variable_write_node() {
-            self.statements.insert(w.location().start() as usize);
-        }
-        ruby_prism::visit_rescue_modifier_node(self, node);
-    }
-
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_module_node(self, node);
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.mark_body(node.body());
-        ruby_prism::visit_singleton_class_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        // A ternary's branches (one statement each) are not statements.
-        if node.if_keyword_loc().is_some() {
+impl<'pr> Checker<'_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_local_variable_write_node() {
+            self.on_lvasgn(&node);
+        } else if let Some(node) = n.as_program_node() {
+            self.mark(Some(node.statements()), true);
+        } else if let Some(node) = n.as_begin_node() {
             self.mark(node.statements(), true);
-            if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
+            if let Some(e) = node.else_clause() {
                 self.mark(e.statements(), true);
             }
+        } else if let Some(node) = n.as_rescue_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_ensure_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_rescue_modifier_node() {
+            // Parser: `(rescue body (resbody nil nil value) nil)`; only the body's
+            // parent is a statement body.
+            if let Some(w) = node.expression().as_local_variable_write_node() {
+                self.statements.insert(w.location().start() as usize);
+            }
+        } else if let Some(node) = n.as_def_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_block_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_lambda_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_class_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_module_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_singleton_class_node() {
+            self.mark_body(node.body());
+        } else if let Some(node) = n.as_if_node() {
+            // A ternary's branches (one statement each) are not statements.
+            if node.if_keyword_loc().is_some() {
+                self.mark(node.statements(), true);
+                if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
+                    self.mark(e.statements(), true);
+                }
+            }
+        } else if let Some(node) = n.as_unless_node() {
+            self.mark(node.statements(), true);
+            if let Some(e) = node.else_clause() {
+                self.mark(e.statements(), true);
+            }
+        } else if let Some(node) = n.as_case_node() {
+            if let Some(e) = node.else_clause() {
+                self.mark(e.statements(), true);
+            }
+        } else if let Some(node) = n.as_case_match_node() {
+            if let Some(e) = node.else_clause() {
+                self.mark(e.statements(), true);
+            }
+        } else if let Some(node) = n.as_when_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_in_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_while_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_until_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_for_node() {
+            self.mark(node.statements(), true);
+        } else if let Some(node) = n.as_pre_execution_node() {
+            self.mark(node.statements(), false);
+        } else if let Some(node) = n.as_post_execution_node() {
+            self.mark(node.statements(), false);
         }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        self.mark(node.statements(), true);
-        if let Some(e) = node.else_clause() {
-            self.mark(e.statements(), true);
-        }
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
-        if let Some(e) = node.else_clause() {
-            self.mark(e.statements(), true);
-        }
-        ruby_prism::visit_case_node(self, node);
-    }
-
-    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
-        if let Some(e) = node.else_clause() {
-            self.mark(e.statements(), true);
-        }
-        ruby_prism::visit_case_match_node(self, node);
-    }
-
-    fn visit_when_node(&mut self, node: &ruby_prism::WhenNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_when_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_in_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_for_node(&mut self, node: &ruby_prism::ForNode<'pr>) {
-        self.mark(node.statements(), true);
-        ruby_prism::visit_for_node(self, node);
-    }
-
-    fn visit_pre_execution_node(&mut self, node: &ruby_prism::PreExecutionNode<'pr>) {
-        self.mark(node.statements(), false);
-        ruby_prism::visit_pre_execution_node(self, node);
-    }
-
-    fn visit_post_execution_node(&mut self, node: &ruby_prism::PostExecutionNode<'pr>) {
-        self.mark(node.statements(), false);
-        ruby_prism::visit_post_execution_node(self, node);
     }
 }
 
@@ -443,7 +407,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = crate::source::SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&file, &result.node())
+        check(&file, &NodeIndex::build(&result.node()))
     }
 
     fn corrected(src: &str) -> String {

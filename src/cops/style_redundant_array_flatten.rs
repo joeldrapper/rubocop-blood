@@ -16,8 +16,9 @@
 //! `flatten` makes the parent a `block` (no offense); a `&blk` on `join` is
 //! an argument (no offense).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantArrayFlatten";
 
@@ -59,7 +60,7 @@ impl super::NativeCop for RedundantArrayFlatten {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
             .into_iter()
             .map(|(begin, end)| {
                 let mut o = super::util::offense(
@@ -83,9 +84,16 @@ impl super::ConfiguredCop for Configured {
 }
 
 /// The offense ranges (byte offsets) in a parse.
-pub fn check(root: &Node<'_>) -> Vec<(usize, usize)> {
+pub fn check(nodes: &NodeIndex<'_>) -> Vec<(usize, usize)> {
     let mut v = Checker { ranges: vec![] };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.ranges
 }
 
@@ -93,42 +101,35 @@ struct Checker {
     ranges: Vec<(usize, usize)>,
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"join"
-            && join_args_match(node)
-            && let Some(r) = node.receiver()
-        {
-            self.flatten_receiver(&r);
+impl Checker {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_call_node() {
+            if node.name().as_slice() == b"join"
+                && join_args_match(&node)
+                && let Some(r) = node.receiver()
+            {
+                self.flatten_receiver(&r);
+            }
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            if node.read_name().as_slice() == b"join"
+                && let Some(r) = node.receiver()
+            {
+                self.flatten_receiver(&r);
+            }
+        } else if let Some(node) = n.as_call_or_write_node() {
+            if node.read_name().as_slice() == b"join"
+                && let Some(r) = node.receiver()
+            {
+                self.flatten_receiver(&r);
+            }
+        } else if let Some(node) = n.as_call_and_write_node() {
+            if node.read_name().as_slice() == b"join"
+                && let Some(r) = node.receiver()
+            {
+                self.flatten_receiver(&r);
+            }
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(r) = node.receiver()
-        {
-            self.flatten_receiver(&r);
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(r) = node.receiver()
-        {
-            self.flatten_receiver(&r);
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(r) = node.receiver()
-        {
-            self.flatten_receiver(&r);
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 
@@ -184,7 +185,7 @@ mod tests {
     fn run(src: &str) -> Vec<String> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node())
+        check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|(b, e)| src[b..e].to_string())
             .collect()

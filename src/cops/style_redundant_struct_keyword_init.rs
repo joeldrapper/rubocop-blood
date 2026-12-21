@@ -16,7 +16,7 @@
 //!   to the end of the pair, or from the pair to its right sibling.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantStructKeywordInit";
 
@@ -59,7 +59,9 @@ impl super::NativeCop for RedundantStructKeywordInit {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut finder = Finder { offenses: vec![] };
-        finder.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            finder.check(&node);
+        }
         let mut offenses = finder.offenses;
         for o in &mut offenses {
             o.correction_safe = self.safe;
@@ -70,13 +72,6 @@ impl super::ConfiguredCop for Configured {
 
 struct Finder {
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Finder {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

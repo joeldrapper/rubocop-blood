@@ -27,12 +27,13 @@
 //! The checks are pure, so they run cheapest first (shape, allowlist,
 //! `super`), which gives the same offenses as upstream's order.
 
+use super::nodes::Kind;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
-    BlockParametersNode, CallNode, DefNode, ForwardingSuperNode, LambdaNode, Node,
-    OptionalParameterNode, ParametersNode, SuperNode, Visit,
+    BlockParametersNode, ForwardingSuperNode, Node, OptionalParameterNode, ParametersNode,
+    SuperNode, Visit,
 };
 
 pub const COP_NAME: &str = "Style/OptionHash";
@@ -121,7 +122,10 @@ impl super::ConfiguredCop for Configured {
             cfg: self,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::CallNode, Kind::LambdaNode]) {
+            v.on_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -230,27 +234,23 @@ impl<'pr> Visit<'pr> for SuperFinder {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_args(
-            node.parameters(),
-            true,
-            node.name().as_slice(),
-            &node.as_node(),
-        );
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
-            self.on_block_params(block.parameters(), node.name().as_slice(), &node.as_node());
+impl Checker<'_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_def_node() {
+            self.on_args(
+                node.parameters(),
+                true,
+                node.name().as_slice(),
+                &node.as_node(),
+            );
+        } else if let Some(node) = n.as_call_node() {
+            if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
+                self.on_block_params(block.parameters(), node.name().as_slice(), &node.as_node());
+            }
+        } else if let Some(node) = n.as_lambda_node() {
+            self.on_block_params(node.parameters(), b"lambda", &node.as_node());
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.on_block_params(node.parameters(), b"lambda", &node.as_node());
-        ruby_prism::visit_lambda_node(self, node);
     }
 
     // A block on `super`/`zsuper` always contains a `super`: no offense.

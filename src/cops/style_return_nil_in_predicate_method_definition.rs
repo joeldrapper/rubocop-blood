@@ -21,6 +21,7 @@
 //! statement.
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Node, StatementsNode, Visit};
@@ -74,7 +75,9 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::DefNode) {
+            w.on_def(&n.as_def_node().expect("a DefNode"));
+        }
         w.offenses
     }
 }
@@ -225,13 +228,6 @@ impl Walker<'_> {
             None => Some(view_node(body)),
         };
         self.implicit(view);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
 

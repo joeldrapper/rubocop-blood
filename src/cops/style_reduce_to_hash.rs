@@ -99,7 +99,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.on_send(&node);
+        }
         w.offenses
     }
 }
@@ -223,13 +225,6 @@ struct Walker<'c, 'f, 'a> {
     cfg: &'c Cfg,
     file: &'f super::FileContext<'a>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 impl Walker<'_, '_, '_> {

@@ -20,7 +20,7 @@
 use super::util::{BlockKind, block_kind, literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/PredicateWithKind";
 
@@ -75,7 +75,9 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            c.on_call(&node);
+        }
         c.offenses
     }
 }
@@ -228,13 +230,6 @@ fn kind_check(node: &Node<'_>, param: &[u8]) -> Option<(usize, usize)> {
         return None;
     }
     args.pop()
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]
