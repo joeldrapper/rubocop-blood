@@ -38,13 +38,11 @@
 //!   its own node type and the default visitor already visits just its
 //!   parent.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    ConstantPathAndWriteNode, ConstantPathNode, ConstantPathOperatorWriteNode,
-    ConstantPathOrWriteNode, ConstantPathWriteNode, ConstantReadNode, Node, Visit,
-};
+use ruby_prism::{ConstantPathNode, Node};
 
 pub const COP_NAME: &str = "Gemspec/RubyVersionGlobalsUsage";
 
@@ -78,7 +76,37 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: Vec::new(),
         };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ConstantReadNode, Kind::ConstantPathNode]) {
+            let node = nodes.node(id);
+            if let Some(c) = node.as_constant_read_node() {
+                if c.name().as_slice() == b"RUBY_VERSION" {
+                    let loc = c.location();
+                    finder.add(loc.start() as usize, loc.end() as usize);
+                }
+                continue;
+            }
+            // The `casgn` target of a `ConstantPath*WriteNode` (its first
+            // child): only its scope is a Parser child.
+            if let Some(p) = nodes.parent(id)
+                && p + 1 == id
+                && matches!(
+                    nodes.kind(p),
+                    Kind::ConstantPathWriteNode
+                        | Kind::ConstantPathOperatorWriteNode
+                        | Kind::ConstantPathOrWriteNode
+                        | Kind::ConstantPathAndWriteNode
+                )
+            {
+                continue;
+            }
+            if let Some(path) = node.as_constant_path_node()
+                && Finder::ruby_version_path(&path)
+            {
+                let loc = path.location();
+                finder.add(loc.start() as usize, loc.end() as usize);
+            }
+        }
         finder.offenses
     }
 }
@@ -126,53 +154,5 @@ impl Finder<'_, '_> {
                 name.as_slice() == b"VERSION" && Self::top_level_const(&parent, b"Ruby")
             }
         }
-    }
-
-    /// The `casgn` target of a `ConstantPath*WriteNode`: only its scope is a
-    /// Parser child.
-    fn visit_casgn_target(&mut self, target: &ConstantPathNode<'_>) {
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_> {
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
-        if node.name().as_slice() == b"RUBY_VERSION" {
-            let loc = node.location();
-            self.add(loc.start() as usize, loc.end() as usize);
-        }
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ConstantPathNode<'pr>) {
-        if Self::ruby_version_path(node) {
-            let loc = node.location();
-            self.add(loc.start() as usize, loc.end() as usize);
-        }
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_or_write_node(&mut self, node: &ConstantPathOrWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        self.visit_casgn_target(&node.target());
-        self.visit(&node.value());
     }
 }

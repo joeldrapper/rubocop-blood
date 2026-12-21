@@ -60,7 +60,7 @@ use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
 use crate::source::Quote;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Bundler/DuplicatedGroup";
 
@@ -125,11 +125,22 @@ impl super::ConfiguredCop for Cfg {
             file,
             path: file.path.as_os_str().as_bytes(),
             fold_signed: file.config.parser_engine() == "parser_whitequark",
-            sources: vec![],
             groups: vec![],
             scan: std::cell::OnceCell::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.calls() {
+            if node.receiver().is_none() && node.name().as_slice() == b"group" {
+                // The key of the innermost enclosing `source`/`git`/
+                // `platforms`/`path` block call.
+                let source = nodes
+                    .ancestors(id)
+                    .filter_map(|a| nodes.node(a).as_call_node())
+                    .find_map(|c| w.source_key(&c))
+                    .unwrap_or_default();
+                w.record(&node, source);
+            }
+        }
 
         // `group_by` keeps the keys in first-occurrence order.
         let mut keys: Vec<(&[u8], Vec<usize>)> = vec![];
@@ -162,8 +173,6 @@ struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     path: &'a [u8],
     fold_signed: bool,
-    /// Keys of the enclosing `source`/`git`/`platforms`/`path` blocks.
-    sources: Vec<Vec<u8>>,
     groups: Vec<Group>,
     /// The source for byte scans (newlines, backslashes, indentation),
     /// with multibyte characters' bytes masked so that a Shift_JIS trail
@@ -217,11 +226,13 @@ impl Walker<'_, '_> {
         Some(key)
     }
 
-    fn record(&mut self, call: &CallNode<'_>) {
+    /// `source`: the key of the innermost enclosing `source`/`git`/
+    /// `platforms`/`path` block (empty outside one).
+    fn record(&mut self, call: &CallNode<'_>, source: Vec<u8>) {
         let args = parser_args(call.arguments(), call.block());
         let mut attrs: Vec<Vec<u8>> = args.iter().map(|a| self.attribute(a)).collect();
         attrs.sort();
-        let mut key = self.sources.last().cloned().unwrap_or_default();
+        let mut key = source;
         for a in attrs {
             key.extend_from_slice(&a);
         }
@@ -1332,20 +1343,4 @@ fn ruby_inspect(v: &[u8]) -> String {
     }
     out.push('"');
     out
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.receiver().is_none() && node.name().as_slice() == b"group" {
-            self.record(node);
-        }
-        match self.source_key(node) {
-            Some(key) => {
-                self.sources.push(key);
-                ruby_prism::visit_call_node(self, node);
-                self.sources.pop();
-            }
-            None => ruby_prism::visit_call_node(self, node),
-        }
-    }
 }

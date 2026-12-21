@@ -12,8 +12,9 @@
 //! keeps as `RescueNode#exceptions`.
 
 use super::mixins::multiline_element_line_breaks::ElementLineBreaks;
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{ArrayNode, Node, RescueNode, Visit};
+use ruby_prism::{ArrayNode, Node, RescueNode};
 
 pub const COP_NAME: &str = "Layout/MultilineArrayLineBreaks";
 
@@ -62,7 +63,15 @@ impl super::ConfiguredCop for Settings {
             mixin: ElementLineBreaks::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ArrayNode, Kind::RescueNode]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_array_node() {
+                v.visit_array_node(&n);
+            } else if let Some(n) = node.as_rescue_node() {
+                v.visit_rescue_node(&n);
+            }
+        }
         v.mixin.into_offenses()
     }
 }
@@ -72,18 +81,16 @@ struct Checker<'a> {
     ignore_last: bool,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_array`.
     fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
         let children: Vec<Node<'pr>> = node.elements().iter().collect();
         self.mixin.check_line_breaks(&children, self.ignore_last);
-        ruby_prism::visit_array_node(self, node);
     }
 
     /// `on_array` for the `array` of a `resbody`'s exception list.
     fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
         let children: Vec<Node<'pr>> = node.exceptions().iter().collect();
         self.mixin.check_line_breaks(&children, self.ignore_last);
-        ruby_prism::visit_rescue_node(self, node);
     }
 }

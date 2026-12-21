@@ -15,8 +15,9 @@
 //! visits. Hash patterns (`in {a: 1}`) are `hash_pattern`s, not `hash`es.
 
 use super::mixins::first_element_line_break::{FirstElementLineBreak, spans};
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{HashNode, Visit};
+use ruby_prism::HashNode;
 
 pub const COP_NAME: &str = "Layout/FirstHashElementLineBreak";
 
@@ -65,7 +66,9 @@ impl super::ConfiguredCop for Settings {
             mixin: FirstElementLineBreak::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::HashNode) {
+            v.visit_hash_node(&node.as_hash_node().unwrap());
+        }
         v.mixin.into_offenses()
     }
 }
@@ -75,7 +78,7 @@ struct Checker<'a> {
     ignore_last: bool,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_hash`: only braced hashes (`return unless node.loc.begin`), which
     /// in Prism are exactly the `HashNode`s; `start` is the hash itself.
     fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
@@ -86,6 +89,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             &children,
             self.ignore_last,
         );
-        ruby_prism::visit_hash_node(self, node);
     }
 }

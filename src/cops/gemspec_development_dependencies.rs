@@ -38,7 +38,7 @@ use super::util::{offense, parser_args, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Gemspec/DevelopmentDependencies";
 
@@ -127,7 +127,9 @@ impl super::ConfiguredCop for Cfg {
             file_path: file.path.as_os_str().as_bytes(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -312,12 +314,5 @@ impl Walker<'_> {
             end,
             None,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

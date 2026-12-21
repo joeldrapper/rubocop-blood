@@ -32,7 +32,7 @@ use super::util::{column, offense, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Bundler/GemVersion";
 const REQUIRED_MSG: &str = "Gem version specification is required.";
@@ -173,8 +173,8 @@ struct Walk<'c, 'f> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walk<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walk<'_, '_> {
+    fn check(&mut self, node: &CallNode<'_>) {
         let result = if is_gem_declaration(node) {
             self.cfg.offense(node, self.path)
         } else {
@@ -206,7 +206,6 @@ impl<'pr> Visit<'pr> for Walk<'_, '_> {
                 None,
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -221,7 +220,9 @@ impl super::ConfiguredCop for Cfg {
             },
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }

@@ -15,8 +15,9 @@
 //! `kwoptarg`, `kwrestarg`, `kwnilarg`, `forward_arg`, `blockarg`, `mlhs`).
 
 use super::mixins::first_element_line_break::{FirstElementLineBreak, spans};
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Layout/FirstMethodParameterLineBreak";
 
@@ -66,7 +67,9 @@ impl super::ConfiguredCop for Settings {
             mixin: FirstElementLineBreak::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::DefNode) {
+            v.visit_def_node(&node.as_def_node().unwrap());
+        }
         v.mixin.into_offenses()
     }
 }
@@ -76,7 +79,7 @@ struct Checker<'a> {
     ignore_last: bool,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_def` / `on_defs`:
     /// `check_method_line_break(node, node.arguments, ignore_last: ...)`.
     fn visit_def_node(&mut self, node: &DefNode<'pr>) {
@@ -98,6 +101,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.ignore_last,
             );
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }

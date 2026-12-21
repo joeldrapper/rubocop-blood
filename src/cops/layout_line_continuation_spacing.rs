@@ -29,9 +29,10 @@
 //!   and `Lexer::Dedenter`, which drops the ones that dedent to nothing.
 
 use super::FileContext;
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
 pub const COP: super::Cop = super::Cop {
@@ -200,7 +201,42 @@ fn ignored_ranges(file: &FileContext<'_>) -> Vec<(usize, usize)> {
         whitequark: file.config.parser_engine() == "parser_whitequark",
         ranges: vec![],
     };
-    c.visit(&file.parse.node());
+    let nodes = file.nodes();
+    for id in nodes.ids_of_any(&[
+        Kind::StringNode,
+        Kind::InterpolatedStringNode,
+        Kind::XStringNode,
+        Kind::InterpolatedXStringNode,
+        Kind::RegularExpressionNode,
+        Kind::MatchLastLineNode,
+        Kind::InterpolatedRegularExpressionNode,
+        Kind::InterpolatedMatchLastLineNode,
+        Kind::ArrayNode,
+        Kind::GlobalVariableReadNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(n) = node.as_string_node() {
+            c.visit_string_node(&n);
+        } else if let Some(n) = node.as_interpolated_string_node() {
+            c.visit_interpolated_string_node(&n);
+        } else if let Some(n) = node.as_x_string_node() {
+            c.visit_x_string_node(&n);
+        } else if let Some(n) = node.as_interpolated_x_string_node() {
+            c.visit_interpolated_x_string_node(&n);
+        } else if let Some(n) = node.as_regular_expression_node() {
+            c.visit_regular_expression_node(&n);
+        } else if let Some(n) = node.as_match_last_line_node() {
+            c.visit_match_last_line_node(&n);
+        } else if let Some(n) = node.as_interpolated_regular_expression_node() {
+            c.visit_interpolated_regular_expression_node(&n);
+        } else if let Some(n) = node.as_interpolated_match_last_line_node() {
+            c.visit_interpolated_match_last_line_node(&n);
+        } else if let Some(n) = node.as_array_node() {
+            c.visit_array_node(&n);
+        } else if let Some(n) = node.as_global_variable_read_node() {
+            c.visit_global_variable_read_node(&n);
+        }
+    }
     for comment in file.parse.comments() {
         c.ranges.push(span(&comment.location()));
     }
@@ -914,7 +950,7 @@ impl<'s> Collector<'s> {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'pr> {
+impl<'pr> Collector<'pr> {
     fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
         let opening = node.opening_loc();
         if is_heredoc(opening.as_ref()) {
@@ -933,7 +969,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
         } else if opening.is_some() {
             self.ranges.push(span(&node.location()));
         }
-        ruby_prism::visit_string_node(self, node);
     }
 
     fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
@@ -948,7 +983,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
         } else if opening.is_some() {
             self.ranges.push(span(&node.location()));
         }
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 
     fn visit_x_string_node(&mut self, node: &ruby_prism::XStringNode<'pr>) {
@@ -965,7 +999,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
         } else {
             self.plain_content(opening.as_slice(), node.unescaped(), node.content_loc());
         }
-        ruby_prism::visit_x_string_node(self, node);
     }
 
     fn visit_interpolated_x_string_node(
@@ -979,7 +1012,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
         } else {
             self.interpolated(opening.as_slice(), &parts);
         }
-        ruby_prism::visit_interpolated_x_string_node(self, node);
     }
 
     fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
@@ -988,7 +1020,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
             node.unescaped(),
             node.content_loc(),
         );
-        ruby_prism::visit_regular_expression_node(self, node);
     }
 
     fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
@@ -997,7 +1028,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
             node.unescaped(),
             node.content_loc(),
         );
-        ruby_prism::visit_match_last_line_node(self, node);
     }
 
     fn visit_interpolated_regular_expression_node(
@@ -1006,7 +1036,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
     ) {
         let parts = self.parts(node.parts());
         self.interpolated(node.opening_loc().as_slice(), &parts);
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
     }
 
     fn visit_interpolated_match_last_line_node(
@@ -1015,7 +1044,6 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
     ) {
         let parts = self.parts(node.parts());
         self.interpolated(node.opening_loc().as_slice(), &parts);
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 
     fn visit_array_node(&mut self, node: &ruby_prism::ArrayNode<'pr>) {
@@ -1025,14 +1053,12 @@ impl<'pr> Visit<'pr> for Collector<'pr> {
         {
             self.ranges.push(span(&node.location()));
         }
-        ruby_prism::visit_array_node(self, node);
     }
 
     fn visit_global_variable_read_node(&mut self, node: &ruby_prism::GlobalVariableReadNode<'pr>) {
         if node.location().as_slice() == b"$\\" {
             self.ranges.push(span(&node.location()));
         }
-        ruby_prism::visit_global_variable_read_node(self, node);
     }
 }
 

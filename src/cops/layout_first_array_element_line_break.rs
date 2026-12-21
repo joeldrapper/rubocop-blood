@@ -18,9 +18,10 @@
 use super::mixins::first_element_line_break::{
     FirstElementLineBreak as Mixin, line_prefix_ends_with, spans,
 };
+use super::nodes::Kind;
 use crate::offense::Offense;
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, Node, Visit};
+use ruby_prism::{ArrayNode, Node};
 
 pub const COP_NAME: &str = "Layout/FirstArrayElementLineBreak";
 
@@ -82,7 +83,9 @@ impl super::ConfiguredCop for Settings {
             settings: self,
             src: file.source,
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::ArrayNode) {
+            v.visit_array_node(&node.as_array_node().unwrap());
+        }
         v.mixin.into_offenses()
     }
 }
@@ -131,9 +134,8 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
         self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
     }
 }

@@ -13,8 +13,9 @@
 //! `KeywordHashNode`, which this cop never visits.
 
 use super::mixins::multiline_element_line_breaks::ElementLineBreaks;
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{HashNode, Node, Visit};
+use ruby_prism::{HashNode, Node};
 
 pub const COP_NAME: &str = "Layout/MultilineHashKeyLineBreaks";
 
@@ -63,7 +64,9 @@ impl super::ConfiguredCop for Settings {
             mixin: ElementLineBreaks::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::HashNode) {
+            v.visit_hash_node(&node.as_hash_node().unwrap());
+        }
         v.mixin.into_offenses()
     }
 }
@@ -73,12 +76,11 @@ struct Checker<'a> {
     ignore_last: bool,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_hash`: only braced hashes (`starts_with_curly_brace?` /
     /// `node.loc.begin`), which in Prism are exactly the `HashNode`s.
     fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
         let children: Vec<Node<'pr>> = node.elements().iter().collect();
         self.mixin.check_line_breaks(&children, self.ignore_last);
-        ruby_prism::visit_hash_node(self, node);
     }
 }
