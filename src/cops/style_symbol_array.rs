@@ -172,6 +172,9 @@ struct Elem {
     begin: usize,
     end: usize,
     kind: ElemKind,
+    /// A `sym` whose value Parser makes UTF-8 (see
+    /// [`StrEnc::of_literal`]).
+    utf8: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +236,9 @@ fn elems_of(node: &ArrayNode<'_>) -> Option<Vec<Elem>> {
         .iter()
         .map(|e| {
             let (begin, end) = range(&e);
+            let mut utf8 = false;
             let kind = if let Some(s) = e.as_symbol_node() {
+                utf8 = s.is_forced_utf8_encoding();
                 ElemKind::Sym(s.unescaped().to_vec())
             } else {
                 let d = e.as_interpolated_symbol_node()?;
@@ -242,17 +247,22 @@ fn elems_of(node: &ArrayNode<'_>) -> Option<Vec<Elem>> {
                     let (b, e) = range(&p);
                     if let Some(s) = p.as_string_node() {
                         // Parser has one `str` where Prism may have several.
-                        if let Some(Part::Str { end, value, .. }) = parts.last_mut()
+                        let forced = percent_array::forced_utf8(&s);
+                        if let Some(Part::Str {
+                            end, value, utf8, ..
+                        }) = parts.last_mut()
                             && *end == b
                         {
                             *end = e;
                             value.extend_from_slice(s.unescaped());
+                            *utf8 |= forced;
                             continue;
                         }
                         parts.push(Part::Str {
                             begin: b,
                             end: e,
                             value: s.unescaped().to_vec(),
+                            utf8: forced,
                         });
                     } else if p.as_embedded_statements_node().is_some() {
                         parts.push(Part::Begin { begin: b, end: e });
@@ -264,7 +274,12 @@ fn elems_of(node: &ArrayNode<'_>) -> Option<Vec<Elem>> {
                 }
                 ElemKind::Dsym(parts)
             };
-            Some(Elem { begin, end, kind })
+            Some(Elem {
+                begin,
+                end,
+                kind,
+                utf8,
+            })
         })
         .collect()
 }
@@ -399,7 +414,7 @@ impl Checker<'_> {
                     ElemKind::Dsym(_) => unreachable!("bracketed arrays of sym only"),
                 },
                 enc: match &e.kind {
-                    ElemKind::Sym(v) => StrEnc::of_sym(v, self.enc),
+                    ElemKind::Sym(v) => StrEnc::of_sym(v, self.enc, e.utf8),
                     ElemKind::Dsym(_) => unreachable!(),
                 },
             })
@@ -447,7 +462,7 @@ impl Checker<'_> {
                     ));
                     s
                 }
-                ElemKind::Sym(v) => to_symbol_literal(v, StrEnc::of_sym(v, self.enc)),
+                ElemKind::Sym(v) => to_symbol_literal(v, StrEnc::of_sym(v, self.enc, e.utf8)),
             })
             .collect();
         let open_end = node.opening_loc().map_or(0, |l| l.end() as usize);
@@ -636,9 +651,11 @@ pub mod percent_array {
     }
 
     impl StrEnc {
-        /// A `str` value's.
-        pub fn of_str(enc: ValueEnc) -> StrEnc {
-            if enc == ValueEnc::Binary {
+        /// A `str` value's, where `forced_utf8` is Prism's flag for a
+        /// literal with a `\u` escape: in a binary source Parser makes
+        /// those values UTF-8, as Ruby does.
+        pub fn of_literal(enc: ValueEnc, forced_utf8: bool) -> StrEnc {
+            if enc == ValueEnc::Binary && !forced_utf8 {
                 StrEnc::Binary
             } else {
                 StrEnc::Utf8
@@ -646,11 +663,11 @@ pub mod percent_array {
         }
 
         /// A `sym` value's `to_s`.
-        pub fn of_sym(value: &[u8], enc: ValueEnc) -> StrEnc {
+        pub fn of_sym(value: &[u8], enc: ValueEnc, forced_utf8: bool) -> StrEnc {
             if value.is_ascii() {
                 StrEnc::UsAscii
             } else {
-                StrEnc::of_str(enc)
+                StrEnc::of_literal(enc, forced_utf8)
             }
         }
     }
@@ -666,6 +683,51 @@ pub mod percent_array {
                 ValueEnc::Transcoded
             }
         }
+    }
+
+    /// Whether Parser makes `s`'s value UTF-8 in a binary source: it has
+    /// a `\u` escape of a non-ASCII character. Prism's flag for it is
+    /// missing on the parts of an interpolated symbol (ruby-prism 2.1), so
+    /// a part without its own quotes (an interpolated part) also has its
+    /// source scanned.
+    pub fn forced_utf8(s: &ruby_prism::StringNode<'_>) -> bool {
+        if s.is_forced_utf8_encoding() {
+            return true;
+        }
+        if s.opening_loc().is_some() {
+            return false;
+        }
+        let src = s.content_loc().as_slice();
+        let hex = |b: &[u8]| {
+            std::str::from_utf8(b)
+                .ok()
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+        };
+        let mut i = 0;
+        while i < src.len() {
+            if src[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            if src.get(i + 1) == Some(&b'u') {
+                let rest = &src[i + 2..];
+                let points: Vec<u32> = if rest.first() == Some(&b'{') {
+                    let close = rest.iter().position(|&b| b == b'}').unwrap_or(rest.len());
+                    rest[1..close]
+                        .split(|b| is_space(*b))
+                        .filter(|h| !h.is_empty())
+                        .filter_map(hex)
+                        .collect()
+                } else {
+                    rest.get(..4).and_then(hex).into_iter().collect()
+                };
+                if points.iter().any(|&c| c > 0x7f) {
+                    return true;
+                }
+            }
+            i += 2;
+        }
+        false
     }
 
     /// `raw[begin..end]` as Parser's buffer holds it.
@@ -761,11 +823,13 @@ pub mod percent_array {
     /// A `dstr`/`dsym` child.
     #[derive(Debug, Clone)]
     pub enum Part {
-        /// A `str` with its value.
+        /// A `str` with its value; `utf8` for a value Parser makes UTF-8
+        /// whatever the source's encoding (see [`StrEnc::of_literal`]).
         Str {
             begin: usize,
             end: usize,
             value: Vec<u8>,
+            utf8: bool,
         },
         /// A `#{}`.
         Begin { begin: usize, end: usize },
@@ -792,8 +856,8 @@ pub mod percent_array {
         let mut out = b"\"".to_vec();
         for p in parts {
             match p {
-                Part::Str { value, .. } => {
-                    let s = inspect(value, StrEnc::of_str(enc));
+                Part::Str { value, utf8, .. } => {
+                    let s = inspect(value, StrEnc::of_literal(enc, *utf8));
                     out.extend_from_slice(&s[1..s.len() - 1]);
                 }
                 Part::Begin { begin, end } => out.extend(buffer_bytes(source, *begin, *end)),
@@ -1137,6 +1201,41 @@ mod tests {
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect();
         (offs, out)
+    }
+
+    /// A `\u` escape makes the value UTF-8 in a binary source, as in
+    /// Parser: the correction escapes it as `String#inspect` does.
+    #[test]
+    fn binary_source_unicode_escape() {
+        let ascii = !percent_array::utf8_external();
+        let src = "# encoding: binary\n[:\"a\\u00e9\", :b]\n";
+        let want = if ascii {
+            "%I(a\\u00E9 b)"
+        } else {
+            "%i(a\u{e9} b)"
+        };
+        assert_eq!(
+            run(src, &cfg(Style::Percent, 0)).1,
+            format!("# encoding: binary\n{want}\n")
+        );
+        // An ASCII `\u` escape leaves the value binary.
+        let src = "# encoding: binary\n%I(a#{x}\\u0061\\xC3\\xA9 b)\n";
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0)).1,
+            "# encoding: binary\n[:\"a#{x}a\\xC3\\xA9\", :b]\n"
+        );
+        let src = "# encoding: binary\n%I(a#{x}\\u{61 e9} b)\n";
+        let want = if ascii { "a\\u00E9" } else { "a\u{e9}" };
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0)).1,
+            format!("# encoding: binary\n[:\"a#{{x}}{want}\", :b]\n")
+        );
+        let src = "# encoding: binary\n%I(a#{x}\\u00e9 b)\n";
+        let want = if ascii { "\\u00E9" } else { "\u{e9}" };
+        assert_eq!(
+            run(src, &cfg(Style::Brackets, 0)).1,
+            format!("# encoding: binary\n[:\"a#{{x}}{want}\", :b]\n")
+        );
     }
 
     #[test]
