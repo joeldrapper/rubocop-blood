@@ -29,12 +29,11 @@
 //!   configuration, or any style other than the two known ones, goes to the
 //!   bridge.
 
+use super::nodes::Kind;
 use super::util::{line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallNode, ForwardingSuperNode, LambdaNode, Location, Node, SuperNode, Visit,
-};
+use ruby_prism::{BlockNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/NumberedParameters";
 
@@ -101,7 +100,28 @@ impl super::ConfiguredCop for Cfg {
             source: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                w.on_block(node.location(), node.block());
+            } else if let Some(node) = node.as_super_node() {
+                w.on_block(node.location(), node.block());
+            } else if let Some(node) = node.as_forwarding_super_node() {
+                if let Some(b) = node.block() {
+                    w.check(node.location(), &b);
+                }
+            } else if let Some(node) = node.as_lambda_node()
+                && is_numbered(node.parameters())
+            {
+                w.on_numblock(node.location(), node.opening_loc(), node.closing_loc());
+            }
+        }
         w.offenses
     }
 }
@@ -148,30 +168,4 @@ impl Walker<'_> {
 
 fn is_numbered(params: Option<Node<'_>>) -> bool {
     params.is_some_and(|p| p.as_numbered_parameters_node().is_some())
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_block(node.location(), node.block());
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        self.on_block(node.location(), node.block());
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if let Some(b) = node.block() {
-            self.check(node.location(), &b);
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        if is_numbered(node.parameters()) {
-            self.on_numblock(node.location(), node.opening_loc(), node.closing_loc());
-        }
-        ruby_prism::visit_lambda_node(self, node);
-    }
 }

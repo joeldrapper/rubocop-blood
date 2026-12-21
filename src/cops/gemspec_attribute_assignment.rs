@@ -18,9 +18,11 @@
 //! Parser shapes map onto Prism is documented on [`gemspec_help`], which is
 //! shared with the other `Gemspec` cops that include `GemspecHelp`.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
+use ruby_prism::Node;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Gemspec/AttributeAssignment";
@@ -57,19 +59,83 @@ impl super::NativeCop for AttributeAssignment {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let root = file.parse.node();
-        let help = gemspec_help::GemspecHelp::new(&root, self.help);
-        let assigned: HashSet<&[u8]> = help
-            .assignment_method_declarations(&root)
-            .iter()
-            .filter(|s| gemspec_help::is_assignment_method(s.method_name))
-            .map(|s| s.method_name.strip_suffix(b"=").unwrap_or(s.method_name))
-            .collect();
+        let nodes = file.nodes();
+        // `GemspecHelp::new`: the first `Gem::Specification.new` block.
+        let help = gemspec_help::GemspecHelp {
+            options: self.help,
+            block_var: nodes
+                .calls()
+                .find_map(|(_, c)| gemspec_help::gem_specification_call(&c))
+                .map(|g| g.block_var),
+        };
+        // `assignment_method_declarations(root)` (as `SendSearch` collects
+        // them), keyed by method name.
+        let mut assigned: HashSet<&[u8]> = HashSet::new();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallTargetNode,
+            Kind::IndexTargetNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            let (receiver, safe_nav, name): (Option<Node<'_>>, bool, &[u8]) =
+                if let Some(n) = node.as_call_node() {
+                    (n.receiver(), n.is_safe_navigation(), n.name().as_slice())
+                } else if let Some(n) = node.as_call_target_node() {
+                    (
+                        Some(n.receiver()),
+                        n.is_safe_navigation(),
+                        n.name().as_slice(),
+                    )
+                } else if let Some(n) = node.as_index_target_node() {
+                    (Some(n.receiver()), false, b"[]=")
+                } else if let Some(n) = node.as_call_operator_write_node() {
+                    (
+                        n.receiver(),
+                        n.is_safe_navigation(),
+                        n.read_name().as_slice(),
+                    )
+                } else if let Some(n) = node.as_call_or_write_node() {
+                    (
+                        n.receiver(),
+                        n.is_safe_navigation(),
+                        n.read_name().as_slice(),
+                    )
+                } else if let Some(n) = node.as_call_and_write_node() {
+                    (
+                        n.receiver(),
+                        n.is_safe_navigation(),
+                        n.read_name().as_slice(),
+                    )
+                } else if let Some(n) = node.as_index_operator_write_node() {
+                    (n.receiver(), n.is_safe_navigation(), b"[]")
+                } else if let Some(n) = node.as_index_or_write_node() {
+                    (n.receiver(), n.is_safe_navigation(), b"[]")
+                } else if let Some(n) = node.as_index_and_write_node() {
+                    (n.receiver(), n.is_safe_navigation(), b"[]")
+                } else {
+                    continue;
+                };
+            if safe_nav
+                || !receiver.is_some_and(|r| help.spec_receiver(&r))
+                || !gemspec_help::is_assignment_method(name)
+            {
+                continue;
+            }
+            assigned.insert(name.strip_suffix(b"=").unwrap_or(name));
+        }
         if assigned.is_empty() {
             return vec![];
         }
-        help.indexed_assignment_method_declarations(&root)
-            .into_iter()
+        // `indexed_assignment_method_declarations(root)`.
+        nodes
+            .calls()
+            .filter_map(|(_, c)| help.indexed_assignment(&c))
             .filter(|ia| assigned.contains(ia.attribute))
             .map(|ia| {
                 offense(

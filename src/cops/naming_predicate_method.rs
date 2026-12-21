@@ -136,7 +136,9 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(super::nodes::Kind::DefNode) {
+            w.on_def(&node.as_def_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -144,13 +146,6 @@ impl super::ConfiguredCop for Cfg {
 struct Walker<'c> {
     cfg: &'c Cfg,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_def(node);
-        ruby_prism::visit_def_node(self, node);
-    }
 }
 
 /// A Parser node as the cop sees it.

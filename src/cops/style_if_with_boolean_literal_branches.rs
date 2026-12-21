@@ -22,9 +22,10 @@
 //! * An `elsif` node's Parser range runs from the `elsif` keyword to the end
 //!   of its else branch; the outer `end` belongs to the outer `if`.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{CallNode, IfNode, Location, Node, StatementsNode, UnlessNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/IfWithBooleanLiteralBranches";
@@ -77,7 +78,15 @@ impl super::ConfiguredCop for Configured {
             elsif_children: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_if_node() {
+                v.on_if(&node);
+            } else if let Some(node) = n.as_unless_node() {
+                v.on_unless(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -342,17 +351,5 @@ impl Checker<'_, '_> {
             Some(node.unless_keyword_loc()),
             true,
         );
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
     }
 }

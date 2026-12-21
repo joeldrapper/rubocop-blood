@@ -26,11 +26,12 @@
 //! searched in its re-encoded (buffer) text, so a Shift_JIS trail byte `0x5C`
 //! is not a backslash.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/RedundantHeredocDelimiterQuotes";
 
@@ -71,7 +72,10 @@ impl super::ConfiguredCop for Cfg {
             src: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::StringNode, Kind::InterpolatedStringNode]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -171,25 +175,24 @@ fn first_part_start(parts: ruby_prism::NodeList<'_>, closing: &Option<Location<'
         .unwrap_or(0)
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'pr>) {
-        if let Some(opening) = heredoc_opening(node.opening_loc()) {
-            self.on_heredoc(
-                opening,
-                node.closing_loc(),
-                node.content_loc().start() as usize,
-            );
-        }
-        ruby_prism::visit_string_node(self, node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
-        if let Some(opening) = heredoc_opening(node.opening_loc()) {
+impl Walker<'_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_string_node() {
+            if let Some(opening) = heredoc_opening(node.opening_loc()) {
+                self.on_heredoc(
+                    opening,
+                    node.closing_loc(),
+                    node.content_loc().start() as usize,
+                );
+            }
+        } else if let Some(node) = n.as_interpolated_string_node()
+            && let Some(opening) = heredoc_opening(node.opening_loc())
+        {
             let closing = node.closing_loc();
             let first = first_part_start(node.parts(), &closing);
             self.on_heredoc(opening, closing, first);
         }
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 }
 

@@ -22,10 +22,11 @@
 //! [`content_starts_ambiguous`] reproduces that for the first character.
 //! Interpolations are not `str` children, so `/#{x} a/` counts too.
 
+use super::nodes::{Id, NodeIndex};
 use super::util::{is_global_const, offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantRegexpConstructor";
 
@@ -62,19 +63,18 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
             source: file.source,
-            command_first_args: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.calls() {
+            w.on_call(nodes, id, &node);
+        }
         w.offenses
     }
 }
 
 struct Walker<'s> {
     source: &'s crate::source::SourceFile,
-    /// Start offsets of the first Parser argument of each enclosing call
-    /// that is a command (`command?` upstream).
-    command_first_args: Vec<usize>,
     offenses: Vec<Offense>,
 }
 
@@ -182,15 +182,24 @@ fn is_ambiguous_char(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b'=')
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_> {
+    fn on_call(&mut self, nodes: &NodeIndex<'_>, id: Id, node: &CallNode<'_>) {
         if let Some((regexp, may_be_ambiguous)) = matched_regexp(node) {
             let (begin, end) = send_range(node);
             let message = format!(
                 "Remove the redundant `Regexp.{}`.",
                 String::from_utf8_lossy(node.name().as_slice())
             );
-            let ambiguous = may_be_ambiguous && self.command_first_args.contains(&begin);
+            // The first argument of an enclosing command call (the old
+            // walk's stack of them).
+            let ambiguous = may_be_ambiguous
+                && nodes.ancestors(id).any(|a| {
+                    nodes
+                        .node(a)
+                        .as_call_node()
+                        .and_then(|c| command_first_arg(&c))
+                        == Some(begin)
+                });
             let edits = (!ambiguous).then(|| {
                 let loc = regexp.location();
                 // `regexp.source`: Parser-buffer bytes (re-encoded to UTF-8,
@@ -217,14 +226,6 @@ impl<'pr> Visit<'pr> for Walker<'_> {
                 end,
                 edits,
             ));
-        }
-        let first_arg = command_first_arg(node);
-        if let Some(p) = first_arg {
-            self.command_first_args.push(p);
-        }
-        ruby_prism::visit_call_node(self, node);
-        if first_arg.is_some() {
-            self.command_first_args.pop();
         }
     }
 }

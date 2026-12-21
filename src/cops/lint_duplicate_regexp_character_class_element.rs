@@ -33,9 +33,9 @@
 //! first `é`), a lone non-UTF-8 byte outside a set is a scan error, and so
 //! is a quantified literal run that is not UTF-8.
 
+use super::nodes::Kind;
 use super::util::{column, line0};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::Visit;
 
 pub const COP_NAME: &str = "Lint/DuplicateRegexpCharacterClassElement";
 pub const COP: super::Cop = super::Cop {
@@ -80,6 +80,16 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
+        let ids = nodes.ids_of_any(&[
+            Kind::RegularExpressionNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]);
+        if ids.is_empty() {
+            return vec![];
+        }
         let buffer = file.source.buffer_source();
         let (buf, map): (&[u8], Option<&[u32]>) = match &buffer {
             Some((b, m)) => (b, Some(m)),
@@ -92,7 +102,9 @@ impl super::ConfiguredCop for Configured {
             locations: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for id in ids {
+            v.on_regexp(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -312,36 +324,42 @@ macro_rules! no_tree {
     };
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        if !no_tree!(node) {
-            self.check(
-                node.location().start() as usize,
-                node.opening_loc().end() as usize,
-                node.closing_loc().start() as usize,
-                &[],
-                node.is_extended(),
-            );
-        }
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        if !no_tree!(node) {
-            self.check(
-                node.location().start() as usize,
-                node.opening_loc().end() as usize,
-                node.closing_loc().start() as usize,
-                &[],
-                node.is_extended(),
-            );
-        }
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        if !no_tree!(node) {
+impl Checker<'_, '_> {
+    /// `on_regexp` for each regexp kind.
+    fn on_regexp(&mut self, node: &ruby_prism::Node<'_>) {
+        if let Some(node) = node.as_regular_expression_node() {
+            if !no_tree!(node) {
+                self.check(
+                    node.location().start() as usize,
+                    node.opening_loc().end() as usize,
+                    node.closing_loc().start() as usize,
+                    &[],
+                    node.is_extended(),
+                );
+            }
+        } else if let Some(node) = node.as_match_last_line_node() {
+            if !no_tree!(node) {
+                self.check(
+                    node.location().start() as usize,
+                    node.opening_loc().end() as usize,
+                    node.closing_loc().start() as usize,
+                    &[],
+                    node.is_extended(),
+                );
+            }
+        } else if let Some(node) = node.as_interpolated_regular_expression_node() {
+            if !no_tree!(node) {
+                self.interpolated(
+                    node.location().start() as usize,
+                    node.opening_loc().end() as usize,
+                    node.closing_loc().start() as usize,
+                    node.parts(),
+                    node.is_extended(),
+                );
+            }
+        } else if let Some(node) = node.as_interpolated_match_last_line_node()
+            && !no_tree!(node)
+        {
             self.interpolated(
                 node.location().start() as usize,
                 node.opening_loc().end() as usize,
@@ -350,23 +368,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 node.is_extended(),
             );
         }
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        if !no_tree!(node) {
-            self.interpolated(
-                node.location().start() as usize,
-                node.opening_loc().end() as usize,
-                node.closing_loc().start() as usize,
-                node.parts(),
-                node.is_extended(),
-            );
-        }
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
     }
 }
 

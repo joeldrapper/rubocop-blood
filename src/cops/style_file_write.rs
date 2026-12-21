@@ -106,7 +106,9 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.on_send(&call);
+        }
         v.offenses
     }
 }
@@ -377,8 +379,8 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn on_send(&mut self, node: &CallNode<'_>) {
         // `node` as the parent `write` send of an `open` send.
         if let Some(arg) = send_write(node) {
             let range = send_range(node);
@@ -400,6 +402,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             let range = (loc.start() as usize, loc.end() as usize);
             self.add(node, &filename, &mode, &content, range);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

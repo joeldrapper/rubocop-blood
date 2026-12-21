@@ -60,6 +60,7 @@
 //!   spine starts at the literal in Prism and at the sign in Parser.
 
 use super::mixins::allowed_methods::AllowedMethods;
+use super::nodes::Kind;
 use super::util::{offense, send_range, signed_numeric_operand};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
@@ -172,7 +173,25 @@ impl super::ConfiguredCop for Cfg {
             ignored: vec![],
             signs: HashMap::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            match node {
+                Node::CallNode { .. } => w.on_call(&node.as_call_node().unwrap()),
+                Node::CallOperatorWriteNode { .. } => {
+                    w.on_call_operator_write(&node.as_call_operator_write_node().unwrap())
+                }
+                Node::CallOrWriteNode { .. } => {
+                    w.on_call_or_write(&node.as_call_or_write_node().unwrap())
+                }
+                _ => w.on_call_and_write(&node.as_call_and_write_node().unwrap()),
+            }
+        }
         w.offenses
     }
 }
@@ -444,8 +463,8 @@ impl Walker<'_, '_, '_> {
 }
 
 macro_rules! call_op_write {
-    ($fn:ident, $ty:ident, $walk:ident) => {
-        fn $fn(&mut self, node: &ruby_prism::$ty<'pr>) {
+    ($fn:ident, $ty:ident) => {
+        fn $fn(&mut self, node: &ruby_prism::$ty<'_>) {
             if let (Some(receiver), Some(message)) = (node.receiver(), node.message_loc()) {
                 let read_name = node.read_name();
                 let name = read_name.as_slice();
@@ -459,13 +478,12 @@ macro_rules! call_op_write {
                     );
                 }
             }
-            ruby_prism::$walk(self, node);
         }
     };
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker<'_, '_, '_> {
+    fn on_call(&mut self, node: &CallNode<'_>) {
         if self.cfg.whitequark
             && let Some((_, lit)) = signed_numeric_operand(node)
         {
@@ -477,22 +495,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
         } else {
             self.on_send(node);
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    call_op_write!(
-        visit_call_operator_write_node,
-        CallOperatorWriteNode,
-        visit_call_operator_write_node
-    );
-    call_op_write!(
-        visit_call_or_write_node,
-        CallOrWriteNode,
-        visit_call_or_write_node
-    );
-    call_op_write!(
-        visit_call_and_write_node,
-        CallAndWriteNode,
-        visit_call_and_write_node
-    );
+    call_op_write!(on_call_operator_write, CallOperatorWriteNode);
+    call_op_write!(on_call_or_write, CallOrWriteNode);
+    call_op_write!(on_call_and_write, CallAndWriteNode);
 }

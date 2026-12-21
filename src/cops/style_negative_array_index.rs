@@ -24,11 +24,10 @@
 //! `arr[0..(length - 1)]` with a preserving receiver raises in upstream's
 //! `receivers_match_strict?` (`nil.source`); that is reproduced as a cop error.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, Node, Visit,
-};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/NegativeArrayIndex";
 
@@ -80,7 +79,7 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             errors: vec![],
         };
-        checker.visit(&file.parse.node());
+        checker.walk(file.nodes());
         let idx = file.source.line_index();
         for begin in checker.errors {
             let (line, column) = idx.line_col(begin);
@@ -543,39 +542,39 @@ fn send_start(receiver: Option<&Node<'_>>, node_start: u32) -> usize {
     receiver.map_or(node_start, |r| r.location().start()) as usize
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"[]" {
-            let receiver = node.receiver();
-            let start = send_start(receiver.as_ref(), node.location().start());
-            let first = node.arguments().and_then(|a| a.arguments().iter().next());
-            self.on_index(receiver, first, start);
+impl Checker<'_> {
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if node.name().as_slice() == b"[]" {
+                    let receiver = node.receiver();
+                    let start = send_start(receiver.as_ref(), node.location().start());
+                    let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                    self.on_index(receiver, first, start);
+                }
+            } else if let Some(node) = node.as_index_operator_write_node() {
+                let receiver = node.receiver();
+                let start = send_start(receiver.as_ref(), node.location().start());
+                let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                self.on_index(receiver, first, start);
+            } else if let Some(node) = node.as_index_or_write_node() {
+                let receiver = node.receiver();
+                let start = send_start(receiver.as_ref(), node.location().start());
+                let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                self.on_index(receiver, first, start);
+            } else if let Some(node) = node.as_index_and_write_node() {
+                let receiver = node.receiver();
+                let start = send_start(receiver.as_ref(), node.location().start());
+                let first = node.arguments().and_then(|a| a.arguments().iter().next());
+                self.on_index(receiver, first, start);
+            }
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        let receiver = node.receiver();
-        let start = send_start(receiver.as_ref(), node.location().start());
-        let first = node.arguments().and_then(|a| a.arguments().iter().next());
-        self.on_index(receiver, first, start);
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        let receiver = node.receiver();
-        let start = send_start(receiver.as_ref(), node.location().start());
-        let first = node.arguments().and_then(|a| a.arguments().iter().next());
-        self.on_index(receiver, first, start);
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        let receiver = node.receiver();
-        let start = send_start(receiver.as_ref(), node.location().start());
-        let first = node.arguments().and_then(|a| a.arguments().iter().next());
-        self.on_index(receiver, first, start);
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 }
 
@@ -594,7 +593,7 @@ mod tests {
             offenses: vec![],
             errors: vec![],
         };
-        checker.visit(&result.node());
+        checker.walk(&NodeIndex::build(&result.node()));
         let offenses = checker
             .offenses
             .iter()

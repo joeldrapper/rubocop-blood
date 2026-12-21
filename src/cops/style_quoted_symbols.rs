@@ -26,10 +26,11 @@
 //! (re-encoded to UTF-8, CRLF as LF), through `Util#to_string_literal` and
 //! `String#inspect` (shared with `Style/SymbolArray`'s `percent_array`).
 
+use super::nodes::Kind;
 use super::style_string_literals::{EnforcedStyle, line_chunks, wrong_quotes};
 use super::style_symbol_array::percent_array::{StrEnc, inspect, to_string_literal};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{AssocNode, SymbolNode, Visit};
+use ruby_prism::{AssocNode, SymbolNode};
 
 pub const COP_NAME: &str = "Style/QuotedSymbols";
 
@@ -123,7 +124,15 @@ impl super::ConfiguredCop for Configured {
             pair: None,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, n) in nodes.of(Kind::SymbolNode) {
+            // The old walk's `pair`: the innermost enclosing `AssocNode`.
+            v.pair = nodes
+                .ancestors(id)
+                .find_map(|a| nodes.node(a).as_assoc_node())
+                .map(|a| v.pair_of(&a));
+            v.on_symbol(&n.as_symbol_node().expect("a SymbolNode"));
+        }
         v.offenses
     }
 }
@@ -285,8 +294,9 @@ fn replace(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
+impl Checker<'_, '_> {
+    /// The `Pair` the old walk set on entering `node`.
+    fn pair_of(&self, node: &AssocNode<'_>) -> Pair {
         let src = &self.file.source.raw;
         let (key, value) = (node.key(), node.value());
         let implicit = value.as_implicit_node().is_some();
@@ -294,18 +304,16 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
             .as_symbol_node()
             .filter(|k| !implicit && parser_sym(src, k))
             .map(|k| k.unescaped().to_vec());
-        let saved = self.pair.replace(Pair {
+        Pair {
             key: range(&key.location()),
             value: range(&value.location()),
             key_sym,
             colon: node.operator_loc().is_none(),
             implicit,
-        });
-        ruby_prism::visit_assoc_node(self, node);
-        self.pair = saved;
+        }
     }
 
-    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+    fn on_symbol(&mut self, node: &SymbolNode<'_>) {
         if !parser_sym(&self.file.source.raw, node) {
             return;
         }

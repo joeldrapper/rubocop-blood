@@ -22,10 +22,11 @@
 //! non-ASCII first byte there (a non-ASCII scope, `Ñ::B`, is still a
 //! `casgn`).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{RescueNode, Visit};
+use ruby_prism::RescueNode;
 
 pub const COP_NAME: &str = "Lint/ConstantOverwrittenInRescue";
 
@@ -65,17 +66,19 @@ impl super::NativeCop for ConstantOverwrittenInRescue {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.whitequark)
+        check(file.source, file.nodes(), self.whitequark)
     }
 }
 
-pub fn check(source: &SourceFile, root: &ruby_prism::Node<'_>, whitequark: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, whitequark: bool) -> Vec<Offense> {
     let mut w = Walker {
         source,
         whitequark,
         offenses: vec![],
     };
-    w.visit(root);
+    for (_, node) in nodes.of(Kind::RescueNode) {
+        w.on_resbody(&node.as_rescue_node().unwrap());
+    }
     w.offenses
 }
 
@@ -83,13 +86,6 @@ struct Walker<'s> {
     source: &'s SourceFile,
     whitequark: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        self.on_resbody(node);
-        ruby_prism::visit_rescue_node(self, node);
-    }
 }
 
 impl Walker<'_> {
@@ -152,7 +148,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&source, &result.node(), whitequark)
+        check(&source, &NodeIndex::build(&result.node()), whitequark)
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];

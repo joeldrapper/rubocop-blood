@@ -36,7 +36,7 @@ use super::util::ParserEq;
 use crate::config::{Config, RegistryOptions, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Node, Visit};
+use ruby_prism::{ArgumentsNode, BlockArgumentNode, CallNode, Node};
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
@@ -139,7 +139,7 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        v.walk(file.nodes());
         v.offenses
     }
 }
@@ -165,52 +165,53 @@ struct Checker<'a> {
     seen: HashSet<(usize, usize)>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let name = node.name().as_slice();
-        if name == b"[]" || name == b"fetch" {
-            self.on_send(node);
+impl Checker<'_> {
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_call_node() {
+                let name = node.name().as_slice();
+                if name == b"[]" || name == b"fetch" {
+                    self.on_send(&node);
+                }
+            } else if let Some(node) = n.as_index_or_write_node() {
+                self.note_target_like_value(
+                    &IndexTarget {
+                        receiver: node.receiver(),
+                        safe_navigation: node.is_safe_navigation(),
+                        arguments: node.arguments(),
+                        block: node.block(),
+                    },
+                    &node.value(),
+                );
+            } else if let Some(node) = n.as_index_and_write_node() {
+                self.note_target_like_value(
+                    &IndexTarget {
+                        receiver: node.receiver(),
+                        safe_navigation: node.is_safe_navigation(),
+                        arguments: node.arguments(),
+                        block: node.block(),
+                    },
+                    &node.value(),
+                );
+            } else if let Some(node) = n.as_index_operator_write_node() {
+                self.note_target_like_value(
+                    &IndexTarget {
+                        receiver: node.receiver(),
+                        safe_navigation: node.is_safe_navigation(),
+                        arguments: node.arguments(),
+                        block: node.block(),
+                    },
+                    &node.value(),
+                );
+            }
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.note_target_like_value(
-            &IndexTarget {
-                receiver: node.receiver(),
-                safe_navigation: node.is_safe_navigation(),
-                arguments: node.arguments(),
-                block: node.block(),
-            },
-            &node.value(),
-        );
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.note_target_like_value(
-            &IndexTarget {
-                receiver: node.receiver(),
-                safe_navigation: node.is_safe_navigation(),
-                arguments: node.arguments(),
-                block: node.block(),
-            },
-            &node.value(),
-        );
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.note_target_like_value(
-            &IndexTarget {
-                receiver: node.receiver(),
-                safe_navigation: node.is_safe_navigation(),
-                arguments: node.arguments(),
-                block: node.block(),
-            },
-            &node.value(),
-        );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 }
 
@@ -564,6 +565,7 @@ fn heredoc_end(src: &[u8], node: &Node<'_>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruby_prism::Visit;
 
     #[test]
     fn forwarded_or_splatted_shapes() {

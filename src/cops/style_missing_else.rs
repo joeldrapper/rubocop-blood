@@ -23,10 +23,11 @@
 //!   `then_keyword_loc` as is, which for an `elsif` without one can be a
 //!   stale earlier `then`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{CaseNode, IfNode, Node, StatementsNode, UnlessNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/MissingElse";
@@ -122,7 +123,7 @@ impl super::ConfiguredCop for Settings {
             seen: HashSet::new(),
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        w.walk(file.nodes());
         w.out
     }
 }
@@ -330,20 +331,18 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(node);
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_case_node(&mut self, node: &CaseNode<'pr>) {
-        self.on_case(node);
-        ruby_prism::visit_case_node(self, node);
+impl Walker<'_> {
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode, Kind::CaseNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_if_node() {
+                self.on_if(&node);
+            } else if let Some(node) = node.as_unless_node() {
+                self.on_unless(&node);
+            } else if let Some(node) = node.as_case_node() {
+                self.on_case(&node);
+            }
+        }
     }
 }
 
@@ -370,7 +369,7 @@ mod tests {
             seen: HashSet::new(),
             out: vec![],
         };
-        w.visit(&parse.node());
+        w.walk(&NodeIndex::build(&parse.node()));
         w.out
             .into_iter()
             .map(|o| {

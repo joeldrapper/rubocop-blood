@@ -36,10 +36,11 @@
 //!   `lambda` whose `block` is a BlockNode; Parser's block node covers the
 //!   send's receiver and arguments, as Prism's CallNode does.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{ConstantPathAndWriteNode, Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/NoReturnInBeginEndBlocks";
 
@@ -72,19 +73,25 @@ impl super::NativeCop for NoReturnInBeginEndBlocks {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
-            stack: vec![],
             in_asgn: false,
             armed: false,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let mut chain: Vec<Id> = vec![];
+        for &id in nodes.ids_of(Kind::ReturnNode) {
+            // The old walk called `on_return` from the enter hooks.
+            if !nodes.entered(id) {
+                continue;
+            }
+            (w.in_asgn, w.armed) = state(nodes, id, &mut chain);
+            w.on_return(nodes.node(id));
+        }
         w.offenses
     }
 }
 
 struct Walker {
-    /// `(in_asgn, armed)` saved by each `visit_branch_node_enter`.
-    stack: Vec<(bool, bool)>,
     in_asgn: bool,
     armed: bool,
     offenses: Vec<Offense>,
@@ -154,41 +161,37 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push((self.in_asgn, self.armed));
-        if assignment(&node) {
-            self.in_asgn = true;
-        } else if inner_scope(&node) {
-            self.armed = false;
+/// `(in_asgn, armed)` when the old walk entered `id`: the transitions of
+/// its ancestors, outermost first, in the enter hook of each one ruby-prism's
+/// visitor enters, and `in_asgn` set for the target of a
+/// `ConstantPathAndWriteNode` (Parser's `casgn` under the `and_asgn`).
+fn state(nodes: &NodeIndex<'_>, id: Id, chain: &mut Vec<Id>) -> (bool, bool) {
+    chain.clear();
+    chain.extend(nodes.ancestors(id));
+    let (mut in_asgn, mut armed) = (false, false);
+    let mut prev: Option<Id> = None;
+    for &a in chain.iter().rev() {
+        // The target is the writer's first child.
+        if let Some(p) = prev
+            && nodes.kind(p) == Kind::ConstantPathAndWriteNode
+            && a == p + 1
+        {
+            in_asgn = true;
+        }
+        prev = Some(a);
+        if !nodes.entered(a) {
+            continue;
+        }
+        let node = nodes.node(a);
+        if assignment(node) {
+            in_asgn = true;
+        } else if inner_scope(node) {
+            armed = false;
         } else if let Some(b) = node.as_begin_node() {
-            if b.begin_keyword_loc().is_some() && self.in_asgn {
-                self.armed = true;
+            if b.begin_keyword_loc().is_some() && in_asgn {
+                armed = true;
             }
-        } else if node.as_return_node().is_some() {
-            self.on_return(&node);
         }
     }
-
-    fn visit_branch_node_leave(&mut self) {
-        if let Some((in_asgn, armed)) = self.stack.pop() {
-            self.in_asgn = in_asgn;
-            self.armed = armed;
-        }
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        if node.as_return_node().is_some() {
-            self.on_return(&node);
-        }
-    }
-
-    fn visit_constant_path_and_write_node(&mut self, node: &ConstantPathAndWriteNode<'pr>) {
-        // Parser's `(and_asgn (casgn scope :C) v)`: the `casgn` fires.
-        let saved = self.in_asgn;
-        self.in_asgn = true;
-        self.visit(&node.target().as_node());
-        self.in_asgn = saved;
-        self.visit(&node.value());
-    }
+    (in_asgn, armed)
 }

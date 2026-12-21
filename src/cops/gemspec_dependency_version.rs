@@ -28,11 +28,12 @@
 
 use super::bundler_gem_comment::gem_declaration::{is_parser_str, parser_arguments};
 use super::gemspec_attribute_assignment::gemspec_help;
+use super::nodes::Kind;
 use super::util::{column, line0, offense, send_range};
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::os::unix::ffi::OsStrExt;
 
 pub const COP_NAME: &str = "Gemspec/DependencyVersion";
@@ -112,8 +113,15 @@ impl super::NativeCop for DependencyVersion {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let root = file.parse.node();
-        let help = gemspec_help::GemspecHelp::new(&root, self.help);
+        let nodes = file.nodes();
+        // `GemspecHelp::new`: the first `Gem::Specification.new` block.
+        let help = gemspec_help::GemspecHelp {
+            options: self.help,
+            block_var: nodes
+                .calls()
+                .find_map(|(_, c)| gemspec_help::gem_specification_call(&c))
+                .map(|g| g.block_var),
+        };
         if help.block_var.is_none() {
             return vec![];
         }
@@ -124,7 +132,14 @@ impl super::ConfiguredCop for Cfg {
             path: file.path.as_os_str().as_bytes(),
             out: vec![],
         };
-        w.visit(&root);
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            w.visit(nodes.node(id));
+        }
         w.out
     }
 }
@@ -260,48 +275,47 @@ fn commit_reference(node: &Node<'_>) -> bool {
     })
 }
 
-macro_rules! op_write_read {
-    ($fn:ident, $ty:ident, $walk:ident) => {
-        fn $fn(&mut self, node: &$ty<'pr>) {
+impl<'pr> Walker<'_, '_, 'pr> {
+    fn visit(&mut self, node: &Node<'pr>) {
+        if let Some(node) = node.as_call_node() {
             if self.declaration(
                 node.receiver(),
                 node.is_safe_navigation(),
-                node.read_name().as_slice(),
+                node.name().as_slice(),
             ) {
-                self.no_method_error(node.location().start() as usize);
+                self.check(&node);
             }
-            ruby_prism::$walk(self, node);
+            return;
         }
-    };
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if self.declaration(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.name().as_slice(),
-        ) {
-            self.check(node);
+        let (receiver, safe_nav, read_name, start) =
+            if let Some(n) = node.as_call_operator_write_node() {
+                (
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.read_name(),
+                    n.location().start(),
+                )
+            } else if let Some(n) = node.as_call_or_write_node() {
+                (
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.read_name(),
+                    n.location().start(),
+                )
+            } else if let Some(n) = node.as_call_and_write_node() {
+                (
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.read_name(),
+                    n.location().start(),
+                )
+            } else {
+                return;
+            };
+        if self.declaration(receiver, safe_nav, read_name.as_slice()) {
+            self.no_method_error(start as usize);
         }
-        ruby_prism::visit_call_node(self, node);
     }
-
-    op_write_read!(
-        visit_call_operator_write_node,
-        CallOperatorWriteNode,
-        visit_call_operator_write_node
-    );
-    op_write_read!(
-        visit_call_or_write_node,
-        CallOrWriteNode,
-        visit_call_or_write_node
-    );
-    op_write_read!(
-        visit_call_and_write_node,
-        CallAndWriteNode,
-        visit_call_and_write_node
-    );
 }
 
 #[cfg(test)]

@@ -21,10 +21,11 @@
 //!   colon, Parser's `loc.name` does not. Block-local variables
 //!   (`|x; it|`, Parser's `shadowarg`) are not reported.
 
+use super::nodes::{Id, Kind, NodeIndex, kind};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/ItAssignment";
 
@@ -56,20 +57,125 @@ impl super::NativeCop for ItAssignment {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut w = Walker {
-            offenses: vec![],
-            in_pattern: false,
-        };
-        w.visit(&file.parse.node());
+        let mut w = Walker { offenses: vec![] };
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::LocalVariableWriteNode,
+            Kind::LocalVariableOperatorWriteNode,
+            Kind::LocalVariableOrWriteNode,
+            Kind::LocalVariableAndWriteNode,
+            Kind::LocalVariableTargetNode,
+            Kind::RequiredParameterNode,
+            Kind::OptionalParameterNode,
+            Kind::RestParameterNode,
+            Kind::BlockParameterNode,
+            Kind::RequiredKeywordParameterNode,
+            Kind::OptionalKeywordParameterNode,
+            Kind::KeywordRestParameterNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_local_variable_write_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_operator_write_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_or_write_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_and_write_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_local_variable_target_node() {
+                if n.name().as_slice() == b"it" && !in_pattern(nodes, id) {
+                    w.check(n.name().as_slice(), n.location());
+                }
+            } else if let Some(n) = node.as_required_parameter_node() {
+                w.check(n.name().as_slice(), n.location());
+            } else if let Some(n) = node.as_optional_parameter_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_rest_parameter_node() {
+                if let (Some(name), Some(loc)) = (n.name(), n.name_loc()) {
+                    w.check(name.as_slice(), loc);
+                }
+            } else if let Some(n) = node.as_block_parameter_node() {
+                if let (Some(name), Some(loc)) = (n.name(), n.name_loc()) {
+                    w.check(name.as_slice(), loc);
+                }
+            } else if let Some(n) = node.as_required_keyword_parameter_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_optional_keyword_parameter_node() {
+                w.check(n.name().as_slice(), n.name_loc());
+            } else if let Some(n) = node.as_keyword_rest_parameter_node()
+                && let (Some(name), Some(loc)) = (n.name(), n.name_loc())
+            {
+                w.check(name.as_slice(), loc);
+            }
+        }
         w.offenses
     }
 }
 
 struct Walker {
     offenses: Vec<Offense>,
-    /// Inside a pattern, where a LocalVariableTargetNode is Parser's
-    /// `match_var`, not `lvasgn`.
-    in_pattern: bool,
+}
+
+/// Whether the LocalVariableTargetNode `id` is a pattern capture (Parser's
+/// `match_var`, not `lvasgn`) or a regexp named capture (a MatchWriteNode
+/// target, not a Parser node at all): the nearest enclosing pattern (an
+/// `in`, `=>` or `in` predicate's pattern) is not cut off by code in
+/// between (a pinned expression, a guard's condition, an assigned value).
+fn in_pattern(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    let mut child = id;
+    for p in nodes.ancestors(id) {
+        let parent = nodes.node(p);
+        // Whether `child` is the field `n` of `parent`.
+        let is = |n: Node<'_>| {
+            let (c, l) = (nodes.node(child).location(), n.location());
+            (c.start(), c.end()) == (l.start(), l.end()) && nodes.kind(child) == kind(&n)
+        };
+        match nodes.kind(p) {
+            Kind::MatchWriteNode => {
+                // The named captures' targets; the call is ordinary code.
+                if !is(parent.as_match_write_node().unwrap().call().as_node()) {
+                    return true;
+                }
+            }
+            Kind::InNode => {
+                if is(parent.as_in_node().unwrap().pattern()) {
+                    return true;
+                }
+            }
+            Kind::MatchPredicateNode => {
+                if is(parent.as_match_predicate_node().unwrap().pattern()) {
+                    return true;
+                }
+            }
+            Kind::MatchRequiredNode => {
+                if is(parent.as_match_required_node().unwrap().pattern()) {
+                    return true;
+                }
+            }
+            Kind::IfNode => {
+                // A guard's condition is code again (outside a pattern, the
+                // predicate is code anyway).
+                if is(parent.as_if_node().unwrap().predicate()) {
+                    return false;
+                }
+            }
+            Kind::UnlessNode => {
+                if is(parent.as_unless_node().unwrap().predicate()) {
+                    return false;
+                }
+            }
+            Kind::LocalVariableWriteNode
+            | Kind::LocalVariableOperatorWriteNode
+            | Kind::LocalVariableOrWriteNode
+            | Kind::LocalVariableAndWriteNode
+            | Kind::OptionalParameterNode
+            | Kind::OptionalKeywordParameterNode
+            | Kind::PinnedExpressionNode => return false,
+            _ => {}
+        }
+        child = p;
+    }
+    false
 }
 
 impl Walker {
@@ -95,153 +201,5 @@ impl Walker {
             end,
             None,
         ));
-    }
-
-    fn visit_pattern<'pr>(&mut self, node: &ruby_prism::Node<'pr>) {
-        let outer = std::mem::replace(&mut self.in_pattern, true);
-        self.visit(node);
-        self.in_pattern = outer;
-    }
-
-    fn visit_code<'pr>(&mut self, node: &ruby_prism::Node<'pr>) {
-        let outer = std::mem::replace(&mut self.in_pattern, false);
-        self.visit(node);
-        self.in_pattern = outer;
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_local_variable_or_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableOrWriteNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_local_variable_and_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableAndWriteNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_local_variable_target_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableTargetNode<'pr>,
-    ) {
-        if !self.in_pattern {
-            self.check(node.name().as_slice(), node.location());
-        }
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // The named captures' targets are not Parser nodes; the call's
-        // operands are ordinary code.
-        self.visit_call_node(&node.call());
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        self.visit_pattern(&node.pattern());
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-    }
-
-    fn visit_match_predicate_node(&mut self, node: &ruby_prism::MatchPredicateNode<'pr>) {
-        self.visit(&node.value());
-        self.visit_pattern(&node.pattern());
-    }
-
-    fn visit_match_required_node(&mut self, node: &ruby_prism::MatchRequiredNode<'pr>) {
-        self.visit(&node.value());
-        self.visit_pattern(&node.pattern());
-    }
-
-    fn visit_pinned_expression_node(&mut self, node: &ruby_prism::PinnedExpressionNode<'pr>) {
-        self.visit_code(&node.expression());
-    }
-
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        if self.in_pattern {
-            // A guard (`in pat if cond`): the condition is code, the
-            // statements hold the pattern.
-            self.visit_code(&node.predicate());
-            if let Some(s) = node.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else {
-            ruby_prism::visit_if_node(self, node);
-        }
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        if self.in_pattern {
-            self.visit_code(&node.predicate());
-            if let Some(s) = node.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else {
-            ruby_prism::visit_unless_node(self, node);
-        }
-    }
-
-    fn visit_required_parameter_node(&mut self, node: &ruby_prism::RequiredParameterNode<'pr>) {
-        self.check(node.name().as_slice(), node.location());
-    }
-
-    fn visit_optional_parameter_node(&mut self, node: &ruby_prism::OptionalParameterNode<'pr>) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_rest_parameter_node(&mut self, node: &ruby_prism::RestParameterNode<'pr>) {
-        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
-            self.check(name.as_slice(), loc);
-        }
-    }
-
-    fn visit_block_parameter_node(&mut self, node: &ruby_prism::BlockParameterNode<'pr>) {
-        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
-            self.check(name.as_slice(), loc);
-        }
-    }
-
-    fn visit_required_keyword_parameter_node(
-        &mut self,
-        node: &ruby_prism::RequiredKeywordParameterNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-    }
-
-    fn visit_optional_keyword_parameter_node(
-        &mut self,
-        node: &ruby_prism::OptionalKeywordParameterNode<'pr>,
-    ) {
-        self.check(node.name().as_slice(), node.name_loc());
-        self.visit_code(&node.value());
-    }
-
-    fn visit_keyword_rest_parameter_node(
-        &mut self,
-        node: &ruby_prism::KeywordRestParameterNode<'pr>,
-    ) {
-        if let (Some(name), Some(loc)) = (node.name(), node.name_loc()) {
-            self.check(name.as_slice(), loc);
-        }
     }
 }

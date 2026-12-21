@@ -25,12 +25,13 @@
 //! `RequiredParameterNode` under a nested splat (`|(a, *b),|`), which
 //! Parser models as a `restarg`.
 
+use super::nodes::Kind as NodeKind;
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::{Kind, Tokens};
 use ruby_prism::{
-    CallNode, ForwardingSuperNode, Node, OptionalKeywordParameterNode, OptionalParameterNode,
-    RequiredParameterNode, SplatNode, SuperNode, Visit,
+    Node, OptionalKeywordParameterNode, OptionalParameterNode, RequiredParameterNode, SplatNode,
+    Visit,
 };
 use std::collections::HashSet;
 
@@ -77,7 +78,25 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            NodeKind::CallNode,
+            NodeKind::SuperNode,
+            NodeKind::ForwardingSuperNode,
+        ]) {
+            let node = nodes.node(id);
+            let loc = node.location();
+            let block = match node {
+                Node::CallNode { .. } => node.as_call_node().unwrap().block(),
+                Node::SuperNode { .. } => node.as_super_node().unwrap().block(),
+                _ => node
+                    .as_forwarding_super_node()
+                    .unwrap()
+                    .block()
+                    .map(|b| b.as_node()),
+            };
+            v.on_block(loc.start() as usize, loc.end() as usize, block);
+        }
         v.offenses
     }
 }
@@ -190,26 +209,5 @@ impl<'pr> Visit<'pr> for ArgCount {
             return;
         }
         ruby_prism::visit_splat_node(self, node);
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let loc = node.location();
-        self.on_block(loc.start() as usize, loc.end() as usize, node.block());
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let loc = node.location();
-        self.on_block(loc.start() as usize, loc.end() as usize, node.block());
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        let loc = node.location();
-        let block = node.block().map(|b| b.as_node());
-        self.on_block(loc.start() as usize, loc.end() as usize, block);
-        ruby_prism::visit_forwarding_super_node(self, node);
     }
 }

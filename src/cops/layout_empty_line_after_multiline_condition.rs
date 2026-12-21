@@ -25,11 +25,12 @@
 //! Lines are `processed_source.lines` (the `__END__` cut never matters: a
 //! checked line is always followed by code). No tokens.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
-    CaseNode, IfNode, Node, RescueNode, StatementsNode, UnlessNode, UntilNode, Visit, WhileNode,
+    CaseNode, IfNode, Node, RescueNode, StatementsNode, UnlessNode, UntilNode, WhileNode,
 };
 use std::collections::HashSet;
 
@@ -75,7 +76,33 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::StatementsNode,
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::CaseNode,
+            Kind::RescueNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_statements_node() {
+                v.visit_statements_node(&n);
+            } else if let Some(n) = node.as_if_node() {
+                v.visit_if_node(&n);
+            } else if let Some(n) = node.as_unless_node() {
+                v.visit_unless_node(&n);
+            } else if let Some(n) = node.as_while_node() {
+                v.visit_while_node(&n);
+            } else if let Some(n) = node.as_until_node() {
+                v.visit_until_node(&n);
+            } else if let Some(n) = node.as_case_node() {
+                v.visit_case_node(&n);
+            } else if let Some(n) = node.as_rescue_node() {
+                v.visit_rescue_node(&n);
+            }
+        }
         v.offenses
     }
 }
@@ -331,7 +358,7 @@ fn is_modifier_if(node: &IfNode<'_>) -> bool {
     node.if_keyword_loc().is_some_and(|k| k.as_slice() == b"if") && node.end_keyword_loc().is_none()
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// Modifier forms: `followed_by_statement?` holds for every element of
     /// a statement list but the last.
     fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
@@ -339,7 +366,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         for pair in body.windows(2) {
             self.check_modifier(&pair[0], &pair[1]);
         }
-        ruby_prism::visit_statements_node(self, node);
     }
 
     /// `on_if`, non-modifier `if` and `elsif` (ternaries have no keyword).
@@ -347,7 +373,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         if node.if_keyword_loc().is_some() && !is_modifier_if(node) {
             self.check_block_form(&node.predicate(), node.statements());
         }
-        ruby_prism::visit_if_node(self, node);
     }
 
     /// `on_if`, non-modifier `unless`.
@@ -355,7 +380,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         if node.end_keyword_loc().is_some() {
             self.check_block_form(&node.predicate(), node.statements());
         }
-        ruby_prism::visit_unless_node(self, node);
     }
 
     /// `on_while`, non-modifier form.
@@ -363,7 +387,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         if node.end_keyword_loc().is_some() {
             self.check_block_form(&node.predicate(), node.statements());
         }
-        ruby_prism::visit_while_node(self, node);
     }
 
     /// `on_until`, non-modifier form.
@@ -371,7 +394,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
         if node.end_keyword_loc().is_some() {
             self.check_block_form(&node.predicate(), node.statements());
         }
-        ruby_prism::visit_until_node(self, node);
     }
 
     /// `on_case`.
@@ -381,12 +403,10 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 self.check_when(&when);
             }
         }
-        ruby_prism::visit_case_node(self, node);
     }
 
     /// `on_rescue`, one clause at a time.
     fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
         self.check_resbody(node);
-        ruby_prism::visit_rescue_node(self, node);
     }
 }

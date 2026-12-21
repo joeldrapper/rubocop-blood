@@ -28,13 +28,10 @@
 //! Offsets are worked out in Parser's buffer (UTF-8, CRLF as LF) and mapped
 //! back to raw bytes.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ArrayNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
-    InterpolatedStringNode, InterpolatedSymbolNode, InterpolatedXStringNode, NodeList, StringNode,
-    Visit,
-};
+use ruby_prism::{ArrayNode, InterpolatedStringNode, NodeList, StringNode};
 
 pub const COP_NAME: &str = "Style/RedundantStringEscape";
 
@@ -81,7 +78,21 @@ impl super::ConfiguredCop for Cfg {
             binary: file.source.encoding().is_binary(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        // Every scan is of a `StringNode`, in walk order; its owner decides
+        // the context.
+        let nodes = file.nodes();
+        let mut cache = None;
+        for (id, n) in nodes.of(Kind::StringNode) {
+            let s = n.as_string_node().expect("a StringNode");
+            match v.owner_ctx(nodes, id, &s, &mut cache) {
+                Err(()) => v.standalone(&s),
+                Ok(Some(ctx)) => {
+                    let c = s.content_loc();
+                    v.scan(c.start() as usize, c.end() as usize, ctx);
+                }
+                Ok(None) => {}
+            }
+        }
         v.offenses
     }
 }
@@ -291,11 +302,16 @@ impl<'a> Checker<'a> {
         self.scan(loc.start() as usize, loc.end() as usize, ctx);
     }
 
-    /// An `InterpolatedStringNode`; `inherited` is the context of a `%W`
-    /// element (`Some(None)` when nothing in it is reported).
-    fn dstr(&mut self, node: &InterpolatedStringNode<'_>, inherited: Option<Option<Ctx>>) {
+    /// The context an `InterpolatedStringNode` gives its opening-less
+    /// `str` parts; `inherited` is the context of a `%W` element
+    /// (`Some(None)` when nothing in it is reported).
+    fn dstr_ctx(
+        &self,
+        node: &InterpolatedStringNode<'_>,
+        inherited: Option<Option<Ctx>>,
+    ) -> Option<Ctx> {
         let parts = node.parts();
-        let ctx = match node.opening_loc() {
+        match node.opening_loc() {
             Some(open) => {
                 let open = open.as_slice();
                 if open.starts_with(b"<<") {
@@ -317,17 +333,6 @@ impl<'a> Checker<'a> {
             }
             // Adjacent literals: a `dstr` without `loc.begin`.
             None => inherited.flatten(),
-        };
-        for part in parts.iter() {
-            match part.as_string_node() {
-                Some(s) if s.opening_loc().is_none() => {
-                    if let Some(ctx) = ctx {
-                        let c = s.content_loc();
-                        self.scan(c.start() as usize, c.end() as usize, ctx);
-                    }
-                }
-                _ => self.visit(&part),
-            }
         }
     }
 
@@ -345,33 +350,15 @@ impl<'a> Checker<'a> {
         first.is_some_and(|f| single_line_body(self.raw, f, last))
     }
 
-    /// Visits the non-`str` parts of a literal whose `str`s are not checked.
-    fn visit_non_str_parts(&mut self, parts: &NodeList<'_>) {
-        for part in parts.iter() {
-            if part.as_string_node().is_none() {
-                self.visit(&part);
-            }
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.standalone(node);
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        self.dstr(node, None);
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
+    /// The context a `%w`/`%W` array gives its opening-less elements
+    /// (`Some(None)` for `%w`), or `None` for any other array.
+    fn array_ctx(node: &ArrayNode<'_>) -> Option<Option<Ctx>> {
         let open = node.opening_loc().map(|o| o.as_slice());
         let percent_w = open.is_some_and(|o| o.starts_with(b"%W"));
         if !percent_w && !open.is_some_and(|o| o.starts_with(b"%w")) {
-            ruby_prism::visit_array_node(self, node);
-            return;
+            return None;
         }
-        let ctx = if percent_w {
+        Some(if percent_w {
             let close = node.closing_loc().map_or(&[][..], |c| c.as_slice());
             delims(open.unwrap_or_default(), close).map(|d| Ctx {
                 delims: Some(d),
@@ -379,43 +366,57 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             })
         } else {
             None
+        })
+    }
+
+    /// The context of the literal owning `str` node `id`, as the old walk's
+    /// `visit_*` that reached it gave it: `Err(())` when the `str` is a
+    /// literal of its own, `Ok(None)` when it is not checked. `cache` keeps
+    /// the last `dstr`'s context.
+    fn owner_ctx(
+        &self,
+        nodes: &NodeIndex<'_>,
+        id: Id,
+        s: &StringNode<'_>,
+        cache: &mut Option<(Id, Option<Ctx>)>,
+    ) -> Result<Option<Ctx>, ()> {
+        let Some(p) = nodes.parent(id) else {
+            return Err(());
         };
-        for el in node.elements().iter() {
-            if let Some(s) = el.as_string_node().filter(|s| s.opening_loc().is_none()) {
-                if let Some(ctx) = ctx {
-                    let c = s.content_loc();
-                    self.scan(c.start() as usize, c.end() as usize, ctx);
+        match nodes.kind(p) {
+            // The `str` parts of these are not checked.
+            Kind::InterpolatedSymbolNode
+            | Kind::InterpolatedRegularExpressionNode
+            | Kind::InterpolatedMatchLastLineNode
+            | Kind::InterpolatedXStringNode => Ok(None),
+            Kind::InterpolatedStringNode if s.opening_loc().is_none() => {
+                if let Some((cid, ctx)) = *cache
+                    && cid == p
+                {
+                    return Ok(ctx);
                 }
-            } else if let Some(d) = el
-                .as_interpolated_string_node()
-                .filter(|d| d.opening_loc().is_none())
-            {
-                self.dstr(&d, Some(ctx));
-            } else {
-                self.visit(&el);
+                let d = nodes.node(p).as_interpolated_string_node().expect("a dstr");
+                // A `%w`/`%W` element without `loc.begin` inherits the
+                // array's context.
+                let inherited = if d.opening_loc().is_none() {
+                    nodes
+                        .parent_node(p)
+                        .and_then(|a| a.as_array_node())
+                        .and_then(|a| Self::array_ctx(&a))
+                } else {
+                    None
+                };
+                let ctx = self.dstr_ctx(&d, inherited);
+                *cache = Some((p, ctx));
+                Ok(ctx)
             }
+            Kind::ArrayNode if s.opening_loc().is_none() => {
+                match Self::array_ctx(&nodes.node(p).as_array_node().expect("an array")) {
+                    Some(ctx) => Ok(ctx),
+                    None => Err(()),
+                }
+            }
+            _ => Err(()),
         }
-    }
-
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
-        self.visit_non_str_parts(&node.parts());
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.visit_non_str_parts(&node.parts());
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.visit_non_str_parts(&node.parts());
-    }
-
-    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
-        self.visit_non_str_parts(&node.parts());
     }
 }

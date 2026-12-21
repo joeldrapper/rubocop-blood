@@ -19,8 +19,9 @@
 //! its newline: one removal here, as upstream's two identical removals
 //! merge into one.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{StringNode, Visit};
+use ruby_prism::StringNode;
 
 pub const COP_NAME: &str = "Style/EmptyHeredoc";
 pub const COP: super::Cop = super::Cop {
@@ -72,7 +73,9 @@ impl super::ConfiguredCop for Configured {
             literal: if self.double_quotes { b"\"\"" } else { b"''" },
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::StringNode) {
+            v.on_str(&n.as_string_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -83,8 +86,8 @@ struct Checker<'a> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
+impl Checker<'_> {
+    fn on_str(&mut self, node: &StringNode<'_>) {
         if let (Some(open), Some(close)) = (node.opening_loc(), node.closing_loc())
             && open.as_slice().starts_with(b"<<")
             && node.content_loc().start() == node.content_loc().end()
@@ -114,6 +117,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 ..Default::default()
             });
         }
-        ruby_prism::visit_string_node(self, node);
     }
 }

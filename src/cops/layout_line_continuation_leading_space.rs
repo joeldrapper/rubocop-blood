@@ -39,10 +39,11 @@
 //!   break.
 
 use super::FileContext;
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::LineIndex;
-use ruby_prism::{InterpolatedStringNode, Visit};
+use ruby_prism::InterpolatedStringNode;
 use std::collections::HashSet;
 
 #[allow(clippy::needless_update)] // keeps fields added to `Cop` later at their defaults
@@ -96,7 +97,9 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::InterpolatedStringNode) {
+            v.visit_interpolated_string_node(&node.as_interpolated_string_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -134,7 +137,7 @@ struct Checker<'a, 'c> {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
+impl<'pr> Checker<'_, '_> {
     fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
         let heredoc = node
             .opening_loc()
@@ -162,7 +165,6 @@ impl<'pr> Visit<'pr> for Checker<'_, '_> {
                 });
             }
         }
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 }
 

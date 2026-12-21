@@ -22,7 +22,7 @@ use super::util::send_range;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::Quote;
-use ruby_prism::{ArrayNode, CallNode, Location, Node, Visit};
+use ruby_prism::{ArrayNode, CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/ConcatArrayLiterals";
 
@@ -74,7 +74,11 @@ impl super::ConfiguredCop for Configured {
             whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if node.name().as_slice() == b"concat" {
+                v.check(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -340,15 +344,6 @@ impl Checker<'_, '_> {
             return false;
         };
         i < stop && tokens.sorted_at(i + 1).comma()
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"concat" {
-            self.check(node);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

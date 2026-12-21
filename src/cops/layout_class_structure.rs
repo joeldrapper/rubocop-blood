@@ -28,6 +28,7 @@
 //!   makes upstream's corrector raise `IndexError`, reproduced as a cop
 //!   error. Inserted text is the range's buffer text (CRLF as LF).
 
+use super::nodes::Kind;
 use super::util::{
     BlockKind, block_kind, column, line_end_of, literal_block, parser_args, parser_begin_children,
     signed_numeric,
@@ -175,7 +176,15 @@ impl super::ConfiguredCop for Settings {
             cop_corrector: Corrector::new(file.source.raw.len()),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::SingletonClassNode]) {
+            let node = nodes.node(id);
+            if let Some(c) = node.as_class_node() {
+                v.on_class(&c.location(), c.body());
+            } else if let Some(c) = node.as_singleton_class_node() {
+                v.on_class(&c.location(), c.body());
+            }
+        }
         v.offenses
     }
 }
@@ -195,18 +204,6 @@ struct Visitor<'a, 'f> {
     /// in the same order afterwards).
     cop_corrector: Corrector,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.on_class(&node.location(), node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
-        self.on_class(&node.location(), node.body());
-        ruby_prism::visit_singleton_class_node(self, node);
-    }
 }
 
 /// An element or sibling: (sibling group, index in it).

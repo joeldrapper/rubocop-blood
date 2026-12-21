@@ -31,7 +31,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Bundler/InsecureProtocolSource";
 
@@ -84,7 +84,9 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -149,12 +151,5 @@ impl Walker<'_> {
                 replacement_json: None,
             }]),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

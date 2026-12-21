@@ -139,12 +139,10 @@ impl super::ConfiguredCop for Cfg {
         let mut c = Collector {
             cfg: self,
             src,
-            depth: 0,
-            next_parens: None,
             passes: vec![],
             defs: vec![],
         };
-        c.visit(&file.parse.node());
+        c.collect(file.nodes());
         let mut offenses = vec![];
         let mut seen = HashSet::new();
         for def in &c.defs {
@@ -245,15 +243,11 @@ fn range(loc: &ruby_prism::Location<'_>) -> (usize, usize) {
     (loc.start() as usize, loc.end() as usize)
 }
 
-/// Walks the file in Parser's pre-order, recording every `block_pass` and,
-/// for every def, the `block_pass`es under it.
+/// Records, in Parser's pre-order, every `block_pass` and, for every def,
+/// the `block_pass`es under it.
 struct Collector<'a> {
     cfg: &'a Cfg,
     src: &'a [u8],
-    /// Parser `any_block` ancestors.
-    depth: usize,
-    /// The parentheses of the BlockArgumentNode about to be visited.
-    next_parens: Option<Parens>,
     passes: Vec<Pass>,
     defs: Vec<Def>,
 }
@@ -325,83 +319,91 @@ fn call_parens(call: &ruby_prism::CallNode<'_>) -> Parens {
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'_> {
-    fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-        let mut info = self.def_info(node);
-        let idx = self.defs.len();
-        let start = self.passes.len();
-        info.passes = start..start;
-        self.defs.push(info);
-        ruby_prism::visit_def_node(self, node);
-        self.defs[idx].passes = start..self.passes.len();
-    }
-
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        let literal = node.block().is_some_and(|b| b.as_block_node().is_some());
-        self.depth += usize::from(literal);
-        if let Some(r) = node.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        if let Some(b) = node.block() {
-            if b.as_block_argument_node().is_some() {
-                self.next_parens = Some(call_parens(node));
+impl Collector<'_> {
+    fn collect(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        use super::nodes::Kind;
+        // Defs whose passes are still being recorded: (index, subtree end).
+        let mut open: Vec<(usize, u32)> = vec![];
+        for id in nodes.ids_of_any(&[Kind::DefNode, Kind::BlockArgumentNode]) {
+            while let Some(&(idx, end)) = open.last() {
+                if id < end {
+                    break;
+                }
+                self.defs[idx].passes.end = self.passes.len();
+                open.pop();
             }
-            self.visit(&b);
+            let node = nodes.node(id);
+            if let Some(def) = node.as_def_node() {
+                let mut info = self.def_info(&def);
+                let start = self.passes.len();
+                info.passes = start..start;
+                open.push((self.defs.len(), nodes.subtree(id).end));
+                self.defs.push(info);
+            } else if let Some(arg) = node.as_block_argument_node() {
+                self.pass(nodes, id, &arg);
+            }
         }
-        self.depth -= usize::from(literal);
+        for (idx, _) in open {
+            self.defs[idx].passes.end = self.passes.len();
+        }
     }
 
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        let literal = node.block().is_some_and(|b| b.as_block_node().is_some());
-        self.depth += usize::from(literal);
-        if let Some(a) = node.arguments() {
-            self.visit_arguments_node(&a);
-        }
-        if let Some(b) = node.block() {
-            if b.as_block_argument_node().is_some() {
-                self.next_parens = Some(if node.lparen_loc().is_some() {
+    fn pass(
+        &mut self,
+        nodes: &super::nodes::NodeIndex<'_>,
+        id: super::nodes::Id,
+        node: &ruby_prism::BlockArgumentNode<'_>,
+    ) {
+        let (begin, end) = range(&node.location());
+        let parent = nodes.parent_node(id);
+        let is_block = |b: Option<Node<'_>>| {
+            b.is_some_and(|b| {
+                range(&b.location()) == (begin, end) && b.as_block_argument_node().is_some()
+            })
+        };
+        // The parentheses `add_parentheses` would add around the parent's
+        // arguments, when this is the parent's block.
+        let parens = match parent {
+            Some(p) if p.as_call_node().is_some_and(|c| is_block(c.block())) => {
+                call_parens(&p.as_call_node().unwrap())
+            }
+            Some(p) if p.as_super_node().is_some_and(|s| is_block(s.block())) => {
+                let s = p.as_super_node().unwrap();
+                if s.lparen_loc().is_some() {
                     Parens::None
                 } else {
                     Parens::Call {
-                        args_begin: node.keyword_loc().end() as usize,
-                        send_end: node.location().end() as usize,
+                        args_begin: s.keyword_loc().end() as usize,
+                        send_end: s.location().end() as usize,
                     }
-                });
+                }
             }
-            self.visit(&b);
-        }
-        self.depth -= usize::from(literal);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        let literal = node.block().is_some();
-        self.depth += usize::from(literal);
-        ruby_prism::visit_forwarding_super_node(self, node);
-        self.depth -= usize::from(literal);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.depth += 1;
-        ruby_prism::visit_lambda_node(self, node);
-        self.depth -= 1;
-    }
-
-    fn visit_block_argument_node(&mut self, node: &ruby_prism::BlockArgumentNode<'pr>) {
-        let parens = self.next_parens.take().unwrap_or(Parens::None);
-        let (begin, end) = range(&node.location());
+            _ => Parens::None,
+        };
+        // Parser `any_block` ancestors: calls and `super`s with a literal
+        // block (from their receiver and arguments too), `zsuper`s with a
+        // block and lambdas.
+        let in_block = nodes.ancestors(id).any(|a| {
+            let n = nodes.node(a);
+            if let Some(c) = n.as_call_node() {
+                c.block().is_some_and(|b| b.as_block_node().is_some())
+            } else if let Some(s) = n.as_super_node() {
+                s.block().is_some_and(|b| b.as_block_node().is_some())
+            } else if let Some(f) = n.as_forwarding_super_node() {
+                f.block().is_some()
+            } else {
+                n.as_lambda_node().is_some()
+            }
+        });
         self.passes.push(Pass {
             begin,
             end,
-            in_block: self.depth > 0,
+            in_block,
             sym: node
                 .expression()
                 .is_some_and(|e| e.as_symbol_node().is_some()),
             parens,
         });
-        ruby_prism::visit_block_argument_node(self, node);
     }
 }
 

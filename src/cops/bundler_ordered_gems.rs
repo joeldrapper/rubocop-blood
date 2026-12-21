@@ -73,6 +73,17 @@ fn gem_call(call: &CallNode<'_>) -> bool {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // `check` needs two declarations: without two `gem` calls, skip the
+        // mixin's walk.
+        if file
+            .nodes()
+            .calls()
+            .filter(|(_, c)| gem_call(c))
+            .nth(1)
+            .is_none()
+        {
+            return vec![];
+        }
         let decls = ordered_gem_node::declarations(file, gem_call);
         ordered_gem_node::check(
             file,

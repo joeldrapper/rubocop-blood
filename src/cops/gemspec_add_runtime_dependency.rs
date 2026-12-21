@@ -21,7 +21,7 @@
 use super::util::{has_parser_args, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Gemspec/AddRuntimeDependency";
 
@@ -62,7 +62,9 @@ impl super::NativeCop for AddRuntimeDependency {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -71,8 +73,8 @@ struct Walker {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Walker {
+    fn check(&mut self, node: &CallNode<'_>) {
         if !node.is_safe_navigation()
             && node.name().as_slice() == b"add_runtime_dependency"
             && node.receiver().is_some()
@@ -95,6 +97,5 @@ impl<'pr> Visit<'pr> for Walker {
                 Some(vec![edit]),
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }

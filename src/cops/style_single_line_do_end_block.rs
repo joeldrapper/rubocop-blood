@@ -24,6 +24,7 @@
 //!   unescaped bytes; the string parts of an interpolated regexp keep their
 //!   escapes in Parser and cannot hold a newline on one line.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
@@ -124,7 +125,19 @@ impl super::ConfiguredCop for Configured {
             source,
             list: vec![],
         };
-        heredocs.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk's enter hooks: nodes reached through a typed field
+        // were left out.
+        for id in nodes.ids_of_any(&[
+            Kind::StringNode,
+            Kind::InterpolatedStringNode,
+            Kind::XStringNode,
+            Kind::InterpolatedXStringNode,
+        ]) {
+            if nodes.entered(id) {
+                heredocs.add(nodes.node(id));
+            }
+        }
         let comment_lines: std::collections::HashSet<usize> = file
             .parse
             .comments()
@@ -137,7 +150,14 @@ impl super::ConfiguredCop for Configured {
             comment_lines,
             offenses: vec![],
         };
-        finder.visit(&file.parse.node());
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            finder.on_node(nodes.node(id));
+        }
         finder.offenses
     }
 }
@@ -658,40 +678,32 @@ impl<'pr> Visit<'pr> for SplitWalker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Finder<'_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
-            self.block_node(node.as_node(), node.location().start() as usize, &block);
+impl<'pr> Finder<'_> {
+    fn on_node(&mut self, node: &Node<'pr>) {
+        if let Some(call) = node.as_call_node() {
+            if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
+                self.block_node(call.as_node(), call.location().start() as usize, &block);
+            }
+        } else if let Some(sup) = node.as_super_node() {
+            if let Some(block) = sup.block().and_then(|b| b.as_block_node()) {
+                self.block_node(sup.as_node(), sup.location().start() as usize, &block);
+            }
+        } else if let Some(fwd) = node.as_forwarding_super_node() {
+            if let Some(block) = fwd.block() {
+                self.block_node(fwd.as_node(), fwd.location().start() as usize, &block);
+            }
+        } else if let Some(lambda) = node.as_lambda_node() {
+            let opening = lambda.opening_loc();
+            let closing = lambda.closing_loc();
+            let opening = (opening.start() as usize, opening.end() as usize);
+            self.check(Block {
+                owner: lambda.as_node(),
+                begin: lambda.location().start() as usize,
+                opening,
+                closing: (closing.start() as usize, closing.end() as usize),
+                do_line: opening,
+                body: lambda.body(),
+            });
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
-            self.block_node(node.as_node(), node.location().start() as usize, &block);
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
-        if let Some(block) = node.block() {
-            self.block_node(node.as_node(), node.location().start() as usize, &block);
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        let opening = node.opening_loc();
-        let closing = node.closing_loc();
-        let opening = (opening.start() as usize, opening.end() as usize);
-        self.check(Block {
-            owner: node.as_node(),
-            begin: node.location().start() as usize,
-            opening,
-            closing: (closing.start() as usize, closing.end() as usize),
-            do_line: opening,
-            body: node.body(),
-        });
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

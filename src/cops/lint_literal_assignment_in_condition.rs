@@ -35,14 +35,12 @@
 //!   are a `begin`, not a literal. A splat is never a literal, so
 //!   `parallel_assignment_with_splat_operator?` never decides anything.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, offense, parser_args, parser_sexp, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
-use ruby_prism::{
-    BlockNode, CallNode, DefNode, InNode, LambdaNode, Location, Node, SuperNode, UnlessNode,
-    UntilNode, Visit, WhileNode,
-};
+use ruby_prism::{BlockNode, CallNode, DefNode, LambdaNode, Location, Node, SuperNode, Visit};
 
 pub const COP_NAME: &str = "Lint/LiteralAssignmentInCondition";
 
@@ -94,7 +92,45 @@ impl super::ConfiguredCop for Cfg {
             whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+        ]) {
+            let node = nodes.node(id);
+            match node {
+                Node::IfNode { .. } | Node::UnlessNode { .. } => {
+                    // `in pattern if guard`: Prism's IfNode/UnlessNode is
+                    // Parser's `if_guard`/`unless_guard`, which `on_if` does
+                    // not see.
+                    if nodes
+                        .parent(id)
+                        .is_some_and(|p| nodes.kind(p) == Kind::InNode)
+                    {
+                        continue;
+                    }
+                    let predicate = match node.as_if_node() {
+                        Some(i) => i.predicate(),
+                        None => node.as_unless_node().unwrap().predicate(),
+                    };
+                    w.on_condition(&predicate);
+                }
+                Node::WhileNode { .. } => {
+                    let node = node.as_while_node().unwrap();
+                    if !node.is_begin_modifier() {
+                        w.on_condition(&node.predicate());
+                    }
+                }
+                _ => {
+                    let node = node.as_until_node().unwrap();
+                    if !node.is_begin_modifier() {
+                        w.on_condition(&node.predicate());
+                    }
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -229,54 +265,6 @@ impl Walker<'_, '_> {
             out.extend(self.eq.sexp(&a));
         }
         out.push(b')');
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        self.on_condition(&node.predicate());
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_condition(&node.predicate());
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.on_condition(&node.predicate());
-        }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        if !node.is_begin_modifier() {
-            self.on_condition(&node.predicate());
-        }
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        // `in pattern if guard`: Prism's IfNode/UnlessNode is Parser's
-        // `if_guard`/`unless_guard`, which `on_if` does not see.
-        let pattern = node.pattern();
-        if let Some(g) = pattern.as_if_node() {
-            self.visit(&g.predicate());
-            if let Some(s) = g.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else if let Some(g) = pattern.as_unless_node() {
-            self.visit(&g.predicate());
-            if let Some(s) = g.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
     }
 }
 

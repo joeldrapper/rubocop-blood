@@ -20,11 +20,12 @@
 //! are `AlignmentCorrector.correct` on each child, made call by call.
 
 use super::mixins::multiline_expression_indentation::indentation_widths;
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::alignment_corrector::{self, Indentation, StringRanges};
 use super::util::{column, is_space, line_start_of};
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Layout/LineEndStringConcatenationIndentation";
 
@@ -98,12 +99,21 @@ impl super::ConfiguredCop for Settings {
         let mut v = Checker {
             cfg: self,
             file,
-            strings: StringRanges::new(&file.source.raw, file.parse),
+            strings: std::cell::OnceCell::new(),
             stack: vec![],
-            entered: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(Kind::InterpolatedStringNode) {
+            // The old walk checked it in the enter hook.
+            if nodes.entered(id) {
+                v.on_dstr(
+                    nodes,
+                    id,
+                    &node.as_interpolated_string_node().expect("dstr"),
+                );
+            }
+        }
         v.offenses
     }
 }
@@ -121,13 +131,11 @@ enum Parent {
 struct Checker<'a, 'f, 'pr> {
     cfg: &'a Settings,
     file: &'a super::FileContext<'f>,
-    strings: StringRanges,
-    /// The Prism ancestors of the node being visited.
+    /// Built on the first offense.
+    strings: std::cell::OnceCell<StringRanges>,
+    /// The Prism ancestors of the node being checked, as the old walk's
+    /// stack held them ([`Checker::fill_stack`]).
     stack: Vec<Node<'pr>>,
-    /// For each `visit_branch_node_enter`, whether it pushed onto `stack`
-    /// (the nodes Prism also visits as typed fields, without the hooks,
-    /// are pushed by their own `visit_*` instead).
-    entered: Vec<bool>,
     offenses: Vec<Offense>,
 }
 
@@ -151,10 +159,16 @@ impl<'pr> Checker<'_, '_, 'pr> {
 
     /// `on_dstr`, for a Prism node that is a Parser `dstr` of adjacent
     /// literals.
-    fn on_dstr(&mut self, node: &ruby_prism::InterpolatedStringNode<'pr>) {
+    fn on_dstr(
+        &mut self,
+        nodes: &NodeIndex<'pr>,
+        id: Id,
+        node: &ruby_prism::InterpolatedStringNode<'pr>,
+    ) {
         let Some(children) = self.strings_concatenated_with_backslash(node) else {
             return;
         };
+        self.fill_stack(nodes, id);
         if self.cfg.aligned && !self.always_indented() {
             let target = self.col(children[0].0);
             self.check_aligned(&children, 1, target);
@@ -164,6 +178,30 @@ impl<'pr> Checker<'_, '_, 'pr> {
             let target = self.indented_column(&children, parent);
             self.check_aligned(&children, 2, target);
         }
+    }
+
+    /// The old walk's stack at node `id`, root first: the branch nodes it
+    /// entered through the hook (but for the kinds below), plus the
+    /// statements, `else`, `rescue`, `ensure` and block nodes, which their
+    /// own `visit_*` pushed however they were reached.
+    fn fill_stack(&mut self, nodes: &NodeIndex<'pr>, id: Id) {
+        self.stack.clear();
+        self.stack.extend(
+            nodes
+                .ancestors(id)
+                .filter(|&a| {
+                    matches!(
+                        nodes.kind(a),
+                        Kind::StatementsNode
+                            | Kind::ElseNode
+                            | Kind::RescueNode
+                            | Kind::EnsureNode
+                            | Kind::BlockNode
+                    ) || nodes.entered(a)
+                })
+                .map(|a| dup(nodes.node(a))),
+        );
+        self.stack.reverse();
     }
 
     /// `strings_concatenated_with_backslash?`: the children when the node is
@@ -340,17 +378,14 @@ impl<'pr> Checker<'_, '_, 'pr> {
     /// on each child of the run.
     fn register(&mut self, run: &[Child], message: &str, delta: i64) {
         let src = &self.file.source.raw;
+        let strings = self
+            .strings
+            .get_or_init(|| StringRanges::new(src, self.file.parse));
         let ind = self.cfg.indentation;
         let mut edits = vec![];
         for &(b, e) in run {
             edits.extend(alignment_corrector::correct(
-                src,
-                &self.strings,
-                b,
-                e,
-                delta,
-                false,
-                ind,
+                src, strings, b, e, delta, false, ind,
             ));
         }
         let corrector = if edits.is_empty() {
@@ -358,16 +393,7 @@ impl<'pr> Checker<'_, '_, 'pr> {
         } else {
             alignment_corrector::corrector(src, |c| {
                 run.iter().try_for_each(|&(b, e)| {
-                    alignment_corrector::correct_into(
-                        c,
-                        src,
-                        &self.strings,
-                        b,
-                        e,
-                        delta,
-                        false,
-                        ind,
-                    )
+                    alignment_corrector::correct_into(c, src, strings, b, e, delta, false, ind)
                 })
             })
         };
@@ -386,62 +412,10 @@ impl<'pr> Checker<'_, '_, 'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some(s) = node.as_interpolated_string_node() {
-            self.on_dstr(&s);
-        }
-        let typed = matches!(
-            node,
-            Node::StatementsNode { .. }
-                | Node::ElseNode { .. }
-                | Node::RescueNode { .. }
-                | Node::EnsureNode { .. }
-                | Node::BlockNode { .. }
-        );
-        if !typed {
-            self.stack.push(node);
-        }
-        self.entered.push(!typed);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        if self.entered.pop() == Some(true) {
-            self.stack.pop();
-        }
-    }
-
-    // Nodes that are also typed fields (`IfNode#statements`,
-    // `CaseNode#else_clause`, `BeginNode#rescue_clause`, `SuperNode#block`, ...), which Prism
-    // visits without the enter/leave hooks.
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_statements_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_else_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_rescue_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_block_node(self, node);
-        self.stack.pop();
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        self.stack.push(node.as_node());
-        ruby_prism::visit_ensure_node(self, node);
-        self.stack.pop();
-    }
+/// A copy of a Prism node handle (Prism nodes are pointers into the parse
+/// result without `Drop`, but not `Clone`).
+fn dup<'pr>(n: &Node<'pr>) -> Node<'pr> {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the parse
+    // result's lifetime and has no `Drop`; a bitwise copy is another handle.
+    unsafe { std::ptr::read(n) }
 }

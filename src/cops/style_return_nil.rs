@@ -36,14 +36,12 @@
 //!   `and`/`or`), or an IfNode without `if` keyword (a ternary), whose
 //!   predicate, or single-statement branch, is the return.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::value::Value;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    AndNode, BlockNode, CallNode, DefNode, ForwardingSuperNode, IfNode, LambdaNode, Node, OrNode,
-    ReturnNode, SuperNode, Visit,
-};
+use ruby_prism::{BlockNode, CallNode, Node, ReturnNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/ReturnNil";
@@ -120,7 +118,7 @@ impl super::ConfiguredCop for Cfg {
             parens: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.run(file.nodes());
         w.offenses
     }
 }
@@ -146,10 +144,67 @@ struct Walker<'c> {
 }
 
 impl Walker<'_> {
-    fn with_frame(&mut self, frame: Frame, f: impl FnOnce(&mut Self)) {
-        self.frames.push(frame);
-        f(self);
-        self.frames.pop();
+    /// The old walk in preorder: `&&`/`||`/ternary parents mark their
+    /// returns before the returns are checked.
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::AndNode, Kind::OrNode, Kind::IfNode, Kind::ReturnNode]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_and_node() {
+                if node.operator_loc().as_slice() == b"&&" {
+                    self.mark_paren(&node.left());
+                    self.mark_paren(&node.right());
+                }
+            } else if let Some(node) = n.as_or_node() {
+                if node.operator_loc().as_slice() == b"||" {
+                    self.mark_paren(&node.left());
+                    self.mark_paren(&node.right());
+                }
+            } else if let Some(node) = n.as_if_node() {
+                if node.if_keyword_loc().is_none() {
+                    self.mark_paren(&node.predicate());
+                    self.mark_paren_stmts(node.statements());
+                    if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
+                        self.mark_paren_stmts(e.statements());
+                    }
+                }
+            } else {
+                self.frames = self.frames_of(nodes, id);
+                self.check(&n.as_return_node().expect("a ReturnNode"));
+            }
+        }
+    }
+
+    /// The old walk's frame stack at `id`, outermost first: one per
+    /// ancestor call or `super` with a literal block, lambda and def.
+    fn frames_of(&self, nodes: &NodeIndex<'_>, id: Id) -> Vec<Frame> {
+        let mut out: Vec<Frame> = nodes
+            .ancestors(id)
+            .filter_map(|a| {
+                let n = nodes.node(a);
+                if let Some(c) = n.as_call_node() {
+                    let block = c.block().and_then(|b| b.as_block_node())?;
+                    Some(self.block_frame(&c, &block))
+                } else if let Some(s) = n.as_super_node() {
+                    s.block()
+                        .is_some_and(|b| b.as_block_node().is_some())
+                        .then_some(Frame::Skip)
+                } else if let Some(s) = n.as_forwarding_super_node() {
+                    s.block().is_some().then_some(Frame::Skip)
+                } else if let Some(l) = n.as_lambda_node() {
+                    Some(if self.special_block(l.parameters()) {
+                        Frame::Skip
+                    } else {
+                        Frame::Stop
+                    })
+                } else if n.as_def_node().is_some() {
+                    Some(Frame::Stop)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.reverse();
+        out
     }
 
     /// Whether Parser makes this block a `numblock`/`itblock`.
@@ -229,81 +284,6 @@ fn has_arguments(params: Option<Node<'_>>) -> bool {
                 }
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        match node.block().and_then(|b| b.as_block_node()) {
-            Some(block) => {
-                let frame = self.block_frame(node, &block);
-                self.with_frame(frame, |w| ruby_prism::visit_call_node(w, node));
-            }
-            None => ruby_prism::visit_call_node(self, node),
-        }
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        if node.block().is_some_and(|b| b.as_block_node().is_some()) {
-            self.with_frame(Frame::Skip, |w| ruby_prism::visit_super_node(w, node));
-        } else {
-            ruby_prism::visit_super_node(self, node);
-        }
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if node.block().is_some() {
-            self.with_frame(Frame::Skip, |w| {
-                ruby_prism::visit_forwarding_super_node(w, node)
-            });
-        } else {
-            ruby_prism::visit_forwarding_super_node(self, node);
-        }
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        let frame = if self.special_block(node.parameters()) {
-            Frame::Skip
-        } else {
-            Frame::Stop
-        };
-        self.with_frame(frame, |w| ruby_prism::visit_lambda_node(w, node));
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.with_frame(Frame::Stop, |w| ruby_prism::visit_def_node(w, node));
-    }
-
-    fn visit_and_node(&mut self, node: &AndNode<'pr>) {
-        if node.operator_loc().as_slice() == b"&&" {
-            self.mark_paren(&node.left());
-            self.mark_paren(&node.right());
-        }
-        ruby_prism::visit_and_node(self, node);
-    }
-
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
-        if node.operator_loc().as_slice() == b"||" {
-            self.mark_paren(&node.left());
-            self.mark_paren(&node.right());
-        }
-        ruby_prism::visit_or_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        if node.if_keyword_loc().is_none() {
-            self.mark_paren(&node.predicate());
-            self.mark_paren_stmts(node.statements());
-            if let Some(e) = node.subsequent().and_then(|s| s.as_else_node()) {
-                self.mark_paren_stmts(e.statements());
-            }
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_return_node(&mut self, node: &ReturnNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_return_node(self, node);
     }
 }
 

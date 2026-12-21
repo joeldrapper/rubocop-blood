@@ -52,7 +52,7 @@ use super::style_redundant_regexp_escape::{regexp_source, regexp_tree};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::Visit;
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Lint/MixedCaseRange";
 
@@ -103,7 +103,16 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             seen: std::collections::HashSet::new(),
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::RangeNode,
+            super::nodes::Kind::RegularExpressionNode,
+            super::nodes::Kind::MatchLastLineNode,
+            super::nodes::Kind::InterpolatedRegularExpressionNode,
+            super::nodes::Kind::InterpolatedMatchLastLineNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -268,58 +277,56 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_range_node(&mut self, node: &ruby_prism::RangeNode<'pr>) {
-        self.check_range(node);
-        ruby_prism::visit_range_node(self, node);
-    }
-
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        let re = regexp_source::Regexp::literal(
-            self.buf,
-            &node.opening_loc(),
-            &node.content_loc(),
-            &node.closing_loc(),
-        );
-        self.check_regexp(&re);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        let re = regexp_source::Regexp::literal(
-            self.buf,
-            &node.opening_loc(),
-            &node.content_loc(),
-            &node.closing_loc(),
-        );
-        self.check_regexp(&re);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        let re = regexp_source::Regexp::interpolated(
-            self.buf,
-            &node.opening_loc(),
-            node.parts().iter(),
-            &node.closing_loc(),
-        );
-        self.check_regexp(&re);
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        let re = regexp_source::Regexp::interpolated(
-            self.buf,
-            &node.opening_loc(),
-            node.parts().iter(),
-            &node.closing_loc(),
-        );
-        self.check_regexp(&re);
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
+impl Walker<'_, '_> {
+    /// The old walk's callbacks, each at its node in walk order.
+    fn on_node(&mut self, node: &Node<'_>) {
+        match node {
+            Node::RangeNode { .. } => {
+                let node = &node.as_range_node().unwrap();
+                self.check_range(node);
+            }
+            Node::RegularExpressionNode { .. } => {
+                let node = &node.as_regular_expression_node().unwrap();
+                let re = regexp_source::Regexp::literal(
+                    self.buf,
+                    &node.opening_loc(),
+                    &node.content_loc(),
+                    &node.closing_loc(),
+                );
+                self.check_regexp(&re);
+            }
+            Node::MatchLastLineNode { .. } => {
+                let node = &node.as_match_last_line_node().unwrap();
+                let re = regexp_source::Regexp::literal(
+                    self.buf,
+                    &node.opening_loc(),
+                    &node.content_loc(),
+                    &node.closing_loc(),
+                );
+                self.check_regexp(&re);
+            }
+            Node::InterpolatedRegularExpressionNode { .. } => {
+                let node = &node.as_interpolated_regular_expression_node().unwrap();
+                let re = regexp_source::Regexp::interpolated(
+                    self.buf,
+                    &node.opening_loc(),
+                    node.parts().iter(),
+                    &node.closing_loc(),
+                );
+                self.check_regexp(&re);
+            }
+            Node::InterpolatedMatchLastLineNode { .. } => {
+                let node = &node.as_interpolated_match_last_line_node().unwrap();
+                let re = regexp_source::Regexp::interpolated(
+                    self.buf,
+                    &node.opening_loc(),
+                    node.parts().iter(),
+                    &node.closing_loc(),
+                );
+                self.check_regexp(&re);
+            }
+            _ => {}
+        }
     }
 }
 

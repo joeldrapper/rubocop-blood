@@ -25,9 +25,10 @@
 //! * otherwise the body with the spaces on its right (when it begins its
 //!   line) or on its left, without newlines.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, LambdaNode, Location, Node, Visit};
+use ruby_prism::{CallNode, LambdaNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/NilLambda";
 pub const COP: super::Cop = super::Cop {
@@ -63,17 +64,17 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut finder = Finder {
         source,
         offenses: vec![],
     };
-    finder.visit(root);
+    finder.walk(nodes);
     finder.offenses
 }
 
@@ -269,8 +270,19 @@ fn own_lines(source: &SourceFile, begin: usize, end: usize) -> bool {
     line[first..last.max(first)] == src[begin..end]
 }
 
-impl<'pr> Visit<'pr> for Finder<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Finder<'_> {
+    fn walk(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::LambdaNode]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                self.on_call(&node);
+            } else if let Some(node) = node.as_lambda_node() {
+                self.on_lambda(&node);
+            }
+        }
+    }
+
+    fn on_call(&mut self, node: &CallNode<'_>) {
         let block = super::util::literal_block(node)
             .filter(|b| super::util::block_kind(b) == super::util::BlockKind::Block);
         if let Some(block) = block {
@@ -287,10 +299,9 @@ impl<'pr> Visit<'pr> for Finder<'_> {
                 );
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
+    fn on_lambda(&mut self, node: &LambdaNode<'_>) {
         let numbered = node.parameters().is_some_and(|p| {
             p.as_numbered_parameters_node().is_some() || p.as_it_parameters_node().is_some()
         });
@@ -305,6 +316,5 @@ impl<'pr> Visit<'pr> for Finder<'_> {
                 loc.end() as usize,
             );
         }
-        ruby_prism::visit_lambda_node(self, node);
     }
 }

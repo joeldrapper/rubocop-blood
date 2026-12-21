@@ -33,10 +33,11 @@
 //! The message is `format(MSG, prefer:)`: a binary string when `prefer`
 //! quotes non-ASCII bytes of a `# encoding: binary` source.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, operator_method, parser_args, send_range};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{IfNode, Node, StatementsNode, UnlessNode};
 
 pub const COP_NAME: &str = "Style/ComparableClamp";
 
@@ -172,7 +173,17 @@ impl super::ConfiguredCop for Configured {
             },
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::CallNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallOperatorWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -678,59 +689,52 @@ fn is_assignment(n: &Node<'_>) -> bool {
     )
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.on_if(from_if(node));
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.on_if(from_unless(node));
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let no_args = parser_args(node.arguments(), node.block()).is_empty();
-        self.on_send(
-            node.name().as_slice(),
-            node.is_safe_navigation(),
-            no_args,
-            node.receiver(),
-            send_range(node),
-        );
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    // `recv.min ||= v` (`+=`, `&&=`): Parser's `(or_asgn (send recv :min) v)`
-    // holds the read as a `send`, from the receiver to the selector.
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.on_write_read(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.on_write_read(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.on_write_read(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
+impl<'pr> Walker<'_, '_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_if_node() {
+            let node = &node;
+            self.on_if(from_if(node));
+        } else if let Some(node) = n.as_unless_node() {
+            let node = &node;
+            self.on_if(from_unless(node));
+        } else if let Some(node) = n.as_call_node() {
+            let node = &node;
+            let no_args = parser_args(node.arguments(), node.block()).is_empty();
+            self.on_send(
+                node.name().as_slice(),
+                node.is_safe_navigation(),
+                no_args,
+                node.receiver(),
+                send_range(node),
+            );
+        } else if let Some(node) = n.as_call_or_write_node() {
+            let node = &node;
+            // `recv.min ||= v` (`+=`, `&&=`): Parser's `(or_asgn (send recv :min) v)`
+            // holds the read as a `send`, from the receiver to the selector.
+            self.on_write_read(
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            let node = &node;
+            self.on_write_read(
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            let node = &node;
+            self.on_write_read(
+                node.read_name().as_slice(),
+                node.is_safe_navigation(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        }
     }
 }
 

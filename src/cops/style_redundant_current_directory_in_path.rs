@@ -42,7 +42,7 @@ use super::util::{column, line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, StringNode, Visit};
+use ruby_prism::{CallNode, Node, StringNode};
 use std::ops::Range;
 
 pub const COP_NAME: &str = "Style/RedundantCurrentDirectoryInPath";
@@ -83,7 +83,9 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.check(&node);
+        }
         w.offenses
     }
 }
@@ -267,13 +269,6 @@ impl Walker<'_, '_> {
             class: class.to_string(),
             message,
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

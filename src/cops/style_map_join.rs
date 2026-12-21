@@ -35,9 +35,10 @@
 //! included); without a receiver, from the start of the `map` node through
 //! the `join` dot.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 use super::util::line0;
 
@@ -91,7 +92,31 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            let (name, recv, op) = if let Some(n) = node.as_call_node() {
+                (n.name(), n.receiver(), n.call_operator_loc())
+            } else if let Some(n) = node.as_call_operator_write_node() {
+                (n.read_name(), n.receiver(), n.call_operator_loc())
+            } else if let Some(n) = node.as_call_or_write_node() {
+                (n.read_name(), n.receiver(), n.call_operator_loc())
+            } else if let Some(n) = node.as_call_and_write_node() {
+                (n.read_name(), n.receiver(), n.call_operator_loc())
+            } else {
+                continue;
+            };
+            if name.as_slice() == b"join"
+                && let Some(recv) = recv
+            {
+                c.on_join(recv, op);
+            }
+        }
         c.offenses
     }
 }
@@ -100,44 +125,6 @@ struct Checker<'a> {
     source: &'a SourceFile,
     cfg: &'a Cfg,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"join"
-            && let Some(recv) = node.receiver()
-        {
-            self.on_join(recv, node.call_operator_loc());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(recv) = node.receiver()
-        {
-            self.on_join(recv, node.call_operator_loc());
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(recv) = node.receiver()
-        {
-            self.on_join(recv, node.call_operator_loc());
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"join"
-            && let Some(recv) = node.receiver()
-        {
-            self.on_join(recv, node.call_operator_loc());
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
 }
 
 /// `(send (lvar name) :to_s)` as a block's whole body; `it` reads an

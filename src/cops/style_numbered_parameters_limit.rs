@@ -24,12 +24,10 @@
 //! 'Max'` for `--auto-gen-config`, which the runner does not support
 //! natively.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use crate::config::value::Value;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallNode, ForwardingSuperNode, LambdaNode, LocalVariableReadNode, Node, SuperNode,
-    Visit,
-};
+use ruby_prism::{BlockNode, Node};
 
 pub const COP_NAME: &str = "Style/NumberedParametersLimit";
 
@@ -85,7 +83,30 @@ impl super::ConfiguredCop for Configured {
             max_count: self.max_count,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            let node = nodes.node(id);
+            let numblock = if let Some(n) = node.as_call_node() {
+                is_numblock(n.block())
+            } else if let Some(n) = node.as_super_node() {
+                is_numblock(n.block())
+            } else if let Some(n) = node.as_forwarding_super_node() {
+                is_numblock(n.block().map(|b| b.as_node()))
+            } else if let Some(n) = node.as_lambda_node() {
+                n.parameters()
+                    .is_some_and(|p| p.as_numbered_parameters_node().is_some())
+            } else {
+                false
+            };
+            if numblock {
+                v.on_numblock(node, numbered_parameter_names(nodes, id));
+            }
+        }
         v.offenses
     }
 }
@@ -108,11 +129,10 @@ fn is_numblock(block: Option<Node<'_>>) -> bool {
 
 impl Checker {
     /// `on_numblock`, for the `numblock` spanning `node`.
-    fn on_numblock(&mut self, node: &Node<'_>) {
+    /// `names`: [`numbered_parameter_names`] of `node`.
+    fn on_numblock(&mut self, node: &Node<'_>, names: u16) {
         // `numbered_parameter_nodes(node).uniq.count`.
-        let mut names = NumberedParameterNames(0);
-        names.visit(node);
-        let param_count = i64::from(names.0.count_ones());
+        let param_count = i64::from(names.count_ones());
         if param_count <= self.max_count {
             return;
         }
@@ -139,48 +159,18 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if is_numblock(node.block()) {
-            self.on_numblock(&node.as_node());
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        if is_numblock(node.block()) {
-            self.on_numblock(&node.as_node());
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if is_numblock(node.block().map(|b| b.as_node())) {
-            self.on_numblock(&node.as_node());
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        if node
-            .parameters()
-            .is_some_and(|p| p.as_numbered_parameters_node().is_some())
-        {
-            self.on_numblock(&node.as_node());
-        }
-        ruby_prism::visit_lambda_node(self, node);
-    }
-}
-
 /// `numbered_parameter_nodes`: the `lvar` descendants whose source matches
 /// `NUMBERED_PARAMETER_PATTERN` (`/\A_[1-9]\z/`), as a bit set of their
 /// digits (`uniq`).
-struct NumberedParameterNames(u16);
-
-impl<'pr> Visit<'pr> for NumberedParameterNames {
-    fn visit_local_variable_read_node(&mut self, node: &LocalVariableReadNode<'pr>) {
-        if let [b'_', d @ b'1'..=b'9'] = node.location().as_slice() {
-            self.0 |= 1 << (d - b'0');
+fn numbered_parameter_names(nodes: &NodeIndex<'_>, id: Id) -> u16 {
+    let range = nodes.subtree(id);
+    let lvars = nodes.ids_of(Kind::LocalVariableReadNode);
+    let from = lvars.partition_point(|&l| l < range.start);
+    let mut names = 0u16;
+    for &l in lvars[from..].iter().take_while(|&&l| l < range.end) {
+        if let [b'_', d @ b'1'..=b'9'] = nodes.node(l).location().as_slice() {
+            names |= 1 << (d - b'0');
         }
     }
+    names
 }

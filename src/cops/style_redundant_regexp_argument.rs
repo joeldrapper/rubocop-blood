@@ -41,7 +41,7 @@
 //!   non-ASCII character (`/\é/`) qualifies while a bare one does not.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/RedundantRegexpArgument";
 
@@ -140,7 +140,9 @@ impl super::ConfiguredCop for Configured {
             lexer: self.lexer,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.check(&node);
+        }
         v.offenses
     }
 }
@@ -150,13 +152,6 @@ struct Finder<'a, 'f> {
     double_quotes: bool,
     lexer: Lexer,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Finder<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 impl Finder<'_, '_> {

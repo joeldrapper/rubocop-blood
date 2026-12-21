@@ -16,10 +16,11 @@
 //!   which is not installed, so upstream's `project_index` is always `nil`
 //!   and `provably_unshadowed?` always false.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Visit};
+use ruby_prism::Location;
 
 pub const COP_NAME: &str = "Style/RedundantConstantBase";
 
@@ -64,77 +65,76 @@ impl super::ConfiguredCop for Cfg {
         if self.disabled {
             return vec![];
         }
-        let mut w = Walker {
-            nesting: 0,
-            offenses: vec![],
+        scan(file.nodes())
+    }
+}
+
+/// Every offense of the file, in walk order.
+fn scan(nodes: &NodeIndex<'_>) -> Vec<Offense> {
+    let mut offenses = vec![];
+    for id in nodes.ids_of_any(&[Kind::ConstantPathNode, Kind::ConstantPathTargetNode]) {
+        let node = nodes.node(id);
+        let delimiter = if let Some(n) = node.as_constant_path_node() {
+            if n.parent().is_some() {
+                continue;
+            }
+            n.delimiter_loc()
+        } else {
+            let n = node
+                .as_constant_path_target_node()
+                .expect("a ConstantPathTargetNode");
+            if n.parent().is_some() {
+                continue;
+            }
+            n.delimiter_loc()
         };
-        w.visit(&file.parse.node());
-        w.offenses
+        if !nested(nodes, id) {
+            offenses.push(cbase(delimiter));
+        }
     }
+    offenses
 }
 
-struct Walker {
-    /// `class`/`module` ancestors that count for `module_nesting_ancestors_of`.
-    nesting: usize,
-    offenses: Vec<Offense>,
+/// Whether `id` has a `class`/`module` ancestor that counts for
+/// `module_nesting_ancestors_of`: any module, or a class unless `id` is in
+/// its superclass.
+fn nested(nodes: &NodeIndex<'_>, id: Id) -> bool {
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        if n.as_module_node().is_some() {
+            return true;
+        }
+        if let Some(c) = n.as_class_node() {
+            // A class's children (name, superclass, body) don't overlap.
+            let l = nodes.node(child).location();
+            let in_superclass = c.superclass().is_some_and(|s| {
+                s.location().start() == l.start() && s.location().end() == l.end()
+            });
+            if !in_superclass {
+                return true;
+            }
+        }
+        child = a;
+    }
+    false
 }
 
-impl Walker {
-    fn cbase(&mut self, delimiter: Location<'_>) {
-        if self.nesting > 0 {
-            return;
-        }
-        let (b, e) = (delimiter.start() as usize, delimiter.end() as usize);
-        self.offenses.push(offense(
-            COP_NAME,
-            Severity::Convention,
-            MSG.to_string(),
-            b,
-            e,
-            Some(vec![Edit {
-                begin: b,
-                end: e,
-                replacement: vec![],
-                replacement_json: None,
-            }]),
-        ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        if node.parent().is_none() {
-            self.cbase(node.delimiter_loc());
-        }
-        ruby_prism::visit_constant_path_node(self, node);
-    }
-
-    fn visit_constant_path_target_node(&mut self, node: &ruby_prism::ConstantPathTargetNode<'pr>) {
-        if node.parent().is_none() {
-            self.cbase(node.delimiter_loc());
-        }
-        ruby_prism::visit_constant_path_target_node(self, node);
-    }
-
-    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-        self.nesting += 1;
-        self.visit(&node.constant_path());
-        self.nesting -= 1;
-        if let Some(s) = node.superclass() {
-            self.visit(&s);
-        }
-        self.nesting += 1;
-        if let Some(b) = node.body() {
-            self.visit(&b);
-        }
-        self.nesting -= 1;
-    }
-
-    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-        self.nesting += 1;
-        ruby_prism::visit_module_node(self, node);
-        self.nesting -= 1;
-    }
+fn cbase(delimiter: Location<'_>) -> Offense {
+    let (b, e) = (delimiter.start() as usize, delimiter.end() as usize);
+    offense(
+        COP_NAME,
+        Severity::Convention,
+        MSG.to_string(),
+        b,
+        e,
+        Some(vec![Edit {
+            begin: b,
+            end: e,
+            replacement: vec![],
+            replacement_json: None,
+        }]),
+    )
 }
 
 #[cfg(test)]
@@ -143,12 +143,8 @@ mod tests {
 
     fn offsets(src: &str) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        let mut w = Walker {
-            nesting: 0,
-            offenses: vec![],
-        };
-        w.visit(&parse.node());
-        w.offenses.iter().map(|o| (o.begin, o.end)).collect()
+        let nodes = NodeIndex::build(&parse.node());
+        scan(&nodes).iter().map(|o| (o.begin, o.end)).collect()
     }
 
     #[test]

@@ -37,12 +37,12 @@
 //!   name is compared). Operator/or/and writes (`e += 1`) are `lvasgn`
 //!   targets in Parser, not `lvar`s.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
-    BeginNode, ItLocalVariableReadNode, LocalVariableReadNode, Node, RescueModifierNode,
-    StatementsNode, Visit,
+    BeginNode, ItLocalVariableReadNode, LocalVariableReadNode, Node, StatementsNode, Visit,
 };
 
 pub const COP_NAME: &str = "Lint/UselessRescue";
@@ -81,7 +81,30 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             ensures: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::BeginNode, Kind::RescueModifierNode]) {
+            let node = nodes.node(id);
+            // The old walk's stack of ensure branches: the innermost `begin`
+            // (this one included) with an `ensure` clause.
+            w.ensures.clear();
+            if let Some(e) = std::iter::once(id)
+                .chain(nodes.ancestors(id))
+                .find_map(|a| nodes.node(a).as_begin_node()?.ensure_clause())
+            {
+                w.ensures.push(e.statements());
+            }
+            match node.as_begin_node() {
+                Some(b) => w.on_begin(&b),
+                None => {
+                    let m = node.as_rescue_modifier_node().unwrap();
+                    w.on_rescue(
+                        m.keyword_loc().start() as usize,
+                        None,
+                        &[m.rescue_expression()],
+                    );
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -94,6 +117,19 @@ struct Walker<'pr> {
 }
 
 impl<'pr> Walker<'pr> {
+    fn on_begin(&mut self, node: &BeginNode<'pr>) {
+        if let Some(mut last) = node.rescue_clause() {
+            while let Some(next) = last.subsequent() {
+                last = next;
+            }
+            let body: Vec<Node<'pr>> = last
+                .statements()
+                .map(|s| s.body().iter().collect())
+                .unwrap_or_default();
+            self.on_rescue(last.keyword_loc().start() as usize, last.reference(), &body);
+        }
+    }
+
     fn on_rescue(
         &mut self,
         keyword_start: usize,
@@ -199,37 +235,5 @@ impl<'pr> Visit<'pr> for LvarFinder<'_> {
         if self.name == b"it" {
             self.found = true;
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'pr> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        let ensure = node.ensure_clause();
-        if let Some(e) = &ensure {
-            self.ensures.push(e.statements());
-        }
-        if let Some(mut last) = node.rescue_clause() {
-            while let Some(next) = last.subsequent() {
-                last = next;
-            }
-            let body: Vec<Node<'pr>> = last
-                .statements()
-                .map(|s| s.body().iter().collect())
-                .unwrap_or_default();
-            self.on_rescue(last.keyword_loc().start() as usize, last.reference(), &body);
-        }
-        ruby_prism::visit_begin_node(self, node);
-        if ensure.is_some() {
-            self.ensures.pop();
-        }
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &RescueModifierNode<'pr>) {
-        self.on_rescue(
-            node.keyword_loc().start() as usize,
-            None,
-            &[node.rescue_expression()],
-        );
-        ruby_prism::visit_rescue_modifier_node(self, node);
     }
 }

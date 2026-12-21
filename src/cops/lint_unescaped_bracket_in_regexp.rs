@@ -42,6 +42,7 @@
 //! backreferences to missing groups, a third conditional branch, a
 //! conditional without condition).
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
@@ -88,7 +89,27 @@ impl super::ConfiguredCop for Cfg {
             src: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::RegularExpressionNode,
+            Kind::MatchLastLineNode,
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+            Kind::CallNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.on_send(&n);
+            } else if let Some(n) = node.as_regular_expression_node() {
+                w.on_regexp(&n.opening_loc(), &n.closing_loc(), None);
+            } else if let Some(n) = node.as_match_last_line_node() {
+                w.on_regexp(&n.opening_loc(), &n.closing_loc(), None);
+            } else if let Some(n) = node.as_interpolated_regular_expression_node() {
+                w.on_regexp(&n.opening_loc(), &n.closing_loc(), Some(n.parts()));
+            } else if let Some(n) = node.as_interpolated_match_last_line_node() {
+                w.on_regexp(&n.opening_loc(), &n.closing_loc(), Some(n.parts()));
+            }
+        }
         w.offenses
     }
 }
@@ -211,37 +232,6 @@ impl Walker<'_> {
                 Some(vec![edit]),
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_regular_expression_node(&mut self, node: &ruby_prism::RegularExpressionNode<'pr>) {
-        self.on_regexp(&node.opening_loc(), &node.closing_loc(), None);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &ruby_prism::MatchLastLineNode<'pr>) {
-        self.on_regexp(&node.opening_loc(), &node.closing_loc(), None);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.on_regexp(&node.opening_loc(), &node.closing_loc(), Some(node.parts()));
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &ruby_prism::InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.on_regexp(&node.opening_loc(), &node.closing_loc(), Some(node.parts()));
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

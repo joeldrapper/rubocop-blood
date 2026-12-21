@@ -43,10 +43,11 @@
 //!   (`dstr`; `""` and `''` are `(str "")`), `super()`, `super`, `yield`,
 //!   `redo`, `retry`, and argument-less `break`/`next`/`return`.
 
+use super::nodes::Kind;
 use super::util::{column, offense};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{ClassNode, ConstantPathWriteNode, ConstantWriteNode, Node, Visit};
+use ruby_prism::{ClassNode, Node};
 
 pub const COP_NAME: &str = "Style/EmptyClassDefinition";
 
@@ -164,7 +165,27 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::ConstantWriteNode,
+            Kind::ConstantPathWriteNode,
+            Kind::ClassNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_constant_write_node() {
+                let start = node.location().start() as usize;
+                v.check_casgn(start, node.name_loc().end() as usize, &node.value());
+            } else if let Some(node) = n.as_constant_path_write_node() {
+                let start = node.location().start() as usize;
+                v.check_casgn(
+                    start,
+                    node.target().location().end() as usize,
+                    &node.value(),
+                );
+            } else if let Some(node) = n.as_class_node() {
+                v.check_class(&node);
+            }
+        }
         v.offenses
     }
 }
@@ -282,7 +303,10 @@ impl Visitor<'_, '_> {
     /// Upstream compares the parent's source in the decoded (UTF-8) buffer
     /// against the configured names, so decode before comparing.
     fn allowed_parent(&self, loc: &ruby_prism::Location<'_>) -> bool {
-        let text = self.file.source.text(loc.start() as usize, loc.end() as usize);
+        let text = self
+            .file
+            .source
+            .text(loc.start() as usize, loc.end() as usize);
         self.cfg.allowed.includes(text.as_bytes())
     }
 
@@ -391,28 +415,5 @@ impl Visitor<'_, '_> {
                 replacement_json: None,
             }]),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_, '_> {
-    fn visit_constant_write_node(&mut self, node: &ConstantWriteNode<'pr>) {
-        let start = node.location().start() as usize;
-        self.check_casgn(start, node.name_loc().end() as usize, &node.value());
-        ruby_prism::visit_constant_write_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        let start = node.location().start() as usize;
-        self.check_casgn(
-            start,
-            node.target().location().end() as usize,
-            &node.value(),
-        );
-        ruby_prism::visit_constant_path_write_node(self, node);
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.check_class(node);
-        ruby_prism::visit_class_node(self, node);
     }
 }

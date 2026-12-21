@@ -189,6 +189,7 @@ impl super::ConfiguredCop for Settings {
                 buf,
                 map,
                 file_parse: file.parse,
+                file_nodes: file.nodes(),
                 ctx_src: ctx_buf.as_deref().unwrap_or(buf),
                 buf_parse: OnceCell::new(),
                 transcoded,
@@ -593,6 +594,8 @@ struct Verifier<'a, 'b> {
     /// Raw offset of each byte of `buf`, when it differs from the raw source.
     map: Option<&'b [u32]>,
     file_parse: &'a ParseResult<'a>,
+    /// The shared walk of `file_parse`.
+    file_nodes: &'a super::nodes::NodeIndex<'a>,
     /// The source of the original side: `buf`, without its encoding
     /// comment when `transcoded`.
     ctx_src: &'b [u8],
@@ -608,7 +611,7 @@ struct Verifier<'a, 'b> {
 
 type Originals = HashMap<Option<(usize, usize)>, Option<shape::T>>;
 
-impl Verifier<'_, '_> {
+impl<'a> Verifier<'a, '_> {
     fn to_buf(&self, raw: usize) -> usize {
         match self.map {
             Some(m) => m.partition_point(|&o| (o as usize) < raw),
@@ -628,6 +631,33 @@ impl Verifier<'_, '_> {
         }
     }
 
+    /// [`ScopeFinder`] over the file's parse: the last scope in pre-order
+    /// (entered through `Visit::visit`) whose range contains `b..e`.
+    fn file_scope(&self, b: usize, e: usize) -> Option<Node<'a>> {
+        use super::nodes::Kind as K;
+        let nodes = self.file_nodes;
+        [
+            K::DefNode,
+            K::ClassNode,
+            K::ModuleNode,
+            K::SingletonClassNode,
+        ]
+        .into_iter()
+        .filter_map(|k| {
+            nodes.ids_of(k).iter().rev().copied().find(|&id| {
+                let loc = nodes.node(id).location();
+                nodes.entered(id) && (loc.start() as usize) <= b && e <= loc.end() as usize
+            })
+        })
+        .max()
+        .map(|id| {
+            // SAFETY: `Node` holds raw pointers and a `PhantomData` tied
+            // to the parse result's lifetime and has no `Drop`; a bitwise
+            // copy is another handle.
+            unsafe { std::ptr::read(nodes.node(id)) }
+        })
+    }
+
     /// Whether the original side's strings carry the file's encoding.
     fn original_tagged(&self) -> bool {
         self.foreign && !self.transcoded
@@ -644,13 +674,20 @@ impl Verifier<'_, '_> {
         corrected.extend_from_slice(replacement);
         corrected.extend_from_slice(&buf[ne..]);
 
-        let root = self.root();
-        let mut finder = ScopeFinder {
-            range: (nb, ne),
-            scope: None,
+        let scope = match self.map {
+            // The file's own parse: its shared walk.
+            None => self.file_scope(nb, ne),
+            Some(_) => {
+                let root = self.root();
+                let mut finder = ScopeFinder {
+                    range: (nb, ne),
+                    scope: None,
+                };
+                finder.visit(&root);
+                finder.scope
+            }
         };
-        finder.visit(&root);
-        match finder.scope {
+        match scope {
             Some(scope) => {
                 let loc = scope.location();
                 let (sb, se) = (loc.start() as usize, loc.end() as usize);

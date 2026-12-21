@@ -34,8 +34,9 @@
 //! correction (one `replace`) turns everything from that selector to the end
 //! of the outer call (its block included) into `tally`.
 
+use super::nodes::NodeIndex;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 use super::util::is_global_const;
 
@@ -89,17 +90,19 @@ impl super::NativeCop for TallyMethod {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.ruby34, self.whitequark)
+        check(file.nodes(), self.ruby34, self.whitequark)
     }
 }
 
-pub fn check(root: &Node<'_>, ruby34: bool, whitequark: bool) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, ruby34: bool, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         ruby34,
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -392,13 +395,6 @@ fn hash_new_zero_arg(call: &CallNode<'_>, whitequark: bool) -> bool {
     nargs.len() == 1 && int_is(&nargs.iter().next().unwrap(), 0, whitequark)
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +406,7 @@ mod tests {
     fn run_engine(src: &str, ruby34: bool, whitequark: bool) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node(), ruby34, whitequark)
+        check(&NodeIndex::build(&result.node()), ruby34, whitequark)
             .into_iter()
             .map(|o| {
                 let e = &o.edits[0];

@@ -39,10 +39,11 @@
 //! Sources in the message and the correction are Parser's buffer text
 //! (UTF-8, CRLF-normalised).
 
+use crate::cops::nodes::NodeIndex;
 use crate::cops::util;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/DirEmpty";
 
@@ -82,18 +83,20 @@ impl super::NativeCop for DirEmpty {
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let whitequark = file.config.parser_engine() == "parser_whitequark";
-        check(file.source, &file.parse.node(), whitequark)
+        check(file.source, file.nodes(), whitequark)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(source: &SourceFile, root: &Node<'_>, whitequark: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, whitequark: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         whitequark,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, call) in nodes.calls() {
+        v.on_send(&call);
+    }
     v.offenses
 }
 
@@ -102,13 +105,6 @@ struct Checker<'a> {
     /// parser_whitequark: spaced signs fold into numeric literals.
     whitequark: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// Parser's arguments of a call: the `ArgumentsNode`'s plus a `&blk`.
@@ -268,7 +264,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let file = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        let mut offs = check(&file, &result.node(), whitequark);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), whitequark);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

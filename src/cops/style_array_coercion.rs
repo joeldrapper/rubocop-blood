@@ -16,10 +16,11 @@
 //! `Array` (not `::Array`) as its only argument. The offense is the whole
 //! `if` node, replaced with `x = Array(x)` (an `elsif` included, as upstream).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, IfNode, Location, Node, StatementsNode, UnlessNode, Visit};
+use ruby_prism::{ArrayNode, Location, Node, StatementsNode};
 
 pub const COP_NAME: &str = "Style/ArrayCoercion";
 
@@ -54,16 +55,18 @@ impl super::NativeCop for ArrayCoercion {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[Kind::ArrayNode, Kind::IfNode, Kind::UnlessNode]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -203,44 +206,43 @@ fn subsequent_body<'pr>(node: Option<Node<'pr>>) -> Option<Option<Node<'pr>>> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        self.on_array(node);
-        ruby_prism::visit_array_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        let then_empty = node
-            .statements()
-            .is_none_or(|s| s.body().iter().next().is_none());
-        // An empty `else` is an absent branch in Parser.
-        let else_body = subsequent_body(node.subsequent()).flatten();
-        let elsif = node
-            .if_keyword_loc()
-            .is_some_and(|k| k.as_slice() == b"elsif");
-        self.on_if(
-            node.location(),
-            elsif,
-            &node.predicate(),
-            then_empty,
-            else_body,
-        );
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        let then_empty = node
-            .else_clause()
-            .and_then(|e| e.statements())
-            .is_none_or(|s| s.body().iter().next().is_none());
-        self.on_if(
-            node.location(),
-            false,
-            &node.predicate(),
-            then_empty,
-            single(node.statements()),
-        );
-        ruby_prism::visit_unless_node(self, node);
+impl<'pr> Checker<'_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_array_node() {
+            let node = &node;
+            self.on_array(node);
+        } else if let Some(node) = n.as_if_node() {
+            let node = &node;
+            let then_empty = node
+                .statements()
+                .is_none_or(|s| s.body().iter().next().is_none());
+            // An empty `else` is an absent branch in Parser.
+            let else_body = subsequent_body(node.subsequent()).flatten();
+            let elsif = node
+                .if_keyword_loc()
+                .is_some_and(|k| k.as_slice() == b"elsif");
+            self.on_if(
+                node.location(),
+                elsif,
+                &node.predicate(),
+                then_empty,
+                else_body,
+            );
+        } else if let Some(node) = n.as_unless_node() {
+            let node = &node;
+            let then_empty = node
+                .else_clause()
+                .and_then(|e| e.statements())
+                .is_none_or(|s| s.body().iter().next().is_none());
+            self.on_if(
+                node.location(),
+                false,
+                &node.predicate(),
+                then_empty,
+                single(node.statements()),
+            );
+        }
     }
 }
 
@@ -253,7 +255,7 @@ mod tests {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let parse = ruby_prism::parse(&source.raw);
         assert!(parse.errors().next().is_none(), "syntax error in {src:?}");
-        check(&source, &parse.node())
+        check(&source, &NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| {
                 (

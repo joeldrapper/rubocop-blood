@@ -56,7 +56,7 @@
 use super::util::{column, line0, signed_numeric};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ArrayIntersect";
 
@@ -109,7 +109,13 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if has_literal_block(&node) {
+                w.on_block(&node);
+            } else {
+                w.on_send(&node);
+            }
+        }
         w.offenses
     }
 }
@@ -454,16 +460,5 @@ impl<'a, 'f> Walker<'a, 'f> {
         let dot = (dot.start() as usize, dot.end() as usize);
         let replacement = self.replacement(c.none, &receiver, dot, &c.argument);
         self.register_offense((begin, end), replacement);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if has_literal_block(node) {
-            self.on_block(node);
-        } else {
-            self.on_send(node);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }

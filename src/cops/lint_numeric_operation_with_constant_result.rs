@@ -29,10 +29,11 @@
 //!   `binary_operator` is the operation; any operator, not only the three
 //!   above). `lvar` = LocalVariableReadNode (or `it` as above).
 
+use super::nodes::Kind;
 use super::util::{has_parser_args, offense, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, LocalVariableOperatorWriteNode, Node, Visit};
+use ruby_prism::{CallNode, LocalVariableOperatorWriteNode, Node};
 
 pub const COP_NAME: &str = "Lint/NumericOperationWithConstantResult";
 
@@ -84,7 +85,15 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::CallNode, Kind::LocalVariableOperatorWriteNode]) {
+            let node = nodes.node(id);
+            if let Some(c) = node.as_call_node() {
+                w.on_send(&c);
+            } else {
+                w.on_op_asgn(&node.as_local_variable_operator_write_node().unwrap());
+            }
+        }
         w.offenses
     }
 }
@@ -238,20 +247,5 @@ fn constant_result(lhs: &[u8], op: &[u8], rhs: &Operand) -> Option<u8> {
         },
         Operand::Name(name) if name == lhs && op == b"/" => Some(1),
         _ => None,
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        self.on_op_asgn(node);
-        ruby_prism::visit_local_variable_operator_write_node(self, node);
     }
 }

@@ -19,7 +19,7 @@
 //! `compact!`.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/CollectionCompact";
 
@@ -84,7 +84,9 @@ impl super::ConfiguredCop for Configured {
             src: &file.source.raw,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -94,13 +96,6 @@ struct Checker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     src: &'a [u8],
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 const RESTRICT: &[&[u8]] = &[

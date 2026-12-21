@@ -47,10 +47,11 @@
 //! `assignment?` (a setter) is tested before `setter_call?`'s
 //! `last_argument` check, which is therefore never reached.
 
+use super::nodes::{Id, Kind};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 
 pub const COP_NAME: &str = "Style/EndlessMethod";
 
@@ -183,7 +184,35 @@ impl super::ConfiguredCop for Cfg {
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of(Kind::DefNode).iter().copied() {
+            // The old walk's stack: every node ruby-prism's visitor entered,
+            // plus the statements, arguments, `else`, `ensure`, `rescue` and
+            // `def` nodes it reaches through typed fields (unless the top is
+            // the same node), outermost first, with the def last.
+            let mut chain: Vec<Id> = nodes.ancestors(id).collect();
+            chain.reverse();
+            chain.push(id);
+            w.stack.clear();
+            for a in chain {
+                let node = nodes.node(a);
+                if nodes.entered(a) {
+                    w.stack.push(node);
+                } else if matches!(
+                    nodes.kind(a),
+                    Kind::StatementsNode
+                        | Kind::ArgumentsNode
+                        | Kind::ElseNode
+                        | Kind::EnsureNode
+                        | Kind::RescueNode
+                        | Kind::DefNode
+                ) && !w.stack.last().is_some_and(|t| same(t, node))
+                {
+                    w.stack.push(node);
+                }
+            }
+            w.on_def(&nodes.node(id).as_def_node().expect("a DefNode"));
+        }
         w.offenses
     }
 }
@@ -487,7 +516,7 @@ struct Walker<'a, 'pr> {
     src: &'a SourceFile,
     comments: Vec<(usize, usize)>,
     /// Prism ancestors, the current node last.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
 }
 
@@ -552,19 +581,6 @@ fn strip_byte(b: u8) -> bool {
 }
 
 impl<'pr> Walker<'_, 'pr> {
-    /// Runs `f` with `node` pushed unless it is already the top of the stack
-    /// (a child visited through `visit` was pushed by `visit_branch_node_enter`).
-    fn with_pushed(&mut self, node: Node<'pr>, f: impl FnOnce(&mut Self)) {
-        let pushed = !self.stack.last().is_some_and(|t| same(t, &node));
-        if pushed {
-            self.stack.push(node);
-        }
-        f(self);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
     fn bytes(&self, begin: usize, end: usize) -> Vec<u8> {
         let mut out = Vec::new();
         self.src.buffer_bytes(begin, end, &mut out);
@@ -592,7 +608,7 @@ impl<'pr> Walker<'_, 'pr> {
         };
         let at = |i: usize| -> Option<&Node<'pr>> {
             if i <= base {
-                self.stack.get(base - i)
+                self.stack.get(base - i).copied()
             } else {
                 None
             }
@@ -982,47 +998,6 @@ fn line_length(line: &str, tab_width: i64) -> i64 {
         chars.iter().position(|&c| c != '\t').unwrap_or(0)
     };
     chars.len() as i64 + index as i64 * (tab_width - 1)
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| {
-            ruby_prism::visit_statements_node(w, node)
-        });
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| {
-            ruby_prism::visit_arguments_node(w, node)
-        });
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| ruby_prism::visit_else_node(w, node));
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| ruby_prism::visit_ensure_node(w, node));
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| ruby_prism::visit_rescue_node(w, node));
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.with_pushed(node.as_node(), |w| {
-            w.on_def(node);
-            ruby_prism::visit_def_node(w, node);
-        });
-    }
 }
 
 impl Walker<'_, '_> {

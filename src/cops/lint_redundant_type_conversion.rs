@@ -37,7 +37,7 @@ use super::util::{
 };
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Lint/RedundantTypeConversion";
 
@@ -88,7 +88,17 @@ impl super::ConfiguredCop for Cfg {
             block_bodies: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::BlockNode,
+            super::nodes::Kind::LambdaNode,
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -314,73 +324,74 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-        self.note_body(node.body());
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
-        self.note_body(node.body());
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let r = range(&node.as_node());
-        let parent_is_block = node.block().is_some_and(|b| b.as_block_node().is_some())
-            || self.block_bodies.contains(&r);
-        let name = node.name();
-        self.check(Send {
-            receiver: node.receiver(),
-            dot: node.call_operator_loc(),
-            selector: node.message_loc(),
-            closing: node.closing_loc(),
-            name: name.as_slice(),
-            has_args: has_parser_args(node),
-            parent_is_block,
-        });
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        let name = node.read_name();
-        self.check(Send {
-            receiver: node.receiver(),
-            dot: node.call_operator_loc(),
-            selector: node.message_loc(),
-            closing: None,
-            name: name.as_slice(),
-            has_args: false,
-            parent_is_block: false,
-        });
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        let name = node.read_name();
-        self.check(Send {
-            receiver: node.receiver(),
-            dot: node.call_operator_loc(),
-            selector: node.message_loc(),
-            closing: None,
-            name: name.as_slice(),
-            has_args: false,
-            parent_is_block: false,
-        });
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        let name = node.read_name();
-        self.check(Send {
-            receiver: node.receiver(),
-            dot: node.call_operator_loc(),
-            selector: node.message_loc(),
-            closing: None,
-            name: name.as_slice(),
-            has_args: false,
-            parent_is_block: false,
-        });
-        ruby_prism::visit_call_and_write_node(self, node);
+impl Walker<'_> {
+    /// The old walk's callbacks, each at its node in walk order.
+    fn on_node(&mut self, node: &Node<'_>) {
+        match node {
+            Node::BlockNode { .. } => {
+                let node = &node.as_block_node().unwrap();
+                self.note_body(node.body());
+            }
+            Node::LambdaNode { .. } => {
+                let node = &node.as_lambda_node().unwrap();
+                self.note_body(node.body());
+            }
+            Node::CallNode { .. } => {
+                let node = &node.as_call_node().unwrap();
+                let r = range(&node.as_node());
+                let parent_is_block = node.block().is_some_and(|b| b.as_block_node().is_some())
+                    || self.block_bodies.contains(&r);
+                let name = node.name();
+                self.check(Send {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                    closing: node.closing_loc(),
+                    name: name.as_slice(),
+                    has_args: has_parser_args(node),
+                    parent_is_block,
+                });
+            }
+            Node::CallOperatorWriteNode { .. } => {
+                let node = &node.as_call_operator_write_node().unwrap();
+                let name = node.read_name();
+                self.check(Send {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                    closing: None,
+                    name: name.as_slice(),
+                    has_args: false,
+                    parent_is_block: false,
+                });
+            }
+            Node::CallOrWriteNode { .. } => {
+                let node = &node.as_call_or_write_node().unwrap();
+                let name = node.read_name();
+                self.check(Send {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                    closing: None,
+                    name: name.as_slice(),
+                    has_args: false,
+                    parent_is_block: false,
+                });
+            }
+            Node::CallAndWriteNode { .. } => {
+                let node = &node.as_call_and_write_node().unwrap();
+                let name = node.read_name();
+                self.check(Send {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                    closing: None,
+                    name: name.as_slice(),
+                    has_args: false,
+                    parent_is_block: false,
+                });
+            }
+            _ => {}
+        }
     }
 }

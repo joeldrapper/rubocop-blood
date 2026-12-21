@@ -45,16 +45,13 @@
 //! external encoding is not UTF-8). `to_sym` of an invalid UTF-8 value
 //! raises `EncodingError` in upstream; that is reported as a cop error.
 
+use super::nodes::Kind;
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::rstring::State;
-use ruby_prism::{
-    AliasMethodNode, ArrayNode, AssocNode, CallAndWriteNode, CallNode, CallOperatorWriteNode,
-    CallOrWriteNode, HashNode, HashPatternNode, KeywordHashNode, Location, Node, NodeList,
-    StringNode, SymbolNode, Visit,
-};
+use ruby_prism::{AssocNode, Location, Node, NodeList, StringNode, SymbolNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/SymbolConversion";
@@ -107,7 +104,25 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        let mut skip_until = 0;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::SymbolNode,
+            Kind::HashNode,
+            Kind::KeywordHashNode,
+            Kind::AssocNode,
+        ]) {
+            if id < skip_until {
+                continue;
+            }
+            if let Some(end) = c.on_node(nodes, id) {
+                skip_until = end;
+            }
+        }
         c.offenses
     }
 }
@@ -566,30 +581,123 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn visit_pair(&mut self, pair: &AssocNode<'_>) {
-        let key = pair.key();
-        let value = pair.value();
+    /// A symbol that is the key or the value of `pair`.
+    fn on_pair_sym(&mut self, pair: &AssocNode<'_>, sym: &SymbolNode<'_>, is_key: bool) {
         let colon = pair.operator_loc().is_none();
-        let key_sym = key.as_symbol_node().filter(|k| self.symbol_is_sym(k));
-        match key.as_symbol_node() {
-            Some(k) => self.on_sym(
-                &k,
+        if is_key {
+            self.on_sym(
+                sym,
                 Parent::Pair {
                     first_child: true,
                     colon,
                 },
-            ),
-            None => self.visit(&key),
+            );
+            return;
         }
-        match value.as_symbol_node() {
-            Some(v) => {
-                let first_child = key_sym.is_some_and(|k| {
-                    self.symbol_is_sym(&v) && self.sym_value(&k) == self.sym_value(&v)
-                });
-                self.on_sym(&v, Parent::Pair { first_child, colon });
+        let key = pair.key();
+        let key_sym = key.as_symbol_node().filter(|k| self.symbol_is_sym(k));
+        let first_child = key_sym
+            .is_some_and(|k| self.symbol_is_sym(sym) && self.sym_value(&k) == self.sym_value(sym));
+        self.on_sym(sym, Parent::Pair { first_child, colon });
+    }
+
+    /// The old walk's callbacks, at one node of the shared walk. Returns
+    /// the end of a subtree it skipped (a `match_var` pair of a hash pattern).
+    fn on_node(&mut self, nodes: &super::nodes::NodeIndex<'_>, id: u32) -> Option<u32> {
+        let node = nodes.node(id);
+        match node {
+            Node::CallNode { .. } => {
+                let node = node.as_call_node().unwrap();
+                if !node.is_safe_navigation() {
+                    let (b, e) = send_range(&node);
+                    self.on_send(node.name().as_slice(), node.receiver(), b, e);
+                }
             }
-            None => self.visit(&value),
+            Node::CallOperatorWriteNode { .. } => {
+                let node = node.as_call_operator_write_node().unwrap();
+                if !node.is_safe_navigation()
+                    && let Some(m) = node.message_loc()
+                {
+                    let b = node.location().start() as usize;
+                    self.on_send(
+                        node.read_name().as_slice(),
+                        node.receiver(),
+                        b,
+                        m.end() as usize,
+                    );
+                }
+            }
+            Node::CallOrWriteNode { .. } => {
+                let node = node.as_call_or_write_node().unwrap();
+                if !node.is_safe_navigation()
+                    && let Some(m) = node.message_loc()
+                {
+                    let b = node.location().start() as usize;
+                    self.on_send(
+                        node.read_name().as_slice(),
+                        node.receiver(),
+                        b,
+                        m.end() as usize,
+                    );
+                }
+            }
+            Node::CallAndWriteNode { .. } => {
+                let node = node.as_call_and_write_node().unwrap();
+                if !node.is_safe_navigation()
+                    && let Some(m) = node.message_loc()
+                {
+                    let b = node.location().start() as usize;
+                    self.on_send(
+                        node.read_name().as_slice(),
+                        node.receiver(),
+                        b,
+                        m.end() as usize,
+                    );
+                }
+            }
+            Node::SymbolNode { .. } => {
+                let sym = node.as_symbol_node().unwrap();
+                match nodes.parent_node(id) {
+                    // `alias` arguments are skipped; interpolated ones hold
+                    // no `sym` Parser would visit outside their
+                    // interpolations.
+                    Some(Node::AliasMethodNode { .. }) => {}
+                    // So are the symbols of `%i[]`.
+                    Some(p @ Node::ArrayNode { .. })
+                        if p.as_array_node()
+                            .unwrap()
+                            .opening_loc()
+                            .is_some_and(|o| o.as_slice().starts_with(b"%")) => {}
+                    Some(p @ Node::AssocNode { .. }) => {
+                        // The key is the pair's first child.
+                        let is_key = nodes.parent(id) == Some(id - 1);
+                        self.on_pair_sym(&p.as_assoc_node().unwrap(), &sym, is_key);
+                    }
+                    _ => self.on_sym(&sym, Parent::Other),
+                }
+            }
+            Node::HashNode { .. } => {
+                self.on_hash(&node.as_hash_node().unwrap().elements());
+            }
+            Node::KeywordHashNode { .. } => {
+                self.on_hash(&node.as_keyword_hash_node().unwrap().elements());
+            }
+            Node::AssocNode { .. } => {
+                // `in {foo:}` is a `match_var` in Parser: no `sym`.
+                if matches!(nodes.parent_node(id), Some(Node::HashPatternNode { .. }))
+                    && node
+                        .as_assoc_node()
+                        .unwrap()
+                        .value()
+                        .as_implicit_node()
+                        .is_some()
+                {
+                    return Some(nodes.subtree(id).end);
+                }
+            }
+            _ => {}
         }
+        None
     }
 }
 
@@ -599,122 +707,6 @@ fn starts_alnum(value: &[u8]) -> bool {
     match value.first() {
         Some(&b) if b.is_ascii_alphanumeric() || b == b'_' => true,
         _ => value.starts_with("\u{212A}".as_bytes()) || value.starts_with("\u{017F}".as_bytes()),
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
-            let (b, e) = send_range(node);
-            self.on_send(node.name().as_slice(), node.receiver(), b, e);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        if !node.is_safe_navigation()
-            && let Some(m) = node.message_loc()
-        {
-            let b = node.location().start() as usize;
-            self.on_send(
-                node.read_name().as_slice(),
-                node.receiver(),
-                b,
-                m.end() as usize,
-            );
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if !node.is_safe_navigation()
-            && let Some(m) = node.message_loc()
-        {
-            let b = node.location().start() as usize;
-            self.on_send(
-                node.read_name().as_slice(),
-                node.receiver(),
-                b,
-                m.end() as usize,
-            );
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if !node.is_safe_navigation()
-            && let Some(m) = node.message_loc()
-        {
-            let b = node.location().start() as usize;
-            self.on_send(
-                node.read_name().as_slice(),
-                node.receiver(),
-                b,
-                m.end() as usize,
-            );
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
-        self.on_sym(node, Parent::Other);
-    }
-
-    fn visit_alias_method_node(&mut self, node: &AliasMethodNode<'pr>) {
-        // `alias` arguments are skipped; interpolated ones hold no `sym`
-        // Parser would visit outside their interpolations.
-        for name in [node.new_name(), node.old_name()] {
-            if name.as_symbol_node().is_none() {
-                self.visit(&name);
-            }
-        }
-    }
-
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        let percent = node
-            .opening_loc()
-            .is_some_and(|o| o.as_slice().starts_with(b"%"));
-        if !percent {
-            ruby_prism::visit_array_node(self, node);
-            return;
-        }
-        for e in node.elements().iter() {
-            if e.as_symbol_node().is_none() {
-                self.visit(&e);
-            }
-        }
-    }
-
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        self.on_hash(&node.elements());
-        ruby_prism::visit_hash_node(self, node);
-    }
-
-    fn visit_keyword_hash_node(&mut self, node: &KeywordHashNode<'pr>) {
-        self.on_hash(&node.elements());
-        ruby_prism::visit_keyword_hash_node(self, node);
-    }
-
-    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
-        self.visit_pair(node);
-    }
-
-    fn visit_hash_pattern_node(&mut self, node: &HashPatternNode<'pr>) {
-        if let Some(c) = node.constant() {
-            self.visit(&c);
-        }
-        for e in node.elements().iter() {
-            // `in {foo:}` is a `match_var` in Parser: no `sym`.
-            if e.as_assoc_node()
-                .is_some_and(|a| a.value().as_implicit_node().is_some())
-            {
-                continue;
-            }
-            self.visit(&e);
-        }
-        if let Some(r) = node.rest() {
-            self.visit(&r);
-        }
     }
 }
 

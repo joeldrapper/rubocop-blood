@@ -22,6 +22,7 @@
 //! body)`; their single statement is the Parser child. `AndNode`/`OrNode`
 //! map onto `and`/`or` with their operator as the keyword.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{DefNode, Node, Visit};
 
@@ -69,7 +70,17 @@ impl super::ConfiguredCop for Config {
             width: self.width,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::IfNode,
+            Kind::UnlessNode,
+            Kind::WhileNode,
+            Kind::UntilNode,
+            Kind::AndNode,
+            Kind::OrNode,
+        ]) {
+            v.on_node(nodes.node(id));
+        }
         v.offenses
     }
 }
@@ -88,91 +99,84 @@ fn single<'pr>(s: Option<ruby_prism::StatementsNode<'pr>>) -> Option<Node<'pr>> 
     it.next().is_none().then_some(first)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-        let modifier = node.if_keyword_loc().is_some_and(|k| k.as_slice() == b"if")
-            && node.end_keyword_loc().is_none();
-        if modifier && let Some(body) = single(node.statements()) {
+impl<'pr> Checker<'_, '_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_if_node() {
+            let node = &node;
+            let modifier = node.if_keyword_loc().is_some_and(|k| k.as_slice() == b"if")
+                && node.end_keyword_loc().is_none();
+            if modifier && let Some(body) = single(node.statements()) {
+                self.check(
+                    &node.as_node(),
+                    "if",
+                    body.as_def_node().is_some(),
+                    &[Some(node.predicate()), Some(body)],
+                );
+            }
+        } else if let Some(node) = n.as_unless_node() {
+            let node = &node;
+            if node.end_keyword_loc().is_none()
+                && let Some(body) = single(node.statements())
+            {
+                self.check(
+                    &node.as_node(),
+                    "unless",
+                    body.as_def_node().is_some(),
+                    &[Some(node.predicate()), Some(body)],
+                );
+            }
+        } else if let Some(node) = n.as_while_node() {
+            let node = &node;
+            if node.end_keyword_loc().is_none()
+                && !node.is_begin_modifier()
+                && let Some(body) = single(node.statements())
+            {
+                self.check(
+                    &node.as_node(),
+                    "while",
+                    body.as_def_node().is_some(),
+                    &[Some(node.predicate()), Some(body)],
+                );
+            }
+        } else if let Some(node) = n.as_until_node() {
+            let node = &node;
+            if node.end_keyword_loc().is_none()
+                && !node.is_begin_modifier()
+                && let Some(body) = single(node.statements())
+            {
+                self.check(
+                    &node.as_node(),
+                    "until",
+                    body.as_def_node().is_some(),
+                    &[Some(node.predicate()), Some(body)],
+                );
+            }
+        } else if let Some(node) = n.as_and_node() {
+            let node = &node;
+            let keyword = self.file.source.text(
+                node.operator_loc().start() as usize,
+                node.operator_loc().end() as usize,
+            );
             self.check(
                 &node.as_node(),
-                "if",
-                body.as_def_node().is_some(),
-                &[Some(node.predicate()), Some(body)],
+                &keyword,
+                node.left().as_def_node().is_some(),
+                &[Some(node.left()), Some(node.right())],
             );
-        }
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        if node.end_keyword_loc().is_none()
-            && let Some(body) = single(node.statements())
-        {
+        } else if let Some(node) = n.as_or_node() {
+            let node = &node;
+            let keyword = self.file.source.text(
+                node.operator_loc().start() as usize,
+                node.operator_loc().end() as usize,
+            );
             self.check(
                 &node.as_node(),
-                "unless",
-                body.as_def_node().is_some(),
-                &[Some(node.predicate()), Some(body)],
+                &keyword,
+                node.left().as_def_node().is_some(),
+                &[Some(node.left()), Some(node.right())],
             );
         }
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
-        if node.end_keyword_loc().is_none()
-            && !node.is_begin_modifier()
-            && let Some(body) = single(node.statements())
-        {
-            self.check(
-                &node.as_node(),
-                "while",
-                body.as_def_node().is_some(),
-                &[Some(node.predicate()), Some(body)],
-            );
-        }
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
-        if node.end_keyword_loc().is_none()
-            && !node.is_begin_modifier()
-            && let Some(body) = single(node.statements())
-        {
-            self.check(
-                &node.as_node(),
-                "until",
-                body.as_def_node().is_some(),
-                &[Some(node.predicate()), Some(body)],
-            );
-        }
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_and_node(&mut self, node: &ruby_prism::AndNode<'pr>) {
-        let keyword = self.file.source.text(
-            node.operator_loc().start() as usize,
-            node.operator_loc().end() as usize,
-        );
-        self.check(
-            &node.as_node(),
-            &keyword,
-            node.left().as_def_node().is_some(),
-            &[Some(node.left()), Some(node.right())],
-        );
-        ruby_prism::visit_and_node(self, node);
-    }
-
-    fn visit_or_node(&mut self, node: &ruby_prism::OrNode<'pr>) {
-        let keyword = self.file.source.text(
-            node.operator_loc().start() as usize,
-            node.operator_loc().end() as usize,
-        );
-        self.check(
-            &node.as_node(),
-            &keyword,
-            node.left().as_def_node().is_some(),
-            &[Some(node.left()), Some(node.right())],
-        );
-        ruby_prism::visit_or_node(self, node);
     }
 }
 

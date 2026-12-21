@@ -17,13 +17,12 @@
 //!
 //! No tokens: the cop and `RangeHelp#range_between` only use node locations.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
 use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, CallTargetNode,
-    InterpolatedStringNode, InterpolatedXStringNode, Location, Node, StringNode, Visit,
-    XStringNode,
+    InterpolatedStringNode, InterpolatedXStringNode, Location, Node, StringNode, Visit, XStringNode,
 };
 use std::collections::HashSet;
 
@@ -71,7 +70,50 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+            Kind::CallTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                // `selector_range`: `l.(1)` has no selector, so the `(` instead.
+                let selector = if node.message_loc().is_none() && node.name().as_slice() == b"call"
+                {
+                    node.opening_loc()
+                } else {
+                    node.message_loc()
+                };
+                v.on_send(node.receiver(), node.call_operator_loc(), selector);
+            } else if let Some(node) = node.as_call_operator_write_node() {
+                v.on_send(
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_or_write_node() {
+                v.on_send(
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_and_write_node() {
+                v.on_send(
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            } else if let Some(node) = node.as_call_target_node() {
+                v.on_send(
+                    Some(node.receiver()),
+                    Some(node.call_operator_loc()),
+                    Some(node.message_loc()),
+                );
+            }
+        }
         v.offenses
     }
 }
@@ -221,54 +263,5 @@ impl<'pr> Visit<'pr> for HeredocFinder<'_> {
     fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
         self.check(Some(node.opening_loc()));
         ruby_prism::visit_interpolated_x_string_node(self, node);
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        // `selector_range`: `l.(1)` has no selector, so the `(` instead.
-        let selector = if node.message_loc().is_none() && node.name().as_slice() == b"call" {
-            node.opening_loc()
-        } else {
-            node.message_loc()
-        };
-        self.on_send(node.receiver(), node.call_operator_loc(), selector);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.on_send(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.on_send(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.on_send(
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &CallTargetNode<'pr>) {
-        self.on_send(
-            Some(node.receiver()),
-            Some(node.call_operator_loc()),
-            Some(node.message_loc()),
-        );
-        ruby_prism::visit_call_target_node(self, node);
     }
 }

@@ -29,13 +29,13 @@
 //! (see `enc_of`); joining values whose encodings clash raises, which is
 //! reported as the cop error upstream's `join` causes.
 
+use super::nodes::Kind;
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::config::{Config, CopConfig};
 use crate::corrector::{Corrector, RubyEncoding};
 use crate::offense::{Offense, Severity};
 use ruby_prism::{
-    ArrayNode, EmbeddedStatementsNode, InterpolatedMatchLastLineNode,
-    InterpolatedRegularExpressionNode, Location, Node, NodeList, StringNode, SymbolNode, Visit,
+    ArrayNode, EmbeddedStatementsNode, Location, Node, NodeList, StringNode, SymbolNode,
 };
 
 pub const COP_NAME: &str = "Lint/ArrayLiteralInRegexp";
@@ -93,7 +93,18 @@ impl super::ConfiguredCop for Configured {
             error: None,
             offenses: vec![],
         };
-        checker.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::InterpolatedRegularExpressionNode,
+            Kind::InterpolatedMatchLastLineNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_interpolated_regular_expression_node() {
+                checker.on_regexp(&node.location(), &node.parts());
+            } else if let Some(node) = node.as_interpolated_match_last_line_node() {
+                checker.on_regexp(&node.location(), &node.parts());
+            }
+        }
         checker.offenses
     }
 }
@@ -525,24 +536,6 @@ fn int_to_s(negative: bool, digits: &[u32]) -> String {
         s.push_str(&format!("{c:09}"));
     }
     s
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.on_regexp(&node.location(), &node.parts());
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.on_regexp(&node.location(), &node.parts());
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
 }
 
 #[cfg(test)]

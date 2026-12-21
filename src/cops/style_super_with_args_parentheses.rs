@@ -14,11 +14,12 @@
 //! The correction replaces the range from the end of the keyword to the
 //! first argument with `(` and inserts `)` after the last argument.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{SuperNode, Visit};
+use ruby_prism::SuperNode;
 
 pub const COP_NAME: &str = "Style/SuperWithArgsParentheses";
 const MSG: &str = "Use parentheses for `super` with arguments.";
@@ -57,7 +58,9 @@ impl super::ConfiguredCop for Cfg {
             len: file.source.raw.len(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::SuperNode) {
+            v.check(&node.as_super_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -112,12 +115,5 @@ impl Visitor {
             o.corrector = Some(corrector);
         }
         self.offenses.push(o);
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor {
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_super_node(self, node);
     }
 }

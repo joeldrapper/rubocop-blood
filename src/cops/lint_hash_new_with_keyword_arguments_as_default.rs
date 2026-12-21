@@ -28,7 +28,7 @@ use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Lint/HashNewWithKeywordArgumentsAsDefault";
 
@@ -70,7 +70,9 @@ impl super::ConfiguredCop for Cfg {
             len: file.source.raw.len(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -151,12 +153,5 @@ impl Walker {
             o.corrector = Some(corrector);
         }
         self.offenses.push(o);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

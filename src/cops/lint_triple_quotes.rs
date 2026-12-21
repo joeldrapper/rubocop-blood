@@ -36,7 +36,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{InterpolatedStringNode, Node, Visit};
+use ruby_prism::{InterpolatedStringNode, Node};
 
 pub const COP_NAME: &str = "Lint/TripleQuotes";
 
@@ -85,7 +85,9 @@ impl super::ConfiguredCop for Cfg {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(super::nodes::Kind::InterpolatedStringNode) {
+            w.on_dstr(&n.as_interpolated_string_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -168,12 +170,5 @@ impl Walker<'_> {
             end,
             Some(empty),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        self.on_dstr(node);
-        ruby_prism::visit_interpolated_string_node(self, node);
     }
 }

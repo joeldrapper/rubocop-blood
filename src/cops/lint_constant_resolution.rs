@@ -21,10 +21,11 @@
 //! string; a non-array value goes to the bridge, as does
 //! `AllCops: UseProjectIndex` (upstream's index-backed path).
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ClassNode, ConstantPathWriteNode, ConstantReadNode, ModuleNode, Node, Visit};
+use ruby_prism::{ClassNode, ConstantPathWriteNode, ConstantReadNode, ModuleNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/ConstantResolution";
@@ -110,18 +111,34 @@ impl super::NativeCop for ConstantResolution {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self)
+        check(file.source, file.nodes(), self)
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>, cfg: &Cfg) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>, cfg: &Cfg) -> Vec<Offense> {
     let mut w = Walker {
         cfg,
         source,
         skip: HashSet::new(),
         offenses: vec![],
     };
-    w.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::ClassNode,
+        Kind::ModuleNode,
+        Kind::ConstantPathWriteNode,
+        Kind::ConstantReadNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_class_node() {
+            w.on_class(&node);
+        } else if let Some(node) = node.as_module_node() {
+            w.on_module(&node);
+        } else if let Some(node) = node.as_constant_path_write_node() {
+            w.on_casgn(&node);
+        } else if let Some(node) = node.as_constant_read_node() {
+            w.on_const(&node);
+        }
+    }
     w.offenses
 }
 
@@ -182,28 +199,25 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
+impl Walker<'_> {
+    fn on_class(&mut self, node: &ClassNode<'_>) {
         self.skip_if_const(Some(node.constant_path()));
         self.skip_if_const(node.superclass());
         self.skip_body(node.body());
-        ruby_prism::visit_class_node(self, node);
     }
 
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
+    fn on_module(&mut self, node: &ModuleNode<'_>) {
         self.skip_if_const(Some(node.constant_path()));
         self.skip_body(node.body());
-        ruby_prism::visit_module_node(self, node);
     }
 
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
+    fn on_casgn(&mut self, node: &ConstantPathWriteNode<'_>) {
         if self.class_or_module_new(&node.value()) {
             self.skip_if_const(node.target().parent());
         }
-        ruby_prism::visit_constant_path_write_node(self, node);
     }
 
-    fn visit_constant_read_node(&mut self, node: &ConstantReadNode<'pr>) {
+    fn on_const(&mut self, node: &ConstantReadNode<'_>) {
         let loc = node.location();
         let (begin, mut end) = (loc.start() as usize, loc.end() as usize);
         // The value of a `{Foo:}` / `call(Foo:)` shorthand pair: Prism's
@@ -258,7 +272,7 @@ mod tests {
             itblock: ruby >= 3.4,
             ascii_constants,
         };
-        let mut offs = check(&source, &parse.node(), &cfg);
+        let mut offs = check(&source, &NodeIndex::build(&parse.node()), &cfg);
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| format!("{}@{}", &src[o.begin..o.end], o.begin))
@@ -356,6 +370,6 @@ mod tests {
             itblock: true,
             ascii_constants: false,
         };
-        assert!(check(&source, &parse.node(), &cfg).is_empty());
+        assert!(check(&source, &NodeIndex::build(&parse.node()), &cfg).is_empty());
     }
 }

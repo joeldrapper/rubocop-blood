@@ -41,8 +41,9 @@
 //! `SourceFile::buffer_bytes`, so non-UTF-8 files read as Parser's
 //! (UTF-8) range sources do.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{InNode, Node, Visit};
+use ruby_prism::{InNode, Node};
 
 pub const COP_NAME: &str = "Style/InPatternThen";
 
@@ -85,7 +86,9 @@ impl super::ConfiguredCop for Config {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::InNode) {
+            v.check(&n.as_in_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -184,11 +187,4 @@ fn collect_alternative_patterns(
         None => out.push(checker.source(&alt.left())),
     }
     out.push(checker.source(&alt.right()));
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_in_node(&mut self, node: &InNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_in_node(self, node);
-    }
 }

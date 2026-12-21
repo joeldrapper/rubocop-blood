@@ -15,9 +15,10 @@
 //!   selector.
 //! * `Time.new, x = ...` targets `new=`, never `new`.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{
-    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node, Visit,
+    CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node,
 };
 
 pub const COP_NAME: &str = "Style/TimeNow";
@@ -55,13 +56,29 @@ impl super::NativeCop for TimeNow {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &Node<'_>) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut finder = Finder { offenses: vec![] };
-    finder.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+    ]) {
+        match nodes.node(id) {
+            n @ Node::CallNode { .. } => finder.on_call_node(&n.as_call_node().unwrap()),
+            n @ Node::CallOperatorWriteNode { .. } => {
+                finder.on_call_operator_write_node(&n.as_call_operator_write_node().unwrap())
+            }
+            n @ Node::CallOrWriteNode { .. } => {
+                finder.on_call_or_write_node(&n.as_call_or_write_node().unwrap())
+            }
+            n => finder.on_call_and_write_node(&n.as_call_and_write_node().unwrap()),
+        }
+    }
     finder.offenses
 }
 
@@ -118,8 +135,8 @@ impl Finder {
     }
 }
 
-impl<'pr> Visit<'pr> for Finder {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Finder {
+    fn on_call_node(&mut self, node: &CallNode<'_>) {
         if !super::util::has_parser_args(node) {
             let (begin, end) = super::util::send_range(node);
             self.check(
@@ -130,34 +147,30 @@ impl<'pr> Visit<'pr> for Finder {
                 end,
             );
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
+    fn on_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'_>) {
         self.check_write(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_operator_write_node(self, node);
     }
 
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
+    fn on_call_or_write_node(&mut self, node: &CallOrWriteNode<'_>) {
         self.check_write(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_or_write_node(self, node);
     }
 
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
+    fn on_call_and_write_node(&mut self, node: &CallAndWriteNode<'_>) {
         self.check_write(
             node.receiver(),
             node.read_name().as_slice(),
             node.message_loc(),
         );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 
@@ -168,7 +181,7 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs: Vec<_> = check(&result.node())
+        let mut offs: Vec<_> = check(&NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 let mut s = src.as_bytes().to_vec();

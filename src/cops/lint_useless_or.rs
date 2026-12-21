@@ -25,11 +25,12 @@
 //!   dropped, as `add_offense` does; the parent's own check runs first, then
 //!   its left subtree, then its right, as Parser's traversal visits them.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Node, OrNode, Visit};
+use ruby_prism::{Node, OrNode};
 
 pub const COP_NAME: &str = "Lint/UselessOr";
 
@@ -86,7 +87,9 @@ impl super::ConfiguredCop for Cfg {
             src: file.source,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::OrNode) {
+            w.on_or(&node.as_or_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -182,12 +185,5 @@ impl Walker<'_> {
                 self.report_offense(node, &rhs);
             }
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_or_node(&mut self, node: &OrNode<'pr>) {
-        self.on_or(node);
-        ruby_prism::visit_or_node(self, node);
     }
 }

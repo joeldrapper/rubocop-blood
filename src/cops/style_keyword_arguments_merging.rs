@@ -33,12 +33,10 @@
 //!   kwsplat, and no offense (unless a directive disables the lines, when
 //!   the block does not run).
 
+use super::nodes::Kind;
 use super::util::{column, line0};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode, IndexTargetNode, Node,
-    Visit,
-};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/KeywordArgumentsMerging";
 
@@ -86,7 +84,56 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(node) = node.as_call_node() {
+                if !node.is_safe_navigation() {
+                    let block_pass = node
+                        .block()
+                        .is_some_and(|b| b.as_block_argument_node().is_some());
+                    v.on_send(node.receiver(), arg_list(node.arguments()), block_pass);
+                }
+            } else if let Some(node) = node.as_index_operator_write_node() {
+                if !node.is_safe_navigation() {
+                    v.on_send(
+                        node.receiver(),
+                        arg_list(node.arguments()),
+                        node.block().is_some(),
+                    );
+                }
+            } else if let Some(node) = node.as_index_and_write_node() {
+                if !node.is_safe_navigation() {
+                    v.on_send(
+                        node.receiver(),
+                        arg_list(node.arguments()),
+                        node.block().is_some(),
+                    );
+                }
+            } else if let Some(node) = node.as_index_or_write_node() {
+                if !node.is_safe_navigation() {
+                    v.on_send(
+                        node.receiver(),
+                        arg_list(node.arguments()),
+                        node.block().is_some(),
+                    );
+                }
+            } else if let Some(node) = node.as_index_target_node() {
+                if !node.is_safe_navigation() {
+                    v.on_send(
+                        Some(node.receiver()),
+                        arg_list(node.arguments()),
+                        node.block().is_some(),
+                    );
+                }
+            }
+        }
         v.offenses
     }
 }
@@ -213,60 +260,4 @@ impl<'pr> Checker<'_, '_> {
 fn arg_list<'pr>(args: Option<ruby_prism::ArgumentsNode<'pr>>) -> Vec<Node<'pr>> {
     args.map(|a| a.arguments().iter().collect())
         .unwrap_or_default()
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
-            let block_pass = node
-                .block()
-                .is_some_and(|b| b.as_block_argument_node().is_some());
-            self.on_send(node.receiver(), arg_list(node.arguments()), block_pass);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &IndexOperatorWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(
-                node.receiver(),
-                arg_list(node.arguments()),
-                node.block().is_some(),
-            );
-        }
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &IndexAndWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(
-                node.receiver(),
-                arg_list(node.arguments()),
-                node.block().is_some(),
-            );
-        }
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &IndexOrWriteNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(
-                node.receiver(),
-                arg_list(node.arguments()),
-                node.block().is_some(),
-            );
-        }
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
-        if !node.is_safe_navigation() {
-            self.on_send(
-                Some(node.receiver()),
-                arg_list(node.arguments()),
-                node.block().is_some(),
-            );
-        }
-        ruby_prism::visit_index_target_node(self, node);
-    }
 }

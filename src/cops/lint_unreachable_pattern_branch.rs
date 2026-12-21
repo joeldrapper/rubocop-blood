@@ -28,7 +28,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CaseMatchNode, Node, Visit};
+use ruby_prism::{CaseMatchNode, Node};
 
 pub const COP_NAME: &str = "Lint/UnreachablePatternBranch";
 
@@ -65,7 +65,9 @@ impl super::NativeCop for UnreachablePatternBranch {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(super::nodes::Kind::CaseMatchNode) {
+            w.on_case_match(&n.as_case_match_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -159,12 +161,5 @@ impl Walker {
             let kw = e.else_keyword_loc();
             self.add(kw.start() as usize, kw.end() as usize, MSG_ELSE);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_case_match_node(&mut self, node: &CaseMatchNode<'pr>) {
-        self.on_case_match(node);
-        ruby_prism::visit_case_match_node(self, node);
     }
 }

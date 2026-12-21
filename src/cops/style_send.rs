@@ -16,10 +16,11 @@
 //!
 //! No options and no autocorrection (upstream has no corrector).
 
+use super::nodes::NodeIndex;
 use super::util::{has_parser_args, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/Send";
 
@@ -52,13 +53,15 @@ impl super::NativeCop for StyleSend {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &Node<'_>) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -66,8 +69,8 @@ struct Checker {
     offenses: Vec<Offense>,
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker {
+    fn on_send(&mut self, node: &CallNode<'_>) {
         if node.name().as_slice() == b"send"
             && has_parser_args(node)
             && let Some(selector) = node.message_loc()
@@ -81,7 +84,6 @@ impl<'pr> Visit<'pr> for Checker {
                 None,
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -91,7 +93,7 @@ mod tests {
 
     fn run(src: &str) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node())
+        check(&NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| (o.begin, o.end))
             .collect()

@@ -34,11 +34,12 @@
 //!   comment's encoding, but the raw bytes of a `# encoding: binary`
 //!   source (a binary message, as `format` builds it).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
-use ruby_prism::{ClassNode, ModuleNode, Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/ConstantVisibility";
 
@@ -76,7 +77,7 @@ impl super::ConfiguredCop for Cfg {
             ignore_modules: self.ignore_modules,
             hits: vec![],
         };
-        w.visit(&file.parse.node());
+        w.scan_scopes(file.nodes());
         w.hits
             .into_iter()
             .map(|h| {
@@ -120,6 +121,17 @@ fn body_statements<'pr>(body: Option<Node<'pr>>) -> Option<Vec<Node<'pr>>> {
 }
 
 impl Walker {
+    /// The old walk's `visit_class_node` and `visit_module_node`.
+    fn scan_scopes(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[Kind::ClassNode, Kind::ModuleNode]) {
+            let node = nodes.node(id);
+            match node.as_class_node() {
+                Some(c) => self.scan_scope(c.superclass(), c.body()),
+                None => self.scan_scope(None, node.as_module_node().unwrap().body()),
+            }
+        }
+    }
+
     /// A Parser `begin` node's children (a statement list) whose parent
     /// chain reaches a class or module: every casgn among them is in scope,
     /// and its siblings are these children.
@@ -280,18 +292,6 @@ fn class_constructor(value: &Node<'_>) -> bool {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.scan_scope(node.superclass(), node.body());
-        ruby_prism::visit_class_node(self, node);
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.scan_scope(None, node.body());
-        ruby_prism::visit_module_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,7 +303,7 @@ mod tests {
             ignore_modules,
             hits: vec![],
         };
-        w.visit(&result.node());
+        w.scan_scopes(&crate::cops::nodes::NodeIndex::build(&result.node()));
         w.hits
             .into_iter()
             .map(|h| src[h.begin..h.end].to_string())

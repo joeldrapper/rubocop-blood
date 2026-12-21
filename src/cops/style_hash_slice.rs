@@ -44,7 +44,7 @@ use crate::corrector::{Corrector, RubyEncoding};
 use crate::offense::{Offense, Severity};
 use crate::rstring::State;
 use crate::source::Quote;
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/HashSlice";
 
@@ -90,7 +90,9 @@ impl super::ConfiguredCop for Cfg {
             whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -101,13 +103,6 @@ struct Walker<'a, 'f> {
     /// `ParserEngine: parser_whitequark` (Parser builds the values).
     whitequark: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 fn range(n: &Node<'_>) -> (usize, usize) {

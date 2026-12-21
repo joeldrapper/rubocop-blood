@@ -18,10 +18,11 @@
 //! The correction is upstream's two `remove`s (the second can be an empty
 //! range), on the Parser `send` range (without a literal block).
 
+use super::nodes::{Kind, NodeIndex};
 use super::util::{is_global_const, send_range};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantArrayConstructor";
 
@@ -58,16 +59,23 @@ impl super::NativeCop for RedundantArrayConstructor {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source.raw.len(), &file.parse.node())
+        check(file.source.raw.len(), file.nodes())
     }
 }
 
-fn check(len: usize, root: &Node<'_>) -> Vec<Offense> {
+fn check(len: usize, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         len,
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::IndexOperatorWriteNode,
+        Kind::IndexOrWriteNode,
+        Kind::IndexAndWriteNode,
+    ]) {
+        v.on_node(nodes.node(id));
+    }
     v.offenses
 }
 
@@ -181,40 +189,33 @@ fn loc(l: ruby_prism::Location<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            loc(node.opening_loc()),
-            loc(node.closing_loc()),
-        );
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            loc(node.opening_loc()),
-            loc(node.closing_loc()),
-        );
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.on_index_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            loc(node.opening_loc()),
-            loc(node.closing_loc()),
-        );
-        ruby_prism::visit_index_and_write_node(self, node);
+impl Checker {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_call_node() {
+            self.on_send(&node);
+        } else if let Some(node) = n.as_index_operator_write_node() {
+            self.on_index_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                loc(node.opening_loc()),
+                loc(node.closing_loc()),
+            );
+        } else if let Some(node) = n.as_index_or_write_node() {
+            self.on_index_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                loc(node.opening_loc()),
+                loc(node.closing_loc()),
+            );
+        } else if let Some(node) = n.as_index_and_write_node() {
+            self.on_index_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                loc(node.opening_loc()),
+                loc(node.closing_loc()),
+            );
+        }
     }
 }
 
@@ -226,7 +227,7 @@ mod tests {
     fn run(src: &str) -> Vec<(String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut v: Vec<_> = check(src.len(), &result.node())
+        let mut v: Vec<_> = check(src.len(), &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| {
                 let fixed = o.corrector.as_ref().unwrap().rewrite(src.as_bytes());

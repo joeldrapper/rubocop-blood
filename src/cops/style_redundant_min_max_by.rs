@@ -18,9 +18,10 @@
 //! coexist with a literal block), any receiver, `.`, `&.` or `::`.
 
 use crate::config::{Config, CopConfig};
+use crate::cops::nodes::NodeIndex;
 use crate::cops::util::{BlockKind, block_kind, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/RedundantMinMaxBy";
 
@@ -64,7 +65,7 @@ impl super::NativeCop for RedundantMinMaxBy {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self, &|b: &[u8]| {
+        check(file.nodes(), self, &|b: &[u8]| {
             file.source.decode_bytes(b).into_owned()
         })
     }
@@ -72,13 +73,15 @@ impl super::ConfiguredCop for Cfg {
 
 /// Runs the cop over one parsed file.
 /// `decode` turns a parameter name (source-encoding bytes) into UTF-8.
-pub fn check(root: &Node<'_>, cfg: &Cfg, decode: &dyn Fn(&[u8]) -> String) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, cfg: &Cfg, decode: &dyn Fn(&[u8]) -> String) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         decode,
         offenses: Vec::new(),
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
@@ -189,13 +192,6 @@ fn single_statement<'pr>(block: &BlockNode<'pr>) -> Option<Node<'pr>> {
     it.next().is_none().then_some(first)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +203,7 @@ mod tests {
             numblock: ruby >= 2.7,
             itblock: ruby >= 3.4,
         };
-        check(&result.node(), &cfg, &|b: &[u8]| {
+        check(&NodeIndex::build(&result.node()), &cfg, &|b: &[u8]| {
             String::from_utf8_lossy(b).into_owned()
         })
         .into_iter()

@@ -26,10 +26,11 @@
 //!   Parser children can be a `send`; for the rest it is taken as holding no
 //!   `ENV[]` lookup.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, literal_block, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/FetchEnvVar";
 
@@ -102,7 +103,40 @@ impl super::ConfiguredCop for Configured {
             stack: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, call) in nodes.calls() {
+            // Only these get past `check`'s first test.
+            if call.name().as_slice() != b"[]" || call.is_safe_navigation() {
+                continue;
+            }
+            // The old walk's stack: every node ruby-prism's visitor entered
+            // (branch or leaf), plus the call, arguments, statements, `else`
+            // and constant-path nodes it reaches through typed fields
+            // (unless the top is the same node), outermost first, with the
+            // call last.
+            let mut chain: Vec<_> = nodes.ancestors(id).collect();
+            chain.reverse();
+            chain.push(id);
+            w.stack.clear();
+            for a in chain {
+                let node = nodes.node(a);
+                if nodes.entered(a) {
+                    w.stack.push(node);
+                } else if matches!(
+                    nodes.kind(a),
+                    Kind::CallNode
+                        | Kind::ArgumentsNode
+                        | Kind::StatementsNode
+                        | Kind::ElseNode
+                        | Kind::ConstantPathNode
+                ) && !w.stack.last().is_some_and(|t| {
+                    same(t, node) && std::mem::discriminant(*t) == std::mem::discriminant(node)
+                }) {
+                    w.stack.push(node);
+                }
+            }
+            w.check(&call);
+        }
         w.offenses
     }
 }
@@ -112,7 +146,7 @@ struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     eq: ParserEq<'a>,
     /// The Prism ancestors of the node being visited, itself included.
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     offenses: Vec<Offense>,
 }
 
@@ -847,75 +881,5 @@ fn or_lhs(parent: &Parent, node: &[u8]) -> bool {
     match parent {
         Parent::Or(lhs, grand_or) => lhs[..] == node[..] || *grand_or,
         _ => false,
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_leaf_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let pushed = self.enter(node.as_node());
-        self.check(node);
-        ruby_prism::visit_call_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_arguments_node(&mut self, node: &ruby_prism::ArgumentsNode<'pr>) {
-        let pushed = self.enter(node.as_node());
-        ruby_prism::visit_arguments_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let pushed = self.enter(node.as_node());
-        ruby_prism::visit_statements_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        let pushed = self.enter(node.as_node());
-        ruby_prism::visit_else_node(self, node);
-        self.leave(pushed);
-    }
-
-    fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
-        let pushed = self.enter(node.as_node());
-        ruby_prism::visit_constant_path_node(self, node);
-        self.leave(pushed);
-    }
-}
-
-impl<'pr> Walker<'_, '_, 'pr> {
-    /// Pushes a node the generated visitor reached through a typed field
-    /// (without `visit_branch_node_enter`), so the stack holds every
-    /// ancestor.
-    fn enter(&mut self, node: Node<'pr>) -> bool {
-        if self.stack.last().is_some_and(|t| {
-            same(t, &node) && std::mem::discriminant(t) == std::mem::discriminant(&node)
-        }) {
-            return false;
-        }
-        self.stack.push(node);
-        true
-    }
-
-    fn leave(&mut self, pushed: bool) {
-        if pushed {
-            self.stack.pop();
-        }
     }
 }

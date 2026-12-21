@@ -35,10 +35,11 @@
 //! * `source` comparisons use the Prism node's location, which equals
 //!   Parser's expression for every node that can equal a parameter's source.
 
+use super::nodes::Kind;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, DefNode, Node, Visit};
+use ruby_prism::{CallNode, DefNode, Node};
 
 pub const COP_NAME: &str = "Lint/ToEnumArguments";
 
@@ -75,7 +76,27 @@ impl super::ConfiguredCop for Cfg {
             defs: vec![],
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        // The old walk's def stack: only its innermost entry was read, and
+        // `on_send` returns early unless the call is `to_enum`/`enum_for`.
+        let nodes = file.nodes();
+        let mut cached: Option<u32> = None;
+        for (id, call) in nodes.calls() {
+            if !matches!(call.name().as_slice(), b"to_enum" | b"enum_for") {
+                continue;
+            }
+            let def = nodes
+                .ancestors(id)
+                .find(|&a| nodes.kind(a) == Kind::DefNode);
+            if def != cached {
+                cached = def;
+                w.defs.clear();
+                if let Some(d) = def {
+                    let d = nodes.node(d).as_def_node().unwrap();
+                    w.defs.push((d.name().as_slice().to_vec(), def_params(&d)));
+                }
+            }
+            w.on_send(&call);
+        }
         w.offenses
     }
 }
@@ -322,18 +343,4 @@ fn extra_keyword_arguments(args: &[Node<'_>], params: &[Param<'_>]) -> bool {
         .flatten()
         .filter_map(|e| e.as_assoc_node().and_then(|p| sym_value(&p.key())))
         .any(|k| !keywords.contains(&k.as_slice()))
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, 'pr> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.defs
-            .push((node.name().as_slice().to_vec(), def_params(node)));
-        ruby_prism::visit_def_node(self, node);
-        self.defs.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }

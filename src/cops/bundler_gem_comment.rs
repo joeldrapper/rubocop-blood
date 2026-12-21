@@ -440,6 +440,11 @@ fn gem_options<'pr>(args: &[Node<'pr>], path: StrCtx<'_>) -> Vec<Vec<u8>> {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        // Only a gem declaration is reported (or raises): without one, skip
+        // the comment association walk.
+        if !file.nodes().calls().any(|(_, c)| is_gem_declaration(&c)) {
+            return vec![];
+        }
         let src: &[u8] = &file.source.raw;
         let mut line_starts = vec![0];
         line_starts.extend(

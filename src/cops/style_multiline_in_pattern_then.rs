@@ -24,6 +24,7 @@
 //! tabs before it (`range_with_surrounding_space(side: :left, newlines:
 //! false)`). `minimum_target_ruby_version 2.7` is applied by the runner.
 
+use super::nodes::Kind;
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{Node, Visit};
 
@@ -66,7 +67,9 @@ impl super::ConfiguredCop for Configured {
             source: file.source,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().of(Kind::InNode) {
+            v.check(&node.as_in_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -163,11 +166,4 @@ fn ends_with_endless_range(node: &Node<'_>) -> bool {
     };
     f.visit(node);
     f.found
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_in_node(self, node);
-    }
 }

@@ -22,10 +22,11 @@
 
 use super::mixins::allowed_methods::AllowedMethods;
 use super::mixins::first_element_line_break::{FirstElementLineBreak, spans};
+use super::nodes::Kind;
 use crate::offense::Offense;
 use ruby_prism::{
     ArgumentsNode, CallNode, IndexAndWriteNode, IndexOperatorWriteNode, IndexOrWriteNode,
-    IndexTargetNode, MatchWriteNode, Node, SuperNode, Visit,
+    IndexTargetNode, Node, SuperNode,
 };
 
 pub const COP_NAME: &str = "Layout/FirstMethodArgumentLineBreak";
@@ -79,7 +80,38 @@ impl super::ConfiguredCop for Settings {
             mixin: FirstElementLineBreak::new(COP_NAME, MSG, file.source),
             cfg: self,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            let node = nodes.node(id);
+            // `match_with_lvasgn` is not a `send`: only its children are
+            // visited.
+            if let Some(n) = node.as_call_node() {
+                if nodes
+                    .parent(id)
+                    .is_some_and(|p| nodes.kind(p) == Kind::MatchWriteNode)
+                {
+                    continue;
+                }
+                v.visit_call_node(&n);
+            } else if let Some(n) = node.as_super_node() {
+                v.visit_super_node(&n);
+            } else if let Some(n) = node.as_index_operator_write_node() {
+                v.visit_index_operator_write_node(&n);
+            } else if let Some(n) = node.as_index_or_write_node() {
+                v.visit_index_or_write_node(&n);
+            } else if let Some(n) = node.as_index_and_write_node() {
+                v.visit_index_and_write_node(&n);
+            } else if let Some(n) = node.as_index_target_node() {
+                v.visit_index_target_node(&n);
+            }
+        }
         v.mixin.into_offenses()
     }
 }
@@ -126,7 +158,7 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl<'pr> Checker<'_> {
     /// `on_send` / `on_csend`.
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         let block_pass = node
@@ -138,18 +170,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             block_pass,
         );
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    /// `match_with_lvasgn` is not a `send`: only its children are visited.
-    fn visit_match_write_node(&mut self, node: &MatchWriteNode<'pr>) {
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
-        }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
     }
 
     /// `on_super`.
@@ -163,7 +183,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             block_pass,
         );
-        ruby_prism::visit_super_node(self, node);
     }
 
     /// `on_send` for the `(send recv :[] ...)` of `recv[...] op= value`.
@@ -174,7 +193,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.as_node()),
         );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 
     /// `on_send` for the `(send recv :[] ...)` of `recv[...] ||= value`.
@@ -185,7 +203,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.as_node()),
         );
-        ruby_prism::visit_index_or_write_node(self, node);
     }
 
     /// `on_send` for the `(send recv :[] ...)` of `recv[...] &&= value`.
@@ -196,7 +213,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.as_node()),
         );
-        ruby_prism::visit_index_and_write_node(self, node);
     }
 
     /// `on_send` for the `(send recv :[]= ...)` of an index target.
@@ -207,6 +223,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             node.arguments(),
             node.block().map(|b| b.as_node()),
         );
-        ruby_prism::visit_index_target_node(self, node);
     }
 }

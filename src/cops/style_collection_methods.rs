@@ -34,7 +34,7 @@
 use super::util::offense;
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/CollectionMethods";
@@ -149,7 +149,9 @@ impl super::ConfiguredCop for Configured {
             file,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_call(&node);
+        }
         v.offenses
     }
 }
@@ -204,12 +206,5 @@ impl Checker<'_, '_, '_> {
             return false;
         };
         last.as_symbol_node().is_some() && self.cop.accepting_symbol.iter().any(|m| m == name)
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

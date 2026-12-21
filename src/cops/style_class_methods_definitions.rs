@@ -52,7 +52,7 @@
 use crate::directives::Comment;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, SingletonClassNode, Visit};
+use ruby_prism::{DefNode, Node, SingletonClassNode};
 
 pub const COP_NAME: &str = "Style/ClassMethodsDefinitions";
 
@@ -126,7 +126,24 @@ impl super::ConfiguredCop for Configured {
             ignored_depth: 0,
             out: vec![],
         };
-        ck.visit(&file.parse.node());
+        use super::nodes::Kind;
+        let nodes = file.nodes();
+        // Subtree ends of the enclosing `ignore_node`d `sclass`es.
+        let mut ignored: Vec<u32> = vec![];
+        for id in nodes.ids_of_any(&[Kind::SingletonClassNode, Kind::DefNode]) {
+            while ignored.last().is_some_and(|&end| id >= end) {
+                ignored.pop();
+            }
+            ck.ignored_depth = ignored.len();
+            let node = nodes.node(id);
+            if let Some(sclass) = node.as_singleton_class_node() {
+                if ck.on_sclass(&sclass) {
+                    ignored.push(nodes.subtree(id).end);
+                }
+            } else if let Some(def) = node.as_def_node() {
+                ck.on_defs(&def);
+            }
+        }
         ck.out
     }
 }
@@ -150,24 +167,6 @@ struct SDef<'pr> {
     def: DefNode<'pr>,
     /// End of the previous `begin` child, or of the `sclass` identifier.
     prev_end: usize,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_singleton_class_node(&mut self, node: &SingletonClassNode<'pr>) {
-        let ignored = self.on_sclass(node);
-        if ignored {
-            self.ignored_depth += 1;
-        }
-        ruby_prism::visit_singleton_class_node(self, node);
-        if ignored {
-            self.ignored_depth -= 1;
-        }
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.on_defs(node);
-        ruby_prism::visit_def_node(self, node);
-    }
 }
 
 impl<'pr> Checker<'_, '_> {

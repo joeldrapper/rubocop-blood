@@ -15,8 +15,9 @@
 //! `forward_arg`, `blockarg`, `mlhs`).
 
 use super::mixins::multiline_element_line_breaks::ElementLineBreaks;
+use super::nodes::Kind;
 use crate::offense::Offense;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Layout/MultilineMethodParameterLineBreaks";
 
@@ -65,7 +66,10 @@ impl super::ConfiguredCop for Settings {
             mixin: ElementLineBreaks::new(COP_NAME, MSG, file.source),
             ignore_last: self.ignore_last,
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (_, node) in nodes.of(Kind::DefNode) {
+            v.check(&node.as_def_node().unwrap());
+        }
         v.mixin.into_offenses()
     }
 }
@@ -75,9 +79,9 @@ struct Checker<'a> {
     ignore_last: bool,
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
+impl Checker<'_> {
     /// `on_def` / `on_defs`.
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
+    fn check<'pr>(&mut self, node: &ruby_prism::DefNode<'pr>) {
         // `return if node.arguments.empty?`: the mixin returns early on an
         // empty list too.
         if let Some(params) = node.parameters() {
@@ -93,6 +97,5 @@ impl<'pr> Visit<'pr> for Checker<'_> {
             children.sort_by_key(|c| c.location().start());
             self.mixin.check_line_breaks(&children, self.ignore_last);
         }
-        ruby_prism::visit_def_node(self, node);
     }
 }

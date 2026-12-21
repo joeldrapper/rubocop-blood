@@ -20,10 +20,11 @@
 //! carry a literal block (its `send` still gets `on_send`, and the range
 //! stops before the block), and a `&blk` on it is one of the rest arguments.
 
+use super::nodes::NodeIndex;
 use super::util::{is_global_const, send_range};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/YAMLFileRead";
 
@@ -63,17 +64,19 @@ impl super::NativeCop for YamlFileReadCop {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), self.skip_safe_load)
+        check(file.source, file.nodes(), self.skip_safe_load)
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>, skip_safe_load: bool) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, skip_safe_load: bool) -> Vec<Offense> {
     let mut v = Checker {
         source,
         skip_safe_load,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_send(&node);
+    }
     v.offenses
 }
 
@@ -126,8 +129,8 @@ fn text(source: &SourceFile, loc: &Location<'_>, out: &mut Vec<u8>) {
     source.buffer_bytes(loc.start() as usize, loc.end() as usize, out);
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker<'_> {
+    fn on_send(&mut self, node: &CallNode<'_>) {
         let name = node.name().as_slice();
         if matches!(name, b"load" | b"safe_load" | b"parse")
             && !(name == b"safe_load" && self.skip_safe_load)
@@ -161,7 +164,6 @@ impl<'pr> Visit<'pr> for Checker<'_> {
                 }]),
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -174,7 +176,7 @@ mod tests {
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&source, &result.node(), skip)
+        check(&source, &NodeIndex::build(&result.node()), skip)
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect()

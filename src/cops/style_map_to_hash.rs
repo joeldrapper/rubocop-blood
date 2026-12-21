@@ -19,13 +19,11 @@
 //! a plain block (`block_type?`, not numblock/itblock) whose only argument
 //! is `(mlhs (arg _)+)`, unwraps the parentheses of that argument.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::{Config, CopConfig};
 use crate::cops::util::offense;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, Location, Node,
-    Visit,
-};
+use ruby_prism::{BlockNode, CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/MapToHash";
 
@@ -60,17 +58,60 @@ impl super::NativeCop for MapToHash {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), &file.source.raw)
+        check(file.nodes(), &file.source.raw)
     }
 }
 
 /// Runs the cop over one parsed file (`src` is the raw source Prism parsed).
-pub fn check(root: &Node<'_>, src: &[u8]) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, src: &[u8]) -> Vec<Offense> {
     let mut v = Checker {
         src,
         offenses: Vec::new(),
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+    ]) {
+        let node = nodes.node(id);
+        if let Some(node) = node.as_call_node() {
+            if node.name().as_slice() == b"to_h"
+                && node.arguments().is_none()
+                && node.block().is_none()
+            {
+                v.on_to_h(ToH {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                });
+            }
+        } else if let Some(node) = node.as_call_operator_write_node() {
+            if node.read_name().as_slice() == b"to_h" {
+                v.on_to_h(ToH {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                });
+            }
+        } else if let Some(node) = node.as_call_or_write_node() {
+            if node.read_name().as_slice() == b"to_h" {
+                v.on_to_h(ToH {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                });
+            }
+        } else if let Some(node) = node.as_call_and_write_node() {
+            if node.read_name().as_slice() == b"to_h" {
+                v.on_to_h(ToH {
+                    receiver: node.receiver(),
+                    dot: node.call_operator_loc(),
+                    selector: node.message_loc(),
+                });
+            }
+        }
+    }
     v.offenses
 }
 
@@ -223,53 +264,6 @@ fn destructuring_argument<'pr>(block: &BlockNode<'pr>) -> Option<Location<'pr>> 
     (n > 0).then(|| mlhs.location())
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"to_h" && node.arguments().is_none() && node.block().is_none()
-        {
-            self.on_to_h(ToH {
-                receiver: node.receiver(),
-                dot: node.call_operator_loc(),
-                selector: node.message_loc(),
-            });
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"to_h" {
-            self.on_to_h(ToH {
-                receiver: node.receiver(),
-                dot: node.call_operator_loc(),
-                selector: node.message_loc(),
-            });
-        }
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"to_h" {
-            self.on_to_h(ToH {
-                receiver: node.receiver(),
-                dot: node.call_operator_loc(),
-                selector: node.message_loc(),
-            });
-        }
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        if node.read_name().as_slice() == b"to_h" {
-            self.on_to_h(ToH {
-                receiver: node.receiver(),
-                dot: node.call_operator_loc(),
-                selector: node.message_loc(),
-            });
-        }
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,7 +271,7 @@ mod tests {
     fn run(src: &str) -> Vec<(usize, usize, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        check(&result.node(), src.as_bytes())
+        check(&NodeIndex::build(&result.node()), src.as_bytes())
             .into_iter()
             .map(|o| {
                 let mut out = src.as_bytes().to_vec();

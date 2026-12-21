@@ -22,8 +22,9 @@
 //! `add_offense(nil)` (and a non-integer breaks `format('%d')`), so those
 //! configurations go to the bridge.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/SafeNavigationChainLength";
@@ -64,19 +65,27 @@ struct Configured {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), self.max)
+        check(file.nodes(), self.max)
     }
 }
 
 /// The offenses for a parsed file with the given `Max` (at least 1).
-pub fn check(root: &Node<'_>, max: i64) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, max: i64) -> Vec<Offense> {
     let mut checker = Checker {
         max,
         children: HashSet::new(),
         seen: HashSet::new(),
         offenses: vec![],
     };
-    checker.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOperatorWriteNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::CallTargetNode,
+    ]) {
+        checker.on_node(nodes.node(id));
+    }
     checker.offenses
 }
 
@@ -178,54 +187,43 @@ impl Checker {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.is_safe_navigation() {
-            let own = key(&node.as_node());
-            let range = super::util::send_range(node);
-            self.top(own, range, call_children(node));
+impl Checker {
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_call_node() {
+            if node.is_safe_navigation() {
+                let own = key(&node.as_node());
+                let range = super::util::send_range(&node);
+                self.top(own, range, call_children(&node));
+            }
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            self.target(
+                node.as_node(),
+                node.receiver(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.is_safe_navigation(),
+            );
+        } else if let Some(node) = n.as_call_or_write_node() {
+            self.target(
+                node.as_node(),
+                node.receiver(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.is_safe_navigation(),
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            self.target(
+                node.as_node(),
+                node.receiver(),
+                node.message_loc().map(|m| m.end() as usize),
+                node.is_safe_navigation(),
+            );
+        } else if let Some(node) = n.as_call_target_node() {
+            self.target(
+                node.as_node(),
+                Some(node.receiver()),
+                Some(node.message_loc().end() as usize),
+                node.is_safe_navigation(),
+            );
         }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.target(
-            node.as_node(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.target(
-            node.as_node(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.target(
-            node.as_node(),
-            node.receiver(),
-            node.message_loc().map(|m| m.end() as usize),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        self.target(
-            node.as_node(),
-            Some(node.receiver()),
-            Some(node.message_loc().end() as usize),
-            node.is_safe_navigation(),
-        );
-        ruby_prism::visit_call_target_node(self, node);
     }
 }
 
@@ -233,7 +231,8 @@ impl<'pr> Visit<'pr> for Checker {
 mod tests {
     fn offenses(src: &str, max: i64) -> Vec<(usize, usize)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        let mut v: Vec<_> = super::check(&parse.node(), max)
+        let nodes = super::NodeIndex::build(&parse.node());
+        let mut v: Vec<_> = super::check(&nodes, max)
             .iter()
             .map(|o| (o.begin, o.end))
             .collect();

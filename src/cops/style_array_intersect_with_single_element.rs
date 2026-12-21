@@ -35,7 +35,7 @@ use super::style_string_hash_keys::symbol;
 use super::style_string_literals::ValueEncoding;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{ArrayNode, CallNode, Node, Visit};
+use ruby_prism::{ArrayNode, CallNode, Node};
 
 pub const COP_NAME: &str = "Style/ArrayIntersectWithSingleElement";
 
@@ -91,7 +91,9 @@ impl super::ConfiguredCop for Configured {
             whitequark: self.whitequark,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -102,13 +104,6 @@ struct Checker<'a, 'f> {
     enc: ValueEncoding<'a>,
     whitequark: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// A `str`/`sym` value as upstream's Ruby string holds it.

@@ -26,6 +26,7 @@
 //! call with a literal block is a `block` (not a command call), a `&blk`
 //! is an argument.
 
+use super::nodes::Kind;
 use super::util::{line0, operator_method};
 use crate::offense::{Edit, Offense, Severity};
 use ruby_prism::{EmbeddedStatementsNode, IfNode, Node, StatementsNode, UnlessNode, Visit};
@@ -85,7 +86,9 @@ impl super::ConfiguredCop for Configured {
             seen: HashSet::new(),
             offenses: Vec::new(),
         };
-        c.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(Kind::EmbeddedStatementsNode) {
+            c.on_interpolation(&n.as_embedded_statements_node().unwrap());
+        }
         c.offenses
     }
 }
@@ -291,13 +294,6 @@ struct Checker<'a, 'f> {
     style: Style,
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
-        self.on_interpolation(node);
-        ruby_prism::visit_embedded_statements_node(self, node);
-    }
 }
 
 impl Checker<'_, '_> {

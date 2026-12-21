@@ -49,6 +49,7 @@
 //!   from the end of the element before it (whatever it is) to the end of
 //!   the duplicate.
 
+use super::nodes::Kind;
 use super::util::{ParserEq, offense, parser_args, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
@@ -119,13 +120,72 @@ impl super::ConfiguredCop for Cfg {
             reported: HashSet::new(),
             offenses: vec![],
         };
-        if whitequark {
+        let nodes = file.nodes();
+        // The static-environment scopes only matter under parser_whitequark
+        // when a non-ASCII-initial constant is assigned (`declare`): without
+        // one `declared` is always false, and the walk is just the
+        // callbacks in order.
+        if whitequark
+            && nodes
+                .ids_of_any(&[
+                    Kind::ConstantWriteNode,
+                    Kind::ConstantOrWriteNode,
+                    Kind::ConstantAndWriteNode,
+                    Kind::ConstantOperatorWriteNode,
+                    Kind::ConstantTargetNode,
+                ])
+                .into_iter()
+                .any(|id| non_ascii(&constant_name(nodes.node(id))))
+        {
             w.visit(&file.parse.node());
             w.collecting = false;
             w.stack = vec![0];
             w.next_scope = 1;
+            w.visit(&file.parse.node());
+            return w.offenses;
         }
-        w.visit(&file.parse.node());
+        w.collecting = false;
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.on_call(&n);
+            } else if let Some(n) = node.as_index_operator_write_node() {
+                w.on_index_write(
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.arguments(),
+                    n.block().map(|b| b.as_node()),
+                );
+            } else if let Some(n) = node.as_index_or_write_node() {
+                w.on_index_write(
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.arguments(),
+                    n.block().map(|b| b.as_node()),
+                );
+            } else if let Some(n) = node.as_index_and_write_node() {
+                w.on_index_write(
+                    n.receiver(),
+                    n.is_safe_navigation(),
+                    n.arguments(),
+                    n.block().map(|b| b.as_node()),
+                );
+            } else if let Some(n) = node.as_call_operator_write_node() {
+                w.on_call_write(n.receiver(), n.read_name().as_slice());
+            } else if let Some(n) = node.as_call_or_write_node() {
+                w.on_call_write(n.receiver(), n.read_name().as_slice());
+            } else if let Some(n) = node.as_call_and_write_node() {
+                w.on_call_write(n.receiver(), n.read_name().as_slice());
+            }
+        }
         w.offenses
     }
 }
@@ -304,6 +364,23 @@ impl Walker<'_> {
             || node.as_nil_node().is_some()
             || node.as_source_file_node().is_some()
             || node.as_source_line_node().is_some()
+    }
+}
+
+/// The name of a constant assignment `declare` records.
+fn constant_name(node: &Node<'_>) -> Vec<u8> {
+    if let Some(n) = node.as_constant_write_node() {
+        n.name().as_slice().to_vec()
+    } else if let Some(n) = node.as_constant_or_write_node() {
+        n.name().as_slice().to_vec()
+    } else if let Some(n) = node.as_constant_and_write_node() {
+        n.name().as_slice().to_vec()
+    } else if let Some(n) = node.as_constant_operator_write_node() {
+        n.name().as_slice().to_vec()
+    } else if let Some(n) = node.as_constant_target_node() {
+        n.name().as_slice().to_vec()
+    } else {
+        vec![]
     }
 }
 

@@ -34,14 +34,12 @@
 //!
 //! The project index (`AllCops: UseProjectIndex`) goes to the bridge.
 
+use super::nodes::{Id, Kind as NodeKind, NodeIndex};
 use super::util::{offense, parser_sexp};
 use crate::config::Value;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    CallNode, ClassNode, ConstantPathTargetNode, ConstantPathWriteNode, ConstantTargetNode,
-    ConstantWriteNode, ModuleNode, Node, Visit,
-};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/ConstantReassignment";
@@ -79,21 +77,98 @@ struct Configured;
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+/// The callbacks in walk order. The old walk's `simple`/`uncond` came from
+/// the enter hooks of the nodes ruby-prism's visitor enters (a node's own
+/// transition never matters to its own check), and its namespaces from every
+/// enclosing `class`/`module` (`visit_class_node`/`visit_module_node` wrapped
+/// the whole node, identifier and superclass included).
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut w = Walker {
         source,
         simple: true,
         uncond: true,
-        stack: Vec::with_capacity(64),
         namespaces: vec![],
         definitions: HashSet::new(),
         offenses: vec![],
     };
-    w.visit(root);
+    for id in nodes.ids_of_any(&[
+        NodeKind::ClassNode,
+        NodeKind::ModuleNode,
+        NodeKind::ConstantWriteNode,
+        NodeKind::ConstantPathWriteNode,
+        NodeKind::ConstantTargetNode,
+        NodeKind::ConstantPathTargetNode,
+        NodeKind::CallNode,
+    ]) {
+        let node = nodes.node(id);
+        match nodes.kind(id) {
+            NodeKind::CallNode => {
+                let call = node.as_call_node().expect("a CallNode");
+                if call.name().as_slice() == b"remove_const" {
+                    w.set_namespaces(nodes, id);
+                    w.on_remove_const(&call);
+                }
+            }
+            NodeKind::ClassNode | NodeKind::ModuleNode => {
+                w.uncond = nodes.ancestors(id).filter(|&a| nodes.entered(a)).all(|a| {
+                    matches!(
+                        kind(nodes.node(a)),
+                        Kind::Transparent | Kind::Begin | Kind::Scope
+                    )
+                });
+                w.set_namespaces(nodes, id);
+                let identifier = match node.as_class_node() {
+                    Some(c) => c.constant_path(),
+                    None => node.as_module_node().expect("a ModuleNode").constant_path(),
+                };
+                w.scope(&identifier);
+            }
+            _ => {
+                w.simple = nodes
+                    .ancestors(id)
+                    .filter(|&a| nodes.entered(a))
+                    .find_map(|a| match kind(nodes.node(a)) {
+                        Kind::Scope => Some(true),
+                        Kind::Other => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                if !w.simple {
+                    continue;
+                }
+                w.set_namespaces(nodes, id);
+                let loc = node.location();
+                let (begin, end) = (loc.start() as usize, loc.end() as usize);
+                if let Some(n) = node.as_constant_write_node() {
+                    w.on_casgn(None, n.name().as_slice(), begin, end);
+                } else if let Some(n) = node.as_constant_path_write_node() {
+                    let target = n.target();
+                    w.on_casgn(
+                        Some(target.parent()),
+                        target.name().map(|n| n.as_slice()).unwrap_or_default(),
+                        begin,
+                        end,
+                    );
+                } else if let Some(n) = node.as_constant_target_node() {
+                    w.on_casgn(None, n.name().as_slice(), begin, end);
+                } else {
+                    let n = node
+                        .as_constant_path_target_node()
+                        .expect("a ConstantPathTargetNode");
+                    w.on_casgn(
+                        Some(n.parent()),
+                        n.name().map(|n| n.as_slice()).unwrap_or_default(),
+                        begin,
+                        end,
+                    );
+                }
+            }
+        }
+    }
     w.offenses
 }
 
@@ -113,7 +188,6 @@ struct Walker<'a> {
     simple: bool,
     /// Every ancestor is a `begin`, `class` or `module`.
     uncond: bool,
-    stack: Vec<(bool, bool)>,
     /// `ancestor_namespaces` of the current node.
     namespaces: Vec<String>,
     definitions: HashSet<String>,
@@ -305,9 +379,26 @@ impl Walker<'_> {
         self.definitions.insert(key);
     }
 
-    /// `on_class`/`on_module`, then the body with the namespace pushed.
-    fn scope(&mut self, identifier: &Node<'_>, walk: impl FnOnce(&mut Self)) {
-        let saved = self.namespaces.clone();
+    /// `ancestor_namespaces` of node `id`: those of its enclosing
+    /// `class`/`module` nodes, outermost first.
+    fn set_namespaces(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        self.namespaces.clear();
+        let scopes: Vec<Id> = nodes
+            .ancestors(id)
+            .filter(|&a| matches!(nodes.kind(a), NodeKind::ClassNode | NodeKind::ModuleNode))
+            .collect();
+        for &a in scopes.iter().rev() {
+            let node = nodes.node(a);
+            let identifier = match node.as_class_node() {
+                Some(c) => c.constant_path(),
+                None => node.as_module_node().expect("a ModuleNode").constant_path(),
+            };
+            append_namespaces(&mut self.namespaces, &identifier, self.source);
+        }
+    }
+
+    /// `on_class`/`on_module`.
+    fn scope(&mut self, identifier: &Node<'_>) {
         if append_namespaces(&mut self.namespaces, identifier, self.source)
             && self.uncond
             && let Some((constant, outer)) = self.namespaces.split_last()
@@ -315,8 +406,6 @@ impl Walker<'_> {
             let key = qualified(outer, constant);
             self.definitions.insert(key);
         }
-        walk(self);
-        self.namespaces = saved;
     }
 
     /// `on_send` for `remove_const`.
@@ -355,92 +444,6 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push((self.simple, self.uncond));
-        match kind(&node) {
-            Kind::Transparent | Kind::Begin => {}
-            Kind::Scope => self.simple = true,
-            Kind::SimpleOnly => self.uncond = false,
-            Kind::Other => {
-                self.simple = false;
-                self.uncond = false;
-            }
-        }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        let (simple, uncond) = self.stack.pop().expect("balanced visit");
-        self.simple = simple;
-        self.uncond = uncond;
-    }
-
-    fn visit_class_node(&mut self, node: &ClassNode<'pr>) {
-        self.scope(&node.constant_path(), |w| {
-            ruby_prism::visit_class_node(w, node)
-        });
-    }
-
-    fn visit_module_node(&mut self, node: &ModuleNode<'pr>) {
-        self.scope(&node.constant_path(), |w| {
-            ruby_prism::visit_module_node(w, node)
-        });
-    }
-
-    fn visit_constant_write_node(&mut self, node: &ConstantWriteNode<'pr>) {
-        let loc = node.location();
-        self.on_casgn(
-            None,
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
-        ruby_prism::visit_constant_write_node(self, node);
-    }
-
-    fn visit_constant_path_write_node(&mut self, node: &ConstantPathWriteNode<'pr>) {
-        let loc = node.location();
-        let target = node.target();
-        self.on_casgn(
-            Some(target.parent()),
-            target.name().map(|n| n.as_slice()).unwrap_or_default(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
-        // The target is the `casgn` itself (no `const` node in Parser).
-        if let Some(parent) = target.parent() {
-            self.visit(&parent);
-        }
-        self.visit(&node.value());
-    }
-
-    fn visit_constant_target_node(&mut self, node: &ConstantTargetNode<'pr>) {
-        let loc = node.location();
-        self.on_casgn(
-            None,
-            node.name().as_slice(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
-    }
-
-    fn visit_constant_path_target_node(&mut self, node: &ConstantPathTargetNode<'pr>) {
-        let loc = node.location();
-        self.on_casgn(
-            Some(node.parent()),
-            node.name().map(|n| n.as_slice()).unwrap_or_default(),
-            loc.start() as usize,
-            loc.end() as usize,
-        );
-        ruby_prism::visit_constant_path_target_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_remove_const(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,7 +452,7 @@ mod tests {
         let source = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut v: Vec<_> = check(&source, &result.node())
+        let mut v: Vec<_> = check(&source, &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (src[o.begin..o.end].to_string(), o.message))
             .collect();

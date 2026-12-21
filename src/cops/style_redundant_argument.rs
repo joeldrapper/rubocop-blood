@@ -23,10 +23,11 @@
 //! `Methods` values other than strings, symbols, numbers, booleans and nil
 //! (and a `Methods` that is not a hash) are left to the bridge.
 
+use super::nodes::Kind;
 use super::style_string_literals::{ValueEncoding, line_chunks};
 use crate::config::value::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashMap;
 
 pub const COP_NAME: &str = "Style/RedundantArgument";
@@ -91,7 +92,25 @@ impl super::ConfiguredCop for Configured {
             offenses: vec![],
             seen: std::collections::HashSet::new(),
         };
-        checker.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOperatorWriteNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexTargetNode,
+        ]) {
+            // `match_with_lvasgn`: its `=~` is no `send` (the old walk
+            // visited only that call's receiver and arguments).
+            if nodes.kind(id) == Kind::CallNode
+                && nodes
+                    .parent(id)
+                    .is_some_and(|p| nodes.kind(p) == Kind::MatchWriteNode)
+            {
+                continue;
+            }
+            checker.on_node(nodes.node(id));
+        }
         checker.offenses
     }
 }
@@ -361,82 +380,60 @@ impl<'pr> Checker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        // `/re/ =~ x` with a static regexp literal is a `match_with_lvasgn`.
-        if node.name().as_slice() == b"=~"
-            && node.call_operator_loc().is_none()
-            && node
-                .receiver()
-                .is_some_and(|r| r.as_regular_expression_node().is_some())
-        {
-            ruby_prism::visit_call_node(self, node);
-            return;
-        }
-        let parens = match (node.opening_loc(), node.closing_loc()) {
-            (Some(o), Some(c)) if o.as_slice() == b"(" => {
-                Some((o.start() as usize, c.end() as usize))
+impl<'pr> Checker<'_, '_> {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'pr>) {
+        if let Some(node) = n.as_call_node() {
+            // `/re/ =~ x` with a static regexp literal is a `match_with_lvasgn`.
+            if node.name().as_slice() == b"=~"
+                && node.call_operator_loc().is_none()
+                && node
+                    .receiver()
+                    .is_some_and(|r| r.as_regular_expression_node().is_some())
+            {
+                return;
             }
-            _ => None,
-        };
-        self.on_send(Send {
-            name: node.name().as_slice(),
-            has_receiver: node.receiver().is_some(),
-            args: super::util::parser_args(node.arguments(), node.block()),
-            parens,
-        });
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_match_write_node(&mut self, node: &ruby_prism::MatchWriteNode<'pr>) {
-        // `match_with_lvasgn`: its `=~` is no `send`.
-        let call = node.call();
-        if let Some(r) = call.receiver() {
-            self.visit(&r);
+            let parens = match (node.opening_loc(), node.closing_loc()) {
+                (Some(o), Some(c)) if o.as_slice() == b"(" => {
+                    Some((o.start() as usize, c.end() as usize))
+                }
+                _ => None,
+            };
+            self.on_send(Send {
+                name: node.name().as_slice(),
+                has_receiver: node.receiver().is_some(),
+                args: super::util::parser_args(node.arguments(), node.block()),
+                parens,
+            });
+        } else if let Some(node) = n.as_index_operator_write_node() {
+            self.on_send(Send {
+                name: b"[]",
+                has_receiver: node.receiver().is_some(),
+                args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
+                parens: None,
+            });
+        } else if let Some(node) = n.as_index_or_write_node() {
+            self.on_send(Send {
+                name: b"[]",
+                has_receiver: node.receiver().is_some(),
+                args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
+                parens: None,
+            });
+        } else if let Some(node) = n.as_index_and_write_node() {
+            self.on_send(Send {
+                name: b"[]",
+                has_receiver: node.receiver().is_some(),
+                args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
+                parens: None,
+            });
+        } else if let Some(node) = n.as_index_target_node() {
+            self.on_send(Send {
+                name: b"[]=",
+                has_receiver: true,
+                args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
+                parens: None,
+            });
         }
-        if let Some(a) = call.arguments() {
-            self.visit_arguments_node(&a);
-        }
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.on_send(Send {
-            name: b"[]",
-            has_receiver: node.receiver().is_some(),
-            args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
-            parens: None,
-        });
-        ruby_prism::visit_index_operator_write_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.on_send(Send {
-            name: b"[]",
-            has_receiver: node.receiver().is_some(),
-            args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
-            parens: None,
-        });
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.on_send(Send {
-            name: b"[]",
-            has_receiver: node.receiver().is_some(),
-            args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
-            parens: None,
-        });
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_target_node(&mut self, node: &ruby_prism::IndexTargetNode<'pr>) {
-        self.on_send(Send {
-            name: b"[]=",
-            has_receiver: true,
-            args: super::util::parser_args(node.arguments(), node.block().map(|b| b.as_node())),
-            parens: None,
-        });
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 

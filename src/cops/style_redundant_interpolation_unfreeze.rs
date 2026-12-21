@@ -22,11 +22,12 @@
 //!   `dup`.
 //! - A heredoc's `dstr` range is its opening, in both ASTs.
 
+use super::nodes::Kind;
 use super::util::{has_parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, Visit};
+use ruby_prism::{CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/RedundantInterpolationUnfreeze";
 
@@ -81,7 +82,15 @@ impl super::ConfiguredCop for Cfg {
             comments,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -242,39 +251,32 @@ impl Walker {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.check_write(
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.check_write(
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.check_write(
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.receiver(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
+impl Walker {
+    /// The old walk's `visit_*` overrides, before they recursed.
+    fn on_node(&mut self, n: &Node<'_>) {
+        if let Some(node) = n.as_call_node() {
+            self.check_call(&node);
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            self.check_write(
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_or_write_node() {
+            self.check_write(
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            self.check_write(
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.receiver(),
+                node.message_loc(),
+            );
+        }
     }
 }

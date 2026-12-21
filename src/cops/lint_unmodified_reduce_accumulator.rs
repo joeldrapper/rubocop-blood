@@ -110,7 +110,15 @@ impl super::ConfiguredCop for Cfg {
             numblock: self.numblock,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
+                let name = node.name();
+                let name = name.as_slice();
+                if name == b"reduce" || name == b"inject" {
+                    w.on_block(&node, &block, name);
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -119,19 +127,6 @@ struct Walker<'a, 'f> {
     file: &'a super::FileContext<'f>,
     numblock: bool,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = node.block().and_then(|b| b.as_block_node()) {
-            let name = node.name();
-            let name = name.as_slice();
-            if name == b"reduce" || name == b"inject" {
-                self.on_block(node, &block, name);
-            }
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// A return value: a node (with its Parser range) or the `nil` child of an

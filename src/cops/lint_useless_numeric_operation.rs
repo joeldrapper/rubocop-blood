@@ -37,10 +37,11 @@
 //! * Offenses can't nest (an offending call's receiver is never itself an
 //!   offending node), so plain `replace` edits are enough.
 
+use super::nodes::Kind;
 use super::util::{offense, send_range, signed_numeric};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/UselessNumericOperation";
 
@@ -84,7 +85,40 @@ impl super::ConfiguredCop for Cfg {
             whitequark: file.config.parser_engine() == "parser_whitequark",
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::LocalVariableOperatorWriteNode,
+            Kind::InstanceVariableOperatorWriteNode,
+            Kind::ClassVariableOperatorWriteNode,
+            Kind::GlobalVariableOperatorWriteNode,
+            Kind::ConstantOperatorWriteNode,
+            Kind::ConstantPathOperatorWriteNode,
+        ]) {
+            let node = nodes.node(id);
+            if let Some(n) = node.as_call_node() {
+                w.on_send(&n);
+            } else if let Some(n) = node.as_local_variable_operator_write_node() {
+                let op = n.binary_operator();
+                w.on_op_asgn(&n.location(), &n.name_loc(), op.as_slice(), &n.value());
+            } else if let Some(n) = node.as_instance_variable_operator_write_node() {
+                let op = n.binary_operator();
+                w.on_op_asgn(&n.location(), &n.name_loc(), op.as_slice(), &n.value());
+            } else if let Some(n) = node.as_class_variable_operator_write_node() {
+                let op = n.binary_operator();
+                w.on_op_asgn(&n.location(), &n.name_loc(), op.as_slice(), &n.value());
+            } else if let Some(n) = node.as_global_variable_operator_write_node() {
+                let op = n.binary_operator();
+                w.on_op_asgn(&n.location(), &n.name_loc(), op.as_slice(), &n.value());
+            } else if let Some(n) = node.as_constant_operator_write_node() {
+                let op = n.binary_operator();
+                w.on_op_asgn(&n.location(), &n.name_loc(), op.as_slice(), &n.value());
+            } else if let Some(n) = node.as_constant_path_operator_write_node() {
+                let op = n.binary_operator();
+                let target = n.target().location();
+                w.on_op_asgn(&n.location(), &target, op.as_slice(), &n.value());
+            }
+        }
         w.offenses
     }
 }
@@ -221,92 +255,5 @@ impl Walker<'_> {
         replacement.extend_from_slice(b" = ");
         replacement.extend_from_slice(&v);
         self.add(whole.start() as usize, whole.end() as usize, replacement);
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_local_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.on_op_asgn(
-            &node.location(),
-            &node.name_loc(),
-            op.as_slice(),
-            &node.value(),
-        );
-        ruby_prism::visit_local_variable_operator_write_node(self, node);
-    }
-
-    fn visit_instance_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.on_op_asgn(
-            &node.location(),
-            &node.name_loc(),
-            op.as_slice(),
-            &node.value(),
-        );
-        ruby_prism::visit_instance_variable_operator_write_node(self, node);
-    }
-
-    fn visit_class_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::ClassVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.on_op_asgn(
-            &node.location(),
-            &node.name_loc(),
-            op.as_slice(),
-            &node.value(),
-        );
-        ruby_prism::visit_class_variable_operator_write_node(self, node);
-    }
-
-    fn visit_global_variable_operator_write_node(
-        &mut self,
-        node: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.on_op_asgn(
-            &node.location(),
-            &node.name_loc(),
-            op.as_slice(),
-            &node.value(),
-        );
-        ruby_prism::visit_global_variable_operator_write_node(self, node);
-    }
-
-    fn visit_constant_operator_write_node(
-        &mut self,
-        node: &ruby_prism::ConstantOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        self.on_op_asgn(
-            &node.location(),
-            &node.name_loc(),
-            op.as_slice(),
-            &node.value(),
-        );
-        ruby_prism::visit_constant_operator_write_node(self, node);
-    }
-
-    fn visit_constant_path_operator_write_node(
-        &mut self,
-        node: &ruby_prism::ConstantPathOperatorWriteNode<'pr>,
-    ) {
-        let op = node.binary_operator();
-        let target = node.target().location();
-        self.on_op_asgn(&node.location(), &target, op.as_slice(), &node.value());
-        ruby_prism::visit_constant_path_operator_write_node(self, node);
     }
 }

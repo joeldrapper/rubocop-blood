@@ -25,7 +25,7 @@
 //!   so ignored links are skipped exactly as `ignored_node?` skips them.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/HashFetchChain";
@@ -67,7 +67,7 @@ impl super::ConfiguredCop for Configured {
             ignored: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        v.walk(file.nodes());
         v.offenses
     }
 }
@@ -75,13 +75,14 @@ impl super::ConfiguredCop for Configured {
 /// The offenses for a parsed file whose source is `src`.
 #[cfg(test)]
 pub fn check(src: &[u8], root: &Node<'_>) -> Vec<Offense> {
+    let nodes = super::nodes::NodeIndex::build(root);
     let mut v = Checker {
         src,
         source: None,
         ignored: HashSet::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    v.walk(&nodes);
     v.offenses
 }
 
@@ -218,12 +219,13 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"fetch" {
-            self.on_send(node);
+impl Checker<'_> {
+    fn walk(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.calls() {
+            if node.name().as_slice() == b"fetch" {
+                self.on_send(&node);
+            }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

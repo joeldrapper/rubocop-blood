@@ -30,11 +30,12 @@
 //!
 //! No options. The correction only replaces, so it is a plain edit.
 
+use super::nodes::NodeIndex;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/FileTouch";
 
@@ -71,16 +72,18 @@ impl super::NativeCop for FileTouch {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node())
+        check(file.source, file.nodes())
     }
 }
 
-fn check(source: &SourceFile, root: &Node<'_>) -> Vec<Offense> {
+fn check(source: &SourceFile, nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker {
         source,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, call) in nodes.calls() {
+        v.check_call(&call);
+    }
     v.offenses
 }
 
@@ -146,13 +149,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.check_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +158,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let source = SourceFile::from_bytes(PathBuf::from("t.rb"), src.as_bytes().to_vec());
-        let mut offs: Vec<_> = check(&source, &result.node())
+        let mut offs: Vec<_> = check(&source, &NodeIndex::build(&result.node()))
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect();

@@ -97,7 +97,13 @@ impl super::ConfiguredCop for Cfg {
             file,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if gem_specification_new(&node)
+                && let Some(block) = literal_block(&node)
+            {
+                w.on_block(&node, &block);
+            }
+        }
         w.offenses
     }
 }
@@ -205,17 +211,6 @@ impl Walker<'_, '_> {
             end,
             Some(vec![whole_lines_removal(src, begin, end)]),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if gem_specification_new(node)
-            && let Some(block) = literal_block(node)
-        {
-            self.on_block(node, &block);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

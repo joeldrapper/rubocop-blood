@@ -29,7 +29,7 @@
 use super::util::{BlockKind, block_kind, literal_block, offense};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Visit};
+use ruby_prism::{BlockNode, CallNode};
 
 pub const COP_NAME: &str = "Lint/UnexpectedBlockArity";
 
@@ -90,7 +90,11 @@ impl super::ConfiguredCop for Cfg {
             cfg: self,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if let Some(block) = literal_block(&node) {
+                w.on_block(&node, &block);
+            }
+        }
         w.offenses
     }
 }
@@ -161,14 +165,5 @@ impl Walker<'_> {
             loc.end() as usize,
             None,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(block) = literal_block(node) {
-            self.on_block(node, &block);
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }

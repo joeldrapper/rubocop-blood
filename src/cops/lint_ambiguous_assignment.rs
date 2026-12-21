@@ -31,10 +31,11 @@
 //! mistake characters are ASCII, so `range_between` over characters is the
 //! same as over bytes here.
 
+use super::nodes::Kind;
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Lint/AmbiguousAssignment";
 
@@ -80,10 +81,57 @@ impl super::ConfiguredCop for Cfg {
             raw: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        // The old walk checked every node `visit_branch_node_enter` saw:
+        // the nodes ruby-prism's visitor enters (not typed fields), in
+        // preorder. Only these kinds have an operator and a rhs.
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(CHECKED) {
+            if !nodes.entered(id) {
+                continue;
+            }
+            if let Some((operator, rhs)) = operator_and_rhs(nodes.node(id)) {
+                w.check_assignment(&operator, &rhs);
+            }
+        }
         w.offenses
     }
 }
+
+/// The kinds [`operator_and_rhs`] matches.
+const CHECKED: &[Kind] = &[
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexAndWriteNode,
+    Kind::CallNode,
+];
 
 /// `CheckAssignment#on_*` + `extract_rhs`: the operator location and the
 /// rhs of an assignment (or setter call) node, when it has both.
@@ -173,16 +221,5 @@ impl Walker<'_> {
             end,
             None,
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    // Every assignment node and CallNode has child nodes, so the generic
-    // `visit` enters each of them here; none is the typed field of another
-    // node except MatchWriteNode's `=~` call, which has no `equal_loc`.
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some((operator, rhs)) = operator_and_rhs(&node) {
-            self.check_assignment(&operator, &rhs);
-        }
     }
 }

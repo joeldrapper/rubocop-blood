@@ -57,15 +57,14 @@
 //!   without the `:`.
 
 use super::bundler_gem_comment::gem_declaration::{is_parser_str, utf8_bytes};
-use super::gemspec_attribute_assignment::gemspec_help::{self, gem_specifications};
+use super::gemspec_attribute_assignment::gemspec_help::{self, gem_specification_call};
+use super::nodes::{Id, Kind, NodeIndex};
 use super::style_percent_literal_delimiters::percent_literal::line_chunks;
 use super::util::{BlockKind, block_kind, parser_args, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    CallNode, ForwardingSuperNode, IndexTargetNode, LambdaNode, Node, SuperNode, Visit,
-};
+use ruby_prism::{CallNode, IndexTargetNode, Node, Visit};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Gemspec/RequireMFA";
@@ -114,7 +113,15 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::SuperNode,
+            Kind::ForwardingSuperNode,
+            Kind::LambdaNode,
+        ]) {
+            w.visit(nodes, id);
+        }
         w.offenses
     }
 }
@@ -251,7 +258,7 @@ impl<'pr> MetadataSearch<'_, 'pr> {
     }
 }
 
-impl<'pr> Visit<'pr> for MetadataSearch<'_, 'pr> {
+impl<'pr> MetadataSearch<'_, 'pr> {
     fn visit_call_node(&mut self, node: &CallNode<'pr>) {
         if !node.is_safe_navigation() {
             let name = node.name().as_slice();
@@ -272,7 +279,6 @@ impl<'pr> Visit<'pr> for MetadataSearch<'_, 'pr> {
                 }
             }
         }
-        ruby_prism::visit_call_node(self, node);
     }
 
     fn visit_index_target_node(&mut self, node: &IndexTargetNode<'pr>) {
@@ -280,7 +286,6 @@ impl<'pr> Visit<'pr> for MetadataSearch<'_, 'pr> {
         let r = (range(&recv).0, node.location().end() as usize);
         let args = parser_args(node.arguments(), node.block().map(|b| b.as_node()));
         self.index_assign(&recv, args, r);
-        ruby_prism::visit_index_target_node(self, node);
     }
 }
 
@@ -355,16 +360,35 @@ fn mfa_pair(src: &[u8], node: &Node<'_>) -> Option<MfaValue> {
 impl Walker<'_, '_> {
     /// `on_block` for a Parser block: `node` is the Prism node holding it,
     /// `(begin, end)` its range, `end_kw` its `end`/`}`.
-    fn on_block(&mut self, node: &Node<'_>, (begin, end): (usize, usize), end_kw: (usize, usize)) {
-        let specs = gem_specifications(node);
-        let Some(spec) = specs.first() else {
+    fn on_block<'pr>(
+        &mut self,
+        nodes: &NodeIndex<'pr>,
+        id: Id,
+        (begin, end): (usize, usize),
+        end_kw: (usize, usize),
+    ) {
+        // `gem_specification(node)`: the first match in the subtree.
+        let Some(spec) = in_subtree(nodes, Kind::CallNode, id)
+            .iter()
+            .find_map(|&c| gem_specification_call(&nodes.node(c).as_call_node()?))
+        else {
             return;
         };
         let mut search = MetadataSearch {
             src: self.src,
             out: vec![],
         };
-        search.visit(node);
+        let mut ids = in_subtree(nodes, Kind::CallNode, id).to_vec();
+        ids.extend_from_slice(in_subtree(nodes, Kind::IndexTargetNode, id));
+        ids.sort_unstable();
+        for c in ids {
+            let n = nodes.node(c);
+            if let Some(call) = n.as_call_node() {
+                search.visit_call_node(&call);
+            } else if let Some(t) = n.as_index_target_node() {
+                search.visit_index_target_node(&t);
+            }
+        }
         let metadata = search.out.iter().find_map(|s| s.capture.as_ref());
         let mfa = metadata.and_then(|m| {
             if is_str(m) {
@@ -462,14 +486,38 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(b) = node.block().and_then(|b| b.as_block_node())
+impl Walker<'_, '_> {
+    /// `on_block` for the Parser blocks: a call's or `super`'s literal
+    /// block, or a lambda.
+    fn visit(&mut self, nodes: &NodeIndex<'_>, id: Id) {
+        let node = nodes.node(id);
+        let block = if let Some(n) = node.as_call_node() {
+            n.block().and_then(|b| b.as_block_node())
+        } else if let Some(n) = node.as_super_node() {
+            n.block().and_then(|b| b.as_block_node())
+        } else if let Some(n) = node.as_forwarding_super_node() {
+            n.block()
+        } else if let Some(n) = node.as_lambda_node() {
+            if parser_block(params_kind(n.parameters()), self.options) {
+                let cl = n.closing_loc();
+                self.on_block(
+                    nodes,
+                    id,
+                    range(node),
+                    (cl.start() as usize, cl.end() as usize),
+                );
+            }
+            return;
+        } else {
+            return;
+        };
+        if let Some(b) = block
             && parser_block(block_kind(&b), self.options)
         {
             let cl = b.closing_loc();
             self.on_block(
-                &node.as_node(),
+                nodes,
+                id,
                 (
                     node.location().start() as usize,
                     b.location().end() as usize,
@@ -477,52 +525,14 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
                 (cl.start() as usize, cl.end() as usize),
             );
         }
-        ruby_prism::visit_call_node(self, node);
     }
+}
 
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        if let Some(b) = node.block().and_then(|b| b.as_block_node())
-            && parser_block(block_kind(&b), self.options)
-        {
-            let cl = b.closing_loc();
-            self.on_block(
-                &node.as_node(),
-                (
-                    node.location().start() as usize,
-                    b.location().end() as usize,
-                ),
-                (cl.start() as usize, cl.end() as usize),
-            );
-        }
-        ruby_prism::visit_super_node(self, node);
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        if let Some(b) = node.block()
-            && parser_block(block_kind(&b), self.options)
-        {
-            let cl = b.closing_loc();
-            self.on_block(
-                &node.as_node(),
-                (
-                    node.location().start() as usize,
-                    b.location().end() as usize,
-                ),
-                (cl.start() as usize, cl.end() as usize),
-            );
-        }
-        ruby_prism::visit_forwarding_super_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        if parser_block(params_kind(node.parameters()), self.options) {
-            let cl = node.closing_loc();
-            self.on_block(
-                &node.as_node(),
-                range(&node.as_node()),
-                (cl.start() as usize, cl.end() as usize),
-            );
-        }
-        ruby_prism::visit_lambda_node(self, node);
-    }
+/// The ids of `kind` in `id`'s subtree, in preorder.
+fn in_subtree<'a>(nodes: &'a NodeIndex<'_>, kind: Kind, id: Id) -> &'a [Id] {
+    let ids = nodes.ids_of(kind);
+    let r = nodes.subtree(id);
+    let from = ids.partition_point(|&i| i < r.start);
+    let to = ids.partition_point(|&i| i < r.end);
+    &ids[from..to]
 }

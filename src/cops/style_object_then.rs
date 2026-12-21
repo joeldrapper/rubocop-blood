@@ -22,9 +22,10 @@
 //!   never report the same call.
 //! * `node.loc.selector` is the `CallNode`'s `message_loc`.
 
+use super::nodes::NodeIndex;
 use crate::config::Value;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 use super::util::literal_block;
 
@@ -109,7 +110,7 @@ impl super::NativeCop for ObjectThen {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut offenses = check(&file.parse.node(), self);
+        let mut offenses = check(file.nodes(), self);
         // `prefer` is the `style` Symbol, except the String `'self.then'`:
         // a Symbol replacement (see `Corrector::replace_symbol`).
         let len = file.source.raw.len();
@@ -122,25 +123,20 @@ impl super::ConfiguredCop for Config {
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, cfg: &Config) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, cfg: &Config) -> Vec<Offense> {
     let mut v = Checker {
         cfg,
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, node) in nodes.calls() {
+        v.on_call(&node);
+    }
     v.offenses
 }
 
 struct Checker<'a> {
     cfg: &'a Config,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 impl Checker<'_> {
@@ -207,7 +203,7 @@ mod tests {
     fn run(src: &str, style: EnforcedStyle) -> Vec<(String, String, String)> {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
-        let mut offs = check(&result.node(), &Config { style });
+        let mut offs = check(&NodeIndex::build(&result.node()), &Config { style });
         offs.sort_by_key(|o| o.begin);
         offs.iter()
             .map(|o| {

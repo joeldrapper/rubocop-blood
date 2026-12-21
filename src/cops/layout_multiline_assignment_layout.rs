@@ -39,11 +39,12 @@
 //!
 //! No tokens: only node locations and lines.
 
+use super::nodes::Kind;
 use crate::config::{Config, CopConfig, Value};
 use crate::corrector::Corrector;
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{Location, Node, Visit};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Layout/MultilineAssignmentLayout";
@@ -172,7 +173,16 @@ impl super::ConfiguredCop for Settings {
             offenses: vec![],
             seen: HashSet::new(),
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // The old walk checked every node its enter hook saw.
+        for id in nodes.ids_of_any(ASSIGNMENT_KINDS) {
+            let node = nodes.node(id);
+            if nodes.entered(id)
+                && let Some((op, rhs)) = assignment(node)
+            {
+                v.check_assignment(node, &op, &rhs);
+            }
+        }
         v.offenses
     }
 }
@@ -184,6 +194,42 @@ struct Checker<'a> {
     /// `Cop::Base#add_offense` drops a second offense at a reported range.
     seen: HashSet<(usize, usize)>,
 }
+
+/// The kinds [`assignment`] accepts.
+const ASSIGNMENT_KINDS: &[Kind] = &[
+    Kind::CallNode,
+    Kind::LocalVariableWriteNode,
+    Kind::InstanceVariableWriteNode,
+    Kind::ClassVariableWriteNode,
+    Kind::GlobalVariableWriteNode,
+    Kind::ConstantWriteNode,
+    Kind::ConstantPathWriteNode,
+    Kind::MultiWriteNode,
+    Kind::LocalVariableOperatorWriteNode,
+    Kind::InstanceVariableOperatorWriteNode,
+    Kind::ClassVariableOperatorWriteNode,
+    Kind::GlobalVariableOperatorWriteNode,
+    Kind::ConstantOperatorWriteNode,
+    Kind::ConstantPathOperatorWriteNode,
+    Kind::CallOperatorWriteNode,
+    Kind::IndexOperatorWriteNode,
+    Kind::LocalVariableOrWriteNode,
+    Kind::InstanceVariableOrWriteNode,
+    Kind::ClassVariableOrWriteNode,
+    Kind::GlobalVariableOrWriteNode,
+    Kind::ConstantOrWriteNode,
+    Kind::ConstantPathOrWriteNode,
+    Kind::CallOrWriteNode,
+    Kind::IndexOrWriteNode,
+    Kind::LocalVariableAndWriteNode,
+    Kind::InstanceVariableAndWriteNode,
+    Kind::ClassVariableAndWriteNode,
+    Kind::GlobalVariableAndWriteNode,
+    Kind::ConstantAndWriteNode,
+    Kind::ConstantPathAndWriteNode,
+    Kind::CallAndWriteNode,
+    Kind::IndexAndWriteNode,
+];
 
 /// `CheckAssignment#on_lvasgn` / `#on_send` with `extract_rhs`: the
 /// assignment's operator (`loc.operator`) and rhs, for the Prism nodes that
@@ -380,14 +426,6 @@ impl Checker<'_> {
                     ..Offense::default()
                 });
             }
-        }
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if let Some((op, rhs)) = assignment(&node) {
-            self.check_assignment(&node, &op, &rhs);
         }
     }
 }

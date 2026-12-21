@@ -29,7 +29,7 @@ use super::util::{is_global_const, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{LocalVariableWriteNode, Node, Visit};
+use ruby_prism::Node;
 
 pub const COP_NAME: &str = "Style/AutoResourceCleanup";
 
@@ -72,7 +72,7 @@ impl super::ConfiguredCop for Cfg {
                 w.check(&only);
             }
         }
-        w.visit(&root);
+        w.on_lvasgns(file.nodes());
         w.offenses
     }
 }
@@ -83,6 +83,13 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    /// The old walk's `visit_local_variable_write_node`.
+    fn on_lvasgns(&mut self, nodes: &super::nodes::NodeIndex<'_>) {
+        for (_, node) in nodes.of(super::nodes::Kind::LocalVariableWriteNode) {
+            self.check(&node.as_local_variable_write_node().unwrap().value());
+        }
+    }
+
     /// Reports `node` if it is a `File.open`/`Tempfile.open` send without a
     /// block; the caller has checked its Parser parent.
     fn check(&mut self, node: &Node<'_>) {
@@ -118,13 +125,6 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &LocalVariableWriteNode<'pr>) {
-        self.check(&node.value());
-        ruby_prism::visit_local_variable_write_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +143,7 @@ mod tests {
         if body.len() == 1 {
             w.check(&body.iter().next().unwrap());
         }
-        w.visit(&root);
+        w.on_lvasgns(&super::super::nodes::NodeIndex::build(&root));
         w.offenses
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))

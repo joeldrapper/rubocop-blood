@@ -34,7 +34,7 @@
 use super::util::{has_parser_args, literal_block, offense};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/RedundantFilterChain";
 
@@ -77,7 +77,9 @@ impl super::ConfiguredCop for Cfg {
             active_support: self.active_support,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            w.on_send(&node);
+        }
         // `REPLACEMENT_METHODS` values are Symbols (the removal is a String).
         let len = file.source.raw.len();
         for o in &mut w.offenses {
@@ -168,12 +170,5 @@ impl Walker {
             end,
             Some(edits),
         ));
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

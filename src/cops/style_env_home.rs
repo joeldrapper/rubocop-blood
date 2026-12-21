@@ -19,9 +19,10 @@
 //! * `(str "HOME")` is a non-interpolated `StringNode` whose value is
 //!   `HOME` (escapes resolved); adjacent literals (`"HO" "ME"`) are `dstr`.
 
+use super::nodes::Kind;
 use super::util::parser_args;
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/EnvHome";
 
@@ -65,7 +66,42 @@ impl super::NativeCop for EnvHome {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut finder = Finder { ranges: vec![] };
-        finder.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::IndexOrWriteNode,
+            Kind::IndexAndWriteNode,
+            Kind::IndexOperatorWriteNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_call_node() {
+                finder.on_send(&node);
+            } else if let Some(node) = n.as_index_or_write_node() {
+                finder.index_write(
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.arguments(),
+                    node.block(),
+                    node.closing_loc().end() as usize,
+                );
+            } else if let Some(node) = n.as_index_and_write_node() {
+                finder.index_write(
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.arguments(),
+                    node.block(),
+                    node.closing_loc().end() as usize,
+                );
+            } else if let Some(node) = n.as_index_operator_write_node() {
+                finder.index_write(
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.arguments(),
+                    node.block(),
+                    node.closing_loc().end() as usize,
+                );
+            }
+        }
         finder
             .ranges
             .into_iter()
@@ -131,6 +167,17 @@ fn offense_at(
 }
 
 impl Finder {
+    fn on_send(&mut self, node: &CallNode<'_>) {
+        if !node.is_safe_navigation() {
+            let block = node.block();
+            let literal = block.as_ref().is_some_and(|b| b.as_block_node().is_some());
+            let args = parser_args(node.arguments(), block);
+            if offense_at(node.receiver(), node.name().as_slice(), &args, literal) {
+                self.ranges.push(super::util::send_range(node));
+            }
+        }
+    }
+
     /// The `send` of an `Index*WriteNode` (`ENV['HOME'] ||= x`).
     fn index_write<'pr>(
         &mut self,
@@ -148,52 +195,5 @@ impl Finder {
         if offense_at(receiver, b"[]", &args, false) {
             self.ranges.push((begin.unwrap(), closing_end));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Finder {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if !node.is_safe_navigation() {
-            let block = node.block();
-            let literal = block.as_ref().is_some_and(|b| b.as_block_node().is_some());
-            let args = parser_args(node.arguments(), block);
-            if offense_at(node.receiver(), node.name().as_slice(), &args, literal) {
-                self.ranges.push(super::util::send_range(node));
-            }
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_index_or_write_node(&mut self, node: &ruby_prism::IndexOrWriteNode<'pr>) {
-        self.index_write(
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-        );
-        ruby_prism::visit_index_or_write_node(self, node);
-    }
-
-    fn visit_index_and_write_node(&mut self, node: &ruby_prism::IndexAndWriteNode<'pr>) {
-        self.index_write(
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-        );
-        ruby_prism::visit_index_and_write_node(self, node);
-    }
-
-    fn visit_index_operator_write_node(&mut self, node: &ruby_prism::IndexOperatorWriteNode<'pr>) {
-        self.index_write(
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.arguments(),
-            node.block(),
-            node.closing_loc().end() as usize,
-        );
-        ruby_prism::visit_index_operator_write_node(self, node);
     }
 }

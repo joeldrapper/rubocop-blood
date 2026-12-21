@@ -38,7 +38,7 @@
 use super::util::{line_end_of, line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, LambdaNode, Location, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Location, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Lint/RedundantDirGlobSort";
@@ -81,7 +81,17 @@ impl super::ConfiguredCop for Cfg {
             comment_index: None,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::BlockNode,
+            super::nodes::Kind::LambdaNode,
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::CallOperatorWriteNode,
+            super::nodes::Kind::CallOrWriteNode,
+            super::nodes::Kind::CallAndWriteNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -283,56 +293,57 @@ impl<'f> Walker<'_, 'f> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        if let Some(r) = lone_statement(node.body()) {
-            self.block_bodies.insert(r);
+impl Walker<'_, '_> {
+    /// The old walk's callbacks, each at its node in walk order.
+    fn on_node(&mut self, node: &Node<'_>) {
+        match node {
+            Node::BlockNode { .. } => {
+                let node = &node.as_block_node().unwrap();
+                if let Some(r) = lone_statement(node.body()) {
+                    self.block_bodies.insert(r);
+                }
+            }
+            Node::LambdaNode { .. } => {
+                let node = &node.as_lambda_node().unwrap();
+                if let Some(r) = lone_statement(node.body()) {
+                    self.block_bodies.insert(r);
+                }
+            }
+            Node::CallNode { .. } => {
+                let node = &node.as_call_node().unwrap();
+                self.sort_call(node);
+            }
+            Node::CallOperatorWriteNode { .. } => {
+                let node = &node.as_call_operator_write_node().unwrap();
+                self.sort_write(
+                    node.read_name().as_slice(),
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            }
+            Node::CallOrWriteNode { .. } => {
+                let node = &node.as_call_or_write_node().unwrap();
+                self.sort_write(
+                    node.read_name().as_slice(),
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            }
+            Node::CallAndWriteNode { .. } => {
+                let node = &node.as_call_and_write_node().unwrap();
+                self.sort_write(
+                    node.read_name().as_slice(),
+                    node.is_safe_navigation(),
+                    node.receiver(),
+                    node.call_operator_loc(),
+                    node.message_loc(),
+                );
+            }
+            _ => {}
         }
-        ruby_prism::visit_block_node(self, node);
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        if let Some(r) = lone_statement(node.body()) {
-            self.block_bodies.insert(r);
-        }
-        ruby_prism::visit_lambda_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.sort_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.sort_write(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.sort_write(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.sort_write(
-            node.read_name().as_slice(),
-            node.is_safe_navigation(),
-            node.receiver(),
-            node.call_operator_loc(),
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
     }
 }

@@ -107,7 +107,15 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             locations: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            if let Some(b) = node.block() {
+                if let Some(block) = b.as_block_node() {
+                    w.on_block(&node, &block);
+                } else if b.as_block_argument_node().is_some() {
+                    w.on_block_pass(&node, &b);
+                }
+            }
+        }
         w.offenses
     }
 }
@@ -369,18 +377,5 @@ impl Walker<'_, '_> {
                 Some(edits),
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if let Some(b) = node.block() {
-            if let Some(block) = b.as_block_node() {
-                self.on_block(node, &block);
-            } else if b.as_block_argument_node().is_some() {
-                self.on_block_pass(node, &b);
-            }
-        }
-        ruby_prism::visit_call_node(self, node);
     }
 }

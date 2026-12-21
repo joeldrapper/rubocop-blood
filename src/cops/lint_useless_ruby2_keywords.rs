@@ -73,11 +73,24 @@ impl super::NativeCop for UselessRuby2Keywords {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let mut t = Tracker::new(Mode::Main(vec![]));
-        t.visit(&file.parse.node());
-        let Mode::Main(mut offenses) = t.mode else {
-            unreachable!()
-        };
+        let nodes = file.nodes();
+        let mut offenses = vec![];
+        for (id, call) in nodes.calls() {
+            if call.name().as_slice() != b"ruby2_keywords" {
+                continue;
+            }
+            // The old walk's stack: the Prism ancestors it entered, which
+            // are those `visit` reached plus those of the kinds `Tracker`
+            // enters when visited by type.
+            let mut stack: Vec<&Node<'_>> = nodes
+                .ancestors(id)
+                .filter(|&a| nodes.entered(a) || TYPED.contains(&nodes.kind(a)))
+                .map(|a| nodes.node(a))
+                .collect();
+            stack.reverse();
+            stack.push(nodes.node(id));
+            on_push(&stack, &mut offenses);
+        }
         // `add` spelled the name's bytes; quote them as upstream's
         // `format` does (exactly, for a binary source).
         for o in &mut offenses {
@@ -90,6 +103,26 @@ impl super::ConfiguredCop for Cfg {
         offenses
     }
 }
+
+/// The kinds `Tracker` enters when Prism's visitor reaches them by type
+/// (its `typed!` list).
+const TYPED: [super::nodes::Kind; 12] = {
+    use super::nodes::Kind;
+    [
+        Kind::ArgumentsNode,
+        Kind::BlockArgumentNode,
+        Kind::BlockNode,
+        Kind::CallNode,
+        Kind::ConstantPathNode,
+        Kind::ElseNode,
+        Kind::EnsureNode,
+        Kind::LocalVariableTargetNode,
+        Kind::ParametersNode,
+        Kind::RescueNode,
+        Kind::SplatNode,
+        Kind::StatementsNode,
+    ]
+};
 
 /// Identifies a node: its variant and its range.
 type Key<'pr> = (std::mem::Discriminant<Node<'pr>>, usize, usize);
@@ -107,35 +140,18 @@ fn same<'pr>(a: &Node<'pr>, b: &Node<'pr>) -> bool {
     key(a) == key(b)
 }
 
-enum Mode<'pr> {
-    /// The cop's walk: offenses found.
-    Main(Vec<Offense>),
-    /// Collecting the Prism children of the walk's root.
-    Kids(Vec<Node<'pr>>),
-}
-
-/// A walk that keeps the stack of Prism nodes it is in (or, collecting
-/// children, only its depth). Prism's visitor enters
-/// (`visit_branch_node_enter`) only the nodes it reaches through `visit`;
-/// the ones it visits by type are entered by the overrides below, unless
+/// A walk that collects the Prism children of its root: the nodes it
+/// enters at depth 2. Prism's visitor enters (`visit_branch_node_enter`)
+/// only the nodes it reaches through `visit`; the ones it visits by type
+/// are entered by the overrides below (the kinds in [`TYPED`]), unless
 /// `visit` has just entered them (`pending`).
 struct Tracker<'pr> {
-    stack: Vec<Node<'pr>>,
     depth: usize,
     pending: Option<Key<'pr>>,
-    mode: Mode<'pr>,
+    out: Vec<Node<'pr>>,
 }
 
 impl<'pr> Tracker<'pr> {
-    fn new(mode: Mode<'pr>) -> Self {
-        Tracker {
-            stack: vec![],
-            depth: 0,
-            pending: None,
-            mode,
-        }
-    }
-
     fn enter(&mut self, node: Node<'pr>) {
         self.pending = Some(key(&node));
         self.push(node);
@@ -152,24 +168,13 @@ impl<'pr> Tracker<'pr> {
 
     fn push(&mut self, node: Node<'pr>) {
         self.depth += 1;
-        match &mut self.mode {
-            Mode::Kids(out) => {
-                if self.depth == 2 {
-                    out.push(node);
-                }
-            }
-            Mode::Main(offenses) => {
-                self.stack.push(node);
-                on_push(&self.stack, offenses);
-            }
+        if self.depth == 2 {
+            self.out.push(node);
         }
     }
 
     fn pop(&mut self) {
         self.depth -= 1;
-        if matches!(self.mode, Mode::Main(_)) {
-            self.stack.pop();
-        }
     }
 }
 
@@ -222,12 +227,13 @@ impl<'pr> Visit<'pr> for Tracker<'pr> {
 
 /// The Prism children of `node`, in order.
 fn prism_kids<'pr>(node: &Node<'pr>) -> Vec<Node<'pr>> {
-    let mut t = Tracker::new(Mode::Kids(vec![]));
+    let mut t = Tracker {
+        depth: 0,
+        pending: None,
+        out: vec![],
+    };
     t.visit(node);
-    match t.mode {
-        Mode::Kids(out) => out,
-        Mode::Main(_) => unreachable!(),
-    }
+    t.out
 }
 
 /// Parser's children for one Prism child: the nodes it stands for.
@@ -258,7 +264,7 @@ fn lifted<'pr>(node: Option<Node<'pr>>) -> Vec<Node<'pr>> {
     out
 }
 
-fn on_push(stack: &[Node<'_>], offenses: &mut Vec<Offense>) {
+fn on_push(stack: &[&Node<'_>], offenses: &mut Vec<Offense>) {
     let Some(call) = stack.last().and_then(|n| n.as_call_node()) else {
         return;
     };
@@ -314,7 +320,7 @@ enum Step {
 
 /// `find_method_definition` then `allowed_arguments?`: `None` when no
 /// definition is found.
-fn find_definition(stack: &[Node<'_>], name: &[u8]) -> Option<bool> {
+fn find_definition(stack: &[&Node<'_>], name: &[u8]) -> Option<bool> {
     let call = stack.last()?.as_call_node()?;
     // The `send`'s parent is its own literal block, if any.
     if let Some(b) = literal_block(&call)
@@ -323,7 +329,7 @@ fn find_definition(stack: &[Node<'_>], name: &[u8]) -> Option<bool> {
         return Some(found);
     }
     for i in (0..stack.len() - 1).rev() {
-        match frames(&stack[i], &stack[i + 1], name) {
+        match frames(stack[i], stack[i + 1], name) {
             Step::Found(allowed) => return Some(allowed),
             Step::Stop => return None,
             Step::Next => {}

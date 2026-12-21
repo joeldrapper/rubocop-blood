@@ -145,11 +145,23 @@ impl super::ConfiguredCop for Cfg {
             locations: HashSet::new(),
             parenthesized: HashSet::new(),
         };
-        let mut w = Walker {
-            st: &mut st,
-            depth: 0,
-        };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(super::nodes::Kind::DefNode) {
+            // Whether the def has a Parser `any_block` ancestor.
+            let in_block = nodes.ancestors(id).any(|a| {
+                let n = nodes.node(a);
+                if let Some(c) = n.as_call_node() {
+                    literal_block(&c).is_some()
+                } else if let Some(s) = n.as_super_node() {
+                    s.block().is_some_and(|b| b.as_block_node().is_some())
+                } else if let Some(f) = n.as_forwarding_super_node() {
+                    f.block().is_some()
+                } else {
+                    n.as_lambda_node().is_some()
+                }
+            });
+            st.on_def(&node.as_def_node().unwrap(), in_block);
+        }
         st.offenses
     }
 }
@@ -782,46 +794,6 @@ impl State<'_, '_> {
                 let _ = c.insert_after(s.range.1, s.range.1, ")");
             }
         }
-    }
-}
-
-/// The main walk: every def, knowing whether it has a block ancestor.
-struct Walker<'w, 's, 'a> {
-    st: &'w mut State<'s, 'a>,
-    depth: usize,
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.st.on_def(node, self.depth > 0);
-        ruby_prism::visit_def_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let lit = usize::from(literal_block(node).is_some());
-        self.depth += lit;
-        ruby_prism::visit_call_node(self, node);
-        self.depth -= lit;
-    }
-
-    fn visit_super_node(&mut self, node: &SuperNode<'pr>) {
-        let lit = usize::from(node.block().is_some_and(|b| b.as_block_node().is_some()));
-        self.depth += lit;
-        ruby_prism::visit_super_node(self, node);
-        self.depth -= lit;
-    }
-
-    fn visit_forwarding_super_node(&mut self, node: &ForwardingSuperNode<'pr>) {
-        let lit = usize::from(node.block().is_some());
-        self.depth += lit;
-        ruby_prism::visit_forwarding_super_node(self, node);
-        self.depth -= lit;
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        self.depth += 1;
-        ruby_prism::visit_lambda_node(self, node);
-        self.depth -= 1;
     }
 }
 

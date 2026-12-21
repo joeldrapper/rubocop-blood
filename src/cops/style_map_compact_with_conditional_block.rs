@@ -40,7 +40,7 @@
 //! reports once, and nested chains only the outermost.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, StatementsNode, Visit};
+use ruby_prism::{BlockNode, CallNode, Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/MapCompactWithConditionalBlock";
@@ -82,7 +82,9 @@ impl super::ConfiguredCop for Configured {
             ignored: vec![],
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -94,13 +96,6 @@ struct Checker<'a, 'f> {
     /// Ranges of the ignored send nodes.
     ignored: Vec<(usize, usize)>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 /// A Parser `if` child: absent, one node, or something else (a `begin` of

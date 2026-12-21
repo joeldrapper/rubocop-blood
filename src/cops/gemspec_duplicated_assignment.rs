@@ -109,7 +109,7 @@ impl super::ConfiguredCop for Cfg {
             options: self.help,
             stale_heredoc_hash: self.stale_heredoc_hash,
         };
-        let enclosing = Enclosing::build(&root, &fpr);
+        let enclosing = Enclosing::build(file.nodes(), &fpr);
         let spec_of = |n: &Node<'_>| enclosing.map.get(&span(n)).copied().flatten();
 
         let idx = file.source.line_index();
@@ -178,57 +178,44 @@ fn message(assignment: &[u8], line: usize) -> String {
     )
 }
 
-/// `enclosing_specification` for every branch node, keyed by its range: the
+/// `enclosing_specification` for every node, keyed by its range: the
 /// structural group of the innermost `gem_specification?` block around it.
-struct Enclosing<'f, 'a> {
-    fpr: &'f Fingerprint<'a>,
+/// Only nodes the old walk's enter hooks saw (`entered`) count; the first
+/// node with a range wins (an earlier one with the same range is an
+/// ancestor).
+struct Enclosing {
     map: HashMap<(usize, usize), Option<usize>>,
-    /// Structural fingerprint of each specification block seen, to its group.
-    groups: HashMap<Vec<u8>, usize>,
-    stack: Vec<usize>,
-    pushed: Vec<bool>,
 }
 
-impl<'f, 'a> Enclosing<'f, 'a> {
-    fn build(root: &Node<'_>, fpr: &'f Fingerprint<'a>) -> Enclosing<'f, 'a> {
-        let mut e = Enclosing {
-            fpr,
-            map: HashMap::new(),
-            groups: HashMap::new(),
-            stack: vec![],
-            pushed: vec![],
-        };
-        e.visit(root);
-        e
-    }
-}
-
-impl<'pr> Visit<'pr> for Enclosing<'_, '_> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        // Ancestors only: record before this node's own block is pushed.
-        self.map
-            .entry(span(&node))
-            .or_insert(self.stack.last().copied());
-        let spec = node
-            .as_call_node()
-            .filter(|c| gemspec_help::gem_specification_call(c).is_some());
-        match spec {
-            Some(call) => {
-                let mut fp = vec![];
-                self.fpr.fp(&call.as_node(), &mut fp);
-                let n = self.groups.len();
-                let id = *self.groups.entry(fp).or_insert(n);
-                self.stack.push(id);
-                self.pushed.push(true);
+impl Enclosing {
+    fn build(nodes: &super::nodes::NodeIndex<'_>, fpr: &Fingerprint<'_>) -> Enclosing {
+        let mut map = HashMap::new();
+        // Structural fingerprint of each specification block seen, to its group.
+        let mut groups: HashMap<Vec<u8>, usize> = HashMap::new();
+        // (subtree end, group) of the specification calls around.
+        let mut stack: Vec<(super::nodes::Id, usize)> = vec![];
+        for (id, node) in nodes.iter() {
+            if !nodes.entered(id) {
+                continue;
             }
-            None => self.pushed.push(false),
+            while stack.last().is_some_and(|&(end, _)| id >= end) {
+                stack.pop();
+            }
+            // Ancestors only: record before this node's own block is pushed.
+            map.entry(span(node))
+                .or_insert(stack.last().map(|&(_, g)| g));
+            if let Some(call) = node
+                .as_call_node()
+                .filter(|c| gemspec_help::gem_specification_call(c).is_some())
+            {
+                let mut fp = vec![];
+                fpr.fp(&call.as_node(), &mut fp);
+                let n = groups.len();
+                let g = *groups.entry(fp).or_insert(n);
+                stack.push((nodes.subtree(id).end, g));
+            }
         }
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        if self.pushed.pop() == Some(true) {
-            self.stack.pop();
-        }
+        Enclosing { map }
     }
 }
 

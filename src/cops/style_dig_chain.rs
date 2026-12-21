@@ -47,10 +47,11 @@
 //!   raises in `on_send` of the inner chain's outer send, which
 //!   `visited_at` points the runner's error report at.
 
+use super::nodes::{Id, NodeIndex};
 use super::util::{line0, send_range};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Location, Node, StatementsNode, Visit};
+use ruby_prism::{CallNode, Location, Node, StatementsNode};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/DigChain";
@@ -99,11 +100,15 @@ impl super::ConfiguredCop for Config {
         let mut v = Checker {
             file,
             comments,
-            stack: vec![],
+            nodes: file.nodes(),
+            id: 0,
             ignored: HashSet::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (id, call) in file.nodes().calls() {
+            v.id = id;
+            v.on_send(&call);
+        }
         v.offenses
     }
 }
@@ -112,26 +117,12 @@ struct Checker<'f, 'a, 'pr> {
     file: &'f super::FileContext<'a>,
     /// Every comment: (0-based line, begin, end).
     comments: Vec<(usize, usize, usize)>,
-    /// The branch nodes being visited, innermost last.
-    stack: Vec<Node<'pr>>,
+    nodes: &'f NodeIndex<'pr>,
+    /// The call being checked.
+    id: Id,
     /// `ignore_node`: calls by the start of their selector.
     ignored: HashSet<usize>,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 fn start(loc: &Location<'_>) -> usize {
@@ -273,10 +264,15 @@ impl<'pr> Checker<'_, '_, 'pr> {
         }
         let loc = node.location();
         let n = (loc.start() as usize, loc.end() as usize);
-        // The stack's last entry is the call itself.
-        let parent = self.stack[..self.stack.len().saturating_sub(1)]
-            .iter()
-            .rev()
+        // The nearest ancestor ruby-prism's visitor entered (reached
+        // through `Visit::visit`, not a typed field) that is not a wrapper.
+        // A call reached through a typed field (`MatchWriteNode#call`, an
+        // `=~`) is never a `dig`.
+        let nodes = self.nodes;
+        let parent = nodes
+            .ancestors(self.id)
+            .filter(|&a| nodes.entered(a))
+            .map(|a| nodes.node(a))
             .find(|p| {
                 p.as_statements_node().is_none()
                     && p.as_arguments_node().is_none()

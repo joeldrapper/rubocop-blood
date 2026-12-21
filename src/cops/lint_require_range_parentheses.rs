@@ -28,11 +28,7 @@
 use super::util::{line0, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{
-    BeginNode, CallNode, DefinedNode, EmbeddedStatementsNode, FlipFlopNode, IfNode, Location, Node,
-    ParenthesesNode, PinnedExpressionNode, RangeNode, StatementsNode, UnlessNode, UntilNode, Visit,
-    WhileNode,
-};
+use ruby_prism::{Location, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Lint/RequireRangeParentheses";
@@ -73,7 +69,24 @@ impl super::ConfiguredCop for Cfg {
             always_begin: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[
+            super::nodes::Kind::StatementsNode,
+            super::nodes::Kind::BeginNode,
+            super::nodes::Kind::ParenthesesNode,
+            super::nodes::Kind::EmbeddedStatementsNode,
+            super::nodes::Kind::PinnedExpressionNode,
+            super::nodes::Kind::DefinedNode,
+            super::nodes::Kind::IfNode,
+            super::nodes::Kind::UnlessNode,
+            super::nodes::Kind::WhileNode,
+            super::nodes::Kind::UntilNode,
+            super::nodes::Kind::CallNode,
+            super::nodes::Kind::RangeNode,
+            super::nodes::Kind::FlipFlopNode,
+        ]) {
+            w.on_node(nodes.node(id));
+        }
         w.offenses
     }
 }
@@ -186,119 +199,113 @@ impl Walker<'_, '_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_statements_node(&mut self, node: &StatementsNode<'pr>) {
-        let key = span(&node.location());
-        let body = node.body();
-        let is_begin = if self.always_begin.contains(&key) {
-            true
-        } else if self.flattened.contains(&key) {
-            false
-        } else {
-            body.len() >= 2
-        };
-        if is_begin {
-            for child in body.iter() {
-                self.begin_child(&child);
+impl Walker<'_, '_> {
+    /// The old walk's callbacks, each at its node in walk order.
+    fn on_node(&mut self, node: &Node<'_>) {
+        match node {
+            Node::StatementsNode { .. } => {
+                let node = &node.as_statements_node().unwrap();
+                let key = span(&node.location());
+                let body = node.body();
+                let is_begin = if self.always_begin.contains(&key) {
+                    true
+                } else if self.flattened.contains(&key) {
+                    false
+                } else {
+                    body.len() >= 2
+                };
+                if is_begin {
+                    for child in body.iter() {
+                        self.begin_child(&child);
+                    }
+                }
             }
-        }
-        ruby_prism::visit_statements_node(self, node);
-    }
-
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
-        if node.begin_keyword_loc().is_some()
-            && node.rescue_clause().is_none()
-            && node.ensure_clause().is_none()
-            && node.else_clause().is_none()
-            && let Some(s) = node.statements()
-        {
-            self.flattened.insert(span(&s.location()));
-        }
-        ruby_prism::visit_begin_node(self, node);
-    }
-
-    fn visit_parentheses_node(&mut self, node: &ParenthesesNode<'pr>) {
-        if let Some(body) = node.body() {
-            match body.as_statements_node() {
-                Some(s) => {
+            Node::BeginNode { .. } => {
+                let node = &node.as_begin_node().unwrap();
+                if node.begin_keyword_loc().is_some()
+                    && node.rescue_clause().is_none()
+                    && node.ensure_clause().is_none()
+                    && node.else_clause().is_none()
+                    && let Some(s) = node.statements()
+                {
+                    self.flattened.insert(span(&s.location()));
+                }
+            }
+            Node::ParenthesesNode { .. } => {
+                let node = &node.as_parentheses_node().unwrap();
+                if let Some(body) = node.body() {
+                    match body.as_statements_node() {
+                        Some(s) => {
+                            self.always_begin.insert(span(&s.location()));
+                        }
+                        None => self.begin_child(&body),
+                    }
+                }
+            }
+            Node::EmbeddedStatementsNode { .. } => {
+                let node = &node.as_embedded_statements_node().unwrap();
+                if let Some(s) = node.statements() {
                     self.always_begin.insert(span(&s.location()));
                 }
-                None => self.begin_child(&body),
             }
-        }
-        ruby_prism::visit_parentheses_node(self, node);
-    }
-
-    fn visit_embedded_statements_node(&mut self, node: &EmbeddedStatementsNode<'pr>) {
-        if let Some(s) = node.statements() {
-            self.always_begin.insert(span(&s.location()));
-        }
-        ruby_prism::visit_embedded_statements_node(self, node);
-    }
-
-    fn visit_pinned_expression_node(&mut self, node: &PinnedExpressionNode<'pr>) {
-        self.begin_child(&node.expression());
-        ruby_prism::visit_pinned_expression_node(self, node);
-    }
-
-    fn visit_defined_node(&mut self, node: &DefinedNode<'pr>) {
-        if let Some(lp) = node.lparen_loc() {
-            let src = self.file.source;
-            let kw = node.keyword_loc();
-            if src.raw[kw.start() as usize..lp.end() as usize].contains(&b'\n') {
-                self.begin_child(&node.value());
+            Node::PinnedExpressionNode { .. } => {
+                let node = &node.as_pinned_expression_node().unwrap();
+                self.begin_child(&node.expression());
             }
+            Node::DefinedNode { .. } => {
+                let node = &node.as_defined_node().unwrap();
+                if let Some(lp) = node.lparen_loc() {
+                    let src = self.file.source;
+                    let kw = node.keyword_loc();
+                    if src.raw[kw.start() as usize..lp.end() as usize].contains(&b'\n') {
+                        self.begin_child(&node.value());
+                    }
+                }
+            }
+            Node::IfNode { .. } => {
+                let node = &node.as_if_node().unwrap();
+                self.condition(&node.predicate());
+            }
+            Node::UnlessNode { .. } => {
+                let node = &node.as_unless_node().unwrap();
+                self.condition(&node.predicate());
+            }
+            Node::WhileNode { .. } => {
+                let node = &node.as_while_node().unwrap();
+                self.condition(&node.predicate());
+            }
+            Node::UntilNode { .. } => {
+                let node = &node.as_until_node().unwrap();
+                self.condition(&node.predicate());
+            }
+            Node::CallNode { .. } => {
+                let node = &node.as_call_node().unwrap();
+                if node.name().as_slice() == b"!"
+                    && node.call_operator_loc().is_none()
+                    && let Some(recv) = node.receiver()
+                {
+                    self.condition(&recv);
+                }
+            }
+            Node::RangeNode { .. } => {
+                let node = &node.as_range_node().unwrap();
+                self.check(
+                    node.location(),
+                    node.left(),
+                    node.right(),
+                    node.operator_loc(),
+                );
+            }
+            Node::FlipFlopNode { .. } => {
+                let node = &node.as_flip_flop_node().unwrap();
+                self.check(
+                    node.location(),
+                    node.left(),
+                    node.right(),
+                    node.operator_loc(),
+                );
+            }
+            _ => {}
         }
-        ruby_prism::visit_defined_node(self, node);
-    }
-
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.condition(&node.predicate());
-        ruby_prism::visit_if_node(self, node);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.condition(&node.predicate());
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_while_node(&mut self, node: &WhileNode<'pr>) {
-        self.condition(&node.predicate());
-        ruby_prism::visit_while_node(self, node);
-    }
-
-    fn visit_until_node(&mut self, node: &UntilNode<'pr>) {
-        self.condition(&node.predicate());
-        ruby_prism::visit_until_node(self, node);
-    }
-
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        if node.name().as_slice() == b"!"
-            && node.call_operator_loc().is_none()
-            && let Some(recv) = node.receiver()
-        {
-            self.condition(&recv);
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_range_node(&mut self, node: &RangeNode<'pr>) {
-        self.check(
-            node.location(),
-            node.left(),
-            node.right(),
-            node.operator_loc(),
-        );
-        ruby_prism::visit_range_node(self, node);
-    }
-
-    fn visit_flip_flop_node(&mut self, node: &FlipFlopNode<'pr>) {
-        self.check(
-            node.location(),
-            node.left(),
-            node.right(),
-            node.operator_loc(),
-        );
-        ruby_prism::visit_flip_flop_node(self, node);
     }
 }

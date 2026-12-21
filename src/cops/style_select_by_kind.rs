@@ -17,7 +17,7 @@
 //! through the block's end with `grep(arg)`/`grep_v(arg)`.
 
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BlockNode, CallNode, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Node};
 
 use super::util::{BlockKind, block_kind, is_global_const};
 
@@ -67,7 +67,9 @@ impl super::ConfiguredCop for Configured {
             source: file.source,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, node) in file.nodes().calls() {
+            v.on_send(&node);
+        }
         v.offenses
     }
 }
@@ -77,13 +79,6 @@ struct Checker<'a> {
     itblock: bool,
     source: &'a crate::source::SourceFile,
     offenses: Vec<Offense>,
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 const SELECT_METHODS: &[&[u8]] = &[b"select", b"filter", b"find_all"];
