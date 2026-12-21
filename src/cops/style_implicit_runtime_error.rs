@@ -19,10 +19,11 @@
 //!
 //! No options and no autocorrection.
 
+use super::nodes::NodeIndex;
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::CallNode;
 
 pub const COP_NAME: &str = "Style/ImplicitRuntimeError";
 
@@ -59,13 +60,15 @@ impl super::NativeCop for StyleImplicitRuntimeError {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node())
+        check(file.nodes())
     }
 }
 
-fn check(root: &Node<'_>) -> Vec<Offense> {
+fn check(nodes: &NodeIndex<'_>) -> Vec<Offense> {
     let mut v = Checker { offenses: vec![] };
-    v.visit(root);
+    for (_, call) in nodes.calls() {
+        v.on_send(&call);
+    }
     v.offenses
 }
 
@@ -100,8 +103,8 @@ fn implicit_runtime_error(call: &CallNode<'_>) -> Option<&'static str> {
     string.then_some(method)
 }
 
-impl<'pr> Visit<'pr> for Checker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
+impl Checker {
+    fn on_send(&mut self, node: &CallNode<'_>) {
         if let Some(method) = implicit_runtime_error(node) {
             let (begin, end) = send_range(node);
             self.offenses.push(offense(
@@ -115,7 +118,6 @@ impl<'pr> Visit<'pr> for Checker {
                 None,
             ));
         }
-        ruby_prism::visit_call_node(self, node);
     }
 }
 
@@ -125,7 +127,7 @@ mod tests {
 
     fn run(src: &str) -> Vec<(usize, usize, String)> {
         let parse = ruby_prism::parse(src.as_bytes());
-        check(&parse.node())
+        check(&NodeIndex::build(&parse.node()))
             .into_iter()
             .map(|o| (o.begin, o.end, o.message))
             .collect()

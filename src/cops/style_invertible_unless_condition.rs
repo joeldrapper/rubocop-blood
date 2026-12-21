@@ -34,11 +34,12 @@
 //! corpus, the repos, the rubocop spec suite, every `InverseMethods` shape
 //! and adversarial inputs (see `notes`).
 
+use super::nodes::Kind;
 use super::util::parser_args;
 use crate::config::value::Value;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/InvertibleUnlessCondition";
@@ -133,7 +134,15 @@ impl super::ConfiguredCop for Configured {
             buffer: std::cell::OnceCell::new(),
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, n) in nodes.of(Kind::UnlessNode) {
+            // An `in` pattern's guard is Parser's `unless_guard`, not an
+            // `if` node.
+            if nodes.kind(nodes.parent(id).unwrap()) == Kind::InNode {
+                continue;
+            }
+            v.on_unless(&n.as_unless_node().unwrap());
+        }
         v.offenses
     }
 }
@@ -440,25 +449,5 @@ impl Checker<'_, '_> {
             correction_safe: self.cfg.safe,
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-        self.on_unless(node);
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        // A guard is Parser's `unless_guard`, not an `if` node.
-        let pattern = node.pattern();
-        if let Some(guard) = pattern.as_unless_node() {
-            ruby_prism::visit_unless_node(self, &guard);
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
     }
 }

@@ -78,7 +78,7 @@ pub mod hash_subset {
     use crate::cops::util::{column, line0, signed_numeric};
     use crate::cops::{ConfiguredCop, CopError, FileContext};
     use crate::offense::{Edit, Offense, Severity};
-    use ruby_prism::{BlockNode, CallNode, Node, Visit};
+    use ruby_prism::{BlockNode, CallNode, Node};
 
     /// Which cop: `semantically_except_method?` or its negation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +129,9 @@ pub mod hash_subset {
                 file,
                 offenses: Vec::new(),
             };
-            v.visit(&file.parse.node());
+            for (_, call) in file.nodes().calls() {
+                v.on_call(&call);
+            }
             v.offenses
         }
     }
@@ -506,13 +508,6 @@ pub mod hash_subset {
             args(&m.send).remove(0)
         } else {
             lhs
-        }
-    }
-
-    impl<'pr> Visit<'pr> for Checker<'_, '_> {
-        fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-            self.on_call(node);
-            ruby_prism::visit_call_node(self, node);
         }
     }
 }

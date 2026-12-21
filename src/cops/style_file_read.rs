@@ -20,10 +20,11 @@
 //!   `read(<first argument source>)` or `binread(...)` for a `b` mode.
 
 use crate::config::{Config, CopConfig};
+use crate::cops::nodes::{Kind, NodeIndex};
 use crate::cops::util::{BlockKind, block_kind, is_global_const, literal_block, offense};
 use crate::offense::{Edit, Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{BlockNode, CallNode, Location, Node, Visit};
+use ruby_prism::{BlockNode, CallNode, Location, Node};
 
 pub const COP_NAME: &str = "Style/FileRead";
 
@@ -59,17 +60,51 @@ pub struct Cfg;
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(&file.parse.node(), file.source)
+        check(file.nodes(), file.source)
     }
 }
 
 /// Runs the cop over one parsed file.
-pub fn check(root: &Node<'_>, src: &SourceFile) -> Vec<Offense> {
+pub fn check(nodes: &NodeIndex<'_>, src: &SourceFile) -> Vec<Offense> {
     let mut v = Checker {
         src,
         offenses: Vec::new(),
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::CallNode,
+        Kind::CallOrWriteNode,
+        Kind::CallAndWriteNode,
+        Kind::CallOperatorWriteNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(node) = n.as_call_node() {
+            v.on_call(&node);
+        } else if let Some(node) = n.as_call_or_write_node() {
+            v.on_op_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.location().start() as usize,
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_and_write_node() {
+            v.on_op_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.location().start() as usize,
+                node.message_loc(),
+            );
+        } else if let Some(node) = n.as_call_operator_write_node() {
+            v.on_op_write(
+                node.receiver(),
+                node.is_safe_navigation(),
+                node.read_name().as_slice(),
+                node.location().start() as usize,
+                node.message_loc(),
+            );
+        }
+    }
     v.offenses
 }
 
@@ -286,46 +321,6 @@ fn send_end(call: &CallNode<'_>) -> usize {
         .map_or(call.location().end() as usize, |l| l.end() as usize)
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'pr>) {
-        self.on_op_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.location().start() as usize,
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_or_write_node(self, node);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'pr>) {
-        self.on_op_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.location().start() as usize,
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_and_write_node(self, node);
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'pr>) {
-        self.on_op_write(
-            node.receiver(),
-            node.is_safe_navigation(),
-            node.read_name().as_slice(),
-            node.location().start() as usize,
-            node.message_loc(),
-        );
-        ruby_prism::visit_call_operator_write_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,7 +329,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let sf = SourceFile::from_bytes("t.rb".into(), src.as_bytes().to_vec());
-        check(&result.node(), &sf)
+        check(&NodeIndex::build(&result.node()), &sf)
             .into_iter()
             .map(|o| {
                 let mut out = src.as_bytes().to_vec();

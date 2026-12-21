@@ -16,13 +16,12 @@
 //! offense (whatever the path through `offense?`), and the rest can be
 //! checked on bytes.
 
+use super::nodes::{Kind, NodeIndex};
 use crate::config::Value;
 use crate::config::regex::Lazy;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{
-    InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode, Node, StringNode, Visit,
-};
+use ruby_prism::{Node, StringNode};
 
 pub const COP_NAME: &str = "Style/IpAddresses";
 
@@ -101,18 +100,29 @@ impl super::NativeCop for IpAddresses {
 
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        check(file.source, &file.parse.node(), &self.allowed)
+        check(file.source, file.nodes(), &self.allowed)
     }
 }
 
-pub fn check(source: &SourceFile, root: &Node<'_>, allowed: &[String]) -> Vec<Offense> {
+pub fn check(source: &SourceFile, nodes: &NodeIndex<'_>, allowed: &[String]) -> Vec<Offense> {
     let mut v = Checker {
         source,
         allowed,
         ignored: vec![],
         offenses: vec![],
     };
-    v.visit(root);
+    for id in nodes.ids_of_any(&[
+        Kind::StringNode,
+        Kind::InterpolatedRegularExpressionNode,
+        Kind::InterpolatedMatchLastLineNode,
+    ]) {
+        let n = nodes.node(id);
+        if let Some(node) = n.as_string_node() {
+            v.on_string(&node);
+        } else {
+            v.ignore(n);
+        }
+    }
     v.offenses
 }
 
@@ -188,28 +198,6 @@ impl Checker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.on_string(node);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        self.ignore(&node.as_node());
-        ruby_prism::visit_interpolated_regular_expression_node(self, node);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        self.ignore(&node.as_node());
-        ruby_prism::visit_interpolated_match_last_line_node(self, node);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,7 +208,7 @@ mod tests {
         let result = ruby_prism::parse(src.as_bytes());
         assert!(result.errors().next().is_none(), "syntax error in {src:?}");
         let allowed: Vec<String> = allowed.iter().map(|s| s.to_lowercase()).collect();
-        let mut offs = check(&file, &result.node(), &allowed);
+        let mut offs = check(&file, &NodeIndex::build(&result.node()), &allowed);
         crate::offense::sort(&mut offs);
         offs.into_iter()
             .map(|o| src[o.begin..o.end].to_string())

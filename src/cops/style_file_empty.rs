@@ -26,9 +26,10 @@
 use super::bundler_gem_comment::gem_declaration::{
     StrCtx, is_parser_str, parser_arguments, parser_str_value,
 };
+use super::nodes::NodeIndex;
 use super::util::{is_global_const, send_range};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Style/FileEmpty";
 pub const COP: super::Cop = super::Cop {
@@ -81,7 +82,7 @@ impl super::ConfiguredCop for Configured {
         use std::os::unix::ffi::OsStrExt;
         let mut offenses = check(
             file.source,
-            &file.parse.node(),
+            file.nodes(),
             file.path.as_os_str().as_bytes(),
             self.fold_signed,
             self.prism,
@@ -96,7 +97,7 @@ impl super::ConfiguredCop for Configured {
 /// Runs the cop over one parsed file; `path` is the value of `__FILE__`.
 pub fn check(
     source: &crate::source::SourceFile,
-    root: &Node<'_>,
+    nodes: &NodeIndex<'_>,
     path: &[u8],
     fold_signed: bool,
     prism: bool,
@@ -109,7 +110,9 @@ pub fn check(
         buffer: std::cell::OnceCell::new(),
         offenses: vec![],
     };
-    v.visit(root);
+    for (_, call) in nodes.calls() {
+        v.on_send(&call);
+    }
     v.offenses
 }
 
@@ -303,12 +306,5 @@ impl Checker<'_> {
             }],
             ..Default::default()
         });
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

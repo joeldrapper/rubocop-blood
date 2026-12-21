@@ -78,7 +78,9 @@ impl super::ConfiguredCop for Configured {
             comments: None,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            v.on_call(&call);
+        }
         v.offenses
     }
 }
@@ -1183,13 +1185,6 @@ fn search(pattern: &[Tok], text: &[u32]) -> bool {
         std::mem::swap(&mut cur, &mut next);
     }
     cur.contains(&m)
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_call(node);
-        ruby_prism::visit_call_node(self, node);
-    }
 }
 
 #[cfg(test)]

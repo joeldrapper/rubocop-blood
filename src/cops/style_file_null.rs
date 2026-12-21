@@ -30,14 +30,10 @@
 //! * `?x` is a one-character `str`; `__FILE__` is a `str` whose value is the
 //!   file's path.
 
+use super::nodes::{Id, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    ArrayNode, AssocNode, InterpolatedMatchLastLineNode, InterpolatedRegularExpressionNode,
-    InterpolatedStringNode, InterpolatedSymbolNode, InterpolatedXStringNode, Location,
-    MatchLastLineNode, Node, NodeList, RegularExpressionNode, RescueNode, SourceFileNode,
-    StringNode, SymbolNode, Visit, XStringNode,
-};
-use std::collections::HashSet;
+use ruby_prism::{ArrayNode, Location, Node, SourceFileNode, StringNode, SymbolNode};
+use std::collections::{HashMap, HashSet};
 
 pub const COP_NAME: &str = "Style/FileNull";
 
@@ -79,7 +75,7 @@ impl super::NativeCop for FileNull {
 impl super::ConfiguredCop for Configured {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let path = file.path.to_string_lossy().into_owned().into_bytes();
-        let strs = collect(&file.source.raw, &file.parse.node(), &path);
+        let strs = collect(&file.source.raw, file.nodes(), &path);
         let contains_dev_null = strs.iter().any(|s| {
             s.value
                 .as_deref()
@@ -337,13 +333,99 @@ fn unescape(s: &[u8], kind: Kind) -> Option<Vec<u8>> {
 
 /// Every Parser `str` of the file (below the root), with its value and
 /// whether its parent excuses it.
-fn collect(src: &[u8], root: &Node<'_>, path: &[u8]) -> Vec<Str> {
+fn collect(src: &[u8], nodes: &NodeIndex<'_>, path: &[u8]) -> Vec<Str> {
     let mut c = Collector {
         src,
         path,
         strs: vec![],
     };
-    c.visit(root);
+    let mut plan: HashMap<Id, Part> = HashMap::new();
+    for (id, node) in nodes.iter() {
+        match node {
+            Node::StringNode { .. } => {
+                let s = node.as_string_node().unwrap();
+                match plan.remove(&id) {
+                    Some(Part::Run(run, kind, acceptable, words)) => {
+                        c.flush(&run, kind, acceptable, words)
+                    }
+                    Some(Part::InRun) => {}
+                    Some(Part::String(acceptable)) => c.string(&s, acceptable, None),
+                    // `rescue 'a', 'b'` is `(resbody (array ...))`.
+                    None => match nodes.parent_node(id) {
+                        Some(Node::ArrayNode { .. }) => {
+                            let words =
+                                words_of(&nodes.parent_node(id).unwrap().as_array_node().unwrap());
+                            c.string(&s, true, words)
+                        }
+                        Some(Node::RescueNode { .. } | Node::AssocNode { .. }) => {
+                            c.string(&s, true, None)
+                        }
+                        _ => c.string(&s, false, None),
+                    },
+                }
+            }
+            Node::SourceFileNode { .. } => {
+                let acceptable = matches!(
+                    nodes.parent_node(id),
+                    Some(Node::ArrayNode { .. } | Node::AssocNode { .. })
+                );
+                c.source_file(&node.as_source_file_node().unwrap(), acceptable);
+            }
+            Node::InterpolatedStringNode { .. } => {
+                let node = node.as_interpolated_string_node().unwrap();
+                let words = node.opening_loc().is_none();
+                let kind = opening_kind(node.opening_loc(), node.closing_loc());
+                Collector::parts(nodes, id, kind, true, words, &mut plan);
+            }
+            Node::SymbolNode { .. } => c.symbol(&node.as_symbol_node().unwrap()),
+            Node::InterpolatedSymbolNode { .. } => {
+                let node = node.as_interpolated_symbol_node().unwrap();
+                let words = node.opening_loc().is_none();
+                let kind = opening_kind(node.opening_loc(), node.closing_loc());
+                Collector::parts(nodes, id, kind, false, words, &mut plan);
+            }
+            Node::RegularExpressionNode { .. } => {
+                let node = node.as_regular_expression_node().unwrap();
+                let kind = kind_of(
+                    node.opening_loc().as_slice(),
+                    Some(node.closing_loc().as_slice()),
+                );
+                c.content(&node.content_loc(), node.unescaped(), kind);
+            }
+            Node::MatchLastLineNode { .. } => {
+                let node = node.as_match_last_line_node().unwrap();
+                let kind = kind_of(
+                    node.opening_loc().as_slice(),
+                    Some(node.closing_loc().as_slice()),
+                );
+                c.content(&node.content_loc(), node.unescaped(), kind);
+            }
+            Node::InterpolatedRegularExpressionNode { .. } => {
+                let node = node.as_interpolated_regular_expression_node().unwrap();
+                let kind = kind_of(
+                    node.opening_loc().as_slice(),
+                    Some(node.closing_loc().as_slice()),
+                );
+                Collector::parts(nodes, id, kind, false, false, &mut plan);
+            }
+            Node::InterpolatedMatchLastLineNode { .. } => {
+                let node = node.as_interpolated_match_last_line_node().unwrap();
+                let kind = kind_of(
+                    node.opening_loc().as_slice(),
+                    Some(node.closing_loc().as_slice()),
+                );
+                Collector::parts(nodes, id, kind, false, false, &mut plan);
+            }
+            Node::XStringNode { .. } => {
+                let node = node.as_x_string_node().unwrap();
+                c.content(&node.content_loc(), node.unescaped(), Kind::Double);
+            }
+            Node::InterpolatedXStringNode { .. } => {
+                Collector::parts(nodes, id, Kind::Double, false, false, &mut plan);
+            }
+            _ => {}
+        }
+    }
     c.strs
 }
 
@@ -411,35 +493,51 @@ impl Collector<'_> {
         }
     }
 
-    /// The parts of an interpolated literal: adjacent text parts are merged
-    /// and split at Parser's line boundaries (not in a `%W`/`%I` word).
-    fn parts(&mut self, parts: &NodeList<'_>, kind: Kind, acceptable: bool, words: bool) {
+    /// The parts of an interpolated literal (the children of node `id`):
+    /// adjacent text parts are merged and split at Parser's line boundaries
+    /// (not in a `%W`/`%I` word). Planned here and done when the walk
+    /// reaches each part, where the old walk's recursion did them.
+    fn parts(
+        nodes: &NodeIndex<'_>,
+        id: Id,
+        kind: Kind,
+        acceptable: bool,
+        words: bool,
+        plan: &mut HashMap<Id, Part>,
+    ) {
         let mut run: Vec<(usize, usize, Vec<u8>)> = vec![];
-        for part in parts.iter() {
+        let mut head = 0;
+        let end = nodes.subtree(id).end;
+        let mut child = id + 1;
+        while child < end {
+            let part = nodes.node(child);
             if let Some(s) = part.as_string_node()
                 && s.opening_loc().is_none()
             {
                 let (b, e) = range(&s.location());
                 if run.last().is_some_and(|r| r.1 != b) {
-                    self.flush(&run, kind, acceptable, words);
-                    run.clear();
+                    let run = std::mem::take(&mut run);
+                    plan.insert(head, Part::Run(run, kind, acceptable, words));
+                }
+                if run.is_empty() {
+                    head = child;
+                } else {
+                    plan.insert(child, Part::InRun);
                 }
                 run.push((b, e, s.unescaped().to_vec()));
-                continue;
-            }
-            if !run.is_empty() {
-                self.flush(&run, kind, acceptable, words);
-                run.clear();
-            }
-            if let Some(s) = part.as_string_node() {
-                // A literal of its own in a concatenation (`'a' 'b'`).
-                self.string(&s, acceptable, None);
             } else {
-                self.visit(&part);
+                if !run.is_empty() {
+                    let run = std::mem::take(&mut run);
+                    plan.insert(head, Part::Run(run, kind, acceptable, words));
+                }
+                if part.as_string_node().is_some() {
+                    plan.insert(child, Part::String(acceptable));
+                }
             }
+            child = nodes.subtree(child).end;
         }
         if !run.is_empty() {
-            self.flush(&run, kind, acceptable, words);
+            plan.insert(head, Part::Run(run, kind, acceptable, words));
         }
     }
 
@@ -485,89 +583,44 @@ fn opening_kind(opening: Option<Location<'_>>, closing: Option<Location<'_>>) ->
     }
 }
 
-impl<'pr> Visit<'pr> for Collector<'_> {
-    fn visit_string_node(&mut self, node: &StringNode<'pr>) {
-        self.string(node, false, None);
-    }
+/// What the old walk's `parts` did with a part of an interpolated literal.
+enum Part {
+    /// The first text part of a run of adjacent ones: the run, flushed here.
+    Run(Vec<(usize, usize, Vec<u8>)>, Kind, bool, bool),
+    /// A later text part of a run (flushed with its first).
+    InRun,
+    /// A literal of its own in a concatenation (`'a' 'b'`), with whether
+    /// its parent excuses it.
+    String(bool),
+}
 
-    fn visit_source_file_node(&mut self, node: &SourceFileNode<'pr>) {
+/// The `%w`/`%i`/`%W`/`%I` kind of an array's elements.
+fn words_of(node: &ArrayNode<'_>) -> Option<Kind> {
+    node.opening_loc().and_then(|o| {
+        let o = o.as_slice();
+        match o.get(..2) {
+            Some(b"%w") | Some(b"%i") => Some(Kind::Single {
+                open: o[2],
+                close: node.closing_loc().map_or(0, |c| c.as_slice()[0]),
+            }),
+            Some(b"%W") | Some(b"%I") => Some(Kind::Double),
+            _ => None,
+        }
+    })
+}
+
+impl Collector<'_> {
+    fn source_file(&mut self, node: &SourceFileNode<'_>, acceptable: bool) {
         let (b, e) = range(&node.location());
         self.strs.push(Str {
             begin: b,
             end: e,
             value: Some(self.path.to_vec()),
-            acceptable: false,
+            acceptable,
         });
     }
 
-    fn visit_array_node(&mut self, node: &ArrayNode<'pr>) {
-        let words = node.opening_loc().and_then(|o| {
-            let o = o.as_slice();
-            match o.get(..2) {
-                Some(b"%w") | Some(b"%i") => Some(Kind::Single {
-                    open: o[2],
-                    close: node.closing_loc().map_or(0, |c| c.as_slice()[0]),
-                }),
-                Some(b"%W") | Some(b"%I") => Some(Kind::Double),
-                _ => None,
-            }
-        });
-        for el in node.elements().iter() {
-            if let Some(s) = el.as_string_node() {
-                self.string(&s, true, words);
-            } else if let Some(s) = el.as_source_file_node() {
-                self.visit_source_file_node(&s);
-                if let Some(last) = self.strs.last_mut() {
-                    last.acceptable = true;
-                }
-            } else {
-                self.visit(&el);
-            }
-        }
-    }
-
-    fn visit_rescue_node(&mut self, node: &RescueNode<'pr>) {
-        // `rescue 'a', 'b'` is `(resbody (array ...))`.
-        for ex in node.exceptions().iter() {
-            if let Some(s) = ex.as_string_node() {
-                self.string(&s, true, None);
-            } else {
-                self.visit(&ex);
-            }
-        }
-        if let Some(r) = node.reference() {
-            self.visit(&r);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
-        if let Some(s) = node.subsequent() {
-            self.visit_rescue_node(&s);
-        }
-    }
-
-    fn visit_assoc_node(&mut self, node: &AssocNode<'pr>) {
-        for child in [node.key(), node.value()] {
-            if let Some(s) = child.as_string_node() {
-                self.string(&s, true, None);
-            } else if let Some(s) = child.as_source_file_node() {
-                self.visit_source_file_node(&s);
-                if let Some(last) = self.strs.last_mut() {
-                    last.acceptable = true;
-                }
-            } else {
-                self.visit(&child);
-            }
-        }
-    }
-
-    fn visit_interpolated_string_node(&mut self, node: &InterpolatedStringNode<'pr>) {
-        let words = node.opening_loc().is_none();
-        let kind = opening_kind(node.opening_loc(), node.closing_loc());
-        self.parts(&node.parts(), kind, true, words);
-    }
-
-    fn visit_symbol_node(&mut self, node: &SymbolNode<'pr>) {
+    fn symbol(&mut self, node: &SymbolNode<'_>) {
         let Some(opening) = node.opening_loc() else {
             return;
         };
@@ -580,58 +633,6 @@ impl<'pr> Visit<'pr> for Collector<'_> {
             self.lines(&segs, kind, false, &[]);
         }
     }
-
-    fn visit_interpolated_symbol_node(&mut self, node: &InterpolatedSymbolNode<'pr>) {
-        let words = node.opening_loc().is_none();
-        let kind = opening_kind(node.opening_loc(), node.closing_loc());
-        self.parts(&node.parts(), kind, false, words);
-    }
-
-    fn visit_regular_expression_node(&mut self, node: &RegularExpressionNode<'pr>) {
-        let kind = kind_of(
-            node.opening_loc().as_slice(),
-            Some(node.closing_loc().as_slice()),
-        );
-        self.content(&node.content_loc(), node.unescaped(), kind);
-    }
-
-    fn visit_match_last_line_node(&mut self, node: &MatchLastLineNode<'pr>) {
-        let kind = kind_of(
-            node.opening_loc().as_slice(),
-            Some(node.closing_loc().as_slice()),
-        );
-        self.content(&node.content_loc(), node.unescaped(), kind);
-    }
-
-    fn visit_interpolated_regular_expression_node(
-        &mut self,
-        node: &InterpolatedRegularExpressionNode<'pr>,
-    ) {
-        let kind = kind_of(
-            node.opening_loc().as_slice(),
-            Some(node.closing_loc().as_slice()),
-        );
-        self.parts(&node.parts(), kind, false, false);
-    }
-
-    fn visit_interpolated_match_last_line_node(
-        &mut self,
-        node: &InterpolatedMatchLastLineNode<'pr>,
-    ) {
-        let kind = kind_of(
-            node.opening_loc().as_slice(),
-            Some(node.closing_loc().as_slice()),
-        );
-        self.parts(&node.parts(), kind, false, false);
-    }
-
-    fn visit_x_string_node(&mut self, node: &XStringNode<'pr>) {
-        self.content(&node.content_loc(), node.unescaped(), Kind::Double);
-    }
-
-    fn visit_interpolated_x_string_node(&mut self, node: &InterpolatedXStringNode<'pr>) {
-        self.parts(&node.parts(), Kind::Double, false, false);
-    }
 }
 
 #[cfg(test)]
@@ -640,7 +641,7 @@ mod tests {
 
     fn values(src: &str) -> Vec<(String, Option<String>, bool)> {
         let result = ruby_prism::parse(src.as_bytes());
-        collect(src.as_bytes(), &result.node(), b"/x.rb")
+        collect(src.as_bytes(), &NodeIndex::build(&result.node()), b"/x.rb")
             .into_iter()
             .map(|s| {
                 (
