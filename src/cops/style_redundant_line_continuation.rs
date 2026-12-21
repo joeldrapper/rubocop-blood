@@ -21,9 +21,10 @@
 //!   `Buffer#line_range` has it, which is a CR before the line's LF when the
 //!   line ends in `\` + CR (`Buffer#source_lines` chomps the CR).
 
+use super::nodes::{Kind as NodeKind, NodeIndex};
 use crate::offense::{Edit, Offense, Severity};
 use crate::tokens::{Kind, Token, Tokens};
-use ruby_prism::{Node, Visit};
+use ruby_prism::Node;
 
 use super::mixins::reparsed_equivalence as re;
 
@@ -147,7 +148,7 @@ impl super::ConfiguredCop for Configured {
         scopes.ranges = candidates.clone();
         scopes.found = vec![None; candidates.len()];
         if !candidates.is_empty() {
-            scopes.visit(&root);
+            scopes.run(file.nodes());
         }
         let items: Vec<re::Item> = candidates
             .iter()
@@ -185,7 +186,7 @@ impl super::ConfiguredCop for Configured {
                         ranges: vec![(b, e)],
                         found: vec![None],
                     };
-                    scope.visit(&root);
+                    scope.run(file.nodes());
                     // `remove_trailing(range, 1)`: the whole one-character range.
                     let item = re::Item {
                         begin: b,
@@ -251,12 +252,24 @@ struct ScopeFinder {
     found: Vec<Option<(usize, usize)>>,
 }
 
-impl<'pr> Visit<'pr> for ScopeFinder {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        if !is_scope(&node) {
-            return;
+impl ScopeFinder {
+    /// The scopes in walk order (those ruby-prism's visitor enters through
+    /// `visit_branch_node_enter`, as the old walk saw them).
+    fn run(&mut self, nodes: &NodeIndex<'_>) {
+        for id in nodes.ids_of_any(&[
+            NodeKind::DefNode,
+            NodeKind::ClassNode,
+            NodeKind::ModuleNode,
+            NodeKind::SingletonClassNode,
+        ]) {
+            if nodes.entered(id) {
+                self.scope(nodes.node(id));
+            }
         }
-        let (s, e) = range_of(&node);
+    }
+
+    fn scope(&mut self, node: &Node<'_>) {
+        let (s, e) = range_of(node);
         // Ranges are sorted: only those inside this node can change.
         let lo = self.ranges.partition_point(|r| r.0 < s);
         for i in lo..self.ranges.len() {

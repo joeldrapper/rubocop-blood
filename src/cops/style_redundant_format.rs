@@ -98,7 +98,9 @@ impl super::ConfiguredCop for Cfg {
             offenses: vec![],
             errors: vec![],
         };
-        c.visit(&file.parse.node());
+        for (_, call) in file.nodes().calls() {
+            c.on_send(&call);
+        }
         let idx = file.source.line_index();
         for (at, crash) in c.errors {
             let (line, column) = idx.line_col(at);
@@ -209,13 +211,6 @@ impl<'pr> Visit<'pr> for PairFinder<'pr, '_> {
             return;
         }
         ruby_prism::visit_assoc_node(self, node);
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

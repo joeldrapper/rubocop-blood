@@ -28,13 +28,11 @@
 //! `recv.meth += v` / `||=` / `&&=` (`Call*WriteNode`) is visited too and has
 //! the `op_asgn` as its parent.
 
+use super::nodes::{Id, Kind, NodeIndex};
 use super::util::{ParserEq, column, line0, literal_block, offense};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{
-    BlockNode, CallAndWriteNode, CallNode, CallOperatorWriteNode, CallOrWriteNode, LambdaNode,
-    Location, Node, Visit,
-};
+use ruby_prism::{Location, Node};
 
 pub const COP_NAME: &str = "Style/RedundantEach";
 
@@ -84,10 +82,9 @@ impl super::ConfiguredCop for Cfg {
                 numblock: true,
             },
             stack: vec![],
-            hint: None,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        w.run(file.nodes());
         w.offenses
     }
 }
@@ -126,17 +123,11 @@ enum Parent {
     Recv(Option<usize>),
 }
 
-#[derive(Clone, Copy)]
-struct Hint {
-    loc: (usize, usize),
-    parent: Parent,
-}
-
 struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
     eq: ParserEq<'a>,
+    /// The Parser `send` ancestors that can matter (`frames`).
     stack: Vec<Frame<'pr>>,
-    hint: Option<Hint>,
     offenses: Vec<Offense>,
 }
 
@@ -157,9 +148,190 @@ fn range(l: &Location<'_>) -> (usize, usize) {
     (l.start() as usize, l.end() as usize)
 }
 
+fn same(a: &Node<'_>, b: &Node<'_>) -> bool {
+    let (la, lb) = (a.location(), b.location());
+    la.start() == lb.start() && la.end() == lb.end()
+}
+
+/// Whether `name` is one `on_send` can flag, as a cheap filter before
+/// looking at ancestors.
+fn flaggable(name: &[u8]) -> bool {
+    meth(name).is_some_and(|m| m != Meth::ReverseEach)
+}
+
+/// The Parser parent of the `CallNode` `id`, as far as this cop looks at it:
+/// a `send`/`csend` (or op-assign or target send) whose receiver it is, or
+/// the block or lambda whose lone body statement it is.
+fn parent_of(nodes: &NodeIndex<'_>, id: Id) -> Option<Parent> {
+    let me = nodes.node(id);
+    let p = nodes.parent(id)?;
+    let pn = nodes.node(p);
+    let recv = |r: Option<Node<'_>>, dot: Option<Location<'_>>| {
+        r.is_some_and(|r| same(&r, me))
+            .then(|| Parent::Recv(dot.map(|d| d.end() as usize)))
+    };
+    if let Some(c) = pn.as_call_node() {
+        return recv(c.receiver(), c.call_operator_loc());
+    }
+    if let Some(c) = pn.as_call_target_node() {
+        return recv(Some(c.receiver()), Some(c.call_operator_loc()));
+    }
+    if let Some(c) = pn.as_call_operator_write_node() {
+        return recv(c.receiver(), c.call_operator_loc());
+    }
+    if let Some(c) = pn.as_call_or_write_node() {
+        return recv(c.receiver(), c.call_operator_loc());
+    }
+    if let Some(c) = pn.as_call_and_write_node() {
+        return recv(c.receiver(), c.call_operator_loc());
+    }
+    let stmts = pn.as_statements_node()?;
+    if stmts.body().len() != 1 {
+        return None;
+    }
+    let g = nodes.parent_node(p)?;
+    (g.as_block_node().is_some() || g.as_lambda_node().is_some()).then_some(Parent::Block)
+}
+
+/// The old walk's ancestor stack at `id`, outermost first: the calls named
+/// like a `Meth` (with a selector) when `id` is not in their literal block,
+/// target sends, and op-assign sends when `id` is in their receiver.
+fn frames<'pr>(nodes: &NodeIndex<'pr>, id: Id) -> Vec<Frame<'pr>> {
+    let mut out = vec![];
+    let mut child = id;
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a);
+        let c = nodes.node(child);
+        let frame = |name: &[u8], receiver: Option<Node<'pr>>, sel: Option<Location<'pr>>| {
+            Some(Frame {
+                meth: meth(name)?,
+                receiver,
+                selector: range(&sel?),
+            })
+        };
+        let f = if let Some(n) = n.as_call_node() {
+            if literal_block(&n).is_some_and(|b| same(&b.as_node(), c)) {
+                None
+            } else {
+                frame(n.name().as_slice(), n.receiver(), n.message_loc())
+            }
+        } else if let Some(n) = n.as_call_target_node() {
+            frame(
+                n.name().as_slice(),
+                Some(n.receiver()),
+                Some(n.message_loc()),
+            )
+        } else if let Some(n) = n.as_call_operator_write_node() {
+            let r = n.receiver();
+            if r.as_ref().is_some_and(|r| same(r, c)) {
+                frame(n.read_name().as_slice(), r, n.message_loc())
+            } else {
+                None
+            }
+        } else if let Some(n) = n.as_call_or_write_node() {
+            let r = n.receiver();
+            if r.as_ref().is_some_and(|r| same(r, c)) {
+                frame(n.read_name().as_slice(), r, n.message_loc())
+            } else {
+                None
+            }
+        } else if let Some(n) = n.as_call_and_write_node() {
+            let r = n.receiver();
+            if r.as_ref().is_some_and(|r| same(r, c)) {
+                frame(n.read_name().as_slice(), r, n.message_loc())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.extend(f);
+        child = a;
+    }
+    out.reverse();
+    out
+}
+
 impl<'pr> Walker<'_, '_, 'pr> {
-    fn parent_of(&self, loc: (usize, usize)) -> Option<Parent> {
-        self.hint.filter(|h| h.loc == loc).map(|h| h.parent)
+    fn run(&mut self, nodes: &NodeIndex<'pr>) {
+        for id in nodes.ids_of_any(&[
+            Kind::CallNode,
+            Kind::CallOperatorWriteNode,
+            Kind::CallOrWriteNode,
+            Kind::CallAndWriteNode,
+        ]) {
+            let n = nodes.node(id);
+            if let Some(node) = n.as_call_node() {
+                let Some(sel) = node.message_loc() else {
+                    continue;
+                };
+                if !flaggable(node.name().as_slice()) {
+                    continue;
+                }
+                self.stack = frames(nodes, id);
+                let loc = range(&node.location());
+                let block = literal_block(&node);
+                let parent = parent_of(nodes, id);
+                let parent_dot_end = match parent {
+                    Some(Parent::Recv(d)) if block.is_none() => d,
+                    _ => None,
+                };
+                self.on_send(
+                    Send {
+                        start: loc.0,
+                        name: node.name().as_slice(),
+                        receiver: node.receiver(),
+                        block_pass: node
+                            .block()
+                            .is_some_and(|b| b.as_block_argument_node().is_some()),
+                        selector: sel,
+                        dot: node.call_operator_loc(),
+                        parent_is_block: block.is_some() || matches!(parent, Some(Parent::Block)),
+                        parent_dot_end,
+                    },
+                    |eq| eq.sexp(&node.as_node()),
+                );
+            } else if let Some(node) = n.as_call_operator_write_node() {
+                if !flaggable(node.read_name().as_slice()) {
+                    continue;
+                }
+                self.stack = frames(nodes, id);
+                self.op_asgn(
+                    node.location().start() as usize,
+                    node.read_name().as_slice(),
+                    || node.receiver(),
+                    node.message_loc(),
+                    node.call_operator_loc(),
+                    node.is_safe_navigation(),
+                );
+            } else if let Some(node) = n.as_call_or_write_node() {
+                if !flaggable(node.read_name().as_slice()) {
+                    continue;
+                }
+                self.stack = frames(nodes, id);
+                self.op_asgn(
+                    node.location().start() as usize,
+                    node.read_name().as_slice(),
+                    || node.receiver(),
+                    node.message_loc(),
+                    node.call_operator_loc(),
+                    node.is_safe_navigation(),
+                );
+            } else if let Some(node) = n.as_call_and_write_node() {
+                if !flaggable(node.read_name().as_slice()) {
+                    continue;
+                }
+                self.stack = frames(nodes, id);
+                self.op_asgn(
+                    node.location().start() as usize,
+                    node.read_name().as_slice(),
+                    || node.receiver(),
+                    node.message_loc(),
+                    node.call_operator_loc(),
+                    node.is_safe_navigation(),
+                );
+            }
+        }
     }
 
     fn on_send(&mut self, s: Send<'pr>, sexp: impl FnOnce(&ParserEq<'_>) -> Vec<u8>) {
@@ -265,42 +437,6 @@ impl<'pr> Walker<'_, '_, 'pr> {
         None
     }
 
-    /// Visits a send's receiver (as its Parser parent) and its other
-    /// children, with the send on the ancestor stack when it can matter.
-    fn with_frame(
-        &mut self,
-        name: &[u8],
-        receiver: impl Fn() -> Option<Node<'pr>>,
-        selector: Option<Location<'pr>>,
-        dot: Option<Location<'pr>>,
-        rest: impl FnOnce(&mut Self),
-    ) {
-        let pushed = match (meth(name), selector) {
-            (Some(m), Some(sel)) => {
-                self.stack.push(Frame {
-                    meth: m,
-                    receiver: receiver(),
-                    selector: range(&sel),
-                });
-                true
-            }
-            _ => false,
-        };
-        if let Some(r) = receiver() {
-            let saved = self.hint.take();
-            self.hint = Some(Hint {
-                loc: range(&r.location()),
-                parent: Parent::Recv(dot.map(|d| d.end() as usize)),
-            });
-            self.visit(&r);
-            self.hint = saved;
-        }
-        rest(self);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
     fn op_asgn(
         &mut self,
         start: usize,
@@ -342,163 +478,5 @@ impl<'pr> Walker<'_, '_, 'pr> {
                 },
             );
         }
-    }
-
-    /// A block or lambda body: a lone statement has the block as its parent.
-    fn block_body(&mut self, body: Option<Node<'pr>>) {
-        let Some(body) = body else { return };
-        let saved = self.hint.take();
-        if let Some(stmts) = body.as_statements_node() {
-            let list = stmts.body();
-            if list.len() == 1 {
-                let only = list.iter().next().unwrap();
-                self.hint = Some(Hint {
-                    loc: range(&only.location()),
-                    parent: Parent::Block,
-                });
-            }
-        }
-        self.visit(&body);
-        self.hint = saved;
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        let loc = range(&node.location());
-        let block = literal_block(node);
-        let parent = self.parent_of(loc);
-        self.hint = None;
-        if let Some(sel) = node.message_loc() {
-            let parent_dot_end = match parent {
-                Some(Parent::Recv(d)) if block.is_none() => d,
-                _ => None,
-            };
-            self.on_send(
-                Send {
-                    start: loc.0,
-                    name: node.name().as_slice(),
-                    receiver: node.receiver(),
-                    block_pass: node
-                        .block()
-                        .is_some_and(|b| b.as_block_argument_node().is_some()),
-                    selector: sel,
-                    dot: node.call_operator_loc(),
-                    parent_is_block: block.is_some() || matches!(parent, Some(Parent::Block)),
-                    parent_dot_end,
-                },
-                |eq| eq.sexp(&node.as_node()),
-            );
-        }
-        let args = node.arguments();
-        let block_node = node.block();
-        self.with_frame(
-            node.name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            |w| {
-                if let Some(a) = &args {
-                    w.visit_arguments_node(a);
-                }
-                if let Some(b) = &block_node
-                    && b.as_block_argument_node().is_some()
-                {
-                    w.visit(b);
-                }
-            },
-        );
-        if let Some(b) = block {
-            self.visit_block_node(&b);
-        }
-    }
-
-    fn visit_block_node(&mut self, node: &BlockNode<'pr>) {
-        if let Some(p) = node.parameters() {
-            self.visit(&p);
-        }
-        self.block_body(node.body());
-    }
-
-    fn visit_lambda_node(&mut self, node: &LambdaNode<'pr>) {
-        if let Some(p) = node.parameters() {
-            self.visit(&p);
-        }
-        self.block_body(node.body());
-    }
-
-    fn visit_call_target_node(&mut self, node: &ruby_prism::CallTargetNode<'pr>) {
-        // `recv.meth, b = ...`: a `meth=` send with a dot.
-        self.hint = None;
-        self.with_frame(
-            node.name().as_slice(),
-            || Some(node.receiver()),
-            Some(node.message_loc()),
-            Some(node.call_operator_loc()),
-            |_| {},
-        );
-    }
-
-    fn visit_call_operator_write_node(&mut self, node: &CallOperatorWriteNode<'pr>) {
-        self.hint = None;
-        self.op_asgn(
-            node.location().start() as usize,
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            node.is_safe_navigation(),
-        );
-        let value = node.value();
-        self.with_frame(
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            |_| {},
-        );
-        self.visit(&value);
-    }
-
-    fn visit_call_or_write_node(&mut self, node: &CallOrWriteNode<'pr>) {
-        self.hint = None;
-        self.op_asgn(
-            node.location().start() as usize,
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            node.is_safe_navigation(),
-        );
-        let value = node.value();
-        self.with_frame(
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            |_| {},
-        );
-        self.visit(&value);
-    }
-
-    fn visit_call_and_write_node(&mut self, node: &CallAndWriteNode<'pr>) {
-        self.hint = None;
-        self.op_asgn(
-            node.location().start() as usize,
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            node.is_safe_navigation(),
-        );
-        let value = node.value();
-        self.with_frame(
-            node.read_name().as_slice(),
-            || node.receiver(),
-            node.message_loc(),
-            node.call_operator_loc(),
-            |_| {},
-        );
-        self.visit(&value);
     }
 }

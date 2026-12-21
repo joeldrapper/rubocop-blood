@@ -70,6 +70,23 @@ impl super::ConfiguredCop for Cfg {
         if !memmem(src, b"require") {
             return vec![];
         }
+        // An offense needs two `require`s (or `require_relative`s) without
+        // `&.`: the call and an older sibling. Skip building the tree when
+        // the file has fewer.
+        let (mut req, mut rel) = (0u32, 0u32);
+        for (_, c) in file.nodes().calls() {
+            if c.is_safe_navigation() {
+                continue;
+            }
+            match c.name().as_slice() {
+                b"require" => req += 1,
+                b"require_relative" => rel += 1,
+                _ => {}
+            }
+        }
+        if req < 2 && rel < 2 {
+            return vec![];
+        }
         let mut b = Builder {
             nodes: vec![],
             ruby34: self.ruby34,

@@ -30,9 +30,10 @@
 //! without arguments (`a.!=`) makes the block raise `NoMethodError`: no
 //! offense, and the same cop error.
 
+use super::nodes::Kind;
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, IfNode, Node, UnlessNode, Visit};
+use ruby_prism::{CallNode, IfNode, Node, UnlessNode};
 
 pub const COP_NAME: &str = "Style/NegatedIfElseCondition";
 
@@ -79,7 +80,24 @@ impl super::ConfiguredCop for Configured {
             corrected_depth: 0,
             out: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // Subtree ends of the `if`/`unless` ancestors whose correction was
+        // applied (the old walk's `corrected_depth` while inside them).
+        let mut corrected: Vec<super::nodes::Id> = vec![];
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            while corrected.last().is_some_and(|&end| id >= end) {
+                corrected.pop();
+            }
+            w.corrected_depth = corrected.len();
+            let node = nodes.node(id);
+            let shape = match node.as_if_node() {
+                Some(n) => w.if_shape(&n),
+                None => w.unless_shape(&node.as_unless_node().expect("an UnlessNode")),
+            };
+            if w.on_if(shape) {
+                corrected.push(nodes.subtree(id).end);
+            }
+        }
         for o in &mut w.out {
             o.correction_safe = self.safe;
         }
@@ -364,23 +382,5 @@ impl<'a, 'f> Walker<'a, 'f> {
         }
         self.out.push(offense);
         corrected
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        let shape = self.if_shape(node);
-        let corrected = self.on_if(shape);
-        self.corrected_depth += usize::from(corrected);
-        ruby_prism::visit_if_node(self, node);
-        self.corrected_depth -= usize::from(corrected);
-    }
-
-    fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        let shape = self.unless_shape(node);
-        let corrected = self.on_if(shape);
-        self.corrected_depth += usize::from(corrected);
-        ruby_prism::visit_unless_node(self, node);
-        self.corrected_depth -= usize::from(corrected);
     }
 }

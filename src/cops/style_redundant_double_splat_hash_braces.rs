@@ -26,11 +26,13 @@
 //!   `loc.dot`: the corrector block raises `NoMethodError`, reproduced as a
 //!   cop error (the offense is dropped but its location stays taken).
 
+use super::nodes::Kind;
 use super::util::{column, line0, send_range};
 use crate::config::{Config, CopConfig};
 use crate::corrector::Corrector;
 use crate::offense::{Offense, Severity};
 use ruby_prism::{AssocSplatNode, CallNode, HashNode, Node, Visit};
+use std::borrow::Borrow;
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/RedundantDoubleSplatHashBraces";
@@ -69,13 +71,29 @@ impl super::NativeCop for RedundantDoubleSplatHashBraces {
 
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
+        let nodes = file.nodes();
         let mut w = Walker {
             file,
             stack: vec![],
             seen: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (id, node) in nodes.of(Kind::HashNode) {
+            // The old walk's stack: the ancestors (and the node) that
+            // ruby-prism's visitor entered through `visit_branch_node_enter`.
+            w.stack.clear();
+            w.stack.extend(
+                nodes
+                    .ancestors(id)
+                    .filter(|&a| nodes.entered(a))
+                    .map(|a| nodes.node(a)),
+            );
+            w.stack.reverse();
+            if nodes.entered(id) {
+                w.stack.push(node);
+            }
+            w.on_hash(&node.as_hash_node().expect("a HashNode"));
+        }
         w.offenses
     }
 }
@@ -102,22 +120,22 @@ enum Parent {
 
 /// The Parser parent of `stack[i]` (never a call with a literal block,
 /// whose parent is the `block`).
-fn parser_parent(stack: &[Node<'_>], i: usize) -> Parent {
-    let child = &stack[i];
+fn parser_parent<'pr, N: Borrow<Node<'pr>>>(stack: &[N], i: usize) -> Parent {
+    let child = stack[i].borrow();
     if i == 0 {
         return Parent::Other;
     }
     let mut j = i - 1;
-    if stack[j].as_arguments_node().is_some() {
+    if stack[j].borrow().as_arguments_node().is_some() {
         if j == 0 {
             return Parent::Other;
         }
         j -= 1;
     }
-    let p = &stack[j];
+    let p = stack[j].borrow();
     let is_recv = |r: Option<Node<'_>>| r.is_some_and(|r| same(&r, child));
     if p.as_call_node().is_some() {
-        if j > 0 && stack[j - 1].as_match_write_node().is_some() {
+        if j > 0 && stack[j - 1].borrow().as_match_write_node().is_some() {
             return Parent::Other;
         }
         return Parent::Call(j);
@@ -169,8 +187,8 @@ fn has_literal_block(call: &CallNode<'_>) -> bool {
 }
 
 /// `mergeable?` for the Parser `send` of the `CallNode` at `stack[i]`.
-fn mergeable_call(stack: &[Node<'_>], i: usize) -> bool {
-    let call = stack[i].as_call_node().expect("a call");
+fn mergeable_call<'pr, N: Borrow<Node<'pr>>>(stack: &[N], i: usize) -> bool {
+    let call = stack[i].borrow().as_call_node().expect("a call");
     if !is_merge(call.name().as_slice()) {
         return false;
     }
@@ -350,7 +368,7 @@ impl<'pr> Visit<'pr> for MergeCollector<'_, 'pr> {
 
 struct Walker<'a, 'f, 'pr> {
     file: &'a super::FileContext<'f>,
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     /// `current_offense_locations`.
     seen: HashSet<(usize, usize)>,
     offenses: Vec<Offense>,
@@ -465,20 +483,5 @@ impl<'pr> Walker<'_, '_, 'pr> {
             return Err(());
         }
         Ok(c)
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    fn visit_hash_node(&mut self, node: &HashNode<'pr>) {
-        self.on_hash(node);
-        ruby_prism::visit_hash_node(self, node);
     }
 }

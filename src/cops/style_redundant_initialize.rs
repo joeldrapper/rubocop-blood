@@ -25,9 +25,10 @@
 //! an empty line range, so their comments never count, and comments after
 //! the def up to the next statement do count.
 
+use super::nodes::Kind;
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{DefNode, Node, Visit};
+use ruby_prism::{DefNode, Node};
 use std::collections::HashSet;
 
 pub const COP_NAME: &str = "Style/RedundantInitialize";
@@ -86,7 +87,31 @@ impl super::ConfiguredCop for Configured {
             stack: vec![],
             out: vec![],
         };
-        c.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for (id, node) in nodes.of(Kind::DefNode) {
+            // The old walk's stack: the nodes ruby-prism's visitor entered
+            // through `visit_branch_node_enter`, plus the clauses it reaches
+            // through typed fields (statements, `else`, `rescue`, `ensure`).
+            let kept = |a| {
+                nodes.entered(a)
+                    || matches!(
+                        nodes.kind(a),
+                        Kind::StatementsNode | Kind::ElseNode | Kind::RescueNode | Kind::EnsureNode
+                    )
+            };
+            c.stack.clear();
+            c.stack.extend(
+                nodes
+                    .ancestors(id)
+                    .filter(|&a| kept(a))
+                    .map(|a| nodes.node(a)),
+            );
+            c.stack.reverse();
+            if kept(id) {
+                c.stack.push(node);
+            }
+            c.check(&node.as_def_node().expect("a DefNode"));
+        }
         for o in &mut c.out {
             o.correction_safe = self.safe;
         }
@@ -101,7 +126,7 @@ struct Checker<'a, 'f, 'pr> {
     /// 0-based first line of every comment (`comment_index`).
     comment_lines: HashSet<usize>,
     /// Ancestors of the node being visited (the node itself on top).
-    stack: Vec<Node<'pr>>,
+    stack: Vec<&'a Node<'pr>>,
     out: Vec<Offense>,
 }
 
@@ -258,6 +283,7 @@ impl<'pr> Checker<'_, '_, 'pr> {
             .rev()
             .skip(1)
             .filter(|n| n.as_statements_node().is_none())
+            .copied()
             .collect();
         let Some(p) = anc.first() else {
             return last_line;
@@ -464,21 +490,6 @@ impl<'pr> Checker<'_, '_, 'pr> {
             .or_else(|| n.rescue_clause().map(|r| self.start_line(&r.as_node())))
     }
 
-    /// Pushes `node` unless the generic `visit` already did.
-    fn push_once(&mut self, node: Node<'pr>) -> bool {
-        let l = node.location();
-        let dup = self.stack.last().is_some_and(|t| {
-            let tl = t.location();
-            tl.start() == l.start()
-                && tl.end() == l.end()
-                && std::mem::discriminant(t) == std::mem::discriminant(&node)
-        });
-        if !dup {
-            self.stack.push(node);
-        }
-        !dup
-    }
-
     /// The def among a call's Parser children `args`: the next one's line,
     /// or the parent's (`close`).
     fn args_end(&self, args: &[Node<'pr>], ds: usize, de: usize, close: usize) -> usize {
@@ -507,54 +518,5 @@ pub fn first_child_symbol(n: &Node<'_>) -> Option<Vec<u8>> {
         d.receiver().is_none().then(|| d.name().as_slice().to_vec())
     } else {
         None
-    }
-}
-
-impl<'pr> Visit<'pr> for Checker<'_, '_, 'pr> {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        self.stack.push(node);
-    }
-
-    fn visit_branch_node_leave(&mut self) {
-        self.stack.pop();
-    }
-
-    // Clauses the default visitor reaches without `visit` (and so without
-    // `visit_branch_node_enter`) still belong on the ancestor stack.
-    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
-        let pushed = self.push_once(node.as_node());
-        ruby_prism::visit_statements_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_else_node(&mut self, node: &ruby_prism::ElseNode<'pr>) {
-        let pushed = self.push_once(node.as_node());
-        ruby_prism::visit_else_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
-        let pushed = self.push_once(node.as_node());
-        ruby_prism::visit_rescue_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
-        let pushed = self.push_once(node.as_node());
-        ruby_prism::visit_ensure_node(self, node);
-        if pushed {
-            self.stack.pop();
-        }
-    }
-
-    fn visit_def_node(&mut self, node: &DefNode<'pr>) {
-        self.check(node);
-        ruby_prism::visit_def_node(self, node);
     }
 }
