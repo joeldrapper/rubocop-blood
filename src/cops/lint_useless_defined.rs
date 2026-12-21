@@ -21,7 +21,7 @@
 use super::util::offense;
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{DefinedNode, Node, Visit};
+use ruby_prism::{DefinedNode, Node};
 
 pub const COP_NAME: &str = "Lint/UselessDefined";
 
@@ -52,7 +52,9 @@ impl super::NativeCop for UselessDefined {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, n) in file.nodes().of(super::nodes::Kind::DefinedNode) {
+            w.on_defined(&n.as_defined_node().unwrap());
+        }
         w.offenses
     }
 }
@@ -72,8 +74,8 @@ fn argument_type(node: &Node<'_>) -> Option<&'static str> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_defined_node(&mut self, node: &DefinedNode<'pr>) {
+impl Walker {
+    fn on_defined(&mut self, node: &DefinedNode<'_>) {
         if let Some(ty) = argument_type(&node.value()) {
             let loc = node.location();
             self.offenses.push(offense(
@@ -87,6 +89,5 @@ impl<'pr> Visit<'pr> for Walker {
                 None,
             ));
         }
-        ruby_prism::visit_defined_node(self, node);
     }
 }

@@ -38,7 +38,7 @@
 use super::util::{literal_block, offense, send_range};
 use crate::config::{Config, CopConfig, Value};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/UselessDefaultValueArgument";
 
@@ -101,7 +101,9 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        for (_, c) in file.nodes().calls() {
+            w.on_block_call(&c);
+        }
         w.offenses
     }
 }
@@ -286,12 +288,5 @@ impl Walker<'_> {
         if let Some(r) = inner.receiver() {
             self.check(call, &r);
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_block_call(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

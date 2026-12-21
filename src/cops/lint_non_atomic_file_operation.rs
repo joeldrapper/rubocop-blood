@@ -40,6 +40,7 @@
 //!   operation that is the condition itself) is upstream's
 //!   `Parser::ClobberingError`, reported on the operation's send.
 
+use super::nodes::Kind;
 use super::util::ParserEq;
 use super::util::{column, is_const, is_global_const, line0, parser_args, send_range};
 use crate::config::{Config, CopConfig};
@@ -111,7 +112,23 @@ impl super::ConfiguredCop for Cfg {
             seen: HashSet::new(),
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        for id in nodes.ids_of_any(&[Kind::IfNode, Kind::UnlessNode]) {
+            // A guard's IfNode/UnlessNode (an `in` pattern) is Parser's
+            // `if_guard`: its parts are visited, it is not an `if`.
+            if nodes
+                .parent(id)
+                .is_some_and(|p| nodes.kind(p) == Kind::InNode)
+            {
+                continue;
+            }
+            let node = nodes.node(id);
+            if let Some(i) = node.as_if_node() {
+                w.on_if_node(&i);
+            } else {
+                w.on_unless_node(&node.as_unless_node().unwrap());
+            }
+        }
         w.offenses
     }
 }
@@ -597,8 +614,8 @@ impl<'pr> Visit<'pr> for HeredocSearch {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_, '_> {
-    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+impl Walker<'_, '_> {
+    fn on_if_node(&mut self, node: &ruby_prism::IfNode<'_>) {
         let has_else_branch = match node.subsequent() {
             None => false,
             Some(s) => s.as_if_node().is_some() || else_has_body(s.as_else_node()),
@@ -614,10 +631,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             has_else_branch,
             end_keyword: node.end_keyword_loc().map(|l| span(&l)),
         });
-        ruby_prism::visit_if_node(self, node);
     }
 
-    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+    fn on_unless_node(&mut self, node: &ruby_prism::UnlessNode<'_>) {
         self.on_if(&Cond {
             node: node.as_node(),
             keyword: Some(span(&node.unless_keyword_loc())),
@@ -627,28 +643,5 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             has_else_branch: else_has_body(node.else_clause()),
             end_keyword: node.end_keyword_loc().map(|l| span(&l)),
         });
-        ruby_prism::visit_unless_node(self, node);
-    }
-
-    fn visit_in_node(&mut self, node: &ruby_prism::InNode<'pr>) {
-        // A guard's IfNode/UnlessNode is Parser's `if_guard`: visit its
-        // parts without treating it as an `if`.
-        let pattern = node.pattern();
-        if let Some(i) = pattern.as_if_node() {
-            self.visit(&i.predicate());
-            if let Some(s) = i.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else if let Some(u) = pattern.as_unless_node() {
-            self.visit(&u.predicate());
-            if let Some(s) = u.statements() {
-                self.visit_statements_node(&s);
-            }
-        } else {
-            self.visit(&pattern);
-        }
-        if let Some(s) = node.statements() {
-            self.visit_statements_node(&s);
-        }
     }
 }

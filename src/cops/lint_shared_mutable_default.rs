@@ -30,7 +30,7 @@
 use super::util::{offense, send_range};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 
 pub const COP_NAME: &str = "Lint/SharedMutableDefault";
 
@@ -64,7 +64,9 @@ impl super::NativeCop for SharedMutableDefault {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker { offenses: vec![] };
-        w.visit(&file.parse.node());
+        for (_, c) in file.nodes().calls() {
+            w.on_send(&c);
+        }
         w.offenses
     }
 }
@@ -159,12 +161,5 @@ impl Walker {
                 None,
             ));
         }
-    }
-}
-
-impl<'pr> Visit<'pr> for Walker {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }

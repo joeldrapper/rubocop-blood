@@ -41,7 +41,7 @@ use super::util::{offense, send_range, whole_lines_removal};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Offense, Severity};
 use crate::source::SourceFile;
-use ruby_prism::{CallNode, Node, Visit};
+use ruby_prism::{CallNode, Node};
 use std::os::unix::ffi::OsStrExt;
 
 pub const COP_NAME: &str = "Lint/RequireRelativeSelfPath";
@@ -100,7 +100,9 @@ impl super::ConfiguredCop for Cfg {
             name,
             offenses: vec![],
         };
-        v.visit(&file.parse.node());
+        for (_, c) in file.nodes().calls() {
+            v.on_send(&c);
+        }
         v.offenses
     }
 }
@@ -451,13 +453,6 @@ fn push_char(out: &mut Vec<u8>, cp: u32) {
     if let Some(c) = char::from_u32(cp) {
         let mut buf = [0u8; 4];
         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-    }
-}
-
-impl<'pr> Visit<'pr> for Visitor<'_> {
-    fn visit_call_node(&mut self, node: &CallNode<'pr>) {
-        self.on_send(node);
-        ruby_prism::visit_call_node(self, node);
     }
 }
 

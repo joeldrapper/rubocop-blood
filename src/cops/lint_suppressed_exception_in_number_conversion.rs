@@ -38,10 +38,11 @@
 //! * Exception list sources are each exception node's source (a splat
 //!   includes its `*`).
 
+use super::nodes::Kind;
 use super::util::{is_global_const, offense, parser_args};
 use crate::config::{Config, CopConfig};
 use crate::offense::{Edit, Offense, Severity};
-use ruby_prism::{BeginNode, CallNode, Node, RescueModifierNode, RescueNode, Visit};
+use ruby_prism::{BeginNode, CallNode, Node, RescueModifierNode, RescueNode};
 
 pub const COP_NAME: &str = "Lint/SuppressedExceptionInNumberConversion";
 
@@ -88,7 +89,27 @@ impl super::ConfiguredCop for Cfg {
             src: &file.source.raw,
             offenses: vec![],
         };
-        w.visit(&file.parse.node());
+        let nodes = file.nodes();
+        // A `begin` holding nothing but a rescue modifier reports it itself;
+        // the old walk then visited the modifier's children without
+        // visiting the modifier.
+        let mut wrapped_by: Option<u32> = None;
+        for id in nodes.ids_of_any(&[Kind::BeginNode, Kind::RescueModifierNode]) {
+            let node = nodes.node(id);
+            if let Some(begin) = node.as_begin_node() {
+                if w.on_begin(&begin) {
+                    wrapped_by = Some(id);
+                }
+            } else {
+                let m = node.as_rescue_modifier_node().unwrap();
+                if wrapped_by.is_some()
+                    && nodes.parent(id).and_then(|p| nodes.parent(p)) == wrapped_by
+                {
+                    continue;
+                }
+                w.on_rescue_modifier(&m, None);
+            }
+        }
         w.offenses
     }
 }
@@ -279,8 +300,9 @@ impl Walker<'_> {
     }
 }
 
-impl<'pr> Visit<'pr> for Walker<'_> {
-    fn visit_begin_node(&mut self, node: &BeginNode<'pr>) {
+impl Walker<'_> {
+    /// Whether the `begin` reported its lone rescue modifier.
+    fn on_begin(&mut self, node: &BeginNode<'_>) -> bool {
         if let Some(rescue) = node.rescue_clause() {
             self.on_rescue_begin(node, &rescue);
         } else if node.begin_keyword_loc().is_some()
@@ -291,15 +313,9 @@ impl<'pr> Visit<'pr> for Walker<'_> {
         {
             let l = node.location();
             self.on_rescue_modifier(&m, Some((l.start() as usize, l.end() as usize)));
-            // Visit the modifier's children without reporting it again.
-            ruby_prism::visit_rescue_modifier_node(self, &m);
-            return;
+            // The modifier's children are still checked, the modifier not again.
+            return true;
         }
-        ruby_prism::visit_begin_node(self, node);
-    }
-
-    fn visit_rescue_modifier_node(&mut self, node: &RescueModifierNode<'pr>) {
-        self.on_rescue_modifier(node, None);
-        ruby_prism::visit_rescue_modifier_node(self, node);
+        false
     }
 }
