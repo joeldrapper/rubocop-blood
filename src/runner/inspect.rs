@@ -22,7 +22,9 @@
 //!    Prism parses cleanly at the target version skips the bridge; and when
 //!    every cop is a core one, a file Prism rejects at the target version
 //!    gets `Lint/Syntax`'s offenses from Prism's errors
-//!    (`cops::lint_syntax`) and skips the bridge too.
+//!    (`cops::lint_syntax`) and skips the bridge too. At targets 2.7 to
+//!    3.2, where upstream parses with the Parser gem, a file `old_syntax`
+//!    finds that gem accepts skips the bridge as well.
 //! 4. `Severity`/`AutoCorrect` overrides for Rust's offenses; annotation of
 //!    every message; directives mark disabled offenses. For a file a plugin
 //!    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
@@ -791,9 +793,14 @@ enum SyntaxVerdict {
 /// files count, since a plugin may turn other files into Ruby first
 /// (rubocop-md does).
 fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdict {
-    let Some(version) = plan.prism_version else {
-        return SyntaxVerdict::Unknown("upstream parses with the Parser gem".into());
+    let old_target = match plan.prism_version {
+        Some(_) => None,
+        None => match old_syntax_target(plan) {
+            Ok(t) => Some(t),
+            Err(why) => return SyntaxVerdict::Unknown(why.into()),
+        },
     };
+    let version = plan.prism_version.unwrap_or(ruby_prism::Version::CRuby3_3);
     // Extensions are process-wide and load with each configuration, so a
     // plan made before discovery can't know them; read them now.
     if plan.config.extensions_loaded() && !core_ruby_file(path) {
@@ -809,6 +816,11 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     match crate::source::encodings::recognize_encoding(raw) {
         Ok(None) => {}
         Ok(Some(e)) if e == utf8 => {}
+        Ok(Some(_)) if old_target.is_some() => {
+            return SyntaxVerdict::Unknown(
+                "the Parser gem reads it in the encoding its magic comment names".into(),
+            );
+        }
         Ok(Some(e)) => return other_encoding_syntax(version, raw, e),
         Err(_) => {
             return SyntaxVerdict::Unknown("its magic comment names an unknown encoding".into());
@@ -831,6 +843,16 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
     let result = super::profile::time("(Prism parse for Lint/Syntax)", || {
         ruby_prism::parse_with_options(buffer, &opts)
     });
+    if let Some(target) = old_target {
+        if result.errors().next().is_some() {
+            return SyntaxVerdict::Unknown("Prism rejects it at Ruby 3.3".into());
+        }
+        return match super::old_syntax::required(&result.node(), buffer) {
+            Ok(v) if v <= target => regexp_verdict(&result.node(), false),
+            Ok(_) => SyntaxVerdict::Unknown("it has syntax newer than the target Ruby".into()),
+            Err(why) => SyntaxVerdict::Unknown(why.into()),
+        };
+    }
     if result.errors().next().is_some() {
         let ruby_version = plan.config.target_ruby_version();
         return match crate::cops::lint_syntax::prism_offenses(buffer, version, ruby_version) {
@@ -848,6 +870,19 @@ fn prism_syntax(plan: &ConfigPlan, path: &Path, src: &SourceFile) -> SyntaxVerdi
         };
     }
     regexp_verdict(&result.node(), false)
+}
+
+/// The target (see [`super::old_syntax`]) when upstream parses with the
+/// Parser gem at a target this runner decides syntax for natively.
+fn old_syntax_target(plan: &ConfigPlan) -> Result<u32, &'static str> {
+    if plan.config.parser_engine() != "parser_whitequark" {
+        return Err("upstream parses with an engine the runner doesn't check");
+    }
+    let target = super::old_syntax::target(plan.config.target_ruby_version());
+    if !(super::old_syntax::OLDEST..33).contains(&target) {
+        return Err("upstream parses with the Parser gem at a target the runner doesn't check");
+    }
+    Ok(target)
 }
 
 /// `Clean` unless [`RegexpCheck`] doubts a regexp or symbol in the tree.
