@@ -31,7 +31,8 @@ Why:
   with Prism). Upstream behaviour is defined by what users actually run.
 
 What "pinned" means in practice: the differential harness runs against
-exactly `gem 'rubocop', '1.92.3'`; every cop port reads the 1.92.3 source
+exactly `gem 'rubocop', '1.92.3'` and the dependency versions above
+(`bench/pinned_gems.rb` checks them); every cop port reads the 1.92.3 source
 (the `v1.92.3` tag of rubocop/rubocop); upgrading is a deliberate, separate
 task with its own differential run, never a side effect.
 

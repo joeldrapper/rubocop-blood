@@ -61,6 +61,7 @@ require 'open3'
 require 'optparse'
 require 'shellwords'
 require 'tmpdir'
+require_relative 'pinned_gems'
 
 HERE = File.expand_path(__dir__)
 ROOT = File.dirname(HERE)
@@ -89,6 +90,7 @@ OptionParser.new do |o|
   o.on('--show N', Integer) { |v| opts[:show] = v }
   o.on('--allow-bridged') { opts[:allow_bridged] = true }
 end.parse!
+PinnedGems.check!
 opts[:cache] ||= File.join(opts[:corpus], 'upstream-cache')
 opts[:args] = ["-#{opts[:autocorrect]}", *opts[:args]] if opts[:autocorrect]
 

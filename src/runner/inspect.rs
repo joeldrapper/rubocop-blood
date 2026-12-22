@@ -1368,6 +1368,30 @@ impl<'pr> ruby_prism::Visit<'pr> for RegexpCheck {
     }
 }
 
+/// `MigrationFileSkippable#already_migrated_file?`: rubocop-rails prepends
+/// it to `Cop::Base`, where it drops every offense (core cops' too) in a
+/// migration whose timestamp is not after `AllCops: MigratedSchemaVersion`
+/// (its default config sets that to 19700101000000).
+fn already_migrated(config: &crate::config::Config, path: &Path) -> bool {
+    let Some(version) = config
+        .all_cops("MigratedSchemaVersion")
+        .filter(|v| v.truthy())
+    else {
+        return false;
+    };
+    path.file_name()
+        .is_some_and(|name| migrated_by(name.as_encoded_bytes(), version.to_s().as_bytes()))
+        && config.extension_loaded("rubocop-rails")
+}
+
+/// Whether the first `/\d{14}/` in a file name is at most `version`,
+/// compared as strings.
+fn migrated_by(name: &[u8], version: &[u8]) -> bool {
+    name.windows(14)
+        .find(|w| w.iter().all(u8::is_ascii_digit))
+        .is_some_and(|timestamp| timestamp <= version)
+}
+
 /// Native cops on one source. With `correcting`, each offense's correction
 /// is merged into its cop's corrector (`Base#attempt_correction`) and the
 /// non-empty ones are added to `corrections`.
@@ -1386,6 +1410,7 @@ fn run_native(
 ) {
     let config = &plan.config;
     let len = fctx.source.raw.len();
+    let migrated = already_migrated(config, fctx.path);
     // The shared walk, timed on its own rather than charged to the first
     // cop that reads it.
     super::profile::time("(node index)", || {
@@ -1434,7 +1459,11 @@ fn run_native(
         let mut cop_corrector = Corrector::new(len);
         // Where each `ClobberingError` was raised (the visited node).
         let mut clobbers: Vec<(usize, usize)> = vec![];
-        for mut o in super::profile::time(name, || cop.investigate(fctx)) {
+        let mut found = super::profile::time(name, || cop.investigate(fctx));
+        if migrated {
+            found.clear();
+        }
+        for mut o in found {
             if o.edits.is_empty()
                 && let Some(c) = &o.corrector
             {
@@ -1758,14 +1787,11 @@ fn pass(
                 bridged.clear();
                 native_correcting.clear();
                 native_others.clear();
-                syntax_offenses = Some(syntax_offenses_of(
-                    ctx,
-                    plan,
-                    path,
-                    cc.as_ref(),
-                    &order,
-                    errors,
-                ));
+                syntax_offenses = Some(if already_migrated(config, path) {
+                    vec![]
+                } else {
+                    syntax_offenses_of(ctx, plan, path, cc.as_ref(), &order, errors)
+                });
             }
             _ => {}
         }
@@ -2137,8 +2163,11 @@ fn pass(
             } else {
                 &offenses
             };
-            let res =
+            let mut res =
                 directives::redundant_disables(dir_src, cc, &*plan.index, &dcfg, &ropts, seen);
+            if already_migrated(config, path) {
+                res.offenses.clear();
+            }
             let cop_config = plan.badge_config(REDUNDANT_DIRECTIVE_COP);
             let corrects =
                 ac.is_some_and(|m| correct::autocorrect_enabled(&cop_config, m, ctx.editor_mode));
@@ -2576,5 +2605,22 @@ mod core_ruby_file_tests {
         for f in ["README.md", "a.erb", "bin/rails", ".rb", "Gemfile.lock"] {
             assert!(!core_ruby_file(Path::new(f)), "{f}");
         }
+    }
+}
+
+#[cfg(test)]
+mod migrated_tests {
+    use super::migrated_by;
+
+    #[test]
+    fn migrations_up_to_the_schema_version_are_migrated() {
+        let version = b"20240101000000";
+        assert!(migrated_by(b"20230101000000_create_a.rb", version));
+        assert!(migrated_by(b"20240101000000_create_a.rb", version));
+        assert!(!migrated_by(b"20240101000001_create_a.rb", version));
+        assert!(!migrated_by(b"2023_create_a.rb", version));
+        // The first 14 digits count, wherever they are.
+        assert!(migrated_by(b"v2_202301010000009.rb", version));
+        assert!(!migrated_by(b"20230101000000_create_a.rb", b""));
     }
 }

@@ -457,9 +457,9 @@ impl ParserEq<'_> {
             // A `%w`/`%i` element has no opening of its own, so `string`
             // would read its escapes as a `"..."`'s: in a transcoded file an
             // escaped non-ASCII one keeps comparing its source text.
-            let words = n
-                .opening_loc()
-                .is_some_and(|o| o.as_slice().starts_with(b"%w") || o.as_slice().starts_with(b"%i"));
+            let words = n.opening_loc().is_some_and(|o| {
+                o.as_slice().starts_with(b"%w") || o.as_slice().starts_with(b"%i")
+            });
             for e in &n.elements() {
                 let raw = e.as_string_node().filter(|s| {
                     words
@@ -471,7 +471,8 @@ impl ParserEq<'_> {
                 let isym = e.as_symbol_node().filter(|y| {
                     self.transcoded
                         && !y.unescaped().is_ascii()
-                        && n.opening_loc().is_some_and(|o| o.as_slice().starts_with(b"%I"))
+                        && n.opening_loc()
+                            .is_some_and(|o| o.as_slice().starts_with(b"%I"))
                 });
                 if let Some(s) = raw {
                     out.extend_from_slice(b" (str?raw");
@@ -853,7 +854,10 @@ impl ParserEq<'_> {
     pub fn block_params(&self, params: Option<Node<'_>>) -> BlockParams {
         self.try_block_params(params.as_ref()).unwrap_or_else(|| {
             let mut out = b"(args?".to_vec();
-            bytes(&mut out, params.map_or(&[][..], |p| p.location().as_slice()));
+            bytes(
+                &mut out,
+                params.map_or(&[][..], |p| p.location().as_slice()),
+            );
             out.push(b')');
             BlockParams::Args(out)
         })
@@ -891,6 +895,12 @@ impl ParserEq<'_> {
         self.body_node(&mut out, body);
         out.remove(0);
         out
+    }
+
+    /// [`Self::equal`] of a node and a Parser body ([`Self::body_sexp`]).
+    pub fn equals_body(&self, node: &Node<'_>, body: Node<'_>) -> bool {
+        let (a, b) = (self.sexp(node), self.body_sexp(Some(body)));
+        a == b || complex_eq_sexps(&a, &b)
     }
 
     /// A Parser assignment target (`for` variable, multiple assignment,
@@ -1686,7 +1696,11 @@ impl ParserEq<'_> {
                 return 1;
             }
             let enc = (kind != Lit::Regexp && !content.contains(&b'\\'))
-                .then(|| crate::source::encodings::recognize_encoding(self.src).ok().flatten())
+                .then(|| {
+                    crate::source::encodings::recognize_encoding(self.src)
+                        .ok()
+                        .flatten()
+                })
                 .flatten();
             let utf8 = enc.and_then(|e| Some((e.to_utf8(content)?, e.to_utf8(unescaped)?)));
             let Some((c, u)) = utf8 else {
@@ -1703,14 +1717,22 @@ impl ParserEq<'_> {
 
     /// [`Self::str_parts`] for a value Parser sees as is (UTF-8, binary,
     /// or already re-encoded).
-    fn str_parts_utf8(&self, content: &[u8], unescaped: &[u8], kind: Lit, out: &mut Vec<u8>) -> usize {
+    fn str_parts_utf8(
+        &self,
+        content: &[u8],
+        unescaped: &[u8],
+        kind: Lit,
+        out: &mut Vec<u8>,
+    ) -> usize {
         if kind == Lit::Squiggly {
             let lines = |s: &[u8]| s.split_inclusive(|&b| b == b'\n').count();
             if lines(content) > 1 && lines(content) == lines(unescaped) {
                 let pairs = content
                     .split_inclusive(|&b| b == b'\n')
                     .zip(unescaped.split_inclusive(|&b| b == b'\n'));
-                return pairs.map(|(c, u)| self.str_parts_utf8(c, u, kind, out)).sum();
+                return pairs
+                    .map(|(c, u)| self.str_parts_utf8(c, u, kind, out))
+                    .sum();
             }
             let pre;
             let pre = if self.stale_heredoc_hash {

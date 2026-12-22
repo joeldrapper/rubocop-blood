@@ -312,6 +312,8 @@ struct P {
     parens: bool,
     /// Send: an argument is a `&&`/`||`.
     logical_arg: bool,
+    /// If: the child is its condition; the `if`'s index in the stack.
+    condition_of: Option<usize>,
 }
 
 impl P {
@@ -852,6 +854,7 @@ impl<'pr> Finder<'_, '_, 'pr> {
                     e.t = T::If;
                     e.flag = x.if_keyword_loc().is_none();
                     e.first = same(&x.predicate(), c);
+                    e.condition_of = e.first.then_some(j);
                     e.next_sib = if e.first {
                         x.statements().is_some()
                     } else if x.statements().is_some_and(|s| same(&s.as_node(), c)) {
@@ -867,6 +870,7 @@ impl<'pr> Finder<'_, '_, 'pr> {
                 if !guard {
                     e.t = T::If;
                     e.first = same(&x.predicate(), c);
+                    e.condition_of = e.first.then_some(j);
                     // (if cond else_body then_body)
                     e.next_sib = if e.first {
                         x.else_clause().is_some()
@@ -1074,9 +1078,64 @@ impl<'pr> Finder<'_, '_, 'pr> {
         // ignored_macro?
         self.cfg.ignore_macros
             && s.receiver().is_none()
-            && in_macro_scope(chain, 0)
+            && self.in_macro_scope(chain, 0)
             && !self.cfg.included_macros.iter().any(|m| m == name)
             && !self.cfg.included_patterns.iter().any(|p| p.is_match(name))
+    }
+
+    /// `in_macro_scope?` of `chain[k]`.
+    fn in_macro_scope(&self, chain: &[P], k: usize) -> bool {
+        let Some(p) = chain.get(k + 1) else {
+            return true; // root?
+        };
+        match p.t {
+            T::Class | T::Module | T::Sclass => true,
+            T::Block if p.ctor => true,
+            T::Kwbegin | T::Begin | T::Block => self.in_macro_scope(chain, k + 1),
+            T::If => {
+                p.condition_of.is_none_or(|i| self.condition_is_branch(i))
+                    && self.in_macro_scope(chain, k + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the `if`/`unless` at `stack[i]` has a branch equal to its
+    /// condition. Upstream's `(if _condition <%0 _>)` finds the node among
+    /// the branches by `==`, so it takes such a condition (`if puts 1 then
+    /// puts 1 end`) for a branch.
+    fn condition_is_branch(&self, i: usize) -> bool {
+        let (condition, statements, other) = if let Some(x) = self.stack[i].as_if_node() {
+            (x.predicate(), x.statements(), x.subsequent())
+        } else if let Some(x) = self.stack[i].as_unless_node() {
+            let other = x.else_clause().map(|e| e.as_node());
+            (x.predicate(), x.statements(), other)
+        } else {
+            return false;
+        };
+        let other = match other {
+            Some(o) => match o.as_else_node() {
+                Some(e) => e.statements().map(|s| s.as_node()),
+                None => Some(o), // elsif
+            },
+            None => None,
+        };
+        let encoding = self.file.source.encoding();
+        let parser = &self.cfg.parser;
+        let eq = super::util::ParserEq {
+            src: self.src,
+            file_path: Some(self.file.path.as_os_str().as_encoded_bytes()),
+            fold_signed_numeric: parser.whitequark,
+            legacy_static_regexp: parser.whitequark && parser.target < 3.3,
+            it_blocks: self.cfg.it_block,
+            stale_heredoc_hash: false,
+            transcoded: !encoding.is_binary() && encoding.name != "UTF-8",
+            numblock: parser.target >= 2.7,
+        };
+        [statements.map(|s| s.as_node()), other]
+            .into_iter()
+            .flatten()
+            .any(|branch| eq.equals_body(&condition, branch))
     }
 
     fn do_end_block_in_command_arguments(&self, s: &Subject<'_, 'pr>, chain: &[P]) -> bool {
@@ -1525,20 +1584,6 @@ fn shorthand_call_receiver(node: &Node<'_>, child: &Node<'_>) -> Option<bool> {
     Some(recv.is_some_and(|r| same(&r, child)))
 }
 
-/// `in_macro_scope?` of `chain[k]`.
-fn in_macro_scope(chain: &[P], k: usize) -> bool {
-    let Some(p) = chain.get(k + 1) else {
-        return true; // root?
-    };
-    match p.t {
-        T::Class | T::Module | T::Sclass => true,
-        T::Block if p.ctor => true,
-        T::Kwbegin | T::Begin | T::Block => in_macro_scope(chain, k + 1),
-        T::If if !p.first => in_macro_scope(chain, k + 1),
-        _ => false,
-    }
-}
-
 /// The parent of `chain[k]`, skipping a block (`node.parent.any_block_type?
 /// ? node.parent.parent : node.parent`).
 fn parent_skipping_block(chain: &[P], k: usize) -> Option<(usize, &P)> {
@@ -1937,6 +1982,29 @@ mod tests {
         assert_eq!(run(src, "  IgnoreMacros: false\n").len(), 5);
         assert_eq!(run(src, "  AllowedMethods: [foo, bar]\n").len(), 2);
         assert_eq!(run(src, "  AllowedPatterns: ['\\Ay']\n").len(), 3);
+    }
+
+    #[test]
+    fn a_condition_equal_to_a_branch_is_in_macro_scope() {
+        for src in [
+            "if puts 1 then puts 1 else puts 1 end\n",
+            "if puts 1 then a else puts  1 end\n",
+            "unless puts 1 then puts(1) end\n",
+            "puts 1 if puts 1\n",
+            "if yield 1 then yield 1 end\n",
+            "if (puts 1; foo 2) then puts 1; foo 2 end\n",
+            "if foo { puts 1 } then foo { puts 1 } end\n",
+        ] {
+            assert_eq!(run(src, ""), vec![], "{src}");
+        }
+        for src in [
+            "if puts 1 then puts 2 end\n",
+            "if puts 1 then puts 1; a end\n",
+            "if puts 1 then a elsif puts 1 then b end\n",
+            "while puts 1 do puts 1 end\n",
+        ] {
+            assert!(!run(src, "").is_empty(), "{src}");
+        }
     }
 
     #[test]
