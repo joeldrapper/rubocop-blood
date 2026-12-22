@@ -12,6 +12,9 @@
 set -euo pipefail
 CORPUS=${CORPUS:-/home/user/corpus}
 HERE=$(cd "$(dirname "$0")" && pwd)
+# RuboCop and its dependencies at the pinned versions, before the plugins,
+# whose installation would bring in the newest ones.
+ruby "$HERE/pinned_gems.rb" --install
 mkdir -p "$CORPUS/src" "$CORPUS/default"
 grep -v '^#' "$HERE/corpus.txt" | while read -r name repo sha role; do
   [ -z "$name" ] && continue

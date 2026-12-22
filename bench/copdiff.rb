@@ -35,6 +35,7 @@ require 'json'
 require 'open3'
 require 'optparse'
 require 'tmpdir'
+require_relative 'pinned_gems'
 
 ROOT = File.expand_path('..', __dir__)
 CORPUS = ENV.fetch('CORPUS', '/home/user/corpus')
@@ -53,6 +54,7 @@ OptionParser.new do |o|
   o.on('--jobs N', Integer) { |v| opts[:jobs] = v }
   o.on('--allow-bridged') { opts[:allow_bridged] = true }
 end.parse!(argv)
+PinnedGems.check!
 abort 'usage: ruby bench/copdiff.rb [options] COPS DIR... [-- ARGS]' if argv.size < 2
 cops = argv.shift
 dirs = argv.flat_map do |d|
