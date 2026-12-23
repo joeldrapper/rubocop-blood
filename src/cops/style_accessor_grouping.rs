@@ -102,7 +102,13 @@ impl super::NativeCop for AccessorGrouping {
 
 impl super::ConfiguredCop for Config {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
-        let (offenses, errors) = run(file.source, file.parse, file.nodes(), self);
+        let (offenses, errors) = run(
+            file.source,
+            file.parse,
+            file.nodes(),
+            self,
+            super::util::ParserEq::for_file(file),
+        );
         for e in errors {
             file.cop_error(e);
         }
@@ -117,6 +123,7 @@ pub fn run(
     parse: &ruby_prism::ParseResult<'_>,
     nodes: &super::nodes::NodeIndex<'_>,
     cfg: &Config,
+    eq: super::util::ParserEq<'_>,
 ) -> (Vec<Offense>, Vec<super::CopError>) {
     // `processed_source.lines`: the buffer's lines up to a `__END__`.
     let nlines = match parse.data_loc() {
@@ -125,6 +132,7 @@ pub fn run(
     };
     let mut v = Checker {
         cfg,
+        eq,
         nodes,
         ends: std::cell::OnceCell::new(),
         src: source,
@@ -374,7 +382,11 @@ impl Config {
     /// node types with no `send` children (and for a nested class-like
     /// node, whose single-`send` body its own `on_class` checks with the
     /// same parent, so upstream's duplicate offense is dropped).
-    fn parser_children<'pr>(&self, x: Node<'pr>) -> Option<Container<'pr>> {
+    fn parser_children<'pr>(
+        &self,
+        x: Node<'pr>,
+        eq: &super::util::ParserEq<'_>,
+    ) -> Option<Container<'pr>> {
         let n = |o: Option<Node<'pr>>| o.map_or(Ch::Nil, Ch::N);
         if let Some(call) = x.as_call_node() {
             if let Some(b) = super::util::literal_block(&call) {
@@ -424,9 +436,10 @@ impl Config {
                 },
             };
             let kids = vec![Ch::N(i.predicate()), stmts_ch(i.statements()), els];
+            let is_branch = eq.condition_is_branch(&i.as_node());
             return Some(Container {
                 kids,
-                macro_scope: vec![false, true, true],
+                macro_scope: vec![is_branch, true, true],
             });
         }
         if let Some(u) = x.as_unless_node() {
@@ -434,9 +447,10 @@ impl Config {
                 .else_clause()
                 .map_or(Ch::Nil, |e| stmts_ch(e.statements()));
             let kids = vec![Ch::N(u.predicate()), els, stmts_ch(u.statements())];
+            let is_branch = eq.condition_is_branch(&u.as_node());
             return Some(Container {
                 kids,
-                macro_scope: vec![false, true, true],
+                macro_scope: vec![is_branch, true, true],
             });
         }
         if let Some(w) = x.as_while_node() {
@@ -658,6 +672,8 @@ fn logical_assignment<'pr>(x: &Node<'pr>) -> Option<(Ch<'pr>, Node<'pr>)> {
 }
 
 struct Checker<'a> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'a>,
     cfg: &'a Config,
     nodes: &'a super::nodes::NodeIndex<'a>,
     /// [`parser_node_ends`], computed on first use.
@@ -700,7 +716,7 @@ impl Checker<'_> {
                         (Container::new(header, true), Some(i))
                     } else {
                         let Ch::N(x) = ch else { unreachable!() };
-                        match self.cfg.parser_children(x) {
+                        match self.cfg.parser_children(x, &self.eq) {
                             Some(c) => (c, None),
                             None => return,
                         }
@@ -1251,6 +1267,7 @@ mod tests {
             &parse,
             &crate::cops::nodes::NodeIndex::build(&parse.node()),
             &cfg,
+            crate::cops::util::ParserEq::plain(src.as_bytes()),
         )
         .0
         .into_iter()
@@ -1332,6 +1349,7 @@ mod tests {
             &parse,
             &crate::cops::nodes::NodeIndex::build(&parse.node()),
             &cfg,
+            crate::cops::util::ParserEq::plain(src.as_bytes()),
         );
         assert!(offs.is_empty());
         assert_eq!(errs.len(), 1);

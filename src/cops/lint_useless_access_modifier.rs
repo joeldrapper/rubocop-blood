@@ -118,6 +118,7 @@ impl super::NativeCop for UselessAccessModifier {
 impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let mut w = Walker {
+            eq: super::util::ParserEq::for_file(file),
             src: &file.source.raw,
             cfg: self,
             child_macro: true,
@@ -152,6 +153,8 @@ impl Frame {
 }
 
 struct Walker<'a> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'a>,
     src: &'a [u8],
     cfg: &'a Cfg,
     /// Whether the Parser children of the node being visited are in macro
@@ -518,7 +521,8 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     }
 
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
-        self.visit_in(&node.predicate(), false);
+        let in_macro = self.child_macro && self.eq.condition_is_branch(&node.as_node());
+        self.visit_in(&node.predicate(), in_macro);
         if let Some(s) = node.statements() {
             self.visit_statements_node(&s);
         }
@@ -528,7 +532,8 @@ impl<'pr> Visit<'pr> for Walker<'_> {
     }
 
     fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
-        self.visit_in(&node.predicate(), false);
+        let in_macro = self.child_macro && self.eq.condition_is_branch(&node.as_node());
+        self.visit_in(&node.predicate(), in_macro);
         if let Some(s) = node.statements() {
             self.visit_statements_node(&s);
         }

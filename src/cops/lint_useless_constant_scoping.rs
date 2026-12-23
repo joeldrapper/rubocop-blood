@@ -526,7 +526,8 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             else_stmts.and_then(|e| single_stmts(e.statements())),
             here,
         );
-        self.scope = false;
+        self.scope =
+            here && super::util::ParserEq::for_file(self.file).condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = here;
         if let Some(s) = node.statements() {
@@ -551,7 +552,8 @@ impl<'pr> Visit<'pr> for Walker<'_, '_> {
             single_stmts(node.statements()),
             here,
         );
-        self.scope = false;
+        self.scope =
+            here && super::util::ParserEq::for_file(self.file).condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = here;
         if let Some(s) = node.statements() {

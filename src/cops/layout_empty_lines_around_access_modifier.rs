@@ -119,6 +119,7 @@ impl super::ConfiguredCop for Settings {
         let idx = src.line_index();
         let enabled = |line0: usize| file.enabled_line(COP_NAME, line0);
         let mut c = Checker {
+            eq: super::util::ParserEq::for_file(file),
             src,
             raw: &src.raw,
             idx,
@@ -232,6 +233,8 @@ struct Cand {
 type Raise = &'static str;
 
 struct Checker<'a> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'a>,
     src: &'a SourceFile,
     raw: &'a [u8],
     idx: &'a LineIndex,
@@ -633,6 +636,17 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Visits an `if`'s condition, in macro scope `scope`. `right` is the
+    /// Parser node after it in the `if`.
+    fn condition(&mut self, node: &Node<'_>, scope: bool, right: Option<Sib>) {
+        self.scope = scope;
+        if scope && let Some(call) = bare_call(node) {
+            let cand = self.candidate(&call, Parent::Other, right);
+            self.check(cand);
+        }
+        self.visit(node);
+    }
+
     /// Visits a body owned by `owner`.
     fn body(&mut self, node: &Node<'_>, owner: Owner) {
         if node.as_statements_node().is_some() {
@@ -775,8 +789,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
         let own = self.scope;
-        self.scope = false;
-        self.visit(&node.predicate());
+        let is_branch = own && self.eq.condition_is_branch(&node.as_node());
+        let right = self.body_sib(node.statements());
+        self.condition(&node.predicate(), is_branch, right);
         self.scope = own;
         let after = match node.subsequent() {
             None => None,
@@ -808,8 +823,9 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 
     fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
         let own = self.scope;
-        self.scope = false;
-        self.visit(&node.predicate());
+        let is_branch = own && self.eq.condition_is_branch(&node.as_node());
+        let right = self.body_sib(node.else_clause().and_then(|e| e.statements()));
+        self.condition(&node.predicate(), is_branch, right);
         self.scope = own;
         // Parser: `(if cond else_body body)`, visited in that order.
         if let Some(e) = node.else_clause()
