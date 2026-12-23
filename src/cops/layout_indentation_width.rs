@@ -1261,7 +1261,8 @@ impl<'a, 'f, 'pr> Visit<'pr> for Checker<'a, 'f, 'pr> {
     fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
         let here = self.here_of(&node.as_node());
         self.on_if(&node.as_node(), range(&node.as_node()).0, here);
-        self.scope = false;
+        self.scope =
+            here && super::util::ParserEq::for_file(self.file).condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = here;
         if let Some(s) = node.statements() {
@@ -1275,7 +1276,8 @@ impl<'a, 'f, 'pr> Visit<'pr> for Checker<'a, 'f, 'pr> {
     fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         let here = self.here_of(&node.as_node());
         self.on_if(&node.as_node(), range(&node.as_node()).0, here);
-        self.scope = false;
+        self.scope =
+            here && super::util::ParserEq::for_file(self.file).condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = here;
         if let Some(s) = node.statements() {

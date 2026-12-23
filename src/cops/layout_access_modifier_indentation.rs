@@ -440,7 +440,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
 
     fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
         let here = self.0.here;
-        self.0.visit_in(&node.predicate(), false);
+        let scope = here
+            && super::util::ParserEq::for_file(self.0.file).condition_is_branch(&node.as_node());
+        self.0.visit_in(&node.predicate(), scope);
         if let Some(s) = node.statements() {
             self.0.visit_in(&s.as_node(), here);
         }
@@ -451,7 +453,9 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, '_> {
 
     fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
         let here = self.0.here;
-        self.0.visit_in(&node.predicate(), false);
+        let scope = here
+            && super::util::ParserEq::for_file(self.0.file).condition_is_branch(&node.as_node());
+        self.0.visit_in(&node.predicate(), scope);
         if let Some(s) = node.statements() {
             self.0.visit_in(&s.as_node(), here);
         }

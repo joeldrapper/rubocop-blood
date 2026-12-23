@@ -7,7 +7,7 @@
 //!
 //! * `in_macro_scope?` walks Parser parents: the root, `class`/`module`/
 //!   `sclass`, a class constructor (`Class.new ...` send or its block), or a
-//!   `begin`/`kwbegin`/block/`if` (not its condition) that is itself in macro
+//!   `begin`/`kwbegin`/block/`if` (its condition only when equal to a branch) that is itself in macro
 //!   scope. Prism's `StatementsNode` is transparent: a body of one statement
 //!   is that statement, of two or more an implicit `begin`; `(...)` is a
 //!   `begin`, `begin ... end` (without `rescue`/`else`/`ensure`) a `kwbegin`
@@ -121,6 +121,7 @@ impl super::ConfiguredCop for Configured {
         let idx = src.line_index();
         let comments = associated_comments(&src.raw, &crate::directives::comments(file.parse), idx);
         let mut w = Walker {
+            eq: super::util::ParserEq::for_file(file),
             cfg: self,
             src,
             raw: &src.raw,
@@ -389,6 +390,8 @@ enum Link {
 // The walk.
 
 struct Walker<'a, 'pr> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'a>,
     cfg: &'a Configured,
     src: &'a SourceFile,
     raw: &'a [u8],
@@ -447,8 +450,13 @@ impl<'a, 'pr> Walker<'a, 'pr> {
         if p.as_parentheses_node().is_some() {
             return Link::Wrapper(i - 1);
         }
-        if let Some(f) = p.as_if_node() {
-            if f.subsequent().is_some_and(|s| same(&s, me)) {
+        if p.as_if_node().is_some() || p.as_unless_node().is_some() {
+            // An `elsif`, or the condition (or a pattern's guard).
+            let elsif = p
+                .as_if_node()
+                .and_then(|f| f.subsequent())
+                .is_some_and(|s| same(&s, me));
+            if elsif || self.eq.condition_is_branch(p) {
                 return Link::Wrapper(i - 1);
             }
             return Link::Other;

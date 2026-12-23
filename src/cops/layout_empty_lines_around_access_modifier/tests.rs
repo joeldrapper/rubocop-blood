@@ -177,3 +177,18 @@ fn last_line_raises() {
         vec![(1, "undefined method `any_block_type?' for nil".to_string())]
     );
 }
+
+#[test]
+fn a_condition_equal_to_a_branch_is_a_modifier() {
+    let positions = |src: &str| -> Vec<(usize, usize)> {
+        run(src, "").0.iter().map(|o| (o.0, o.1)).collect()
+    };
+    assert_eq!(
+        positions("class A\n  if private\n    private\n  end\nend\n"),
+        [(2, 6), (3, 5)]
+    );
+    assert_eq!(
+        positions("class A\n  if private\n    public\n  end\nend\n"),
+        [(3, 5)]
+    );
+}

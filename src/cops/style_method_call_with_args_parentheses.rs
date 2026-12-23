@@ -1093,49 +1093,12 @@ impl<'pr> Finder<'_, '_, 'pr> {
             T::Block if p.ctor => true,
             T::Kwbegin | T::Begin | T::Block => self.in_macro_scope(chain, k + 1),
             T::If => {
-                p.condition_of.is_none_or(|i| self.condition_is_branch(i))
-                    && self.in_macro_scope(chain, k + 1)
+                p.condition_of.is_none_or(|i| {
+                    super::util::ParserEq::for_file(self.file).condition_is_branch(&self.stack[i])
+                }) && self.in_macro_scope(chain, k + 1)
             }
             _ => false,
         }
-    }
-
-    /// Whether the `if`/`unless` at `stack[i]` has a branch equal to its
-    /// condition. Upstream's `(if _condition <%0 _>)` finds the node among
-    /// the branches by `==`, so it takes such a condition (`if puts 1 then
-    /// puts 1 end`) for a branch.
-    fn condition_is_branch(&self, i: usize) -> bool {
-        let (condition, statements, other) = if let Some(x) = self.stack[i].as_if_node() {
-            (x.predicate(), x.statements(), x.subsequent())
-        } else if let Some(x) = self.stack[i].as_unless_node() {
-            let other = x.else_clause().map(|e| e.as_node());
-            (x.predicate(), x.statements(), other)
-        } else {
-            return false;
-        };
-        let other = match other {
-            Some(o) => match o.as_else_node() {
-                Some(e) => e.statements().map(|s| s.as_node()),
-                None => Some(o), // elsif
-            },
-            None => None,
-        };
-        let encoding = self.file.source.encoding();
-        let parser = &self.cfg.parser;
-        let eq = super::util::ParserEq {
-            src: self.src,
-            file_path: Some(self.file.path.as_os_str().as_encoded_bytes()),
-            fold_signed_numeric: parser.whitequark,
-            legacy_static_regexp: parser.whitequark && parser.target < 3.3,
-            it_blocks: self.cfg.it_block,
-            stale_heredoc_hash: false,
-            transcoded: !encoding.is_binary() && encoding.name != "UTF-8",
-            numblock: parser.target >= 2.7,
-        };
-        [statements.map(|s| s.as_node()), other]
-            .into_iter()
-            .flatten()
-            .any(|branch| eq.equals_body(&condition, branch))
     }
 
     fn do_end_block_in_command_arguments(&self, s: &Subject<'_, 'pr>, chain: &[P]) -> bool {

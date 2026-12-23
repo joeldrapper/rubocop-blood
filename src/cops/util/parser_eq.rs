@@ -114,17 +114,7 @@ pub fn parser_it_blocks(config: &crate::config::Config) -> bool {
 
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
 pub fn parser_sexp(src: &[u8], node: &Node<'_>) -> Vec<u8> {
-    ParserEq {
-        src,
-        file_path: None,
-        fold_signed_numeric: false,
-        legacy_static_regexp: false,
-        it_blocks: false,
-        stale_heredoc_hash: false,
-        transcoded: false,
-        numblock: true,
-    }
-    .sexp(node)
+    ParserEq::plain(src).sexp(node)
 }
 
 /// A call's Parser arguments: its arguments, then a `&blk` block pass.
@@ -163,7 +153,64 @@ enum Lit {
     Regexp,
 }
 
-impl ParserEq<'_> {
+impl<'a> ParserEq<'a> {
+    /// Parser node `==` in `src`, without a file's configuration (see
+    /// [`parser_sexp`]).
+    pub fn plain(src: &'a [u8]) -> ParserEq<'a> {
+        ParserEq {
+            src,
+            file_path: None,
+            fold_signed_numeric: false,
+            legacy_static_regexp: false,
+            it_blocks: false,
+            stale_heredoc_hash: false,
+            transcoded: false,
+            numblock: true,
+        }
+    }
+
+    /// Parser node `==` in `file`.
+    pub fn for_file(file: &'a crate::cops::FileContext<'_>) -> ParserEq<'a> {
+        let encoding = file.source.encoding();
+        let whitequark = file.config.parser_engine() == "parser_whitequark";
+        let target = file.config.target_ruby_version();
+        ParserEq {
+            src: &file.source.raw,
+            file_path: Some(file.path.as_os_str().as_encoded_bytes()),
+            fold_signed_numeric: whitequark,
+            legacy_static_regexp: whitequark && target < 3.3,
+            it_blocks: parser_it_blocks(file.config),
+            stale_heredoc_hash: false,
+            transcoded: !encoding.is_binary() && encoding.name != "UTF-8",
+            numblock: target >= 2.7,
+        }
+    }
+
+    /// Whether `node`, an `if` or `unless` of any form, has a branch equal
+    /// to its condition. rubocop-ast's `in_macro_scope?` looks for a node
+    /// among the branches of its parent by `==` (`(if _condition <%0 _>)`),
+    /// so it takes such a condition for a branch: in `if private then
+    /// private end` both are access modifiers.
+    pub fn condition_is_branch(&self, node: &Node<'_>) -> bool {
+        let (condition, statements, other) = if let Some(x) = node.as_if_node() {
+            (x.predicate(), x.statements(), x.subsequent())
+        } else if let Some(x) = node.as_unless_node() {
+            let other = x.else_clause().map(|e| e.as_node());
+            (x.predicate(), x.statements(), other)
+        } else {
+            return false;
+        };
+        // An `else`'s body, or an `elsif`.
+        let other = other.and_then(|o| match o.as_else_node() {
+            Some(e) => e.statements().map(|s| s.as_node()),
+            None => Some(o),
+        });
+        [statements.map(|s| s.as_node()), other]
+            .into_iter()
+            .flatten()
+            .any(|branch| self.equals_body(&condition, branch))
+    }
+
     pub fn sexp(&self, node: &Node<'_>) -> Vec<u8> {
         let mut out = vec![];
         self.sx(node, &mut out);
@@ -2271,6 +2318,43 @@ mod tests {
             );
         }
         same
+    }
+
+    #[test]
+    fn finds_conditions_equal_to_a_branch() {
+        let is_branch = |src: &str| {
+            let parse = ruby_prism::parse(src.as_bytes());
+            let root = parse.node();
+            let node = root
+                .as_program_node()
+                .unwrap()
+                .statements()
+                .body()
+                .iter()
+                .next();
+            ParserEq::plain(src.as_bytes()).condition_is_branch(&node.unwrap())
+        };
+        for src in [
+            "if private then private end",
+            "if private then a else private end",
+            "unless private then private() end",
+            "unless private then a else private end",
+            "private if private",
+            "private ? a : private",
+            "if (a; b) then a; b end",
+        ] {
+            assert!(is_branch(src), "{src}");
+        }
+        for src in [
+            "if private then public end",
+            "if private then private; a end",
+            "if private then (private) end",
+            "if private then a elsif private then b end",
+            "if private then end",
+            "while private do private end",
+        ] {
+            assert!(!is_branch(src), "{src}");
+        }
     }
 
     #[test]

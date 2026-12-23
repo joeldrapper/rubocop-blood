@@ -119,10 +119,18 @@ impl super::ConfiguredCop for Settings {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let idx = file.source.line_index();
         let enabled = |b, e| file.enabled_lines(COP_NAME, b, e);
+        let eq = super::util::ParserEq::for_file(file);
         let (offenses, errors) = if self.macros.is_empty() {
-            check_indexed(&file.source.raw, idx, file.nodes(), self, &enabled)
+            check_indexed(&file.source.raw, idx, file.nodes(), self, eq, &enabled)
         } else {
-            check(&file.source.raw, idx, &file.parse.node(), self, &enabled)
+            check(
+                &file.source.raw,
+                idx,
+                &file.parse.node(),
+                self,
+                eq,
+                &enabled,
+            )
         };
         for begin in errors {
             let (line, column) = idx.line_col(begin);
@@ -145,9 +153,11 @@ pub fn check(
     idx: &LineIndex,
     root: &Node<'_>,
     cfg: &Settings,
+    eq: super::util::ParserEq<'_>,
     enabled: &dyn Fn(usize, usize) -> bool,
 ) -> (Vec<Offense>, Vec<usize>) {
     let mut v = Checker {
+        eq,
         src,
         idx,
         cfg,
@@ -175,11 +185,13 @@ fn check_indexed(
     idx: &LineIndex,
     nodes: &super::nodes::NodeIndex<'_>,
     cfg: &Settings,
+    eq: super::util::ParserEq<'_>,
     enabled: &dyn Fn(usize, usize) -> bool,
 ) -> (Vec<Offense>, Vec<usize>) {
     use super::nodes::Kind as K;
     debug_assert!(cfg.macros.is_empty());
     let mut v = Checker {
+        eq,
         src,
         idx,
         cfg,
@@ -288,6 +300,8 @@ fn block_delims(node: &Node<'_>) -> Option<(usize, usize)> {
 }
 
 struct Checker<'a> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'a>,
     src: &'a [u8],
     idx: &'a LineIndex,
     cfg: &'a Settings,
@@ -764,7 +778,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 
     fn visit_if_node(&mut self, node: &IfNode<'pr>) {
         let own = self.scope;
-        self.scope = false;
+        self.scope = own && self.eq.condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = own;
         if let Some(s) = node.statements() {
@@ -778,7 +792,7 @@ impl<'pr> Visit<'pr> for Checker<'_> {
 
     fn visit_unless_node(&mut self, node: &UnlessNode<'pr>) {
         let own = self.scope;
-        self.scope = false;
+        self.scope = own && self.eq.condition_is_branch(&node.as_node());
         self.visit(&node.predicate());
         self.scope = own;
         if let Some(s) = node.statements() {

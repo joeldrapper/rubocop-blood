@@ -86,6 +86,7 @@ impl super::ConfiguredCop for Cfg {
     fn investigate(&self, file: &super::FileContext<'_>) -> Vec<Offense> {
         let nodes = file.nodes();
         let mut w = Walker {
+            eq: super::util::ParserEq::for_file(file),
             src: &file.source.raw,
             stack: vec![],
             offenses: vec![],
@@ -109,6 +110,8 @@ impl super::ConfiguredCop for Cfg {
 }
 
 struct Walker<'s, 'pr> {
+    /// Parser node equality, for conditions ([`super::util::ParserEq::condition_is_branch`]).
+    eq: super::util::ParserEq<'s>,
     src: &'s [u8],
     /// The nodes a `Visit` walk enters through `Visit::visit` on the way to
     /// the def, outermost first (typed children such as
@@ -178,7 +181,8 @@ impl<'pr> Walker<'_, 'pr> {
                     if same(
                         &p.as_if_node().unwrap().predicate().location(),
                         &x.location(),
-                    ) {
+                    ) && !self.eq.condition_is_branch(p)
+                    {
                         return false;
                     }
                 }
@@ -186,7 +190,8 @@ impl<'pr> Walker<'_, 'pr> {
                     if same(
                         &p.as_unless_node().unwrap().predicate().location(),
                         &x.location(),
-                    ) {
+                    ) && !self.eq.condition_is_branch(p)
+                    {
                         return false;
                     }
                 }
