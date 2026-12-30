@@ -2,210 +2,129 @@ namespace rn.cops.style_commented_keyword
 
 pub const COP_NAME: str = "Style/CommentedKeyword"
 
-/// The native-cop hook ([`NativeCop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCommentedKeyword), notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture; text-based like upstream (keyword lines inside strings count); the moved comment is inserted at column 0 (upstream quirk)" }
 
-@derive(Copy)
-pub struct CommentedKeyword {
+const KEYWORDS: [str; 5] = ["begin", "class", "def", "end", "module"]
 
+const DIRECTIVE_MODES: [str; 6] = ["disable", "enable", "todo", "push", "pop", "next"]
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCommentedKeyword(Box.new(Configured {})))
 }
-
-pub fn CommentedKeyword.name(self_: CommentedKeyword) -> str from {} { COP_NAME }
-
-pub fn CommentedKeyword.configure(self_: CommentedKeyword, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity`, `AutoCorrect` and `SafeAutoCorrect` are
-    // applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleCommentedKeyword(Box.new(Configured {})))
-}
-
-pub fn CommentedKeyword.native_autocorrect(self_: CommentedKeyword) -> bool { true }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    check(file.source, rn.directives.comments.comments(file.parse))
-}
-
-pub const KEYWORDS: [str; 5] = ["begin", "class", "def", "end", "module"]
-
-pub const DIRECTIVE_MODES: [str; 6] = ["disable", "enable", "todo", "push", "pop", "next"]
-
-/// Ruby's ASCII `\s`.
-pub fn is_space(c: u32) -> bool {
-    match c {
-        ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' => true
-        _ => false
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let offenses: Vec<rn.offense.Offense> = []
+    for comment in rn.directives.comments.comments(file.parse) {
+        let line_start = rn.cops.util.line_start_of(source, comment.begin)
+        let .Some(keyword) = leading_keyword(source.raw[line_start..comment.begin]) else { continue }
+        let line = source.line_text(rn.cops.util.line0(source, comment.begin))
+        let text = source.text(comment.begin, comment.end)
+        if line.is_empty() || is_allowed_comment(line) || is_rbs_inline_annotation(line, text) || is_steep_annotation(text) { continue }
+        let message = "Do not place comments on the same line as the `${keyword}` keyword."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, comment.begin, comment.end).corrected_with(correct(source, comment, line_start, keyword, text)))
     }
+    move offenses
 }
 
-/// `s` without its leading `\s*`.
-pub fn skip_space(s: str) -> view str { rs.text.trim_start_matches_by(s, { x0_ => is_space(x0_) }) }
-
-pub fn check(src: rn.source.SourceFile, comments: [rn.directives.comments.Comment]) -> Vec<rn.offense.Offense> {
-    let out: Vec<rn.offense.Offense> = Vec.new()
-    for c in comments {
-        let line0 = rn.cops.util.line0(src, c.begin)
-        let line = src.line_text(line0)
-        let text = src.text(c.begin, c.end)
-        let .Some(keyword) = offensive(line, text) else { continue }
-        out.push(offense(src, c, keyword, text))
+/// `/^\s*keyword\s/`
+priv fn leading_keyword(line: [u8]) -> Option<str> {
+    let begin = skip_space(line, 0)
+    for keyword in KEYWORDS {
+        let end = begin + keyword.len()
+        if end < line.len() && rn.cops.util.is_space(line[end]) && line[begin..].starts_with(keyword) { return .Some(keyword.clone()) }
     }
-    out
+    .None
 }
 
-/// `offensive?(comment)`, giving the line's keyword (`match[:keyword]`).
-pub fn offensive(line: str, text: str) -> Option<str> {
-    if rbs_inline_annotation(line, text) || steep_annotation(text) { return .None }
-    let rest = skip_space(line)
-    let keyword = (match ({
-        let o3_: Option<view str> = .None
-        for x2_ in KEYWORDS {
-            let k = x2_
-            if (({
-                (match rs.text.strip_prefix(rest, k) { .Some(t) => rs.text.starts_with_by(t, { x4_ => is_space(x4_) }), .None => false })
-            })) {
-                o3_ = .Some(x2_)
-                break
-            }
-        }
-        o3_
-    }) { .Some(t1_) => t1_, .None => return .None })
-    if allowed_comment(line) { return .None }
-    // `REGEXP` (`(?<keyword>\S+).*#`): the first `\S+` run of the line is
-    // the keyword (it is followed by `\s`), and the comment's `#` follows.
-    (if line[line.len() - rest.len() + keyword.len()..].contains("#") { Option.Some("${keyword}") } else { Option<str>.None })
+/// Where `\s*` ends.
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && rn.cops.util.is_space(text[at]) { at += 1 }
+    at
 }
 
-/// `ALLOWED_COMMENT_REGEXES.any? { |r| r.match?(line) }`.
-pub fn allowed_comment(line: str) -> bool {
-    ({
-        let o6_ = false
-        for i in rs.text.match_indices(line, "#") {
-            if (rs.run({ () -> bool =>
-                let after = skip_space(line[i + 1..])
-                if after.starts_with(":nodoc:") || after.starts_with(":yields:") { return true }
-                directive_after_hash(after)
-            })) {
-                o6_ = true
-                break
-            }
-        }
-        o6_
-    })
+/// `ALLOWED_COMMENT_REGEXES.any? { |regex| regex.match?(line) }`: `#\s*:nodoc:`,
+/// `#\s*:yields:` or a RuboCop directive.
+priv fn is_allowed_comment(line: str) -> bool {
+    for i in 0..line.len() {
+        if line.byte(i) != '#' { continue }
+        let at = skip_space(line, i + 1)
+        if line[at..].starts_with(":nodoc:") || line[at..].starts_with(":yields:") || is_directive(line, at) { return true }
+    }
+    false
 }
 
-/// `rubocop\s*:\s*(?:modes)\b` at the start of `s`.
-pub fn directive_after_hash(s: str) -> bool {
-    let .Some(rest) = rs.text.strip_prefix(s, "rubocop") else { return false }
-    let .Some(rest) = rs.text.strip_prefix(skip_space(rest), ":") else { return false }
-    let rest = skip_space(rest)
-    ({
-        let o8_ = false
-        for x7_ in DIRECTIVE_MODES {
-            let m = x7_
-            if (({
-                (match rs.text.strip_prefix(rest, m) { .Some(t) => ({
-                    !(match ({
-                        let o11_: Option<u32> = .None
-                        for x10_ in rs.text.chars(t) {
-                            o11_ = .Some(x10_)
-                            break
-                        }
-                        o11_
-                    }) { .Some(x9_) => rn.unicode.is_boundary_word(x9_), .None => false })
-                }), .None => false })
-            })) {
-                o8_ = true
-                break
-            }
-        }
-        o8_
-    })
+/// `/rubocop\s*:\s*(disable|...)\b/` at a position.
+priv fn is_directive(text: str, at: u64) -> bool {
+    if !text[at..].starts_with("rubocop") { return false }
+    let colon = skip_space(text, at + 7)
+    if colon == text.len() || text.byte(colon) != ':' { return false }
+    let begin = skip_space(text, colon + 1)
+    DIRECTIVE_MODES.any({ mode => text[begin..].starts_with(mode) && rn.unicode.at_word_boundary(text, begin + mode.len()) })
 }
 
-/// `rbs_inline_annotation?(line, comment)`.
-pub fn rbs_inline_annotation(line: str, text: str) -> bool {
-    if subclass_definition(line) {
-        // `comment.text.start_with?(/#\[.+\]/)`.
-        let .Some(rest) = rs.text.strip_prefix(text, "#[") else { return false }
-        // `.+`: at least one character that is not a newline.
-        let first: Option<u32> = .None
-        for c in rs.text.chars(rest) {
-            first = .Some(c)
-            break
-        }
-        let .Some(c) = first else { return false }
-        if c == '\n' { return false }
-        let tail = rest[rs.char.len_utf8(c)..]
-        let upto: view str = match rs.text.find(tail, "\n") { .Some(n) => tail[..n], .None => tail }
-        upto.contains("]")
-    } else if method_or_end_definition(line) { text.starts_with("#:") } else { false }
+/// `rbs_inline_annotation?`: `#[...]` after `class A < B`, or `#:` after `def`
+/// or `end`.
+priv fn is_rbs_inline_annotation(line: [u8], text: [u8]) -> bool {
+    if is_subclass_definition(line) { return text.len() > 3 && text.starts_with(b"#[") && std.bytes.find_byte(text, 3, text.len(), ']') < text.len() }
+    text.starts_with(b"#:") && is_method_or_end_definition(line)
 }
 
-/// `SUBCLASS_DEFINITION`: `\A\s*class\s+(\w|::)+\s*<\s*(\w|::)+`.
-pub fn subclass_definition(line: str) -> bool {
-    let .Some(rest) = rs.text.strip_prefix(skip_space(line), "class") else { return false }
-    let after = skip_space(rest)
-    if after.len() == rest.len() { return false }
-    let .Some(after) = name_run(after) else { return false }
-    let .Some(after) = rs.text.strip_prefix(skip_space(after), "<") else { return false }
-    name_run(skip_space(after)).is_some()
+/// `/\A\s*class\s+(\w|::)+\s*<\s*(\w|::)+/`
+priv fn is_subclass_definition(line: [u8]) -> bool {
+    let at = skip_space(line, 0)
+    if !line[at..].starts_with(b"class") { return false }
+    let name = skip_space(line, at + 5)
+    if name == at + 5 { return false }
+    let name_end = skip_name(line, name)
+    let less = skip_space(line, name_end)
+    if name_end == name || less == line.len() || line[less] != '<' { return false }
+    let superclass = skip_space(line, less + 1)
+    skip_name(line, superclass) > superclass
 }
 
-/// One or more `(\w|::)` at the start of `s`, the rest after the longest
-/// run (backtracking to a shorter run never helps the rest of the
-/// pattern: `\s*<` cannot start with a word character or `:`).
-pub fn name_run(s: str) -> Option<view str> {
-    let b = rs.text.bytes(s)
-    let i: u64 = 0
+/// Where `(\w|::)*` ends.
+priv fn skip_name(line: [u8], from: u64) -> u64 {
+    let at = from
     loop {
-        if i < b.len() && (rs.byte.is_ascii_alphanumeric(b[i]) || b[i] == '_') { i += 1 } else if b[i..].starts_with(b"::") { i += 2 } else { break }
+        if at < line.len() && (std.text.is_ascii_alnum(line[at]) || line[at] == '_') { at += 1 } else if line[at..].starts_with(b"::") { at += 2 } else { return at }
     }
-    (if (i > 0) { Option.Some(s[i..]) } else { Option<view str>.None })
 }
 
-/// `METHOD_OR_END_DEFINITIONS`: `\A\s*(def\s|end)`.
-pub fn method_or_end_definition(line: str) -> bool {
-    let rest = skip_space(line)
-    rest.starts_with("end") || (match rs.text.strip_prefix(rest, "def") { .Some(t) => rs.text.starts_with_by(t, { x16_ => is_space(x16_) }), .None => false })
+/// `/\A\s*(def\s|end)/`
+priv fn is_method_or_end_definition(line: [u8]) -> bool {
+    let rest = line[skip_space(line, 0)..]
+    rest.starts_with(b"end") || (rest.starts_with(b"def") && rest.len() > 3 && rn.cops.util.is_space(rest[3]))
 }
 
-/// `steep_annotation?`: `#\ssteep:ignore(\s|\z)` anywhere in the text.
-pub fn steep_annotation(text: str) -> bool {
-    ({
-        let o18_ = false
-        for i in rs.text.match_indices(text, "#") {
-            if i + 1 < text.len() && is_space(text.byte(i + 1).to_u32()) && (match rs.text.strip_prefix(text[i + 2..], "steep:ignore") { .Some(t) => t.is_empty() || rs.text.starts_with_by(t, { x22_ => is_space(x22_) }), .None => false }) {
-                o18_ = true
-                break
-            }
-        }
-        o18_
-    })
+/// `/#\ssteep:ignore(\s|\z)/`
+priv fn is_steep_annotation(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] != '#' || i + 2 > text.len() - 1 || !rn.cops.util.is_space(text[i + 1]) { continue }
+        let rest = text[i + 2..]
+        if rest.starts_with(b"steep:ignore") && (rest.len() == 12 || rn.cops.util.is_space(rest[12])) { return true }
+    }
+    false
 }
 
-/// `register_offense`.
-pub fn offense(src: rn.source.SourceFile, c: rn.directives.comments.Comment, keyword: str, text: str) -> rn.offense.Offense {
-    let raw = src.raw
-    let b = c.begin
-    while b > 0 && match (raw[b - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { b -= 1 }
-    let e = c.end
-    while e < raw.len() && match (raw[e]) {
-        ' ' | '\t' => true
-        _ => false
-    } { e += 1 }
+/// Removes the comment with the blanks around it. Unless it follows an `end`,
+/// it moves to a line of its own above.
+priv fn correct(source: rn.source.SourceFile, comment: rn.directives.comments.Comment, line_start: u64, keyword: str, text: str) -> rn.corrector.Corrector {
+    let raw = source.raw
+    let begin = comment.begin
+    while begin > 0 && raw[begin - 1] is ' ' | '\t' { begin -= 1 }
+    let end = comment.end
+    while end < raw.len() && raw[end] is ' ' | '\t' { end += 1 }
     let corrector = rn.corrector.Corrector.new(raw.len())
-    let _ = corrector.remove(b, e)
+    let _ = corrector.remove(begin, end)
     if keyword != "end" {
-        let start = rn.cops.util.line_start_of(src, c.begin)
-        let end = rn.cops.util.line_end_of(raw, start)
-        let _ = corrector.insert_before(start, end, std.bytes.of_str("${text}\n"))
+        let _ = corrector.insert_before(line_start, rn.cops.util.line_end_of(raw, line_start), "${text}\n")
     }
-    rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Do not place comments on the same line as the `${keyword}` keyword.", begin: c.begin, end: c.end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() }
+    move corrector
 }
