@@ -2,88 +2,56 @@ namespace rn.cops.lint_boolean_symbol
 
 pub const COP_NAME: str = "Lint/BooleanSymbol"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintBooleanSymbol), notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), adversarial edges (escaped/quoted/%s symbols, labels, %i/%I, alias/undef, hash-pattern shorthand keys, CRLF, Shift_JIS; Ruby 2.7/3.3/3.4); no options; autocorrect a/A on rails/mastodon/discourse and A on the spec corpus" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintBooleanSymbol), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), adversarial edges (escaped/quoted/%s symbols, labels, %i/%I, alias/undef, hash-pattern shorthand keys, CRLF, Shift_JIS; Ruby 2.7/3.3/3.4); no options; autocorrect a/A on rails/mastodon/discourse and A on the spec corpus" }
 
-@derive(Copy)
-pub struct BooleanSymbol {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintBooleanSymbol(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn BooleanSymbol.name(self_: BooleanSymbol) -> str from {} { COP_NAME }
-
-pub fn BooleanSymbol.configure(self_: BooleanSymbol, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintBooleanSymbolCfg(Box.new(Cfg {})))
-}
-
-pub fn BooleanSymbol.native_autocorrect(self_: BooleanSymbol) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for (id, node) in nodes.of(prism.Kind.SymbolNode) {
-        let sym = rs.opt.unwrap(node.as_symbol_node())
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.SymbolNode) {
+        let .Some(symbol) = nodes.node(id).as_symbol_node() else { continue }
+        let is_boolean = symbol.unescaped() == b"true" || symbol.unescaped() == b"false"
+        if !is_boolean { continue }
         let parent = nodes.parent_node(id)
-        // `%i`/`%I` elements are not checked.
-        if (match parent { .Some(p) => p.as_array_node(), .None => Option<prism.ArrayNode>.None }) is .Some(array) && (match array.opening_loc() { .Some(o) => ({
-            o.as_slice().starts_with(b"%i") || o.as_slice().starts_with(b"%I")
-        }), .None => false }) { continue }
-        // A pair's key, unless it is a hash pattern's shorthand
-        // (`in { true: }`), which binds a variable.
-        if (match parent { .Some(p) => p.as_assoc_node(), .None => Option<prism.AssocNode>.None }) is .Some(pair) && pair.key().location().start().to_u32() == sym.location().start().to_u32() {
-            let match_var = (match pair.value().as_implicit_node() { .Some(i) => i.value().as_local_variable_target_node().is_some(), .None => false })
-            if !match_var { w.on_sym(w_cx, sym, true) }
-            continue
+        if parent is .Some(outer) && (is_symbol_array(outer) || is_shorthand_pattern(outer)) { continue }
+
+        let (begin, end) = (symbol.location().start(), symbol.location().end())
+        let is_label = symbol.closing_loc() is .Some(closing) && closing.as_slice().ends_with(b":")
+        if is_label { end -= 1 }
+        // `pair_type? && parent.key == node`
+        let is_key = parent is .Some(outer) && outer.kind() == .AssocNode && id == outer.index() + 1
+        let text: Vec<u8> = []
+        file.source.buffer_bytes(begin, end, mut text)
+        let edits: Vec<rn.offense.Edit> = if is_key && is_label {
+            text.push_str(" =>")
+            [rn.offense.Edit.replace(begin, end, move text), rn.offense.Edit.remove(end, end + 1)]
+        } else {
+            text.retain({ byte => byte != ':' })
+            [rn.offense.Edit.replace(begin, end, move text)]
         }
-        w.on_sym(w_cx, sym, false)
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Symbol with a boolean name - you probably meant to use `${std.text.from_utf8_lossy(symbol.unescaped())}`.", begin, end, .Some(move edits)))
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: view rn.source.SourceFile
+/// `%i[]`, whose elements are not checked.
+priv fn is_symbol_array(node: prism.Node) -> bool {
+    let .Some(array) = node.as_array_node() else { return false }
+    let .Some(opening) = array.opening_loc() else { return false }
+    opening.as_slice().starts_with(b"%i") || opening.as_slice().starts_with(b"%I")
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn edit(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Edit {
-    rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-}
-
-/// `on_sym`; `pair_key` is set when the symbol is the key of a pair.
-pub fn Walker.on_sym(mut self_: Walker, self__cx: WalkerCx, sym: prism.SymbolNode, pair_key: bool) {
-    let value = sym.unescaped()
-    let boolean = match value {
-        k0_ if k0_ == b"true" => "true"
-        k1_ if k1_ == b"false" => "false"
-        _ => return
-    }
-    let begin = sym.location().start()
-    let end = sym.location().end()
-    let label = (match sym.closing_loc() { .Some(c) => c.as_slice().ends_with(b":"), .None => false })
-    if label { end -= 1 }
-    let source: Vec<u8> = Vec.new()
-    self__cx.src.buffer_bytes(begin, end, mut source)
-    let edits: Vec<rn.offense.Edit> = if pair_key && label {
-        let repl = source
-        rs.bytes.extend(mut repl, b" =>")
-        // Upstream removes the operator, then replaces the key; the
-        // rewriter reports its edits in source order.
-        [(edit(begin, end, move repl)), (edit(end, end + 1, []))]
-    } else {
-        let repl: Vec<u8> = []
-        for byte in source {
-            if byte != ':' { repl.push(byte) }
-        }
-        [(edit(begin, end, move repl))]
-    }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Symbol with a boolean name - you probably meant to use `${boolean}`.", begin, end, .Some(move edits)))
+/// `in { true: }`, which binds a variable: Parser has no symbol there.
+priv fn is_shorthand_pattern(node: prism.Node) -> bool {
+    let .Some(pair) = node.as_assoc_node() else { return false }
+    let .Some(implicit) = pair.value().as_implicit_node() else { return false }
+    implicit.value().kind() == .LocalVariableTargetNode
 }

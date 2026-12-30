@@ -1,486 +1,328 @@
-/// `MultilineLiteralBraceLayout` and its `MultilineLiteralBraceCorrector`
-/// (rubocop 1.92.3), shared by `Layout/MultilineArrayBraceLayout`,
-/// `Layout/MultilineHashBraceLayout`, `Layout/MultilineMethodCallBraceLayout`
-/// and `Layout/MultilineMethodDefinitionBraceLayout`.
+/// `MultilineLiteralBraceLayout` and `MultilineLiteralBraceCorrector`, shared
+/// by the `Layout/Multiline*BraceLayout` cops.
 ///
-/// The logic is generic over the literal's shape: a cop describes each node
-/// upstream calls `check_brace_layout` on as a [`Literal`] (its range, its
-/// braces, its children as Parser sees them, its relation to its Parser
-/// parent) and asks a [`BraceLayout`] for the offense.
-///
-/// API:
-///
-/// - [`Style::from_config`]: `EnforcedStyle` (`symmetrical`, `new_line`,
-///   `same_line`); `Err` for anything else (the cop then runs in the bridge,
-///   which reproduces upstream's `Unknown style` error).
-/// - [`Messages`]: the cop's `SAME_LINE_MESSAGE`, `NEW_LINE_MESSAGE`,
-///   `ALWAYS_NEW_LINE_MESSAGE` and `ALWAYS_SAME_LINE_MESSAGE`.
-/// - [`BraceLayout::new`] once per file, with whether
-///   `config.cop_enabled?('Lint/HeredocMethodCallPosition')` holds (read it
-///   in `configure` with `Config::cop_enabled_in_config`).
-/// - [`BraceLayout::check_brace_layout`]`(literal, nested)`: upstream's
-///   `check_brace_layout(node)`. Returns the offense (at `node.loc.end`,
-///   with its correction as a [`Corrector`], `correctable: false` when the
-///   corrector stays empty) or `None`. `nested` holds a [`Literal`] for
-///   each of the node's Parser descendants of the same kind (the
-///   corrector's `same_kind_as_node?`: the same node type, or any
-///   `send`/`csend` for a call), in any order; only those with a closing
-///   brace matter, and they need no `nested` of their own. A cop that adds
-///   to `ignored_literal?` upstream (`MultilineMethodCallBraceLayout`'s
-///   `single_line_ignoring_receiver?`) skips those nodes itself.
-/// - [`BraceLayout::reaches_heredoc_argument_method_chain`]`(literal,
-///   nested)`: whether the corrector of that offense reaches
-///   `correct_heredoc_argument_method_chain`, which raises upstream for a
-///   parent with no `loc.dot` or one the node is an argument of
-///   (`MultilineMethodCallBraceLayout` reproduces the error).
-///
-/// What a cop fills in for a [`Literal`] (all ranges are byte ranges into
-/// `SourceFile::raw`, as Parser's `source_range`s):
-///
-/// - `begin`/`end`: `node.source_range`;
-/// - `open`/`close`: `node.loc.begin` / `node.loc.end` (`None` for an
-///   implicit literal, which is ignored);
-/// - `children`: what `node.children` is for the corrector and the
-///   mixin's default `children(node)` (array elements, hash pairs, a send's
-///   arguments including a block pass, the args of an `args` node), each
-///   with its Parser range and the Prism node whose subtree holds the
-///   child's Parser descendants. A cop that overrides `children` upstream
-///   (`MultilineMethodCallBraceLayout`: `node.arguments`) passes that list
-///   when it gives the same first and last child;
-/// - `descendants`: Prism roots of the node's other Parser descendants
-///   (a call's receiver), scanned with the children for heredocs
-///   (`heredoc_opened_on_closing_brace_line?`);
-/// - `chained` / `argument`: rubocop-ast's `node.chained?` (the parent is a
-///   `send`/`csend` whose receiver is the node) and `node.argument?` (the
-///   parent is a `send`, not a `csend`, with the node among its arguments);
-/// - `heredoc_argument_method_chain`: when upstream's
-///   `use_heredoc_argument_method_chain?(node.parent)` holds (only a `send`
-///   responds to `first_argument`), the range from `parent.loc.dot` to the
-///   end of `parent.source_range`, which the corrector moves after the
-///   closing brace.
-///
-/// Lines and comments are those of the buffer upstream sees: a CRLF is one
-/// line break, comments are Prism's (`=begin` blocks included), indexed by
-/// the line they start on as `processed_source.comment_index` does.
+/// A cop describes each node it checks as a [Literal] and asks a [BraceLayout]
+/// for the offense. Lines and comments are those of the buffer upstream sees:
+/// a CRLF is one line break, `=begin` blocks are comments.
 namespace rn.cops.mixins.multiline_literal_brace_layout
 
-/// `EnforcedStyle` of the four cops.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum Style {
     Symmetrical
     NewLine
     SameLine
 }
 
-/// `ConfigurableEnforcedStyle#style` with the cops' supported styles.
-pub fn Style.from_config(cop_config: rn.config.config.CopConfig) -> Result<Style, str> {
-    match cop_config.str("EnforcedStyle") {
-        .Some(s) => match s {
-            "symmetrical" => .Ok(.Symmetrical)
-            "new_line" => .Ok(.NewLine)
-            "same_line" => .Ok(.SameLine)
-            _ => .Err("unsupported EnforcedStyle Some(\"${s}\")")
-        }
-        .None => .Err("unsupported EnforcedStyle None")
+/// `EnforcedStyle`; any other value is left to the bridge, which raises
+/// upstream's error.
+pub fn Style.from_config(options: rn.config.config.CopConfig) -> Result<Style, str> {
+    match options.str("EnforcedStyle") {
+        .Some("symmetrical") => .Ok(.Symmetrical)
+        .Some("new_line") => .Ok(.NewLine)
+        .Some("same_line") => .Ok(.SameLine)
+        .Some(other) => .Err("unsupported EnforcedStyle $other")
+        .None => .Err("EnforcedStyle is not a string")
     }
 }
 
-/// The cop's offense messages (`self.class::..._MESSAGE`).
-@derive(Copy)
+/// The cop's `*_MESSAGE` constants.
 pub struct Messages {
-    pub same_line: view str
-    pub new_line: view str
-    pub always_new_line: view str
-    pub always_same_line: view str
+    same_line: str
+    new_line: str
+    always_new_line: str
+    always_same_line: str
 }
 
-/// One child of a [`Literal`]: its Parser range and the Prism node whose
-/// subtree is the child's.
+/// A node with braces and at least one child, as Parser has it.
 @derive(Copy)
-pub struct Element {
-    pub begin: u64
-    pub end: u64
-    pub node: prism.Node
-}
-
-/// A node upstream calls `check_brace_layout` on (see the module docs).
 pub struct Literal {
-    pub begin: u64
-    pub end: u64
-    pub open: Option<(u64, u64)>
-    pub close: Option<(u64, u64)>
-    pub children: Vec<Element>
-    pub descendants: Vec<prism.Node>
-    pub chained: bool
-    pub argument: bool
-    pub heredoc_argument_method_chain: Option<(u64, u64)>
+    /// `source_range`.
+    begin: u64
+    end: u64
+    open: prism.Location
+    close: prism.Location
+    first: prism.Node
+    last: prism.Node
+    /// The node, whose Prism parent tells whether it is a receiver or an
+    /// argument.
+    node: prism.Node
+    /// The numbers of its descendants.
+    from: u32
+    until: u32
+    /// When `use_heredoc_argument_method_chain?(parent)` holds, the parent from
+    /// its dot to its end, which moves behind the closing brace.
+    heredoc_chain: Option<(u64, u64)> = .None
 }
 
-/// The mixin for one cop on one file.
-pub struct BraceLayout {
-    file: view rn.cops.FileContext
-    cop_name: view str
-    style: Style
-    messages: view Messages
-    /// `config.cop_enabled?('Lint/HeredocMethodCallPosition')`.
-    heredoc_method_call_position: bool
-    /// `processed_source.comment_index`: the 0-based lines comments start
-    /// on, in order.
-    comment_lines: Vec<u64>
+/// An array or a hash with braces; `None` when it is empty.
+pub fn Literal.collection(move node: prism.Node, move open: prism.Location, move close: prism.Location, elements: prism.NodeList) -> Option<Literal> {
+    let id = node.index()
+    let range = node.location()
+    .Some(Literal {
+        begin: range.start(),
+        end: range.end(),
+        open,
+        close,
+        first: elements.first()?,
+        last: elements.last()?,
+        node,
+        from: id + 1,
+        until: rn.cops.nodes.NodeIndex.of_tree(node.t).end(id),
+    })
 }
 
-pub fn BraceLayout.new(file: rn.cops.FileContext, cop_name: str, style: Style, messages: Messages, heredoc_method_call_position: bool) -> BraceLayout {
-    let comment_lines: Vec<u64> = []
-    for c in file.parse.comments() { comment_lines.push(rn.cops.util.line0(file.source, c.location().start())) }
-    BraceLayout { file, cop_name, style, messages, heredoc_method_call_position, comment_lines: move comment_lines }
+/// The nodes of `kind` among the literal's descendants.
+pub fn Literal.descendants(literal: Literal, kind: prism.Kind) -> Vec<prism.Node> {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(literal.node.t)
+    let ids = nodes.ids_of(kind)
+    let from = std.slice.partition_point(ids, { id => id < literal.from })
+    let until = std.slice.partition_point(ids, { id => id < literal.until })
+    [nodes.node(id) for id in ids[from..until]]
 }
 
-fn src_of(self_: BraceLayout) -> [u8] { self_.file.source.raw }
-
-/// `Range#line` of a position.
-fn line(self_: BraceLayout, byte: u64) -> u64 { rn.cops.util.line0(self_.file.source, byte) }
-
-/// `processed_source.comment_at_line(line)` is not nil.
-fn comment_at_line(self_: BraceLayout, at: u64) -> bool {
-    let low: u64 = 0
-    let high = self_.comment_lines.len()
-    while low < high {
-        let mid = (low + high) / 2
-        if self_.comment_lines[mid] < at { low = mid + 1 } else { high = mid }
-    }
-    low < self_.comment_lines.len() && self_.comment_lines[low] == at
-}
-
-/// `check_brace_layout(node)`.
-pub fn BraceLayout.check_brace_layout(self_: BraceLayout, node: Literal, nested: [Literal]) -> Option<rn.offense.Offense> {
-    if ignored_literal(self_, node) { return .None }
-    let last = node.children[node.children.len() - 1]
-    // If the last node is or contains a conflicting HEREDOC, we don't want
-    // to adjust the brace layout because this will result in invalid code.
-    if last_line_heredoc(self_, last) { return .None }
-    if heredoc_opened_on_closing_brace_line(self_, node) { return .None }
-    if heredoc_method_call_to_be_repositioned(self_, last) { return .None }
-    check(self_, node, nested)
-}
-
-/// `ignored_literal?`: implicit, empty or single-line.
-fn ignored_literal(self_: BraceLayout, node: Literal) -> bool {
-    node.open.is_none() || node.close.is_none() || node.children.is_empty() || line(self_, node.begin) == line(self_, node.end)
-}
-
-/// `check(node)` and `check_symmetrical`/`check_new_line`/`check_same_line`.
-fn check(self_: BraceLayout, node: Literal, nested: [Literal]) -> Option<rn.offense.Offense> {
-    let same = closing_brace_on_same_line(self_, node)
-    let message: view str = match self_.style {
-        .Symmetrical => {
-            if opening_brace_on_same_line(self_, node) {
-                if same { return .None }
-                self_.messages.same_line
-            } else {
-                if !same { return .None }
-                self_.messages.new_line
-            }
-        }
-        .NewLine => {
-            if !same { return .None }
-            self_.messages.always_new_line
-        }
-        .SameLine => {
-            if same { return .None }
-            self_.messages.always_same_line
-        }
-    }
-    let .Some((b, e)) = node.close else { return .None }
-    let o = rn.offense.Offense {
-        cop_name: self_.cop_name.to_owned(),
-        message: message.to_owned(),
-        begin: b,
-        end: e,
-        ..rn.offense.Offense.default()
-    }
-    let corrector = rn.corrector.Corrector.new(src_of(self_).len())
-    // A clobbering correction would raise upstream; ours are disjoint or
-    // crossing deletions, which the corrector accepts.
-    if correct(self_, mut corrector, node, nested).is_ok() && !corrector.is_empty() {
-        o.correctable = true
-        o.corrector = .Some(move corrector)
-    }
-    .Some(move o)
-}
-
-/// `opening_brace_on_same_line?`: `same_line?(node.loc.begin, children.first)`.
-fn opening_brace_on_same_line(self_: BraceLayout, node: Literal) -> bool {
-    if node.children.is_empty() { return false }
-    let .Some((b, _)) = node.open else { return false }
-    line(self_, b) == line(self_, node.children[0].begin)
-}
-
-/// `closing_brace_on_same_line?`: `node.loc.end.line == children.last.last_line`.
-fn closing_brace_on_same_line(self_: BraceLayout, node: Literal) -> bool {
-    if node.children.is_empty() { return false }
-    let .Some((b, _)) = node.close else { return false }
-    line(self_, b) == line(self_, node.children[node.children.len() - 1].end)
-}
-
-/// `last_line_heredoc?(node)`: the child, or a node in it, is a heredoc
-/// whose `heredoc_end` ends on or below the child's last line.
-fn last_line_heredoc(self_: BraceLayout, child: Element) -> bool {
-    let last_line = line(self_, child.end)
-    any_heredoc(src_of(self_), child.node, { h => line(self_, h.end_end) >= last_line })
-}
-
-/// `heredoc_opened_on_closing_brace_line?(node)`: a heredoc among the
-/// node's descendants starts on the closing brace's line.
-fn heredoc_opened_on_closing_brace_line(self_: BraceLayout, node: Literal) -> bool {
-    let .Some((close, _)) = node.close else { return false }
-    let at = line(self_, close)
-    for i in 0..node.children.len() {
-        if any_heredoc(src_of(self_), node.children[i].node, { h => line(self_, h.open) == at }) { return true }
-    }
-    for i in 0..node.descendants.len() {
-        if any_heredoc(src_of(self_), node.descendants[i], { h => line(self_, h.open) == at }) { return true }
-    }
-    false
-}
-
-/// `heredoc_method_call_to_be_repositioned?(node)`: with
-/// `Lint/HeredocMethodCallPosition` enabled, a call in the child (or the
-/// child itself) has a heredoc receiver and ends after the heredoc.
-fn heredoc_method_call_to_be_repositioned(self_: BraceLayout, child: Element) -> bool {
-    if !self_.heredoc_method_call_position { return false }
-    // `node.each_node(:call)`.
-    let nodes = rn.cops.nodes.NodeIndex.of_tree(child.node.t)
-    let id = child.node.index()
-    let end = nodes.end(id)
-    for at in id..end {
-        if nodes.node(at).as_call_node() is .Some(call) {
-            if call.receiver() is .Some(recv) {
-                if heredoc_of(src_of(self_), recv) is .Some(h) {
-                    if h.end_end < rn.shapes.send_range(call).1 { return true }
-                }
-            }
-        }
-    }
-    false
-}
-
-// -- MultilineLiteralBraceCorrector ---------------------------------
-
-/// `MultilineLiteralBraceCorrector#call`.
-fn correct(self_: BraceLayout, mut corrector: rn.corrector.Corrector, node: Literal, nested: [Literal]) -> Result<(), rn.corrector.CorrectorError> {
-    let .Some((close_b, close_e)) = node.close else { return .Ok(()) }
-    if closing_brace_on_same_line(self_, node) {
-        // correct_same_line_brace
-        return corrector.insert_before(close_b, close_e, b"\n")
-    }
-    // When a comment immediately before the closing brace gets in the
-    // way of an easy correction, the offense is reported but not
-    // corrected.
-    if new_line_needed_before_closing_brace(self_, node) { return .Ok(()) }
-    if nested_closing_bracket_moved_before_comment(self_, node, nested) { return .Ok(()) }
-    let .Some(end_range) = last_element_range_with_trailing_comma(self_, node) else { return .Ok(()) }
-    let end_pos = end_range.1
-    // correct_next_line_brace
-    let (rb, re) = space_before_closing_brace(self_, node, end_pos)
-    if corrector.remove(rb, re) is .Err(e) { return .Err(e) }
-    let content = match content_if_comment_present(self_, mut corrector, node) {
-        .Ok(c) => c
-        .Err(e) => return .Err(e)
-    }
-    if corrector.insert_before(end_pos, end_pos, content) is .Err(e) { return .Err(e) }
-    // correct_heredoc_argument_method_chain
-    if node.heredoc_argument_method_chain is .Some((cb, ce)) {
-        if corrector.remove(cb, ce) is .Err(e) { return .Err(e) }
-        let chain = self_.file.source.text(cb, ce)
-        if corrector.insert_after(end_pos, end_pos, chain) is .Err(e) { return .Err(e) }
-    }
-    .Ok(())
-}
-
-/// Whether `MultilineLiteralBraceCorrector#call`, for an offense
-/// [`BraceLayout.check_brace_layout`] reported on `node`, gets as far as
-/// `correct_heredoc_argument_method_chain` (it moves the closing brace
-/// to the last element's line). A cop whose upstream corrector raises
-/// there for some parents reproduces that error with this.
-pub fn BraceLayout.reaches_heredoc_argument_method_chain(self_: BraceLayout, node: Literal, nested: [Literal]) -> bool {
-    !node.children.is_empty()
-        && !closing_brace_on_same_line(self_, node)
-        && !new_line_needed_before_closing_brace(self_, node)
-        && !nested_closing_bracket_moved_before_comment(self_, node, nested)
-}
-
-/// `new_line_needed_before_closing_brace?(node)`: the last element's
-/// line (after its trailing comma) has a comment and the literal is a
-/// receiver or an argument.
-fn new_line_needed_before_closing_brace(self_: BraceLayout, node: Literal) -> bool {
-    let .Some((_, end)) = last_element_range_with_trailing_comma(self_, node) else { return false }
-    comment_at_line(self_, line(self_, end)) && (node.chained || node.argument)
-}
-
-/// `nested_closing_bracket_moved_before_comment?`.
-fn nested_closing_bracket_moved_before_comment(self_: BraceLayout, node: Literal, nested: [Literal]) -> bool {
-    if node.children.is_empty() { return false }
-    let at = line(self_, node.children[node.children.len() - 1].end)
-    for i in 0..nested.len() {
-        if closing_bracket_on_own_line(self_, nested[i], at) && closing_bracket_moved_before_comment(self_, nested[i]) { return true }
-    }
-    false
-}
-
-/// `closing_bracket_on_own_line?(descendant, line)`: a `}`, `]` or `)`
-/// on `line`, with only whitespace before it on its line.
-fn closing_bracket_on_own_line(self_: BraceLayout, d: Literal, at: u64) -> bool {
-    let .Some((b, e)) = d.close else { return false }
-    let src = src_of(self_)
-    if e != b + 1 || (src[b] != '}' && src[b] != ']' && src[b] != ')') || line(self_, b) != at { return false }
-    // `source_line[0...column].strip.empty?`
-    let start = rn.cops.util.line_start_of(self_.file.source, b)
-    for i in start..b {
-        if !(rn.cops.util.is_space(src[i]) || src[i] == 0) { return false }
-    }
-    true
-}
-
-/// `closing_bracket_moved_before_comment?(literal)`.
-fn closing_bracket_moved_before_comment(self_: BraceLayout, d: Literal) -> bool {
-    if d.children.is_empty() { return false }
-    if new_line_needed_before_closing_brace(self_, d) { return false }
-    comment_before_closing_brace(self_, d, d.children[d.children.len() - 1])
-}
-
-/// `space_before_closing_brace(end_range)`: the closing brace with the
-/// spaces, line continuations and newlines before it, starting no
-/// earlier than `end_pos`.
-fn space_before_closing_brace(self_: BraceLayout, node: Literal, end_pos: u64) -> (u64, u64) {
-    let (b, e) = node.close ?? (0, 0)
-    (std.num.max(space_left(src_of(self_), b), end_pos), e)
-}
-
-/// `content_if_comment_present(corrector, node)`.
-fn content_if_comment_present(self_: BraceLayout, mut corrector: rn.corrector.Corrector, node: Literal) -> Result<str, rn.corrector.CorrectorError> {
-    let (b, e) = node.close ?? (0, 0)
-    if !node.children.is_empty() && comment_before_closing_brace(self_, node, node.children[node.children.len() - 1]) {
-        // select_content_to_be_inserted_after_last_element: from the
-        // brace to the end of the node's last line, removed.
-        let stop = rn.cops.util.line_end_of(src_of(self_), node.end)
-        if corrector.remove(b, stop) is .Err(error) { return .Err(error) }
-        return .Ok(self_.file.source.text(b, stop))
-    }
-    .Ok(self_.file.source.text(b, e))
-}
-
-/// `comment_before_closing_brace?(literal, last_element)`: a comment
-/// starts on a line from the last element's last line up to, not
-/// including, the closing brace's line.
-fn comment_before_closing_brace(self_: BraceLayout, literal: Literal, last: Element) -> bool {
-    let .Some((close, _)) = literal.close else { return false }
-    for l in line(self_, last.end)..line(self_, close) {
-        if comment_at_line(self_, l) { return true }
-    }
-    false
-}
-
-/// `last_element_range_with_trailing_comma(node)`.
-fn last_element_range_with_trailing_comma(self_: BraceLayout, node: Literal) -> Option<(u64, u64)> {
-    if node.children.is_empty() { return .None }
-    let last = node.children[node.children.len() - 1]
-    // last_element_trailing_comma_range: the character after
-    // `range_with_surrounding_space(last, side: :right)`.
-    let src = src_of(self_)
-    let after = space_right(src, last.end)
-    if after < src.len() && src[after] == ',' { .Some((last.begin, after + 1)) } else { .Some((last.begin, last.end)) }
-}
-
-/// `range_with_surrounding_space(range, side: :right)` end: spaces and
-/// tabs, then newlines (a CRLF is one newline of the buffer).
-fn space_right(s: [u8], from: u64) -> u64 {
-    let e = from
-    while e < s.len() && (s[e] == ' ' || s[e] == '\t') { e += 1 }
-    while e < s.len() {
-        if s[e] == '\n' {
-            e += 1
-        } else if s[e] == '\r' && e + 1 < s.len() && s[e + 1] == '\n' {
-            e += 2
-        } else {
-            break
-        }
-    }
-    e
-}
-
-/// Where the line break before `b` starts: `\n`, or `\r\n` in the raw
-/// source.
-fn newline_before(s: [u8], b: u64) -> Option<u64> {
-    if b >= 1 && s[b - 1] == '\n' {
-        return .Some(if b >= 2 && s[b - 2] == '\r' { b - 2 } else { b - 1 })
-    }
-    .None
-}
-
-/// `range_with_surrounding_space(range, side: :left, continuations: true)`
-/// begin: spaces and tabs, then `\` line continuations, then newlines.
-fn space_left(s: [u8], from: u64) -> u64 {
-    let b = from
-    while b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1 }
-    while newline_before(s, b) is .Some(nb) {
-        if nb >= 1 && s[nb - 1] == '\\' { b = nb - 1 } else { break }
-    }
-    while newline_before(s, b) is .Some(nb) { b = nb }
-    b
-}
-
-/// A heredoc string node: where it opens and Parser's
-/// `loc.heredoc_end.end_pos` (the terminator, without its line break).
+/// The Parser `send` or `csend` that a node is the receiver or an argument of.
 @derive(Copy)
-struct Heredoc {
-    open: u64
-    end_end: u64
+pub struct ParentCall {
+    /// The node is its receiver (`chained?`), not an argument.
+    chained: bool
+    safe_navigation: bool
+    /// Where `loc.dot` starts.
+    dot: Option<u64>
+    end: u64
 }
 
-fn heredoc(src: [u8], opening: Option<prism.Location>, closing: Option<prism.Location>) -> Option<Heredoc> {
-    let .Some(open) = opening else { return .None }
-    if !open.as_slice().starts_with(b"<<") { return .None }
-    let .Some(close) = closing else { return .None }
-    let end = close.end()
-    if end > close.start() && src[end - 1] == '\n' {
-        end -= 1
-        if end > close.start() && src[end - 1] == '\r' { end -= 1 }
-    }
-    .Some(Heredoc { open: open.start(), end_end: end })
-}
-
-/// The heredoc a Parser `str`/`dstr`/`xstr` node is, if any.
-fn heredoc_of(src: [u8], node: prism.Node) -> Option<Heredoc> {
-    match node.kind() {
-        .StringNode => {
-            let n = rs.opt.unwrap(node.as_string_node())
-            heredoc(src, n.opening_loc(), n.closing_loc())
+/// `node.parent` when that is a call. The parent of a call with a literal block
+/// is the block, and the `=~` of `/(?<name>..)/ =~ value` is
+/// none in Parser.
+pub fn ParentCall.of(node: prism.Node) -> Option<ParentCall> {
+    if node.as_call_node() is .Some(own) && rn.shapes.literal_block(own).is_some() { return .None }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let parent = nodes.parent_node(node.index())?
+    let argument = parent.kind() == .ArgumentsNode
+    let call = if argument { nodes.parent_node(parent.index())? } else { parent }
+    match call.kind() {
+        .CallNode => {
+            let send = call.as_call_node()?
+            if nodes.parent_node(call.index()) is .Some(holder) && holder.kind() == .MatchWriteNode { return .None }
+            ParentCall.new(node, argument, send.receiver(), send.call_operator_loc(), rn.shapes.send_range(send).1, send.is_safe_navigation())
         }
-        .InterpolatedStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_string_node())
-            heredoc(src, n.opening_loc(), n.closing_loc())
+        .CallOperatorWriteNode => {
+            let write = call.as_call_operator_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.message_loc()?.end(), write.is_safe_navigation())
         }
-        .XStringNode => {
-            let n = rs.opt.unwrap(node.as_x_string_node())
-            heredoc(src, .Some(n.opening_loc()), .Some(n.closing_loc()))
+        .CallOrWriteNode => {
+            let write = call.as_call_or_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.message_loc()?.end(), write.is_safe_navigation())
         }
-        .InterpolatedXStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_x_string_node())
-            heredoc(src, .Some(n.opening_loc()), .Some(n.closing_loc()))
+        .CallAndWriteNode => {
+            let write = call.as_call_and_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.message_loc()?.end(), write.is_safe_navigation())
+        }
+        .CallTargetNode => {
+            let target = call.as_call_target_node()?
+            ParentCall.new(node, argument, .Some(target.receiver()), .Some(target.call_operator_loc()), target.message_loc().end(), target.is_safe_navigation())
+        }
+        .IndexOperatorWriteNode => {
+            let write = call.as_index_operator_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.closing_loc().end(), write.is_safe_navigation())
+        }
+        .IndexOrWriteNode => {
+            let write = call.as_index_or_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.closing_loc().end(), write.is_safe_navigation())
+        }
+        .IndexAndWriteNode => {
+            let write = call.as_index_and_write_node()?
+            ParentCall.new(node, argument, write.receiver(), write.call_operator_loc(), write.closing_loc().end(), write.is_safe_navigation())
+        }
+        .IndexTargetNode => {
+            let target = call.as_index_target_node()?
+            ParentCall.new(node, argument, .Some(target.receiver()), .None, target.closing_loc().end(), false)
         }
         _ => .None
     }
 }
 
-/// Whether `node` or a node in it is a heredoc for which `f` holds.
-fn any_heredoc(src: [u8], node: prism.Node, f: Heredoc -> bool) -> bool {
-    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
-    let id = node.index()
-    let end = nodes.end(id)
-    for at in id..end {
-        if heredoc_of(src, nodes.node(at)) is .Some(h) {
-            if f(h) { return true }
+/// `None` for a child that is neither: the value of `a.b += value`.
+priv fn ParentCall.new(node: prism.Node, argument: bool, receiver: Option<prism.Node>, dot: Option<prism.Location>, end: u64, safe_navigation: bool) -> Option<ParentCall> {
+    let chained = receiver is .Some(first) && first.index() == node.index()
+    if !chained && !argument { return .None }
+    .Some(ParentCall { chained, safe_navigation, dot: dot.map { move location => location.start() }, end })
+}
+
+/// The mixin for one cop on one file.
+@derive(Copy)
+pub struct BraceLayout {
+    cop: view str
+    file: view rn.cops.FileContext
+    style: Style
+    messages: view Messages
+    /// Whether `Lint/HeredocMethodCallPosition` is enabled.
+    heredoc_call_position: bool
+}
+
+/// `check_brace_layout`. `nested` gives the literals of the same kind
+/// inside this one, which only a correction asks for.
+pub fn BraceLayout.check(layout: BraceLayout, literal: Literal, nested: () -> Vec<Literal>) -> Option<rn.offense.Offense> {
+    if layout.line(literal.begin) == layout.line(literal.end) { return .None }
+    let message = layout.complaint(literal)?
+    if layout.conflicts_with_heredoc(literal) { return .None }
+    let offense = rn.offense.Offense.new(layout.cop.to_owned(), message.to_owned(), literal.close.start(), literal.close.end())
+    let corrector = rn.corrector.Corrector.new(layout.file.source.raw.len())
+    if layout.correct(mut corrector, literal, nested).is_err() || corrector.is_empty() { return .Some(move offense) }
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// `check_symmetrical`, `check_new_line` and `check_same_line`: the message
+/// for a misplaced closing brace.
+priv fn BraceLayout.complaint(layout: BraceLayout, literal: Literal) -> Option<view str> {
+    let closes_on_last_line = layout.closes_on_last_line(literal)
+    match layout.style {
+        .NewLine => if closes_on_last_line { .Some(layout.messages.always_new_line) } else { .None }
+        .SameLine => if closes_on_last_line { .None } else { .Some(layout.messages.always_same_line) }
+        .Symmetrical => {
+            let opens_on_first_line = layout.line(literal.open.start()) == layout.line(literal.first.location().start())
+            if opens_on_first_line == closes_on_last_line { return .None }
+            .Some(if opens_on_first_line { layout.messages.same_line } else { layout.messages.new_line })
+        }
+    }
+}
+
+/// `closing_brace_on_same_line?`.
+priv fn BraceLayout.closes_on_last_line(layout: BraceLayout, literal: Literal) -> bool {
+    layout.line(literal.close.start()) == layout.line(literal.last.location().end())
+}
+
+/// Whether moving the brace would break a heredoc: `last_line_heredoc?`,
+/// `heredoc_opened_on_closing_brace_line?` and
+/// `heredoc_method_call_to_be_repositioned?`.
+priv fn BraceLayout.conflicts_with_heredoc(layout: BraceLayout, literal: Literal) -> bool {
+    let nodes = layout.file.nodes()
+    let last = literal.last.index()
+    let last_end = nodes.end(last)
+    let last_line = layout.line(literal.last.location().end())
+    let close_line = layout.line(literal.close.start())
+    for id in literal.from..literal.until {
+        let node = nodes.node(id)
+        let in_last = id >= last && id < last_end
+        if rn.cops.util.heredoc.heredoc(node) is .Some(string) {
+            if layout.line(string.opening.start()) == close_line || (in_last && layout.line(string.end()) >= last_line) { return true }
+        } else if in_last && layout.heredoc_call_position && ends_after_heredoc_receiver(node) {
+            return true
         }
     }
     false
+}
+
+priv fn ends_after_heredoc_receiver(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.receiver() is .Some(receiver) && rn.cops.util.heredoc.heredoc(receiver) is .Some(string) { string.end() < rn.shapes.send_range(call).1 } else { false }
+}
+
+/// `MultilineLiteralBraceCorrector#call`. A comment in the way of an easy
+/// correction leaves the corrector empty: where to put it is the user's call.
+priv fn BraceLayout.correct(layout: BraceLayout, mut corrector: rn.corrector.Corrector, literal: Literal, nested: () -> Vec<Literal>) -> Result<(), rn.corrector.CorrectorError> {
+    let close = literal.close.start()
+    let close_end = literal.close.end()
+    if layout.closes_on_last_line(literal) { return corrector.insert_before(close, close_end, b"\n") }
+    if !layout.moves_brace_up(literal, nested) { return .Ok(()) }
+
+    let source = layout.file.source
+    let last_end = layout.after_last(literal)
+    corrector.remove(std.num.max(space_left(source.raw, close), last_end), close_end)?
+    // `content_if_comment_present`: with a comment before the brace, the rest of
+    // the literal's last line moves too.
+    let moved_end = close_end
+    if layout.comment_before_close(literal) {
+        moved_end = rn.cops.util.line_end_of(source.raw, literal.end)
+        corrector.remove(close, moved_end)?
+    }
+    corrector.insert_before(last_end, last_end, source.text(close, moved_end))?
+    // `correct_heredoc_argument_method_chain`.
+    let .Some((dot, end)) = literal.heredoc_chain else { return .Ok(()) }
+    corrector.remove(dot, end)?
+    corrector.insert_after(last_end, last_end, source.text(dot, end))
+}
+
+/// Whether the correction puts the closing brace on the last element's line
+/// (and so gets to `correct_heredoc_argument_method_chain`).
+pub fn BraceLayout.moves_brace_up(layout: BraceLayout, literal: Literal, nested: () -> Vec<Literal>) -> bool {
+    if layout.closes_on_last_line(literal) || layout.needs_new_line(literal) { return false }
+    // `nested_closing_bracket_moved_before_comment?`.
+    let line = layout.line(literal.last.location().end())
+    for inner in nested() {
+        if layout.closes_alone_on(inner, line) && !layout.needs_new_line(inner) && layout.comment_before_close(inner) { return false }
+    }
+    true
+}
+
+/// `new_line_needed_before_closing_brace?`: the last element's line has a
+/// comment and the literal is a receiver or an argument.
+priv fn BraceLayout.needs_new_line(layout: BraceLayout, literal: Literal) -> bool {
+    let line = layout.line(layout.after_last(literal))
+    layout.has_comment(line, line + 1) && ParentCall.of(literal.node) is .Some(parent) && (parent.chained || !parent.safe_navigation)
+}
+
+/// `closing_bracket_on_own_line?`: a `}`, `]` or `)` on `line` with only
+/// whitespace before it.
+priv fn BraceLayout.closes_alone_on(layout: BraceLayout, literal: Literal, line: u64) -> bool {
+    let bracket = literal.close.as_slice()
+    if bracket != b"}" && bracket != b"]" && bracket != b")" { return false }
+    let close = literal.close.start()
+    if layout.line(close) != line { return false }
+    let before = layout.file.source.raw[layout.file.source.line_index().line_start(line)..close]
+    std.slice.all(before, { byte => rn.cops.util.is_space(byte) || byte == 0 })
+}
+
+/// `comment_before_closing_brace?`: a comment starts between the last
+/// element's last line and the closing brace's line, which does not count.
+priv fn BraceLayout.comment_before_close(layout: BraceLayout, literal: Literal) -> bool {
+    layout.has_comment(layout.line(literal.last.location().end()), layout.line(literal.close.start()))
+}
+
+/// Whether a comment starts on one of the 0-based lines `from..until`.
+priv fn BraceLayout.has_comment(layout: BraceLayout, from: u64, until: u64) -> bool {
+    if from >= until { return false }
+    let comments = layout.file.parse.comment_list
+    let start = layout.file.source.line_index().line_start(from)
+    let next = std.slice.partition_point(comments, { comment => comment.start.to_u64() < start })
+    next < comments.len() && layout.line(comments[next].start.to_u64()) < until
+}
+
+/// The end of `last_element_range_with_trailing_comma`.
+priv fn BraceLayout.after_last(layout: BraceLayout, literal: Literal) -> u64 {
+    let raw = layout.file.source.raw
+    let end = literal.last.location().end()
+    let after = space_right(raw, end)
+    if after < raw.len() && raw[after] == ',' { after + 1 } else { end }
+}
+
+/// The 0-based line of `byte`.
+priv fn BraceLayout.line(layout: BraceLayout, byte: u64) -> u64 { layout.file.source.line_index().line_of(byte) }
+
+/// The end of `range_with_surrounding_space(range, side: :right)`: spaces and
+/// tabs, then line breaks.
+pub fn space_right(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+    while at < raw.len() {
+        if raw[at] == '\n' { at += 1 } else if raw[at..].starts_with(b"\r\n") { at += 2 } else { break }
+    }
+    at
+}
+
+/// The start of `range_with_surrounding_space(range, side: :left,
+/// continuations: true)`: spaces and tabs, then line continuations, then line
+/// breaks.
+priv fn space_left(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at > 0 && (raw[at - 1] == ' ' || raw[at - 1] == '\t') { at -= 1 }
+    while line_break_before(raw, at) is .Some(start) && start > 0 && raw[start - 1] == '\\' { at = start - 1 }
+    while line_break_before(raw, at) is .Some(start) { at = start }
+    at
+}
+
+/// Where the line break that ends at `at` starts.
+priv fn line_break_before(raw: [u8], at: u64) -> Option<u64> {
+    if at == 0 || raw[at - 1] != '\n' { return .None }
+    .Some(if at >= 2 && raw[at - 2] == '\r' { at - 2 } else { at - 1 })
 }

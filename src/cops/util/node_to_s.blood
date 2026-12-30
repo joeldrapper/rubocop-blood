@@ -1,0 +1,166 @@
+/// `Node#to_s` as upstream's AST has it, for the cops that show it or group by it.
+namespace rn.cops.util.node_to_s
+
+pub fn to_s(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> str needs { std.sys.Env } {
+    let writer = writer(node, parser, source)
+    writer.write(rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, node), 0)
+    move writer.out
+}
+
+/// `to_s` of the first child of the node that Parser has, if it has one.
+pub fn first_child_to_s(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> Option<str> needs { std.sys.Env } {
+    let .Node(parent) = rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, node) else { return .None }
+    if parent.children.is_empty() { return .None }
+    let writer = writer(node, parser, source)
+    writer.write(parent.children[0], 0)
+    .Some(move writer.out)
+}
+
+/// `to_s` of the value of a numeric literal, or `.None` for another node.
+pub fn number_to_s(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> Option<str> {
+    let .Node(literal) = rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, node) else { return .None }
+    if literal.children.len() != 1 { return .None }
+    match literal.children[0] {
+        .Int(integer) => if literal.ty == "int" { .Some(integer.to_str()) } else { .None }
+        .Float(float) => .Some(rn.config.value.ruby_float_to_s(float))
+        .Rational(numerator, denominator) => .Some("${numerator.to_str()}/${denominator.to_str()}")
+        .Complex(imaginary) => .Some("0${with_sign(match imaginary {
+            .Rational(numerator, denominator) => "${numerator.to_str()}/${denominator.to_str()}"
+            _ => imaginary_part(imaginary)
+        })}i")
+        _ => .None
+    }
+}
+
+struct Writer {
+    source: view rn.source.SourceFile
+    /// What Parser has for the literals that are not ASCII, by Prism's value.
+    literals: Map<Vec<u8>, Text>
+    out: str
+    /// Whether each back-reference is embedded, as in `"#$&"`, where the Parser gem
+    /// has a `gvar`. Empty where that makes no difference.
+    back_refs: Vec<bool>
+    back_refs_seen: u64
+}
+
+/// The bytes of a string, and whether it is binary.
+struct Text {
+    bytes: Vec<u8>
+    is_binary: bool
+}
+
+priv fn writer(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> Writer {
+    let whitequark = parser.engine is .Whitequark(_)
+    let back_refs: Vec<bool> = []
+    if whitequark {
+        for id in node.index()..node.end() {
+            // A variable comes right after the node that embeds it.
+            if node.t.at(id).kind() == .BackReferenceReadNode { back_refs.push(id > node.index() && node.t.at(id - 1).kind() == .EmbeddedVariableNode) }
+        }
+    }
+    Writer { source, literals: literals(node, source, whitequark), back_refs, back_refs_seen: 0, out: "" }
+}
+
+priv fn literals(node: prism.Node, source: rn.source.SourceFile, whitequark: bool) -> Map<Vec<u8>, Text> {
+    let literals: Map<Vec<u8>, Text> = Map.new()
+    let is_binary = source.encoding().is_binary()
+    if !is_binary && !source.encoding().transcodes() { return move literals }
+    for id in node.index()..node.end() {
+        let inner = node.t.at(id)
+        let (value, content, is_utf8) = if inner.as_string_node() is .Some(string) {
+            (string.unescaped(), string.content_loc().as_slice(), string.is_forced_utf8_encoding())
+        } else if inner.as_x_string_node() is .Some(command) {
+            (command.unescaped(), command.content_loc().as_slice(), command.is_forced_utf8_encoding())
+        } else if inner.as_symbol_node() is .Some(symbol) {
+            (symbol.unescaped(), symbol.content_loc().as_slice(), symbol.is_forced_utf8_encoding())
+        } else {
+            continue
+        }
+        if std.bytes.is_ascii(value) || literals.contains(value.to_vec()) { continue }
+        // The Parser gem, unlike Prism's translation, makes a string with a
+        // Unicode escape UTF-8 in a binary source too.
+        literals.insert(value.to_vec(), Text { bytes: literal_value(value, content, source), is_binary: is_binary && !(is_utf8 && whitequark) })
+    }
+    move literals
+}
+
+priv fn Writer.write(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, depth: u64) needs { std.sys.Env } {
+    let .Node(node) = value else { return writer.inspect(value) }
+    for _ in 0..depth { writer.out.push("  ") }
+    writer.out.push("(")
+    writer.out.push(if node.ty == "back_ref" && writer.is_next_back_ref_embedded() { "gvar" } else { node.ty.replace("_", "-") })
+    for child in node.children {
+        writer.out.push(if child is .Node(_) { "\n" } else { " " })
+        writer.write(child, depth + 1)
+    }
+    writer.out.push(")")
+}
+
+priv fn Writer.is_next_back_ref_embedded(mut writer: Writer) -> bool {
+    if writer.back_refs_seen == writer.back_refs.len() { return false }
+    writer.back_refs_seen += 1
+    writer.back_refs[writer.back_refs_seen - 1]
+}
+
+/// Parser lexes a transcoded source as UTF-8, so what is written as itself is
+/// transcoded, while the bytes that an escape makes stay. This takes parts of
+/// literals, where `parser_literal` takes whole ones.
+priv fn literal_value(value: [u8], content: [u8], source: rn.source.SourceFile) -> Vec<u8> {
+    if !source.encoding().transcodes() { return value.to_vec() }
+    if content == value { return std.bytes.of_str(source.decode_bytes(content)) }
+    rn.cops.lint_symbol_conversion.segment_value(source, content, value) ?? std.bytes.of_str(std.text.from_utf8_lossy(value))
+}
+
+/// `inspect` of what is not a node.
+priv fn Writer.inspect(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val) needs { std.sys.Env } {
+    match value {
+        .Nil | .Node(_) => writer.out.push("nil")
+        .Sym(name) => {
+            let text = writer.text(name)
+            writer.out.push(":")
+            if rn.cops.style_string_hash_keys.symbol.symname(text.bytes, text.is_binary) { writer.out.push(std.text.from_utf8_lossy(text.bytes)) } else { writer.out.push(inspect_text(text)) }
+        }
+        .Str(bytes) => writer.out.push(inspect_text(writer.text(bytes)))
+        .Int(_) | .Float(_) | .Rational(_, _) => writer.out.push(number(value))
+        .Complex(imaginary) => {
+            writer.out.push("(0")
+            writer.out.push(with_sign(imaginary_part(imaginary)))
+            writer.out.push("i)")
+        }
+    }
+}
+
+priv fn inspect_text(text: Text) -> str needs { std.sys.Env } {
+    if text.is_binary { rn.cops.style_string_hash_keys.symbol.binary_inspect(text.bytes) } else { rn.cops.style_string_hash_keys.symbol.utf8_inspect(text.bytes, rn.cops.style_string_hash_keys.symbol.utf8_external()) }
+}
+
+/// The text that Parser has for the bytes of a string or a name in Prism.
+priv fn Writer.text(writer: Writer, bytes: [u8]) -> Text {
+    if !writer.literals.is_empty() && writer.literals.get_view(bytes.to_vec()) is .Some(text) { return Text { bytes: text.bytes.clone(), is_binary: text.is_binary } }
+    let encoding = writer.source.encoding()
+    let is_binary = encoding.is_binary()
+    Text { bytes: if is_binary || !encoding.transcodes() { bytes.to_vec() } else { std.bytes.of_str(writer.source.decode_bytes(bytes)) }, is_binary }
+}
+
+priv fn number(value: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> str {
+    match value {
+        .Int(integer) => integer.to_str()
+        .Float(float) => rn.config.value.ruby_float_to_s(float)
+        .Rational(numerator, denominator) => "(${numerator.to_str()}/${denominator.to_str()})"
+        _ => ""
+    }
+}
+
+priv fn with_sign(move number: str) -> str { if number.starts_with("-") { number } else { "+${number}" } }
+
+/// The imaginary part, with the sign of a rational before its parenthesis.
+priv fn imaginary_part(number: rn.cops.style_redundant_self_assignment.parser_eq.Num) -> str {
+    match number {
+        .Int(integer) => integer.to_str()
+        .Float(float) => rn.config.value.ruby_float_to_s(float)
+        .Rational(numerator, denominator) => {
+            let text = numerator.to_str()
+            if text.starts_with("-") { "-(${text[1..]}/${denominator.to_str()})*" } else { "(${text}/${denominator.to_str()})*" }
+        }
+    }
+}

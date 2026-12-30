@@ -4,318 +4,188 @@ pub const COP_NAME: str = "Lint/MisplacedMagicComment"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LintMisplacedMagicComment), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (15 offenses), 30 edge-case files (BOM, CRLF, binary, shebang, Emacs/Vim, `=begin`, `__END__`; 41 offenses) at Ruby 2.7 and 3.4, src+default rails/mastodon/discourse/sinatra/rubocop-rspec (0 offenses); autocorrect -a/-A on rails/mastodon/discourse, specs -A (18 files corrected) and the edge files -A (35 corrected). No config options." }
 
-pub const MSG_ENCODING: str = "The `encoding` magic comment is ignored unless placed on the first line (or below a shebang on the first line)."
+const ENCODING_MESSAGE: str = "The `encoding` magic comment is ignored unless placed on the first line (or below a shebang on the first line)."
 
-pub const MSG_ABOVE_SHEBANG: str = "A magic comment above a shebang renders the shebang ineffective."
+const TOP_BLOCK_MESSAGE: str = "The `frozen_string_literal` magic comment is ignored after any code."
+
+const SHEBANG_MESSAGE: str = "A magic comment above a shebang renders the shebang ineffective."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintMisplacedMagicComment(Box.new(Configured {}))) }
 
 @derive(Copy)
-pub struct MisplacedMagicComment {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
+    let comments = Comments { file, list: rn.directives.comments.comments(file.parse) }
+    let offenses: Vec<rn.offense.Offense> = []
+    let shebang = comments.misplaced_shebang()
+    if shebang is .Some(i) { offenses.push(comments.offense(i, SHEBANG_MESSAGE)) }
+    for i in 0..comments.list.len() {
+        let .Some(magic) = comments.magic(i) else { continue }
+        if !magic.valid() { continue }
+        let offense: Option<rn.offense.Offense> = .None
+        if magic.encoding() is .Some(encoding) {
+            if is_known_encoding(encoding) { offense = comments.encoding_offense(i) }
+        } else if magic.frozen_string_literal_specified() {
+            offense = comments.top_block_offense(i)
+        }
+        // `add_offense` drops a second one at the same range.
+        if offense is .Some(offense) && shebang != .Some(i) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn MisplacedMagicComment.name(self_: MisplacedMagicComment) -> str from {} { COP_NAME }
-
-pub fn MisplacedMagicComment.native_autocorrect(self_: MisplacedMagicComment) -> bool { true }
-
-pub fn MisplacedMagicComment.configure(self_: MisplacedMagicComment, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintMisplacedMagicCommentCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
-    if file.source.raw.is_empty() { return [] }
-    let (cx, cx_cx) = Cx.new(file)
-    cx.check_magic_comment_above_shebang(cx_cx)
-    for i in 0..cx.comments.len() { cx.check_comment(cx_cx, i) }
-    cx.offenses
-}
-
-/// What [Cx] reads but never changes.
-@derive(Copy)
-pub struct CxCx {
+struct Comments {
     file: view rn.cops.FileContext
-    src: view rn.source.SourceFile
+    list: Vec<rn.directives.comments.Comment>
 }
 
-pub struct Cx {
-    comments: Vec<rn.directives.comments.Comment>
-    /// `comment.text` as matched (see [`match_text`]).
-    texts: Vec<str>
-    offenses: Vec<rn.offense.Offense>
+/// The magic comment that comment `i` may be: `/\A#(?![^#]*#)/`, and every kind has
+/// a colon.
+priv fn Comments.magic(comments: Comments, i: u64) -> Option<rn.cops.util.magic_comment.MagicComment> needs { rx.Cache } {
+    let comment = comments.list[i]
+    if has_magic_shape(comments.file.source.raw[comment.begin..comment.end]) { .Some(parse(comments.file, comment.begin, comment.end)) } else { .None }
 }
 
-pub fn Cx.new(file: rn.cops.FileContext) -> (Cx, CxCx) {
-    let src = file.source
-    let comments = rn.directives.comments.comments(file.parse)
-    let texts = ({
-        let o1_: Vec<str> = []
-        for c in comments {
-            let x0_ = match_text(src, c.begin, c.end).clone()
-            o1_.push(x0_)
-        }
-        o1_
-    })
-    (Cx { comments, texts, offenses: [] }, CxCx { file, src })
+priv fn has_magic_shape(text: [u8]) -> bool {
+    text.starts_with(b"#") && std.bytes.find_byte(text, 1, text.len(), '#') == text.len() && std.bytes.find_byte(text, 1, text.len(), ':') < text.len()
 }
 
-/// 1-based `comment.source_range.line`.
-pub fn Cx.line(self_: Cx, self__cx: CxCx, i: u64) -> u64 {
-    self__cx.src.line_index().line_of(self_.comments[i].begin) + 1
+priv fn parse(file: rn.cops.FileContext, begin: u64, end: u64) -> rn.cops.util.magic_comment.MagicComment needs { rx.Cache } {
+    if file.source.encoding().is_binary() { return rn.cops.util.magic_comment.MagicComment.parse(rn.cops.util.magic_comment.binary_text(file.source.raw[begin..end])) }
+    rn.cops.util.magic_comment.MagicComment.parse(file.source.text(begin, end))
 }
 
-/// `processed_source.lines[line1 - 1]`, as matched.
-pub fn Cx.line_text(self_: Cx, self__cx: CxCx, line1: u64) -> str {
-    let idx = self__cx.src.line_index()
-    let line0 = line1 - 1
-    if line0 >= idx.line_count() { return "" }
-    let start = idx.line_start(line0)
-    let end = rn.cops.util.line_end_of(self__cx.src.raw, start)
-    match_text(self__cx.src, start, end)
-}
+/// Whether `Encoding.find` accepts the name.
+priv fn is_known_encoding(name: str) -> bool needs { std.sys.Env } { rn.source.encodings.Encoding.find(name).is_ok() }
 
-pub fn Cx.add(mut self_: Cx, self__cx: CxCx, i: u64, move message: str, move corrector: Option<rn.corrector.Corrector>) {
-    let c = self_.comments[i]
-    // `add_offense` drops a second offense at the same range.
-    if self_.offenses.any({ o => o.begin == c.begin && o.end == c.end }) { return }
-    let corrector = (match corrector { .Some(x4_) if (match x4_ { c => !c.is_empty() }) => Option.Some(x4_), _ => Option<rn.corrector.Corrector>.None })
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message, begin: c.begin, end: c.end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
-}
-
-pub fn Cx.check_comment(mut self_: Cx, self__cx: CxCx, i: u64) needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
-    let text = self_.texts[i]
-    if !magic_comment_shaped(text) { return }
-    let magic = rn.cops.util.magic_comment.MagicComment.parse(text)
-    if !magic.valid() { return }
-    if magic.encoding() is .Some(encoding) {
-        if !known_encoding(encoding) { return }
-        self_.check_encoding_comment(self__cx, i)
-    } else if magic.frozen_string_literal_specified() {
-        self_.check_top_block_comment(self__cx, i, "frozen_string_literal")
-    }
-}
-
-pub fn Cx.shebang(self_: Cx, self__cx: CxCx) -> bool { self__cx.src.raw[..].starts_with(b"#!") }
-
-pub fn Cx.effective_encoding_line(self_: Cx, self__cx: CxCx) -> u64 { if self_.shebang(self__cx) { 2 } else { 1 } }
-
-pub fn Cx.check_encoding_comment(mut self_: Cx, self__cx: CxCx, i: u64) needs { rx.Cache, std.sys.Env } {
-    if !self_.misplaced_encoding_position(self__cx, i) { return }
-    let corrector = self_.correct_encoding_comment(self__cx, i)
-    self_.add(self__cx, i, MSG_ENCODING.clone(), move corrector)
-}
-
-pub fn Cx.misplaced_encoding_position(self_: Cx, self__cx: CxCx, i: u64) -> bool needs { rx.Cache } {
-    let line = self_.line(self__cx, i)
-    if line == self_.effective_encoding_line(self__cx) && self_.comment_starts_line(self__cx, i) { return false }
-    !self_.preceded_only_by_magic_comments(self__cx, i)
-}
-
-pub fn Cx.correct_encoding_comment(self_: Cx, self__cx: CxCx, i: u64) -> Option<rn.corrector.Corrector> needs { rx.Cache, std.sys.Env } {
-    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
-    match self_.effective_encoding_comment(self__cx) {
-        .None => (match self_.move_comment(self__cx, mut corrector, i, self_.effective_encoding_line(self__cx)) { .Some(t5_) => t5_, .None => return .None })
-        .Some(e) => {
-            if comment_encoding(self_.texts[e]) == comment_encoding(self_.texts[i]) {
-                let (b, e) = self_.comment_removal_range(self__cx, i)
-                (match rs.res.ok(corrector.remove(b, e)) { .Some(t6_) => t6_, .None => return .None })
-            }
-        }
-    }
-    .Some(move corrector)
-}
-
-pub fn Cx.check_top_block_comment(mut self_: Cx, self__cx: CxCx, i: u64, directive: str) needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
-    let .Some(first) = (match rs.seq.find(self__cx.file.tokens().sorted(), { t => !t.comment() }) { .Some(t) => Option.Some(t.begin), .None => Option<u64>.None }) else { return }
-    if self_.comments[i].begin <= first { return }
-    let message = "The `${directive}` magic comment is ignored after any code."
-    let corrector = if self_.encoding_comment_moving_in(self__cx) {
-        // Upstream's block `next`s: an empty corrector.
-        Option<rn.corrector.Corrector>.None
-    } else {
-        let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
-        (match self_.move_comment(self__cx, mut corrector, i, self_.top_block_insertion_line(self__cx)) { .Some(()) => Option.Some(corrector), .None => Option<rn.corrector.Corrector>.None })
-    }
-    self_.add(self__cx, i, move message, move corrector)
-}
-
-pub fn Cx.encoding_comment_moving_in(self_: Cx, self__cx: CxCx) -> bool needs { rx.Cache, std.sys.Env } {
-    if self_.effective_encoding_comment(self__cx).is_some() { return false }
-    ({
-        let o8_ = false
-        for x7_ in 0..self_.comments.len() {
-            let i = x7_
-            if (self_.known_encoding_comment(self__cx, i) && self_.misplaced_encoding_position(self__cx, i)) {
-                o8_ = true
-                break
-            }
-        }
-        o8_
-    })
-}
-
-pub fn Cx.effective_encoding_comment(self_: Cx, self__cx: CxCx) -> Option<u64> needs { rx.Cache } {
-    let line = self_.effective_encoding_line(self__cx)
-    ({
-        let o10_: Option<u64> = .None
-        for x9_ in 0..self_.comments.len() {
-            let i = x9_
-            if (({
-                self_.line(self__cx, i) == line && self_.comment_starts_line(self__cx, i) && rn.cops.util.magic_comment.MagicComment.parse(self_.texts[i]).encoding().is_some()
-            })) {
-                o10_ = .Some(x9_)
-                break
-            }
-        }
-        o10_
-    })
-}
-
-pub fn Cx.known_encoding_comment(self_: Cx, self__cx: CxCx, i: u64) -> bool needs { rx.Cache, std.sys.Env } {
-    let text = self_.texts[i]
-    if !magic_comment_shaped(text) { return false }
-    (match rn.cops.util.magic_comment.MagicComment.parse(text).encoding() { .Some(e) => known_encoding(e), .None => false })
-}
-
-pub fn Cx.top_block_insertion_line(self_: Cx, self__cx: CxCx) -> u64 needs { rx.Cache } {
-    let line = self_.effective_encoding_line(self__cx)
-    if self_.effective_encoding_comment(self__cx).is_some() { line + 1 } else { line }
-}
-
-pub fn Cx.check_magic_comment_above_shebang(mut self_: Cx, self__cx: CxCx) needs { rx.Cache } {
-    let .Some(i) = ({
-        let o12_: Option<u64> = .None
-        for x11_ in 0..self_.comments.len() {
-            let i = x11_
-            if (({
-                self_.line(self__cx, i) > 1 && self_.texts[i].starts_with("#!") && rn.cops.util.column(self__cx.src, self_.comments[i].begin) == 0
-            })) {
-                o12_ = .Some(x11_)
-                break
-            }
-        }
-        o12_
-    }) else { return }
-    if !self_.preceded_only_by_magic_comments(self__cx, i) { return }
-    self_.add(self__cx, i, MSG_ABOVE_SHEBANG.clone(), Option<rn.corrector.Corrector>.None)
-}
-
-pub fn Cx.preceded_only_by_magic_comments(self_: Cx, self__cx: CxCx, i: u64) -> bool needs { rx.Cache } {
-    ({
-        let o14_ = true
-        for x13_ in 1..self_.line(self__cx, i) {
-            let n = x13_
-            if !(({
-                let text = self_.line_text(self__cx, n)
-                (n == 1 && text.starts_with("#!")) || rn.cops.util.magic_comment.MagicComment.parse(text).valid()
-            })) {
-                o14_ = false
-                break
-            }
-        }
-        o14_
-    })
-}
-
-pub fn Cx.comment_starts_line(self_: Cx, self__cx: CxCx, i: u64) -> bool {
-    ruby_lstrip(self_.line_text(self__cx, self_.line(self__cx, i))).starts_with("#")
-}
-
-/// `move_comment`; `None` where upstream would raise.
-pub fn Cx.move_comment(self_: Cx, self__cx: CxCx, mut corrector: rn.corrector.Corrector, i: u64, target_line: u64) -> Option<()> {
-    let (b, e) = self_.comment_removal_range(self__cx, i)
-    (match rs.res.ok(corrector.remove(b, e)) { .Some(t15_) => t15_, .None => return .None })
-    let idx = self__cx.src.line_index()
-    let target0 = target_line - 1
-    if target0 >= idx.line_count() { return .None }
-    let start = idx.line_start(target0)
-    let end = rn.cops.util.line_end_of(self__cx.src.raw, start)
-    let text = self_.buffer_text(self__cx, i)
-    if self_.line(self__cx, i) < target_line {
-        let s: Vec<u8> = ['\n']
-        rs.bytes.extend(mut s, text)
-        (match rs.res.ok(corrector.insert_after(start, end, s)) { .Some(t16_) => t16_, .None => return .None })
-    } else {
-        let s = text.clone()
-        s.push('\n')
-        (match rs.res.ok(corrector.insert_before(start, end, s)) { .Some(t17_) => t17_, .None => return .None })
-    }
-    .Some(())
-}
-
-/// `comment.text` as inserted: the buffer's text (raw bytes for binary).
-pub fn Cx.buffer_text(self_: Cx, self__cx: CxCx, i: u64) -> Vec<u8> {
-    let c = self_.comments[i]
-    if self__cx.src.encoding().is_binary() {
-        let out: Vec<u8> = Vec.new()
-        self__cx.src.buffer_bytes(c.begin, c.end, mut out)
-        return out
-    }
-    std.bytes.of_str(self__cx.src.text(c.begin, c.end))
-}
-
-pub fn Cx.comment_removal_range(self_: Cx, self__cx: CxCx, i: u64) -> (u64, u64) {
-    let c = self_.comments[i]
-    let raw = self__cx.src.raw
-    if self_.comment_starts_line(self__cx, i) {
-        let e = rn.shapes.whole_lines_removal(raw, c.begin, c.end)
-        (e.begin, e.end)
-    } else {
-        // `range_with_surrounding_space(side: :left)`: spaces/tabs,
-        // then newlines.
-        let b = c.begin
-        while b > 0 && match (raw[b - 1]) {
-            ' ' | '\t' => true
-            _ => false
-        } { b -= 1 }
-        loop {
-            if b > 0 && raw[b - 1] == '\n' {
-                b -= 1
-                if b > 0 && raw[b - 1] == '\r' { b -= 1 }
-            } else { break }
-        }
-        (b, c.end)
-    }
-}
-
-/// The text upstream's regexps see for `begin..end`: the buffer's text; a
-/// binary file's non-ASCII bytes are single characters no `[[:alnum:]]` or
-/// `\s` matches, U+FFFD stands for each.
-pub fn match_text(src: rn.source.SourceFile, begin: u64, end: u64) -> str {
-    if !src.encoding().is_binary() { return src.text(begin, end) }
-    let bytes = src.raw[begin..end]
-    let out = std.text.with_capacity(bytes.len())
-    let i18_: u64 = 0
-    for x19_ in bytes {
-        let (i, b) = (i18_, x19_)
-        i18_ += 1
-        if b == '\r' && rs.seq.get(bytes, i + 1) == Option.Some('\n') {} else if rs.byte.is_ascii(b) { out.push_scalar(b.to_u32()) } else { out.push_scalar('\u{FFFD}') }
-    }
-    out
-}
-
-/// `/\A#(?![^#]*#)/`: a `#` first and no other.
-pub fn magic_comment_shaped(text: str) -> bool {
-    (match rs.text.strip_prefix(text, "#") { .Some(rest) => !rest.contains("#"), .None => false })
-}
-
-/// `Encoding.find(name)` does not raise.
-pub fn known_encoding(name: str) -> bool needs { std.sys.Env } { rn.source.encodings.Encoding.find(name).is_ok() }
-
-/// `Encoding.find(MagicComment.parse(text).encoding)`, nil on ArgumentError
-/// (and for `internal`).
-pub fn comment_encoding(text: str) -> Option<str> needs { rx.Cache, std.sys.Env } {
-    let name = (match rn.cops.util.magic_comment.MagicComment.parse(text).encoding() { .Some(t20_) => t20_, .None => return .None })
-    match rn.source.encodings.Encoding.find(name) {
-        .Ok(.Some(e)) => .Some(e.name.clone())
+/// The name of the encoding that the comment asks for, if known.
+priv fn encoding_name(comment: rn.cops.util.magic_comment.MagicComment) -> Option<str> needs { rx.Cache, std.sys.Env } {
+    match rn.source.encodings.Encoding.find(comment.encoding()?) {
+        .Ok(.Some(encoding)) => .Some(encoding.name.clone())
         _ => .None
     }
 }
 
-/// `String#lstrip`: ASCII whitespace and NUL.
-pub fn ruby_lstrip(s: str) -> view str {
-    rs.text.trim_start_matches_by(s, { c => c == '\0' || c == '\t' || c == '\n' || c == '\x0b' || c == '\x0c' || c == '\r' || c == ' ' })
+priv fn Comments.offense(comments: Comments, i: u64, message: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, message.clone(), comments.list[i].begin, comments.list[i].end).with_severity(.Warning)
+}
+
+priv fn Comments.line(comments: Comments, i: u64) -> u64 { comments.file.source.line_index().line_of(comments.list[i].begin) }
+
+/// `effective_encoding_line`: 0, or 1 below a shebang.
+priv fn Comments.encoding_line(comments: Comments) -> u64 { if comments.file.source.raw[..].starts_with(b"#!") { 1 } else { 0 } }
+
+/// Whether nothing but whitespace is before comment `i` on its line.
+priv fn Comments.starts_line(comments: Comments, i: u64) -> bool {
+    let source = comments.file.source
+    begins_with_comment(source.raw[source.line_index().line_start(comments.line(i))..])
+}
+
+/// `lstrip.start_with?('#')`
+priv fn begins_with_comment(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i < text.len() && text[i] != '\n' && (text[i] == 0 || rn.cops.util.is_space(text[i])) { i += 1 }
+    i < text.len() && text[i] == '#'
+}
+
+/// `check_magic_comment_above_shebang`: the first shebang below the first line, if
+/// only magic comments are above it.
+priv fn Comments.misplaced_shebang(comments: Comments) -> Option<u64> needs { rx.Cache } {
+    let raw: [u8] = comments.file.source.raw
+    let i = std.slice.find_index(comments.list, { comment => raw[comment.begin..].starts_with(b"#!") && comment.begin > 0 && raw[comment.begin - 1] == '\n' })?
+    if comments.follows_only_magic(i) { .Some(i) } else { .None }
+}
+
+/// `preceded_only_by_magic_comments?`
+priv fn Comments.follows_only_magic(comments: Comments, i: u64) -> bool needs { rx.Cache } {
+    let source = comments.file.source
+    for line in 0..comments.line(i) {
+        let begin = source.line_index().line_start(line)
+        let text = source.raw[begin..]
+        if line == 0 && text.starts_with(b"#!") { continue }
+        if !text.starts_with(b"#") || !parse(comments.file, begin, rn.cops.util.line_end_of(source.raw, begin)).valid() { return false }
+    }
+    true
+}
+
+/// `misplaced_encoding_position?`
+priv fn Comments.is_misplaced_encoding(comments: Comments, i: u64) -> bool needs { rx.Cache } {
+    !(comments.line(i) == comments.encoding_line() && comments.starts_line(i)) && !comments.follows_only_magic(i)
+}
+
+/// `effective_encoding_comment`: the encoding comment where Ruby looks for it.
+priv fn Comments.effective_encoding(comments: Comments) -> Option<rn.cops.util.magic_comment.MagicComment> needs { rx.Cache } {
+    let line = comments.encoding_line()
+    let i = std.slice.find_index(comments.list, { comment => comments.file.source.line_index().line_of(comment.begin) == line })?
+    if !comments.starts_line(i) { return .None }
+    let magic = parse(comments.file, comments.list[i].begin, comments.list[i].end)
+    if magic.encoding().is_some() { .Some(move magic) } else { .None }
+}
+
+/// `check_encoding_comment`
+priv fn Comments.encoding_offense(comments: Comments, i: u64) -> Option<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    if !comments.is_misplaced_encoding(i) { return .None }
+    let offense = comments.offense(i, ENCODING_MESSAGE)
+    let .Some(effective) = comments.effective_encoding() else { return .Some(comments.moved(move offense, i, comments.encoding_line())) }
+    let comment = comments.list[i]
+    // A redundant one goes, a contradictory one stays.
+    if encoding_name(effective) != encoding_name(parse(comments.file, comment.begin, comment.end)) { return .Some(move offense) }
+    let corrector = rn.corrector.Corrector.new(comments.file.source.raw.len())
+    let (begin, end) = comments.removal_range(i)
+    match corrector.remove(begin, end) {
+        .Ok(_) => .Some((move offense).corrected_with(move corrector))
+        .Err(_) => .Some(move offense)
+    }
+}
+
+/// `check_top_block_comment`
+priv fn Comments.top_block_offense(comments: Comments, i: u64) -> Option<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
+    let tokens = comments.file.tokens().sorted()
+    let code = std.slice.find_index(tokens, { token => !token.comment() })?
+    if comments.list[i].begin <= tokens[code].begin { return .None }
+    let offense = comments.offense(i, TOP_BLOCK_MESSAGE)
+    if comments.effective_encoding().is_some() { return .Some(comments.moved(move offense, i, comments.encoding_line() + 1)) }
+    // An encoding comment that moves there in this pass comes first.
+    for other in 0..comments.list.len() {
+        if comments.magic(other) is .Some(magic) && magic.encoding() is .Some(encoding) && is_known_encoding(encoding) && comments.is_misplaced_encoding(other) { return .Some(move offense) }
+    }
+    .Some(comments.moved(move offense, i, comments.encoding_line()))
+}
+
+/// The offense, corrected by moving comment `i` to the line `target`; or not where
+/// `move_comment` raises.
+priv fn Comments.moved(comments: Comments, move offense: rn.offense.Offense, i: u64, target: u64) -> rn.offense.Offense {
+    match comments.move_correction(i, target) {
+        .Some(corrector) => (move offense).corrected_with(move corrector)
+        .None => move offense
+    }
+}
+
+/// `move_comment`
+priv fn Comments.move_correction(comments: Comments, i: u64, target: u64) -> Option<rn.corrector.Corrector> {
+    let source = comments.file.source
+    if target >= source.line_index().line_count() { return .None }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = comments.removal_range(i)
+    if corrector.remove(begin, end).is_err() { return .None }
+    let is_below = comments.line(i) < target
+    let text: Vec<u8> = if is_below { ['\n'] } else { [] }
+    source.buffer_bytes(comments.list[i].begin, comments.list[i].end, mut text)
+    if !is_below { text.push('\n') }
+    let line_begin = source.line_index().line_start(target)
+    let line_end = rn.cops.util.line_end_of(source.raw, line_begin)
+    let inserted = if is_below { corrector.insert_after(line_begin, line_end, text) } else { corrector.insert_before(line_begin, line_end, text) }
+    if inserted.is_ok() { .Some(move corrector) } else { .None }
+}
+
+/// `comment_removal_range`: whole lines, or the comment and the space before it.
+priv fn Comments.removal_range(comments: Comments, i: u64) -> (u64, u64) {
+    let comment = comments.list[i]
+    let raw: [u8] = comments.file.source.raw
+    if !comments.starts_line(i) { return (rn.cops.util.range_help.space_left(raw, comment.begin), comment.end) }
+    let lines = rn.shapes.whole_lines_removal(raw, comment.begin, comment.end)
+    (lines.begin, lines.end)
 }

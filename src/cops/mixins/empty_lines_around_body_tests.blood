@@ -1,76 +1,29 @@
 namespace rn.cops.mixins.empty_lines_around_body
 
-const CLASSES: str = "class A\n  def a; end\nend\n\nclass B\n\n  def b; end\n\nend\n\nclass C\n  class D\n    x\n  end\nend\n\nclass E\n\n  class F\n\n    x\n\n  end\n\nend\n\nclass G\n  include Foo\n  # comment\n  def g; end\nend\n\nclass H\n  include Foo\n\n  private\n  def h; end\nend\n\nclass I\n  attr_reader :i\n  private if x\nend\n\nclass J < Base\n  x = 1; def j; end\nend\n\nclass K\n  y\n  # c1\n  # c2\n  protected\nend\n\nclass << self\n  z\nend\n\nclass L\n  include A\n  def self.l; end\nend\n\nclass M\n\n  include A\n\n  module N; end\nend\n"
+priv const CLASSES: str = "class A\n  def a; end\nend\n\nclass B\n\n  def b; end\n\nend\n\nclass C\n  class D\n    x\n  end\nend\n\nclass E\n\n  class F\n\n    x\n\n  end\n\nend\n\nclass G\n  include Foo\n  # comment\n  def g; end\nend\n\nclass H\n  include Foo\n\n  private\n  def h; end\nend\n\nclass I\n  attr_reader :i\n  private if x\nend\n\nclass J < Base\n  x = 1; def j; end\nend\n\nclass K\n  y\n  # c1\n  # c2\n  protected\nend\n\nclass << self\n  z\nend\n\nclass L\n  include A\n  def self.l; end\nend\n\nclass M\n\n  include A\n\n  module N; end\nend\n"
 
-fn file_of(s: [u8]) -> rn.source.SourceFile needs { std.sys.Env } { rn.source.SourceFile.from_bytes("t.rb", s.to_vec()) }
+priv fn file_of(source: [u8]) -> rn.source.SourceFile needs { std.sys.Env } { rn.source.SourceFile.from_bytes("t.rb", source.to_vec()) }
 
-/// The `Layout/EmptyLinesAroundClassBody` visit (`on_class`, `on_sclass`)
-/// and its offenses as "line:column message [begin,end] replacement".
-fn run(src: str, style: Style) -> Vec<str> needs { std.sys.Env, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let source = file_of(src)
-    let tree = prism.parse(source.raw, .CRuby3_4)
-    let config = rn.config.config.Config.stand_in(3.4, "parser_prism", [])
-    let toks = rn.tokens.Tokens.new(source)
-    let force = rn.cops.mixins.variable_force.Tree.empty()
-    let file = rn.cops.FileContext { path: "t.rb", source, parse: tree, config, token_list: toks, force_tree: force, force_run: .None, comment_config: .None, ignore_disable_comments: false, autocorrect: false, stdin: false, parallel: false, registry: .None, force_cops: [] }
-    let (checker, cx) = Checker.new(file, "Layout/EmptyLinesAroundClassBody", "class", style)
-    let nodes = file.nodes()
-    let ids: Vec<u32> = []
-    for id in nodes.ids_of(.ClassNode) { ids.push(id) }
-    for id in nodes.ids_of(.SingletonClassNode) { ids.push(id) }
-    for id in ids {
-        let n = nodes.node(id)
-        let loc = n.location()
-        let target = Target {
-            first_line: first_line(source, loc),
-            last_line: last_line(source, loc),
-            single_line: first_line(source, loc) == last_line(source, loc),
-        }
-        if n.as_class_node() is .Some(c) {
-            let adjusted: Option<u64> = .None
-            if c.superclass() is .Some(s) { adjusted = .Some(last_line(source, s.location())) }
-            let body = Body.from_prism(source, c.body())
-            match body {
-                .Some(b) => checker.check(cx, target, .Some(b), adjusted)
-                .None => checker.check(cx, target, .None, adjusted)
-            }
-        } else if n.as_singleton_class_node() is .Some(c) {
-            let body = Body.from_prism(source, c.body())
-            match body {
-                .Some(b) => checker.check(cx, target, .Some(b), .None)
-                .None => checker.check(cx, target, .None, .None)
-            }
-        }
+/// What `Layout/EmptyLinesAroundClassBody` reports, as "line:column message
+/// [begin,end] replacement" with an `n` for each line break.
+priv fn run(source: str, style: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let bytes = std.bytes.of_str(source)
+    let offenses = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nLayout/EmptyLinesAroundClassBody:\n  EnforcedStyle: $style\n", "Layout/EmptyLinesAroundClassBody", bytes).offenses
+    offenses.sort_by_key({ offense => offense.begin })
+    let lines = rn.source.LineIndex.new(bytes)
+    let found: Vec<str> = []
+    for offense in offenses {
+        let (line, column) = lines.line_col(offense.begin)
+        assert offense.edits.len() == 1
+        let edit = offense.edits[0].clone()
+        let replacement = std.text.replace(edit.replacement_str(), "\n", "n")
+        found.push("$line:${column + 1} ${offense.message} [${edit.begin},${edit.end}] $replacement")
     }
-    let offenses = checker.into_offenses(cx)
-    let idx = source.line_index()
-    let out: Vec<str> = []
-    let done: u64 = 0
-    // Ascending `begin`: offense ranges are distinct.
-    while out.len() < offenses.len() {
-        for o in offenses {
-            if o.begin != done { continue }
-            let (l, c) = idx.line_col(o.begin)
-            assert(o.edits.len() == 1)
-            let e = o.edits[0].clone()
-            let replacement = rs.text.replace(e.replacement_str(), "\n", "n")
-            out.push("${l}:${c + 1} ${o.message} [${e.begin},${e.end}] ${replacement}")
-        }
-        done += 1
-    }
-    move out
-}
-
-fn expect(got: Vec<str>, want: [str]) {
-    let a = ""
-    for r in got { a.push("${r}\n") }
-    let b = ""
-    for r in want { b.push("${r}\n") }
-    if a != b { rs.panic<()>("want:\n${b}got:\n${a}") }
+    move found
 }
 
 test "class body empty lines special" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "2:1 Empty line missing at class body beginning. [7,8] nn",
             "3:1 Empty line missing at class body end. [20,21] nn",
@@ -92,12 +45,12 @@ test "class body empty lines special" {
             "66:1 Extra empty line detected at class body beginning. [433,434] ",
             "70:1 Empty line missing at class body end. [462,463] nn",
         ]
-        expect(run(CLASSES, .EmptyLinesSpecial), want)
+        assert run(CLASSES, "empty_lines_special")[..] == want
     }
 }
 
 test "class body empty lines except namespace" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "2:1 Empty line missing at class body beginning. [7,8] nn",
             "3:1 Empty line missing at class body end. [20,21] nn",
@@ -121,12 +74,12 @@ test "class body empty lines except namespace" {
             "63:1 Empty line missing at class body end. [419,420] nn",
             "70:1 Empty line missing at class body end. [462,463] nn",
         ]
-        expect(run(CLASSES, .EmptyLinesExceptNamespace), want)
+        assert run(CLASSES, "empty_lines_except_namespace")[..] == want
     }
 }
 
 test "class body beginning only" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "2:1 Empty line missing at class body beginning. [7,8] nn",
             "8:1 Extra empty line detected at class body end. [48,49] ",
@@ -142,12 +95,12 @@ test "class body beginning only" {
             "57:1 Empty line missing at class body beginning. [372,373] nn",
             "61:1 Empty line missing at class body beginning. [389,390] nn",
         ]
-        expect(run(CLASSES, .BeginningOnly), want)
+        assert run(CLASSES, "beginning_only")[..] == want
     }
 }
 
 test "class body ending only" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "3:1 Empty line missing at class body end. [20,21] nn",
             "6:1 Extra empty line detected at class body beginning. [34,35] ",
@@ -165,12 +118,12 @@ test "class body ending only" {
             "66:1 Extra empty line detected at class body beginning. [433,434] ",
             "70:1 Empty line missing at class body end. [462,463] nn",
         ]
-        expect(run(CLASSES, .EndingOnly), want)
+        assert run(CLASSES, "ending_only")[..] == want
     }
 }
 
 test "class body empty lines" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "2:1 Empty line missing at class body beginning. [7,8] nn",
             "3:1 Empty line missing at class body end. [20,21] nn",
@@ -194,12 +147,12 @@ test "class body empty lines" {
             "63:1 Empty line missing at class body end. [419,420] nn",
             "70:1 Empty line missing at class body end. [462,463] nn",
         ]
-        expect(run(CLASSES, .EmptyLines), want)
+        assert run(CLASSES, "empty_lines")[..] == want
     }
 }
 
 test "class body no empty lines" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "6:1 Extra empty line detected at class body beginning. [34,35] ",
             "8:1 Extra empty line detected at class body end. [48,49] ",
@@ -209,108 +162,75 @@ test "class body no empty lines" {
             "24:1 Extra empty line detected at class body end. [122,123] ",
             "66:1 Extra empty line detected at class body beginning. [433,434] ",
         ]
-        expect(run(CLASSES, .NoEmptyLines), want)
+        assert run(CLASSES, "no_empty_lines")[..] == want
     }
 }
 
 test "styles parse" {
-    assert(Style.parse("no_empty_lines") == .Some(.NoEmptyLines))
-    assert(Style.parse("empty_lines") == .Some(.EmptyLines))
-    assert(Style.parse("empty_lines_except_namespace") == .Some(.EmptyLinesExceptNamespace))
-    assert(Style.parse("empty_lines_special") == .Some(.EmptyLinesSpecial))
-    assert(Style.parse("beginning_only") == .Some(.BeginningOnly))
-    assert(Style.parse("ending_only") == .Some(.EndingOnly))
-    assert(Style.parse("other") == .None)
+    assert Style.parse("no_empty_lines") == .Some(.NoEmptyLines)
+    assert Style.parse("empty_lines") == .Some(.EmptyLines)
+    assert Style.parse("empty_lines_except_namespace") == .Some(.EmptyLinesExceptNamespace)
+    assert Style.parse("empty_lines_special") == .Some(.EmptyLinesSpecial)
+    assert Style.parse("beginning_only") == .Some(.BeginningOnly)
+    assert Style.parse("ending_only") == .Some(.EndingOnly)
+    assert Style.parse("other") == .None
 }
 
 test "comment lines" {
-    assert(comment_line(b"# c"))
-    assert(comment_line(b"  \t# c"))
-    assert(comment_line(b"\r# c"))
-    assert(!comment_line(b""))
-    assert(!comment_line(b"x # c"))
+    assert is_comment(b"# c")
+    assert is_comment(b"  \t# c")
+    assert is_comment(b"\r# c")
+    assert !is_comment(b"")
+    assert !is_comment(b"x # c")
 }
 
-test "line chars span one buffer character" {
+test "the first character of a line" {
     provide { std.sys.Host } {
-        assert(line_char(file_of(b"a\n\nb\n"), 2) == (2, 3))
-        assert(line_char(file_of(b"a\r\n\r\nb\r\n"), 2) == (3, 5))
+        assert first_character(file_of(b"a\n\nb\n"), 1) == (2, 3)
+        assert first_character(file_of(b"a\r\n\r\nb\r\n"), 1) == (3, 5)
         // `\r\r\n`: the line is empty in `source_lines`; its first character is
         // the lone CR.
-        assert(line_char(file_of(b"a\n\r\r\nb\n"), 2) == (2, 3))
-        assert(line_char(file_of("a\né\n"), 2) == (2, 4))
-        assert(line_char(file_of(b"# encoding: iso-8859-1\n\xe9\n"), 2) == (23, 24))
+        assert first_character(file_of(b"a\n\r\r\nb\n"), 1) == (2, 3)
+        assert first_character(file_of("a\né\n"), 1) == (2, 4)
+        assert first_character(file_of(b"# encoding: iso-8859-1\n\xe9\n"), 1) == (23, 24)
     }
 }
 
-fn check_edit(s: [u8], style: Style, begin: u64, end: u64, from: u64, to: u64, replacement: [u8]) needs { std.sys.Env } {
-    let .Some(e) = empty_line_correction(file_of(s), style, begin, end) else {
-        assert(false)
-        return
-    }
-    assert(e.begin == from)
-    assert(e.end == to)
-    assert(e.replacement[..] == replacement)
+test "a missing line replaces the preceding line break" {
+    assert correction(b"a\r\nb\r\n", true, 3, 4) == rn.offense.Edit.replace(1, 3, b"\n\n".to_vec())
+    assert correction(b"a\nb\n", true, 2, 3) == rn.offense.Edit.replace(1, 2, b"\n\n".to_vec())
+    assert correction(b"a\n\nb\n", false, 2, 3) == rn.offense.Edit.remove(2, 3)
 }
 
-test "empty lines correction replaces the preceding line break" {
-    provide { std.sys.Host } {
-        check_edit(b"a\r\nb\r\n", .EmptyLines, 3, 4, 1, 3, b"\n\n")
-        check_edit(b"a\nb\n", .EmptyLines, 2, 3, 1, 2, b"\n\n")
-        check_edit(b"a\n\nb\n", .NoEmptyLines, 2, 3, 2, 3, b"")
-    }
+/// Checks the first and last line of the `rescue` or `ensure` that is the body
+/// of the block in `source`.
+priv fn expect_handler(source: str, first: u64, last: u64) needs { std.sys.Env, prism.C } {
+    let file = file_of(source)
+    let tree = prism.parse(file.raw, .Latest)
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    let block = nodes.node(nodes.ids_of(.BlockNode)[0]).as_block_node()
+    assert block is .Some(found) && found.body() is .Some(node) && Body.from_node(file, node) is .Some(body) && body.first_line == first && body.last_line == last && body.statements.is_empty()
 }
 
-fn handler(src: str, first: u64, last: u64) needs { std.sys.Env, prism.C } {
-    let file = file_of(src)
-    let parse = prism.parse(file.raw, .Latest)
-    let root = parse.node()
-    let .Some(program) = root.as_program_node() else {
-        assert(false)
-        return
-    }
-    let call = program.statements().body().at(0)
-    let .Some(c) = call.as_call_node() else {
-        assert(false)
-        return
-    }
-    let .Some(block) = c.block() else {
-        assert(false)
-        return
-    }
-    let .Some(b) = block.as_block_node() else {
-        assert(false)
-        return
-    }
-    let .Some(body) = Body.from_prism(file, b.body()) else {
-        assert(false)
-        return
-    }
-    if body.first_line != first || body.last_line != last { rs.panic<()>("${src}: ${body.first_line}..${body.last_line}") }
-    assert(body.shape is .Handler)
-}
-
-/// (source, body first line, body last line), Parser's `rescue`/`ensure`
-/// expression lines.
 test "handler bodies span parser rescue and ensure" {
     provide { std.sys.Host, prism.C } {
-        handler("foo do\n  a\nrescue\n  b\nend\n", 2, 4)
-        handler("foo do\nrescue\nend\n", 2, 2)
-        handler("foo do\n  a\nrescue A,\n  B\nend\n", 2, 4)
-        handler("foo do\n  a\nrescue => e\nend\n", 2, 3)
-        handler("foo do\n  a\nrescue\nelse\nend\n", 2, 4)
-        handler("foo do\n  a\nrescue\nelse\n  c\nend\n", 2, 5)
-        handler("foo do\n  a\nensure end\n", 2, 3)
-        handler("foo do\nensure\n  b\nend\n", 2, 3)
-        handler("foo do\n  a\nrescue\n  b\nensure\nend\n", 2, 5)
-        handler("foo do\n  x = <<~T\n    t\n  T\nrescue\n  y(<<~U)\n    u\n  U\nend\n", 2, 6)
+        expect_handler("foo do\n  a\nrescue\n  b\nend\n", 2, 4)
+        expect_handler("foo do\nrescue\nend\n", 2, 2)
+        expect_handler("foo do\n  a\nrescue A,\n  B\nend\n", 2, 4)
+        expect_handler("foo do\n  a\nrescue => e\nend\n", 2, 3)
+        expect_handler("foo do\n  a\nrescue\nelse\nend\n", 2, 4)
+        expect_handler("foo do\n  a\nrescue\nelse\n  c\nend\n", 2, 5)
+        expect_handler("foo do\n  a\nensure end\n", 2, 3)
+        expect_handler("foo do\nensure\n  b\nend\n", 2, 3)
+        expect_handler("foo do\n  a\nrescue\n  b\nensure\nend\n", 2, 5)
+        expect_handler("foo do\n  x = <<~T\n    t\n  T\nrescue\n  y(<<~U)\n    u\n  U\nend\n", 2, 6)
     }
 }
 
 /// `access_modifier_send?` matches a bare `private`/`protected`/`public`
 /// only: an argument or a block pass is a third child of the `send`.
 test "access modifiers with arguments are not access modifier sends" {
-    provide { std.sys.Host, std.sys.Threads.Live, prism.C, rn.tokens.lex.Lexer } {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let want = [
             "3:1 Empty line missing at class body end. [28,29] nn",
             "8:1 Empty line missing at class body end. [58,59] nn",
@@ -318,6 +238,6 @@ test "access modifiers with arguments are not access modifier sends" {
             "16:1 Empty line missing at class body beginning. [101,102] nn",
             "17:1 Empty line missing at class body end. [111,112] nn",
         ]
-        expect(run("class A\n  private def a; end\nend\n\nclass B\n  x\n  private :y\nend\n\nclass C\n  x\n  private &b\nend\n\nclass D\n  private\nend\n", .EmptyLinesSpecial), want)
+        assert run("class A\n  private def a; end\nend\n\nclass B\n  x\n  private :y\nend\n\nclass C\n  x\n  private &b\nend\n\nclass D\n  private\nend\n", "empty_lines_special")[..] == want
     }
 }

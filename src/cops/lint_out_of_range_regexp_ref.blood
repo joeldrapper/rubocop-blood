@@ -4,1023 +4,276 @@ pub const COP_NAME: str = "Lint/OutOfRangeRegexpRef"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintOutOfRangeRegexpRef), notes: "0 diffs: spec corpus (52 offenses), 5 real repos own + default config (2), Parser-order stress files at Ruby 3.2 and 3.3 (98). No options, no autocorrect. regexp_parser 2.13.4's capture counting reproduced natively (scanner + parser tree, its quirks included), fuzzed on ~560k regexps." }
 
-pub const REGEXP_RECEIVER_METHODS: [[u8]; 3] = [b"=~", b"===", b"match"]
+/// `REGEXP_ARGUMENT_METHODS`
+const ARGUMENT_METHODS: [[u8]; 17] = [b"=~", b"match", b"grep", b"gsub", b"gsub!", b"sub", b"sub!", b"[]", b"slice", b"slice!", b"index", b"rindex", b"scan", b"partition", b"rpartition", b"start_with?", b"end_with?"]
 
-pub const REGEXP_ARGUMENT_METHODS: [[u8]; 17] = [b"=~", b"match", b"grep", b"gsub", b"gsub!", b"sub", b"sub!", b"[]", b"slice", b"slice!", b"index", b"rindex", b"scan", b"partition", b"rpartition", b"start_with?", b"end_with?"]
-
-pub fn restricted(name: [u8]) -> bool {
-    rs.seq.contains(REGEXP_RECEIVER_METHODS, name) || rs.seq.contains(REGEXP_ARGUMENT_METHODS, name)
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintOutOfRangeRegexpRef(Box.new(Configured { static_begin: config.target_ruby_version() < 3.3 })))
 }
 
 @derive(Copy)
-pub struct OutOfRangeRegexpRef {
-
-}
-
-@derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     /// Parser below Ruby 3.3 also takes a `begin` of static strings as static.
     static_begin: bool
 }
 
-pub fn OutOfRangeRegexpRef.name(self_: OutOfRangeRegexpRef) -> str from {} { COP_NAME }
-
-pub fn OutOfRangeRegexpRef.configure(self_: OutOfRangeRegexpRef, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintOutOfRangeRegexpRefCfg(Box.new(Cfg { static_begin: config.target_ruby_version() < 3.3 })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    // Only a reference is ever flagged: without one there is nothing to walk for.
+    if file.nodes().ids_of(.NumberedReferenceReadNode).is_empty() { return [] }
+    let walk = Walk { static_begin: cop.static_begin, source: file.source, valid_ref: .Some(0), offenses: [] }
+    walk.visit(file.parse.node())
+    walk.offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    // Only an `nth_ref` is ever flagged, and the walk has no other
-    // output: without one there is nothing to walk for.
-    if file.nodes().ids_of(prism.Kind.NumberedReferenceReadNode).is_empty() { return [] }
-    let (w, w_cx) = (Walker { static_begin: self_.static_begin, valid_ref: Option.Some(0), offenses: [] }, WalkerCx { source: file.source })
-    w.visit(w_cx, file.parse.node())
-    w.offenses
-}
-
-/// A Parser `regexp` node as `check_regexp` reads it.
-pub struct RegexpLit {
-    /// The parts between the delimiters (Parser's children but the regopt).
-    parts: Vec<prism.Node>
-    /// The single content range of a non-interpolated literal.
-    content: Option<(u64, u64)>
-    extended: bool
-}
-
-pub fn regexp_lit(node: prism.Node) -> Option<RegexpLit> {
-    if node.as_regular_expression_node() is .Some(r) {
-        let l = r.content_loc()
-        return .Some(RegexpLit { parts: [], content: Option.Some((l.start(), l.end())), extended: r.is_extended() })
-    }
-    if node.as_interpolated_regular_expression_node() is .Some(r) {
-        return .Some(RegexpLit { parts: ({
-            let o1_: Vec<prism.Node> = []
-            for x0_ in r.parts().iter() { o1_.push(x0_) }
-            o1_
-        }), content: Option<(u64, u64)>.None, extended: r.is_extended() })
-    }
-    .None
-}
-
-/// `regexp_lit`, also for the regexps of Parser's `match_current_line`.
-pub fn pattern_regexp_lit(node: prism.Node) -> Option<RegexpLit> {
-    if node.as_match_last_line_node() is .Some(r) {
-        let l = r.content_loc()
-        return .Some(RegexpLit { parts: [], content: Option.Some((l.start(), l.end())), extended: r.is_extended() })
-    }
-    if node.as_interpolated_match_last_line_node() is .Some(r) {
-        return .Some(RegexpLit { parts: ({
-            let o3_: Vec<prism.Node> = []
-            for x2_ in r.parts().iter() { o3_.push(x2_) }
-            o3_
-        }), content: Option<(u64, u64)>.None, extended: r.is_extended() })
-    }
-    regexp_lit(node)
-}
-
-pub fn is_regexp(node: prism.Node) -> bool {
-    node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some()
-}
-
-/// `Builder#static_string` on a `begin`'s children.
-pub fn static_statements(body: Option<prism.Node>, src: [u8]) -> bool {
-    match body {
-        .None => true
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o5_ = true
-                for x4_ in s.body().iter() {
-                    let n = x4_
-                    if !(static_string(n, src)) {
-                        o5_ = false
-                        break
-                    }
-                }
-                o5_
-            })
-            .None => static_string(b, src)
-        }
-    }
-}
-
-pub fn static_string(node: prism.Node, src: [u8]) -> bool {
-    if node.as_string_node() is .Some(s) {
-        // A string spanning lines is a `dstr` in Parser.
-        let l = s.location()
-        return !rs.seq.contains(src[l.start()..l.end()], '\n')
-    }
-    if node.as_parentheses_node() is .Some(p) { return static_statements(p.body(), src) }
-    false
-}
-
-/// `Builder#static_regexp_node`: whether `a =~ b` is a `match_with_lvasgn`.
-/// From Ruby 3.3 on (`@parser.version >= 33`, and Prism's translation) every
-/// part must be a `str`.
-pub fn static_regexp(node: prism.Node, src: [u8], static_begin: bool) -> bool {
-    if node.as_regular_expression_node().is_some() { return true }
-    let .Some(r) = node.as_interpolated_regular_expression_node() else { return false }
-    ({
-        let o7_ = true
-        for x6_ in r.parts().iter() {
-            let p = x6_
-            if !(({
-                if p.as_string_node().is_some() { true } else if (match p.as_embedded_statements_node() { .Some(x8_) if (match x8_ { _ => static_begin }) => Option.Some(x8_), _ => Option<prism.EmbeddedStatementsNode>.None }) is .Some(e) {
-                    static_statements((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), src)
-                } else { false }
-            })) {
-                o7_ = false
-                break
-            }
-        }
-        o7_
-    })
-}
-
-pub fn is_basic_literal(node: prism.Node) -> bool {
-    match node {
-        k9_ if (k9_.kind() == prism.Kind.StringNode || k9_.kind() == prism.Kind.SourceFileNode || k9_.kind() == prism.Kind.IntegerNode || k9_.kind() == prism.Kind.SourceLineNode || k9_.kind() == prism.Kind.FloatNode || k9_.kind() == prism.Kind.RationalNode || k9_.kind() == prism.Kind.ImaginaryNode || k9_.kind() == prism.Kind.SymbolNode || k9_.kind() == prism.Kind.TrueNode || k9_.kind() == prism.Kind.FalseNode || k9_.kind() == prism.Kind.NilNode) => true
-        _ => false
-    }
-}
-
-pub fn is_str(node: prism.Node) -> bool {
-    node.as_string_node().is_some() || node.as_source_file_node().is_some()
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    /// Regexp text is taken as Parser's buffer holds it (re-encoded to UTF-8).
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
+/// A walk in the order of the Parser tree, which is the order upstream sees
+/// the last match change in.
+struct Walk {
     static_begin: bool
-    valid_ref: Option<u32>
+    source: view rn.source.SourceFile
+    /// `@valid_ref`: the captures of the last match, if they are known.
+    valid_ref: Option<u64>
     offenses: Vec<rn.offense.Offense>
 }
 
-pub fn Walker.buffer(self_: Walker, self__cx: WalkerCx, b: u64, e: u64) -> str {
-    let out: Vec<u8> = Vec.new()
-    self__cx.source.buffer_bytes(b, e, mut out)
-    std.text.from_utf8_lossy(out).clone()
-}
-
-/// `check_regexp`: the count it assigns, or `None` for interpolation.
-pub fn Walker.check_regexp(mut self_: Walker, self__cx: WalkerCx, lit: RegexpLit) -> Option<u32> {
-    let source: str = match lit.content {
-        .Some((b, e)) => self_.buffer(self__cx, b, e)
-        .None => {
-            let s: str = ""
-            for p in lit.parts {
-                if p.as_embedded_statements_node().is_some() { return .None }
-                let l = match p.as_embedded_variable_node() {
-                    .Some(v) => v.variable().location()
-                    .None => p.location()
-                }
-                s.push(self_.buffer(self__cx, l.start(), l.end()))
-            }
-            s
-        }
-    }
-    let count = match capture_counts(source, lit.extended) {
-        .Some((named, _)) if named > 0 => named
-        .Some((_, numbered)) => numbered
-        .None => 0
-    }.to_u32()
-    self_.valid_ref = Option.Some(count)
-    .Some(count)
-}
-
-pub fn Walker.check_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<u32> {
-    let lit = (match regexp_lit(node) { .Some(t10_) => t10_, .None => return .None })
-    self_.check_regexp(self__cx, lit)
-}
-
-/// `after_send` for a send named `name`.
-pub fn Walker.after_send(mut self_: Walker, self__cx: WalkerCx, name: [u8], receiver: Option<prism.Node>, first: Option<prism.Node>) {
-    let regexp_receiver = (match receiver { .Some(x11_) => is_regexp(x11_), .None => false })
-    if (match first { .Some(f) => is_basic_literal(f) && !is_str(f) && !regexp_receiver, .None => false }) { return }
-    self_.valid_ref = Option<u32>.None
-    match first {
-        .Some(f) => {
-            if is_regexp(f) && rs.seq.contains(REGEXP_ARGUMENT_METHODS, name) { let _ = self_.check_node(self__cx, f) } else if regexp_receiver { let _ = self_.check_node(self__cx, rs.opt.unwrap(receiver)) }
-        }
-        .None => {
-            if regexp_receiver { let _ = self_.check_node(self__cx, rs.opt.unwrap(receiver)) }
-        }
-    }
-}
-
-pub fn Walker.set_max(mut self_: Walker, self__cx: WalkerCx, move regexps: Vec<RegexpLit>) {
-    let max = Option<u32>.None
-    for r in regexps {
-        if self_.check_regexp(self__cx, r) is .Some(c) { max = .Some(std.num.max(max ?? 0, c)) }
-    }
-    self_.valid_ref = max
-}
-
-pub fn first_argument(args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<prism.Node> {
-    (match (match args { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(x13_) => Option.Some(x13_), .None => (match block { .Some(x12_) if (match x12_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x12_), _ => Option<prism.Node>.None }) })
-}
-
-/// Collects `each_descendant(:regexp)` of a pattern.
-pub struct RegexpCollector {
-    found: Vec<RegexpLit>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn RegexpCollector.visit(mut self_: RegexpCollector, node: prism.Node) {
-    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
-    self_.visit_direct(node)
-}
-
-pub fn RegexpCollector.visit_direct(mut self_: RegexpCollector, node: prism.Node) {
+priv fn Walk.visit(mut walk: Walk, node: prism.Node) {
     match node.kind() {
-
-        _ => self_.visit_below(node)
+        .CallNode => { if node.as_call_node() is .Some(call) { walk.visit_call(call) } }
+        .IndexOperatorWriteNode => { if node.as_index_operator_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .IndexOrWriteNode => { if node.as_index_or_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .IndexAndWriteNode => { if node.as_index_and_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .CallOperatorWriteNode => { if node.as_call_operator_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .CallOrWriteNode => { if node.as_call_or_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .CallAndWriteNode => { if node.as_call_and_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .WhenNode => { if node.as_when_node() is .Some(clause) { walk.visit_when(clause) } }
+        .InNode => { if node.as_in_node() is .Some(clause) { walk.visit_in(clause) } }
+        .UnlessNode => { if node.as_unless_node() is .Some(conditional) { walk.visit_unless(conditional) } }
+        .NumberedReferenceReadNode => { if node.as_numbered_reference_read_node() is .Some(reference) { walk.check_reference(reference) } }
+        _ => walk.visit_children(node)
     }
 }
 
-pub fn RegexpCollector.visit_below(mut self_: RegexpCollector, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
+priv fn Walk.visit_children(mut walk: Walk, node: prism.Node) {
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        walk.visit(child)
+        id = child.end()
     }
 }
 
-pub fn RegexpCollector.visit_branch_node_enter(mut self_: RegexpCollector, node: prism.Node) {
-    if pattern_regexp_lit(node) is .Some(r) { self_.found.push(move r) }
+/// `on_send`, after the receiver and the arguments but before a block.
+priv fn Walk.visit_call(mut walk: Walk, call: prism.CallNode) {
+    let node = call.as_node()
+    let method = call.name().as_slice()
+    if !is_restricted(method) { return walk.visit_children(node) }
+    if method == b"=~" && call.call_operator_loc().is_none() && call.receiver() is .Some(receiver) && walk.is_static_regexp(receiver) {
+        // `on_match_with_lvasgn` comes before the children.
+        walk.check_regexp(receiver)
+        return walk.visit_children(node)
+    }
+    let id = node.index() + 1
+    let block = rn.shapes.literal_block(call)
+    let sent = if block is .Some(literal) { literal.as_node().index() } else { node.end() }
+    while id < sent {
+        let child = node.t.at(id)
+        walk.visit(child)
+        id = child.end()
+    }
+    walk.after_send(method, call.receiver(), first_argument(call.arguments(), call.block()))
+    if sent < node.end() { walk.visit(node.t.at(sent)) }
 }
 
-pub fn RegexpCollector.visit_leaf_node_enter(mut self_: RegexpCollector, node: prism.Node) {
-    if pattern_regexp_lit(node) is .Some(r) { self_.found.push(move r) }
+/// Whether `method` is one of `RESTRICT_ON_SEND`.
+priv fn is_restricted(method: [u8]) -> bool { method == b"===" || takes_regexp(method) }
+
+priv fn takes_regexp(method: [u8]) -> bool { std.slice.any(ARGUMENT_METHODS, { name => name == method }) }
+
+/// `a[b] += c` calls `[]` before the value, which is its last child.
+priv fn Walk.visit_index_write(mut walk: Walk, node: prism.Node, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) {
+    let first = if block is .Some(argument) { first_argument(arguments, .Some(argument.as_node())) } else { first_argument(arguments, .None) }
+    walk.visit_write(node, b"[]", receiver, first)
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
+/// `a.b += c` calls `b` before the value.
+priv fn Walk.visit_call_write(mut walk: Walk, node: prism.Node, receiver: Option<prism.Node>, method: [u8]) {
+    if is_restricted(method) { walk.visit_write(node, method, receiver, .None) } else { walk.visit_children(node) }
 }
 
-pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
-        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
-        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
-        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
-        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
-        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
-        .WhenNode => self_.visit_when_node(self__cx, rs.opt.unwrap(node.as_when_node()))
-        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .NumberedReferenceReadNode => self_.visit_numbered_reference_read_node(self__cx, rs.opt.unwrap(node.as_numbered_reference_read_node()))
-        _ => self_.visit_below(self__cx, node)
+priv fn Walk.visit_write(mut walk: Walk, node: prism.Node, method: [u8], receiver: Option<prism.Node>, first: Option<prism.Node>) {
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        id = child.end()
+        if id == node.end() { walk.after_send(method, receiver, first) }
+        walk.visit(child)
     }
 }
 
-pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
+/// `node.first_argument`, which may be a block argument.
+priv fn first_argument(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<prism.Node> {
+    if arguments is .Some(list) && list.arguments().first() is .Some(first) { return .Some(first) }
+    if block is .Some(argument) && argument.kind() == .BlockArgumentNode { block } else { .None }
+}
+
+/// `after_send`
+priv fn Walk.after_send(mut walk: Walk, method: [u8], receiver: Option<prism.Node>, first: Option<prism.Node>) {
+    let regexp_receiver = receiver is .Some(node) && is_regexp(node)
+    if !regexp_receiver && first is .Some(argument) && is_other_literal(argument) { return }
+    walk.valid_ref = .None
+    if first is .Some(argument) && is_regexp(argument) && takes_regexp(method) {
+        walk.check_regexp(argument)
+    } else if regexp_receiver && receiver is .Some(node) {
+        walk.check_regexp(node)
     }
 }
 
-pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
-    let name = node.name()
-    let name = name.as_slice()
-    if name == b"=~" && node.call_operator_loc().is_none() && (match node.receiver() { .Some(r) => static_regexp(r, self__cx.source.raw, self_.static_begin), .None => false }) {
-        // match_with_lvasgn
-        self_.check_node(self__cx, rs.opt.unwrap(node.receiver()))
-        self_.visit_below(self__cx, node.as_node())
-        return
+priv fn is_regexp(node: prism.Node) -> bool { node.kind() is .RegularExpressionNode | .InterpolatedRegularExpressionNode }
+
+/// `regexp_first_argument?` fails on a basic literal that is not a string.
+priv fn is_other_literal(node: prism.Node) -> bool {
+    node.kind() is .IntegerNode | .SourceLineNode | .FloatNode | .RationalNode | .ImaginaryNode | .SymbolNode | .TrueNode | .FalseNode | .NilNode
+}
+
+/// `Builder#static_regexp_node`: whether `regexp =~ value` is a
+/// `match_with_lvasgn`.
+priv fn Walk.is_static_regexp(walk: Walk, node: prism.Node) -> bool {
+    if node.kind() == .RegularExpressionNode { return true }
+    let .Some(regexp) = node.as_interpolated_regular_expression_node() else { return false }
+    let parts = regexp.parts()
+    for i in 0..parts.len() {
+        if parts.at(i).kind() == .StringNode { continue }
+        let .Some(embedded) = parts.at(i).as_embedded_statements_node() else { return false }
+        if !walk.static_begin || (embedded.statements() is .Some(statements) && !are_static_strings(statements)) { return false }
     }
-    if !restricted(name) {
-        self_.visit_below(self__cx, node.as_node())
-        return
+    true
+}
+
+/// `Builder#static_string` on the children of a `begin`.
+priv fn are_static_strings(statements: prism.StatementsNode) -> bool { statements.body().all({ node => is_static_string(node) }) }
+
+priv fn is_static_string(node: prism.Node) -> bool {
+    // A string on several lines is a `dstr` in Parser.
+    if node.kind() == .StringNode { return std.bytes.find_byte_opt(node.location().as_slice(), '\n').is_none() }
+    let .Some(parentheses) = node.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return true }
+    body.as_statements_node() is .Some(statements) && are_static_strings(statements)
+}
+
+/// `on_when`
+priv fn Walk.visit_when(mut walk: Walk, clause: prism.WhenNode) {
+    let conditions = clause.conditions()
+    walk.check_regexps([node for node in conditions.iter() if is_regexp(node)])
+    walk.visit_children(clause.as_node())
+}
+
+/// `on_in_pattern`. Prism wraps the pattern in its guard.
+priv fn Walk.visit_in(mut walk: Walk, clause: prism.InNode) {
+    let pattern = clause.pattern()
+    let guard: Option<prism.Node> = .None
+    if pattern.as_if_node() is .Some(conditional) {
+        guard = .Some(conditional.predicate())
+        if conditional.statements() is .Some(statements) { pattern = statements.body().at(0) }
+    } else if pattern.as_unless_node() is .Some(conditional) {
+        guard = .Some(conditional.predicate())
+        if conditional.statements() is .Some(statements) { pattern = statements.body().at(0) }
     }
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    let block = node.block()
-    if (match block { .Some(x14_) if (match x14_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x14_), _ => Option<prism.Node>.None }) is .Some(b) { self_.visit(self__cx, b) }
-    self_.after_send(self__cx, name, node.receiver(), first_argument(node.arguments(), node.block()))
-    if (match block { .Some(x15_) if (match x15_ { b => b.as_block_argument_node().is_none() }) => Option.Some(x15_), _ => Option<prism.Node>.None }) is .Some(b) { self_.visit(self__cx, b) }
+    walk.check_regexps(pattern_regexps(pattern))
+    walk.visit(pattern)
+    if guard is .Some(condition) { walk.visit(condition) }
+    if clause.statements() is .Some(statements) { walk.visit(statements.as_node()) }
 }
 
-pub fn Walker.visit_index_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOperatorWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) { self_.visit_direct(self__cx, b.as_node()) }
-    self_.after_send(self__cx, b"[]", node.receiver(), first_argument(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })))
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Walker.visit_index_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOrWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) { self_.visit_direct(self__cx, b.as_node()) }
-    self_.after_send(self__cx, b"[]", node.receiver(), first_argument(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })))
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Walker.visit_index_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexAndWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) { self_.visit_direct(self__cx, b.as_node()) }
-    self_.after_send(self__cx, b"[]", node.receiver(), first_argument(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })))
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Walker.visit_call_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if restricted(node.read_name().as_slice()) {
-        self_.after_send(self__cx, node.read_name().as_slice(), node.receiver(), Option<prism.Node>.None)
+/// The pattern if it is a regexp, else `each_descendant(:regexp)`.
+priv fn pattern_regexps(pattern: prism.Node) -> Vec<prism.Node> {
+    if is_regexp(pattern) { return [pattern] }
+    let regexps: Vec<prism.Node> = []
+    for id in pattern.index() + 1..pattern.end() {
+        let node = pattern.t.at(id)
+        if is_regexp(node) || node.kind() is .MatchLastLineNode | .InterpolatedMatchLastLineNode { regexps.push(node) }
     }
-    self_.visit(self__cx, node.value())
+    move regexps
 }
 
-pub fn Walker.visit_call_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if restricted(node.read_name().as_slice()) {
-        self_.after_send(self__cx, node.read_name().as_slice(), node.receiver(), Option<prism.Node>.None)
+/// Parser has the `else` of an `unless` first.
+priv fn Walk.visit_unless(mut walk: Walk, conditional: prism.UnlessNode) {
+    walk.visit(conditional.predicate())
+    if conditional.else_clause() is .Some(clause) { walk.visit(clause.as_node()) }
+    if conditional.statements() is .Some(statements) { walk.visit(statements.as_node()) }
+}
+
+/// Any of the regexps may have matched: allows as many captures as the one
+/// with most has.
+priv fn Walk.check_regexps(mut walk: Walk, regexps: [prism.Node]) {
+    let most: Option<u64> = .None
+    for regexp in regexps {
+        if walk.captures(regexp) is .Some(count) { most = .Some(std.num.max(most ?? 0, count)) }
     }
-    self_.visit(self__cx, node.value())
+    walk.valid_ref = most
 }
 
-pub fn Walker.visit_call_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if restricted(node.read_name().as_slice()) {
-        self_.after_send(self__cx, node.read_name().as_slice(), node.receiver(), Option<prism.Node>.None)
+/// `check_regexp`, which leaves the last match as it was when the regexp has
+/// an interpolation.
+priv fn Walk.check_regexp(mut walk: Walk, regexp: prism.Node) {
+    if walk.captures(regexp) is .Some(count) { walk.valid_ref = .Some(count) }
+}
+
+/// The number of groups that `$1` and so on can refer to: the named ones if
+/// there are any. A regexp that regexp_parser rejects has none.
+priv fn Walk.captures(walk: Walk, regexp: prism.Node) -> Option<u64> {
+    let text: Vec<u8> = []
+    let extended = walk.regexp_text(regexp, mut text)?
+    let (named, numbered) = capture_counts(std.text.from_utf8_lossy(text), extended) ?? (0, 0)
+    .Some(if named > 0 { named } else { numbered })
+}
+
+/// Adds a regexp's text to `out` and returns whether it has the `x` option.
+/// `None` if it has a `#{}`.
+priv fn Walk.regexp_text(walk: Walk, regexp: prism.Node, mut out: Vec<u8>) -> Option<bool> {
+    if regexp.as_regular_expression_node() is .Some(literal) {
+        walk.source.buffer_bytes(literal.content_loc().start(), literal.content_loc().end(), mut out)
+        return .Some(literal.is_extended())
     }
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Walker.visit_when_node(mut self_: Walker, self__cx: WalkerCx, node: prism.WhenNode) {
-    let regexps = ({
-        let o17_: Vec<RegexpLit> = []
-        for c in node.conditions().iter() {
-            let .Some(x16_) = regexp_lit(c) else { continue }
-            o17_.push(x16_)
-        }
-        o17_
-    })
-    self_.set_max(self__cx, move regexps)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_in_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InNode) {
-    let pattern = node.pattern()
-    let guard = Option<prism.Node>.None
-    if pattern.as_if_node() is .Some(i) {
-        guard = Option.Some(i.predicate())
-        if (match i.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(p) { pattern = p }
-    } else if pattern.as_unless_node() is .Some(u) {
-        guard = Option.Some(u.predicate())
-        if (match u.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(p) { pattern = p }
+    if regexp.as_match_last_line_node() is .Some(literal) {
+        walk.source.buffer_bytes(literal.content_loc().start(), literal.content_loc().end(), mut out)
+        return .Some(literal.is_extended())
     }
-    let regexps: Vec<RegexpLit> = if regexp_lit(pattern) is .Some(r) { [r] } else {
-        let c = RegexpCollector { found: [] }
-        c.visit(pattern)
-        // `each_descendant` excludes the pattern itself.
-        if pattern_regexp_lit(pattern).is_some() {
-            let _ = c.found.remove(0) catch { _ => rs.panic<RegexpLit>("the pattern was collected") }
-        }
-        c.found
+    let (parts, extended) = if regexp.as_interpolated_regular_expression_node() is .Some(literal) {
+        (literal.parts(), literal.is_extended())
+    } else {
+        let literal = regexp.as_interpolated_match_last_line_node()?
+        (literal.parts(), literal.is_extended())
     }
-    self_.set_max(self__cx, move regexps)
-    self_.visit(self__cx, pattern)
-    if guard is .Some(g) { self_.visit(self__cx, g) }
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+    for part in parts.iter() {
+        if part.kind() == .EmbeddedStatementsNode { return .None }
+        let range = if part.as_embedded_variable_node() is .Some(embedded) { embedded.variable().location() } else { part.location() }
+        walk.source.buffer_bytes(range.start(), range.end(), mut out)
+    }
+    .Some(extended)
 }
 
-pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    self_.visit(self__cx, node.predicate())
-    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-}
-
-pub fn Walker.visit_numbered_reference_read_node(mut self_: Walker, self__cx: WalkerCx, node: prism.NumberedReferenceReadNode) {
-    let backref = node.number()
-    let .Some(valid) = self_.valid_ref else { return }
-    if backref <= valid { return }
+/// `on_nth_ref`
+priv fn Walk.check_reference(mut walk: Walk, reference: prism.NumberedReferenceReadNode) {
+    let .Some(valid) = walk.valid_ref else { return }
+    let number = reference.number().to_u64()
+    if number <= valid { return }
     let count = if valid == 0 { "no" } else { "${valid}" }
     let group = if valid == 1 { "group" } else { "groups" }
-    let message = "$$${backref} is out of range (${count} regexp capture ${group} detected)."
-    let l = node.location()
-    let (b, e) = (l.start(), l.end())
-    if !self_.offenses.any({ o => o.begin == b && o.end == e }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, b, e, Option<Vec<rn.offense.Edit>>.None))
-    }
+    let range = reference.location()
+    walk.offenses.push(rn.shapes.offense(COP_NAME, .Warning, "$$${number} is out of range (${count} regexp capture ${group} detected).", range.start(), range.end(), .None))
 }
 
-/// regexp_parser's (2.13) capture groups in `source` (the
-/// `Regexp::Parser.parse(source, options:)` tree's `capturing?`
-/// expressions, as `RegexpNode#each_capture` counts them): `(named,
-/// numbered)`, or `None` where it raises. `extended` is the `x` option.
-///
-/// The scanning follows regexp_parser's scanner, not Onigmo: `(?#...)` ends
-/// at the first `)`; `[]` is an empty set; `\c`, `\C-` and `\M-` take the next
-/// character (or escape) with them; free-spacing is one flag that
-/// `(?x)`/`(?-x)` set at the nearest `(?opts:...)` level (only `-...` after
-/// the last `-` can clear it) and a `(?opts:...)` group restores when it
-/// closes. Its tokens then build the tree as `Regexp::Parser` does
-/// ([`Tree`]), with the errors it raises: a quantifier without a target or
-/// on an options switch, a third conditional branch, and its handling of a
-/// conditional closed inside a group inside another conditional (the outer
-/// conditional becomes the current node, until a group or set closes).
-/// Scanner errors reproduced: an
-/// unclosed group, set or comment, an unmatched `)`, an invalid group
-/// option or condition (after a conditional's condition, it reads any
-/// further `1)`, `<name>)` as more of it), an empty group name, an unknown POSIX class, a
-/// `\x` without a hex digit, a trailing `\`, and any control or meta escape
-/// when the source's last byte is not ASCII (a regexp_parser bug).
-/// Not reproduced (Ruby rejects these too): its check of `\p{...}` names
-/// against its own property list, and of a relative backreference
-/// (`\k<-1>`) to a group that doesn't exist.
+/// The capture groups of a regexp as `RegexpNode#each_capture` counts them,
+/// `(named, numbered)`, or `None` where regexp_parser raises.
 pub fn capture_counts(source: str, extended: bool) -> Option<(u64, u64)> {
-    let c: Vec<u32> = ({
-        let o21_: Vec<u32> = []
-        for x20_ in rs.text.chars(source) { o21_.push(x20_) }
-        o21_
-    })
-    // The scanner's check on a control or meta escape reads the last byte of
-    // the whole source (`data.last`, signed): it raises when that is not ASCII.
-    let high = (match rs.seq.last(rs.text.bytes(source)) { .Some(b) => b >= 0x80, .None => false })
-    let n = c.len()
-    let i: u64 = 0
-    let free_spacing = extended
-    // (free_spacing, depth) of each open `(?opts:` group, over the root.
-    let spacing: Vec<(bool, i64)> = [(extended, 0)]
-    let depth: i64 = 0
-    let conditionals: Vec<i64> = []
-    let t: Tree = Tree.new()
-    while i < n {
-        match c[i] {
-            '\\' => {
-                i = (match skip_escape(c, i + 1, high) { .Some(t22_) => t22_, .None => return .None })
-                (match t.leaf(false) { .Some(t23_) => t23_, .None => return .None })
-            }
-            '[' => {
-                i = (match skip_set(c, i + 1, high) { .Some(t24_) => t24_, .None => return .None })
-                // `open_set` nests the set and `close_set` is
-                // `decrease_nesting`, which makes `nesting.last` the node.
-                (match t.open(Kind.Set) { .Some(t25_) => t25_, .None => return .None })
-                (match t.decrease_nesting() { .Some(t26_) => t26_, .None => return .None })
-            }
-            '#' if free_spacing => {
-                while i < n && c[i] != '\n' { i += 1 }
-                i += 1
-                (match t.leaf(true) { .Some(t27_) => t27_, .None => return .None })
-            }
-            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' if free_spacing => {
-                while i < n && match (c[i]) {
-                    ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => true
-                    _ => false
-                } { i += 1 }
-                (match t.leaf(true) { .Some(t28_) => t28_, .None => return .None })
-            }
-            '|' => {
-                if rs.seq.last(conditionals) == Option.Some(depth) {
-                    (match t.separator() { .Some(t29_) => t29_, .None => return .None })
-                } else {
-                    (match t.alternation() { .Some(t30_) => t30_, .None => return .None })
-                }
-                i += 1
-            }
-            '*' | '+' | '?' => {
-                (match t.quantify() { .Some(t31_) => t31_, .None => return .None })
-                i += 1
-            }
-            '{' => {
-                if interval_end(c, i + 1) is .Some(end) {
-                    (match t.quantify() { .Some(t32_) => t32_, .None => return .None })
-                    i = end
-                } else {
-                    (match t.leaf(false) { .Some(t59_) => t59_, .None => return .None })
-                    i += 1
-                }
-            }
-            '(' => {
-                if rs.seq.get(c, i + 1) != Option.Some('?') {
-                    depth += 1
-                    (match t.open(Kind.Group(Option.Some(false))) { .Some(t33_) => t33_, .None => return .None })
-                    i += 1
-                    continue
-                }
-                match capture_counts_at(c, i, 2) {
-                    .Some('#') => {
-                        let close = (match ({
-                            let o36_: Option<u64> = .None
-                            for x35_ in i + 3..n {
-                                let k = x35_
-                                if (c[k] == ')') {
-                                    o36_ = .Some(x35_)
-                                    break
-                                }
-                            }
-                            o36_
-                        }) { .Some(t34_) => t34_, .None => return .None })
-                        (match t.leaf(true) { .Some(t37_) => t37_, .None => return .None })
-                        i = close + 1
-                    }
-                    .Some('(') => {
-                        depth += 1
-                        conditionals.push(depth)
-                        (match t.conditional_open() { .Some(t38_) => t38_, .None => return .None })
-                        // The scanner's condition machine keeps taking
-                        // conditions until something else follows, and the
-                        // lexer merges them all into one condition token.
-                        let close = (match condition_end(c, i + 3) { .Some(t39_) => t39_, .None => return .None })
-                        let start = i + 3
-                        loop {
-                            if ({
-                                let o41_ = true
-                                for x40_ in c[start..close] {
-                                    let ch = x40_
-                                    if !(ch == '0') {
-                                        o41_ = false
-                                        break
-                                    }
-                                }
-                                o41_
-                            }) { return .None }
-                            start = close + 1
-                            match condition_end(c, start) {
-                                .Some(next) => { close = next }
-                                .None => break
-                            }
-                        }
-                        (match t.condition() { .Some(t42_) => t42_, .None => return .None })
-                        i = start
-                    }
-                    .Some('=' | '!' | ':' | '>' | '~') => {
-                        depth += 1
-                        (match t.open(Kind.Group(Option<bool>.None)) { .Some(t43_) => t43_, .None => return .None })
-                        i += 3
-                    }
-                    .Some('<') if match (capture_counts_at(c, i, 3)) {
-                        .Some('=' | '!') => true
-                        _ => false
-                    } => {
-                        depth += 1
-                        (match t.open(Kind.Group(Option<bool>.None)) { .Some(t44_) => t44_, .None => return .None })
-                        i += 4
-                    }
-                    .Some(q) if (q is '<' | '\'') => {
-                        let close_ch = if q == '<' { '>' } else { '\'' }
-                        let first = (match capture_counts_at(c, i, 3) { .Some(t45_) => t45_, .None => return .None })
-                        // An empty name, or one starting with a digit or `-`.
-                        if first == close_ch || rs.char.is_ascii_digit(first) || first == '-' { return .None }
-                        let close = (match ({
-                            let o48_: Option<u64> = .None
-                            for x47_ in i + 3..n {
-                                let k = x47_
-                                if (c[k] == close_ch) {
-                                    o48_ = .Some(x47_)
-                                    break
-                                }
-                            }
-                            o48_
-                        }) { .Some(t46_) => t46_, .None => return .None })
-                        depth += 1
-                        (match t.open(Kind.Group(Option.Some(true))) { .Some(t49_) => t49_, .None => return .None })
-                        i = close + 1
-                    }
-                    _ => {
-                        // group options: `(?` [^!#'():<=>~]+ `:`?
-                        let start = i + 2
-                        let k = start
-                        while k < n && !"!#'():<=>~".contains(std.text.from_scalar(c[k])) { k += 1 }
-                        let local = rs.seq.get(c, k) == Option.Some(':')
-                        let body: str = ({
-                            let o51_ = ""
-                            for x50_ in c[start..k] { o51_.push_scalar(x50_) }
-                            o51_
-                        })
-                        if !valid_options(body) { return .None }
-                        depth += 1
-                        let (positive, negative) = split_options(body)
-                        if positive.contains("x") { free_spacing = true }
-                        if (match negative { .Some(neg) => neg.contains("x"), .None => false }) { free_spacing = false }
-                        if local {
-                            spacing.push((free_spacing, depth))
-                            (match t.open(Kind.Group(Option<bool>.None)) { .Some(t52_) => t52_, .None => return .None })
-                            i = k + 1
-                        } else {
-                            if spacing.is_empty() { return .None }
-                            spacing[spacing.len() - 1].0 = free_spacing
-                            (match t.open(Kind.Switch) { .Some(t54_) => t54_, .None => return .None })
-                            i = k
-                        }
-                    }
-                }
-            }
-            ')' => {
-                depth -= 1
-                if rs.seq.last(conditionals) == Option.Some((depth + 1)) {
-                    conditionals.try_pop()
-                    (match t.conditional_close() { .Some(t55_) => t55_, .None => return .None })
-                } else if depth >= 0 {
-                    if spacing.len() > 1 && (match rs.seq.last(spacing) { .Some(t56_) => t56_, .None => return .None }).1 == depth + 1 {
-                        spacing.try_pop()
-                        free_spacing = (match rs.seq.last(spacing) { .Some(t57_) => t57_, .None => return .None }).0
-                    }
-                    (match t.decrease_nesting() { .Some(t58_) => t58_, .None => return .None })
-                } else { return .None }
-                i += 1
-            }
-            _ => {
-                (match t.leaf(false) { .Some(t59_) => t59_, .None => return .None })
-                i += 1
-            }
-        }
-    }
-    if depth > 0 { return .None }
-    .Some(t.captures())
-}
-
-@derive(Copy, Eq)
-pub enum Kind {
-    Root
-    /// A group; `Some(named)` when it captures.
-    Group(Option<bool>)
-    /// An options switch `(?i)`: "Can not quantify an option switch".
-    Switch
-    /// A character set (its members don't matter here).
-    Set
-    Alternation
-    /// An alternative or a conditional branch (a `Sequence`).
-    Seq
-    Conditional
-    Condition
-    /// Any other expression; `true` for free space and `(?#...)` comments
-    /// (`decorative?`).
-    Leaf(bool)
-}
-
-/// The expression tree `Regexp::Parser` builds, as far as counting
-/// captures and its errors need: `node`, `nesting` and
-/// `conditional_nesting` as the parser keeps them.
-pub struct Tree {
-    kinds: Vec<Kind>
-    children: Vec<Vec<u64>>
-    node: Option<u64>
-    nesting: Vec<u64>
-    conditional_nesting: Vec<u64>
-}
-
-pub fn Tree.new() -> Tree {
-    Tree { kinds: [(Kind.Root)], children: [([])], node: Option.Some(0), nesting: [0], conditional_nesting: [] }
-}
-
-pub fn Tree.add(mut self_: Tree, kind: Kind) -> u64 {
-    self_.kinds.push(kind)
-    self_.children.push([])
-    self_.kinds.len() - 1
-}
-
-/// `to << exp`: a SequenceOperation or conditional appends to its last
-/// expression; `nil << exp` and a leaf's `<<` raise NoMethodError.
-pub fn Tree.append(mut self_: Tree, to: Option<u64>, exp: u64) -> Option<()> {
-    let to = (match to { .Some(t60_) => t60_, .None => return .None })
-    match self_.kinds[to] {
-        Kind.Alternation | Kind.Conditional => {
-            let last = (match rs.seq.last(self_.children[to]) { .Some(t61_) => t61_, .None => return .None })
-            self_.append(Option.Some(last), exp)
-        }
-        Kind.Leaf(_) | Kind.Condition => .None
-        _ => {
-            self_.children[to].push(exp)
-            .Some(())
-        }
-    }
-}
-
-pub fn Tree.leaf(mut self_: Tree, decorative: bool) -> Option<()> {
-    let e = self_.add(Kind.Leaf(decorative))
-    self_.append(self_.node, e)
-}
-
-pub fn Tree.nest(mut self_: Tree, e: u64) -> Option<()> {
-    self_.nesting.push(e)
-    (match self_.append(self_.node, e) { .Some(t62_) => t62_, .None => return .None })
-    self_.node = Option.Some(e)
-    .Some(())
-}
-
-pub fn Tree.open(mut self_: Tree, kind: Kind) -> Option<()> {
-    let e = self_.add(kind)
-    self_.nest(e)
-}
-
-pub fn Tree.decrease_nesting(mut self_: Tree) -> Option<()> {
-    while (match rs.seq.last(self_.nesting) { .Some(n) => self_.kinds[n] == Kind.Alternation, .None => false }) {
-        self_.nesting.try_pop()
-        self_.node = rs.seq.last(self_.nesting)
-    }
-    self_.nesting.try_pop()
-    let node = (match rs.seq.last(self_.nesting) { .Some(t63_) => t63_, .None => return .None })
-    self_.node = Option.Some(node)
-    if (match rs.seq.last(self_.children[node]) { .Some(x64_) if (match x64_ { l => self_.kinds[l] == Kind.Alternation }) => Option.Some(x64_), _ => Option<u64>.None }) is .Some(last) { self_.node = Option.Some(last) }
-    .Some(())
-}
-
-pub fn Tree.conditional_open(mut self_: Tree) -> Option<()> {
-    let e = self_.add(Kind.Conditional)
-    self_.conditional_nesting.push(e)
-    self_.nest(e)
-}
-
-pub fn Tree.add_branch(mut self_: Tree, cond: u64) -> Option<u64> {
-    let branches = ({
-        let o66_: u64 = 0
-        for q67_ in self_.children[cond] {
-            let e = q67_
-            if !(self_.kinds[e] == Kind.Seq) { continue }
-            o66_ += 1
-        }
-        o66_
-    })
-    if branches == 2 { return .None }
-    let b = self_.add(Kind.Seq)
-    self_.children[cond].push(b)
-    .Some(b)
-}
-
-pub fn Tree.condition(mut self_: Tree) -> Option<()> {
-    let cond = (match rs.seq.last(self_.conditional_nesting) { .Some(t68_) => t68_, .None => return .None })
-    let kinds = self_.kinds
-    rs.seq.retain(mut self_.children[cond], { e => kinds[e] != Kind.Condition })
-    let e = self_.add(Kind.Condition)
-    self_.children[cond].insert(0, e) catch { _ => rs.panic<()>("index 0 is in range") }
-    (match self_.add_branch(cond) { .Some(_) => Option.Some(()), .None => Option<()>.None })
-}
-
-pub fn Tree.separator(mut self_: Tree) -> Option<()> {
-    let cond = (match rs.seq.last(self_.conditional_nesting) { .Some(t69_) => t69_, .None => return .None })
-    let b = (match self_.add_branch(cond) { .Some(t70_) => t70_, .None => return .None })
-    self_.node = Option.Some(b)
-    .Some(())
-}
-
-pub fn Tree.conditional_close(mut self_: Tree) -> Option<()> {
-    self_.conditional_nesting.try_pop()
-    (match self_.decrease_nesting() { .Some(t71_) => t71_, .None => return .None })
-    self_.node = match rs.seq.last(self_.conditional_nesting) {
-        .Some(c) => Option.Some(c)
-        .None => rs.seq.last(self_.nesting)
-    }
-    .Some(())
-}
-
-/// `sequence_operation(Alternation, token)`.
-pub fn Tree.alternation(mut self_: Tree) -> Option<()> {
-    let node = (match self_.node { .Some(t72_) => t72_, .None => return .None })
-    if self_.kinds[node] != Kind.Alternation {
-        let alt = self_.add(Kind.Alternation)
-        let seq = self_.add(Kind.Seq)
-        self_.children[alt].push(seq)
-        self_.children[seq] = std.mem.take(mut self_.children[node])
-        (match self_.nest(alt) { .Some(t73_) => t73_, .None => return .None })
-    }
-    let alt = (match self_.node { .Some(t74_) => t74_, .None => return .None })
-    let seq = self_.add(Kind.Seq)
-    self_.children[alt].push(seq)
-    .Some(())
-}
-
-/// `extract_quantifier_target(...)` and `quantify` on it.
-pub fn Tree.quantify(mut self_: Tree) -> Option<()> {
-    let at = (match self_.node { .Some(t75_) => t75_, .None => return .None })
-    let target = loop {
-        let t = (match ({
-            let o78_: Option<u64> = .None
-            let v80_ = self_.children[at]
-            for i79_ in 0..v80_.len() {
-                let x77_ = v80_[v80_.len() - 1 - i79_]
-                let e = x77_
-                if (self_.kinds[e] != Kind.Leaf(true)) {
-                    o78_ = .Some(x77_)
-                    break
-                }
-            }
-            o78_
-        }) { .Some(t76_) => t76_, .None => return .None })
-        if self_.kinds[t] == Kind.Seq { at = t } else { break t }
-    }
-    if self_.kinds[target] == Kind.Switch { return .None }
-    // A quantified target gets wrapped in an implicit passive group,
-    // which changes no capture count.
-    .Some(())
-}
-
-pub fn Tree.captures(self_: Tree) -> (u64, u64) {
-    let (named, numbered) = (0u64, 0u64)
-    let stack: Vec<u64> = [0]
-    while stack.try_pop() is .Some(e) {
-        match self_.kinds[e] {
-            Kind.Group(.Some(true)) => { named += 1 }
-            Kind.Group(.Some(false)) => { numbered += 1 }
+    let tree = rn.cops.style_redundant_regexp_escape.regexp_tree.parse(std.bytes.of_str(source), extended)?
+    let named: u64 = 0
+    let numbered: u64 = 0
+    for expression in tree.exprs {
+        match expression.kind {
+            .Group(.Named) => { named += 1 }
+            .Group(.Capture) => { numbered += 1 }
             _ => {}
         }
-        rs.seq.extend(mut stack, ({
-            let o81_: Vec<u64> = []
-            for x82_ in self_.children[e] { o81_.push(x82_) }
-            o81_
-        }))
     }
-    (named, numbered)
+    .Some((named, numbered))
 }
-
-/// The `)` ending a conditional's condition that starts at `i`: `<name>`,
-/// `'name'` (possibly empty) or a (negative) number, as the scanner accepts.
-pub fn condition_end(c: [u32], i: u64) -> Option<u64> {
-    let close = match (match rs.seq.get(c, i) { .Some(t87_) => t87_, .None => return .None }) {
-        q if (q is '<' | '\'') => {
-            let close_ch = if q == '<' { '>' } else { '\'' }
-            let first = (match rs.seq.get(c, i + 1) { .Some(t83_) => t83_, .None => return .None })
-            if first != close_ch && (rs.char.is_ascii_digit(first) || "-!=".contains(std.text.from_scalar(first))) { return .None }
-            (match ({
-                let o86_: Option<u64> = .None
-                for x85_ in i + 1..c.len() {
-                    let k = x85_
-                    if (c[k] == close_ch) {
-                        o86_ = .Some(x85_)
-                        break
-                    }
-                }
-                o86_
-            }) { .Some(t84_) => t84_, .None => return .None }) + 1
-        }
-        _ => {
-            let k = i
-            if rs.seq.get(c, k) == Option.Some('-') { k += 1 }
-            let s = k
-            while (match rs.seq.get(c, k) { .Some(d) => rs.char.is_ascii_digit(d), .None => false }) { k += 1 }
-            if k == s { return .None }
-            k
-        }
-    }
-    (if (rs.seq.get(c, close) == Option.Some(')')) { Option.Some(close) } else { Option<u64>.None })
-}
-
-/// The end of an interval quantifier (`{n}`, `{n,}`, `{,m}`, `{n,m}`, plus
-/// a `?` or `+`) whose `{` is just before `i`; any other `{` is a literal.
-pub fn interval_end(c: [u32], i: u64) -> Option<u64> {
-    let i = i
-    let min = interval_end_digits(c, mut i)
-    let max: bool = false
-    if rs.seq.get(c, i) == Option.Some(',') {
-        i += 1
-        max = interval_end_digits(c, mut i)
-    }
-    if !(min || max) || rs.seq.get(c, i) != Option.Some('}') { return .None }
-    i += 1
-    if match (rs.seq.get(c, i)) {
-        .Some('?' | '+') => true
-        _ => false
-    } { i += 1 }
-    .Some(i)
-}
-
-/// The scanner's check on a group option's text after `(?`:
-/// `/([^\-mixdau:]|^$)|-.*([dau])/` must not match.
-pub fn valid_options(body: str) -> bool {
-    !body.is_empty() && ({
-        let o89_ = true
-        for x88_ in rs.text.chars(body) {
-            let ch = x88_
-            if !("-mixdau".contains(std.text.from_scalar(ch))) {
-                o89_ = false
-                break
-            }
-        }
-        o89_
-    }) && (match rs.text.find(body, "-") { .Some(d) => !({
-        let o91_ = false
-        for x90_ in rs.text.chars(body[d..]) {
-            let ch = x90_
-            if ("dau".contains(std.text.from_scalar(ch))) {
-                o91_ = true
-                break
-            }
-        }
-        o91_
-    }), .None => true })
-}
-
-/// `/\(\?([mixdau]*)(-(?:[mix]*))*(:)?/`'s `$1` and `$2` (the last `-...`).
-pub fn split_options(body: str) -> (str, Option<str>) {
-    let d = (rs.text.find(body, "-") ?? body.len())
-    let positive = body[..d]
-    let negative: Option<str> = match rs.text.rfind(body[d..], "-") {
-        .Some(r) => .Some(body[d + r..].clone())
-        .None => .None
-    }
-    (positive.clone(), negative)
-}
-
-/// Skips the escape whose `\` is just before `i`. `\c`/`\C-` take the
-/// next character (or escaped character), or a `\M-` and the character
-/// after it; `\M-` likewise with a `\c`/`\C-`.
-pub fn skip_escape(c: [u32], i: u64, high: bool) -> Option<u64> {
-    // The character a control or meta escape applies to: an escaped
-    // character, or a plain one.
-    match (match skip_escape_at(c, i) { .Some(t99_) => t99_, .None => return .None }) {
-        'c' | 'C' if skip_escape_at(c, i) == Option.Some('c') || skip_escape_at(c, i + 1) == Option.Some('-') => {
-            if high { return .None }
-            let k = if skip_escape_at(c, i) == Option.Some('c') { i + 1 } else { i + 2 }
-            if skip_escape_starts(c, k, "\\M-") { skip_escape_target(c, k + 3) } else { skip_escape_target(c, k) }
-        }
-        'M' if skip_escape_at(c, i + 1) == Option.Some('-') => {
-            if high { return .None }
-            let k = i + 2
-            if skip_escape_starts(c, k, "\\c") { skip_escape_target(c, k + 2) } else if skip_escape_starts(c, k, "\\C-") { skip_escape_target(c, k + 3) } else { skip_escape_target(c, k) }
-        }
-        'x' => (match (match skip_escape_at(c, i + 1) { .Some(x98_) if (match x98_ { x97_ => rs.char.is_ascii_hexdigit(x97_) }) => Option.Some(x98_), _ => Option<u32>.None }) { .Some(_) => Option.Some(i + 2), .None => Option<u64>.None })
-        _ => .Some(i + 1)
-    }
-}
-
-/// Skips a character set whose `[` is just before `i`, nested sets and
-/// POSIX classes included.
-pub fn skip_set(c: [u32], i: u64, high: bool) -> Option<u64> {
-    let i = i
-    if rs.seq.get(c, i) == Option.Some('^') { i += 1 }
-    while i < c.len() {
-        match c[i] {
-            '\\' => { i = (match skip_escape(c, i + 1, high) { .Some(t100_) => t100_, .None => return .None }) }
-            ']' => return .Some(i + 1)
-            '[' => {
-                if rs.opt.flatten((if (rs.seq.get(c, i + 1) == Option.Some(':')) { Option.Some(posix_class_end(c, i + 2)) } else { Option<Option<Result<u64, ()>>>.None })) is .Some(end) {
-                    i = (match rs.res.ok(end) { .Some(t101_) => t101_, .None => return .None })
-                    continue
-                }
-                i = (match skip_set(c, i + 1, high) { .Some(t102_) => t102_, .None => return .None })
-            }
-            _ => { i += 1 }
-        }
-    }
-    .None
-}
-
-/// Where `[:` at `i - 2` starts a POSIX class (`[:` `^`? `[^\[\]]*` `:]`):
-/// its end, or `Err` for a name regexp_parser doesn't know.
-pub fn posix_class_end(c: [u32], i: u64) -> Option<Result<u64, ()>> {
-    let k = i
-    while k + 1 < c.len() && c[k] != '[' && c[k] != ']' {
-        if c[k] == ':' && c[k + 1] == ']' {
-            let name: str = ({
-                let o104_ = ""
-                for x103_ in c[i..k] { o104_.push_scalar(x103_) }
-                o104_
-            })
-            let name = (rs.text.strip_prefix(name, "^") ?? name)
-            return .Some(if rs.seq.contains(POSIX_posix_class_end, name) { Result<u64, ()>.Ok(k + 2) } else { Result<u64, ()>.Err(()) })
-        }
-        k += 1
-    }
-    .None
-}
-
-pub fn capture_counts_at(c: Vec<u32>, i: u64, k: u64) -> Option<u32> { rs.seq.get(c, i + k) }
-
-pub fn interval_end_digits(c: [u32], mut i: u64) -> bool {
-    let s = i
-    while (match rs.seq.get(c, i) { .Some(d) => rs.char.is_ascii_digit(d), .None => false }) { i += 1 }
-    i > s
-}
-
-pub fn skip_escape_at(c: [u32], k: u64) -> Option<u32> { rs.seq.get(c, k) }
-
-pub fn skip_escape_target(c: [u32], k: u64) -> Option<u64> {
-    match (match skip_escape_at(c, k) { .Some(t92_) => t92_, .None => return .None }) {
-        '\\' => (match skip_escape_at(c, k + 1) { .Some(_) => Option.Some(k + 2), .None => Option<u64>.None })
-        _ => Option.Some(k + 1)
-    }
-}
-
-pub fn skip_escape_starts(c: [u32], k: u64, s: str) -> bool {
-    ({
-        let o94_ = true
-        let i95_: u64 = 0
-        for x96_ in rs.text.chars(s) {
-            let x93_ = (i95_, x96_)
-            i95_ += 1
-            let (j, ch) = x93_
-            if !(skip_escape_at(c, k + j) == Option.Some(ch)) {
-                o94_ = false
-                break
-            }
-        }
-        o94_
-    })
-}
-
-pub const POSIX_posix_class_end: [str; 14] = ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"]

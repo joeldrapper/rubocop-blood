@@ -4,76 +4,90 @@ pub const COP_NAME: str = "Lint/RedundantRegexpQuantifiers"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintRedundantRegexpQuantifiers), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, real-world corpus (src/default), Severity/AutoCorrect variant, edge files (CRLF, BOM, binary/EUC-JP, x mode, #@var, chained quantifiers); native autocorrect (-a/-A 0 diffs). Tree from style_redundant_regexp_escape::regexp_tree." }
 
-@derive(Copy)
-pub struct RedundantRegexpQuantifiers {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantRegexpQuantifiers(Box.new(Configured {})))
 }
-
-pub fn RedundantRegexpQuantifiers.name(self_: RedundantRegexpQuantifiers) -> str from {} { COP_NAME }
-
-pub fn RedundantRegexpQuantifiers.configure(self_: RedundantRegexpQuantifiers, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRedundantRegexpQuantifiers(Box.new(Configured {})))
-}
-
-pub fn RedundantRegexpQuantifiers.native_autocorrect(self_: RedundantRegexpQuantifiers) -> bool { true }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    let ids = nodes.ids_of_any([prism.Kind.RegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.InterpolatedMatchLastLineNode])
-    if ids.is_empty() { return [] }
-    let buf = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
-    let (v, v_cx) = (Walker { raw_len: file.source.raw.len(), offenses: [], seen: Set.new() }, WalkerCx { buf })
-    for id in ids { v.on_regexp(v_cx, nodes.node(id)) }
-    v.offenses
+    let ids = nodes.ids_of_any([.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode])
+    let offenses: Vec<rn.offense.Offense> = []
+    if ids.is_empty() { return move offenses }
+    let buffer = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
+    for id in ids {
+        let .Some(regexp) = regexp_of(buffer, nodes.node(id)) else { continue }
+        check(buffer, regexp, file.source.raw.len(), mut offenses)
+    }
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    buf: view rn.cops.style_redundant_regexp_escape.regexp_source.Buffer
+/// The regexp of a node, unless `#{}` interpolates into it.
+priv fn regexp_of(buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer, node: prism.Node) -> Option<rn.cops.style_redundant_regexp_escape.regexp_source.Regexp> {
+    if node.as_regular_expression_node() is .Some(literal) { return .Some(.literal(buffer, literal.opening_loc(), literal.content_loc(), literal.closing_loc())) }
+    if node.as_match_last_line_node() is .Some(literal) { return .Some(.literal(buffer, literal.opening_loc(), literal.content_loc(), literal.closing_loc())) }
+    let (opening, parts, closing) = if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+        (regexp.opening_loc(), regexp.parts(), regexp.closing_loc())
+    } else {
+        let regexp = node.as_interpolated_match_last_line_node()?
+        (regexp.opening_loc(), regexp.parts(), regexp.closing_loc())
+    }
+    if parts.any({ part => part.kind() == .EmbeddedStatementsNode }) { return .None }
+    .Some(.interpolated(buffer, opening, parts.iter(), closing))
 }
 
-pub struct Walker {
-    raw_len: u64
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    seen: Set<(u64, u64)>
-}
-
-/// `redundant_group?`: a passive group with exactly one child that is not
-/// free space.
-pub fn redundant_group(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> bool {
-    let e = tree.exprs[id]
-    e.kind == rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.Group(rn.cops.style_redundant_regexp_escape.regexp_tree.GroupKind.Passive) && ({
-        let o1_: u64 = 0
-        for q2_ in e.children {
-            let c = q2_
-            if !(!match (tree.exprs[c].kind) {
-                rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.WhiteSpace | rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.Comment => true
-                _ => false
-            }) { continue }
-            o1_ += 1
+/// `on_regexp`: a quantified group that holds only one thing, with a
+/// quantifier of its own.
+priv fn check(buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer, regexp: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, len: u64, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(tree) = regexp.parse() else { return }
+    let seen: Set<u64> = Set.new()
+    for group in tree.each_expression() {
+        if seen.contains(group) || !redundant_group(tree, group) { continue }
+        let .Some(outer) = mergeable_quantifier(tree, group) else { continue }
+        let below: Vec<u64> = []
+        push_descendants(tree, group, mut below)
+        for child in below {
+            let _ = seen.insert(child)
+            if !redundantly_quantifiable(tree, child) { break }
+            let .Some(inner) = mergeable_quantifier(tree, child) else { continue }
+            let merged: str = if inner == outer { inner.to_owned() } else { "*" }
+            let (.Some(own), .Some(last)) = (quantifier(buffer, regexp, tree, child), quantifier(buffer, regexp, tree, group)) else { continue }
+            let (begin, end) = (own.begin, last.end)
+            // `add_offense` drops a second offense at a range.
+            if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+            let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(own.begin, own.end, std.bytes.of_str(merged)), rn.offense.Edit.remove(last.begin, last.end)]
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Replace redundant quantifiers `${own.text}` and `${last.text}` with a single `${merged}`.", begin, end, .Some(move edits)))
         }
-        o1_
-    }) == 1
+    }
+}
+
+/// `redundant_group?`: a passive group of one child, free space aside.
+priv fn redundant_group(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> bool {
+    let group = tree.exprs[id]
+    if group.kind != .Group(.Passive) { return false }
+    let count: u64 = 0
+    for child in group.children {
+        let kind = tree.exprs[child].kind
+        if kind != .WhiteSpace && kind != .Comment { count += 1 }
+    }
+    count == 1
 }
 
 /// `redundantly_quantifiable?`.
-pub fn redundantly_quantifiable(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> bool {
-    let k = tree.exprs[id].kind
-    redundant_group(tree, id) || k == rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.Set || k.terminal()
+priv fn redundantly_quantifiable(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> bool {
+    let kind = tree.exprs[id].kind
+    kind == .Set || kind.terminal() || redundant_group(tree, id)
 }
 
-/// `mergeable_quantifier`.
-pub fn mergeable_quantifier(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Option<view str> from {} {
-    let q = (match tree.exprs[id].quantifier { .Some(t3_) => t3_, .None => return .None })
-    if q.mode != rn.cops.style_redundant_regexp_escape.regexp_tree.Mode.Greedy { return .None }
-    match (q.min, q.max) {
+/// `mergeable_quantifier`: a greedy `*`, `?` or `+`, however it is spelt.
+priv fn mergeable_quantifier(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Option<view str> from {} {
+    let quantifier = tree.exprs[id].quantifier?
+    if quantifier.mode != .Greedy { return .None }
+    match (quantifier.min, quantifier.max) {
         (0, -1) => .Some("*")
         (0, 1) => .Some("?")
         (1, -1) => .Some("+")
@@ -81,96 +95,24 @@ pub fn mergeable_quantifier(tree: rn.cops.style_redundant_regexp_escape.regexp_t
     }
 }
 
-/// Descendants in pre-order (`expr.each_expression`).
-pub fn descendants(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let stack: Vec<u64> = ({
-        let o5_: Vec<u64> = []
-        let v7_ = tree.exprs[id].children
-        for i6_ in 0..v7_.len() {
-            let x4_ = v7_[v7_.len() - 1 - i6_]
-            o5_.push(x4_)
-        }
-        o5_
-    })
-    while stack.try_pop() is .Some(i) {
-        out.push(i)
-        rs.seq.extend(mut stack, ({
-            let o8_: Vec<u64> = []
-            let v11_ = tree.exprs[i].children
-            for i10_ in 0..v11_.len() {
-                let x9_ = v11_[v11_.len() - 1 - i10_]
-                o8_.push(x9_)
-            }
-            o8_
-        }))
-    }
-    out
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp) {
-    let .Some(tree) = re.parse() else { return }
-    let seen: Set<u64> = Set.new()
-    for expr in tree.each_expression() {
-        if seen.contains(expr) || !redundant_group(tree, expr) { continue }
-        let .Some(outer) = mergeable_quantifier(tree, expr) else { continue }
-        for sub in descendants(tree, expr) {
-            seen.insert(sub)
-            if !redundantly_quantifiable(tree, sub) { break }
-            if mergeable_quantifier(tree, sub) is .Some(inner) {
-                let replacement: str = if inner == outer { inner.to_owned() } else { "*" }
-                self_.add(self__cx, re, tree, expr, sub, replacement)
-            }
-        }
+/// `each_expression` below `id`, in preorder.
+priv fn push_descendants(tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64, mut found: Vec<u64>) {
+    for child in tree.exprs[id].children {
+        found.push(child)
+        push_descendants(tree, child, mut found)
     }
 }
 
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, group: u64, child: u64, replacement: str) {
-    let gq = match tree.exprs[group].quantifier { .Some(q) => (q.ts, q.text.len()), .None => return }
-    let cq = match tree.exprs[child].quantifier { .Some(q) => (q.ts, q.text.len()), .None => return }
-    let (.Some(c), .Some(g)) = (add_range(re, self__cx, self_, cq.0, cq.1), add_range(re, self__cx, self_, gq.0, gq.1)) else { return }
-    let (begin, end) = (c.0, g.1)
-    if !self_.seen.insert((begin, end)) { return }
-    let gq_text = match tree.exprs[group].quantifier { .Some(q) => q.text.clone(), .None => return }
-    let cq_text = match tree.exprs[child].quantifier { .Some(q) => q.text.clone(), .None => return }
-    let corrector = rn.corrector.Corrector.new(self_.raw_len)
-    let ok = corrector.replace(g.0, g.1, "").is_ok() && corrector.replace(c.0, c.1, replacement).is_ok()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: "Replace redundant quantifiers `${cq_text}` and `${gq_text}` with a single `${replacement}`.", begin, end, correctable: true, corrector: (if ok { Option.Some(corrector) } else { Option<rn.corrector.Corrector>.None }), ..rn.offense.Offense.default() })
+/// A quantifier's range in the source and its text.
+@derive(Copy)
+struct Quantifier {
+    begin: u64
+    end: u64
+    text: view str
 }
 
-/// `interpolation?`: a `#{}` part (a `begin` child).
-pub fn interpolation(move parts: Vec<prism.Node>) -> bool {
-    let parts = move parts
-    ({
-        let o13_ = false
-        for x12_ in parts {
-            let p = x12_
-            if (p.as_embedded_statements_node().is_some()) {
-                o13_ = true
-                break
-            }
-        }
-        o13_
-    })
+priv fn quantifier(buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer, regexp: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Option<Quantifier> {
+    let quantifier = tree.exprs[id].quantifier?
+    let (begin, end) = regexp.char_range(buffer, quantifier.ts, quantifier.text.len())?
+    .Some(Quantifier { begin, end, text: quantifier.text })
 }
-
-/// `on_regexp` for each regexp kind.
-pub fn Walker.on_regexp(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    if node.as_regular_expression_node() is .Some(node) {
-        let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
-        self_.check(self__cx, re)
-    } else if node.as_match_last_line_node() is .Some(node) {
-        let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
-        self_.check(self__cx, re)
-    } else if node.as_interpolated_regular_expression_node() is .Some(node) {
-        if !interpolation(node.parts().iter()) {
-            let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
-            self_.check(self__cx, re)
-        }
-    } else if node.as_interpolated_match_last_line_node() is .Some(node) && !interpolation(node.parts().iter()) {
-        let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
-        self_.check(self__cx, re)
-    }
-}
-
-pub fn add_range(re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, self__cx: WalkerCx, self_: Walker, ts: u64, len: u64) -> Option<(u64, u64)> { re.char_range(self__cx.buf, ts, len) }

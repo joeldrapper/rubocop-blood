@@ -4,502 +4,336 @@ pub const COP_NAME: str = "Style/FileNull"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFileNull), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A with native_autocorrect true (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.4, csend, ::File, %q/%Q/%w/%W/%i/%I, heredocs, dstr/dsym/regexp/xstr text, escapes, hash/array/rescue/pattern parents, `_1`/`it`, directives, CRLF, `# encoding: binary`/euc-jp, invalid-escape strings, root-only str, __FILE__" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct FileNull {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleFileNull(Box.new(Configured { corrects_safely: rn.cops.util.safe_autocorrect.of(options) })))
 }
 
 @derive(Copy)
-pub struct Configured {
-    /// `safe_autocorrect?` (`Offense#correction_safe`).
-    safe: bool
+pub struct Configured { corrects_safely: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // Whether each offense is for `nul`, which could be any word unless the file
+    // has `/dev/null` too.
+    let is_nul: Vec<bool> = []
+    let has_dev_null = false
+    each_str(file.nodes(), file.source.raw, file.path, { string =>
+        let .Some(device) = Device.of(string.value) else { return }
+        if device == .DevNull { has_dev_null = true }
+        if string.is_accepted { return }
+        let message = "Use `File::NULL` instead of `${std.text.from_utf8_lossy(string.value)}`."
+        let offense = rn.offense.Offense.new(COP_NAME, message, string.begin, string.end).corrected_by([rn.offense.Edit.replace(string.begin, string.end, b"File::NULL".to_vec())])
+        offense.correction_safe = cop.corrects_safely
+        offenses.push(move offense)
+        is_nul.push(device == .Nul)
+    })
+    if has_dev_null { return move offenses }
+    [offenses[i].clone() for i in 0..offenses.len() if !is_nul[i]]
 }
 
-pub fn FileNull.name(self_: FileNull) -> str from {} { COP_NAME }
+@derive(Copy, Eq)
+enum Device { DevNull, Nul, NulColon }
 
-pub fn FileNull.configure(self_: FileNull, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleFileNull(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+/// `%r{\A(/dev/null|NUL:?)\z}i`
+priv fn Device.of(value: [u8]) -> Option<Device> {
+    let length = value.len()
+    if length == 3 && std.bytes.eq_ignore_ascii_case(value, 0, 3, "nul") { return .Some(.Nul) }
+    if length == 4 && std.bytes.eq_ignore_ascii_case(value, 0, 4, "nul:") { return .Some(.NulColon) }
+    if length == 9 && std.bytes.eq_ignore_ascii_case(value, 0, 9, "/dev/null") { .Some(.DevNull) } else { .None }
 }
 
-pub fn FileNull.native_autocorrect(self_: FileNull) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let path = std.bytes.of_str(file.path.clone())
-    let strs = collect(file.source.raw, file.nodes(), path)
-    let contains_dev_null = strs.any({ s => ({
-        (match s.value { .Some(v) => rs.bytes.eq_ignore_ascii_case(v, b"/dev/null"), .None => false })
-    }) })
-    let seen: Set<(u64, u64)> = Set.new()
-    let out: Vec<rn.offense.Offense> = []
-    for s in strs {
-        if s.acceptable { continue }
-        let .Some(value) = s.value else { continue }
-        if rs.bytes.eq_ignore_ascii_case(value, b"nul") && !contains_dev_null { continue }
-        if !is_null_device(value) || !seen.insert((s.begin, s.end)) { continue }
-        let message = "Use `File::NULL` instead of `${std.text.from_utf8_lossy(value)}`."
-        let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, s.begin, s.end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: s.begin, end: s.end, replacement: b"File::NULL".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })]))
-        o.correction_safe = self_.safe
-        out.push(move o)
-    }
-    out
-}
-
-/// `REGEXP = %r{\A(/dev/null|NUL:?)\z}i`. Only ASCII can match: no
-/// non-ASCII character case-folds to one of these letters.
-pub fn is_null_device(v: [u8]) -> bool {
-    rs.bytes.eq_ignore_ascii_case(v, b"/dev/null") || rs.bytes.eq_ignore_ascii_case(v, b"nul") || rs.bytes.eq_ignore_ascii_case(v, b"nul:")
-}
-
-/// One Parser `str`.
-pub struct Str {
+/// A Parser `str`.
+@derive(Copy)
+struct Str {
     begin: u64
     end: u64
-    /// Its value, when it could be one of the matched ones (`None` when it
-    /// cannot: the only use of a value is comparing it with those).
-    value: Option<Vec<u8>>
-    /// Its parent is an `array`, `pair` or `dstr` (or it is the root, which
-    /// no `str` both reported and needed for the `/dev/null` check is).
-    acceptable: bool
+    value: [u8]
+    /// Its parent is an `array`, `pair` or `dstr`.
+    is_accepted: bool
 }
 
-/// How a literal's text unescapes (for a line of a multi-line literal,
-/// whose value Prism does not give separately).
-@derive(Copy)
-pub enum Kind {
-    /// `'...'`, `%q`, `%w`, `%i`, `%s`, `<<~'EOS'`: only `\\` and an
-    /// escaped delimiter.
-    Single { open: u8, close: u8 }
-    /// `"..."`, `%Q`, `%W`, `%I`, `:"..."`, backticks, `<<~EOS`.
-    Double
-    /// `/.../`, `%r`: only an escaped delimiter (backslashes stay).
-    Regexp { open: u8, close: u8 }
-}
-
-pub fn Kind.interpolating(move self_: Kind) -> bool {
-    !match self_ {
-        Kind.Single { .. } => true
-        _ => false
-    }
-}
-
-pub fn kind_of(opening: [u8], closing: Option<[u8]>) -> Kind {
-    let open = (rs.seq.last(opening) ?? 0)
-    let close = ((match closing { .Some(c) => rs.seq.first(c), .None => Option<u8>.None }) ?? 0)
-    if opening.starts_with(b"<<") {
-        return if rs.seq.contains(opening, '\'') { Kind.Single { open: 0, close: 0 } } else { Kind.Double }
-    }
-    if opening.starts_with(b"/") || opening.starts_with(b"%r") { return Kind.Regexp { open, close } }
-    if opening.starts_with(b"'") || opening.starts_with(b":'") || opening.starts_with(b"%q") || opening.starts_with(b"%w") || opening.starts_with(b"%i") || opening.starts_with(b"%s") { return Kind.Single { open, close } }
-    Kind.Double
-}
-
-pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
-
-/// Parser's `str` ranges for literal text `begin..end`: one per physical
-/// line, each ending after its newline (an empty last line is no `str`).
-/// An escaped newline does not end a line in an interpolating literal.
-pub fn split_lines(src: [u8], begin: u64, end: u64, interp: bool) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let start = begin
-    for j in begin..end {
-        if src[j] != '\n' { continue }
-        if interp {
-            let k = j
-            if k > begin && src[k - 1] == '\r' { k -= 1 }
-            let backslashes = ({
-                let o3_: u64 = 0
-                let v6_ = src[begin..k]
-                for i5_ in 0..v6_.len() {
-                    let q4_ = v6_[v6_.len() - 1 - i5_]
-                    let b = q4_
-                    if !(b == '\\') { break }
-                    o3_ += 1
-                }
-                o3_
-            })
-            if backslashes % 2 == 1 { continue }
-        }
-        out.push((start, j + 1))
-        start = j + 1
-    }
-    if start < end { out.push((start, end)) }
-    out
-}
-
-/// The value of one line of literal text (no unescaped newline in it), as
-/// far as comparing it with the matched values goes: `None` for an escape
-/// that cannot yield one of their characters (`\c`, `\C-`, `\M-`).
-pub fn unescape(s: [u8], kind: Kind) -> Option<Vec<u8>> {
-    let out = Vec.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s[i]
-        if c != '\\' || i + 1 >= s.len() {
-            out.push(c)
-            i += 1
-            continue
-        }
-        let n = s[i + 1]
-        if !match kind {
-            Kind.Single { .. } => true
-            _ => false
-        } && n == '\r' && rs.seq.get(s, i + 2) == Option.Some('\n') {
-            // A `\`-CRLF line continuation.
-            i += 3
-            continue
-        }
-        match kind {
-            Kind.Single { open, close } => {
-                if n == '\\' || (n != 0 && (n == open || n == close)) { out.push(n) } else { rs.bytes.extend(mut out, [c, n]) }
-                i += 2
-            }
-            Kind.Regexp { open, close } => {
-                if n == '\n' {} else if n == close && !match n {
-                    ')' | ']' | '}' | '>' => true
-                    _ => false
-                } || n == open && n != close && !match n {
-                    '(' | '[' | '{' | '<' => true
-                    _ => false
-                } { out.push(n) } else { rs.bytes.extend(mut out, [c, n]) }
-                i += 2
-            }
-            Kind.Double => {
-                i += 2
-                match n {
-                    'n' => out.push('\n')
-                    't' => out.push('\t')
-                    'r' => out.push('\r')
-                    's' => out.push(' ')
-                    'a' => out.push(7)
-                    'b' => out.push(8)
-                    'e' => out.push(27)
-                    'f' => out.push(12)
-                    'v' => out.push(11)
-                    '\n' => {}
-                    k7_ if (k7_ >= '0' && k7_ <= '7') => {
-                        let v = (n - '0').to_u32()
-                        let k: i32 = 0
-                        while k < 2 && i < s.len() && (s[i] >= '0' && s[i] <= '7') {
-                            v = v * 8 + (s[i] - '0').to_u32()
-                            i += 1
-                            k += 1
-                        }
-                        out.push((v & 0xff).to_u8())
-                    }
-                    'x' => {
-                        let v: u32 = 0u32
-                        let k: i32 = 0
-                        while k < 2 && i < s.len() && rs.byte.is_ascii_hexdigit(s[i]) {
-                            v = v * 16 + (match rs.char.to_digit((s[i].to_u32()), 16) { .Some(t10_) => t10_, .None => return .None })
-                            i += 1
-                            k += 1
-                        }
-                        if k == 0 { return .None }
-                        out.push(v.to_u8())
-                    }
-                    'u' => {
-                        let (digits, braced) = if rs.seq.get(s, i) == Option.Some('{') {
-                            let close = (match ({
-                                let o13_: Option<u64> = .None
-                                let i14_: u64 = 0
-                                for x12_ in s[i..] {
-                                    let b = x12_
-                                    if (b == '}') {
-                                        o13_ = .Some(i14_)
-                                        break
-                                    }
-                                    i14_ += 1
-                                }
-                                o13_
-                            }) { .Some(t11_) => t11_, .None => return .None })
-                            let inner = s[i + 1..i + close]
-                            i += close + 1
-                            (inner.to_vec(), true)
-                        } else {
-                            let d: Vec<u8> = ({
-                                let o16_: Vec<u8> = []
-                                let n18_: u64 = 0
-                                for q17_ in s[i..] {
-                                    if n18_ >= 4 { break }
-                                    n18_ += 1
-                                    let b = q17_
-                                    if !(rs.byte.is_ascii_hexdigit(b)) { break }
-                                    let x15_ = q17_
-                                    o16_.push(x15_)
-                                }
-                                o16_
-                            })
-                            i += d.len()
-                            (d, false)
-                        }
-                        let text = (match rs.bytes.utf8(digits) { .Some(s) => s, .None => return .None }).trim()
-                        if text.is_empty() || (!braced && rs.text.contains_by(text, { x20_ => rs.char.is_whitespace(x20_) })) { return .None }
-                        // `\u{6e 75 6c 6c}` holds several codepoints.
-                        for cp in rs.text.split_ascii_whitespace(text) {
-                            let ch = (match rs.char.from_u32((match rs.num.parse_radix_u32(cp, 16) { .Some(n) => n, .None => return .None })) { .Some(t21_) => t21_, .None => return .None })
-                            out.push_bytes(rs.char.encode_utf8(ch))
-                        }
-                    }
-                    'c' | 'C' | 'M' => return .None
-                    other => out.push(other)
-                }
-            }
-        }
-    }
-    .Some(move out)
-}
-
-/// Every Parser `str` of the file (below the root), with its value and
-/// whether its parent excuses it.
-pub fn collect(src: [u8], nodes: rn.cops.nodes.NodeIndex, path: [u8]) -> Vec<Str> {
-    let (c, c_cx) = (Collector { strs: [] }, CollectorCx { src, path })
-    let plan: Map<u32, Part> = Map.new()
-    for n in 0..nodes.len() {
-        let id = n.to_u32()
+/// Visits every `str` of the file that could be a device. Text of more than one
+/// line is a `str` for each line, also in a symbol, a regexp or a command.
+priv fn each_str(nodes: rn.cops.nodes.NodeIndex, raw: [u8], path: [u8], visit: (Str) -> ()) {
+    for id in nodes.ids_of_any([.StringNode, .SourceFileNode, .SymbolNode, .RegularExpressionNode, .MatchLastLineNode, .XStringNode, .InterpolatedStringNode, .InterpolatedSymbolNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode, .InterpolatedXStringNode]) {
         let node = nodes.node(id)
-        match node {
-            k23_ if k23_.kind() == prism.Kind.StringNode => {
-                let s = rs.opt.unwrap(node.as_string_node())
-                match plan.remove(id) {
-                    .Some(Part.Run(run, kind, acceptable, words)) => { c.flush(c_cx, run, kind, acceptable, words) }
-                    .Some(Part.InRun) => {}
-                    .Some(Part.String(acceptable)) => c.string(c_cx, s, acceptable, Option<Kind>.None)
-                    .None => match nodes.parent_node(id) {
-                        .Some(k24_) if k24_.kind() == prism.Kind.ArrayNode => {
-                            let words = words_of(rs.opt.unwrap(rs.opt.unwrap(nodes.parent_node(id)).as_array_node()))
-                            c.string(c_cx, s, true, words)
-                        }
-                        .Some(k25_) if (k25_.kind() == prism.Kind.RescueNode || k25_.kind() == prism.Kind.AssocNode) => { c.string(c_cx, s, true, Option<Kind>.None) }
-                        _ => c.string(c_cx, s, false, Option<Kind>.None)
-                    }
-                }
-            }
-            k26_ if k26_.kind() == prism.Kind.SourceFileNode => {
-                let acceptable = match (nodes.parent_node(id)) {
-                    .Some(k27_) if (k27_.kind() == prism.Kind.ArrayNode || k27_.kind() == prism.Kind.AssocNode) => true
-                    _ => false
-                }
-                c.source_file(c_cx, rs.opt.unwrap(node.as_source_file_node()), acceptable)
-            }
-            k28_ if k28_.kind() == prism.Kind.InterpolatedStringNode => {
-                let node = rs.opt.unwrap(node.as_interpolated_string_node())
-                let words = node.opening_loc().is_none()
-                let kind = opening_kind(node.opening_loc(), node.closing_loc())
-                Collector.parts(nodes, id, kind, true, words, mut plan)
-            }
-            k29_ if k29_.kind() == prism.Kind.SymbolNode => c.symbol(c_cx, rs.opt.unwrap(node.as_symbol_node()))
-            k30_ if k30_.kind() == prism.Kind.InterpolatedSymbolNode => {
-                let node = rs.opt.unwrap(node.as_interpolated_symbol_node())
-                let words = node.opening_loc().is_none()
-                let kind = opening_kind(node.opening_loc(), node.closing_loc())
-                Collector.parts(nodes, id, kind, false, words, mut plan)
-            }
-            k31_ if k31_.kind() == prism.Kind.RegularExpressionNode => {
-                let node = rs.opt.unwrap(node.as_regular_expression_node())
-                let kind = kind_of(node.opening_loc().as_slice(), Option.Some(node.closing_loc().as_slice()))
-                c.content(c_cx, node.content_loc(), node.unescaped(), kind)
-            }
-            k32_ if k32_.kind() == prism.Kind.MatchLastLineNode => {
-                let node = rs.opt.unwrap(node.as_match_last_line_node())
-                let kind = kind_of(node.opening_loc().as_slice(), Option.Some(node.closing_loc().as_slice()))
-                c.content(c_cx, node.content_loc(), node.unescaped(), kind)
-            }
-            k33_ if k33_.kind() == prism.Kind.InterpolatedRegularExpressionNode => {
-                let node = rs.opt.unwrap(node.as_interpolated_regular_expression_node())
-                let kind = kind_of(node.opening_loc().as_slice(), Option.Some(node.closing_loc().as_slice()))
-                Collector.parts(nodes, id, kind, false, false, mut plan)
-            }
-            k34_ if k34_.kind() == prism.Kind.InterpolatedMatchLastLineNode => {
-                let node = rs.opt.unwrap(node.as_interpolated_match_last_line_node())
-                let kind = kind_of(node.opening_loc().as_slice(), Option.Some(node.closing_loc().as_slice()))
-                Collector.parts(nodes, id, kind, false, false, mut plan)
-            }
-            k35_ if k35_.kind() == prism.Kind.XStringNode => {
-                let node = rs.opt.unwrap(node.as_x_string_node())
-                c.content(c_cx, node.content_loc(), node.unescaped(), Kind.Double)
-            }
-            k36_ if k36_.kind() == prism.Kind.InterpolatedXStringNode => {
-                Collector.parts(nodes, id, Kind.Double, false, false, mut plan)
-            }
-            _ => {}
+        if node.as_string_node() is .Some(string) {
+            visit_string(nodes, string, raw, visit)
+        } else if node.as_symbol_node() is .Some(symbol) {
+            visit_symbol(symbol, raw, visit)
+        } else if node.kind() == .SourceFileNode {
+            let is_accepted = nodes.parent_node(id) is .Some(parent) && parent.kind() is .ArrayNode | .AssocNode
+            visit(Str { begin: node.location().start(), end: node.location().end(), value: path, is_accepted })
+        } else if node.as_regular_expression_node() is .Some(regexp) {
+            visit_content(regexp.content_loc(), regexp.unescaped(), Quoting.of(regexp.opening_loc(), .Some(regexp.closing_loc())), raw, visit)
+        } else if node.as_match_last_line_node() is .Some(regexp) {
+            visit_content(regexp.content_loc(), regexp.unescaped(), Quoting.of(regexp.opening_loc(), .Some(regexp.closing_loc())), raw, visit)
+        } else if node.as_x_string_node() is .Some(command) {
+            visit_content(command.content_loc(), command.unescaped(), .Double, raw, visit)
+        } else if node.as_interpolated_string_node() is .Some(string) {
+            visit_parts(node, string.opening_loc(), string.closing_loc(), raw, visit)
+        } else if node.as_interpolated_symbol_node() is .Some(symbol) {
+            visit_parts(node, symbol.opening_loc(), symbol.closing_loc(), raw, visit)
+        } else if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+            visit_parts(node, .Some(regexp.opening_loc()), .Some(regexp.closing_loc()), raw, visit)
+        } else if node.as_interpolated_match_last_line_node() is .Some(regexp) {
+            visit_parts(node, .Some(regexp.opening_loc()), .Some(regexp.closing_loc()), raw, visit)
+        } else if node.as_interpolated_x_string_node() is .Some(command) {
+            visit_parts(node, .Some(command.opening_loc()), .Some(command.closing_loc()), raw, visit)
         }
     }
-    c.strs
 }
 
-/// What [Collector] reads but never changes.
-@derive(Copy)
-pub struct CollectorCx {
-    src: [u8]
-    path: [u8]
+/// A string that is not text between interpolations: a `str`, or a `dstr` of its
+/// lines.
+priv fn visit_string(nodes: rn.cops.nodes.NodeIndex, string: prism.StringNode, raw: [u8], visit: (Str) -> ()) {
+    let node = string.as_node()
+    let opening = string.opening_loc()
+    let is_accepted = false
+    let is_word = false
+    if nodes.parent_node(node.index()) is .Some(parent) {
+        if opening.is_none() && is_interpolated(parent) { return }
+        is_accepted = parent.kind() is .ArrayNode | .RescueNode | .AssocNode | .InterpolatedStringNode
+        is_word = parent.as_array_node() is .Some(array) && array.opening_loc() is .Some(bracket) && bracket.as_slice().starts_with(b"%")
+    }
+    // `?x`
+    if opening is .Some(mark) && mark.as_slice().starts_with(b"?") { return }
+    let content = string.content_loc()
+    let quoting: Quoting = if opening is .Some(quote) { Quoting.of(quote, string.closing_loc()) } else { .Double }
+    let text = Text { begin: content.start(), end: content.end(), quoting, is_accepted: true }
+    if !is_word && text.is_multiline(raw) {
+        text.visit_lines(raw, visit)
+    } else {
+        visit(Str { begin: node.location().start(), end: node.location().end(), value: string.unescaped(), is_accepted })
+    }
 }
 
-pub struct Collector {
-    strs: Vec<Str>
+priv fn is_interpolated(node: prism.Node) -> bool {
+    node.kind() is .InterpolatedStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode | .InterpolatedXStringNode
 }
 
-/// A `StringNode` with its own Parser node: a `str` (one line) or a
-/// `dstr` of line `str`s, whose parent is excused when `acceptable`.
-pub fn Collector.string(mut self_: Collector, self__cx: CollectorCx, node: prism.StringNode, acceptable: bool, words: Option<Kind>) {
-    let loc = node.location()
-    let kind = match node.opening_loc() {
-        .Some(o) => {
-            let o = o.as_slice()
-            if o.starts_with(b"?") {
-                // `?x`: one character.
-                return
-            }
-            kind_of(o, (match node.closing_loc() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
+/// A symbol on one line is a `sym`, on more a `dsym`.
+priv fn visit_symbol(symbol: prism.SymbolNode, raw: [u8], visit: (Str) -> ()) {
+    let .Some(opening) = symbol.opening_loc() else { return }
+    let content = symbol.content_loc()
+    let text = Text { begin: content.start(), end: content.end(), quoting: Quoting.of(opening, symbol.closing_loc()), is_accepted: false }
+    if text.is_multiline(raw) { text.visit_lines(raw, visit) }
+}
+
+/// The text of a regexp or command without interpolation.
+priv fn visit_content(content: prism.Location, value: [u8], quoting: Quoting, raw: [u8], visit: (Str) -> ()) {
+    let text = Text { begin: content.start(), end: content.end(), quoting, is_accepted: false }
+    if text.begin == text.end { return }
+    if text.is_multiline(raw) { text.visit_lines(raw, visit) } else { visit(Str { begin: text.begin, end: text.end, value, is_accepted: false }) }
+}
+
+/// The text between interpolations. Prism can split it where Parser does not
+/// (each line of a `<<~` heredoc is a part), so adjacent parts are joined.
+priv fn visit_parts(node: prism.Node, opening: Option<prism.Location>, closing: Option<prism.Location>, raw: [u8], visit: (Str) -> ()) {
+    let quoting: Quoting = if opening is .Some(quote) { Quoting.of(quote, closing) } else { .Double }
+    let parts = rn.cops.util.children(node)
+    let first: u64 = 0
+    while first < parts.len() {
+        if !is_text(parts[first]) {
+            first += 1
+            continue
         }
-        .None => (words ?? Kind.Double)
-    }
-    let (cb, ce) = range(node.content_loc())
-    let segs = split_lines(self__cx.src, cb, ce, kind.interpolating())
-    if segs.len() <= 1 || words.is_some() {
-        let (b, e) = range(loc)
-        self_.strs.push(Str { begin: b, end: e, value: Option<Vec<u8>>.Some(node.unescaped().to_vec()), acceptable })
-        return
-    }
-    // A `dstr` of line `str`s.
-    self_.lines(self__cx, segs, kind, true, [])
-}
-
-/// Line `str`s of a `dstr`/`dsym`/`regexp`/`xstr`; only the last line
-/// can match. A line that is exactly one Prism text part has its value.
-pub fn Collector.lines(mut self_: Collector, self__cx: CollectorCx, segs: [(u64, u64)], kind: Kind, acceptable: bool, parts: [(u64, u64, Vec<u8>)]) {
-    for (b, e) in segs {
-        let value = match ({
-            let o38_: Option<view (u64, u64, Vec<u8>)> = .None
-            for x37_ in parts {
-                let p = x37_
-                if ((p.0, p.1) == (b, e)) {
-                    o38_ = .Some(x37_)
-                    break
-                }
-            }
-            o38_
-        }) {
-            .Some(p) => Option<Vec<u8>>.Some(p.2.clone())
-            .None => unescape(self__cx.src[b..e], kind)
-        }
-        self_.strs.push(Str { begin: b, end: e, value, acceptable })
-    }
-}
-
-/// The parts of an interpolated literal (the children of node `id`):
-/// adjacent text parts are merged and split at Parser's line boundaries
-/// (not in a `%W`/`%I` word). Planned here and done when the walk
-/// reaches each part, where the old walk's recursion did them.
-pub fn Collector.parts(nodes: rn.cops.nodes.NodeIndex, id: u32, kind: Kind, acceptable: bool, words: bool, mut plan: Map<u32, Part>) {
-    let run: Vec<(u64, u64, Vec<u8>)> = []
-    let head: u32 = 0
-    let end = nodes.subtree(id).end
-    let child = id + 1
-    while child < end {
-        let part = nodes.node(child)
-        if part.as_string_node() is .Some(s) && s.opening_loc().is_none() {
-            let (b, e) = range(s.location())
-            if (match rs.seq.last_view(run) { .Some(r) => r.1 != b, .None => false }) {
-                let run = std.mem.take(mut run)
-                let _ = plan.insert(head, Part.Run(move run, kind, acceptable, words))
-            }
-            if run.is_empty() { head = child } else { let _ = plan.insert(child, Part.InRun) }
-            run.push((b, e, s.unescaped().to_vec()))
+        let next = first + 1
+        while next < parts.len() && is_text(parts[next]) && parts[next].location().start() == parts[next - 1].location().end() { next += 1 }
+        let text = Text { begin: parts[first].location().start(), end: parts[next - 1].location().end(), quoting, is_accepted: node.kind() == .InterpolatedStringNode }
+        // A word of `%W` has no quotes of its own, and is never split.
+        if opening.is_some() && text.is_multiline(raw) {
+            visit_part_lines(text, parts[first..next], raw, visit)
         } else {
-            if !run.is_empty() {
-                let run = std.mem.take(mut run)
-                let _ = plan.insert(head, Part.Run(move run, kind, acceptable, words))
+            visit(Str { begin: text.begin, end: text.end, value: joined(parts[first..next]), is_accepted: text.is_accepted })
+        }
+        first = next
+    }
+}
+
+priv fn is_text(node: prism.Node) -> bool { node.as_string_node() is .Some(string) && string.opening_loc().is_none() }
+
+priv fn joined(parts: [prism.Node]) -> Vec<u8> {
+    let value: Vec<u8> = []
+    for part in parts {
+        if part.as_string_node() is .Some(string) { value.push_bytes(string.unescaped()) }
+    }
+    move value
+}
+
+/// The lines of joined parts. Prism has the value of one that is a whole part.
+priv fn visit_part_lines(text: Text, parts: [prism.Node], raw: [u8], visit: (Str) -> ()) {
+    let begin = text.begin
+    while begin < text.end {
+        let end = text.line_end(raw, begin)
+        if std.slice.find_index(parts, { part => part.location().start() == begin && part.location().end() == end }) is .Some(whole) {
+            visit(Str { begin, end, value: joined(parts[whole..whole + 1]), is_accepted: text.is_accepted })
+        } else {
+            text.visit_line(raw, begin, end, visit)
+        }
+        begin = end
+    }
+}
+
+/// Text of a literal as it is in the source.
+@derive(Copy)
+struct Text {
+    begin: u64
+    end: u64
+    quoting: Quoting
+    is_accepted: bool
+}
+
+priv fn Text.is_multiline(text: Text, raw: [u8]) -> bool { text.line_end(raw, text.begin) < text.end }
+
+/// The end of the line at `begin`, after its newline. An escaped newline does
+/// not end a line where escapes mean something.
+priv fn Text.line_end(text: Text, raw: [u8], begin: u64) -> u64 {
+    let from = begin
+    loop {
+        let newline = std.bytes.find_byte(raw, from, text.end, '\n')
+        if newline == text.end { return newline }
+        if text.quoting is .Single(_, _) || !is_escaped(raw[begin..newline]) { return newline + 1 }
+        from = newline + 1
+    }
+}
+
+/// Whether the newline (LF or CRLF) after `line` is escaped.
+priv fn is_escaped(line: [u8]) -> bool {
+    let end = line.len()
+    if line.ends_with(b"\r") { end -= 1 }
+    let begin = end
+    while begin > 0 && line[begin - 1] == '\\' { begin -= 1 }
+    (end - begin) % 2 == 1
+}
+
+priv fn Text.visit_lines(text: Text, raw: [u8], visit: (Str) -> ()) {
+    let begin = text.begin
+    while begin < text.end {
+        let end = text.line_end(raw, begin)
+        text.visit_line(raw, begin, end, visit)
+        begin = end
+    }
+}
+
+priv fn Text.visit_line(text: Text, raw: [u8], begin: u64, end: u64, visit: (Str) -> ()) {
+    if unescape(raw[begin..end], text.quoting) is .Some(value) { visit(Str { begin, end, value, is_accepted: text.is_accepted }) }
+}
+
+/// What a backslash does in a literal.
+@derive(Copy)
+enum Quoting {
+    /// `'...'`, `%q`, `%s`, `<<~'EOS'`: escapes itself and the delimiters.
+    Single(u8, u8)
+    /// `"..."`, `%Q`, backticks, `<<~EOS`.
+    Double
+    /// `/.../`, `%r`: escapes the closing delimiter, but not a bracket.
+    Regexp(u8)
+}
+
+priv fn Quoting.of(opening: prism.Location, closing: Option<prism.Location>) -> Quoting {
+    let quote = opening.as_slice()
+    if quote.starts_with(b"<<") { return if std.bytes.find_byte_opt(quote, '\'').is_some() { .Single(0, 0) } else { .Double } }
+    let close: u8 = if closing is .Some(delimiter) && delimiter.end() > delimiter.start() { delimiter.as_slice()[0] } else { 0 }
+    if quote.starts_with(b"/") || quote.starts_with(b"%r") { return .Regexp(close) }
+    let is_single = quote.starts_with(b"'") || quote.starts_with(b":'") || quote.starts_with(b"%q") || quote.starts_with(b"%s")
+    if is_single { .Single(quote[quote.len() - 1], close) } else { .Double }
+}
+
+/// The value of a line, or `None` for one with an escape that no device's name
+/// could come from (Prism only has the value of all the lines).
+priv fn unescape(text: [u8], quoting: Quoting) -> Option<Vec<u8>> {
+    let value: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] != '\\' || at + 1 >= text.len() {
+            value.push(text[at])
+            at += 1
+            continue
+        }
+        let escaped = text[at + 1]
+        match quoting {
+            .Single(open, close) => {
+                if escaped != '\\' && (escaped == 0 || (escaped != open && escaped != close)) { value.push('\\') }
+                value.push(escaped)
+                at += 2
             }
-            if part.as_string_node().is_some() { let _ = plan.insert(child, Part.String(acceptable)) }
+            _ if escaped == '\n' => { at += 2 }
+            _ if escaped == '\r' && text[at + 2..].starts_with(b"\n") => { at += 3 }
+            .Regexp(close) => {
+                if escaped != close || escaped is ')' | ']' | '}' | '>' { value.push('\\') }
+                value.push(escaped)
+                at += 2
+            }
+            .Double => { at = unescape_double(text, at + 1, mut value)? }
         }
-        child = nodes.subtree(child).end
     }
-    if !run.is_empty() {
-        let _ = plan.insert(head, Part.Run(move run, kind, acceptable, words))
-    }
+    .Some(move value)
 }
 
-pub fn Collector.flush(mut self_: Collector, self__cx: CollectorCx, run: [(u64, u64, Vec<u8>)], kind: Kind, acceptable: bool, words: bool) {
-    let (b, e) = (run[0].0, run[run.len() - 1].1)
-    let segs: Vec<(u64, u64)> = if words { [(b, e)] } else { split_lines(self__cx.src, b, e, kind.interpolating()) }
-    if segs.len() == 1 && segs[0] == (b, e) {
-        let value = ({
-            let o40_: Vec<u8> = []
-            for x39_ in ({
-                let o41_: Vec<u8> = []
-                for p in run {
-                    for x42_ in ({
-                    let o46_: Vec<u8> = []
-                    for x47_ in p.2 { o46_.push(x47_) }
-                    o46_
-                }) { o41_.push(x42_) }
+/// Adds what an escape, of which `at` is the character after the backslash,
+/// stands for, and returns its end.
+priv fn unescape_double(text: [u8], at: u64, mut value: Vec<u8>) -> Option<u64> {
+    let next = at + 1
+    match text[at] {
+        'n' => value.push('\n')
+        't' => value.push('\t')
+        'r' => value.push('\r')
+        's' => value.push(' ')
+        'a' => value.push(7)
+        'b' => value.push(8)
+        'e' => value.push(27)
+        'f' => value.push(12)
+        'v' => value.push(11)
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let (code, end) = number(text, at, 3, 8)
+            value.push((code & 0xff).to_u8())
+            next = end
+        }
+        'x' => {
+            let (code, end) = number(text, next, 2, 16)
+            if end == next { return .None }
+            value.push(code.to_u8())
+            next = end
+        }
+        'u' if text[next..].starts_with(b"{") => {
+            // Several characters can be between the braces.
+            next += 1
+            while next < text.len() && text[next] != '}' {
+                if rn.cops.util.is_space(text[next]) {
+                    next += 1
+                    continue
                 }
-                o41_
-            }) { o40_.push(x39_) }
-            o40_
-        })
-        self_.strs.push(Str { begin: b, end: e, value: Option<Vec<u8>>.Some(move value), acceptable })
-        return
-    }
-    self_.lines(self__cx, segs, kind, acceptable, run)
-}
-
-/// The text of a non-interpolated regexp or xstr: `str` children of the
-/// `regexp`/`xstr`, with the content's range.
-pub fn Collector.content(mut self_: Collector, self__cx: CollectorCx, content: prism.Location, unescaped: [u8], kind: Kind) {
-    let (cb, ce) = range(content)
-    let segs = split_lines(self__cx.src, cb, ce, kind.interpolating())
-    self_.lines(self__cx, segs, kind, false, [(cb, ce, unescaped.to_vec())])
-}
-
-pub fn opening_kind(opening: Option<prism.Location>, closing: Option<prism.Location>) -> Kind {
-    match opening {
-        .Some(o) => kind_of(o.as_slice(), (match closing { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-        .None => Kind.Double
-    }
-}
-
-/// What the old walk's `parts` did with a part of an interpolated literal.
-pub enum Part {
-    /// The first text part of a run of adjacent ones: the run, flushed here.
-    Run(Vec<(u64, u64, Vec<u8>)>, Kind, bool, bool)
-    /// A later text part of a run (flushed with its first).
-    InRun
-    /// A literal of its own in a concatenation (`'a' 'b'`), with whether
-    /// its parent excuses it.
-    String(bool)
-}
-
-/// The `%w`/`%i`/`%W`/`%I` kind of an array's elements.
-pub fn words_of(node: prism.ArrayNode) -> Option<Kind> {
-    (match node.opening_loc() { .Some(o) => ({
-        let o = o.as_slice()
-        match rs.bytes.slice(o, 0, 2) {
-            .Some(k48_) if k48_ == b"%w" => Option.Some(Kind.Single { open: o[2], close: (match node.closing_loc() { .Some(c) => c.as_slice()[0], .None => 0 }) })
-            .Some(k49_) if k49_ == b"%i" => Option.Some(Kind.Single { open: o[2], close: (match node.closing_loc() { .Some(c) => c.as_slice()[0], .None => 0 }) })
-            .Some(k50_) if k50_ == b"%W" => Option.Some(Kind.Double)
-            .Some(k51_) if k51_ == b"%I" => Option.Some(Kind.Double)
-            _ => Option<Kind>.None
+                let (code, end) = number(text, next, 6, 16)
+                if end == next || code > 127 { return .None }
+                value.push(code.to_u8())
+                next = end
+            }
+            next += 1
         }
-    }), .None => Option<Kind>.None })
-}
-
-pub fn Collector.source_file(mut self_: Collector, self__cx: CollectorCx, node: prism.SourceFileNode, acceptable: bool) {
-    let (b, e) = range(node.location())
-    self_.strs.push(Str { begin: b, end: e, value: Option<Vec<u8>>.Some(self__cx.path.to_vec()), acceptable })
-}
-
-pub fn Collector.symbol(mut self_: Collector, self__cx: CollectorCx, node: prism.SymbolNode) {
-    let .Some(opening) = node.opening_loc() else { return }
-    let content = node.content_loc()
-    let kind = kind_of(opening.as_slice(), (match node.closing_loc() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-    let (cb, ce) = range(content)
-    let segs = split_lines(self__cx.src, cb, ce, kind.interpolating())
-    if segs.len() > 1 {
-        // A `dsym` of line `str`s.
-        self_.lines(self__cx, segs, kind, false, [])
+        'u' => {
+            let (code, end) = number(text, next, 4, 16)
+            if end == next || code > 127 { return .None }
+            value.push(code.to_u8())
+            next = end
+        }
+        'c' | 'C' | 'M' => return .None
+        other => value.push(other)
     }
+    .Some(next)
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+/// The number of up to `length` digits at `at`, and its end.
+priv fn number(text: [u8], at: u64, length: u64, radix: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let end = at
+    while end < text.len() && end - at < length {
+        let .Some(digit) = std.enc.hex_nibble(text[end]) else { break }
+        if digit.to_u64() >= radix { break }
+        value = value * radix + digit.to_u64()
+        end += 1
+    }
+    (value, end)
+}

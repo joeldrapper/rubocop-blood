@@ -2,119 +2,43 @@ namespace rn.cops.lint_empty_in_pattern
 
 pub const COP_NAME: str = "Lint/EmptyInPattern"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintEmptyInPattern), notes: "0 diffs (native-confirmed) on the spec corpus, the 5 repos (own and default config), `AllowComments: false` on the default repos, and edge files (guards, `then`, unbracketed array/hash/find patterns, trailing comma, `else` with and without body, `=begin` comments, disable directives, one-line `case`, CRLF, BOM, ISO-8859-1 magic encoding) at TargetRubyVersion 2.7 (also the fallback) and 3.4 and with `ParserEngine: parser_prism`, under both `AllowComments` values; never corrects; a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyInPattern), status: rn.cops.Status.Verified, notes: "0 diffs (native-confirmed) on the spec corpus, the 5 repos (own and default config), `AllowComments: false` on the default repos, and edge files (guards, `then`, unbracketed array/hash/find patterns, trailing comma, `else` with and without body, `=begin` comments, disable directives, one-line `case`, CRLF, BOM, ISO-8859-1 magic encoding) at TargetRubyVersion 2.7 (also the fallback) and 3.4 and with `ParserEngine: parser_prism`, under both `AllowComments` values; never corrects; a `ParserEngine` other than `parser_whitequark`/`parser_prism` goes to the bridge" }
 
-@derive(Copy)
-pub struct EmptyInPattern {
+const MSG: str = "Avoid `in` branches without a body."
 
-}
-
-@derive(Copy)
-pub struct Settings {
-    allow_comments: bool
-}
-
-pub fn EmptyInPattern.name(self_: EmptyInPattern) -> str from {} { COP_NAME }
-
-pub fn EmptyInPattern.configure(self_: EmptyInPattern, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     let engine = config.parser_engine()
     if engine != "parser_prism" && engine != "parser_whitequark" { return .Err("unsupported ParserEngine") }
-    .Ok(rn.cops.ConfiguredCop.LintEmptyInPatternSettings(Box.new(Settings { allow_comments: (match cop_config.get("AllowComments") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+    .Ok(.LintEmptyInPattern(Box.new(Configured { allow_comments: options.get("AllowComments") is .Some(value) && value.truthy() })))
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { allow_comments: self_.allow_comments, comment_lines: if self_.allow_comments {
-        ({
-            let o2_: Set<u64> = Set.new()
-            for c in file.parse.comments() {
-                let x1_ = rn.cops.util.line0(file.source, c.location().start())
-                let _ = o2_.insert(x1_)
-            }
-            o2_
-        })
-    } else { Set.new() }, out: [] }, WalkerCx { file })
-    for (_, node) in file.nodes().of(prism.Kind.CaseMatchNode) {
-        w.on_case_match(w_cx, rs.opt.unwrap(node.as_case_match_node()))
-    }
-    w.out
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
+pub struct Configured {
     allow_comments: bool
-    /// 0-based first line of every comment (`comment_index`).
-    comment_lines: Set<u64>
-    out: Vec<rn.offense.Offense>
 }
 
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { rn.cops.util.line0(self__cx.file.source, byte) }
-
-pub fn Walker.on_case_match(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseMatchNode) {
-    let branches: Vec<prism.InNode> = ({
-        let o4_: Vec<prism.InNode> = []
-        for n in node.conditions().iter() {
-            let .Some(x3_) = n.as_in_node() else { continue }
-            o4_.push(x3_)
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CaseMatchNode) {
+        let .Some(case) = nodes.node(id).as_case_match_node() else { continue }
+        let branches = case.conditions()
+        for i in 0..branches.len() {
+            let .Some(branch) = branches.at(i).as_in_node() else { continue }
+            if branch.statements().is_some() { continue }
+            let begin = branch.location().start()
+            let next = if i + 1 < branches.len() { branches.at(i + 1).location().start() } else { end_of_branches(case) }
+            if cop.allow_comments && rn.cops.mixins.comments_help.is_excused(file, COP_NAME, begin, next) { continue }
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, MSG.clone(), begin, branch.pattern().location().end(), .None))
         }
-        o4_
-    })
-    let i5_: u64 = 0
-    for x6_ in branches {
-        let (i, branch) = (i5_, x6_)
-        i5_ += 1
-        if (match branch.statements() { .Some(s) => s.body().first().is_some(), .None => false }) { continue }
-        let begin = branch.in_keyword_loc().start()
-        let end = branch.pattern().location().end()
-        if self_.allow_comments {
-            // `find_end_line`: the right sibling's line, else the `end`.
-            let end_byte = if rs.seq.get(branches, i + 1) is .Some(next) { next.in_keyword_loc().start().to_u32() } else if node.else_clause() is .Some(e) {
-                match (match e.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) {
-                    .Some(first) => first.location().start().to_u32()
-                    .None => e.else_keyword_loc().start().to_u32()
-                }
-            } else { node.end_keyword_loc().start().to_u32() }.to_u64()
-            if self_.has_comments(self__cx, self_.line(self__cx, begin), self_.line(self__cx, end_byte)) { continue }
-        }
-        self_.out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Avoid `in` branches without a body.", begin, end, Option<Vec<rn.offense.Edit>>.None))
     }
+    move offenses
 }
 
-/// `contains_comments?(node) && !comments_contain_disables?(node, name)`
-/// for the 0-based line range `start...end`.
-pub fn Walker.has_comments(self_: Walker, self__cx: WalkerCx, start: u64, end: u64) -> bool {
-    if !({
-        let o8_ = false
-        for x7_ in start..end {
-            let l = x7_
-            if (self_.comment_lines.contains(l)) {
-                o8_ = true
-                break
-            }
-        }
-        o8_
-    }) { return false }
-    // Lines 1-based; the node's range is exclusive, a directive's inclusive.
-    let (s, e) = (start.to_i64() + 1, end.to_i64() + 1)
-    let disabled = (match (match self__cx.file.comment_config { .Some(cc) => cc.disabled_ranges_for(COP_NAME), .None => Option<[rn.directives.comment_config.DirectiveRange]>.None }) { .Some(ranges) => ({
-        ({
-            let o10_ = false
-            for x9_ in ranges {
-                let r = x9_
-                if (({
-                    let (a, b) = (r.begin, r.end)
-                    (s < e && a <= s && b >= e - 1) || (a <= b && s <= a && b < e)
-                })) {
-                    o10_ = true
-                    break
-                }
-            }
-            o10_
-        })
-    }), .None => false })
-    !disabled
+/// `find_end_line` of the last branch: where its right sibling is, the `else`
+/// body, or the end.
+priv fn end_of_branches(case: prism.CaseMatchNode) -> u64 {
+    let .Some(clause) = case.else_clause() else { return case.end_keyword_loc().start() }
+    if clause.statements() is .Some(statements) && statements.body().first() is .Some(first) { return first.location().start() }
+    clause.else_keyword_loc().start()
 }

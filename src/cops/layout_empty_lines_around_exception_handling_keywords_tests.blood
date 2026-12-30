@@ -2,50 +2,39 @@ namespace rn.cops.layout_empty_lines_around_exception_handling_keywords
 
 // Expectations are upstream RuboCop 1.92.3's `--format json` output.
 
-/// (line, 1-based column, message, edit begin, edit end) with byte
-/// offsets; every correction removes the range.
-priv fn run(src: str, extra_config: str) -> Vec<(u64, u64, str, u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let (rows, _) = run_with_errors(src, extra_config)
+/// (line, 1-based column, message, begin, end) of each offense, in bytes; every
+/// correction removes that range.
+priv fn run(source: str, extra_config: str) -> Vec<(u64, u64, str, u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let (rows, _) = run_with_errors(source, extra_config)
     move rows
 }
 
-/// The offenses and the reproduced upstream errors as (line, column,
-/// message).
-priv fn run_with_errors(src: str, extra_config: str) -> (Vec<(u64, u64, str, u64, u64)>, Vec<(u64, u64, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${extra_config}", COP_NAME, std.bytes.of_str(src))
-    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
-    let offenses = run_.offenses.clone()
-    rs.seq.sort_by_key(mut offenses, { o => o.begin })
+/// The offenses, and the (line, column, message) of each cop error.
+priv fn run_with_errors(source: str, extra_config: str) -> (Vec<(u64, u64, str, u64, u64)>, Vec<(u64, u64, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let bytes = std.bytes.of_str(source)
+    let run = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n$extra_config", COP_NAME, bytes)
     let errors: Vec<(u64, u64, str)> = []
-    for e in run_.errors {
-        assert e.cop == COP_NAME
-        assert e.class == "NoMethodError"
-        errors.push((rs.opt.unwrap(e.line), rs.opt.unwrap(e.column), e.message.clone()))
+    for error in run.errors {
+        assert error.cop == COP_NAME
+        assert error.class == "NoMethodError"
+        errors.push((error.line ?? 0, error.column ?? 0, error.message.clone()))
     }
-    let idx = source.line_index()
+    let offenses = run.offenses.clone()
+    offenses.sort_by_key({ offense => offense.begin })
+    let lines = rn.source.LineIndex.new(bytes)
     let rows: Vec<(u64, u64, str, u64, u64)> = []
-    for o in offenses {
-        let (l, c) = idx.line_col(o.begin)
-        assert o.correctable
-        assert o.edits.len() == 1
-        assert o.edits[0].replacement.is_empty()
-        assert o.edits[0].begin == o.begin && o.edits[0].end == o.end
-        rows.push((l, c + 1, o.message.clone(), o.edits[0].begin, o.edits[0].end))
+    for offense in offenses {
+        let (line, column) = lines.line_col(offense.begin)
+        assert offense.correctable
+        assert offense.edits == [rn.offense.Edit.remove(offense.begin, offense.end)]
+        rows.push((line, column + 1, offense.message.clone(), offense.begin, offense.end))
     }
     (move rows, move errors)
 }
 
-priv fn lines(rows: [(u64, u64, str, u64, u64)]) -> Vec<(u64, str)> {
-    let out: Vec<(u64, str)> = []
-    for r in rows { out.push((r.0, r.2.clone())) }
-    move out
-}
+priv fn lines(rows: [(u64, u64, str, u64, u64)]) -> Vec<(u64, str)> { [(row.0, row.2.clone()) for row in rows] }
 
-priv fn exp(e: [(u64, str)]) -> Vec<(u64, str)> {
-    let out: Vec<(u64, str)> = []
-    for x in e { out.push((x.0, "Extra empty line detected ${x.1}.")) }
-    move out
-}
+priv fn expected(places: [(u64, str)]) -> Vec<(u64, str)> { [(place.0, "Extra empty line detected ${place.1}.") for place in places] }
 
 const KEYWORDS: str = "def m1\n  a\n\nrescue ArgumentError\n\nrescue TypeError, NameError => e\n\n  b\n\nrescue => e\n  c\n\nend\n\ndef m2\n  a\nrescue\nend\n\ndef m3\nrescue\n\nend\n\ndef self.m4\n\nrescue\n  x\nensure\n\nend\n\nbegin\n  a\nrescue\n\nelse\n  b\nend\n\ndef bar\n  x\n\nrescue A\n\nrescue => e\n\n  y\n\nelse\n\nensure\n\nend\n"
 
@@ -59,7 +48,7 @@ const BLOCKS: str = "foo do\n  a\n\nrescue\n\n  b\n\nend\n\nfoo\n  .bar(1,\n    
 // upstream visits first (`ensure`, `else`, then each `rescue`).
 test "keywords and shared lines" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let want: Vec<(u64, str)> = exp([
+        let want: Vec<(u64, str)> = expected([
             (3, "before the `rescue`"),
             (5, "after the `rescue`"),
             (7, "after the `rescue`"),
@@ -87,7 +76,7 @@ test "keyword on opening or end line" {
 
 test "lone modifier rescue is checked" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let want: Vec<(u64, str)> = exp([
+        let want: Vec<(u64, str)> = expected([
             (2, "before the `rescue`"),
             (14, "before the `rescue`"),
             (16, "after the `rescue`"),
@@ -103,7 +92,7 @@ test "lone modifier rescue is checked" {
 
 test "blocks with block body styles" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let want: Vec<(u64, str)> = exp([
+        let want: Vec<(u64, str)> = expected([
             (3, "before the `rescue`"),
             (5, "after the `rescue`"),
             (16, "before the `rescue`"),
@@ -116,7 +105,7 @@ test "blocks with block body styles" {
         // Blank lines only up to the block's end or since its opening are left
         // to `Layout/EmptyLinesAroundBlockBody` under `empty_lines`.
         let el: str = "Layout/EmptyLinesAroundBlockBody:\n  EnforcedStyle: empty_lines\n"
-        let want: Vec<(u64, str)> = exp([
+        let want: Vec<(u64, str)> = expected([
             (3, "before the `rescue`"),
             (5, "after the `rescue`"),
             (16, "before the `rescue`"),
@@ -163,7 +152,7 @@ test "heredoc data marker raises" {
         // `rescue B` raises; the `def` raises too, a keyword on the opening
         // line is skipped.
         let (rows, errors) = run_with_errors(src, "")
-        let want: Vec<(u64, str)> = exp([(4, "before the `rescue`")])
+        let want: Vec<(u64, str)> = expected([(4, "before the `rescue`")])
         assert lines(rows) == want
         let raised: Vec<(u64, u64, str)> = [(2, 2, missing.clone()), (12, 2, missing.clone())]
         assert errors == raised
@@ -182,7 +171,7 @@ test "heredoc data marker raises" {
         // the cut first and raises (`strip`) where `check_line` would report.
         let block: str = "foo(<<~X)\n#{bar do\n  a\n\nrescue; <<~Y\n\n__END__\nY\nend}\nX\n"
         let (rows, errors) = run_with_errors(block, "")
-        let want: Vec<(u64, str)> = exp([(4, "before the `rescue`"), (6, "after the `rescue`")])
+        let want: Vec<(u64, str)> = expected([(4, "before the `rescue`"), (6, "after the `rescue`")])
         assert lines(rows) == want
         assert errors.is_empty()
         let (rows, errors) = run_with_errors(block, "Layout/EmptyLinesAroundBlockBody:\n  EnforcedStyle: empty_lines\n")

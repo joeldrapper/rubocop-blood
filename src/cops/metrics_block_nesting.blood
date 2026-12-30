@@ -4,302 +4,195 @@ pub const COP_NAME: str = "Metrics/BlockNesting"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.MetricsBlockNesting), notes: "0 diffs: spec corpus 20, edge files x 60 configs (Max 0/1/2/3/5 x CountBlocks x CountModifierForms x Ruby 2.7/3.4/parser_prism), 5 repos own+default 338, 21 stress variants on default repos (1.16M offenses)" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct BlockNesting {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(max) = options.int("Max") else { return .Err("Max is not an integer") }
+    .Ok(.MetricsBlockNesting(Box.new(Configured {
+        max,
+        count_blocks: is_on(options, "CountBlocks"),
+        count_modifier_forms: is_on(options, "CountModifierForms"),
+        prism: config.parser_engine() == "parser_prism",
+    })))
 }
 
-pub fn BlockNesting.name(self_: BlockNesting) -> str from {} { COP_NAME }
-
-pub fn BlockNesting.configure(self_: BlockNesting, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let max = (match (match cop_config.int("Max") { .Some(v1_) => Result<i64, str>.Ok(v1_), .None => Result<i64, str>.Err("Max is not an integer") }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    .Ok(rn.cops.ConfiguredCop.MetricsBlockNesting(Box.new(Configured { max, count_blocks: configure_flag(cop_config, "CountBlocks"), count_modifier_forms: configure_flag(cop_config, "CountModifierForms") })))
-}
+priv fn is_on(options: rn.config.config.CopConfig, key: str) -> bool { options.get(key) is .Some(setting) && setting.truthy() }
 
 @derive(Copy)
 pub struct Configured {
     max: i64
     count_blocks: bool
     count_modifier_forms: bool
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (walker, walker_cx) = (Walker { prism: file.config.parser_engine() == "parser_prism", level: 0, ignored: [], offenses: [] }, WalkerCx { cop: self_, file, src: file.source.raw })
-    walker.visit(walker_cx, file.parse.node())
-    walker.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cop: view Configured
-    file: view rn.cops.FileContext
-    src: [u8]
-}
-
-pub struct Walker {
-    /// Parsed by Prism's Parser translation (target Ruby 3.3+), not the
-    /// Parser gem: they end an empty `resbody` differently.
+    /// Whether Prism's translation builds Parser's nodes, not the Parser gem:
+    /// they end an empty `resbody` and `elsif` differently.
     prism: bool
+}
+
+const NESTING: [prism.Kind; 9] = [.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode, .WhileNode, .UntilNode, .ForNode, .RescueNode, .RescueModifierNode]
+const BLOCKS: [prism.Kind; 4] = [.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]
+
+/// A node that upstream considers, with the nodes nested in it: `from..to`.
+@derive(Copy)
+struct Scope {
+    from: u32
+    to: u32
     level: i64
-    /// Ranges of the reported nodes (`ignore_node`).
-    ignored: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
+    /// Where the last reported node around it ends (`ignore_node`). What is in
+    /// a heredoc's body can be past that, and is reported again.
+    ignored_to: u64
 }
 
-/// `check_nesting_level` for a node upstream considers; returns the
-/// level to restore after its children.
-pub fn Walker.consider(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, counts: bool) -> i64 {
-    let saved = self_.level
-    if counts { self_.level += 1 }
-    let max = self__cx.cop.max
-    if self_.level > max && !self_.ignored.any({ p5_ =>
-        let (b, e) = p5_
-        b <= begin && e >= end
-    }) && !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Refactor, "Avoid more than ${max} levels of block nesting.", begin, end, Option<Vec<rn.offense.Edit>>.None))
-        if self__cx.file.enabled_lines(COP_NAME, begin, end) { self_.ignored.push((begin, end)) }
-    }
-    saved
-}
-
-pub fn Walker.consider_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Location, counts: bool) -> i64 { self_.consider(self__cx, node.start(), node.end(), counts) }
-
-pub fn Walker.consider_block(mut self_: Walker, self__cx: WalkerCx, loc: prism.Location) -> Option<i64> {
-    (if self__cx.cop.count_blocks { Option.Some(self_.consider_node(self__cx, loc, true)) } else { Option<i64>.None })
-}
-
-/// Where Parser's `resbody` ends for a clause without a body: at its
-/// `then` token (`then`, or a `;` right after the clause head), else at
-/// the head's last part.
-pub fn Walker.resbody_end(self_: Walker, self__cx: WalkerCx, r: prism.RescueNode, tail: Option<u64>) -> u64 {
-    if r.statements() is .Some(st) { return st.location().end() }
-    let head = ((match (match r.reference() { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None }) { .Some(x10_) => Option.Some(x10_), .None => ({
-        (match ({
-            let o9_: Option<prism.Node> = .None
-            for x8_ in r.exceptions().iter() { o9_ = .Some(x8_) }
-            o9_
-        }) { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None })
-    }) }) ?? r.keyword_loc().end())
-    if self_.prism {
-        // `srange_semicolon(find_start_offset, find_end_offset)`: never
-        // `then`.
-        let stop = ((match (match r.subsequent() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) { .Some(x11_) => Option.Some(x11_), .None => tail }) ?? head + 1)
-        if self_.prism_semicolon(self__cx, head, stop) is .Some(end) { return end }
-    } else {
-        if r.then_keyword_loc() is .Some(t) { return t.end() }
-        if self_.parser_semicolon(self__cx, head) is .Some(end) { return end }
-    }
-    head
-}
-
-/// Where Parser's `if` for an `elsif` ends. It has no `end` of its own
-/// (Prism's `elsif` runs to the shared `end`), so `condition_map` ends
-/// it at the `else` part (the nested `elsif`, else the `else` body,
-/// else the `else` keyword), else at the body, else at its `then`
-/// token, else at the condition.
-pub fn Walker.elsif_end(self_: Walker, self__cx: WalkerCx, node: prism.IfNode) -> u64 {
-    if node.subsequent() is .Some(sub) {
-        if sub.as_if_node() is .Some(elsif) { return self_.elsif_end(self__cx, elsif) }
-        if sub.as_else_node() is .Some(e) {
-            return match e.statements() {
-                .Some(st) => st.location().end()
-                .None => e.else_keyword_loc().end()
+/// `check_nesting_level`, on the nodes of interest in preorder instead of the
+/// whole tree: `open` holds the scopes that may still contain a node to come.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let kinds = NESTING.to_vec()
+    if cop.count_blocks { for kind in BLOCKS { kinds.push(kind) } }
+    let offenses: Vec<rn.offense.Offense> = []
+    let open: Vec<Scope> = []
+    for id in nodes.ids_of_any(kinds) {
+        let node = nodes.node(id)
+        if !is_considered(nodes, id, node) { continue }
+        let scope = enclosing(mut open, id)
+        if cop.counts(node) { scope.level += 1 }
+        if scope.level > cop.max {
+            let (begin, end) = cop.range(nodes, id, node)
+            if end > scope.ignored_to {
+                offenses.push(rn.offense.Offense { severity: .Refactor, ..rn.offense.Offense.new(COP_NAME, "Avoid more than ${cop.max} levels of block nesting.", begin, end) })
+                if file.enabled_lines(COP_NAME, begin, end) { scope.ignored_to = end }
             }
         }
+        let (from, to) = extent(node)
+        open.push(Scope { from, to, ..scope })
     }
-    if node.statements() is .Some(st) { return st.location().end() }
-    if node.then_keyword_loc() is .Some(t) { return t.end() }
-    let head = node.predicate().location().end()
-    let semicolon = if self_.prism {
-        // Up to the `end` (there is no body or `else` part here).
-        let stop = (match node.end_keyword_loc() { .Some(l) => l.start(), .None => self__cx.src.len() })
-        self_.prism_semicolon(self__cx, head, stop)
-    } else { self_.parser_semicolon(self__cx, head) }
-    (semicolon ?? head)
+    move offenses
 }
 
-/// Prism's translation's `srange_semicolon(head, stop)`: the end of a
-/// `;` that follows `head` after any whitespace, newlines included.
-pub fn Walker.prism_semicolon(self_: Walker, self__cx: WalkerCx, head: u64, stop: u64) -> Option<u64> {
-    let stop = std.num.min(stop, self__cx.src.len())
-    let i = head
-    while i < stop && match (self__cx.src[i]) {
-        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
-        _ => false
-    } { i += 1 }
-    (if (i < stop && self__cx.src[i] == ';') { Option.Some(i + 1) } else { Option<u64>.None })
-}
-
-/// The Parser gem's `then` rule taking a `;` term (not a newline) right
-/// after `head`: the end of that `;`.
-pub fn Walker.parser_semicolon(self_: Walker, self__cx: WalkerCx, head: u64) -> Option<u64> {
-    let i = head
-    while i < self__cx.src.len() {
-        match self__cx.src[i] {
-            ' ' | '\t' | '\x0b' | '\x0c' => { i += 1 }
-            '\\' if rs.seq.get(self__cx.src, i + 1) == Option.Some('\n') => { i += 2 }
-            '\\' if self__cx.src[i + 1..].starts_with(b"\r\n") => { i += 3 }
-            _ => break
-        }
-    }
-    (if (rs.seq.get(self__cx.src, i) == Option.Some(';')) { Option.Some(i + 1) } else { Option<u64>.None })
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+/// Whether upstream sees the node: not the `if` that Prism makes of a pattern's
+/// guard, nor a call without a block.
+priv fn is_considered(nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.Node) -> bool {
     match node.kind() {
-        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
-        .CaseNode => self_.visit_case_node(self__cx, rs.opt.unwrap(node.as_case_node()))
-        .CaseMatchNode => self_.visit_case_match_node(self__cx, rs.opt.unwrap(node.as_case_match_node()))
-        .WhileNode => self_.visit_while_node(self__cx, rs.opt.unwrap(node.as_while_node()))
-        .UntilNode => self_.visit_until_node(self__cx, rs.opt.unwrap(node.as_until_node()))
-        .ForNode => self_.visit_for_node(self__cx, rs.opt.unwrap(node.as_for_node()))
-        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
-        .RescueModifierNode => self_.visit_rescue_modifier_node(self__cx, rs.opt.unwrap(node.as_rescue_modifier_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        _ => self_.visit_below(self__cx, node)
+        .IfNode | .UnlessNode => !(nodes.parent_node(id) is .Some(parent) && parent.as_in_node() is .Some(branch) && branch.pattern().index() == id)
+        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some()
+        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
+        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_some()
+        _ => true
     }
 }
 
-pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
+/// The scope around the node `id`. A `rescue` modifier's starts only after the
+/// expression it guards.
+priv fn enclosing(mut open: Vec<Scope>, id: u32) -> Scope {
+    while open.len() > 0 && open[open.len() - 1].to <= id { let _ = open.try_pop() }
+    for i in 0..open.len() {
+        let scope = open[open.len() - 1 - i]
+        if scope.from <= id && id < scope.to { return scope }
     }
+    Scope { from: 0, to: 0, level: 0, ignored_to: 0 }
 }
 
-pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    let begin = node.location().start()
-    let saved = match node.if_keyword_loc() {
-        .None => self_.consider_node(self__cx, node.location(), true)
-        .Some(kw) if kw.as_slice() == b"elsif" => {
-            let end = self_.elsif_end(self__cx, node)
-            self_.consider(self__cx, begin, end, false)
+/// The nodes nested in `node`. Prism puts the later `rescue` clauses in the
+/// first; for Parser they are its siblings.
+priv fn extent(node: prism.Node) -> (u32, u32) {
+    if node.as_rescue_node() is .Some(clause) && clause.subsequent() is .Some(next) { return (node.index(), next.as_node().index()) }
+    if node.as_rescue_modifier_node() is .Some(modifier) { return (modifier.rescue_expression().index(), node.end()) }
+    (node.index(), node.end())
+}
+
+/// `count_if_block?` and `count_modifier_forms?`: an `elsif` is as deep as its
+/// `if`.
+priv fn Configured.counts(cop: Configured, node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(branch) {
+        let .Some(keyword) = branch.if_keyword_loc() else { return true }
+        return keyword.as_slice() != b"elsif" && (cop.count_modifier_forms || branch.end_keyword_loc().is_some())
+    }
+    if node.as_unless_node() is .Some(branch) { return cop.count_modifier_forms || branch.end_keyword_loc().is_some() }
+    true
+}
+
+/// The node's range in Parser.
+priv fn Configured.range(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.Node) -> (u64, u64) {
+    let range = node.location()
+    if node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" {
+        return (range.start(), cop.elsif_end(branch, nodes.t.source()))
+    }
+    if node.as_rescue_node() is .Some(clause) { return (range.start(), cop.clause_end(nodes, id, clause)) }
+    if node.as_rescue_modifier_node() is .Some(modifier) { return (modifier.keyword_loc().start(), range.end()) }
+    (range.start(), range.end())
+}
+
+/// Where Parser's `if` for an `elsif` ends. It has no `end` of its own (Prism's
+/// `elsif` runs to the shared `end`), so `condition_map` ends it at the `else`
+/// part (the nested `elsif`, else the `else` body, else the `else` keyword),
+/// else at the body, else at its `then` token, else at the condition.
+priv fn Configured.elsif_end(cop: Configured, node: prism.IfNode, src: [u8]) -> u64 {
+    let branch = node
+    while branch.subsequent() is .Some(other) {
+        if other.as_else_node() is .Some(clause) {
+            return if clause.statements() is .Some(body) { body.location().end() } else { clause.else_keyword_loc().end() }
         }
-        .Some(_) if node.end_keyword_loc().is_none() => {
-            self_.consider_node(self__cx, node.location(), self__cx.cop.count_modifier_forms)
+        let .Some(next) = other.as_if_node() else { break }
+        branch = next
+    }
+    if branch.statements() is .Some(body) { return body.location().end() }
+    if branch.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    let head = branch.predicate().location().end()
+    if !cop.prism { return after_term(src, head) }
+    // Up to the `end`: there is no body or `else` part here.
+    let stop = if branch.end_keyword_loc() is .Some(keyword) { keyword.start() } else { src.len() }
+    after_semicolon(src, head, stop)
+}
+
+/// Where Parser's `resbody` ends. Without a body that is at its `then` token
+/// (`then`, or a `;` right after the clause head), else at the head's last part.
+priv fn Configured.clause_end(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, clause: prism.RescueNode) -> u64 {
+    if clause.statements() is .Some(body) { return body.location().end() }
+    let head = if clause.reference() is .Some(variable) {
+        variable.location().end()
+    } else if clause.exceptions().last() is .Some(exception) {
+        exception.location().end()
+    } else {
+        clause.keyword_loc().end()
+    }
+    let src = nodes.t.source()
+    // `srange_semicolon(find_start_offset, find_end_offset)`: never `then`.
+    if cop.prism { return after_semicolon(src, head, clause_stop(nodes, id, clause) ?? head + 1) }
+    if clause.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    after_term(src, head)
+}
+
+/// Where what follows an empty clause starts.
+priv fn clause_stop(nodes: rn.cops.nodes.NodeIndex, id: u32, clause: prism.RescueNode) -> Option<u64> {
+    if clause.subsequent() is .Some(next) { return .Some(next.location().start()) }
+    let outer = nodes.parent(id)?
+    while nodes.kind(outer) == .RescueNode { outer = nodes.parent(outer)? }
+    let group = nodes.node(outer).as_begin_node()?
+    if group.else_clause() is .Some(other) { return .Some(other.location().start()) }
+    if group.ensure_clause() is .Some(last) { return .Some(last.location().start()) }
+    .Some(group.end_keyword_loc()?.start())
+}
+
+/// Prism's translation's `srange_semicolon(head, stop)`: the end of a `;` that
+/// follows `head` after any whitespace, newlines included, or `head`.
+priv fn after_semicolon(src: [u8], head: u64, stop: u64) -> u64 {
+    let stop = std.num.min(stop, src.len())
+    let i = head
+    while i < stop && rn.cops.util.is_space(src[i]) { i += 1 }
+    if i < stop && src[i] == ';' { i + 1 } else { head }
+}
+
+/// The Parser gem's `then` rule taking a `;` term (not a newline) right after
+/// `head`: the end of that `;`, or `head`.
+priv fn after_term(src: [u8], head: u64) -> u64 {
+    let i = head
+    while i < src.len() {
+        if src[i] != '\n' && src[i] != '\r' && rn.cops.util.is_space(src[i]) {
+            i += 1
+        } else if src[i..].starts_with(b"\\\n") {
+            i += 2
+        } else if src[i..].starts_with(b"\\\r\n") {
+            i += 3
+        } else {
+            break
         }
-        .Some(_) => self_.consider_node(self__cx, node.location(), true)
     }
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
+    if i < src.len() && src[i] == ';' { i + 1 } else { head }
 }
-
-pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    let counts = node.end_keyword_loc().is_some() || self__cx.cop.count_modifier_forms
-    let saved = self_.consider_node(self__cx, node.location(), counts)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_in_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InNode) {
-    // `in pattern if guard`: an `if_guard`/`unless_guard`, not an `if`.
-    let pattern = node.pattern()
-    if pattern.as_if_node() is .Some(guard) {
-        if guard.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
-        self_.visit(self__cx, guard.predicate())
-    } else if pattern.as_unless_node() is .Some(guard) {
-        if guard.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
-        self_.visit(self__cx, guard.predicate())
-    } else { self_.visit(self__cx, pattern) }
-    if node.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
-}
-
-pub fn Walker.visit_case_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) {
-    let saved = self_.consider_node(self__cx, node.location(), true)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_case_match_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseMatchNode) {
-    let saved = self_.consider_node(self__cx, node.location(), true)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_while_node(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) {
-    let saved = self_.consider_node(self__cx, node.location(), true)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_until_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) {
-    let saved = self_.consider_node(self__cx, node.location(), true)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_for_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ForNode) {
-    let saved = self_.consider_node(self__cx, node.location(), true)
-    self_.visit_below(self__cx, node.as_node())
-    self_.level = saved
-}
-
-pub fn Walker.visit_begin_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
-    if node.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
-    // Prism's translation looks for the `;` up to what follows the
-    // clauses.
-    let tail = (match (match (match node.else_clause() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None }) { .Some(x13_) => Option.Some(x13_), .None => (match node.ensure_clause() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None }) }) { .Some(x12_) => Option.Some(x12_), .None => (match node.end_keyword_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) })
-    let clause = node.rescue_clause()
-    while clause is .Some(r) {
-        let begin = r.keyword_loc().start()
-        let end = self_.resbody_end(self__cx, r, tail)
-        let saved = self_.consider(self__cx, begin, end, true)
-        for e in r.exceptions().iter() { self_.visit(self__cx, e) }
-        if r.reference() is .Some(var) { self_.visit(self__cx, var) }
-        if r.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
-        self_.level = saved
-        clause = r.subsequent()
-    }
-    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    if node.ensure_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-}
-
-pub fn Walker.visit_rescue_modifier_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueModifierNode) {
-    self_.visit(self__cx, node.expression())
-    let rescued = node.rescue_expression()
-    let begin = node.keyword_loc().start()
-    let saved = self_.consider(self__cx, begin, rescued.location().end(), true)
-    self_.visit(self__cx, rescued)
-    self_.level = saved
-}
-
-pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
-    let saved = if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { self_.consider_block(self__cx, node.location()) } else { Option<i64>.None }
-    self_.visit_below(self__cx, node.as_node())
-    if saved is .Some(saved) { self_.level = saved }
-}
-
-pub fn Walker.visit_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SuperNode) {
-    let saved = if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { self_.consider_block(self__cx, node.location()) } else { Option<i64>.None }
-    self_.visit_below(self__cx, node.as_node())
-    if saved is .Some(saved) { self_.level = saved }
-}
-
-pub fn Walker.visit_forwarding_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ForwardingSuperNode) {
-    let saved = if node.block().is_some() { self_.consider_block(self__cx, node.location()) } else { Option<i64>.None }
-    self_.visit_below(self__cx, node.as_node())
-    if saved is .Some(saved) { self_.level = saved }
-}
-
-pub fn Walker.visit_lambda_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) {
-    let saved = self_.consider_block(self__cx, node.location())
-    self_.visit_below(self__cx, node.as_node())
-    if saved is .Some(saved) { self_.level = saved }
-}
-
-pub fn configure_flag(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => false }) }

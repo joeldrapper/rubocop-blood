@@ -4,192 +4,96 @@ pub const COP_NAME: str = "Naming/HeredocDelimiterCase"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingHeredocDelimiterCase), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; EnforcedStyle lowercase on the default repos (10341 offenses); edge cases (nested, CRLF, xstr, Unicode case mapping, body-line match, binary/Latin-1/Shift_JIS/UTF-8 sources, both styles, report and -A); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop spec suite" }
 
-@derive(Copy)
-pub struct HeredocDelimiterCase {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.configurable_formatting.enforced_style(options)?
+    let uppercase = match style {
+        "uppercase" => true
+        "lowercase" => false
+        _ => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(.NamingHeredocDelimiterCase(Box.new(Configured { uppercase })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     uppercase: bool
 }
 
-pub fn HeredocDelimiterCase.name(self_: HeredocDelimiterCase) -> str from {} { COP_NAME }
-
-pub fn HeredocDelimiterCase.configure(self_: HeredocDelimiterCase, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style` raises for a style missing from
-    // `SupportedStyles`: leave that (and any other style) to the bridge.
-    let style = (match cop_config.get("EnforcedStyle") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None })
-    let supported = cop_config.strings("SupportedStyles")
-    let known = (match style { .Some(s) => (s == "uppercase" || s == "lowercase") && supported.any({ x => x == s }), .None => false })
-    if !known { return .Err("unsupported EnforcedStyle ${rs.debug_opt(style)}") }
-    let uppercase = (match style { .Some(s) => s == "uppercase", .None => false })
-    .Ok(rn.cops.ConfiguredCop.NamingHeredocDelimiterCaseCfg(Box.new(Cfg { uppercase })))
-}
-
-// 0 diffs on difftest -a/-A (rails, mastodon, discourse), -A on the
-// rubocop spec suite, and the binary/Latin-1/Shift_JIS/UTF-8 edge files.
-pub fn HeredocDelimiterCase.native_autocorrect(self_: HeredocDelimiterCase) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, src: file.source })
-    w.walk(w_cx, file.nodes())
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    src: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Ruby's `String#strip`: `\0` and whitespace off both ends (all ASCII,
-/// so the same on UTF-8 text and on a binary buffer's bytes).
-pub fn ruby_strip(s: [u8]) -> [u8] {
-    let start = (({
-        let o3_: Option<u64> = .None
-        let i4_: u64 = 0
-        for x2_ in s {
-            let b = x2_
-            if (!ruby_strip_ws(b)) {
-                o3_ = .Some(i4_)
-                break
-            }
-            i4_ += 1
-        }
-        o3_
-    }) ?? s.len())
-    let end = (match rs.seq.rposition(s, { b => !ruby_strip_ws(b) }) { .Some(e) => e + 1, .None => start })
-    s[start..end]
-}
-
-/// `Range#source` as bytes: the raw bytes of a binary (ASCII-8BIT)
-/// buffer, which Parser keeps as is, else the UTF-8 text Parser's buffer
-/// holds (transcoded, CRLF as LF).
-pub fn Walker.source(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> Vec<u8> {
-    if self__cx.src.encoding().is_binary() { self__cx.src.raw[begin..end].to_vec() } else { std.bytes.of_str(self__cx.src.text(begin, end).clone()) }
-}
-
-/// `correct_delimiters`: `upcase` or `downcase`. On an ASCII-8BIT
-/// string Ruby maps only ASCII letters and keeps every other byte; on
-/// UTF-8 it applies the full Unicode mapping char by char.
-pub fn Walker.correct(self_: Walker, self__cx: WalkerCx, s: [u8]) -> Vec<u8> {
-    if self__cx.src.encoding().is_binary() {
-        return ({
-            let o8_: Vec<u8> = []
-            for b in s {
-                let x7_ = ({
-                    if self__cx.cfg.uppercase { rs.byte.to_ascii_uppercase(b) } else { rs.byte.to_ascii_lowercase(b) }
-                })
-                o8_.push(x7_)
-            }
-            o8_
-        })
-    }
-    let text = std.text.from_utf8_lossy(s)
-    // Full case mappings, char by char.
-    let out = if self__cx.cfg.uppercase { rn.cops.util.magic_comment.upcase(text) } else { rn.cops.util.magic_comment.downcase(text) }
-    std.bytes.of_str(out)
-}
-
-/// `on_heredoc` for a heredoc with opener `opening`, terminator line
-/// `closing` and first body byte `body_first`.
-pub fn Walker.on_heredoc(mut self_: Walker, self__cx: WalkerCx, opening: prism.Location, closing: Option<prism.Location>, body_first: u64) {
-    let .Some(closing) = closing else { return }
-    let raw = self__cx.src.raw
-    let end_begin = closing.start()
-    let end_end = closing.end()
-    if end_end > end_begin && raw[end_end - 1] == '\n' {
-        end_end -= 1
-        if end_end > end_begin && raw[end_end - 1] == '\r' { end_end -= 1 }
-    }
-    let end_source = self_.source(self__cx, end_begin, end_end)
-    let delimiter = ruby_strip(end_source)
-    let corrected = self_.correct(self__cx, delimiter)
-    if delimiter == corrected { return }
-    let body_begin = rn.cops.util.line_start_of(self__cx.src, std.num.min(body_first, end_begin))
-    let body = self_.source(self__cx, body_begin, end_begin)
-    if ({
-        let o10_ = false
-        for x9_ in rs.bytes.split_inclusive(body, { b => b == '\n' }) {
-            let line = x9_
-            if (ruby_strip(line) == corrected) {
-                o10_ = true
-                break
-            }
-        }
-        o10_
-    }) { return }
-    let (open_begin, open_end) = (opening.start(), opening.end())
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin: open_begin, end: open_end, replacement: self_.correct(self__cx, self_.source(self__cx, open_begin, open_end)), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: end_begin, end: end_end, replacement: self_.correct(self__cx, end_source), replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    let message = "Use ${if self__cx.cfg.uppercase { "uppercase" } else { "lowercase" }} heredoc delimiters."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, end_begin, end_end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
-}
-
-pub fn heredoc_opening(opening: Option<prism.Location>) -> Option<prism.Location> {
-    (match opening { .Some(x11_) if (match x11_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x11_), _ => Option<prism.Location>.None })
-}
-
-/// Where the first of `parts` starts (the closing's start when there are
-/// none, i.e. an empty body).
-pub fn first_part_start(parts: prism.NodeList, closing: Option<prism.Location>) -> u64 {
-    ((match (match parts.first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None }) { .Some(x12_) => Option.Some(x12_), .None => (match closing { .Some(c) => Option.Some(c.start()), .None => Option<u64>.None }) }) ?? 0)
-}
-
-/// Runs the old visitor's checks over the shared walk, in its order.
-pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) {
-    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedStringNode, prism.Kind.InterpolatedXStringNode]) {
-        let node = nodes.node(id)
-        match nodes.kind(id) {
-            prism.Kind.StringNode => self_.at_string(self__cx, rs.opt.unwrap(node.as_string_node()))
-            prism.Kind.XStringNode => self_.at_x_string(self__cx, rs.opt.unwrap(node.as_x_string_node()))
-            prism.Kind.InterpolatedStringNode => {
-                self_.at_interpolated_string(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
-            }
-            prism.Kind.InterpolatedXStringNode => {
-                self_.at_interpolated_x_string(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
-            }
-            _ => rs.panic<()>("unreachable")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) && cop.check(heredoc, file.source) is .Some(offense) {
+            offenses.push(move offense)
         }
     }
+    move offenses
 }
 
-pub fn Walker.at_string(mut self_: Walker, self__cx: WalkerCx, node: prism.StringNode) {
-    if heredoc_opening(node.opening_loc()) is .Some(opening) {
-        self_.on_heredoc(self__cx, opening, node.closing_loc(), node.content_loc().start())
+/// `on_heredoc`.
+priv fn Configured.check(cop: Configured, heredoc: rn.cops.util.heredoc.Heredoc, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let begin = heredoc.closing.start()
+    let line = heredoc.closing.as_slice()
+    if line.ends_with(b"\r\n") {
+        line = line[..line.len() - 2]
+    } else if line.ends_with(b"\n") {
+        line = line[..line.len() - 1]
     }
+    if cop.is_correct_ascii(line) { return .None }
+
+    let end = begin + line.len()
+    let text = buffer_bytes(source, begin, end)
+    let delimiter = rn.cops.util.strip(text)
+    let corrected = cop.correct_case(delimiter, source)
+    if delimiter == corrected { return .None }
+    // The corrected delimiter would end the heredoc at a line of its body.
+    let body = buffer_bytes(source, rn.cops.util.line_start_of(source, std.num.min(heredoc.body, begin)), begin)
+    if holds_line(body, corrected) { return .None }
+
+    let (opening_begin, opening_end) = (heredoc.opening.start(), heredoc.opening.end())
+    let opening = cop.correct_case(buffer_bytes(source, opening_begin, opening_end), source)
+    let style = if cop.uppercase { "uppercase" } else { "lowercase" }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use ${style} heredoc delimiters.", begin, end).corrected_by([
+        rn.offense.Edit.replace(opening_begin, opening_end, move opening),
+        rn.offense.Edit.replace(begin, end, cop.correct_case(text, source)),
+    ]))
 }
 
-pub fn Walker.at_x_string(mut self_: Walker, self__cx: WalkerCx, node: prism.XStringNode) {
-    if heredoc_opening(Option.Some(node.opening_loc())) is .Some(opening) {
-        self_.on_heredoc(self__cx, opening, Option.Some(node.closing_loc()), node.content_loc().start())
-    }
+/// Whether `text` is ASCII with every letter in the enforced case.
+priv fn Configured.is_correct_ascii(cop: Configured, text: [u8]) -> bool {
+    std.slice.all(text, { b =>
+        b < 0x80 && !(if cop.uppercase { std.text.is_ascii_lower(b) } else { std.text.is_ascii_upper(b) })
+    })
 }
 
-pub fn Walker.at_interpolated_string(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedStringNode) {
-    if heredoc_opening(node.opening_loc()) is .Some(opening) {
-        let closing = node.closing_loc()
-        let first = first_part_start(node.parts(), closing)
-        self_.on_heredoc(self__cx, opening, closing, first)
+/// `correct_delimiters`: `upcase` or `downcase`. On an ASCII-8BIT string
+/// Ruby maps only ASCII letters and keeps every other byte; on UTF-8 it
+/// applies the full Unicode mapping.
+priv fn Configured.correct_case(cop: Configured, text: [u8], source: rn.source.SourceFile) -> Vec<u8> {
+    if source.encoding().is_binary() {
+        return [if cop.uppercase { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) } for b in text]
     }
+    let decoded = std.text.from_utf8_lossy(text)
+    std.bytes.of_str(if cop.uppercase { rn.cops.util.magic_comment.upcase(decoded) } else { rn.cops.util.magic_comment.downcase(decoded) })
 }
 
-pub fn Walker.at_interpolated_x_string(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedXStringNode) {
-    if heredoc_opening(Option.Some(node.opening_loc())) is .Some(opening) {
-        let closing = Option.Some(node.closing_loc())
-        let first = first_part_start(node.parts(), closing)
-        self_.on_heredoc(self__cx, opening, closing, first)
-    }
+/// `Range#source`: the raw bytes of an ASCII-8BIT buffer, else the UTF-8 text
+/// Parser's buffer holds (transcoded, CRLF as LF).
+priv fn buffer_bytes(source: rn.source.SourceFile, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - begin)
+    source.buffer_bytes(begin, end, mut out)
+    move out
 }
 
-pub fn ruby_strip_ws(b: u8) -> bool {
-    match b {
-        '\0' | ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
+/// Whether some line of `text` is `line` once stripped.
+priv fn holds_line(text: [u8], line: [u8]) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        if rn.cops.util.strip(text[from..end]) == line { return true }
+        from = end + 1
     }
+    false
 }

@@ -1,634 +1,267 @@
-/// `PrecedingFollowingAlignment` (rubocop 1.92.3), shared by the `Layout`
-/// cops that allow extra spacing for alignment (`Layout/ExtraSpacing` and
-/// `Layout/SpaceAroundOperators`).
+/// `PrecedingFollowingAlignment`, for the cops that allow extra spacing which
+/// lines something up with a line above or below.
 ///
-/// Build one [Alignment] per file with [Alignment.new]. Construction is
-/// cheap; what upstream memoizes is answered from the sorted tokens on
-/// demand, and alignment groups are cached for the file.
-///
-/// API (upstream's method names; lines are 1-based unless noted, ranges are
-/// [Rng] byte ranges into `SourceFile.raw`, tokens are indices into
-/// `Tokens.as_slice()`):
-///
-/// - [Alignment.aligned_with_something], [Alignment.aligned_with_operator]:
-///   `aligned_with_something?(range)` / `aligned_with_operator?(range)`.
-/// - [Alignment.aligned_with_preceding_equals_operator],
-///   [Alignment.aligned_with_subsequent_equals_operator]: take a token
-///   index, return [EqualsAlignment] (`:yes`/`:no`/`:none`);
-///   [Alignment.aligned_with_preceding_equals_range] and
-///   [Alignment.aligned_with_subsequent_equals_range] take a range, for
-///   upstream's `Token.new(range, nil, range.source)`.
-/// - [Alignment.assignment_tokens] (in token order) and
-///   [Alignment.is_assignment_token]; [Alignment.relevant_assignment_lines],
-///   [Alignment.alignment_lines] (with upstream's per-line cache: a line
-///   gets the group of the first line in it that was asked about),
-///   [Alignment.definition_boundary_lines], [Alignment.aligned_comment_lines].
-/// - Helpers the cops share: [Alignment.pos] (a token's line, column,
-///   last column and character offsets), [Alignment.lines_len]
-///   (`processed_source.lines.size`, which stops at `__END__`),
-///   [Alignment.line_indentation], [Alignment.line_blank],
-///   [Alignment.line_char_len].
-///
-/// Columns and lengths are counted in characters, as upstream does.
+/// Lines are 0-based. Columns are in characters, so two places are compared by
+/// column and the bytes found there.
 namespace rn.cops.mixins.preceding_following_alignment
 
-/// `ASSIGNMENT_OR_COMPARISON_TOKENS`.
-pub fn assignment_or_comparison(k: rn.tokens.Kind) -> bool {
-    match k {
-        .tEQL | .tEQ | .tEQQ | .tNEQ | .tLEQ | .tGEQ | .tOP_ASGN | .tLSHFT => true
-        _ => false
-    }
-}
-
-/// A source range (`Parser::Source::Range`) as byte offsets into the raw source.
-@derive(Copy, Eq)
-pub struct Rng {
-    pub begin: u64
-    pub end: u64
-}
-
-/// The result of `aligned_with_equals_sign`.
-@derive(Copy, Eq)
-pub enum EqualsAlignment {
-    Yes
-    No
-    None
-}
-
-/// A token's (or range's) position as upstream sees it.
+/// The questions about any range. Making one costs nothing but the number of
+/// lines.
 @derive(Copy)
-pub struct TokPos {
-    /// `line` (1-based), `column` and `last_column` (characters).
-    pub line: u64
-    pub col: u64
-    pub last_col: u64
-    /// `begin_pos` / `end_pos` (characters from the start of the buffer).
-    pub begin_c: u64
-    pub end_c: u64
-}
-
-/// One buffer line (`processed_source.lines[i]`): UTF-8 text, or raw bytes
-/// for a binary file (then one byte is one character).
-pub struct Line {
-    pub text: [u8]
-    /// Bytes are characters (ASCII text or a binary file).
-    pub bytewise: bool
-}
-
-priv fn is_space(b: u8) -> bool {
-    b == ' ' || (b >= '\t' && b <= '\r')
-}
-
-priv fn count_chars(s: [u8]) -> u64 {
-    let n: u64 = 0
-    for b in s { if (b & 0xC0u8) != 0x80u8 { n += 1 } }
-    n
-}
-
-pub fn Line.bytes(self_: Line) -> [u8] from { self_ } { self_.text }
-
-pub fn Line.char_len(self_: Line) -> u64 {
-    if self_.bytewise { self_.text.len() } else { count_chars(self_.text) }
-}
-
-/// Byte offset of character `c` (`c` may be the length).
-priv fn Line.byte_of_char(self_: Line, c: u64) -> Option<u64> {
-    if self_.bytewise {
-        return if c <= self_.text.len() { .Some(c) } else { .None }
-    }
-    let n: u64 = 0
-    for i in 0..self_.text.len() {
-        if (self_.text[i] & 0xC0u8) != 0x80u8 {
-            if n == c { return .Some(i) }
-            n += 1
-        }
-    }
-    if n == c { .Some(self_.text.len()) } else { .None }
-}
-
-/// Ruby's `line[start, len]`: `None` when `start` is out of range.
-pub fn Line.slice(self_: Line, start: i64, len: u64) -> Option<[u8]> from { self_ } {
-    let total = self_.char_len().to_i64()
-    let start = if start < 0 { start + total } else { start }
-    if start < 0 || start > total { return .None }
-    let .Some(b) = self_.byte_of_char(start.to_u64()) else { return .None }
-    let end_c = std.num.min(start.to_u64() + len, total.to_u64())
-    let .Some(e) = self_.byte_of_char(end_c) else { return .None }
-    .Some(self_.text[b..e])
-}
-
-/// `line =~ /\S/` (a character index; the prefix is ASCII whitespace).
-pub fn Line.first_non_space(self_: Line) -> Option<u64> {
-    for i in 0..self_.text.len() {
-        if !is_space(self_.text[i]) { return .Some(i) }
-    }
-    .None
-}
-
-/// `line.match(/^(\s*)/)[1].length`.
-pub fn Line.indentation(self_: Line) -> u64 {
-    let n: u64 = 0
-    while n < self_.text.len() && is_space(self_.text[n]) { n += 1 }
-    n
-}
-
-/// RuboCop's `String#blank?`: `empty? || lstrip.empty?` (`lstrip` also
-/// removes NUL).
-pub fn Line.blank(self_: Line) -> bool {
-    for b in self_.text { if !is_space(b) && b != 0u8 { return false } }
-    true
-}
-
-/// A line range iterated as `a.downto(b)` or `a.upto(b)`.
-@derive(Copy)
-pub struct LineRange {
-    pub first: i64
-    pub last: i64
-    pub down: bool
-}
-
-pub fn LineRange.downto(first: u64, last: u64) -> LineRange { LineRange { first: first.to_i64(), last: last.to_i64(), down: true } }
-
-pub fn LineRange.upto(first: u64, last: u64) -> LineRange { LineRange { first: first.to_i64(), last: last.to_i64(), down: false } }
-
-/// The number of lines in the range.
-pub fn LineRange.len(self_: LineRange) -> u64 {
-    let n = if self_.down { self_.first - self_.last + 1 } else { self_.last - self_.first + 1 }
-    if n > 0 { n.to_u64() } else { 0 }
-}
-
-/// The `k`-th line of the range.
-pub fn LineRange.at(self_: LineRange, k: u64) -> u64 {
-    if self_.down { (self_.first - k.to_i64()).to_u64() } else { (self_.first + k.to_i64()).to_u64() }
-}
-
-pub fn LineRange.iter(self_: LineRange) -> Vec<u64> {
-    let n = self_.len()
-    let out: Vec<u64> = Vec.with_capacity(n)
-    for k in 0..n { out.push(self_.at(k)) }
-    move out
-}
-
-/// `PrecedingFollowingAlignment` for one file.
 pub struct Alignment {
-    pub src: view rn.source.SourceFile
-    pub toks: view rn.tokens.Tokens
-    tree: view prism.Tree
-    data_start: Option<u64>
-    binary: bool
-    /// The buffer's lines where they are not slices of `raw` (a transcoded
-    /// file with non-ASCII bytes), else empty.
-    decoded: Vec<Vec<u8>>
-    /// `remove_equals_in_def`'s positions: the `=` of every optional
-    /// argument and of every endless `def` (not `def self.x =`, a `defs`).
-    equals_in_def: Set<u64>
-    /// First and last lines of every `def`/`defs`.
-    boundaries: Set<u64>
-    /// `@alignment_lines_by_line`: line -> index into `groups`.
-    alignment_cache: Map<u64, u64>
-    groups: Vec<Vec<u64>>
+    source: view rn.source.SourceFile
+    tokens: view rn.tokens.Tokens
+    /// `processed_source.lines.size`.
+    pub line_count: u64
 }
 
 pub fn Alignment.new(file: rn.cops.FileContext) -> Alignment {
-    let src = file.source
-    let tree = file.parse
-    let equals_in_def: Set<u64> = Set.new()
-    let boundaries: Set<u64> = Set.new()
-    let x = rn.cops.nodes.NodeIndex.of_tree(tree)
-    for id in x.ids_of(prism.Kind.OptionalParameterNode) {
-        if x.node(id).as_optional_parameter_node() is .Some(p) {
-            let _ = equals_in_def.insert(p.operator_loc().start())
+    Alignment { source: file.source, tokens: file.tokens(), line_count: rn.cops.util.processed_lines_len(file) }
+}
+
+/// A range compared with other lines.
+@derive(Copy)
+priv struct Place {
+    begin: u64
+    end: u64
+    line: u64
+    column: u64
+    last_column: u64
+}
+
+priv fn Alignment.place(alignment: Alignment, begin: u64, end: u64) -> Place {
+    let index = alignment.source.line_index()
+    let (line, column) = index.line_col(begin)
+    let (_, last_column) = index.line_col(end)
+    Place { begin, end, line: line - 1, column, last_column }
+}
+
+/// `aligned_with_something?`.
+pub fn Alignment.aligned_with_something(alignment: Alignment, begin: u64, end: u64) -> bool {
+    let place = alignment.place(begin, end)
+    alignment.aligned_with_adjacent_line(place, { line => alignment.starts_word(place, line) || alignment.has_identical(place, line) || alignment.has_aligned_operator(place, line) })
+}
+
+/// `aligned_with_operator?`.
+pub fn Alignment.aligned_with_operator(alignment: Alignment, begin: u64, end: u64) -> bool {
+    let place = alignment.place(begin, end)
+    alignment.aligned_with_adjacent_line(place, { line => alignment.has_identical(place, line) || alignment.has_aligned_operator(place, line) })
+}
+
+/// `aligned_with_adjacent_line?`: tries the nearest lines above and below,
+/// then the nearest ones as indented as the range's own.
+priv fn Alignment.aligned_with_adjacent_line(alignment: Alignment, place: Place, is_aligned: u64 -> bool) -> bool {
+    if alignment.nearest_line(place.line, true, .None) is .Some(line) && is_aligned(line) { return true }
+    if alignment.nearest_line(place.line, false, .None) is .Some(line) && is_aligned(line) { return true }
+    let .Some(text) = alignment.first_character(place.line) else { return false }
+    let indentation: Option<u64> = .Some(text - alignment.source.line_index().line_start(place.line))
+    if alignment.nearest_line(place.line, true, indentation) is .Some(line) && is_aligned(line) { return true }
+    alignment.nearest_line(place.line, false, indentation) is .Some(line) && is_aligned(line)
+}
+
+/// The line `aligned_with_line?` yields: the next one that is neither blank
+/// nor a comment, and with `indentation` the next one that has it before the
+/// enclosing block ends.
+priv fn Alignment.nearest_line(alignment: Alignment, from: u64, upwards: bool, indentation: Option<u64>) -> Option<u64> {
+    let line = from
+    loop {
+        if upwards {
+            if line == 0 { return .None }
+            line -= 1
+        } else {
+            line += 1
+            if line >= alignment.line_count { return .None }
         }
-    }
-    let defs = x.ids_of(prism.Kind.DefNode)
-    if defs.len() > 0 {
-        let idx = src.line_index()
-        for id in defs {
-            if x.node(id).as_def_node() is .Some(d) {
-                if d.receiver().is_none() && d.end_keyword_loc().is_none() && d.equal_loc() is .Some(eq) {
-                    let _ = equals_in_def.insert(eq.start())
-                }
-                let loc = d.location()
-                let _ = boundaries.insert(idx.line_of(loc.start()) + 1)
-                let _ = boundaries.insert(idx.line_of(loc.end()) + 1)
-            }
-        }
-    }
-    let decoded: Vec<Vec<u8>> = []
-    if src.encoding().transcodes() && !rs.bytes.is_ascii(src.raw) {
-        for l in 0..src.line_count() { decoded.push(src.line_bytes(l)) }
-    }
-    let data_start: Option<u64> = if tree.data_loc() is .Some(l) { .Some(l.start()) } else { .None }
-    Alignment {
-        src,
-        toks: file.tokens(),
-        tree,
-        data_start,
-        binary: src.encoding().is_binary(),
-        decoded: move decoded,
-        equals_in_def: move equals_in_def,
-        boundaries: move boundaries,
-        alignment_cache: Map.new(),
-        groups: [],
+        let .Some(text) = alignment.first_character(line) else { continue }
+        if alignment.is_comment(text) { continue }
+        let .Some(wanted) = indentation else { return .Some(line) }
+        let found = text - alignment.source.line_index().line_start(line)
+        if found == wanted { return .Some(line) }
+        if found < wanted { return .None }
     }
 }
 
-/// The Prism root node.
-pub fn Alignment.root(self_: Alignment) -> prism.Node { self_.tree.node() }
-
-/// Position of token `i`.
-pub fn Alignment.pos(self_: Alignment, i: u64) -> TokPos {
-    let t = self_.toks.as_slice()[i]
-    self_.range_pos(Rng { begin: t.begin, end: t.end })
-}
-
-/// Position of every token.
-pub fn Alignment.positions(self_: Alignment) -> Vec<TokPos> {
-    let toks = self_.toks.as_slice()
-    let out: Vec<TokPos> = Vec.with_capacity(toks.len())
-    for t in toks { out.push(self_.range_pos(Rng { begin: t.begin, end: t.end })) }
-    move out
-}
-
-/// Position of a range.
-pub fn Alignment.range_pos(self_: Alignment, r: Rng) -> TokPos {
-    let idx = self_.src.line_index()
-    let (line, col) = idx.line_col(r.begin)
-    let (_, last_col) = idx.line_col(r.end)
-    TokPos { line, col, last_col, begin_c: idx.char_offset(r.begin), end_c: idx.char_offset(r.end) }
-}
-
-/// `range.source`, as UTF-8 (raw bytes for a binary file), CRLF as LF.
-pub fn Alignment.source(self_: Alignment, r: Rng) -> Vec<u8> {
-    if self_.binary {
-        let s = self_.src.raw[r.begin..r.end]
-        let v: Vec<u8> = Vec.with_capacity(s.len())
-        for i in 0..s.len() {
-            if !(s[i] == '\r' && i + 1 < s.len() && s[i + 1] == '\n') { v.push(s[i]) }
-        }
-        return move v
-    }
-    let text = self_.src.text(r.begin, r.end)
-    std.bytes.of_str(text)
-}
-
-priv fn Alignment.char_count(self_: Alignment, s: [u8]) -> u64 {
-    if self_.binary { s.len() } else { count_chars(s) }
-}
-
-/// The byte range of the 0-based line `l` of `raw`, without its line break.
-priv fn Alignment.raw_line(self_: Alignment, l: u64) -> (u64, u64) {
-    let idx = self_.src.line_index()
-    let start = idx.line_start(l)
-    let end = if l + 1 < idx.line_count() {
-        let e = idx.line_start(l + 1) - 1
-        if e > start && self_.src.raw[e - 1] == '\r' { e - 1 } else { e }
-    } else {
-        self_.src.raw.len()
-    }
-    (start, if end > start && self_.src.raw[end - 1] == '\r' { end - 1 } else { end })
-}
-
-/// The buffer's line `l` (0-based, below `src.line_count()`).
-pub fn Alignment.buffer_line(self_: Alignment, l: u64) -> Line from { self_ } {
-    if self_.decoded.len() > 0 {
-        let text = self_.decoded[l].view_of()
-        return Line { text, bytewise: self_.binary || rs.bytes.is_ascii(text) }
-    }
-    let (b, e) = self_.raw_line(l)
-    let text = self_.src.raw.view_of()[b..e]
-    Line { text, bytewise: self_.binary || rs.bytes.is_ascii(text) }
-}
-
-/// The buffer's lines (`buffer.source_lines`, 0-based).
-pub fn Alignment.buffer_lines(self_: Alignment) -> Vec<Line> from { self_ } {
-    let out: Vec<Line> = []
-    for l in 0..self_.src.line_count() { out.push(self_.buffer_line(l)) }
-    move out
-}
-
-/// `processed_source.lines.size` (the lines before a `__END__`).
-pub fn Alignment.lines_len(self_: Alignment) -> u64 {
-    match self_.data_start {
-        .Some(p) => self_.src.line_index().line_of(p)
-        .None => self_.src.line_count()
-    }
-}
-
-/// `processed_source.lines[line - 1]` (1-based).
-pub fn Alignment.line(self_: Alignment, line: u64) -> Option<Line> from { self_ } {
-    if line == 0 || line > self_.lines_len() || line > self_.src.line_count() { return .None }
-    .Some(self_.buffer_line(line - 1))
-}
-
-/// `processed_source.line_indentation(line)`.
-pub fn Alignment.line_indentation(self_: Alignment, line: u64) -> u64 {
-    if self_.line(line) is .Some(l) { l.indentation() } else { 0 }
-}
-
-/// `processed_source.lines[line - 1].blank?`.
-pub fn Alignment.line_blank(self_: Alignment, line: u64) -> bool {
-    if self_.line(line) is .Some(l) { l.blank() } else { true }
-}
-
-/// `processed_source.lines[line - 1].length`.
-pub fn Alignment.line_char_len(self_: Alignment, line: u64) -> u64 {
-    if self_.line(line) is .Some(l) { l.char_len() } else { 0 }
-}
-
-/// Indices of the comment tokens, by position (`processed_source.comments`).
-pub fn Alignment.comment_tokens(self_: Alignment) -> Vec<u64> {
-    let toks = self_.toks.as_slice()
-    let v: Vec<u64> = []
-    let ordered = true
-    let last: u64 = 0
-    for i in 0..toks.len() {
-        if !toks[i].comment() { continue }
-        if toks[i].begin < last { ordered = false }
-        last = toks[i].begin
-        v.push(i)
-    }
-    if !ordered { v.sort_by_key({ i => toks[i].begin }) }
-    move v
-}
-
-/// Whether `line` is in [Alignment.aligned_comment_lines].
-pub fn Alignment.is_aligned_comment_line(self_: Alignment, line: u64) -> bool {
-    if line == 0 || line > self_.src.line_count() { return false }
-    let (b, e) = self_.raw_line(line - 1)
-    let off = b
-    while off < e && is_space(self_.src.raw[off]) { off += 1 }
-    if off >= e { return false }
-    // A comment token starts with `#` or `=begin`.
-    let first = self_.src.raw[off]
-    if first != '#' && first != '=' { return false }
-    let .Some(j) = self_.toks.first_index_of(off) else { return false }
-    let n = self_.toks.len()
-    while j < n {
-        let t = self_.toks.sorted_at(j)
-        if t.begin != off { break }
-        if t.comment() { return true }
-        j += 1
-    }
-    false
-}
-
-/// `aligned_comment_lines`: lines of comments that begin their line.
-pub fn Alignment.aligned_comment_lines(self_: Alignment) -> Set<u64> {
-    let out: Set<u64> = Set.new()
-    let toks = self_.toks.as_slice()
-    for i in self_.comment_tokens() {
-        let line = self_.src.line_index().line_of(toks[i].begin) + 1
-        if self_.is_aligned_comment_line(line) { let _ = out.insert(line) }
-    }
-    move out
-}
-
-pub fn Alignment.aligned_with_something(self_: Alignment, range: Rng) -> bool {
-    self_.aligned_with_adjacent_line(range, false)
-}
-
-pub fn Alignment.aligned_with_operator(self_: Alignment, range: Rng) -> bool {
-    self_.aligned_with_adjacent_line(range, true)
-}
-
-/// `aligned_with_preceding_equals_operator(token)`.
-pub fn Alignment.aligned_with_preceding_equals_operator(self_: Alignment, token: u64) -> EqualsAlignment {
-    let t = self_.toks.as_slice()[token]
-    self_.aligned_with_preceding_equals_range(Rng { begin: t.begin, end: t.end })
-}
-
-/// `aligned_with_subsequent_equals_operator(token)`.
-pub fn Alignment.aligned_with_subsequent_equals_operator(self_: Alignment, token: u64) -> EqualsAlignment {
-    let t = self_.toks.as_slice()[token]
-    self_.aligned_with_subsequent_equals_range(Rng { begin: t.begin, end: t.end })
-}
-
-/// `aligned_with_preceding_equals_operator(Token.new(range, nil, range.source))`:
-/// the same question for a range that need not be a token of the file.
-pub fn Alignment.aligned_with_preceding_equals_range(self_: Alignment, range: Rng) -> EqualsAlignment {
-    let p = self_.range_pos(range)
-    self_.aligned_with_equals_sign(range, p, LineRange.downto(p.line, 1))
-}
-
-/// `aligned_with_subsequent_equals_operator(Token.new(range, nil, range.source))`.
-pub fn Alignment.aligned_with_subsequent_equals_range(self_: Alignment, range: Rng) -> EqualsAlignment {
-    let p = self_.range_pos(range)
-    self_.aligned_with_equals_sign(range, p, LineRange.upto(p.line, self_.lines_len()))
-}
-
-/// `aligned_with_adjacent_line?` with `aligned_token?` or (`operator`)
-/// `aligned_operator?` as the predicate.
-priv fn Alignment.aligned_with_adjacent_line(self_: Alignment, range: Rng, operator: bool) -> bool {
-    let p = self_.range_pos(range)
-    let n = self_.lines_len().to_i64()
-    // 0-based line numbers.
-    let pre = LineRange { first: p.line.to_i64() - 2, last: 0, down: true }
-    let post = LineRange { first: p.line.to_i64(), last: n - 1, down: false }
-    if self_.aligned_with_line(pre, range, p, .None, operator) || self_.aligned_with_line(post, range, p, .None, operator) { return true }
-    // Upstream compares with nil and raises; no token line is blank.
-    let .Some(line) = self_.line(p.line) else { return false }
-    let .Some(base) = line.first_non_space() else { return false }
-    self_.aligned_with_line(pre, range, p, .Some(base), operator) || self_.aligned_with_line(post, range, p, .Some(base), operator)
-}
-
-priv fn Alignment.aligned_with_line(self_: Alignment, line_nos: LineRange, range: Rng, p: TokPos, indent: Option<u64>, operator: bool) -> bool {
-    for k in 0..line_nos.len() {
-        let lineno = line_nos.at(k)
-        if self_.is_aligned_comment_line(lineno + 1) { continue }
-        let .Some(line) = self_.line(lineno + 1) else { continue }
-        let .Some(index) = line.first_non_space() else { continue }
-        if indent is .Some(wanted) {
-            if index < wanted { break }
-            if index > wanted { continue }
-        }
-        let same = if operator { self_.aligned_identical(range, p, line) } else { self_.aligned_words(range, p, line) }
-        return same || self_.aligned_equals_operator(range, p, lineno + 1)
-    }
-    false
-}
-
-priv fn Alignment.aligned_words(self_: Alignment, range: Rng, p: TokPos, line: Line) -> bool {
-    let left_edge = p.col.to_i64()
-    if line.slice(left_edge - 1, 2) is .Some(two) {
-        // `/\s\S/.match?`: two characters, a space and a non-space.
-        if two.len() >= 2 && is_space(two[0]) && !is_space(two[1]) { return true }
-    }
-    self_.aligned_identical(range, p, line)
-}
-
-priv fn Alignment.aligned_identical(self_: Alignment, range: Rng, p: TokPos, line: Line) -> bool {
-    let token = self_.source(range)
-    if line.slice(p.col.to_i64(), self_.char_count(token)) is .Some(s) { s == token.view_of() } else { false }
-}
-
-/// `buffer.line_range(lineno)` in raw byte offsets, consistent with the
-/// tokens' mapping of CRLF sources.
-priv fn Alignment.buffer_line_range(self_: Alignment, lineno: u64) -> Option<Rng> {
-    let idx = self_.src.line_index()
-    let n = idx.line_count()
-    if lineno == 0 || lineno > n { return .None }
-    let begin = idx.line_start(lineno - 1)
-    let end = if lineno < n {
-        let e = idx.line_start(lineno) - 1
-        if e > begin && self_.src.raw[e - 1] == '\r' { e - 1 } else { e }
-    } else {
-        self_.src.raw.len()
-    }
-    .Some(Rng { begin, end })
-}
-
-/// `aligned_equals_operator?(range, lineno)`.
-priv fn Alignment.aligned_equals_operator(self_: Alignment, range: Rng, p: TokPos, lineno: u64) -> bool {
-    let .Some(lr) = self_.buffer_line_range(lineno) else { return false }
-    for op in self_.toks.within(lr.begin, lr.end) {
-        if !assignment_or_comparison(op.kind) { continue }
-        let (_, op_last_col) = self_.src.line_index().line_col(op.end)
-        if p.last_col != op_last_col { return false }
-        let source = self_.source(range)
-        let ends_eq = source.len() > 0 && source[source.len() - 1] == '='
-        // aligned_with_preceding_equals? || aligned_with_append_operator?
-        return ends_eq || (source.view_of() == b"<<" && op.equal_sign()) || (ends_eq && op.kind == .tLSHFT)
-    }
-    false
-}
-
-priv fn Alignment.aligned_with_equals_sign(self_: Alignment, r: Rng, p: TokPos, line_range: LineRange) -> EqualsAlignment {
-    let token_line_indent = self_.line_indentation(p.line)
-    let lines = self_.relevant_assignment_lines(line_range)
-    if lines.len() < 2 { return EqualsAlignment.None }
-    let relevant = lines[1]
-    if self_.line_indentation(relevant) < token_line_indent { return EqualsAlignment.None }
-    if self_.line(relevant).is_none() { return EqualsAlignment.None }
-    if self_.aligned_equals_operator(r, p, relevant) { EqualsAlignment.Yes } else { EqualsAlignment.No }
-}
-
-/// The sorted index of the first assignment or comparison token that begins
-/// on `line`.
-priv fn Alignment.first_operator_sorted(self_: Alignment, line: u64) -> Option<u64> {
-    let idx = self_.src.line_index()
-    let count = idx.line_count()
-    if line == 0 || line > count { return .None }
-    let .Some(j) = self_.toks.first_index_of(idx.line_start(line - 1)) else { return .None }
-    let n = self_.toks.len()
-    while j < n {
-        let t = self_.toks.sorted_at(j)
-        if line < count && t.begin >= idx.line_start(line) { break }
-        if assignment_or_comparison(t.kind) { return .Some(j) }
-        j += 1
+/// The offset of `line =~ /\S/`.
+priv fn Alignment.first_character(alignment: Alignment, line: u64) -> Option<u64> {
+    if line >= alignment.line_count { return .None }
+    let raw = alignment.source.raw
+    let at = alignment.source.line_index().line_start(line)
+    while at < raw.len() && raw[at] != '\n' {
+        if !rn.cops.util.is_space(raw[at]) { return .Some(at) }
+        at += 1
     }
     .None
 }
 
-/// Whether `t`, the first operator on its line, is an assignment.
-priv fn Alignment.assigns(self_: Alignment, t: rn.tokens.Token) -> bool {
-    t.equal_sign() && !self_.equals_in_def.contains(t.begin)
+/// `processed_source.line_indentation`, or `None` for a `blank?` line (which
+/// may hold NULs).
+pub fn Alignment.indentation(alignment: Alignment, line: u64) -> Option<u64> {
+    let text = alignment.first_character(line)?
+    if alignment.source.raw[text] == 0 && std.slice.all(alignment.source.raw[text..alignment.line_end(line)], { byte => byte == 0 || rn.cops.util.is_space(byte) }) { return .None }
+    .Some(text - alignment.source.line_index().line_start(line))
 }
 
-/// `assignment_tokens`, in token order.
-pub fn Alignment.assignment_tokens(self_: Alignment) -> Vec<u64> {
-    let toks = self_.toks.as_slice()
-    let idx = self_.src.line_index()
-    let out: Vec<u64> = []
-    for i in 0..toks.len() {
-        if self_.assigns(toks[i]) && self_.first_on_line(toks[i], idx.line_of(toks[i].begin) + 1) { out.push(i) }
+/// Where `line` ends in `processed_source.lines`: before its line break and
+/// one more CR.
+pub fn Alignment.line_end(alignment: Alignment, line: u64) -> u64 {
+    let raw = alignment.source.raw
+    let start = alignment.source.line_index().line_start(line)
+    let end = rn.cops.util.line_end_of(raw, start)
+    if end > start && raw[end - 1] == '\r' { end - 1 } else { end }
+}
+
+/// `aligned_comment_lines.include?(line)`.
+pub fn Alignment.is_comment_line(alignment: Alignment, line: u64) -> bool {
+    if alignment.first_character(line) is .Some(text) { alignment.is_comment(text) } else { false }
+}
+
+/// Whether a comment begins at `text`.
+priv fn Alignment.is_comment(alignment: Alignment, text: u64) -> bool {
+    let first = alignment.source.raw[text]
+    if first != '#' && first != '=' { return false }
+    let .Some(index) = alignment.tokens.first_index_of(text) else { return false }
+    let tokens = alignment.tokens.sorted()
+    while index < tokens.len() && tokens[index].begin == text {
+        if tokens[index].kind == .tCOMMENT { return true }
+        index += 1
     }
-    move out
+    false
 }
 
-priv fn Alignment.first_on_line(self_: Alignment, t: rn.tokens.Token, line: u64) -> bool {
-    let .Some(j) = self_.first_operator_sorted(line) else { return false }
-    let first = self_.toks.sorted_at(j)
-    first.begin == t.begin && first.kind == t.kind
+/// The first half of `aligned_words?`: a word starts at the same column.
+priv fn Alignment.starts_word(alignment: Alignment, place: Place, line: u64) -> bool {
+    if place.column == 0 { return false }
+    let raw = alignment.source.raw
+    let before = alignment.source.byte_at(line, place.column - 1)
+    before + 1 < alignment.line_end(line) && rn.cops.util.is_space(raw[before]) && !rn.cops.util.is_space(raw[before + 1])
+}
+
+/// `aligned_identical?`.
+priv fn Alignment.has_identical(alignment: Alignment, place: Place, line: u64) -> bool {
+    let raw = alignment.source.raw
+    let at = alignment.source.byte_at(line, place.column)
+    let end = at + (place.end - place.begin)
+    end <= alignment.line_end(line) && raw[at..end] == raw[place.begin..place.end]
+}
+
+/// `aligned_equals_operator?`: the first assignment or comparison on `line`
+/// ends at the same column, and both end with `=` or one is `<<` and the
+/// other an assignment.
+priv fn Alignment.has_aligned_operator(alignment: Alignment, place: Place, line: u64) -> bool {
+    let raw = alignment.source.raw
+    let ends_with_equals = place.end > place.begin && raw[place.end - 1] == '='
+    if !ends_with_equals && raw[place.begin..place.end] != b"<<" { return false }
+    let index = alignment.source.line_index()
+    let start = index.line_start(line)
+    for token in alignment.tokens.within(start, rn.cops.util.line_end_of(raw, start)) {
+        if !is_assignment_or_comparison(token.kind) { continue }
+        let (_, last_column) = index.line_col(token.end)
+        return last_column == place.last_column && (ends_with_equals || is_assignment(token.kind))
+    }
+    false
+}
+
+/// `ASSIGNMENT_OR_COMPARISON_TOKENS`.
+pub fn is_assignment_or_comparison(kind: rn.tokens.Kind) -> bool { kind is .tEQL | .tEQ | .tEQQ | .tNEQ | .tLEQ | .tGEQ | .tOP_ASGN | .tLSHFT }
+
+/// `Token#equal_sign?`.
+priv fn is_assignment(kind: rn.tokens.Kind) -> bool { kind is .tEQL | .tOP_ASGN }
+
+/// `relevant_lines`: hands `visit` the lines from `from` on that are indented
+/// as it is, until one is less indented, a blank line follows one of them,
+/// `is_boundary` says so (never of `from`), or `visit` returns false.
+pub fn Alignment.each_line_alike(alignment: Alignment, from: u64, upwards: bool, is_boundary: u64 -> bool, visit: u64 -> bool) {
+    let .Some(wanted) = alignment.indentation(from) else { return }
+    let at_level = true
+    let line = from
+    loop {
+        if line != from && is_boundary(line) { return }
+        if alignment.indentation(line) is .Some(found) {
+            if found < wanted || (found == wanted && !visit(line)) { return }
+            at_level = found == wanted
+        } else if at_level {
+            return
+        }
+        if upwards {
+            if line == 0 { return }
+            line -= 1
+        } else {
+            line += 1
+            if line >= alignment.line_count { return }
+        }
+    }
+}
+
+/// The questions about assignments, which need every `=` that belongs to a
+/// `def`.
+pub struct Assignments {
+    alignment: Alignment
+    /// Where the `=` of each optional argument and endless method begins.
+    in_definitions: Set<u64>
+}
+
+pub fn Assignments.new(file: rn.cops.FileContext) -> Assignments {
+    let nodes = file.nodes()
+    let in_definitions: Set<u64> = Set.new()
+    for id in nodes.ids_of(.OptionalParameterNode) {
+        if nodes.node(id).as_optional_parameter_node() is .Some(parameter) { let _ = in_definitions.insert(parameter.operator_loc().start()) }
+    }
+    for id in nodes.ids_of(.DefNode) {
+        // `def self.x = 1` is a `defs`, which upstream forgets.
+        if nodes.node(id).as_def_node() is .Some(def) && def.receiver().is_none() && def.equal_loc() is .Some(operator) { let _ = in_definitions.insert(operator.start()) }
+    }
+    Assignments { alignment: Alignment.new(file), in_definitions }
+}
+
+/// The token of `assignment_tokens` on `line`: its first assignment or
+/// comparison, if that is an assignment.
+pub fn Assignments.on_line(assignments: Assignments, line: u64) -> Option<rn.tokens.Token> {
+    let first = assignments.alignment.first_operator(line)?
+    if assignments.assigns(first) { .Some(first) } else { .None }
 }
 
 /// `assignment_tokens.include?(token)`.
-pub fn Alignment.is_assignment_token(self_: Alignment, token: u64) -> bool {
-    let t = self_.toks.as_slice()[token]
-    self_.assigns(t) && self_.first_on_line(t, self_.src.line_index().line_of(t.begin) + 1)
+pub fn Assignments.includes(assignments: Assignments, token: rn.tokens.Token) -> bool {
+    if !assignments.assigns(token) { return false }
+    let first = assignments.alignment.first_operator(assignments.alignment.source.line_index().line_of(token.begin))
+    first is .Some(operator) && operator.begin == token.begin
 }
 
-/// `assignment_lines.include?(line)`.
-pub fn Alignment.is_assignment_line(self_: Alignment, line: u64) -> bool {
-    if self_.first_operator_sorted(line) is .Some(j) { self_.assigns(self_.toks.sorted_at(j)) } else { false }
-}
+priv fn Assignments.assigns(assignments: Assignments, token: rn.tokens.Token) -> bool { is_assignment(token.kind) && !assignments.in_definitions.contains(token.begin) }
 
-/// A line with an assignment or comparison operator that is not an
-/// assignment line.
-priv fn Alignment.interrupting(self_: Alignment, line: u64) -> bool {
-    if self_.first_operator_sorted(line) is .Some(j) { !self_.assigns(self_.toks.sorted_at(j)) } else { false }
-}
-
-/// `first_operator_on_line(line)`.
-pub fn Alignment.first_operator_on_line(self_: Alignment, line: u64) -> Option<u64> {
-    let .Some(j) = self_.first_operator_sorted(line) else { return .None }
-    let first = self_.toks.sorted_at(j)
-    let toks = self_.toks.as_slice()
-    if j < toks.len() && toks[j].begin == first.begin && toks[j].kind == first.kind { return .Some(j) }
-    for i in 0..toks.len() {
-        if toks[i].begin == first.begin && toks[i].kind == first.kind { return .Some(i) }
+/// `first_operator_on_line`.
+priv fn Alignment.first_operator(alignment: Alignment, line: u64) -> Option<rn.tokens.Token> {
+    let index = alignment.source.line_index()
+    let tokens = alignment.tokens.sorted()
+    let end = if line + 1 < index.line_count() { index.line_start(line + 1) } else { alignment.source.raw.len() }
+    let next = alignment.tokens.first_index_of(index.line_start(line))?
+    while next < tokens.len() && tokens[next].begin < end {
+        if is_assignment_or_comparison(tokens[next].kind) { return .Some(tokens[next]) }
+        next += 1
     }
     .None
 }
 
-/// `relevant_assignment_lines(line_range)`.
-pub fn Alignment.relevant_assignment_lines(self_: Alignment, line_range: LineRange) -> Vec<u64> {
-    self_.walk_lines(line_range, { l => self_.interrupting(l) }, { l => self_.is_assignment_line(l) })
+/// `relevant_assignment_lines`: hands `visit` the assignments above or below,
+/// from `line` on, until it returns false.
+pub fn Assignments.each_from(assignments: Assignments, line: u64, upwards: bool, visit: rn.tokens.Token -> bool) {
+    let alignment = assignments.alignment
+    alignment.each_line_alike(line, upwards, { other => alignment.first_operator(other) is .Some(operator) && !assignments.assigns(operator) }, { other => if assignments.on_line(other) is .Some(token) { visit(token) } else { true } })
 }
 
-/// `alignment_lines(line)`: the group id (stable for a cached group;
-/// fresh when the line is not in its own group, as upstream recomputes
-/// it then) and the group's lines, sorted.
-pub fn Alignment.alignment_lines(mut self_: Alignment, line: u64) -> (u64, Vec<u64>) {
-    let id = self_.group_id(line)
-    (id, self_.groups[id].clone())
-}
-
-/// The id [Alignment.alignment_lines] gives; [Alignment.group] lends its lines.
-pub fn Alignment.group_id(mut self_: Alignment, line: u64) -> u64 {
-    if self_.alignment_cache.get_cloned(line) is .Some(id) { return id }
-    let last = self_.lines_len()
-    let lines = self_.relevant_lines(LineRange.downto(line, 1), self_.boundaries, { l => !self_.is_aligned_comment_line(l) })
-    let after = self_.relevant_lines(LineRange.upto(line, last), self_.boundaries, { l => !self_.is_aligned_comment_line(l) })
-    for l in after { lines.push(l) }
-    lines.sort()
-    let group: Vec<u64> = Vec.with_capacity(lines.len())
-    for l in lines {
-        if group.len() == 0 || group[group.len() - 1] != l { group.push(l) }
-    }
-    let id = self_.groups.len()
-    for l in group { self_.alignment_cache.insert(l, id) }
-    self_.groups.push(move group)
-    id
-}
-
-/// The lines of group `id`, sorted.
-pub fn Alignment.group(self_: Alignment, id: u64) -> [u64] from { self_ } { self_.groups[id][..] }
-
-/// `definition_boundary_lines`: first and last lines of every `def`/`defs`.
-pub fn Alignment.definition_boundary_lines(self_: Alignment) -> view Set<u64> from { self_ } { self_.boundaries }
-
-/// `relevant_lines(line_range, boundary_lines) { |line| pred }`.
-pub fn Alignment.relevant_lines(self_: Alignment, line_range: LineRange, boundary_lines: Set<u64>, pred: u64 -> bool) -> Vec<u64> {
-    self_.walk_lines(line_range, { l => boundary_lines.contains(l) }, pred)
-}
-
-priv fn Alignment.walk_lines(self_: Alignment, line_range: LineRange, boundary: u64 -> bool, pred: u64 -> bool) -> Vec<u64> {
-    let result: Vec<u64> = []
-    let original_line = line_range.first.to_u64()
-    let original_indent = self_.line_indentation(original_line)
-    let at_level = true
-    for k in 0..line_range.len() {
-        let line = line_range.at(k)
-        let indent = self_.line_indentation(line)
-        let blank = self_.line_blank(line)
-        if (line != original_line && boundary(line))
-            || (indent < original_indent && !blank)
-            || (at_level && blank) {
-            break
-        }
-        if indent == original_indent && pred(line) { result.push(line) }
-        if !blank { at_level = indent == original_indent }
-    }
-    move result
+/// `aligned_with_equals_sign` for the operator `begin..end` and the second
+/// assignment above it (`aligned_with_preceding_equals_operator`) or below it
+/// (`aligned_with_subsequent_equals_operator`), its own line's being the
+/// first. `None` is `:none`.
+pub fn Assignments.aligned_with_neighbour(assignments: Assignments, begin: u64, end: u64, upwards: bool) -> Option<bool> {
+    let alignment = assignments.alignment
+    let place = alignment.place(begin, end)
+    let seen: u64 = 0
+    let neighbour: Option<u64> = .None
+    assignments.each_from(place.line, upwards, { token =>
+        seen += 1
+        if seen == 2 { neighbour = .Some(alignment.source.line_index().line_of(token.begin)) }
+        seen < 2
+    })
+    .Some(alignment.has_aligned_operator(place, neighbour?))
 }

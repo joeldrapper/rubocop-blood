@@ -4,94 +4,56 @@ pub const COP_NAME: str = "Style/ItAssignment"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleItAssignment), notes: "0 diffs: spec corpus (g01-g03), 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/2.7/3.0/3.3/3.4/3.5 (emacs output incl. errors): lvasgn incl. op/or/and-assign, masgn (nested, splat, trailing comma), for, rescue =>, interpolation/heredoc/xstr/%W, BEGIN, while/if modifiers, def/defs/endless params of all kinds, block/lambda/numblock/it-block params (procarg0, destructured, shadowargs), patterns (match_var, pin, guards, =>/in), named captures, self./@/$$/const/::Const/index/attr assignment, csend, disable directives, CRLF, binary/invalid UTF-8/multibyte, syntax errors; no options, no autocorrect" }
 
-pub const MSG: str = "`it` is the default block parameter; consider another name."
+/// Every node that names a local variable it assigns.
+const KINDS: [prism.Kind; 12] = [
+    .LocalVariableWriteNode, .LocalVariableOperatorWriteNode, .LocalVariableOrWriteNode, .LocalVariableAndWriteNode, .LocalVariableTargetNode,
+    .RequiredParameterNode, .OptionalParameterNode, .RestParameterNode, .BlockParameterNode, .RequiredKeywordParameterNode,
+    .OptionalKeywordParameterNode, .KeywordRestParameterNode,
+]
 
-@derive(Copy)
-pub struct ItAssignment {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleItAssignment(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn ItAssignment.name(self_: ItAssignment) -> str from {} { COP_NAME }
-
-pub fn ItAssignment.configure(self_: ItAssignment, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleItAssignmentCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.LocalVariableWriteNode, prism.Kind.LocalVariableOperatorWriteNode, prism.Kind.LocalVariableOrWriteNode, prism.Kind.LocalVariableAndWriteNode, prism.Kind.LocalVariableTargetNode, prism.Kind.RequiredParameterNode, prism.Kind.OptionalParameterNode, prism.Kind.RestParameterNode, prism.Kind.BlockParameterNode, prism.Kind.RequiredKeywordParameterNode, prism.Kind.OptionalKeywordParameterNode, prism.Kind.KeywordRestParameterNode]) {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(KINDS) {
         let node = nodes.node(id)
-        if node.as_local_variable_write_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_local_variable_operator_write_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_local_variable_or_write_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_local_variable_and_write_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_local_variable_target_node() is .Some(n) {
-            if n.name().as_slice() == b"it" && !in_pattern(nodes, id) { w.check(n.name().as_slice(), n.location()) }
-        } else if node.as_required_parameter_node() is .Some(n) { w.check(n.name().as_slice(), n.location()) } else if node.as_optional_parameter_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_rest_parameter_node() is .Some(n) {
-            if n.name() is .Some(name) && n.name_loc() is .Some(loc) { w.check(name.as_slice(), loc) }
-        } else if node.as_block_parameter_node() is .Some(n) {
-            if n.name() is .Some(name) && n.name_loc() is .Some(loc) { w.check(name.as_slice(), loc) }
-        } else if node.as_required_keyword_parameter_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_optional_keyword_parameter_node() is .Some(n) { w.check(n.name().as_slice(), n.name_loc()) } else if node.as_keyword_rest_parameter_node() is .Some(n) && n.name() is .Some(name) && n.name_loc() is .Some(loc) { w.check(name.as_slice(), loc) }
+        if !is_named_it(node) || (node.kind() == .LocalVariableTargetNode && is_match_var(nodes, id)) { continue }
+        if name_start(node) is .Some(begin) { offenses.push(rn.offense.Offense.new(COP_NAME, "`it` is the default block parameter; consider another name.", begin, begin + 2)) }
     }
-    w.offenses
+    move offenses
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
+priv fn is_named_it(node: prism.Node) -> bool {
+    if rn.cops.util.parameter_name.of(node) is .Some(name) { return name == b"it" }
+    rn.cops.util.local_variable.name(node) is .Some(name) && name == b"it"
 }
 
-/// Whether the LocalVariableTargetNode `id` is a pattern capture (Parser's
-/// `match_var`, not `lvasgn`) or a regexp named capture (a MatchWriteNode
-/// target, not a Parser node at all): the nearest enclosing pattern (an
-/// `in`, `=>` or `in` predicate's pattern) is not cut off by code in
-/// between (a pinned expression, a guard's condition, an assigned value).
-pub fn in_pattern(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+priv fn name_start(node: prism.Node) -> Option<u64> {
+    match node.kind() {
+        .RestParameterNode => .Some(node.as_rest_parameter_node()?.name_loc()?.start())
+        .KeywordRestParameterNode => .Some(node.as_keyword_rest_parameter_node()?.name_loc()?.start())
+        .BlockParameterNode => .Some(node.as_block_parameter_node()?.name_loc()?.start())
+        _ => .Some(node.location().start())
+    }
+}
+
+/// Whether the target `id` is a pattern's, Parser's `match_var` and no `lvasgn`,
+/// or a regexp's named capture, which is not a Parser node at all.
+priv fn is_match_var(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return true }
     let child = id
-    for p in nodes.ancestors(id) {
-        let parent = nodes.node(p)
-        // Whether `child` is the field `n` of `parent`.
-        match nodes.kind(p) {
-            prism.Kind.MatchWriteNode => {
-                // The named captures' targets; the call is ordinary code.
-                if !in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_match_write_node()).call().as_node()) { return true }
-            }
-            prism.Kind.InNode => {
-                if in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_in_node()).pattern()) { return true }
-            }
-            prism.Kind.MatchPredicateNode => {
-                if in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_match_predicate_node()).pattern()) { return true }
-            }
-            prism.Kind.MatchRequiredNode => {
-                if in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_match_required_node()).pattern()) { return true }
-            }
-            prism.Kind.IfNode => {
-                // A guard's condition is code again (outside a pattern, the
-                // predicate is code anyway).
-                if in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_if_node()).predicate()) { return false }
-            }
-            prism.Kind.UnlessNode => {
-                if in_pattern_is(nodes, child, rs.opt.unwrap(parent.as_unless_node()).predicate()) { return false }
-            }
-            prism.Kind.LocalVariableWriteNode | prism.Kind.LocalVariableOperatorWriteNode | prism.Kind.LocalVariableOrWriteNode | prism.Kind.LocalVariableAndWriteNode | prism.Kind.OptionalParameterNode | prism.Kind.OptionalKeywordParameterNode | prism.Kind.PinnedExpressionNode => return false
-            _ => {}
-        }
-        child = p
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if rn.cops.util.local_variable.in_pattern(node, child, false) { return true }
+        // Code inside a pattern: a pinned expression, a guard's condition.
+        if !rn.cops.util.local_variable.in_pattern(node, child, true) { return false }
+        child = ancestor
     }
     false
-}
-
-/// Reports the name `it` starting at `loc` (`it` alone, or `it:`).
-pub fn Walker.check(mut self_: Walker, name: [u8], loc: prism.Location) {
-    if name != b"it" { return }
-    let begin = loc.start()
-    let end = begin + 2
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn in_pattern_is(nodes: rn.cops.nodes.NodeIndex, child: u32, n: prism.Node) -> bool {
-    let (c, l) = (nodes.node(child).location(), n.location())
-    (c.start().to_u32(), c.end().to_u32()) == (l.start().to_u32(), l.end().to_u32()) && nodes.kind(child) == n.kind()
 }

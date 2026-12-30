@@ -1,60 +1,45 @@
 namespace rn.cops.lint_percent_symbol_array
 
-/// (source, corrected source) of each offense.
-priv fn run(src: [u8]) -> (Vec<str>, Vec<u8>) needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let file = rn.source.SourceFile.from_bytes("x.rb", src.to_vec())
-    let result = prism.parse_latest(src)
-    assert (result.errors().is_empty())
-    let offs = check(file, rn.cops.nodes.NodeIndex.build(result.node()))
-    rs.seq.sort_by_key(mut offs, { o => o.begin })
-    let out = src.to_vec()
-    let edits: Vec<rn.offense.Edit> = ({
-        let o1_: Vec<rn.offense.Edit> = []
-        for x0_ in ({
-            let o2_: Vec<rn.offense.Edit> = []
-            for o in offs {
-                for x3_ in o.edits.clone() { o2_.push(x3_.clone()) }
-            }
-            o2_
-        }) { o1_.push(x0_.clone()) }
-        o1_
-    })
-    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
-    for e in move edits {
-        let _ = rs.bytes.splice(mut out, e.begin, e.end, e.replacement)
-    }
-    let offs = ({
-        let o6_: Vec<str> = []
-        for o in move offs {
-            let x5_ = "${std.text.from_utf8_lossy(src[o.begin..o.end])}"
-            o6_.push(x5_)
+/// The source of each offense, and the corrected file.
+priv fn run(text: [u8]) -> (Vec<str>, Vec<u8>) needs { prism.C, std.sys.Env } {
+    let file = rn.source.SourceFile.from_bytes("x.rb", text.to_vec())
+    let tree = prism.parse_latest(text)
+    assert tree.errors().is_empty()
+    let offenses = check(file, rn.cops.nodes.NodeIndex.build(tree.node()))
+    let corrected: Vec<u8> = []
+    let at: u64 = 0
+    for offense in offenses {
+        for edit in offense.edits {
+            corrected.push_bytes(text[at..edit.begin])
+            corrected.push_bytes(edit.replacement)
+            at = edit.end
         }
-        o6_
-    })
-    (offs, out)
+    }
+    corrected.push_bytes(text[at..])
+    ([std.text.from_utf8_lossy(text[offense.begin..offense.end]) for offense in offenses], move corrected)
 }
 
 test "offenses and corrections" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
-        let (offs, out) = run(b"%i(:foo, :bar)\n%I[foo, b#{1}, :c]\n%i(foo bar)\n%i{$,}\n")
-        assert offs == (["%i(:foo, :bar)", "%I[foo, b#{1}, :c]"])
-        assert out == b"%i(foo bar)\n%I[foo b#{1} c]\n%i(foo bar)\n%i{$,}\n"
+        let (offenses, corrected) = run(b"%i(:foo, :bar)\n%I[foo, b#{1}, :c]\n%i(foo bar)\n%i{$,}\n")
+        assert offenses == ["%i(:foo, :bar)", "%I[foo, b#{1}, :c]"]
+        assert corrected == b"%i(foo bar)\n%I[foo b#{1} c]\n%i(foo bar)\n%i{$,}\n"
     }
 }
 
 test "values" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         // A dsym never counts; escapes count as their value.
-        let (offs, _) = run(b"%I[:a#{1}]\n%I[\\x3afoo]\n%i[\\x3afoo]\n%w[:a]\n%i[: ,]\n")
-        assert offs == (["%I[\\x3afoo]"])
+        let (offenses, _) = run(b"%I[:a#{1}]\n%I[\\x3afoo]\n%i[\\x3afoo]\n%w[:a]\n%i[: ,]\n")
+        assert offenses == ["%I[\\x3afoo]"]
         // Binary: only ASCII is alphanumeric.
-        let (offs, out) = run(b"# encoding: BINARY\n%i[\xC0 :foo]\n%i[:\xC0]\n")
-        assert offs == (["%i[\u{FFFD} :foo]"])
-        assert out == b"# encoding: BINARY\n%i[\xC0 foo]\n%i[:\xC0]\n"
+        let (offenses, corrected) = run(b"# encoding: BINARY\n%i[\xC0 :foo]\n%i[:\xC0]\n")
+        assert offenses == ["%i[\u{FFFD} :foo]"]
+        assert corrected == b"# encoding: BINARY\n%i[\xC0 foo]\n%i[:\xC0]\n"
         // Other encodings: the transcoded value.
-        let (offs, _) = run("%i[:é]\n")
-        assert offs == (["%i[:é]"])
-        let (offs, _) = run(b"# encoding: ISO-8859-1\n%i[:\xE9]\n")
-        assert (offs.len()) == 1
+        let (offenses, _) = run("%i[:é]\n")
+        assert offenses == ["%i[:é]"]
+        let (offenses, _) = run(b"# encoding: ISO-8859-1\n%i[:\xE9]\n")
+        assert offenses.len() == 1
     }
 }

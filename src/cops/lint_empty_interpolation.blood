@@ -2,94 +2,55 @@ namespace rn.cops.lint_empty_interpolation
 
 pub const COP_NAME: str = "Lint/EmptyInterpolation"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintEmptyInterpolation), notes: "0 diffs: spec corpus (9), 10 real-repo runs (src+default), autocorrect a/A on rails/mastodon/discourse and A on rubocop specs (28), adversarial edges (nil/''/\"\" mixes, comments, %()/%q(), heredocs, %W/%I and implicit/rescue arrays, &., _1/it, regexp/xstr/dsym, CRLF, multibyte) under parser_whitequark (2.7, 3.3) and parser_prism (3.3, 3.4), incl. `\"\\<newline>\"` kept under Prism's translator" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyInterpolation), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (9), 10 real-repo runs (src+default), autocorrect a/A on rails/mastodon/discourse and A on rubocop specs (28), adversarial edges (nil/''/\"\" mixes, comments, %()/%q(), heredocs, %W/%I and implicit/rescue arrays, &., _1/it, regexp/xstr/dsym, CRLF, multibyte) under parser_whitequark (2.7, 3.3) and parser_prism (3.3, 3.4), incl. `\"\\<newline>\"` kept under Prism's translator" }
 
-pub const MSG: str = "Empty interpolation detected."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct EmptyInterpolation {
+const MSG: str = "Empty interpolation detected."
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintEmptyInterpolation(Box.new(Configured { prism: config.parser_engine() == "parser_prism" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// `ParserEngine` resolves to `parser_prism`.
+pub struct Configured {
+    /// `ParserEngine: parser_prism`
     prism: bool
 }
 
-pub fn EmptyInterpolation.name(self_: EmptyInterpolation) -> str from {} { COP_NAME }
-
-pub fn EmptyInterpolation.configure(self_: EmptyInterpolation, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintEmptyInterpolationCfg(Box.new(Cfg { prism: config.parser_engine() == "parser_prism" })))
-}
-
-pub fn EmptyInterpolation.native_autocorrect(self_: EmptyInterpolation) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
     let offenses: Vec<rn.offense.Offense> = []
-    for (id, n) in nodes.of(prism.Kind.EmbeddedStatementsNode) {
-        let node = rs.opt.unwrap(n.as_embedded_statements_node())
-        let in_percent = in_percent_array(nodes, id)
-        let empty = (match node.statements() { .Some(s) => ({
-            let o1_ = true
-            for x0_ in s.body().iter() {
-                let n = x0_
-                if !(ignorable(n, self_.prism)) {
-                    o1_ = false
-                    break
-                }
-            }
-            o1_
-        }), .None => true })
-        if !in_percent && empty {
-            let loc = node.location()
-            let (begin, end) = (loc.start(), loc.end())
-            let edit = rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-            offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
-        }
+    for id in nodes.ids_of(.EmbeddedStatementsNode) {
+        let .Some(embedded) = nodes.node(id).as_embedded_statements_node() else { continue }
+        if embedded.statements() is .Some(statements) && !statements.body().all({ node => cop.is_nothing(node) }) { continue }
+        if in_percent_literal_array(nodes, id) { continue }
+        let (begin, end) = (embedded.location().start(), embedded.location().end())
+        let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, end)]
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, MSG.clone(), begin, end, .Some(move edits)))
     }
-    offenses
+    move offenses
 }
 
-/// Whether the nearest enclosing Parser `array` (an ArrayNode, or the
-/// exception list of a `rescue` clause) is a percent literal.
-pub fn in_percent_array(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+/// `nil` or an empty string.
+priv fn Configured.is_nothing(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .NilNode { return true }
+    let .Some(string) = node.as_string_node() else { return false }
+    let .Some(opening) = string.opening_loc() else { return false }
+    if !string.unescaped().is_empty() || (opening.as_slice() != b"'" && opening.as_slice() != b"\"") { return false }
+    // Prism's translator makes a `dstr` of a line continuation.
+    !cop.prism || std.bytes.count_byte(string.content_loc().as_slice(), '\n') == 0
+}
+
+/// `in_percent_literal_array?`: whether the nearest array is a percent literal.
+/// Parser also has an `array` for the exceptions of a `rescue`.
+priv fn in_percent_literal_array(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     let child = id
-    for a in nodes.ancestors(id) {
-        let n = nodes.node(a)
-        if n.as_array_node() is .Some(arr) {
-            return (match arr.opening_loc() { .Some(o) => o.as_slice().starts_with(b"%"), .None => false })
-        }
-        if n.as_rescue_node() is .Some(r) {
-            let c = nodes.node(child).location()
-            if ({
-                let o3_ = false
-                for x2_ in r.exceptions().iter() {
-                    let e = x2_
-                    if (({
-                        let l = e.location()
-                        l.start().to_u32() == c.start().to_u32() && l.end().to_u32() == c.end().to_u32()
-                    })) {
-                        o3_ = true
-                        break
-                    }
-                }
-                o3_
-            }) { return false }
-        }
-        child = a
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.as_array_node() is .Some(array) { return array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%") }
+        if node.as_rescue_node() is .Some(clause) && clause.exceptions().any({ exception => exception.index() == child }) { return false }
+        child = parent
     }
     false
-}
-
-/// Parser's `nil_type? || (basic_literal? && str_content&.empty?)`.
-pub fn ignorable(node: prism.Node, prism: bool) -> bool {
-    if node.as_nil_node().is_some() { return true }
-    (match node.as_string_node() { .Some(s) => ({
-        s.unescaped().is_empty() && (match s.opening_loc() { .Some(o) => match (o.as_slice()) {
-            k4_ if (k4_ == b"'" || k4_ == b"\"") => true
-            _ => false
-        }, .None => false }) && !(prism && rs.seq.contains(s.content_loc().as_slice(), '\n'))
-    }), .None => false })
 }

@@ -4,77 +4,53 @@ pub const COP_NAME: str = "Naming/ClassAndModuleCamelCase"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingClassAndModuleCamelCase), notes: "0 diffs: spec suite; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with AllowedNames [], a list with regexp syntax, an empty-matching alternative, nil and an integer, and a list with `\\d+` patterns; an edge-case file (`::Top`, `module_parent::`, parenthesized and multi-line constant paths, non-ASCII names, nesting) under each variant. Non-array AllowedNames, nested arrays/hashes and regexps that do not compile go to the bridge" }
 
-pub const MSG: str = "Use CamelCase for classes and modules."
-
-@derive(Copy)
-pub struct ClassAndModuleCamelCase {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let .Some(.Array(names)) = options.get("AllowedNames") else { return .Err("AllowedNames is not an array") }
+    let alternatives: Vec<str> = []
+    for name in names {
+        match name {
+            .Array(_) | .Hash(_) => return .Err("AllowedNames holds an array or hash")
+            _ => alternatives.push(name.to_s())
+        }
+    }
+    match rx.compile(std.text.join(alternatives, "|"), 0) {
+        .Ok(allowed) => .Ok(.NamingClassAndModuleCamelCase(Box.new(Configured { allowed })))
+        .Err(error) => .Err("AllowedNames regexp does not compile: ${error}")
+    }
 }
 
-pub struct Cfg {
+pub struct Configured {
+    /// The `AllowedNames`, as alternatives.
     allowed: rx.Regex
 }
 
-pub fn ClassAndModuleCamelCase.name(self_: ClassAndModuleCamelCase) -> str from {} { COP_NAME }
-
-pub fn ClassAndModuleCamelCase.configure(self_: ClassAndModuleCamelCase, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let names = match cop_config.get("AllowedNames") {
-        .Some(rn.config.value.Value.Array(a)) => a
-        _ => return .Err("AllowedNames is not an array")
-    }
-    let parts = Vec.with_capacity(names.len())
-    for n in names {
-        if match n {
-            rn.config.value.Value.Array(_) | rn.config.value.Value.Hash(_) => true
-            _ => false
-        } { return .Err("AllowedNames holds an array or hash") }
-        parts.push(n.to_s())
-    }
-    let allowed = (match (match rx.compile(rs.seq.join(parts, "|"), 0) { .Ok(v1_) => Result<rx.Regex, str>.Ok(v1_), .Err(e) => Result<rx.Regex, str>.Err("AllowedNames regexp does not compile: ${e}") }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    .Ok(rn.cops.ConfiguredCop.NamingClassAndModuleCamelCaseCfg(Box.new(Cfg { allowed })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, raw: file.source.raw })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode]) {
-        let n = nodes.node(id)
-        let loc = if n.as_class_node() is .Some(c) { c.constant_path().location() } else if n.as_module_node() is .Some(m) { m.constant_path().location() } else { continue }
-        w.on_class(w_cx, loc.start(), loc.end())
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    raw: [u8]
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.on_class(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) needs { rx.Cache } {
-    let name = self__cx.raw[begin..end]
-    if !rs.seq.contains(name, '_') { return }
-    // Prism parses UTF-8 (or ASCII-compatible) source; a byte that is
-    // not UTF-8 only becomes U+FFFD, which keeps every `_`.
-    let name = std.text.from_utf8_lossy(name)
-    let name: str = name
-    // `name.gsub(allowed, '')`, then `include?('_')`.
-    let last: u64 = 0
-    let left: bool = false
-    for (s, e) in self__cx.cfg.allowed.find_iter(name) {
-        if name[last..s].contains("_") {
-            left = true
-            break
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode]) {
+        let node = nodes.node(id)
+        let range = if node.as_class_node() is .Some(class) {
+            class.constant_path().location()
+        } else if node.as_module_node() is .Some(module) {
+            module.constant_path().location()
+        } else {
+            continue
         }
-        last = e
+        if cop.has_underscore(file.source.raw[range.start()..range.end()]) {
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Use CamelCase for classes and modules.", range.start(), range.end()))
+        }
     }
-    if !left && !name[last..].contains("_") { return }
-    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    move offenses
+}
+
+/// `name.gsub(allowed, '').include?('_')`
+priv fn Configured.has_underscore(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    if !std.slice.any(name, { b => b == '_' }) { return false }
+    let name = std.text.from_utf8_lossy(name)
+    let last: u64 = 0
+    for (begin, end) in cop.allowed.find_iter(name) {
+        if name[last..begin].contains("_") { return true }
+        last = end
     }
+    name[last..].contains("_")
 }

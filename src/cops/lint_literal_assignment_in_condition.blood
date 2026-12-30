@@ -4,269 +4,138 @@ pub const COP_NAME: str = "Lint/LiteralAssignmentInCondition"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintLiteralAssignmentInCondition), notes: "0 diffs: spec corpus, src/default repos (also with an Enabled: true config), and stress cases (multi-line strings/heredocs as dstr, `- 1` under parser_whitequark, kwsplat hashes, in-guards, while_post, block/def/lambda bodies, send/super == body quirk). No options; no autocorrect." }
 
-@derive(Copy)
-pub struct LiteralAssignmentInCondition {
-
-}
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintLiteralAssignmentInCondition(Box.new(Configured {}))) }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn LiteralAssignmentInCondition.name(self_: LiteralAssignmentInCondition) -> str from {} { COP_NAME }
-
-pub fn LiteralAssignmentInCondition.configure(self_: LiteralAssignmentInCondition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintLiteralAssignmentInConditionCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, whitequark, offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode]) {
-        let node = nodes.node(id)
-        match node {
-            k0_ if (k0_.kind() == prism.Kind.IfNode || k0_.kind() == prism.Kind.UnlessNode) => {
-                // `in pattern if guard`: Prism's IfNode/UnlessNode is
-                // Parser's `if_guard`/`unless_guard`, which `on_if` does
-                // not see.
-                if (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.InNode, .None => false }) { continue }
-                let predicate = match node.as_if_node() {
-                    .Some(i) => i.predicate()
-                    .None => rs.opt.unwrap(node.as_unless_node()).predicate()
-                }
-                w.on_condition(w_cx, predicate)
-            }
-            k1_ if k1_.kind() == prism.Kind.WhileNode => {
-                let node = rs.opt.unwrap(node.as_while_node())
-                if !node.is_begin_modifier() { w.on_condition(w_cx, node.predicate()) }
-            }
-            _ => {
-                let node = rs.opt.unwrap(node.as_until_node())
-                if !node.is_begin_modifier() { w.on_condition(w_cx, node.predicate()) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .WhileNode, .UntilNode]) {
+        // A guard (`in pattern if cond`) is an `if_guard` to Parser.
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        if condition(nodes.node(id)) is .Some(condition) { check(file, condition, mut offenses) }
+    }
+    move offenses
+}
+
+/// The condition, but for `begin ... end while condition`.
+priv fn condition(node: prism.Node) -> Option<prism.Node> {
+    if node.as_if_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_unless_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_while_node() is .Some(statement) { return if statement.is_begin_modifier() { .None } else { .Some(statement.predicate()) } }
+    let statement = node.as_until_node()?
+    if statement.is_begin_modifier() { .None } else { .Some(statement.predicate()) }
+}
+
+/// `traverse_node`: reports the assignments in a condition, but for those in the
+/// bodies of blocks and methods.
+priv fn check(file: rn.cops.FileContext, condition: prism.Node, mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let at = condition.index()
+    while at < condition.end() {
+        let node = condition.t.at(at)
+        if is_scope_body(nodes, at) {
+            at = node.end()
+            continue
+        }
+        if equal_block(file, node) is .Some(block) {
+            at = block
+            continue
+        }
+        if assignment(node) is .Some((operator, value)) && is_literal(file, value) {
+            let (begin, end) = (operator.start(), value.location().end())
+            // One in a condition in the condition is found twice.
+            if !std.slice.any(offenses, { offense => offense.begin == begin && offense.end == end }) {
+                let literal = file.source.quote(value.location().start(), end)
+                let message = "Don't use literal assignment `= ${literal.text}` in conditional, should be `==` or non-literal operand."
+                offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).with_severity(.Warning).with_message_state(literal.state(rn.rstring.State.FORMATTED_BINARY)))
             }
         }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_if`: walk the condition.
-pub fn Walker.on_condition(mut self_: Walker, self__cx: WalkerCx, cond: prism.Node) needs { std.sys.Env } {
-    self_.cond_visit(self__cx, cond)
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, operator: prism.Location, rhs: prism.Node) needs { std.sys.Env } {
-    if !self_.all_literals(self__cx, rhs) { return }
-    let begin = operator.start()
-    let end = rhs.location().end()
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let r = rhs.location()
-    let literal = self__cx.file.source.quote(r.start(), r.end())
-    let message = "Don't use literal assignment `= ${literal.text}` in conditional, should be `==` or non-literal operand."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.None).with_message_state(literal.state(rn.rstring.State.FORMATTED_BINARY)))
-}
-
-pub fn Walker.all_literals(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool needs { std.sys.Env } {
-    if node.as_array_node() is .Some(n) {
-        ({
-            let o5_ = true
-            for x4_ in n.elements().iter() {
-                let e = x4_
-                if !(self_.all_literals(self__cx, e)) {
-                    o5_ = false
-                    break
-                }
-            }
-            o5_
-        })
-    } else if node.as_hash_node() is .Some(n) { self_.pairs_literal(self__cx, n.elements().iter()) } else if node.as_keyword_hash_node() is .Some(n) { self_.pairs_literal(self__cx, n.elements().iter()) } else if node.as_string_node().is_some() {
-        // A string literal spanning lines is a Parser `dstr`.
-        !rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, node)[..].starts_with(b"(dstr")
-    } else if node.as_call_node() is .Some(c) {
-        self_.whitequark && rn.cops.util.parser_eq.signed_numeric(c).is_some()
-    } else {
-        node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() || node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_range_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some()
+        at += 1
     }
 }
 
-pub fn Walker.pairs_literal(self_: Walker, self__cx: WalkerCx, move elements: Vec<prism.Node>) -> bool needs { std.sys.Env } {
-    let elements = move elements
-    ({
-        let o7_ = true
-        for x6_ in elements {
-            let e = x6_
-            if !(match e.as_assoc_node() {
-                .Some(pair) => self_.all_literals(self__cx, pair.value()) && self_.all_literals(self__cx, pair.key())
-                .None => true
-            }) {
-                o7_ = false
-                break
-            }
-        }
-        o7_
-    })
-}
-
-/// Whether Parser's `send` child of the `block` for `call` is `==` to the
-/// block's body (upstream's `scope_body?` then skips it too).
-pub fn Walker.send_equals_body(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode) -> bool needs { std.sys.Env } {
-    let .Some(stmt) = single_body(block) else { return false }
-    let send = if call.is_safe_navigation() { b"(csend".to_vec() } else { b"(send".to_vec() }
-    match call.receiver() {
-        .Some(r) => {
-            send.push(' ')
-            rs.bytes.extend(mut send, self_.eq.sexp(r))
-        }
-        .None => rs.bytes.extend(mut send, b" nil")
+/// `scope_body?`: whether node `id` is the body of a block or a method.
+priv fn is_scope_body(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let body: Option<prism.Node> = match parent.kind() {
+        .BlockNode => if parent.as_block_node() is .Some(block) { block.body() } else { .None }
+        .LambdaNode => if parent.as_lambda_node() is .Some(lambda) { lambda.body() } else { .None }
+        .DefNode => if parent.as_def_node() is .Some(definition) { definition.body() } else { .None }
+        _ => .None
     }
-    let name = call.name()
-    let name = name.as_slice()
-    rs.bytes.extend(mut send, " ${name.len()}:")
-    rs.bytes.extend(mut send, name)
-    self_.args_sexp(self__cx, (match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o9_: Vec<prism.Node> = []
-        for x8_ in a.arguments().iter() { o9_.push(x8_) }
-        o9_
-    })), .None => Option<Vec<prism.Node>>.None }), mut send)
-    send == self_.eq.sexp(stmt)
+    body is .Some(body) && body.index() == id
 }
 
-/// The same for a `super(...)` with a literal block: its `super` child
-/// equals a body that is a `super` with equal arguments.
-pub fn Walker.super_equals_body(self_: Walker, self__cx: WalkerCx, node: prism.SuperNode, block: prism.BlockNode) -> bool needs { std.sys.Env } {
-    let .Some(body) = (match single_body(block) { .Some(s) => s.as_super_node(), .None => Option<prism.SuperNode>.None }) else { return false }
-    if (match body.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return false }
-    let a: Vec<u8> = []
-    let b: Vec<u8> = []
-    self_.args_sexp(self__cx, (match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o11_: Vec<prism.Node> = []
-        for x10_ in a.arguments().iter() { o11_.push(x10_) }
-        o11_
-    })), .None => Option<Vec<prism.Node>>.None }), mut a)
-    self_.args_sexp(self__cx, Option<Vec<prism.Node>>.Some(rn.cops.util.parser_eq.parser_args(body.arguments(), body.block())), mut b)
-    a == b
-}
-
-pub fn Walker.args_sexp(self_: Walker, self__cx: WalkerCx, move args: Option<Vec<prism.Node>>, mut out: Vec<u8>) needs { std.sys.Env } {
-    for a in (args ?? []) {
-        out.push(' ')
-        rs.bytes.extend(mut out, self_.eq.sexp(a))
+/// The index of the call's block, if its body equals the call: `scope_body?`
+/// compares by value, and so takes the call for the body.
+priv fn equal_block(file: rn.cops.FileContext, node: prism.Node) -> Option<u32> needs { std.sys.Env } {
+    if node.as_call_node() is .Some(call) {
+        let block = rn.shapes.literal_block(call)?
+        let body = only_statement(block)?.as_call_node()?
+        if rn.shapes.literal_block(body).is_some() || body.name().as_slice() != call.name().as_slice() || body.is_safe_navigation() != call.is_safe_navigation() { return .None }
+        if !are_equal(file, receiver(call), receiver(body)) { return .None }
+        let is_same = are_equal(file, rn.cops.util.parser_eq.parser_args(call.arguments(), .None), rn.cops.util.parser_eq.parser_args(body.arguments(), body.block()))
+        return if is_same { .Some(block.as_node().index()) } else { .None }
     }
-    out.push(')')
+    let call = node.as_super_node()?
+    let block = call.block()?.as_block_node()?
+    let body = only_statement(block)?.as_super_node()?
+    if body.block() is .Some(inner) && inner.kind() == .BlockNode { return .None }
+    let is_same = are_equal(file, rn.cops.util.parser_eq.parser_args(call.arguments(), .None), rn.cops.util.parser_eq.parser_args(body.arguments(), body.block()))
+    if is_same { .Some(block.as_node().index()) } else { .None }
 }
 
-/// A block body of one statement (Parser's `body`; several are a `begin`).
-pub fn single_body(block: prism.BlockNode) -> Option<prism.Node> {
-    let stmts = (match (match block.body() { .Some(t13_) => t13_, .None => return .None }).as_statements_node() { .Some(t12_) => t12_, .None => return .None })
-    let list = stmts.body()
-    if list.len() != 1 { return .None }
-    list.first()
+priv fn only_statement(block: prism.BlockNode) -> Option<prism.Node> {
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() == 1 { statements.first() } else { .None }
 }
 
-/// `traverse_node` over one condition: visits a node, with the enter and leave
-/// hooks.
-pub fn Walker.cond_visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
-    self_.cond_visit_direct(self__cx, node)
+priv fn receiver(call: prism.CallNode) -> Vec<prism.Node> { if call.receiver() is .Some(receiver) { [receiver] } else { [] } }
+
+priv fn are_equal(file: rn.cops.FileContext, a: [prism.Node], b: [prism.Node]) -> bool needs { std.sys.Env } {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !rn.cops.util.parser_eq.ParserEq.for_file(file).equal(a[i], b[i]) { return false } }
+    true
 }
 
-pub fn Walker.cond_visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
+/// The operator and the value of an `equals_asgn` or `masgn`.
+priv fn assignment(node: prism.Node) -> Option<(prism.Location, prism.Node)> {
     match node.kind() {
-        .LocalVariableWriteNode => self_.cond_visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
-        .InstanceVariableWriteNode => self_.cond_visit_instance_variable_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_write_node()))
-        .ClassVariableWriteNode => self_.cond_visit_class_variable_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_write_node()))
-        .GlobalVariableWriteNode => self_.cond_visit_global_variable_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_write_node()))
-        .ConstantWriteNode => self_.cond_visit_constant_write_node(self__cx, rs.opt.unwrap(node.as_constant_write_node()))
-        .ConstantPathWriteNode => self_.cond_visit_constant_path_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_write_node()))
-        .MultiWriteNode => self_.cond_visit_multi_write_node(self__cx, rs.opt.unwrap(node.as_multi_write_node()))
-        .CallNode => self_.cond_visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .SuperNode => self_.cond_visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .BlockNode => self_.cond_visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
-        .LambdaNode => self_.cond_visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        .DefNode => self_.cond_visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
-        _ => self_.cond_visit_below(self__cx, node)
+        .LocalVariableWriteNode => if node.as_local_variable_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .InstanceVariableWriteNode => if node.as_instance_variable_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .ClassVariableWriteNode => if node.as_class_variable_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .GlobalVariableWriteNode => if node.as_global_variable_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .ConstantWriteNode => if node.as_constant_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .ConstantPathWriteNode => if node.as_constant_path_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        .MultiWriteNode => if node.as_multi_write_node() is .Some(write) { .Some((write.operator_loc(), write.value())) } else { .None }
+        _ => .None
     }
 }
 
-pub fn Walker.cond_visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.cond_visit(self__cx, child) } else { self_.cond_visit_direct(self__cx, child) }
-        at = child.end()
+/// `all_literals?`
+priv fn is_literal(file: rn.cops.FileContext, node: prism.Node) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode | .SourceFileNode => true
+        .TrueNode | .FalseNode | .NilNode | .RangeNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        // One of several lines is a `dstr`.
+        .StringNode => !rn.cops.util.parser_eq.parser_sexp(file.source.raw, node)[..].starts_with(b"(dstr")
+        .ArrayNode | .HashNode | .KeywordHashNode => {
+            let at = node.index() + 1
+            while at < node.end() {
+                let element = node.t.at(at)
+                if !is_literal(file, element) { return false }
+                at = element.end()
+            }
+            true
+        }
+        .AssocNode => node.as_assoc_node() is .Some(pair) && is_literal(file, pair.value()) && is_literal(file, pair.key())
+        // `HashNode#pairs` leaves it out.
+        .AssocSplatNode => true
+        .CallNode => file.config.parser_engine() == "parser_whitequark" && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        _ => false
     }
-}
-
-pub fn Walker.cond_visit_local_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_instance_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_class_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_global_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_constant_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_constant_path_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantPathWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_multi_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MultiWriteNode) needs { std.sys.Env } {
-    self_.check(self__cx, node.operator_loc(), node.value())
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { std.sys.Env } {
-    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) && self_.send_equals_body(self__cx, node, block) {
-        self_.cond_visit_block_node(self__cx, block)
-        return
-    }
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SuperNode) needs { std.sys.Env } {
-    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) && self_.super_equals_body(self__cx, node, block) {
-        self_.cond_visit_block_node(self__cx, block)
-        return
-    }
-    self_.cond_visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.cond_visit_block_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockNode) needs { std.sys.Env } { if node.parameters() is .Some(p) { self_.cond_visit(self__cx, p) } }
-
-pub fn Walker.cond_visit_lambda_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) needs { std.sys.Env } { if node.parameters() is .Some(p) { self_.cond_visit(self__cx, p) } }
-
-pub fn Walker.cond_visit_def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { std.sys.Env } {
-    if node.receiver() is .Some(r) { self_.cond_visit(self__cx, r) }
-    if node.parameters() is .Some(p) { self_.cond_visit_direct(self__cx, p.as_node()) }
 }

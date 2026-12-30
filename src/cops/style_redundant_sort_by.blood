@@ -4,106 +4,83 @@ pub const COP_NAME: str = "Style/RedundantSortBy"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantSortBy), notes: "No options. 0 diffs (offenses, -a, -A): spec corpus (g01 Ruby 2.7, g02 3.4 parser_prism); src + default corpus (copdiff, difftest --only, -a/-A); rubocop spec suite --only and its -a/-A mini corpus. Adversarial set at TargetRubyVersion 2.6/2.7/3.3/3.4/unset, plus 3.3 parser_prism, 3.5 and 4.0, in json, emacs and offenses formats and -a/-A file bytes: &., ::, receiverless, self/super receivers, do..end, multi-line and leading-dot chains, |x,| |(x)| |x, *| |*x| |x; y| |x = 1| |x, y| |x, **k| |x, &b| |x:| |_| |_x|, (x) and multi-statement bodies, sort_by(1)/sort_by(), &:itself, _1 vs _2/mixed, it vs outer `it` local, |it|, nested and chained, comments inside the block (dropped by the correction as upstream does), disable directives, CRLF, BOM, heredoc, __END__, UTF-8, ISO-8859-1/Shift_JIS/EUC-JP names transcoded to UTF-8. Re-verified on byte-capable messages (#181): in an `encoding: binary`/ascii-8bit file (LF and CRLF) a non-ASCII parameter name stays raw bytes in a `format`ted binary message (FORMATTED_BINARY), byte for byte with upstream incl. its formatter crashes (emacs/progress/simple `invalid byte sequence in UTF-8`, exit 2; json and offenses do not crash)" }
 
-@derive(Copy)
-pub struct RedundantSortBy {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantSortBy(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     /// Target Ruby >= 2.7: a Prism numbered-parameter block is a `numblock`.
     numblock: bool
     /// Target Ruby >= 3.4: a Prism `it` block is an `itblock`.
     itblock: bool
 }
 
-pub fn RedundantSortBy.name(self_: RedundantSortBy) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.source, file.nodes()) }
 
-pub fn RedundantSortBy.configure(self_: RedundantSortBy, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantSortByCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
+pub fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        if cop.on_call(call, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn RedundantSortBy.native_autocorrect(self_: RedundantSortBy) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source, self_) }
-
-/// Runs the cop over one parsed file.
-pub fn check(nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, cfg: Cfg) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: Vec.new() }, CheckerCx { cfg, source })
-    for (_, node) in nodes.calls() { v.on_call(v_cx, node) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cfg: view Cfg
-    source: view rn.source.SourceFile
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) {
-    if call.name().as_slice() != b"sort_by" || call.arguments().is_some() { return }
-    let .Some(block) = rn.shapes.literal_block(call) else { return }
-    let .Some(selector) = call.message_loc() else { return }
-    let .Some((message, message_state)) = self_.message(self__cx, block) else { return }
+priv fn Configured.on_call(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if call.name().as_slice() != b"sort_by" || call.arguments().is_some() { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let selector = call.message_loc()?
+    let (message, state) = cop.message(block, source)?
     let begin = selector.start()
     let end = block.closing_loc().end()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: b"sort".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])).with_message_state(message_state))
+    let edit = rn.offense.Edit.replace(begin, end, b"sort".to_vec())
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]).with_message_state(state))
 }
 
 /// The offense message when the block's shape matches, by its flavour.
-/// A binary source's non-ASCII parameter name stays raw bytes, as in
-/// Parser's symbol, and `format` makes the message a binary string.
-pub fn Checker.message(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> Option<(str, Option<rn.rstring.State>)> {
-    let body = (match single_statement(block) { .Some(t0_) => t0_, .None => return .None })
+priv fn Configured.message(cop: Configured, block: prism.BlockNode, source: rn.source.SourceFile) -> Option<(str, Option<rn.rstring.State>)> {
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let body = statements.at(0)
     match rn.shapes.block_kind(block) {
-        rn.shapes.BlockKind.Block => {
-            let params = (match (match block.parameters() { .Some(t2_) => t2_, .None => return .None }).as_block_parameters_node() { .Some(t1_) => t1_, .None => return .None })
-            if params.locals().first().is_some() { return .None }
-            let p = (match params.parameters() { .Some(t3_) => t3_, .None => return .None })
-            let rest_ok = (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
-            if !(rest_ok && p.optionals().first().is_none() && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()) { return .None }
-            let req = rs.iter(p.requireds().iter())
-            let arg = (match (match req.next() { .Some(t5_) => t5_, .None => return .None }).as_required_parameter_node() { .Some(t4_) => t4_, .None => return .None })
-            if req.next().is_some() { return .None }
-            let lvar = (match body.as_local_variable_read_node() { .Some(t6_) => t6_, .None => return .None })
-            let name = arg.name()
-            if lvar.name().as_slice() != name.as_slice() { return .None }
-            // Parser's symbol name: re-encoded to UTF-8 like its buffer,
-            // or the raw bytes of a binary source.
-            let (var, state) = if self__cx.source.encoding().is_binary() {
-                let q = rn.source.Quote.of_bytes(name.as_slice(), true)
-                let state = q.state(rn.rstring.State.FORMATTED_BINARY)
-                (q.text, state)
+        .Block => {
+            let name = only_argument(block)?
+            if body.as_local_variable_read_node()?.name().as_slice() != name { return .None }
+            // Parser's symbol name: re-encoded to UTF-8 like its buffer, or
+            // the raw bytes of a binary source, which `format` then makes a
+            // binary message.
+            let state: Option<rn.rstring.State> = .None
+            let variable = if source.encoding().is_binary() {
+                let quote = rn.source.Quote.of_bytes(name, true)
+                state = quote.state(rn.rstring.State.FORMATTED_BINARY)
+                quote.text.clone()
             } else {
-                (self__cx.source.decode_bytes(name.as_slice()).clone(), Option<rn.rstring.State>.None)
+                source.decode_bytes(name)
             }
-            .Some(("Use `sort` instead of `sort_by { |${var}| ${var} }`.", state))
+            .Some(("Use `sort` instead of `sort_by { |${variable}| ${variable} }`.", state))
         }
-        rn.shapes.BlockKind.Numblock => {
-            if !self__cx.cfg.numblock { return .None }
-            let n = (match (match block.parameters() { .Some(t8_) => t8_, .None => return .None }).as_numbered_parameters_node() { .Some(t7_) => t7_, .None => return .None })
-            let lvar = (match body.as_local_variable_read_node() { .Some(t9_) => t9_, .None => return .None })
-            (if (n.maximum() == 1 && lvar.name().as_slice() == b"_1") { Option.Some(("Use `sort` instead of `sort_by { _1 }`.", Option<rn.rstring.State>.None)) } else { Option<(str, Option<rn.rstring.State>)>.None })
+        .Numblock => {
+            if !cop.numblock || block.parameters()?.as_numbered_parameters_node()?.maximum() != 1 { return .None }
+            if body.as_local_variable_read_node()?.name().as_slice() != b"_1" { return .None }
+            .Some(("Use `sort` instead of `sort_by { _1 }`.", .None))
         }
-        rn.shapes.BlockKind.Itblock => {
-            if !self__cx.cfg.itblock { return .None }
-            (match body.as_it_local_variable_read_node() { .Some(_) => Option.Some(("Use `sort` instead of `sort_by { it }`.", Option<rn.rstring.State>.None)), .None => Option<(str, Option<rn.rstring.State>)>.None })
+        .Itblock => {
+            if !cop.itblock || body.kind() != .ItLocalVariableReadNode { return .None }
+            .Some(("Use `sort` instead of `sort_by { it }`.", .None))
         }
     }
 }
 
-/// The block's body when it is a single expression (Parser's body node
-/// without a `begin` wrapper).
-pub fn single_statement(block: prism.BlockNode) -> Option<prism.Node> {
-    let stmts = (match (match block.body() { .Some(t11_) => t11_, .None => return .None }).as_statements_node() { .Some(t10_) => t10_, .None => return .None })
-    let body = stmts.body()
-    if body.len() != 1 { return .None }
-    let .Some(first) = body.first() else { return .None }
-    .Some(block.t.at(first.index()))
+/// The name of the block's only parameter, a plain required one (`|x|` or
+/// `|x,|`).
+priv fn only_argument(block: prism.BlockNode) -> Option<[u8]> {
+    let outer = block.parameters()?.as_block_parameters_node()?
+    if !outer.locals().is_empty() { return .None }
+    let params = outer.parameters()?
+    if params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .None }
+    let others = params.optionals().len() + params.posts().len() + params.keywords().len()
+    if others > 0 || params.keyword_rest().is_some() || params.block().is_some() || params.requireds().len() != 1 { return .None }
+    .Some(params.requireds().at(0).as_required_parameter_node()?.name().as_slice())
 }

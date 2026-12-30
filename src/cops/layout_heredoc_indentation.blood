@@ -2,548 +2,307 @@ namespace rn.cops.layout_heredoc_indentation
 
 pub const COP_NAME: str = "Layout/HeredocIndentation"
 
-@derive(Copy)
-pub struct HeredocIndentation {
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutHeredocIndentation), notes: "0 diffs incl. edits: spec corpus (g01-g08) and all 10 corpus variants (1431 offenses), -a/-A clean" }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let width = rn.cops.mixins.alignment.configured_indentation_width(options, config)?
+    if width < 0 { return .Err("unsupported indentation width ${width}") }
+    let line_length = config.for_cop_owned("Layout/LineLength")
+    let max_line_length: Option<i64> = .None
+    if config.cop_enabled_in_config("Layout/LineLength") {
+        max_line_length = match line_length.get("Max") {
+            .None | .Some(.Nil) | .Some(.Bool(false)) => .Some(120)
+            .Some(.Int(max)) => .Some(max)
+            .Some(value) => return .Err("unsupported Layout/LineLength Max ${value.to_s()}")
+        }
+    }
+    if line_length.get("AllowHeredoc") is .Some(value) && value.truthy() { max_line_length = .None }
+    let prism = match config.parser_engine() {
+        "parser_prism" => true
+        "parser_whitequark" => false
+        _ => return .Err("unsupported ParserEngine")
+    }
+    .Ok(.LayoutHeredocIndentation(Box.new(Configured {
+        width: width.to_u64(),
+        max_line_length,
+        has_squish: config.all_cops("ActiveSupportExtensionsEnabled") is .Some(value) && value.truthy(),
+        prism,
+    })))
 }
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutHeredocIndentation), notes: "0 diffs incl. edits: spec corpus (g01-g08) and all 10 corpus variants (1431 offenses), -a/-A clean" }
-
 @derive(Copy)
-pub struct Cfg {
-    /// `Alignment#configured_indentation_width`.
-    width: i64
-    /// `max_line_length`: `None` when `Layout/LineLength` is disabled.
+pub struct Configured {
+    width: u64
+    /// `max_line_length`, unless heredocs may be longer.
     max_line_length: Option<i64>
-    /// `Layout/LineLength`'s `AllowHeredoc` is truthy.
-    allow_heredoc: bool
-    /// `AllCops: ActiveSupportExtensionsEnabled`.
-    active_support: bool
-    /// `ParserEngine: parser_prism` (else `parser_whitequark`).
+    /// `ActiveSupportExtensionsEnabled`
+    has_squish: bool
+    /// `ParserEngine: parser_prism`, not `parser_whitequark`.
     prism: bool
 }
 
-pub fn HeredocIndentation.name(self_: HeredocIndentation) -> str from {} { COP_NAME }
-
-pub fn HeredocIndentation.configure(self_: HeredocIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['IndentationWidth'] ||
-    //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-    let width_value: Option<view rn.config.value.Value> = .None
-    for y in [cop_config.get("IndentationWidth"), (match config.for_cop("Layout/IndentationWidth") { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
-        if y is .Some(v) && v.truthy() {
-            width_value = y
-            break
-        }
-    }
-    let width = match width_value {
-        .None => 2i64
-        .Some(rn.config.value.Value.Int(i)) if i >= 0 => i
-        .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
-    }
-    let line_length = config.for_cop_owned("Layout/LineLength")
-    let max_line_length = if config.cop_enabled_in_config("Layout/LineLength") {
-        match line_length.get("Max") {
-            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Option.Some(120i64)
-            .Some(rn.config.value.Value.Int(i)) => Option.Some(i)
-            .Some(v) => return .Err("unsupported Layout/LineLength Max ${v.to_s()}")
-        }
-    } else { Option<i64>.None }
-    let allow_heredoc = (match line_length.get("AllowHeredoc") { .Some(x5_) => x5_.truthy(), .None => false })
-    let prism = match config.parser_engine() {
-        "parser_whitequark" => false
-        "parser_prism" => true
-        e => return .Err("unsupported ParserEngine ${e}")
-    }
-    .Ok(rn.cops.ConfiguredCop.LayoutHeredocIndentationCfg(Box.new(Cfg { width, max_line_length, allow_heredoc, active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x6_) => x6_.truthy(), .None => false }), prism })))
-}
-
-pub fn HeredocIndentation.native_autocorrect(self_: HeredocIndentation) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { squished: Set.new(), offending: [], offenses: [] }, CheckerCx { cfg: self_, file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) { v.on_node(v_cx, nodes.node(id)) }
-    v.offenses
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.layout_heredoc_indentation.heredoc.KINDS) {
+        let .Some(heredoc) = cop.heredoc(nodes.node(id), file.source) else { continue }
+        let squished = cop.has_squish && is_squished(id, nodes)
+        if !cop.is_wrong(heredoc, squished, file.source) { continue }
+        // The correction of a heredoc around this one covers it.
+        if offenses.any({ outer => heredoc.opening.start() >= outer.begin && heredoc.opening.end() <= outer.end }) { continue }
+        offenses.push(cop.offense(heredoc, squished, file.source))
+    }
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-}
-
-pub struct Checker {
-    /// Openers of heredocs that are the receiver of a `squish`/`squish!`
-    /// `send` (`squish_method?(node.parent)`).
-    squished: Set<u64>
-    /// `offending_heredoc_bodies`.
-    offending: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A heredoc as upstream's cop reads it.
-@derive(Copy)
-pub struct Heredoc {
+struct Heredoc {
     opening: prism.Location
-    /// `loc.heredoc_body`, raw byte offsets.
-    body: (u64, u64)
-    /// `loc.heredoc_end`, raw byte offsets.
-    end: (u64, u64)
+    /// `~`, `-` or `.None` (`heredoc_indent_type`).
+    indent_type: Option<u8>
+    /// `loc.heredoc_body`, which is not blank.
+    begin: u64
+    end: u64
+    /// `loc.heredoc_end`, the terminator with its indentation.
+    terminator: (u64, u64)
+    /// `indent_level` of the line it opens on, and of the body.
+    base_level: u64
+    body_level: u64
 }
 
-/// A part of a Prism heredoc, as the translation layer visits it.
-pub enum Part {
-    Str { start: u64, end: u64, content: [u8], unescaped: Vec<u8> }
-    /// An embedded variable (`#@x`): its Parser node is the variable.
-    Var { start: u64, var_start: u64, end: u64 }
-    /// Any other part (`#{...}`).
-    Other { start: u64, end: u64 }
-}
-
-pub fn Part.start(self_: Part) -> u64 {
-    match self_ {
-        Part.Str { start, .. } | Part.Var { start, .. } | Part.Other { start, .. } => start
-    }
-}
-
-pub fn part(n: prism.Node) -> Part {
-    let l = n.location()
-    let (start, end) = (l.start(), l.end())
-    if n.as_string_node() is .Some(s) {
-        let c = s.content_loc()
-        Part.Str { start: c.start(), end: c.end(), content: c.as_slice(), unescaped: s.unescaped().to_vec() }
-    } else if n.as_embedded_variable_node() is .Some(v) {
-        Part.Var { start, var_start: v.variable().location().start(), end }
-    } else { Part.Other { start, end } }
-}
-
-/// Ruby's `String#lines`: split after each `\n`.
-pub fn lines(s: [u8]) -> Vec<[u8]> {
-    ({
-        let o8_: Vec<[u8]> = []
-        for x7_ in rs.bytes.split_inclusive(s, { b => b == '\n' }) { o8_.push(x7_) }
-        o8_
+priv fn Configured.heredoc(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Heredoc> {
+    let (opening, closing) = rn.cops.layout_heredoc_indentation.heredoc.heredoc(node)?
+    let (begin, end) = if cop.prism { prism_body(node, opening.as_slice(), source)? } else { whitequark_body(node, closing.start(), source)? }
+    if rn.cops.layout_empty_lines.text.is_blank(source.raw[begin..end]) { return .None }
+    let sigil = opening.as_slice()[2]
+    .Some(Heredoc {
+        opening,
+        indent_type: if sigil == '~' || sigil == '-' { .Some(sigil) } else { .None },
+        begin,
+        end,
+        terminator: (closing.start(), closing.start() + rn.cops.layout_empty_lines.text.rstrip(closing.as_slice()).len()),
+        base_level: leading_space(source.raw[rn.cops.util.line_start_of(source, opening.start())..]),
+        body_level: indent_level(source.raw[begin..end]),
     })
 }
 
-/// `line[/(\\*)\r?\n$/, 1]&.length&.odd?` for a line from [`lines`].
-pub fn continued(line: [u8]) -> bool {
-    let .Some(i) = rs.num.checked_sub(line.len(), 1) else { return false }
-    if line[i] != '\n' { return false }
-    if i > 0 && line[i - 1] == '\r' { i -= 1 }
-    let run = ({
-        let o10_: u64 = 0
-        let v13_ = line[..i]
-        for i12_ in 0..v13_.len() {
-            let q11_ = v13_[v13_.len() - 1 - i12_]
-            let b = q11_
-            if !(b == '\\') { break }
-            o10_ += 1
-        }
-        o10_
-    })
-    run % 2 == 1
+/// The parts of a heredoc with interpolation or continued lines.
+priv fn parts_of(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_interpolated_string_node() is .Some(string) { return .Some(string.parts()) }
+    .Some(node.as_interpolated_x_string_node()?.parts())
 }
 
-/// The `unescaped_lines_count` term of one escaped line: the `\n` escapes
-/// (`scan(/(\\*)n/)` matches with an odd run), one fewer when the line ends
-/// with one (`/(?:\A|[^\\])(?:\\\\)*\\n\z/`).
-pub fn escaped_newlines(line: [u8]) -> u64 {
-    let count: u64 = 0
-    let run: u64 = 0
-    for b in line {
-        if b == '\\' {
-            run += 1
-            continue
-        }
-        if b == 'n' && run % 2 == 1 { count += 1 }
-        run = 0
+/// The first line's start up to the terminator, as Parser's lexer has it.
+priv fn whitequark_body(node: prism.Node, end: u64, source: rn.source.SourceFile) -> Option<(u64, u64)> {
+    let first = node
+    if parts_of(node) is .Some(parts) { first = parts.first()? }
+    let start = first.location().start()
+    if text_of(first) is .Some((content, _)) {
+        if content.start() == content.end() { return .None }
+        start = content.start()
     }
-    // The line ends with `n` preceded by an odd backslash run.
-    let ends = rs.seq.last(line) == Option.Some('n') && ({
-        let r = ({
-            let o15_: u64 = 0
-            let v18_ = line[..line.len() - 1]
-            for i17_ in 0..v18_.len() {
-                let q16_ = v18_[v18_.len() - 1 - i17_]
-                let b = q16_
-                if !(b == '\\') { break }
-                o15_ += 1
+    let line_start = rn.cops.util.line_start_of(source, start)
+    // The node for `#@a` is its variable, which leaves out the `#`.
+    if start == line_start && first.as_embedded_variable_node() is .Some(embedded) { return .Some((embedded.variable().location().start(), end)) }
+    .Some((line_start, end))
+}
+
+/// The first through the last child that Prism's translation layer gives the
+/// heredoc.
+priv fn prism_body(node: prism.Node, opening: [u8], source: rn.source.SourceFile) -> Option<(u64, u64)> {
+    let is_literal = opening.ends_with(b"'")
+    let .Some(parts) = parts_of(node) else { return prism_child(node, is_literal) }
+    let first = parts.first()?
+    let begin: Option<u64> = .None
+    let end: u64 = 0
+    // It adds a `str` for the indentation that `<<~` takes off before `#{`.
+    if opening.starts_with(b"<<~") && first.kind() != .StringNode { begin = .Some(rn.cops.util.line_start_of(source, first.location().start())) }
+    for i in 0..parts.len() {
+        let .Some((from, to)) = prism_child(parts.at(i), is_literal) else { continue }
+        begin = .Some(begin ?? from)
+        end = to
+    }
+    if end == 0 { .None } else { .Some((begin?, end)) }
+}
+
+/// The range of the children made of one part, if there are any.
+priv fn prism_child(part: prism.Node, is_literal: bool) -> Option<(u64, u64)> {
+    if part.as_embedded_variable_node() is .Some(embedded) { return .Some((embedded.variable().location().start(), part.location().end())) }
+    let .Some((content, value)) = text_of(part) else { return .Some((part.location().start(), part.location().end())) }
+    let len = translated_len(content.as_slice(), value, is_literal)
+    if len == 0 { .None } else { .Some((content.start(), content.start() + len)) }
+}
+
+/// The source and the value of a part that is only text.
+priv fn text_of(part: prism.Node) -> Option<(prism.Location, [u8])> {
+    if part.as_string_node() is .Some(string) { return .Some((string.content_loc(), string.unescaped())) }
+    let command = part.as_x_string_node()?
+    .Some((command.content_loc(), command.unescaped()))
+}
+
+/// How much of a text's source gets into `str` nodes
+/// (`string_nodes_from_line_continuations`). There is one for each line, or
+/// lines joined by a `\`, as long as the value has lines left for it.
+priv fn translated_len(source: [u8], value: [u8], is_literal: bool) -> u64 {
+    let n = source.len()
+    if std.bytes.find_byte(source, 0, n, '\n') == n { return if value.is_empty() { 0 } else { n } }
+    let has_escapes = !is_literal && std.bytes.find_byte(source, 0, n, '\\') < n
+    let lines_left = line_count(value)
+    let len: u64 = 0
+    while len < n {
+        // An escaped line break makes another line of the value.
+        let lines: u64 = 1
+        let end = next_line(source, len)
+        if has_escapes {
+            lines += escaped_newlines(source[len..end])
+            while end < n && rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(source, end - 1) {
+                let start = end
+                end = next_line(source, start)
+                lines += escaped_newlines(source[start..end])
             }
-            o15_
-        })
-        r % 2 == 1
-    })
-    if ends && count > 0 { count -= 1 }
+        }
+        if lines > lines_left { break }
+        lines_left -= lines
+        len = end
+    }
+    len
+}
+
+/// Past the line break of the line that `start` is on.
+priv fn next_line(text: [u8], start: u64) -> u64 { std.num.min(std.bytes.find_byte(text, start, text.len(), '\n') + 1, text.len()) }
+
+/// `text.lines.size`
+priv fn line_count(text: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        count += 1
+        at = next_line(text, at)
+    }
     count
 }
 
-/// The `(begin, end)` of each `str` the translation layer's
-/// `string_nodes_from_line_continuations` makes of a string part, with
-/// whether its value is empty.
-pub fn line_pieces(unescaped: [u8], escaped: [u8], start: u64, non_interpolating: bool) -> Vec<(u64, u64, bool)> {
-    let unescaped = lines(unescaped)
-    let escaped = lines(escaped)
-    let out: Vec<(u64, u64, bool)> = []
-    let start = start
-    if non_interpolating {
-        let i19_: u64 = 0
-        for x20_ in escaped {
-            let (i, e) = (i19_, x20_)
-            i19_ += 1
-            let empty = (match rs.seq.get(unescaped, i) { .Some(u) => u.is_empty(), .None => true })
-            out.push((start, start + e.len(), empty))
-            start += e.len()
-        }
-        return out
-    }
-    let escaped_lengths: Vec<u64> = []
-    let normalized_lengths: Vec<u64> = []
-    let do_next: Vec<bool> = []
+/// How many `\n` escapes a line has, but for one at its very end.
+priv fn escaped_newlines(line: [u8]) -> u64 {
+    let count: u64 = 0
     let i: u64 = 0
-    while i < escaped.len() {
-        let j = i + 1
-        while j < escaped.len() && continued(escaped[j - 1]) { j += 1 }
-        let chunk = escaped[i..j]
-        let len: u64 = ({
-            let o22_: u64 = 0
-            for l in chunk {
-                let x21_ = l.len()
-                o22_ += x21_
-            }
-            o22_
-        })
-        escaped_lengths.push(len)
-        let count: u64 = ({
-            let o24_: u64 = 0
-            for l in chunk {
-                let x23_ = escaped_newlines(l)
-                o24_ += x23_
-            }
-            o24_
-        })
-        rs.seq.extend(mut normalized_lengths, Vec.filled(count + 1, 0))
-        normalized_lengths[normalized_lengths.len() - 1] = len
-        rs.seq.extend(mut do_next, Vec.filled(count + 1, false))
-        do_next[do_next.len() - 1] = true
-        i = j
-    }
-    let current: u64 = 0
-    let text_empty: bool = true
-    let emitted: u64 = 0
-    let i25_: u64 = 0
-    for x26_ in unescaped {
-        let (index, u) = (i25_, x26_)
-        i25_ += 1
-        if !(u.is_empty()) { text_empty = false }
-        current += (rs.seq.get(normalized_lengths, index) ?? 0)
-        if (rs.seq.get(do_next, index) ?? false) {
-            out.push((start, start + current, text_empty))
-            start += (rs.seq.get(escaped_lengths, emitted) ?? 0)
-            current = 0
-            text_empty = true
-            emitted += 1
+    while i + 2 < line.len() {
+        if line[i] != '\\' {
+            i += 1
+            continue
         }
+        if line[i + 1] == 'n' { count += 1 }
+        i += 2
     }
-    out
+    count
 }
 
-/// The raw end of `loc.heredoc_end`: the terminator without its line break.
-pub fn terminator_end(src: [u8], start: u64, end: u64) -> u64 {
-    let e = end
-    while e > start && rn.cops.util.is_space(src[e - 1]) { e -= 1 }
-    e
+/// How many whitespace characters start a text.
+priv fn leading_space(text: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && rn.cops.util.is_space(text[n]) { n += 1 }
+    n
 }
 
-/// The heredoc's locations, if `node` is a heredoc.
-pub fn Checker.heredoc(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Heredoc> {
-    let (opening, parts, closing): (prism.Location, Vec<Part>, prism.Location) = if node.as_string_node() is .Some(s) {
-        let c = s.content_loc()
-        let p = Part.Str { start: c.start(), end: c.end(), content: c.as_slice(), unescaped: s.unescaped().to_vec() }
-        ((match s.opening_loc() { .Some(t27_) => t27_, .None => return .None }), [p], (match s.closing_loc() { .Some(t28_) => t28_, .None => return .None }))
-    } else if node.as_interpolated_string_node() is .Some(s) {
-        ((match s.opening_loc() { .Some(t29_) => t29_, .None => return .None }), ({
-            let o31_: Vec<Part> = []
-            for p in s.parts().iter() {
-                let x30_ = part(p)
-                o31_.push(x30_)
-            }
-            o31_
-        }), (match s.closing_loc() { .Some(t32_) => t32_, .None => return .None }))
-    } else if node.as_x_string_node() is .Some(s) {
-        let c = s.content_loc()
-        let p = Part.Str { start: c.start(), end: c.end(), content: c.as_slice(), unescaped: s.unescaped().to_vec() }
-        (s.opening_loc(), [p], s.closing_loc())
-    } else {
-        let s = (match node.as_interpolated_x_string_node() { .Some(t33_) => t33_, .None => return .None })
-        (s.opening_loc(), ({
-            let o35_: Vec<Part> = []
-            for p in s.parts().iter() {
-                let x34_ = part(p)
-                o35_.push(x34_)
-            }
-            o35_
-        }), s.closing_loc())
+/// `indent_level`: the least indentation of the lines that are not blank.
+priv fn indent_level(text: [u8]) -> u64 {
+    let level: Option<u64> = .None
+    let start: u64 = 0
+    while start < text.len() {
+        let end = next_line(text, start)
+        let space = leading_space(text[start..end])
+        // Only a last line without a line break counts when blank.
+        if space < end - start || text[end - 1] != '\n' { level = .Some(std.num.min(level ?? space, space)) }
+        start = end
     }
-    let open = opening.as_slice()
-    if !open.starts_with(b"<<") { return .None }
-    let src = self__cx.file.source
-    let close_start = closing.start()
-    let close_end = closing.end()
-    let end = (close_start, terminator_end(src.raw, close_start, close_end))
-    let ranges = if self__cx.cfg.prism { self_.prism_children(self__cx, open, parts) } else { whitequark_children(src, parts, close_start) }
-    let body = match ranges {
-        .Some((b, e)) => (b, e)
-        .None => (close_start, close_start)
-    }
-    .Some(Heredoc { opening, body, end })
+    level ?? 0
 }
 
-/// `join(children.first, children.last)` of the translation layer's
-/// `visit_heredoc`.
-pub fn Checker.prism_children(self_: Checker, self__cx: CheckerCx, open: [u8], parts: [Part]) -> Option<(u64, u64)> {
-    let src = self__cx.file.source
-    let non_interpolating = open.ends_with(b"'")
-    let children: Vec<(u64, u64)> = []
-    if open.starts_with(b"<<~") && rs.seq.first_view(parts) is .Some(first) && !match first {
-        Part.Str { .. } => true
-        _ => false
-    } {
-        let s = first.start()
-        children.push((rn.cops.util.line_start_of(src, s), s))
-    }
-    for p in parts {
-        match p {
-            Part.Str { start, end, content, unescaped } => {
-                let (start, end) = (start, end)
-                if rs.seq.contains(content, '\n') {
-                    for (b, e, empty) in line_pieces(unescaped, content, start, non_interpolating) { if !empty { children.push((b, e)) } }
-                } else if !unescaped.is_empty() { children.push((start, end)) }
-            }
-            Part.Var { var_start, end, .. } => children.push((var_start, end))
-            Part.Other { start, end } => children.push((start, end))
-        }
-    }
-    let first = (match rs.seq.first(children) { .Some(t36_) => t36_, .None => return .None })
-    let last = (match rs.seq.last(children) { .Some(t37_) => t37_, .None => return .None })
-    .Some((std.num.min(first.0, last.0), std.num.max(first.1, last.1)))
+/// `squish_method?` of the parent: whether the heredoc is the receiver of a
+/// `squish` or `squish!` without arguments.
+priv fn is_squished(id: u32, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let .Some(call) = parent.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    id == parent.index() + 1
+        && (name == b"squish" || name == b"squish!")
+        && call.receiver().is_some()
+        && !rn.shapes.has_parser_args(call)
+        && !call.is_safe_navigation()
 }
 
-pub fn Checker.on_heredoc(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
-    let .Some(h) = self_.heredoc(self__cx, node) else { return }
-    let src = self__cx.file.source
-    let body = src.text(h.body.0, h.body.1)
-    if ({
-        let o39_ = true
-        for x38_ in rs.text.chars(body) {
-            let c = x38_
-            if !(match c {
-                '\0' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
-                _ => false
-            }) {
-                o39_ = false
-                break
-            }
-        }
-        o39_
-    }) { return }
-    let body_indent_level = indent_level(body).to_i64()
-    let open = h.opening.as_slice()
-    let indent_type: Option<u8> = match rs.seq.get(open, 2) {
-        .Some('~') => .Some('~')
-        .Some('-') => .Some('-')
-        _ => .None
+priv fn Configured.is_wrong(cop: Configured, heredoc: Heredoc, squished: bool, source: rn.source.SourceFile) -> bool {
+    if heredoc.indent_type == .Some('~') {
+        if heredoc.body_level == heredoc.base_level + cop.width { return false }
+    } else if heredoc.body_level != 0 && !squished {
+        return false
     }
-    let opener = h.opening.start()
-    let base = self_.base_indent_level(self__cx, opener)
-    let squish = self__cx.cfg.active_support && self_.squished.contains(opener)
-    if indent_type == Option.Some('~') {
-        if base + self__cx.cfg.width == body_indent_level { return }
-    } else if !(body_indent_level == 0 || squish) { return }
-    if self_.line_too_long(self__cx, body, base, body_indent_level) { return }
-    // register_offense
-    let opener_end = h.opening.end()
-    if self_.offending.any({ p42_ =>
-        let (b, e) = p42_
-        opener >= b && opener_end <= e
-    }) { return }
-    self_.offending.push(h.body)
-    let width = self__cx.cfg.width
-    let message = match indent_type {
-        .Some('~') => "Use ${width} spaces for indentation in a heredoc."
-        t => "Use ${width} spaces for indentation in a heredoc by using `<<~` instead of `${if t == Option.Some('-') { "<<-" } else { "<<" }}`."
+    !cop.is_line_too_long(heredoc, source)
+}
+
+/// `line_too_long?`: whether the correction would make a line longer than
+/// `Layout/LineLength` allows.
+priv fn Configured.is_line_too_long(cop: Configured, heredoc: Heredoc, source: rn.source.SourceFile) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let increase = (heredoc.base_level + cop.width).to_i64() - heredoc.body_level.to_i64()
+    let start = heredoc.begin
+    while start < heredoc.end {
+        let end = rn.cops.layout_empty_lines.text.line_end(source.raw, start, heredoc.end)
+        // A line has at least as many bytes as characters.
+        if (end - start).to_i64() + increase >= max && source.line_index().char_len(start, end).to_i64() + increase >= max { return true }
+        start = std.bytes.find_byte(source.raw, end, heredoc.end, '\n') + 1
     }
+    false
+}
+
+priv fn Configured.offense(cop: Configured, heredoc: Heredoc, squished: bool, source: rn.source.SourceFile) -> rn.offense.Offense {
     let edits: Vec<rn.offense.Edit> = []
-    if indent_type == Option.Some('~') || squish {
-        // adjust_squiggly
-        edits.push(rn.offense.Edit { begin: h.body.0, end: h.body.1, replacement: indented_body(buffer_bytes(src, h.body), body_indent_level.to_u64(), (base + width).to_u64()), replacement_json: Option<rn.offense.ReplacementJson>.None })
-        edits.push(rn.offense.Edit { begin: h.end.0, end: h.end.1, replacement: indented_end(buffer_bytes(src, h.end), base.to_u64()), replacement_json: Option<rn.offense.ReplacementJson>.None })
+    let message = "Use ${cop.width} spaces for indentation in a heredoc."
+    let is_squiggly = heredoc.indent_type == .Some('~')
+    if !is_squiggly {
+        let current = if heredoc.indent_type == .Some('-') { "<<-" } else { "<<" }
+        message = "Use ${cop.width} spaces for indentation in a heredoc by using `<<~` instead of `${current}`."
+        // `adjust_minus`
+        let opening = b"<<~".to_vec()
+        source.buffer_bytes(heredoc.opening.start() + current.len(), heredoc.opening.end(), mut opening)
+        edits.push(rn.offense.Edit.replace(heredoc.opening.start(), heredoc.opening.end(), move opening))
     }
-    if indent_type != Option.Some('~') {
-        // adjust_minus: `node.source.sub(/<<-?/, '<<~')`.
-        let rest = opener + if indent_type == Option.Some('-') { 3 } else { 2 }
-        let r = b"<<~".to_vec()
-        src.buffer_bytes(rest, opener_end, mut r)
-        edits.push(rn.offense.Edit { begin: opener, end: opener_end, replacement: r, replacement_json: Option<rn.offense.ReplacementJson>.None })
+    if is_squiggly || squished {
+        // `adjust_squiggly`
+        let body: Vec<u8> = []
+        source.buffer_bytes(heredoc.begin, heredoc.end, mut body)
+        edits.push(rn.offense.Edit.replace(heredoc.begin, heredoc.end, indented_body(body, heredoc.body_level, heredoc.base_level + cop.width)))
+        edits.push(rn.offense.Edit.replace(heredoc.terminator.0, heredoc.terminator.1, indented_end(heredoc, source)))
     }
-    // The corrector's flattened edits come in source order.
-    rs.seq.sort_by_key(mut edits, { e => e.begin })
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, h.body.0, h.body.1, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    rn.offense.Offense.new(COP_NAME, move message, heredoc.begin, heredoc.end).corrected_by(move edits)
 }
 
-/// `indent_level(processed_source.lines[line - 1])` for the opener's
-/// line.
-pub fn Checker.base_indent_level(self_: Checker, self__cx: CheckerCx, opener: u64) -> i64 {
-    let src = self__cx.file.source
-    let line = src.line_text(src.line_index().line_of(opener))
-    indent_level(line).to_i64()
-}
-
-/// `line_too_long?(node)`.
-pub fn Checker.line_too_long(self_: Checker, self__cx: CheckerCx, body: str, base: i64, actual: i64) -> bool {
-    let .Some(max) = self__cx.cfg.max_line_length else { return false }
-    if self__cx.cfg.allow_heredoc { return false }
-    let increase = base + self__cx.cfg.width - actual
-    // `lines.each_line.max_by { |line| line.chomp.size }.chomp`: the
-    // first longest line.
-    let longest: Option<u64> = Option<u64>.None
-    for l in rs.text.split_inclusive(body, '\n') {
-        let n = ({
-            let o44_: u64 = 0
-            for x43_ in rs.text.chars(chomp(l)) { o44_ += 1 }
-            o44_
-        })
-        if (match longest { .Some(m) => n > m, .None => true }) { longest = Option.Some(n) }
-    }
-    (longest ?? 0).to_i64() + increase >= max
-}
-
-/// `whitequark`'s `join(parts.first, parts.last)`.
-pub fn whitequark_children(src: rn.source.SourceFile, parts: [Part], close_start: u64) -> Option<(u64, u64)> {
-    let first = (match rs.seq.first_view(parts) { .Some(t45_) => t45_, .None => return .None })
-    let s = first.start()
-    let line_start = rn.cops.util.line_start_of(src, s)
-    let begin = match first {
-        Part.Var { start, var_start, .. } if start == line_start => var_start
-        Part.Str { start, end, .. } if start == end => return .None
-        _ => line_start
-    }
-    .Some((begin, close_start))
-}
-
-/// Ruby's `String#chomp` (no argument).
-pub fn chomp(s: str) -> view str {
-    if rs.text.strip_suffix(s, "\r\n") is .Some(r) { r } else if rs.text.strip_suffix(s, "\n") is .Some(r) { r } else { (rs.text.strip_suffix(s, "\r") ?? s) }
-}
-
-/// `Heredoc#indent_level`: the smallest leading `\s*` of the lines whose
-/// leading whitespace does not take the whole line through its `\n`.
-pub fn indent_level(s: str) -> u64 {
-    (rs.seq.min(({
-        let o48_: Vec<u64> = []
-        for line in rs.text.split_inclusive(s, '\n') {
-            let .Some(x49_) = ({
-                let ws = ({
-                    let o51_: u64 = 0
-                    for q52_ in rs.text.bytes(line) {
-                        let b = q52_
-                        if !(rn.cops.util.is_space(b)) { break }
-                        o51_ += 1
-                    }
-                    o51_
-                })
-                (if (!line[..ws].ends_with("\n")) { Option.Some(ws) } else { Option<u64>.None })
-            }) else { continue }
-            o48_.push(x49_)
+/// `indented_body`: `body.gsub(/^[^\S\r\n]{level}/, ' ' * correct)`
+priv fn indented_body(body: [u8], level: u64, correct: u64) -> Vec<u8> {
+    let indented: Vec<u8> = Vec.with_capacity(body.len() + 16)
+    let start: u64 = 0
+    while start < body.len() {
+        let end = next_line(body, start)
+        if end - start >= level && std.slice.all(body[start..start + level], { b => rn.cops.util.is_space(b) && b != '\r' && b != '\n' }) {
+            for _ in 0..correct { indented.push(' ') }
+            start += level
         }
-        o48_
-    })) ?? 0)
-}
-
-/// The range's text as Parser's buffer has it (`SourceFile.buffer_bytes`:
-/// re-encoded from the magic comment's encoding, CRLF as LF).
-pub fn buffer_bytes(src: rn.source.SourceFile, a53_: (u64, u64)) -> Vec<u8> {
-    let (begin, end) = a53_
-    let out = Vec.with_capacity(end - begin)
-    src.buffer_bytes(begin, end, mut out)
-    out
-}
-
-/// `body.gsub(/^[^\S\r\n]{level}/, ' ' * correct)`.
-pub fn indented_body(body: [u8], level: u64, correct: u64) -> Vec<u8> {
-    let out = Vec.with_capacity(body.len() + 16)
-    let at_line_start: bool = true
-    let i: u64 = 0
-    while i < body.len() {
-        if at_line_start {
-            at_line_start = false
-            let ws = ({
-                let o55_: u64 = 0
-                let n57_: u64 = 0
-                for q56_ in body[i..] {
-                    if n57_ >= level { break }
-                    n57_ += 1
-                    let b = q56_
-                    if !(match b {
-                        ' ' | '\t' | 0x0b | 0x0c => true
-                        _ => false
-                    }) { break }
-                    o55_ += 1
-                }
-                o55_
-            })
-            if ws == level {
-                rs.bytes.extend(mut out, Vec.filled(correct, 32u8))
-                i += level
-                continue
-            }
-        }
-        let b = body[i]
-        out.push(b)
-        if b == '\n' { at_line_start = true }
-        i += 1
+        indented.push_bytes(body[start..end])
+        start = end
     }
-    out
+    move indented
 }
 
-/// `indented_end(node)`.
-pub fn indented_end(end: [u8], correct: u64) -> Vec<u8> {
-    let level = ({
-        let o59_: u64 = 0
-        for q60_ in end {
-            let b = q60_
-            if !(rn.cops.util.is_space(b)) { break }
-            o59_ += 1
-        }
-        o59_
-    })
-    if level < correct {
-        let out: Vec<u8> = Vec.filled(correct, 32u8)
-        rs.bytes.extend(mut out, end[level..])
-        out
-    } else { end.to_vec() }
-}
-
-pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
-    if node.as_call_node() is .Some(node) {
-        let node = node
-        // `(send _ {:squish :squish!})` with the heredoc as receiver.
-        if node.receiver() is .Some(r) && match (node.name().as_slice()) {
-            k61_ if (k61_ == b"squish" || k61_ == b"squish!") => true
-            _ => false
-        } && node.arguments().is_none() && !(match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) && !(match node.call_operator_loc() { .Some(l) => l.as_slice() == b"&.", .None => false }) && self_.heredoc(self__cx, r).is_some() { let _ = self_.squished.insert(r.location().start()) }
-    } else if node.as_string_node() is .Some(node) {
-        let node = node
-        self_.on_heredoc(self__cx, node.as_node())
-    } else if node.as_interpolated_string_node() is .Some(node) {
-        let node = node
-        self_.on_heredoc(self__cx, node.as_node())
-    } else if node.as_x_string_node() is .Some(node) {
-        let node = node
-        self_.on_heredoc(self__cx, node.as_node())
-    } else if node.as_interpolated_x_string_node() is .Some(node) {
-        let node = node
-        self_.on_heredoc(self__cx, node.as_node())
+/// `indented_end`: a terminator is only ever moved to the right.
+priv fn indented_end(heredoc: Heredoc, source: rn.source.SourceFile) -> Vec<u8> {
+    let (begin, end) = heredoc.terminator
+    let level = leading_space(source.raw[begin..end])
+    let text: Vec<u8> = []
+    if level < heredoc.base_level {
+        text = Vec.filled(heredoc.base_level, ' ')
+        begin += level
     }
+    source.buffer_bytes(begin, end, mut text)
+    move text
 }

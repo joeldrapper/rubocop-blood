@@ -4,81 +4,52 @@ pub const COP_NAME: str = "Lint/TopLevelReturnWithArgument"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintTopLevelReturnWithArgument), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (blocks, lambdas, super, `return ()`); autocorrect a/A on rails/mastodon/discourse and the rubocop spec corpus." }
 
-pub const MSG: str = "Top level return with argument detected."
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintTopLevelReturnWithArgument(Box.new(Configured {})))
+}
 
 @derive(Copy)
-pub struct TopLevelReturnWithArgument {
+pub struct Configured {}
 
-}
-
-pub fn TopLevelReturnWithArgument.name(self_: TopLevelReturnWithArgument) -> str from {} { COP_NAME }
-
-pub fn TopLevelReturnWithArgument.configure(self_: TopLevelReturnWithArgument, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintTopLevelReturnWithArgumentCfg(Box.new(Cfg {})))
-}
-
-pub fn TopLevelReturnWithArgument.native_autocorrect(self_: TopLevelReturnWithArgument) -> bool { true }
-
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    // The old walk did not descend into blocks, lambdas and defs: a
-    // `return` is reached unless one of its ancestors is one of those.
-    for (id, node) in nodes.of(prism.Kind.ReturnNode) {
-        if !({
-            let o1_ = false
-            for x0_ in nodes.ancestors(id) {
-                let a = x0_
-                if (skips(nodes.node(a))) {
-                    o1_ = true
-                    break
-                }
-            }
-            o1_
-        }) { w.on_return(rs.opt.unwrap(node.as_return_node())) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ReturnNode) {
+        let .Some(node) = nodes.node(id).as_return_node() else { continue }
+        if !has_arguments(node) || !top_level(nodes, id) { continue }
+        let range = node.location()
+        let edit = rn.offense.Edit.replace(range.start(), range.end(), b"return")
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Top level return with argument detected.", range.start(), range.end(), .Some([edit])))
     }
-    w.offenses
+    move offenses
 }
 
-/// `return_node.arguments?` (see the module docs).
-pub fn has_arguments(node: prism.ReturnNode) -> bool {
-    let .Some(args) = node.arguments() else { return false }
-    match args.arguments().first() {
-        .None => false
-        .Some(first) => match first.as_parentheses_node() {
-            .None => true
-            .Some(p) => (match p.body() { .Some(b) => ({
-                (match b.as_statements_node() { .Some(st) => st.body().first().is_some(), .None => true })
-            }), .None => false })
-        }
+/// `return_node.arguments?`: `return ()` has none.
+priv fn has_arguments(node: prism.ReturnNode) -> bool {
+    let .Some(arguments) = node.arguments() else { return false }
+    let .Some(parentheses) = arguments.arguments().at(0).as_parentheses_node() else { return true }
+    let .Some(body) = parentheses.body() else { return false }
+    match body.as_statements_node() {
+        .Some(statements) => !statements.body().is_empty()
+        .None => true
     }
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
+/// `top_level_return?`: no `def` or block around it. Parser's block node holds
+/// the call the block is given to, so its receiver and arguments are inside.
+priv fn top_level(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        if node.kind() == .DefNode || node.kind() == .LambdaNode || has_block(node) { return false }
+        above = nodes.parent_node(node.index())
+    }
+    true
 }
 
-pub fn Walker.on_return(mut self_: Walker, node: prism.ReturnNode) {
-    if has_arguments(node) {
-        let loc = node.location()
-        let (begin, end) = (loc.start(), loc.end())
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: b"return".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-    }
-}
-
-/// Whether the old walk stopped at `node` (a call or `super` with a
-/// literal block, a lambda or a def) instead of descending into it.
-pub fn skips(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(node) {
-        (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    } else if node.as_super_node() is .Some(node) {
-        (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    } else if node.as_forwarding_super_node() is .Some(node) { node.block().is_some() } else {
-        node.as_lambda_node().is_some() || node.as_def_node().is_some()
-    }
+priv fn has_block(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call).is_some() }
+    if node.as_super_node() is .Some(call) { return call.block() is .Some(block) && block.kind() == .BlockNode }
+    node.as_forwarding_super_node() is .Some(call) && call.block().is_some()
 }

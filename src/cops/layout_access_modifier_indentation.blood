@@ -2,345 +2,94 @@ namespace rn.cops.layout_access_modifier_indentation
 
 pub const COP_NAME: str = "Layout/AccessModifierIndentation"
 
-@derive(Copy, Eq)
-pub enum Style {
-    Indent
-    Outdent
-}
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutAccessModifierIndentation), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus (20), src+default own config (123), stress configs outdent / IndentationWidth 4 / outdent+3 / IndentationWidth.Width 4 / tabs+width 1 (5352-5413 each), Prism 3.4 (62), adversarial (CRLF, BOM, multibyte, binary, tabs, heredocs, directives, numblock/itblock at Ruby 2.6-3.4); -a/-A identical. Bridge: unknown EnforcedStyle, non-integer width." }
 
-@derive(Copy)
-pub struct Config {
-    style: Style
-    /// `Alignment#configured_indentation_width`.
-    width: i64
-    indentation: rn.cops.util.alignment_corrector.Indentation
-    /// Parser emits `numblock` (target Ruby 2.7+) and `itblock` (3.4+).
-    numblock: bool
-    itblock: bool
-}
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct AccessModifierIndentation {
-
-}
-
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutAccessModifierIndentation), notes: "Verified 0 diffs: spec corpus (20), src+default own config (123), stress configs outdent / IndentationWidth 4 / outdent+3 / IndentationWidth.Width 4 / tabs+width 1 (5352-5413 each), Prism 3.4 (62), adversarial (CRLF, BOM, multibyte, binary, tabs, heredocs, directives, numblock/itblock at Ruby 2.6-3.4); -a/-A identical. Bridge: unknown EnforcedStyle, non-integer width." }
-
-pub fn AccessModifierIndentation.name(self_: AccessModifierIndentation) -> str from {} { COP_NAME }
-
-pub fn AccessModifierIndentation.native_autocorrect(self_: AccessModifierIndentation) -> bool { true }
-
-pub fn AccessModifierIndentation.configure(self_: AccessModifierIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match (match cop_config.get("EnforcedStyle") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }) {
-        .Some("indent") => Style.Indent
-        .Some("outdent") => Style.Outdent
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt(other)}")
-    }
-    // `cop_config['IndentationWidth'] ||
-    //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-    let own = cop_config.get("IndentationWidth")
-    let width_value = if (match own { .Some(v) => v.truthy(), .None => false }) { own } else {
-        let other = (match config.for_cop("Layout/IndentationWidth") { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })
-        if (match other { .Some(v) => v.truthy(), .None => false }) { other } else { Option<view rn.config.value.Value>.None }
-    }
-    let width = match width_value {
-        .None => 2
-        .Some(rn.config.value.Value.Int(i)) => i
-        .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
-    }
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = options.str("EnforcedStyle") ?? ""
+    if style != "indent" && style != "outdent" { return .Err("unsupported EnforcedStyle $style") }
     let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.LayoutAccessModifierIndentation(Box.new(Config { style, width, indentation: (match rn.cops.layout_indentation_consistency.indentation(config) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }), numblock: ruby >= 2.7, itblock: config.it_block() })))
+    .Ok(.LayoutAccessModifierIndentation(Box.new(Configured {
+        style: if style == "indent" { "Indent" } else { "Outdent" },
+        width: if style == "indent" { rn.cops.mixins.alignment.configured_indentation_width(options, config)? } else { 0 },
+        blanks: rn.cops.mixins.alignment.blanks(config),
+        has_numblock: ruby >= 2.7,
+        has_itblock: config.it_block(),
+    })))
 }
 
-pub fn Config.expected_indent_offset(self_: Config) -> i64 {
-    match self_.style {
-        Style.Outdent => 0
-        Style.Indent => self_.width
+pub struct Configured {
+    /// `style.capitalize`.
+    priv style: str
+    /// `expected_indent_offset`.
+    priv width: i64
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
+    /// Whether blocks with `_1` and with `it` are nodes of their own, which
+    /// this cop does not look at.
+    priv has_numblock: bool
+    priv has_itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let source = file.source
+    let nodes = file.nodes()
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    for (id, node) in nodes.of(.CallNode) {
+        let .Some(call) = node.as_call_node() else { continue }
+        if call.block().is_some() || !rn.shapes.is_bare_access_modifier_declaration(call) { continue }
+        let .Some(owner) = body_owner(nodes, id) else { continue }
+        let .Some((start, base)) = cop.base(nodes, owner) else { continue }
+        let begin = node.location().start()
+        if rn.cops.util.line0(source, begin) == rn.cops.util.line0(source, start) { continue }
+        let delta = cop.width - (rn.cops.mixins.alignment.effective_column(source, begin) - rn.cops.mixins.alignment.effective_column(source, base))
+        if delta == 0 || !rn.cops.mixins.macro_scope.in_macro_scope(file, id) { continue }
+        let end = node.location().end()
+        let offense = rn.offense.Offense.new(COP_NAME, "${cop.style} access modifiers like `${source.text(begin, end)}`.", begin, end)
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_node(begin, end, delta)))
     }
+    move offenses
 }
 
-pub fn Config.style_name(self_: Config) -> str from {} {
-    match self_.style {
-        Style.Indent => "Indent"
-        Style.Outdent => "Outdent"
+/// The node with a `begin` for a body that has the modifier as a child: one of
+/// two statements or more, or of one in parentheses.
+priv fn body_owner(nodes: rn.cops.nodes.NodeIndex, modifier: u32) -> Option<u32> {
+    let body = nodes.parent(modifier)?
+    let owner = nodes.parent(body)?
+    if nodes.kind(owner) == .ParenthesesNode {
+        body = nodes.parent(owner)?
+        if nodes.node(body).as_statements_node()?.body().len() != 1 { return .None }
+        return nodes.parent(body)
     }
+    if nodes.node(body).as_statements_node()?.body().len() < 2 { .None } else { .Some(owner) }
 }
 
-pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    // Only bare access modifiers are flagged: without one, skip the walk
-    // (its `in_macro_scope?` state machine stays as it is).
-    if !({
-        let o7_ = false
-        for x6_ in file.nodes().of(prism.Kind.CallNode) {
-            let (_, n) = x6_
-            if (bare_access_modifier_declaration(n)) {
-                o7_ = true
-                break
-            }
-        }
-        o7_
-    }) { return [] }
-    let (v, v_cx) = (Checker { bom_line1: file.source.raw[..].starts_with(b"\xEF\xBB\xBF"), strings: .None, scope_: true, here: true, saved: [], offenses: [] }, CheckerCx { cfg: self_, file })
-    v.visit(v_cx, file.parse.node())
-    v.offenses
-}
-
-pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
-
-/// `(send nil? {:public :protected :private :module_function})`.
-pub fn bare_access_modifier_declaration(node: prism.Node) -> bool {
-    let .Some(call) = node.as_call_node() else { return false }
-    call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() && rs.seq.contains(ACCESS_MODIFIERS, call.name().as_slice())
-}
-
-/// The children of a body that is a Parser `begin`, or `None`.
-pub fn begin_children(body: Option<prism.Node>) -> Option<Vec<prism.Node>> {
-    let stmts = (match (match body { .Some(t9_) => t9_, .None => return .None }).as_statements_node() { .Some(t8_) => t8_, .None => return .None })
-    let nodes: Vec<prism.Node> = ({
-        let o11_: Vec<prism.Node> = []
-        for x10_ in stmts.body().iter() { o11_.push(x10_) }
-        o11_
-    })
-    if nodes.len() >= 2 { return .Some(move nodes) }
-    if nodes.len() == 0 { return .None }
-    let paren = (match nodes[0].as_parentheses_node() { .Some(t12_) => t12_, .None => return .None })
-    .Some(match paren.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o15_: Vec<prism.Node> = []
-                for x14_ in s.body().iter() { o15_.push(x14_) }
-                o15_
-            })
-            .None => [b]
-        }
-    })
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cfg: view Config
-    file: view rn.cops.FileContext
-}
-
-pub struct Checker {
-    bom_line1: bool
-    strings: Option<rn.cops.util.alignment_corrector.StringRanges>
-    /// `in_macro_scope?` for the Parser node visited next.
-    scope_: bool
-    /// `in_macro_scope?` of the node just entered.
-    here: bool
-    saved: Vec<bool>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Prism nodes with no Parser node of their own: their children sit where
-/// they do.
-pub fn transparent(node: prism.Node) -> bool {
-    node.as_statements_node().is_some() || node.as_arguments_node().is_some() || node.as_else_node().is_some()
-}
-
-/// `RangeHelp#effective_column`.
-pub fn Checker.effective_column(self_: Checker, self__cx: CheckerCx, byte: u64) -> i64 {
-    let c = rn.cops.util.column(self__cx.file.source, byte).to_i64()
-    if self_.bom_line1 && rn.cops.util.line0(self__cx.file.source, byte) == 0 { c - 1 } else { c }
-}
-
-/// `check_body(body, node)` for a node starting at `node_start` whose
-/// indentation base starts at `base`; `scope` is `in_macro_scope?` of the
-/// body's children.
-pub fn Checker.check_body(mut self_: Checker, self__cx: CheckerCx, body: Option<prism.Node>, node_start: u64, base: u64, scope_: bool) {
-    if !scope_ { return }
-    let .Some(children) = begin_children(body) else { return }
-    let src = self__cx.file.source
-    let node_line = rn.cops.util.line0(src, node_start)
-    for q16_ in children {
-        let c = q16_
-        if !(bare_access_modifier_declaration(c)) { continue }
-        let child = q16_
-        let (b, e) = rn.cops.util.alignment_corrector.node_range(child)
-        if rn.cops.util.line0(src, b) == node_line { continue }
-        let offset = self_.effective_column(self__cx, b) - self_.effective_column(self__cx, base)
-        let delta = self__cx.cfg.expected_indent_offset() - offset
-        if delta == 0 { continue }
-        if self_.strings.is_none() { self_.strings = .Some(rn.cops.util.alignment_corrector.StringRanges.new(src.raw, self__cx.file.parse)) }
-        let .Some(strings) = self_.strings else { continue }
-        let edits = rn.cops.util.alignment_corrector.correct(src.raw, strings, b, e, delta, false, self__cx.cfg.indentation)
-        let corrector = rn.cops.util.alignment_corrector.corrector(src.raw, { c => rn.cops.util.alignment_corrector.correct_into(mut c, src.raw, strings, b, e, delta, false, self__cx.cfg.indentation) })
-        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "${self__cx.cfg.style_name()} access modifiers like `${src.text(b, e)}`.", begin: b, end: e, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
-    }
-}
-
-/// Visits `node` as a child whose `in_macro_scope?` is `scope`.
-pub fn Checker.visit_in(mut self_: Checker, self__cx: CheckerCx, node: prism.Node, scope_: bool) needs { std.sys.Env } {
-    let s = self_.scope_
-    self_.scope_ = scope_
-    self_.visit(self__cx, node)
-    self_.scope_ = s
-}
-
-/// A Parser `block` (a call or `super` with a literal block): `here` is
-/// its `in_macro_scope?`, `ctor` whether it is a `Class.new`-style block.
-pub fn Checker.block(mut self_: Checker, self__cx: CheckerCx, block: prism.BlockNode, node_start: u64, here: bool, ctor: bool) needs { std.sys.Env } {
-    let body_scope = here || ctor
-    let kind = rn.shapes.block_kind(block)
-    let is_block = match kind {
-        rn.shapes.BlockKind.Block => true
-        rn.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
-        rn.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
-    }
-    if is_block {
-        self_.check_body(self__cx, block.body(), node_start, block.closing_loc().start(), body_scope)
-    }
-    if block.parameters() is .Some(p) { self_.visit_in(self__cx, p, false) }
-    if block.body() is .Some(b) { self_.visit_in(self__cx, b, body_scope) }
-}
-
-pub fn Checker.class_like(mut self_: Checker, self__cx: CheckerCx, start: u64, keyword: prism.Location, body: Option<prism.Node>) {
-    self_.check_body(self__cx, body, start, keyword.start(), true)
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
-    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
-}
-
-pub fn Checker.visit_direct(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
+/// Where a class, module or block starts, and what its modifiers are indented
+/// from: `indentation_base_range`.
+priv fn Configured.base(cop: Configured, nodes: rn.cops.nodes.NodeIndex, owner: u32) -> Option<(u64, u64)> {
+    let node = nodes.node(owner)
+    let start = node.location().start()
     match node.kind() {
-        .ProgramNode => self_.visit_program_node(self__cx, rs.opt.unwrap(node.as_program_node()))
-        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
-        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
-        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
-        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Checker.visit_below(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Checker.visit_branch_node_enter(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
-    self_.saved.push(self_.scope_)
-    self_.here = self_.scope_
-    if !transparent(node) { self_.scope_ = false }
-}
-
-pub fn Checker.visit_branch_node_leave(mut self_: Checker, self__cx: CheckerCx) { self_.scope_ = (self_.saved.try_pop() ?? false) }
-
-pub fn Checker.visit_program_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ProgramNode) needs { std.sys.Env } {
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ClassNode) needs { std.sys.Env } {
-    self_.class_like(self__cx, node.location().start(), node.class_keyword_loc(), node.body())
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_module_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ModuleNode) needs { std.sys.Env } {
-    self_.class_like(self__cx, node.location().start(), node.module_keyword_loc(), node.body())
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_singleton_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SingletonClassNode) needs { std.sys.Env } {
-    self_.class_like(self__cx, node.location().start(), node.class_keyword_loc(), node.body())
-    self_.scope_ = true
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { std.sys.Env } {
-    let here = self_.here
-    // The receiver and arguments are children of the Parser `send`.
-    let ctor = rn.shapes.is_class_constructor_send(node)
-    if node.receiver() is .Some(r) { self_.visit_in(self__cx, r, ctor) }
-    if node.arguments() is .Some(a) { self_.visit_in(self__cx, a.as_node(), ctor) }
-    if node.block() is .Some(b) {
-        match b.as_block_node() {
-            .Some(block) => {
-                self_.block(self__cx, block, node.location().start(), here, ctor)
-            }
-            .None => self_.visit_in(self__cx, b, ctor)
+        .ClassNode | .ModuleNode | .SingletonClassNode => .Some((start, start))
+        .BlockNode => {
+            let block = node.as_block_node()?
+            if !cop.is_plain(block.parameters()) { return .None }
+            .Some((nodes.parent_node(owner)?.location().start(), block.closing_loc().start()))
         }
-    }
-}
-
-pub fn Checker.visit_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SuperNode) needs { std.sys.Env } {
-    let here = self_.here
-    if node.arguments() is .Some(a) { self_.visit_in(self__cx, a.as_node(), false) }
-    if node.block() is .Some(b) {
-        match b.as_block_node() {
-            .Some(block) => {
-                self_.block(self__cx, block, node.location().start(), here, false)
-            }
-            .None => self_.visit_in(self__cx, b, false)
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            if cop.is_plain(lambda.parameters()) { .Some((start, lambda.closing_loc().start())) } else { .None }
         }
+        _ => .None
     }
 }
 
-pub fn Checker.visit_forwarding_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ForwardingSuperNode) needs { std.sys.Env } {
-    let here = self_.here
-    if node.block() is .Some(block) {
-        self_.block(self__cx, block, node.location().start(), here, false)
-    }
-}
-
-pub fn Checker.visit_lambda_node(mut self_: Checker, self__cx: CheckerCx, node: prism.LambdaNode) needs { std.sys.Env } {
-    let here = self_.here
-    let kind_is_block = match node.parameters() {
-        .Some(p) if p.as_numbered_parameters_node().is_some() => !self__cx.cfg.numblock
-        .Some(p) if p.as_it_parameters_node().is_some() => !self__cx.cfg.itblock
+priv fn Configured.is_plain(cop: Configured, move parameters: Option<prism.Node>) -> bool {
+    let .Some(list) = parameters else { return true }
+    match list.kind() {
+        .NumberedParametersNode => !cop.has_numblock
+        .ItParametersNode => !cop.has_itblock
         _ => true
     }
-    if kind_is_block {
-        self_.check_body(self__cx, node.body(), node.location().start(), node.closing_loc().start(), here)
-    }
-    if node.parameters() is .Some(p) { self_.visit_in(self__cx, p, false) }
-    if node.body() is .Some(b) { self_.visit_in(self__cx, b, here) }
-}
-
-pub fn Checker.visit_if_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { std.sys.Env } {
-    let here = self_.here
-    let scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
-    self_.visit_in(self__cx, node.predicate(), scope_)
-    if node.statements() is .Some(s) { self_.visit_in(self__cx, s.as_node(), here) }
-    if node.subsequent() is .Some(s) { self_.visit_in(self__cx, s, here) }
-}
-
-pub fn Checker.visit_unless_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) needs { std.sys.Env } {
-    let here = self_.here
-    let scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
-    self_.visit_in(self__cx, node.predicate(), scope_)
-    if node.statements() is .Some(s) { self_.visit_in(self__cx, s.as_node(), here) }
-    if node.else_clause() is .Some(s) { self_.visit_in(self__cx, s.as_node(), here) }
-}
-
-pub fn Checker.visit_begin_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) needs { std.sys.Env } {
-    // `begin ... end` without `rescue`/`ensure` is a `kwbegin` wrapper;
-    // otherwise the statements sit in a `rescue`/`ensure`.
-    if node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none() { self_.scope_ = self_.here }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Checker.visit_parentheses_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ParenthesesNode) needs { std.sys.Env } {
-    self_.scope_ = self_.here
-    self_.visit_below(self__cx, node.as_node())
 }

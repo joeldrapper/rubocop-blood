@@ -1,117 +1,61 @@
 namespace rn.cops.layout_end_of_line
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutEndOfLine), status: rn.cops.Status.Verified, notes: "`native` is `lf`, as upstream on Linux.", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/EndOfLine"
 
-pub const MSG_DETECTED: str = "Carriage return character detected."
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: .Some(.LayoutEndOfLine), status: .Verified, notes: "`native` is `lf`, as upstream on Linux.", ..rn.cops.Cop.BRIDGE }
 
-pub const MSG_MISSING: str = "Carriage return character missing."
+priv const DETECTED: str = "Carriage return character detected."
+priv const MISSING: str = "Carriage return character missing."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(style) = options.str("EnforcedStyle") else { return .Err("unsupported EnforcedStyle") }
+    // `ConfigurableEnforcedStyle#style` raises for a style that is not supported.
+    if options.get("SupportedStyles").is_some() && !options.strings("SupportedStyles").any({ name => name == style }) {
+        return .Err("EnforcedStyle ${style} not in SupportedStyles")
+    }
+    match style {
+        "native" | "lf" => .Ok(.LayoutEndOfLine(Box.new(Configured { crlf: false })))
+        "crlf" => .Ok(.LayoutEndOfLine(Box.new(Configured { crlf: true })))
+        _ => .Err("unsupported EnforcedStyle ${style}")
+    }
+}
 
 @derive(Copy)
-pub struct EndOfLine {
-
+pub struct Configured {
+    /// The style is `crlf`, not `lf`.
+    crlf: bool
 }
 
-@derive(Copy, Eq)
-pub enum Style {
-    Lf
-    Crlf
-}
-
-@derive(Copy)
-pub struct Settings {
-    /// The effective style (`native` resolved).
-    style: Style
-}
-
-pub fn EndOfLine.name(self_: EndOfLine) -> str from {} { COP_NAME }
-
-pub fn EndOfLine.configure(self_: EndOfLine, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let name = match (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) {
-        .Some(s) => s
-        .None => return .Err("unsupported EnforcedStyle")
-    }
-    let style = match name {
-        "native" | "lf" => Style.Lf
-        "crlf" => Style.Crlf
-        other => return .Err("unsupported EnforcedStyle ${other}")
-    }
-    // `ConfigurableEnforcedStyle#style` raises for a style missing from
-    // `SupportedStyles`; let the bridge reproduce that.
-    if cop_config.get("SupportedStyles").is_some() && !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
-    .Ok(rn.cops.ConfiguredCop.LayoutEndOfLineSettings(Box.new(Settings { style })))
-}
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
-    let src = file.source
-    // No line can offend (and the tokens need not be lexed).
-    if src.raw.is_empty() || (self_.style == Style.Lf && !src.raw.contains('\r')) { return [] }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let raw = file.source.raw
+    if raw.is_empty() || !cop.crlf && std.bytes.find_byte(raw, 0, raw.len(), '\r') == raw.len() { return [] }
     let tokens = file.tokens()
-    let last_line = match rs.seq.last_view(tokens.as_slice()) {
-        .Some(t) => tokens.line(t)
-        .None => src.line_count()
-    }
-    match check(src, self_.style, last_line) {
-        .Some(o) => [o]
+    let count = if tokens.len() == 0 { file.source.line_count() } else { tokens.line(tokens.as_slice()[tokens.len() - 1]) }
+    match move cop.first_offense(file.source, count) {
+        .Some(offense) => [move offense]
         .None => []
     }
 }
 
-/// `on_new_investigation` with the last checked line (1-based) known.
-pub fn check(src: rn.source.SourceFile, style: Style, last_line: u64) -> Option<rn.offense.Offense> {
-    let raw = src.raw[..]
-    let start: u64 = 0
-    let index: u64 = 0
-    while start < raw.len() && index < last_line {
-        let end = (match ({
-            let o5_: Option<u64> = .None
-            let i6_: u64 = 0
-            for x4_ in raw[start..] {
-                let b = x4_
-                if (b == '\n') {
-                    o5_ = .Some(i6_)
-                    break
-                }
-                i6_ += 1
-            }
-            o5_
-        }) { .Some(p) => start + p + 1, .None => raw.len() })
-        let line = raw[start..end]
-        if offense_message(style, line) is .Some(msg) && !(style == Style.Crlf && index == last_line - 1 && !line.ends_with(b"\n")) {
-            // `line.length` counts the CR of a CRLF, which the buffer's
-            // characters do not: the range runs one character further.
-            let end = if line.ends_with(b"\r\n") { byte_at_char(src, src.line_index().char_offset(end) + 1) } else { end }
-            return .Some(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: msg, begin: start, end, ..rn.offense.Offense.default() })
+/// Upstream looks at the lines up to the last token's, and stops at the first
+/// offense.
+priv fn Configured.first_offense(cop: Configured, source: rn.source.SourceFile, count: u64) -> Option<rn.offense.Offense> {
+    let raw = source.raw
+    let begin: u64 = 0
+    for line in 0..count {
+        if begin == raw.len() { return .None }
+        let end = std.num.min(std.bytes.find_byte(raw, begin, raw.len(), '\n') + 1, raw.len())
+        let text = raw[begin..end]
+        let has_return = text.ends_with(b"\r\n")
+        // `unimportant_missing_cr?`: the last line may have no line break.
+        let is_wrong = if cop.crlf { !has_return && (line + 1 < count || text.ends_with(b"\n")) } else { has_return || text.ends_with(b"\r") }
+        if is_wrong {
+            // The range has the length of the raw line, but the buffer has one
+            // character less for a CRLF: it takes in one from the next line.
+            if has_return { end = rn.cops.util.byte_at_char(source, source.line_index().char_offset(end) + 1) }
+            return .Some(rn.offense.Offense.new(COP_NAME, if cop.crlf { MISSING.clone() } else { DETECTED.clone() }, begin, end))
         }
-        start = end
-        index += 1
+        begin = end
     }
     .None
-}
-
-pub fn offense_message(style: Style, line: [u8]) -> Option<str> {
-    match style {
-        Style.Lf => if line.ends_with(b"\r") || line.ends_with(b"\r\n") { .Some(MSG_DETECTED.clone()) } else { .None }
-        Style.Crlf => if !line.ends_with(b"\r\n") { .Some(MSG_MISSING.clone()) } else { .None }
-    }
-}
-
-/// The byte offset of the buffer character offset `chars`, on a character
-/// boundary and before the CR of a CRLF, or past the end of the file as
-/// `LineIndex.char_offset` counts overflow.
-pub fn byte_at_char(src: rn.source.SourceFile, chars: u64) -> u64 {
-    let idx = src.line_index()
-    let raw = src.raw[..]
-    let total = idx.char_offset(raw.len())
-    if chars >= total { return raw.len() + (chars - total) }
-    // First byte whose character offset exceeds `chars`; the one before it
-    // is the last byte at `chars`, which starts a character.
-    let (lo, hi) = (0u64, raw.len())
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if idx.char_offset(mid) <= chars { lo = mid + 1 } else { hi = mid }
-    }
-    let b = lo - 1
-    if raw[b] == '\n' && b > 0 && raw[b - 1] == '\r' { b - 1 } else { b }
 }

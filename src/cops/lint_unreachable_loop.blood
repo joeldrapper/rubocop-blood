@@ -2,403 +2,231 @@ namespace rn.cops.lint_unreachable_loop
 
 pub const COP_NAME: str = "Lint/UnreachableLoop"
 
-pub const MSG: str = "This loop will have at most one iteration."
-
-/// `enumerable_method?` (`Enumerable.instance_methods + [:each]` on Ruby
-/// 3.3), `enumerator_method?` (plus any `each_` prefix) and `:loop`.
-pub const LOOP_METHODS: [[u8]; 69] = [b"all?", b"any?", b"chain", b"chunk", b"chunk_while", b"collect", b"collect_concat", b"compact", b"count", b"cycle", b"detect", b"downto", b"drop", b"drop_while", b"each", b"each_cons", b"each_entry", b"each_slice", b"each_with_index", b"each_with_object", b"entries", b"filter", b"filter_map", b"find", b"find_all", b"find_index", b"first", b"flat_map", b"grep", b"grep_v", b"group_by", b"include?", b"inject", b"lazy", b"loop", b"map", b"map!", b"max", b"max_by", b"member?", b"min", b"min_by", b"minmax", b"minmax_by", b"none?", b"one?", b"partition", b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"slice_after", b"slice_before", b"slice_when", b"sort", b"sort_by", b"sum", b"take", b"take_while", b"tally", b"times", b"to_a", b"to_h", b"to_set", b"uniq", b"upto", b"zip"]
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnreachableLoop), notes: "0 diffs: spec corpus, 5 repos (own/default config), AllowedPatterns [] / string patterns / IgnoredPatterns on default repos, 66-offense edge corpus (siblings, or/next, unless, in guards, kwbegin, parens, each_*, &., Kernel)" }
 
-@derive(Copy)
-pub struct UnreachableLoop {
+/// The methods `loop_method?` knows by name: `enumerable_method?`
+/// (`Enumerable.instance_methods + [:each]` on Ruby 3.3),
+/// `enumerator_method?` and `loop`. It takes any `each_*` too.
+const LOOP_METHODS: [[u8]; 69] = [
+    b"all?", b"any?", b"chain", b"chunk", b"chunk_while", b"collect", b"collect_concat", b"compact", b"count", b"cycle", b"detect", b"downto",
+    b"drop", b"drop_while", b"each", b"each_cons", b"each_entry", b"each_slice", b"each_with_index", b"each_with_object", b"entries", b"filter",
+    b"filter_map", b"find", b"find_all", b"find_index", b"first", b"flat_map", b"grep", b"grep_v", b"group_by", b"include?", b"inject", b"lazy",
+    b"loop", b"map", b"map!", b"max", b"max_by", b"member?", b"min", b"min_by", b"minmax", b"minmax_by", b"none?", b"one?", b"partition",
+    b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"slice_after", b"slice_before", b"slice_when", b"sort",
+    b"sort_by", b"sum", b"take", b"take_while", b"tally", b"times", b"to_a", b"to_h", b"to_set", b"uniq", b"upto", b"zip",
+]
 
+const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LintUnreachableLoop(Box.new(Configured { allowed: rn.cops.util.allowed_patterns(options)? })))
 }
 
-pub struct Cfg {
-    patterns: Vec<rn.config.value.Regexp>
+pub struct Configured {
+    /// `AllowedPatterns`, matched against a loop method's call.
+    allowed: Vec<rn.config.value.Regexp>
 }
 
-pub fn UnreachableLoop.name(self_: UnreachableLoop) -> str from {} { COP_NAME }
-
-pub fn UnreachableLoop.configure(self_: UnreachableLoop, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    .Ok(rn.cops.ConfiguredCop.LintUnreachableLoopCfg(Box.new(Cfg { patterns: (match rn.cops.util.allowed_patterns(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.ForNode, prism.Kind.CallNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
+    let search = Search { cop, source: file.source }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.WhileNode, .UntilNode, .ForNode, .CallNode]) {
+        let node = nodes.node(id)
+        if search.runs_once(node) {
+            let range = node.location()
+            offenses.push(rn.offense.Offense { severity: .Warning, ..rn.offense.Offense.new(COP_NAME, "This loop will have at most one iteration.", range.start(), range.end()) })
+        }
+    }
+    move offenses
 }
 
-/// A left sibling of a lone loop-body statement (a child of the loop node).
-pub enum Sibling {
-    Node(prism.Node)
-    /// The `send` part of a block's call, given as its receiver and
-    /// arguments (its descendants).
-    Send(Vec<prism.Node>)
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
+struct Search {
+    cop: view Configured
+    source: view rn.source.SourceFile
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
-
-/// The `send` branch of `break_command?`.
-pub fn flow_command(call: prism.CallNode) -> bool {
-    !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() && rs.seq.contains(FLOW_COMMANDS, call.name().as_slice()) && (match call.receiver() { .Some(r) => rn.shapes.is_global_const(r, [b"Kernel"]), .None => true })
-}
-
-pub fn stmts(s: Option<prism.StatementsNode>) -> Vec<prism.Node> {
-    ((match s { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o2_: Vec<prism.Node> = []
-        for x1_ in s.body().iter() { o2_.push(x1_) }
-        o2_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-}
-
-/// The children of a Parser `begin`/`kwbegin` node, or `None` when `node`
-/// is neither. A `kwbegin` with `rescue`/`ensure` holds that one node.
-pub fn begin_children(node: prism.Node) -> Option<Vec<prism.Node>> {
-    if node.as_parentheses_node() is .Some(p) {
-        return .Some(match p.body() {
-            .None => []
-            .Some(b) => match b.as_statements_node() {
-                .Some(s) => ({
-                    let o4_: Vec<prism.Node> = []
-                    for x3_ in s.body().iter() { o4_.push(x3_) }
-                    o4_
-                })
-                .None => [b]
-            }
-        })
+/// `check`: whether the body always leaves the loop, with no `next` or `redo`
+/// before it does.
+priv fn Search.runs_once(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    let .Some(body) = loop_body(node) else { return false }
+    let statements = body.body()
+    let alone = statements.len() == 1
+    // A parenthesized body is a `begin`, whose children upstream checks.
+    if alone && statements.at(0).as_parentheses_node() is .Some(group) {
+        let .Some(inner) = group.body() else { return false }
+        let .Some(list) = inner.as_statements_node() else { return false }
+        statements = list.body()
+        alone = false
     }
-    let b = (match node.as_begin_node() { .Some(t5_) => t5_, .None => return .None })
-    (match b.begin_keyword_loc() { .Some(t6_) => t6_, .None => return .None })
-    if b.rescue_clause().is_some() || b.ensure_clause().is_some() { return .Some([]) }
-    .Some(stmts(b.statements()))
+    let .Some(exit) = search.first_break(statements) else { return false }
+    if node.as_call_node() is .Some(call) && !search.is_loop_method(call) { return false }
+    // The left siblings of a body that is one statement are the other children
+    // of the loop.
+    let continues = if alone { search.head_continues(node) } else { search.any_continues(statements, exit) }
+    !continues && !ends_in_continue_keyword(statements.at(exit))
 }
 
-/// `loop_method?` on a call carrying a literal block.
-pub fn Walker.loop_method(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> bool needs { rx.Cache } {
-    let name = call.name()
-    let name = name.as_slice()
-    if rn.shapes.literal_block(call).is_none() || !(rs.seq.contains(LOOP_METHODS, name) || name.starts_with(b"each_")) { return false }
-    let (b, e) = rn.shapes.send_range(call)
-    let src = self__cx.file.source.text(b, e)
-    !self__cx.cfg.patterns.any({ p => p.is_match(src) })
+priv fn loop_body(node: prism.Node) -> Option<prism.StatementsNode> {
+    match node.kind() {
+        .WhileNode => node.as_while_node()?.statements()
+        .UntilNode => node.as_until_node()?.statements()
+        .ForNode => node.as_for_node()?.statements()
+        _ => rn.shapes.literal_block(node.as_call_node()?)?.body()?.as_statements_node()
+    }
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, body: Option<prism.Node>, move loop_siblings: Vec<Sibling>) needs { rx.Cache } {
-    let list: Vec<prism.Node> = match body {
-        .None => return
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o10_: Vec<prism.Node> = []
-                for x9_ in s.body().iter() { o10_.push(x9_) }
-                o10_
-            })
-            .None => return
-        }
-    }
-    let (statements, lone) = match list {
-        s11_ if s11_.len() == 1 => {
-            let one = s11_[0]
-            match one.as_parentheses_node() {
-                .Some(_) => ((begin_children(one) ?? []), false)
-                .None => (list, true)
-            }
-        }
-        _ => (list, false)
-    }
-    let .Some(i) = ({
-        let o13_: Option<u64> = .None
-        let i14_: u64 = 0
-        for x12_ in statements {
-            let s = x12_
-            if (self_.break_statement(self__cx, s)) {
-                o13_ = .Some(i14_)
-                break
-            }
-            i14_ += 1
-        }
-        o13_
-    }) else { return }
-    let preceded = if lone {
-        loop_siblings.any({ s => match s {
-            Sibling.Node(n) => self_.continue_sibling(self__cx, n)
-            Sibling.Send(parts) => {
-                let v = ContinueSearch.default()
-                for p in parts { v.visit(p) }
-                v.found
-            }
-        } })
-    } else { self_.preceded(self__cx, statements[..i]) }
-    if preceded || conditional_continue_keyword(statements[i]) { return }
-    let loc = node.location()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+/// `loop_method?`.
+priv fn Search.is_loop_method(search: Search, call: prism.CallNode) -> bool needs { rx.Cache } {
+    if rn.shapes.literal_block(call).is_none() { return false }
+    let method = call.name().as_slice()
+    if !method.starts_with(b"each_") && !std.slice.any(LOOP_METHODS, { name => name == method }) { return false }
+    if search.cop.allowed.is_empty() { return true }
+    let (begin, end) = rn.shapes.send_range(call)
+    let text = search.source.text(begin, end)
+    !search.cop.allowed.any({ pattern => pattern.is_match(text) })
+}
+
+/// The index of the first statement for which `break_statement?` holds.
+priv fn Search.first_break(search: Search, statements: prism.NodeList) -> Option<u64> needs { rx.Cache } {
+    for i in 0..statements.len() { if search.breaks(statements.at(i)) { return .Some(i) } }
+    .None
 }
 
 /// `break_statement?`.
-pub fn Walker.break_statement(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool needs { rx.Cache } {
-    if node.as_return_node().is_some() || node.as_break_node().is_some() { return true }
-    if node.as_call_node() is .Some(call) { return flow_command(call) }
-    if begin_children(node) is .Some(children) { return self_.begin_breaks(self__cx, children) }
-    if node.as_if_node() is .Some(n) {
-        let else_branch: Option<Vec<prism.Node>> = match n.subsequent() {
-            .None => Option<Vec<prism.Node>>.None
-            .Some(s) => match s.as_else_node() {
-                .Some(e) => Option<Vec<prism.Node>>.Some(stmts(e.statements()))
-                .None => Option<Vec<prism.Node>>.Some([s])
-            }
+priv fn Search.breaks(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    match node.kind() {
+        .ReturnNode | .BreakNode => true
+        .CallNode => node.as_call_node() is .Some(call) && is_flow_command(call)
+        .StatementsNode => search.body_breaks(node.as_statements_node())
+        .ParenthesesNode => node.as_parentheses_node() is .Some(group) && group.body() is .Some(body) && search.breaks(body)
+        .BeginNode => {
+            let .Some(group) = node.as_begin_node() else { return false }
+            if group.begin_keyword_loc().is_none() || group.rescue_clause().is_some() || group.ensure_clause().is_some() { return false }
+            search.body_breaks(group.statements())
         }
-        return self_.check_if(self__cx, Option<Vec<prism.Node>>.Some(stmts(n.statements())), move else_branch)
+        .IfNode => node.as_if_node() is .Some(branch) && branch.subsequent() is .Some(other) && search.breaks(other) && search.body_breaks(branch.statements())
+        .ElseNode => search.else_breaks(node.as_else_node())
+        .UnlessNode => node.as_unless_node() is .Some(branch) && search.else_breaks(branch.else_clause()) && search.body_breaks(branch.statements())
+        .CaseNode => node.as_case_node() is .Some(branches) && search.else_breaks(branches.else_clause()) && search.all_break(branches.conditions())
+        .CaseMatchNode => node.as_case_match_node() is .Some(branches) && search.else_breaks(branches.else_clause()) && search.all_break(branches.conditions())
+        _ => false
     }
-    if node.as_unless_node() is .Some(n) {
-        let else_branch = (match n.else_clause() { .Some(e) => Option<Vec<prism.Node>>.Some(stmts(e.statements())), .None => Option<Vec<prism.Node>>.None })
-        return self_.check_if(self__cx, move else_branch, Option<Vec<prism.Node>>.Some(stmts(n.statements())))
+}
+
+/// Whether one of the statements breaks and none before it continues.
+priv fn Search.body_breaks(search: Search, body: Option<prism.StatementsNode>) -> bool needs { rx.Cache } {
+    let .Some(statements) = body else { return false }
+    let list = statements.body()
+    search.first_break(list) is .Some(exit) && !search.any_continues(list, exit)
+}
+
+priv fn Search.else_breaks(search: Search, clause: Option<prism.ElseNode>) -> bool needs { rx.Cache } {
+    clause is .Some(clause) && search.body_breaks(clause.statements())
+}
+
+/// Whether every `when` or `in` breaks.
+priv fn Search.all_break(search: Search, branches: prism.NodeList) -> bool needs { rx.Cache } {
+    for i in 0..branches.len() {
+        let branch = branches.at(i)
+        let body: Option<prism.StatementsNode> = if branch.as_when_node() is .Some(clause) {
+            clause.statements()
+        } else if branch.as_in_node() is .Some(clause) {
+            clause.statements()
+        } else {
+            .None
+        }
+        if !search.body_breaks(body) { return false }
     }
-    if node.as_case_node() is .Some(n) {
-        let bodies = ({
-            let o18_: Vec<Vec<prism.Node>> = []
-            for c in n.conditions().iter() {
-                let x17_ = stmts((match c.as_when_node() { .Some(w) => w.statements(), .None => Option<prism.StatementsNode>.None }))
-                o18_.push(x17_)
-            }
-            o18_
-        })
-        return self_.check_case(self__cx, (match n.else_clause() { .Some(e) => Option<Vec<prism.Node>>.Some(stmts(e.statements())), .None => Option<Vec<prism.Node>>.None }), move bodies)
+    true
+}
+
+/// The `send` branch of `break_command?`.
+priv fn is_flow_command(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if !std.slice.any(FLOW_COMMANDS, { name => name == method }) { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    match call.receiver() {
+        .Some(receiver) => rn.shapes.is_global_const(receiver, [b"Kernel"])
+        .None => true
     }
-    if node.as_case_match_node() is .Some(n) {
-        let bodies = ({
-            let o20_: Vec<Vec<prism.Node>> = []
-            for c in n.conditions().iter() {
-                let x19_ = stmts((match c.as_in_node() { .Some(i) => i.statements(), .None => Option<prism.StatementsNode>.None }))
-                o20_.push(x19_)
-            }
-            o20_
-        })
-        return self_.check_case(self__cx, (match n.else_clause() { .Some(e) => Option<Vec<prism.Node>>.Some(stmts(e.statements())), .None => Option<Vec<prism.Node>>.None }), move bodies)
+}
+
+/// `preceded_by_continue_statement?` of the statement at `exit`.
+priv fn Search.any_continues(search: Search, statements: prism.NodeList, exit: u64) -> bool needs { rx.Cache } {
+    for i in 0..exit { if search.continues(statements.at(i)) { return true } }
+    false
+}
+
+/// The same for the children of the loop that come before its body.
+priv fn Search.head_continues(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    if node.as_while_node() is .Some(head) { return search.continues(head.predicate()) }
+    if node.as_until_node() is .Some(head) { return search.continues(head.predicate()) }
+    if node.as_for_node() is .Some(head) { return search.continues(head.index()) || search.continues(head.collection()) }
+    let .Some(call) = node.as_call_node() else { return false }
+    // The block's first child is the whole `send`, no loop by itself.
+    if call.receiver() is .Some(receiver) && holds_continue(receiver) { return true }
+    if call.arguments() is .Some(arguments) && holds_continue(arguments.as_node()) { return true }
+    rn.shapes.literal_block(call) is .Some(block) && block.parameters() is .Some(list) && list.kind() == .BlockParametersNode && search.continues(list)
+}
+
+/// Whether a left sibling has a `next` or `redo` below it that is not of a loop
+/// of its own.
+priv fn Search.continues(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    match node.kind() {
+        .WhileNode | .UntilNode | .ForNode => false
+        .NextNode => node.as_next_node() is .Some(jump) && jump.arguments() is .Some(value) && holds_continue(value.as_node())
+        .RedoNode => false
+        .CallNode => holds_continue(node) && !(node.as_call_node() is .Some(call) && search.is_loop_method(call))
+        _ => holds_continue(node)
+    }
+}
+
+/// Whether `node` is or contains a `next` or `redo`.
+priv fn holds_continue(node: prism.Node) -> bool {
+    for id in node.index()..node.end() {
+        let kind = node.t.at(id).kind()
+        if kind == .NextNode || kind == .RedoNode { return true }
     }
     false
 }
 
-/// `break_statement?` of a `begin`/`kwbegin`'s children.
-pub fn Walker.begin_breaks(self_: Walker, self__cx: WalkerCx, children: [prism.Node]) -> bool needs { rx.Cache } {
-    match ({
-        let o22_: Option<u64> = .None
-        let i23_: u64 = 0
-        for x21_ in children {
-            let s = x21_
-            if (self_.break_statement(self__cx, s)) {
-                o22_ = .Some(i23_)
-                break
-            }
-            i23_ += 1
-        }
-        o22_
-    }) {
-        .Some(i) => !self_.preceded(self__cx, children[..i])
-        .None => false
+/// `conditional_continue_keyword?`: whether the last `or` in `node`, in
+/// Parser's order, has a `next` or `redo` on its right.
+priv fn ends_in_continue_keyword(node: prism.Node) -> bool {
+    let last: Option<prism.OrNode> = .None
+    find_last_or(node, mut last)
+    let .Some(choice) = last else { return false }
+    let kind = choice.right().kind()
+    kind == .NextNode || kind == .RedoNode
+}
+
+priv fn find_last_or(node: prism.Node, mut last: Option<prism.OrNode>) {
+    if node.as_or_node() is .Some(choice) {
+        last = .Some(choice)
+    } else if node.as_unless_node() is .Some(branch) {
+        // Parser's `(if condition else_body then_body)`.
+        find_last_or(branch.predicate(), mut last)
+        if branch.else_clause() is .Some(clause) { find_last_or(clause.as_node(), mut last) }
+        if branch.statements() is .Some(body) { find_last_or(body.as_node(), mut last) }
+        return
+    } else if node.as_in_node() is .Some(branch) && is_guarded(branch.pattern()) {
+        // Prism puts the pattern in its guard's `if` or `unless`, after the
+        // condition. Parser has the pattern, the guard, then the body.
+        let guard = branch.pattern()
+        let condition = guard.t.at(guard.index() + 1)
+        if condition.end() < guard.end() { find_last_or(guard.t.at(condition.end()), mut last) }
+        find_last_or(condition, mut last)
+        if branch.statements() is .Some(body) { find_last_or(body.as_node(), mut last) }
+        return
     }
-}
-
-/// `break_statement?` of a Parser branch: `nil` (empty), the lone
-/// statement, or a `begin`.
-pub fn Walker.branch_breaks(self_: Walker, self__cx: WalkerCx, b: [prism.Node]) -> bool needs { rx.Cache } {
-    match b {
-        s24_ if s24_.len() == 0 => false
-        s25_ if s25_.len() == 1 => {
-            let one = s25_[0]
-            self_.break_statement(self__cx, one)
-        }
-        _ => self_.begin_breaks(self__cx, b)
-    }
-}
-
-pub fn Walker.check_if(self_: Walker, self__cx: WalkerCx, move if_branch: Option<Vec<prism.Node>>, move else_branch: Option<Vec<prism.Node>>) -> bool needs { rx.Cache } {
-    match (if_branch, else_branch) {
-        (.Some(i), .Some(e)) => self_.branch_breaks(self__cx, i) && self_.branch_breaks(self__cx, e)
-        _ => false
-    }
-}
-
-pub fn Walker.check_case(self_: Walker, self__cx: WalkerCx, move else_branch: Option<Vec<prism.Node>>, move bodies: Vec<Vec<prism.Node>>) -> bool needs { rx.Cache } {
-    match else_branch {
-        .Some(e) => self_.branch_breaks(self__cx, e) && bodies.all({ b => self_.branch_breaks(self__cx, b) })
-        _ => false
-    }
-}
-
-/// `preceded_by_continue_statement?` over the given left siblings.
-pub fn Walker.preceded(self_: Walker, self__cx: WalkerCx, left: [prism.Node]) -> bool needs { rx.Cache } {
-    ({
-        let o29_ = false
-        for x28_ in left {
-            let s = x28_
-            if (self_.continue_sibling(self__cx, s)) {
-                o29_ = true
-                break
-            }
-        }
-        o29_
-    })
-}
-
-/// One left sibling: not a loop keyword or loop method, with a
-/// `next`/`redo` descendant.
-pub fn Walker.continue_sibling(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool needs { rx.Cache } {
-    if node.as_while_node().is_some() || node.as_until_node().is_some() || node.as_for_node().is_some() || (match node.as_call_node() { .Some(c) => self_.loop_method(self__cx, c), .None => false }) { return false }
-    let v = ContinueSearch.default()
-    if node.as_next_node() is .Some(n) { v.visit_below(n.as_node()) } else if node.as_redo_node().is_none() { v.visit(node) }
-    v.found
-}
-
-/// `conditional_continue_keyword?`: the last `or` descendant in Parser's
-/// pre-order has a `next`/`redo` right-hand side.
-pub fn conditional_continue_keyword(node: prism.Node) -> bool {
-    let v = LastOr.default()
-    v.visit(node)
-    (v.last_rhs_continue ?? false)
-}
-
-@derive(Copy, Default)
-pub struct ContinueSearch {
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn ContinueSearch.visit(mut self_: ContinueSearch, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn ContinueSearch.visit_direct(mut self_: ContinueSearch, node: prism.Node) {
-    match node.kind() {
-        .NextNode => self_.visit_next_node(rs.opt.unwrap(node.as_next_node()))
-        .RedoNode => self_.visit_redo_node(rs.opt.unwrap(node.as_redo_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn ContinueSearch.visit_below(mut self_: ContinueSearch, node: prism.Node) {
     let at = node.index() + 1
-    let end = node.end()
-    while at < end {
+    while at < node.end() {
         let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        find_last_or(child, mut last)
         at = child.end()
     }
 }
 
-pub fn ContinueSearch.visit_next_node(mut self_: ContinueSearch, _node: prism.NextNode) { self_.found = true }
-
-pub fn ContinueSearch.visit_redo_node(mut self_: ContinueSearch, _node: prism.RedoNode) { self_.found = true }
-
-@derive(Copy, Default)
-pub struct LastOr {
-    last_rhs_continue: Option<bool>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn LastOr.visit(mut self_: LastOr, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn LastOr.visit_direct(mut self_: LastOr, node: prism.Node) {
-    match node.kind() {
-        .OrNode => self_.visit_or_node(rs.opt.unwrap(node.as_or_node()))
-        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
-        .InNode => self_.visit_in_node(rs.opt.unwrap(node.as_in_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn LastOr.visit_below(mut self_: LastOr, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn LastOr.visit_or_node(mut self_: LastOr, node: prism.OrNode) {
-    let rhs = node.right()
-    self_.last_rhs_continue = Option.Some(rhs.as_next_node().is_some() || rhs.as_redo_node().is_some())
-    self_.visit_below(node.as_node())
-}
-
-pub fn LastOr.visit_unless_node(mut self_: LastOr, node: prism.UnlessNode) {
-    // Parser: `(if cond else_body then_body)`.
-    self_.visit(node.predicate())
-    if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
-    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
-}
-
-pub fn LastOr.visit_in_node(mut self_: LastOr, node: prism.InNode) {
-    // Parser: `(in_pattern pattern guard body)`; Prism wraps the
-    // pattern in an `if`/`unless` holding the guard.
-    let pattern = node.pattern()
-    let guard = if pattern.as_if_node() is .Some(i) { Option.Some((i.predicate(), i.statements())) } else {
-        (match pattern.as_unless_node() { .Some(u) => Option.Some((u.predicate(), u.statements())), .None => Option<(prism.Node, Option<prism.StatementsNode>)>.None })
-    }
-    match guard {
-        .Some((pred, pat)) => {
-            if pat is .Some(p) { self_.visit_direct(p.as_node()) }
-            self_.visit(pred)
-        }
-        .None => self_.visit(pattern)
-    }
-    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
-}
-
-pub fn block_siblings(call: prism.CallNode, block: prism.BlockNode) -> Vec<Sibling> {
-    let parts = ({
-        let o31_: Vec<prism.Node> = []
-        for x30_ in ({
-            let o32_: Vec<prism.Node> = []
-            for x33_ in rs.opt.list(call.receiver()) { o32_.push(x33_) }
-            for a in rs.opt.list(call.arguments()) {
-                let x33_ = a.as_node()
-                o32_.push(x33_)
-            }
-            o32_
-        }) { o31_.push(x30_) }
-        o31_
-    })
-    let v: Vec<Sibling> = [(Sibling.Send(move parts))]
-    if block.parameters() is .Some(p) && p.as_block_parameters_node().is_some() { v.push(Sibling.Node(p)) }
-    v
-}
-
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
-    if node.as_while_node() is .Some(node) {
-        let node = node
-        let body = (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
-        self_.check(self__cx, node.as_node(), body, [(Sibling.Node(node.predicate()))])
-    } else if node.as_until_node() is .Some(node) {
-        let node = node
-        let body = (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
-        self_.check(self__cx, node.as_node(), body, [(Sibling.Node(node.predicate()))])
-    } else if node.as_for_node() is .Some(node) {
-        let node = node
-        let body = (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
-        let siblings: Vec<Sibling> = [(Sibling.Node(node.index())), (Sibling.Node(node.collection()))]
-        self_.check(self__cx, node.as_node(), body, move siblings)
-    } else if node.as_call_node() is .Some(node) {
-        let node = node
-        if rn.shapes.literal_block(node) is .Some(block) && self_.loop_method(self__cx, node) {
-            self_.check(self__cx, node.as_node(), block.body(), block_siblings(node, block))
-        }
-    }
-}
+priv fn is_guarded(pattern: prism.Node) -> bool { pattern.kind() == .IfNode || pattern.kind() == .UnlessNode }

@@ -1,399 +1,318 @@
 namespace rn.cops.style_semicolon
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.StyleSemicolon), status: rn.cops.Status.Verified, notes: "0 diffs on main 2026-12-05: spec corpus, default/src repos, full spec suite (445), -a/-A on repos and mini corpus, AllowAsExpressionSeparator both ways, Ruby 2.7/3.1/3.4, parser_prism, CRLF/Shift_JIS/binary/heredoc/`&.`/numbered-/it-block edge files; reproduces the `return x, a:;` NoMethodError." }
-
 pub const COP_NAME: str = "Style/Semicolon"
 
 pub const MSG: str = "Do not use semicolons to terminate expressions."
 
-@derive(Copy)
-pub struct Semicolon {
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.StyleSemicolon), status: rn.cops.Status.Verified, notes: "0 diffs on main 2026-12-05: spec corpus, default/src repos, full spec suite (445), -a/-A on repos and mini corpus, AllowAsExpressionSeparator both ways, Ruby 2.7/3.1/3.4, parser_prism, CRLF/Shift_JIS/binary/heredoc/`&.`/numbered-/it-block edge files; reproduces the `return x, a:;` NoMethodError." }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_separator = if cop_config.get("AllowAsExpressionSeparator") is .Some(value) { value.truthy() } else { false }
+    .Ok(.StyleSemicolon(Box.new(Configured { allow_separator })))
 }
 
 @derive(Copy)
 pub struct Configured {
-    allow_as_expression_separator: bool
+    /// `AllowAsExpressionSeparator`.
+    allow_separator: bool
 }
 
-pub fn Semicolon.name(self_: Semicolon) -> str from {} { COP_NAME }
-
-pub fn Semicolon.configure(self_: Semicolon, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleSemicolon(Box.new(Configured { allow_as_expression_separator: (match cop_config.get("AllowAsExpressionSeparator") { .Some(v) => v.truthy(), .None => false }) })))
-}
-
-pub fn Semicolon.native_autocorrect(self_: Semicolon) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
-    let raw = file.source.raw
-    if !raw.contains(';') { return [] }
-    let root = file.parse.node()
-    let ast = Ast.build(file.nodes())
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    if !file.source.raw.contains(';') { return [] }
+    let semicolons = Semicolons { seen: Set.new(), offenses: [] }
     let tokens = file.tokens()
-    let (cx, cx_cx) = (Cx { seen: Set.new(), offenses: [] }, CxCx { file, tokens, ast })
     // `processed_source.blank?`: no AST (nothing but comments).
-    let blank = (match root.as_program_node() { .Some(p) => p.statements().body().first().is_none(), .None => false })
-    if !blank { cx.check_for_line_terminator_or_opener(cx_cx) }
-    if !self_.allow_as_expression_separator { cx.on_begins(cx_cx) }
-    cx.offenses
+    let blank = file.parse.node().as_program_node() is .Some(program) && program.statements().body().is_empty()
+    if !blank { semicolons.check_terminators(file, tokens) }
+    if !cop.allow_separator { semicolons.check_separators(file, tokens) }
+    semicolons.offenses
 }
 
-/// What the cop reads off the AST.
-@derive(Default)
-pub struct Ast {
-    /// Parser `begin` nodes with two or more children: the node's source
-    /// range and each child's end.
-    begins: Vec<((u64, u64), Vec<u64>)>
-    /// Range nodes (`irange`/`erange`), preorder.
-    ranges: Vec<(u64, u64)>
-    /// `pair` nodes whose source ends in `:`, preorder, with what their
-    /// hash's parent gives `parenthesize_arguments`.
-    pairs: Vec<(u64, u64, HashParent)>
-    /// Heredoc openers (`any_str` with a heredoc map): their range.
-    heredocs: Vec<(u64, u64)>
+struct Semicolons {
+    /// `current_offense_locations` (semicolon offsets).
+    seen: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The tokens of each line, lines in order of first appearance, and each line's
+/// group.
+struct Lines {
+    groups: Vec<Vec<rn.tokens.Token>>
+    index: Map<u64, u64>
+}
+
+priv fn Lines.add(mut lines: Lines, line: u64, token: rn.tokens.Token) {
+    let group = lines.index.get_cloned(line) ?? lines.groups.len()
+    if group == lines.groups.len() {
+        let _ = lines.index.insert(line, group)
+        lines.groups.push([])
+    }
+    lines.groups[group].push(token)
+}
+
+/// `check_for_line_terminator_or_opener` (`each_semicolon`).
+priv fn Semicolons.check_terminators(mut cop: Semicolons, file: rn.cops.FileContext, tokens: rn.tokens.Tokens) needs { rn.cops.Report } {
+    // `tokens.group_by(&:line)`
+    let lines = Lines { groups: [], index: Map.new() }
+    for token in tokens.as_slice() { lines.add(tokens.line(token), token) }
+    for group in move lines.groups {
+        let .Some(position) = semicolon_position(group) else { continue }
+        let .Some(semicolon) = at(group, position) else { continue }
+        // Only after a semicolon ending its line is the token before it looked
+        // at; elsewhere upstream passes the semicolon itself.
+        let before: Option<rn.tokens.Token> = .None
+        if position == -1 { before = at(group, -2) }
+        if !cop.register_terminator(file, semicolon, before) { return }
+    }
+}
+
+/// `register_semicolon(line, column, false, token_before_semicolon)`. `false`
+/// when the corrector block raises.
+priv fn Semicolons.register_terminator(mut cop: Semicolons, file: rn.cops.FileContext, semicolon: rn.tokens.Token, before: Option<rn.tokens.Token>) -> bool needs { rn.cops.Report } {
+    let begin = semicolon.begin
+    let end = semicolon.end
+    if !cop.seen.insert(begin) { return true }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    if before is .Some(token) {
+        if token.regexp_dots() {
+            if overlapping_range(file.nodes(), token) is .Some(range) { let _ = corrector.wrap(range.start(), range.end(), "(", ")") }
+        } else if token.kind == .tLABEL {
+            if label_hash_parent(file.nodes(), token) is .Some(parent) && !cop.parenthesize_arguments(file, mut corrector, parent, begin, end) { return false }
+        }
+    }
+    let _ = corrector.remove(begin, end)
+    cop.offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_with(move corrector))
+    true
+}
+
+/// `parenthesize_arguments`; `false` (with the error recorded) where upstream
+/// raises, unless a directive disables the offense (the corrector block does not
+/// run then).
+priv fn Semicolons.parenthesize_arguments(_cop: Semicolons, file: rn.cops.FileContext, mut corrector: rn.corrector.Corrector, parent: HashParent, begin: u64, end: u64) -> bool needs { rn.cops.Report } {
+    let error = match parent {
+        .Call { selector_end: .Some(selector_end), first_begin, last_begin, last_end } => {
+            let _ = corrector.replace(selector_end, first_begin, "(")
+            let _ = corrector.insert_after(last_begin, last_end, ")")
+            return true
+        }
+        .Call { selector_end: .None, .. } => "undefined method `end' for nil"
+        .Keyword => "undefined method `selector' for an instance of Parser::Source::Map::Keyword"
+        .Other => return true
+    }
+    if !file.enabled_lines(COP_NAME, begin, end) { return true }
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: error.clone() })
+    false
+}
+
+/// `on_begin` for every Parser `begin` node with several children.
+priv fn Semicolons.check_separators(mut cop: Semicolons, file: rn.cops.FileContext, tokens: rn.tokens.Tokens) {
+    let lines = Lines { groups: [], index: Map.new() }
+    for token in tokens.as_slice() {
+        if token.semicolon() { lines.add(tokens.line(token), token) }
+    }
+    let nodes = file.nodes()
+    let source_lines = file.source.line_index()
+    for id in nodes.ids_of(.StatementsNode) {
+        let .Some(statements) = nodes.node(id).as_statements_node() else { continue }
+        let body = statements.body()
+        if body.len() < 2 { continue }
+        let .Some(source) = begin_range(nodes, id, body) else { continue }
+        if !std.slice.any(file.source.raw[source.0..source.1], { b => b == ';' }) { continue }
+        // Children end in order, so one pass finds the lines where two end.
+        let line: u64 = 0
+        let count: u64 = 0
+        for i in 0..body.len() {
+            let next = source_lines.line_of(body.at(i).location().end()) + 1
+            if next != line {
+                line = next
+                count = 0
+            }
+            count += 1
+            if count == 2 && lines.index.get_cloned(line) is .Some(group) {
+                for semicolon in lines.groups[group] { cop.register_separator(file, semicolon, line) }
+            }
+        }
+    }
+}
+
+/// The source range of the Parser `begin` made of these statements, or `None`
+/// for a `kwbegin`.
+priv fn begin_range(nodes: rn.cops.nodes.NodeIndex, id: u32, body: prism.NodeList) -> Option<(u64, u64)> {
+    // A parent seen here is the nearest one upstream's node stack holds; the
+    // nodes it skips (`RescueNode`, `ElseNode`, ...) are never a `kwbegin`,
+    // parentheses or interpolation.
+    let parent = entered_parent(nodes, id)
+    if !nodes.entered(id) && parent is .Some(above) && nodes.kind(above) == .StatementsNode { parent = entered_parent(nodes, above) }
+    if parent is .Some(above) {
+        let node = nodes.node(above)
+        if node.as_begin_node() is .Some(block) && block.rescue_clause().is_none() && block.else_clause().is_none() && block.ensure_clause().is_none() { return .None }
+        if node.kind() == .ParenthesesNode || node.kind() == .EmbeddedStatementsNode {
+            return .Some((node.location().start(), node.location().end()))
+        }
+    }
+    .Some((body.at(0).location().start(), body.at(body.len() - 1).location().end()))
+}
+
+/// The nearest ancestor that Prism's visitor enters (not one in a typed
+/// field, which upstream's node stack never held).
+priv fn entered_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let current = id
+    while nodes.parent(current) is .Some(parent) {
+        if nodes.entered(parent) { return .Some(parent) }
+        current = parent
+    }
+    .None
+}
+
+/// `register_semicolon(line, column, true)`.
+priv fn Semicolons.register_separator(mut cop: Semicolons, file: rn.cops.FileContext, semicolon: rn.tokens.Token, line: u64) {
+    let begin = semicolon.begin
+    let end = semicolon.end
+    if !cop.seen.insert(begin) { return }
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+    if heredoc_opened_before(file, line, begin) {
+        cop.offenses.push(move offense)
+    } else {
+        cop.offenses.push(offense.corrected_by([rn.offense.Edit.replace(begin, end, b"\n".to_vec())]))
+    }
+}
+
+/// `heredoc_opened_before_semicolon?`
+priv fn heredoc_opened_before(file: rn.cops.FileContext, line: u64, semicolon: u64) -> bool {
+    let nodes = file.nodes()
+    let lines = file.source.line_index()
+    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) {
+        if !nodes.entered(id) { continue }
+        let node = nodes.node(id)
+        let range = node.location()
+        if range.end() <= semicolon && lines.line_of(range.start()) + 1 == line && is_heredoc(node) { return true }
+    }
+    false
+}
+
+priv fn is_heredoc(node: prism.Node) -> bool {
+    let opening: Option<prism.Location> = .None
+    if node.as_string_node() is .Some(string) {
+        opening = string.opening_loc()
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        opening = string.opening_loc()
+    } else if node.as_x_string_node() is .Some(string) {
+        opening = .Some(string.opening_loc())
+    } else if node.as_interpolated_x_string_node() is .Some(string) {
+        opening = .Some(string.opening_loc())
+    }
+    opening is .Some(location) && location.as_slice().starts_with(b"<<")
+}
+
+/// `Range#overlaps?` of the node and the token.
+priv fn overlaps(range: prism.Location, token: rn.tokens.Token) -> bool { range.start() < token.end && token.begin < range.end() }
+
+/// The first range node (`irange`/`erange`) overlapping the token.
+priv fn overlapping_range(nodes: rn.cops.nodes.NodeIndex, token: rn.tokens.Token) -> Option<prism.Location> {
+    for id in nodes.ids_of(.RangeNode) {
+        let range = nodes.node(id).location()
+        if nodes.entered(id) && overlaps(range, token) { return .Some(range) }
+    }
+    .None
 }
 
 /// The parent of a pair's hash, as `parenthesize_arguments` uses it.
 @derive(Copy)
-pub enum HashParent {
-    /// A `send`/`csend`/`super`/`yield`: the end of its selector (keyword),
-    /// or `None` when a `send` has none, and its first and last arguments.
-    Call { selector_end: Option<u64>, first_begin: u64, last: (u64, u64) }
+enum HashParent {
+    /// A `send`/`csend`/`super`/`yield`: the end of its selector (keyword), or
+    /// `None` when a `send` has none, and where its first and last arguments are.
+    Call { selector_end: Option<u64>, first_begin: u64, last_begin: u64, last_end: u64 }
     /// `return`/`break`/`next`: `loc.selector` raises.
     Keyword
     /// Anything else (not reachable from a label before `;`).
     Other
 }
 
-/// Reads the AST off the file's index. The old walk kept a stack of the
-/// nodes `visit_branch_node_enter` pushed (those ruby-prism's visitor
-/// reaches through `visit`, not through a typed field): `entered`
-/// ancestors here.
-pub fn Ast.build(nodes: rn.cops.nodes.NodeIndex) -> Ast {
-    let ast = Ast.default()
-    for id in nodes.ids_of_any([prism.Kind.StatementsNode, prism.Kind.RangeNode, prism.Kind.AssocNode, prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) {
+/// For the first `pair` overlapping the token whose source ends in `:`, what its
+/// hash's parent is. A hash pattern's `key:` is no pair (`match_var`).
+priv fn label_hash_parent(nodes: rn.cops.nodes.NodeIndex, token: rn.tokens.Token) -> Option<HashParent> {
+    for id in nodes.ids_of(.AssocNode) {
         let node = nodes.node(id)
-        match nodes.kind(id) {
-            prism.Kind.StatementsNode => {
-                // Reached directly (without `visit_branch_node_enter`)
-                // where the field is typed `StatementsNode`, and after
-                // it where the field is any node (the stack's top is
-                // then the node itself).
-                let st = rs.iter(({
-                    let o0_: Vec<u32> = []
-                    for x1_ in rs.opt.list((if nodes.entered(id) { Option.Some(id) } else { Option<u32>.None })) { o0_.push(x1_) }
-                    for x1_ in build_stack(nodes, id) { o0_.push(x1_) }
-                    o0_
-                }))
-                let parent = match st.next() {
-                    .Some(p) if nodes.kind(p) == prism.Kind.StatementsNode => st.next()
-                    other => other
-                }
-                ast.statements(rs.opt.unwrap(node.as_statements_node()), (match parent { .Some(p) => Option.Some(nodes.node(p)), .None => Option<prism.Node>.None }))
-            }
-            _ if !nodes.entered(id) => {}
-            prism.Kind.RangeNode => ast.ranges.push(loc(node))
-            prism.Kind.AssocNode => {
-                let st = rs.iter(({
-                    let o2_: Vec<u32> = []
-                    for x3_ in build_stack(nodes, id) { o2_.push(x3_) }
-                    o2_
-                }))
-                let (hash, gp, ggp) = (st.next(), st.next(), st.next())
-                let implicit = rs.opt.unwrap(node.as_assoc_node()).value().as_implicit_node().is_some()
-                ast.assoc(node, implicit, (match hash { .Some(h) => Option.Some(nodes.node(h)), .None => Option<prism.Node>.None }), (match gp { .Some(h) => Option.Some(nodes.node(h)), .None => Option<prism.Node>.None }), (match ggp { .Some(h) => Option.Some(nodes.node(h)), .None => Option<prism.Node>.None }))
-            }
-            _ => ast.heredoc(node)
+        if !nodes.entered(id) || !overlaps(node.location(), token) || !node.location().as_slice().ends_with(b":") { continue }
+        let .Some(hash) = entered_parent(nodes, id) else { continue }
+        if nodes.kind(hash) == .HashPatternNode {
+            if node.as_assoc_node() is .Some(pair) && pair.value().kind() == .ImplicitNode { continue }
+            return .Some(.Other)
         }
-    }
-    ast
-}
-
-pub fn Ast.statements(mut self_: Ast, st: prism.StatementsNode, parent: Option<prism.Node>) {
-    let children: Vec<prism.Node> = ({
-        let o5_: Vec<prism.Node> = []
-        for x4_ in st.body().iter() { o5_.push(x4_) }
-        o5_
-    })
-    if children.len() >= 2 {
-        // A parent seen here is the nearest one `visit_branch_node_enter`
-        // pushed; the nodes it skips (`RescueNode`, `ElseNode`, ...) are
-        // never a `kwbegin`, parentheses or interpolation.
-        let kwbegin = (match (match parent { .Some(p) => p.as_begin_node(), .None => Option<prism.BeginNode>.None }) { .Some(b) => ({
-            b.rescue_clause().is_none() && b.else_clause().is_none() && b.ensure_clause().is_none()
-        }), .None => false })
-        if !kwbegin {
-            let wrapper = (match parent { .Some(p) => ({
-                (if (p.as_parentheses_node().is_some() || p.as_embedded_statements_node().is_some()) { Option.Some(loc(p)) } else { Option<(u64, u64)>.None })
-            }), .None => Option<(u64, u64)>.None })
-            let src = (wrapper ?? ({
-                (loc(children[0]).0, loc(rs.opt.unwrap(rs.seq.last(children))).1)
-            }))
-            let ends = ({
-                let o7_: Vec<u64> = []
-                for c in children {
-                    let x6_ = loc(c).1
-                    o7_.push(x6_)
-                }
-                o7_
-            })
-            self_.begins.push((src, ends))
-        }
-    }
-}
-
-pub fn Ast.heredoc(mut self_: Ast, node: prism.Node) {
-    let opening = if node.as_string_node() is .Some(s) { s.opening_loc() } else if node.as_interpolated_string_node() is .Some(s) { s.opening_loc() } else if node.as_x_string_node() is .Some(s) { Option.Some(s.opening_loc()) } else {
-        (match node.as_interpolated_x_string_node() { .Some(s) => Option.Some(s.opening_loc()), .None => Option<prism.Location>.None })
-    }
-    if (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) { self_.heredocs.push(loc(node)) }
-}
-
-/// An `AssocNode` (`hash` is its parent on the old stack, `gp` and `ggp`
-/// the next two): a Parser `pair` unless it is a hash pattern's `key:`
-/// (`match_var`).
-pub fn Ast.assoc(mut self_: Ast, node: prism.Node, implicit_value: bool, hash: Option<prism.Node>, gp: Option<prism.Node>, ggp: Option<prism.Node>) {
-    let .Some(hash) = hash else { return }
-    let in_pattern = hash.as_hash_pattern_node().is_some()
-    if in_pattern && implicit_value { return }
-    let (b, e) = loc(node)
-    if !node.location().as_slice().ends_with(b":") { return }
-    let parent = if in_pattern { HashParent.Other } else {
         // Parser has no `ArgumentsNode`: the hash's parent is the call.
-        let gp = match gp {
-            .Some(p) if p.as_arguments_node().is_some() => ggp
-            other => other
+        let .Some(above) = entered_parent(nodes, hash) else { return .Some(.Other) }
+        if nodes.kind(above) == .ArgumentsNode {
+            let .Some(call) = entered_parent(nodes, above) else { return .Some(.Other) }
+            above = call
         }
-        (match gp { .Some(x8_) => hash_parent(x8_), .None => HashParent.Other })
+        return .Some(hash_parent(nodes.node(above)))
     }
-    self_.pairs.push((b, e, parent))
+    .None
 }
 
-pub fn hash_parent(node: prism.Node) -> HashParent {
-    if node.as_call_node() is .Some(c) {
-        hash_parent_call((match c.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }), hash_parent_args(c.arguments(), c.block()))
-    } else if node.as_super_node() is .Some(s) {
-        hash_parent_call(Option.Some(s.keyword_loc().end()), hash_parent_args(s.arguments(), s.block()))
-    } else if node.as_yield_node() is .Some(y) {
-        hash_parent_call(Option.Some(y.keyword_loc().end()), hash_parent_args(y.arguments(), Option<prism.Node>.None))
-    } else if node.as_return_node().is_some() || node.as_break_node().is_some() || node.as_next_node().is_some() { HashParent.Keyword } else { HashParent.Other }
-}
-
-pub fn loc(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-/// `Range#overlaps?` of two non-empty ranges.
-pub fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.1 && b.0 < a.1 }
-
-/// What [Cx] reads but never changes.
-@derive(Copy)
-pub struct CxCx {
-    file: view rn.cops.FileContext
-    tokens: view rn.tokens.Tokens
-    ast: view Ast
-}
-
-pub struct Cx {
-    /// `current_offense_locations` (semicolon offsets).
-    seen: Set<u64>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `check_for_line_terminator_or_opener` (`each_semicolon`).
-pub fn Cx.check_for_line_terminator_or_opener(mut self_: Cx, self__cx: CxCx) needs { rn.cops.Report } {
-    let toks = self__cx.tokens.as_slice()
-    // `tokens.group_by(&:line)`: lines in order of first appearance.
-    let index: Map<u64, u64> = Map.new()
-    let groups: Vec<Vec<rn.tokens.Token>> = []
-    for t in toks {
-        let line = self__cx.tokens.line(t)
-        let g = match index.get_cloned(line) {
-            .Some(g) => g
-            .None => {
-                let _ = index.insert(line, groups.len())
-                groups.push([])
-                groups.len() - 1
-            }
+priv fn hash_parent(node: prism.Node) -> HashParent {
+    match node.kind() {
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return .Other }
+            let selector_end: Option<u64> = .None
+            if call.message_loc() is .Some(message) { selector_end = .Some(message.end()) }
+            call_parent(selector_end, call.arguments(), call.block())
         }
-        groups[g].push(t)
-    }
-    for g in move groups {
-        let .Some(pos) = semicolon_position(g) else { continue }
-        let after_expr_pos = if pos == -1 { -2 } else { pos }
-        let semi = rs.opt.unwrap(check_for_line_terminator_or_opener_at(g, pos))
-        let before = check_for_line_terminator_or_opener_at(g, after_expr_pos)
-        if !self_.register_terminator(self__cx, semi, before) { return }
+        .SuperNode => {
+            let .Some(call) = node.as_super_node() else { return .Other }
+            call_parent(.Some(call.keyword_loc().end()), call.arguments(), call.block())
+        }
+        .YieldNode => {
+            let .Some(call) = node.as_yield_node() else { return .Other }
+            call_parent(.Some(call.keyword_loc().end()), call.arguments(), .None)
+        }
+        .ReturnNode | .BreakNode | .NextNode => .Keyword
+        _ => .Other
     }
 }
 
-/// `register_semicolon(line, column, false, token_before_semicolon)`.
-/// `false` when the corrector block raises.
-pub fn Cx.register_terminator(mut self_: Cx, self__cx: CxCx, semi: rn.tokens.Token, before: Option<rn.tokens.Token>) -> bool needs { rn.cops.Report } {
-    let (b, e) = (semi.begin, semi.end)
-    if !self_.seen.insert(b) { return true }
-    let len = self__cx.file.source.raw.len()
-    let c = rn.corrector.Corrector.new(len)
-    if before is .Some(t) {
-        if t.regexp_dots() {
-            let range = ({
-                let o16_: Option<(u64, u64)> = .None
-                for x15_ in self__cx.ast.ranges {
-                    let r = x15_
-                    if (overlaps(r, (t.begin, t.end))) {
-                        o16_ = .Some(x15_)
-                        break
-                    }
-                }
-                o16_
-            })
-            if range is .Some((rb, re)) { let _ = c.wrap(rb, re, "(", ")") }
-        } else if t.kind == rn.tokens.Kind.tLABEL {
-            let pair = ({
-                let o18_: Option<(u64, u64, HashParent)> = .None
-                for x17_ in self__cx.ast.pairs {
-                    let p = x17_
-                    if (overlaps((p.0, p.1), (t.begin, t.end))) {
-                        o18_ = .Some(x17_)
-                        break
-                    }
-                }
-                o18_
-            })
-            if pair is .Some((_, _, parent)) && !self_.parenthesize_arguments(self__cx, mut c, parent, b, e) { return false }
-        }
+/// A call with these arguments, a block pass included.
+priv fn call_parent(selector_end: Option<u64>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> HashParent {
+    let first: Option<prism.Node> = .None
+    let last: Option<prism.Node> = .None
+    if arguments is .Some(arguments) {
+        first = arguments.arguments().first()
+        last = arguments.arguments().last()
     }
-    let _ = c.remove(b, e)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: b, end: e, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
-    true
-}
-
-/// `parenthesize_arguments`; `false` (with the error recorded) where
-/// upstream raises, unless a directive disables the offense (the
-/// corrector block does not run then).
-pub fn Cx.parenthesize_arguments(self_: Cx, self__cx: CxCx, mut c: rn.corrector.Corrector, parent: HashParent, b: u64, e: u64) -> bool needs { rn.cops.Report } {
-    match parent {
-        HashParent.Call { selector_end: .Some(sel), first_begin, last } => {
-            let _ = c.replace(sel, first_begin, "(")
-            let _ = c.insert_after(last.0, last.1, ")")
-            true
-        }
-        HashParent.Call { selector_end: .None, .. } => parenthesize_arguments_error(self__cx, self_, b, e, "undefined method `end' for nil")
-        HashParent.Keyword => {
-            parenthesize_arguments_error(self__cx, self_, b, e, "undefined method `selector' for an instance of Parser::Source::Map::Keyword")
-        }
-        HashParent.Other => true
+    if block is .Some(pass) && pass.kind() == .BlockArgumentNode {
+        if first.is_none() { first = .Some(pass) }
+        last = .Some(pass)
     }
-}
-
-/// `on_begin` for every Parser `begin` node.
-pub fn Cx.on_begins(mut self_: Cx, self__cx: CxCx) {
-    let raw = self__cx.file.source.raw
-    let idx = self__cx.file.source.line_index()
-    // The semicolons of each line.
-    let index: Map<u64, u64> = Map.new()
-    let semis: Vec<Vec<rn.tokens.Token>> = []
-    for t in self__cx.tokens.as_slice() {
-        if !t.semicolon() { continue }
-        let line = self__cx.tokens.line(t)
-        let g = match index.get_cloned(line) {
-            .Some(g) => g
-            .None => {
-                let _ = index.insert(line, semis.len())
-                semis.push([])
-                semis.len() - 1
-            }
-        }
-        semis[g].push(t)
-    }
-    for ((sb, se), ends) in self__cx.ast.begins {
-        if !rs.seq.contains(raw[sb..se], ';') { continue }
-        let per_line: Map<u64, u64> = Map.new()
-        let lines: Vec<u64> = []
-        for end in ends {
-            let line = idx.line_of(end) + 1
-            let n = match per_line.get_cloned(line) { .Some(n) => n + 1, .None => 1u64 }
-            let _ = per_line.insert(line, n)
-            if n == 2 { lines.push(line) }
-        }
-        for line in lines {
-            let .Some(g) = index.get_cloned(line) else { continue }
-            for t in semis[g] { self_.register_separator(self__cx, t, line) }
-        }
-    }
-}
-
-/// `register_semicolon(line, column, true)`.
-pub fn Cx.register_separator(mut self_: Cx, self__cx: CxCx, semi: rn.tokens.Token, line: u64) {
-    let (b, e) = (semi.begin, semi.end)
-    if !self_.seen.insert(b) { return }
-    let idx = self__cx.file.source.line_index()
-    // `heredoc_opened_before_semicolon?`
-    let heredoc = self__cx.ast.heredocs.any({ p26_ =>
-        let (hb, he) = p26_
-        idx.line_of(hb) + 1 == line && he <= b
-    })
-    let edits = (if !heredoc { Option<Vec<rn.offense.Edit>>.Some([rn.offense.Edit { begin: b, end: e, replacement: b"\n".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }]) } else { Option<Vec<rn.offense.Edit>>.None })
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), b, e, move edits))
+    let .Some(first) = first else { return .Other }
+    let .Some(last) = last else { return .Other }
+    .Call { selector_end, first_begin: first.location().start(), last_begin: last.location().start(), last_end: last.location().end() }
 }
 
 /// `semicolon_position(tokens)`, with Ruby's negative indexing.
-pub fn semicolon_position(g: [rn.tokens.Token]) -> Option<i64> {
-    if semi_at(g, -1) { .Some(-1) } else if semi_at(g, 0) { .Some(0) } else if (match check_for_line_terminator_or_opener_at(g, -2) { .Some(t) => t.right_curly_brace(), .None => false }) && semi_at(g, -3) {
-        .Some(-3)
-    } else if ((match check_for_line_terminator_or_opener_at(g, 1) { .Some(t) => t.left_curly_brace(), .None => false }) && semi_at(g, 2)) || (kind_at(g, 1, rn.tokens.Kind.tSTRING_DBEG) && semi_at(g, 2)) {
-        .Some(2)
-    } else if kind_at(g, 2, rn.tokens.Kind.tLAMBEG) && semi_at(g, 3) {
-        .Some(3)
-    } else if kind_at(g, -3, rn.tokens.Kind.tSTRING_DEND) && semi_at(g, -4) {
-        .Some(-4)
-    } else { .None }
-}
-
-fn semi_at(g: [rn.tokens.Token], i: i64) -> bool {
-    match check_for_line_terminator_or_opener_at(g, i) { .Some(t) => t.semicolon(), .None => false }
-}
-
-fn kind_at(g: [rn.tokens.Token], i: i64, kind: rn.tokens.Kind) -> bool {
-    match check_for_line_terminator_or_opener_at(g, i) { .Some(t) => t.kind == kind, .None => false }
-}
-
-pub fn build_stack(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<u32> {
-    let out = nodes.ancestors(id)
-    out.retain({ a => nodes.entered(a) })
-    move out
-}
-
-pub fn hash_parent_args(a: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<(u64, u64)> {
-    let all_: Vec<(u64, u64)> = ((match a { .Some(a) => Option<Vec<(u64, u64)>>.Some(({
-        let o10_: Vec<(u64, u64)> = []
-        for x in a.arguments().iter() {
-            let x9_ = loc(x)
-            o10_.push(x9_)
-        }
-        o10_
-    })), .None => Option<Vec<(u64, u64)>>.None }) ?? [])
-    if (match block { .Some(x11_) if (match x11_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x11_), _ => Option<prism.Node>.None }) is .Some(b) { all_.push(loc(b)) }
-    all_
-}
-
-pub fn hash_parent_call(selector_end: Option<u64>, move all_: Vec<(u64, u64)>) -> HashParent {
-    match (rs.seq.first(all_), rs.seq.last(all_)) {
-        (.Some(f), .Some(l)) => HashParent.Call { selector_end, first_begin: f.0, last: l }
-        _ => HashParent.Other
+priv fn semicolon_position(line: [rn.tokens.Token]) -> Option<i64> {
+    if semicolon_at(line, -1) { return .Some(-1) }
+    if semicolon_at(line, 0) { return .Some(0) }
+    if at(line, -2) is .Some(token) && token.right_curly_brace() && semicolon_at(line, -3) { return .Some(-3) }
+    if semicolon_at(line, 2) {
+        if at(line, 1) is .Some(token) && (token.left_curly_brace() || token.kind == .tSTRING_DBEG) { return .Some(2) }
     }
+    if kind_at(line, 2, .tLAMBEG) && semicolon_at(line, 3) { return .Some(3) }
+    if kind_at(line, -3, .tSTRING_DEND) && semicolon_at(line, -4) { return .Some(-4) }
+    .None
 }
 
-pub fn check_for_line_terminator_or_opener_at(g: [rn.tokens.Token], i: i64) -> Option<rn.tokens.Token> {
-    let n = g.len().to_i64()
-    let j = if i < 0 { n + i } else { i }
-    if j >= 0 && j < n { .Some(g[j.to_u64()]) } else { .None }
+priv fn at(line: [rn.tokens.Token], i: i64) -> Option<rn.tokens.Token> {
+    let count = line.len().to_i64()
+    let from_start = if i < 0 { count + i } else { i }
+    if from_start >= 0 && from_start < count { .Some(line[from_start.to_u64()]) } else { .None }
 }
 
-pub fn parenthesize_arguments_error(self__cx: CxCx, self_: Cx, b: u64, e: u64, message: str) -> bool needs { rn.cops.Report } {
-    if !self__cx.file.enabled_lines(COP_NAME, b, e) { return true }
-    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "NoMethodError", message: message.clone() })
-    false
+priv fn semicolon_at(line: [rn.tokens.Token], i: i64) -> bool {
+    at(line, i) is .Some(token) && token.semicolon()
 }
 
+priv fn kind_at(line: [rn.tokens.Token], i: i64, kind: rn.tokens.Kind) -> bool {
+    at(line, i) is .Some(token) && token.kind == kind
+}

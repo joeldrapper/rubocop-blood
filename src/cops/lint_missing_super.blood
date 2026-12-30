@@ -4,211 +4,123 @@ pub const COP_NAME: str = "Lint/MissingSuper"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintMissingSuper), notes: "Verified: spec corpus, 5 repos (own and default config), AllowedParentClasses. No project index (no rubydex)." }
 
-pub const CONSTRUCTOR_MSG: str = "Call `super` to initialize state of the parent class."
-
-pub const CALLBACK_MSG: str = "Call `super` to invoke callback defined in the parent class."
-
-pub const STATELESS_CLASSES: [str; 2] = ["BasicObject", "Object"]
-
-pub const CALLBACKS: [[u8]; 7] = [b"inherited", b"method_added", b"method_removed", b"method_undefined", b"singleton_method_added", b"singleton_method_removed", b"singleton_method_undefined"]
-
-@derive(Copy)
-pub struct MissingSuper {
-
-}
-
-pub struct Cfg {
-    allowed: Vec<str>
-}
-
-pub fn MissingSuper.name(self_: MissingSuper) -> str from {} { COP_NAME }
-
-pub fn MissingSuper.configure(self_: MissingSuper, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let allowed: Vec<str> = ({
-        let o1_: Vec<str> = []
-        for s in STATELESS_CLASSES {
-            let x0_ = s.clone()
-            o1_.push(x0_)
-        }
-        o1_
-    })
-    // `cop_config.fetch('AllowedParentClasses', [])`, added to an array:
-    // anything but an array of strings raises or compares unlike a
-    // string, so leave it to the bridge.
-    match cop_config.get("AllowedParentClasses") {
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `STATELESS_CLASSES`, then the configured ones.
+    let stateless: Vec<str> = ["BasicObject", "Object"]
+    match options.get("AllowedParentClasses") {
         .None => {}
-        .Some(rn.config.value.Value.Array(items)) => {
-            for item in items {
-                match item {
-                    rn.config.value.Value.Str(s) => allowed.push(s.clone())
-                    _ => return .Err("AllowedParentClasses: non-string entry")
-                }
+        .Some(.Array(names)) => {
+            for item in names {
+                let .Str(name) = item else { return .Err("AllowedParentClasses: non-string entry") }
+                stateless.push(name.clone())
             }
         }
         .Some(_) => return .Err("AllowedParentClasses: not an array")
     }
-    .Ok(rn.cops.ConfiguredCop.LintMissingSuperCfg(Box.new(Cfg { allowed })))
+    .Ok(.LintMissingSuper(Box.new(Configured { stateless })))
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { stack: [], offenses: [] }, WalkerCx { cfg: self_ })
+pub struct Configured {
+    /// The parent classes whose constructor need not be called.
+    stateless: Vec<str>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for (id, n) in nodes.of(prism.Kind.DefNode) {
-        let def = rs.opt.unwrap(n.as_def_node())
-        // `on_def` looks no further at any other method.
-        let name = def.name()
-        if name.as_slice() != b"initialize" && !rs.seq.contains(CALLBACKS, name.as_slice()) { continue }
-        // The frames the old walk had pushed, outermost first.
-        w.stack.clear()
-        rs.seq.extend_move(mut w.stack, ({
-            let o2_: Vec<Frame> = []
-            for a in nodes.ancestors(id) {
-                let .Some(x3_) = frame(nodes.node(a)) else { continue }
-                o2_.push(x3_)
-            }
-            o2_
-        }))
-        w.stack.reverse()
-        let range = rs.Range32 { start: id + 1, end: nodes.subtree(id).end }
-        let has_super = ({
-            let o5_ = false
-            for x4_ in [prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode] {
-                let k = x4_
-                if (({
-                    let ids = nodes.ids_of(k)
-                    let i = rs.seq.partition_point(ids, { s => s < range.start })
-                    (match rs.seq.get(ids, i) { .Some(s) => range.contains(s), .None => false })
-                })) {
-                    o5_ = true
-                    break
-                }
-            }
-            o5_
-        })
-        w.on_def(w_cx, def, has_super)
-    }
-    w.offenses
-}
-
-/// An ancestor that upstream's `each_ancestor` looks for.
-pub enum Frame {
-    /// An `any_block`; `Some(arg)` when it is `Class.new(arg) { }`, with the
-    /// argument's `const_name`.
-    Block(Option<Option<str>>)
-    /// A `class`, with its parent class's `const_name` when it has one.
-    Class(Option<Option<str>>)
-    /// An `sclass` or `module`.
-    Scope
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-}
-
-pub struct Walker {
-    stack: Vec<Frame>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// rubocop-ast's `Node#const_name`.
-pub fn const_name(node: prism.Node) -> Option<str> {
-    if node.as_constant_read_node() is .Some(c) {
-        return .Some(std.text.from_utf8_lossy(c.name().as_slice()).clone())
-    }
-    if node.as_constant_write_node() is .Some(c) {
-        return .Some(std.text.from_utf8_lossy(c.name().as_slice()).clone())
-    }
-    if node.as_constant_path_write_node() is .Some(c) { return const_name(c.target().as_node()) }
-    let c = (match node.as_constant_path_node() { .Some(t6_) => t6_, .None => return .None })
-    let short = ((match c.name() { .Some(n) => Option.Some(std.text.from_utf8_lossy(n.as_slice()).clone()), .None => Option<str>.None }) ?? "")
-    match c.parent() {
-        .None => .Some(move short)
-        .Some(parent) => .Some("${(const_name(parent) ?? "")}::${short}")
-    }
-}
-
-/// `(const {nil? cbase} :Class)`.
-pub fn global_class_const(node: prism.Node) -> bool {
-    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Class" }
-    (match node.as_constant_path_node() { .Some(c) => c.parent().is_none() && (match c.name() { .Some(n) => n.as_slice() == b"Class", .None => false }), .None => false })
-}
-
-/// `class_new_block`'s captured argument, for a call with a literal block.
-pub fn class_new_arg(call: prism.CallNode) -> Option<Option<str>> {
-    if call.name().as_slice() != b"new" || (match call.call_operator_loc() { .Some(l) => l.as_slice() == b"&.", .None => false }) || !(match call.receiver() { .Some(r) => global_class_const(r), .None => false }) { return .None }
-    let args = (match call.arguments() { .Some(t7_) => t7_, .None => return .None })
-    let args = rs.iter(args.arguments().iter())
-    let arg = (match args.next() { .Some(t8_) => t8_, .None => return .None })
-    if args.next().is_some() { return .None }
-    .Some(const_name(arg))
-}
-
-pub fn Walker.allowed(self_: Walker, self__cx: WalkerCx, name: Option<str>) -> bool {
-    (match name { .Some(n) => self__cx.cfg.allowed.any({ a => a == n }), .None => false })
-}
-
-pub fn Walker.callback_method_def(self_: Walker, self__cx: WalkerCx, name: [u8]) -> bool {
-    rs.seq.contains(CALLBACKS, name) && self_.stack.any({ f => match f {
-        Frame.Class(_) | Frame.Scope => true
-        _ => false
-    } })
-}
-
-pub fn Walker.inside_class_with_stateful_parent(self_: Walker, self__cx: WalkerCx) -> bool {
-    for i in 0..self_.stack.len() {
-        match self_.stack[self_.stack.len() - 1 - i] {
-            .Block(block) => return (match block {
-                .Some(arg) => !self_.allowed(self__cx, arg)
-                .None => false
-            })
-            _ => {}
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        let message = if def.name().as_slice() == b"initialize" {
+            if def.receiver().is_some() || !cop.has_stateful_parent(nodes, id) { continue }
+            "Call `super` to initialize state of the parent class."
+        } else {
+            if !is_callback(def.name().as_slice()) || !in_class_or_module(nodes, id) { continue }
+            "Call `super` to invoke callback defined in the parent class."
         }
+        if calls_super(nodes, id) { continue }
+        let range = def.location()
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, message, range.start(), range.end(), .None))
     }
-    for i in 0..self_.stack.len() {
-        match self_.stack[self_.stack.len() - 1 - i] {
-            .Class(parent) => return (match parent {
-                .Some(.Some(parent)) => !self_.allowed(self__cx, .Some(parent.clone()))
-                .Some(.None) => !self_.allowed(self__cx, .None)
-                _ => false
-            })
-            _ => {}
-        }
+    move offenses
+}
+
+/// `CALLBACKS`
+priv fn is_callback(method: [u8]) -> bool {
+    method == b"inherited" || method == b"method_added" || method == b"method_removed" || method == b"method_undefined" || method == b"singleton_method_added" || method == b"singleton_method_removed" || method == b"singleton_method_undefined"
+}
+
+priv fn in_class_or_module(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        if nodes.kind(ancestor) is .ClassNode | .ModuleNode | .SingletonClassNode { return true }
+        outer = nodes.parent(ancestor)
     }
     false
 }
 
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode, has_super: bool) {
-    let name = node.name()
-    let name = name.as_slice()
-    let message = if node.receiver().is_none() {
-        let initialize = name == b"initialize"
-        let callback = self_.callback_method_def(self__cx, name)
-        if !(initialize || callback) || has_super { return }
-        if initialize && self_.inside_class_with_stateful_parent(self__cx) { CONSTRUCTOR_MSG } else if callback { CALLBACK_MSG } else { return }
-    } else {
-        if !self_.callback_method_def(self__cx, name) || has_super { return }
-        CALLBACK_MSG
-    }
-    let loc = node.location()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, message.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+/// `contains_super?`
+priv fn calls_super(nodes: rn.cops.nodes.NodeIndex, def: u32) -> bool {
+    has_descendant(nodes, def, .SuperNode) || has_descendant(nodes, def, .ForwardingSuperNode)
 }
 
-/// The frame the old walk pushed while visiting `node`, if any.
-pub fn frame(node: prism.Node) -> Option<Frame> {
-    if node.as_class_node() is .Some(c) {
-        return .Some(Frame.Class((match c.superclass() { .Some(s) => Option.Some(const_name(s)), .None => Option<Option<str>>.None })))
+priv fn has_descendant(nodes: rn.cops.nodes.NodeIndex, id: u32, kind: prism.Kind) -> bool {
+    let ids = nodes.ids_of(kind)
+    let next = std.slice.partition_point(ids, { other => other < id })
+    next < ids.len() && nodes.contains(id, ids[next])
+}
+
+/// `inside_class_with_stateful_parent?`: the nearest block decides when there
+/// is one (only `Class.new(parent) { }` has a parent), and the nearest class
+/// otherwise.
+priv fn Configured.has_stateful_parent(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let class: Option<prism.ClassNode> = .None
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        let node = nodes.node(ancestor)
+        match node.kind() {
+            .ClassNode => if class.is_none() { class = node.as_class_node() }
+            .LambdaNode => return false
+            .SuperNode => if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode { return false }
+            .ForwardingSuperNode => if node.as_forwarding_super_node() is .Some(call) && call.block().is_some() { return false }
+            .CallNode => if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() {
+                return parent_of_new_class(call) is .Some(parent) && !cop.is_stateless(parent)
+            }
+            _ => {}
+        }
+        outer = nodes.parent(ancestor)
     }
-    if node.as_module_node().is_some() || node.as_singleton_class_node().is_some() { return .Some(Frame.Scope) }
-    if node.as_call_node() is .Some(c) {
-        return (if (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { Option.Some(Frame.Block(class_new_arg(c))) } else { Option<Frame>.None })
+    class is .Some(definition) && definition.superclass() is .Some(parent) && !cop.is_stateless(parent)
+}
+
+/// `class_new_block`
+priv fn parent_of_new_class(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() { return .None }
+    if !rn.shapes.is_global_const(call.receiver()?, [b"Class"]) { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() == 1 { .Some(arguments.at(0)) } else { .None }
+}
+
+/// `allowed_class?`
+priv fn Configured.is_stateless(cop: Configured, class: prism.Node) -> bool {
+    let .Some(name) = const_name(class) else { return false }
+    cop.stateless.contains(name)
+}
+
+/// rubocop-ast's `Node#const_name`: `::Foo` is `Foo`, and a scope that is not
+/// a constant is empty.
+priv fn const_name(node: prism.Node) -> Option<str> {
+    match node.kind() {
+        .ConstantReadNode => .Some(std.text.from_utf8_lossy(node.as_constant_read_node()?.name().as_slice()))
+        .ConstantWriteNode => .Some(std.text.from_utf8_lossy(node.as_constant_write_node()?.name().as_slice()))
+        .ConstantPathWriteNode => const_name(node.as_constant_path_write_node()?.target().as_node())
+        .ConstantPathNode => {
+            let path = node.as_constant_path_node()?
+            let name = std.text.from_utf8_lossy(path.name()?.as_slice())
+            match path.parent() {
+                .Some(scope) => .Some("${const_name(scope) ?? ""}::${name}")
+                .None => .Some(move name)
+            }
+        }
+        _ => .None
     }
-    if node.as_super_node() is .Some(c) {
-        return (if (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { Option.Some(Frame.Block(Option<Option<str>>.None)) } else { Option<Frame>.None })
-    }
-    if node.as_forwarding_super_node() is .Some(c) {
-        return (if c.block().is_some() { Option.Some(Frame.Block(Option<Option<str>>.None)) } else { Option<Frame>.None })
-    }
-    (match node.as_lambda_node() { .Some(_) => Option.Some(Frame.Block(Option<Option<str>>.None)), .None => Option<Frame>.None })
 }

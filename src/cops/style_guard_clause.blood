@@ -4,903 +4,388 @@ pub const COP_NAME: str = "Style/GuardClause"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleGuardClause), notes: "Verified 2026-12-05: 0 diffs on spec corpus (7 configs), default/* + src/* (3411 offenses), repo + spec-suite difftests, -a/-A on repos and mini corpus, scratch stress (MinBodyLength 1/2/3/5/nil, 0/-1/'2' raise via bridge, AllowConsecutiveConditionals, Layout/LineLength Max 20/40/80/nil/disabled, Ruby 2.7/3.4, Prism, CRLF, Shift_JIS, heredocs, comments); corrector `ClobberingError`s reproduced as cop errors" }
 
-@derive(Copy)
-pub struct GuardClause {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['MinBodyLength'] || 1`. Upstream raises for anything but a
+    // positive integer, when it first needs it.
+    let min_body_length: i64 = 1
+    if options.get("MinBodyLength") is .Some(value) && value.truthy() {
+        min_body_length = options.int("MinBodyLength") ?? 0
+        if min_body_length <= 0 { return .Err("MinBodyLength ${value.inspect()}") }
+    }
+    .Ok(.StyleGuardClause(Box.new(Configured {
+        min_body_length,
+        allows_consecutive: options.get("AllowConsecutiveConditionals") is .Some(value) && value.truthy(),
+        max_line_length: rn.cops.util.max_line_length.of(config)?,
+        corrects_safely: rn.cops.util.safe_autocorrect.of(options),
+    })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     min_body_length: i64
-    allow_consecutive_conditionals: bool
-    /// `max_line_length`: `None` when `Layout/LineLength` is disabled.
+    /// `AllowConsecutiveConditionals`
+    allows_consecutive: bool
+    /// `None` when `Layout/LineLength` is disabled.
     max_line_length: Option<i64>
-    /// `safe_autocorrect?`.
-    safe: bool
-    /// The parser upstream builds the AST with (for Parser `==`).
-    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+    corrects_safely: bool
 }
 
-pub fn GuardClause.name(self_: GuardClause) -> str from {} { COP_NAME }
-
-pub fn GuardClause.configure(self_: GuardClause, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['MinBodyLength'] || 1`; anything but a positive
-    // integer raises (when first needed) upstream.
-    let min_body_length = match cop_config.get("MinBodyLength") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 1
-        .Some(rn.config.value.Value.Int(i)) if i > 0 => i
-        .Some(other) => return .Err("MinBodyLength ${other.inspect()}")
-    }
-    let allow_consecutive_conditionals = (match cop_config.get("AllowConsecutiveConditionals") { .Some(x0_) => x0_.truthy(), .None => false })
-    let max_line_length = if config.cop_enabled_in_config("Layout/LineLength") {
-        let ll = config.for_cop_owned("Layout/LineLength")
-        match ll.get("Max") {
-            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Option<i64>.Some(120i64)
-            .Some(rn.config.value.Value.Int(i)) => Option.Some(i)
-            .Some(other) => return .Err("Layout/LineLength Max ${other.inspect()}")
-        }
-    } else { Option<i64>.None }
-    // `Offense#correction_safe` is `safe_autocorrect?`:
-    // `cop_config.fetch('Safe', true) && cop_config.fetch('SafeAutoCorrect', true)`.
-    .Ok(rn.cops.ConfiguredCop.StyleGuardClauseCfg(Box.new(Cfg { min_body_length, allow_consecutive_conditionals, max_line_length, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
-}
-
-pub fn GuardClause.native_autocorrect(self_: GuardClause) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } { check(file, self_) }
-
-/// Runs the cop over one file.
-pub fn check(file: rn.cops.FileContext, cfg: Cfg) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (w, w_cx) = (Walker { cur: 0, offenses: [], seen: Set.new() }, WalkerCx { file, cfg, nodes: file.nodes() })
-    w.walk(w_cx)
-    w.offenses
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-/// A Parser `if` node.
-pub enum IfLike {
-    If(prism.IfNode)
-    Unless(prism.UnlessNode)
-}
-
-/// A Parser node standing for a Prism branch or body: one statement, or a
-/// `begin` of two or more.
-@derive(Copy)
-pub enum PNode {
-    One(prism.Node)
-    Stmts(prism.StatementsNode)
-}
-
-/// The Parser node of a `StatementsNode` (`None` when empty).
-pub fn pnode(stmts: Option<prism.StatementsNode>) -> Option<PNode> {
-    let stmts = (match stmts { .Some(t2_) => t2_, .None => return .None })
-    let body = stmts.body()
-    match body.len() {
-        0 => .None
-        1 => (match body.first() { .Some(x3_) => Option.Some(PNode.One(x3_)), .None => Option<PNode>.None })
-        _ => .Some(PNode.Stmts(stmts))
-    }
-}
-
-/// The Parser node of a `def`/block body.
-pub fn body_pnode(body: Option<prism.Node>) -> Option<PNode> {
-    let body = (match body { .Some(t4_) => t4_, .None => return .None })
-    match body.as_statements_node() {
-        .Some(s) => pnode(Option.Some(s))
-        .None => .Some(PNode.One(body))
-    }
-}
-
-/// The children of a Parser `begin` for a `ParenthesesNode`.
-pub fn paren_children(node: prism.Node) -> Option<Vec<prism.Node>> {
-    let p = (match node.as_parentheses_node() { .Some(t5_) => t5_, .None => return .None })
-    .Some(match p.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o7_: Vec<prism.Node> = []
-                for x6_ in s.body().iter() { o7_.push(x6_) }
-                o7_
-            })
-            .None => [b]
-        }
-    })
-}
-
-pub fn PNode.range(self_: PNode) -> (u64, u64) {
-    match self_ {
-        PNode.One(n) => range(n)
-        PNode.Stmts(s) => {
-            let body = s.body()
-            let first = rs.opt.unwrap(body.first())
-            let last = rs.opt.unwrap(body.last())
-            (range(first).0, range(last).1)
-        }
-    }
-}
-
-/// The children when this is a Parser `begin`.
-pub fn PNode.begin_children(self_: PNode) -> Option<Vec<prism.Node>> {
-    match self_ {
-        PNode.Stmts(s) => .Some(({
-            let o9_: Vec<prism.Node> = []
-            for x8_ in s.body().iter() { o9_.push(x8_) }
-            o9_
-        }))
-        PNode.One(n) => paren_children(n)
-    }
-}
-
-pub fn PNode.if_like(self_: PNode) -> Option<IfLike> {
-    match self_ {
-        PNode.One(n) => IfLike.from_node(n)
-        PNode.Stmts(_) => .None
-    }
-}
-
-pub fn unwrap_begin(node: prism.Node) -> Option<prism.Node> from { node } {
-    let id: u32 = node.id + 0
-    loop {
-        match paren_children(prism.Node { t: node.t, id }) {
-            .Some(children) => {
-                if children.is_empty() { return .None }
-                id = children[0].id + 0
-            }
-            .None => return .Some(prism.Node { t: node.t, id })
-        }
-    }
-}
-
-pub fn IfLike.from_node(node: prism.Node) -> Option<IfLike> {
-    if node.as_if_node() is .Some(n) { return .Some(IfLike.If(n)) }
-    (match node.as_unless_node() { .Some(x14_) => Option.Some(IfLike.Unless(x14_)), .None => Option<IfLike>.None })
-}
-
-pub fn IfLike.node(self_: IfLike) -> prism.Node {
-    match self_ {
-        IfLike.If(n) => n.as_node()
-        IfLike.Unless(n) => n.as_node()
-    }
-}
-
-pub fn IfLike.range(self_: IfLike) -> (u64, u64) { range(self_.node()) }
-
-/// `loc.keyword` (`None` for a ternary).
-pub fn IfLike.kw(self_: IfLike) -> Option<(u64, u64)> {
-    match self_ {
-        IfLike.If(n) => (match n.if_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
-        IfLike.Unless(n) => .Some(loc(n.unless_keyword_loc()))
-    }
-}
-
-/// `keyword`: `if`, `unless`, `elsif`, or empty for a ternary.
-pub fn IfLike.keyword(self_: IfLike) -> [u8] {
-    match self_ {
-        IfLike.If(n) => (match n.if_keyword_loc() { .Some(l) => l.as_slice(), .None => b"" })
-        IfLike.Unless(n) => n.unless_keyword_loc().as_slice()
-    }
-}
-
-pub fn IfLike.inverse_keyword(self_: IfLike) -> str from {} {
-    match self_.keyword() {
-        k15_ if k15_ == b"if" => "unless"
-        k16_ if k16_ == b"unless" => "if"
-        _ => ""
-    }
-}
-
-pub fn IfLike.ternary(self_: IfLike) -> bool {
-    match self_ {
-        IfLike.If(n) if (n.if_keyword_loc().is_none()) => true
-        _ => false
-    }
-}
-
-pub fn IfLike.end_kw(self_: IfLike) -> Option<(u64, u64)> {
-    match self_ {
-        IfLike.If(n) => (match n.end_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
-        IfLike.Unless(n) => (match n.end_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
-    }
-}
-
-pub fn IfLike.modifier_form(self_: IfLike) -> bool {
-    match (self_.keyword()) {
-        k17_ if (k17_ == b"if" || k17_ == b"unless") => true
-        _ => false
-    } && self_.end_kw().is_none()
-}
-
-pub fn IfLike.elsif(self_: IfLike) -> bool { self_.keyword() == b"elsif" }
-
-pub fn IfLike.condition(self_: IfLike) -> prism.Node {
-    match self_ {
-        IfLike.If(n) => n.predicate()
-        IfLike.Unless(n) => n.predicate()
-    }
-}
-
-/// `loc.begin` when it is `then`.
-pub fn IfLike.then_loc(self_: IfLike) -> Option<(u64, u64)> {
-    let l = (match match self_ {
-        IfLike.If(n) => n.then_keyword_loc()
-        IfLike.Unless(n) => n.then_keyword_loc()
-    } { .Some(t18_) => t18_, .None => return .None })
-    (if (l.as_slice() == b"then") { Option.Some(loc(l)) } else { Option<(u64, u64)>.None })
-}
-
-pub fn IfLike.if_branch(self_: IfLike) -> Option<PNode> {
-    match self_ {
-        IfLike.If(n) => pnode(n.statements())
-        IfLike.Unless(n) => pnode(n.statements())
-    }
-}
-
-pub fn IfLike.else_node(self_: IfLike) -> Option<prism.ElseNode> {
-    match self_ {
-        IfLike.If(n) => (match n.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None })
-        IfLike.Unless(n) => n.else_clause()
-    }
-}
-
-pub fn IfLike.elsif_node(self_: IfLike) -> Option<prism.IfNode> {
-    match self_ {
-        IfLike.If(n) => (match n.subsequent() { .Some(s) => s.as_if_node(), .None => Option<prism.IfNode>.None })
-        IfLike.Unless(_) => .None
-    }
-}
-
-pub fn IfLike.has_else(self_: IfLike) -> bool { self_.else_node().is_some() || self_.elsif_node().is_some() }
-
-/// `loc.else`.
-pub fn IfLike.else_kw(self_: IfLike) -> Option<(u64, u64)> {
-    if self_.else_node() is .Some(e) { return .Some(loc(e.else_keyword_loc())) }
-    (match (match self_.elsif_node() { .Some(n) => n.if_keyword_loc(), .None => Option<prism.Location>.None }) { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
-}
-
-pub fn IfLike.else_branch(self_: IfLike) -> Option<PNode> {
-    if self_.else_node() is .Some(e) { return pnode(e.statements()) }
-    (match self_.elsif_node() { .Some(n) => Option.Some(PNode.One(n.as_node())), .None => Option<PNode>.None })
-}
-
-pub fn IfLike.elsif_conditional(self_: IfLike) -> bool { self_.elsif_node().is_some() }
-
-/// Which branch holds the guard clause.
-@derive(Copy, Eq)
-pub enum Side {
-    If
-    Else
-}
-
-/// The Parser parent of an "ending" conditional, as `statement?` and
-/// `consecutive_conditionals?` need it.
-pub enum Ctx {
-    /// A `def`/`defs`/block: `statement?` unless the `def` is endless; no
-    /// earlier child is an `if`.
-    Container { statement: bool }
-    /// A `begin` with these children.
-    Begin(Vec<prism.Node>)
-    /// An `if` whose `if` branch it is; whether that `if`'s condition is
-    /// itself an `if`.
-    If { condition_is_if: bool }
-}
-
-pub fn Ctx.statement(self_: Ctx) -> bool {
-    match self_ {
-        Ctx.Container { statement } => statement
-        Ctx.Begin(_) | Ctx.If { .. } => true
-    }
-}
-
-/// Upstream raised from the corrector block (a `ClobberingError`).
-@derive(Copy)
-pub struct Raised {
-
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-    nodes: view rn.cops.nodes.NodeIndex
-}
-
-pub struct Walker {
-    /// The node being visited.
-    cur: u32
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    seen: Set<(u64, u64)>
-}
-
-/// Node types a default visit reaches through their typed `visit_*`
-/// method as well as through `visit` (which runs the enter hook): the old
-/// walk's stack held them however they were reached, any other node only
-/// when `visit_branch_node_enter` ran for it ([`NodeIndex.entered`]).
-pub fn pushed_by_typed_visit(kind: prism.Kind) -> bool {
-    match kind {
-        prism.Kind.StatementsNode | prism.Kind.ElseNode | prism.Kind.EnsureNode | prism.Kind.RescueNode | prism.Kind.BlockNode | prism.Kind.ArgumentsNode | prism.Kind.BlockArgumentNode | prism.Kind.ParametersNode => true
-        _ => false
-    }
-}
-
-pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx) needs { rn.cops.Report } {
-    let nodes = self__cx.nodes
-    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.IfNode, prism.Kind.UnlessNode]) {
-        self_.cur = id
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.DefNode, .CallNode, .IfNode, .UnlessNode]) {
         let node = nodes.node(id)
-        match nodes.kind(id) {
-            prism.Kind.DefNode => {
-                // `on_def`/`on_defs`.
-                let node = rs.opt.unwrap(node.as_def_node())
-                let endless = node.end_keyword_loc().is_none()
-                let start = node.location().start()
-                self_.on_def(self__cx, body_pnode(node.body()), !endless, start)
-            }
-            prism.Kind.CallNode => {
-                // `on_block` for `define_method`/`define_singleton_method`.
-                let node = rs.opt.unwrap(node.as_call_node())
-                if match (node.name().as_slice()) {
-                    k19_ if (k19_ == b"define_method" || k19_ == b"define_singleton_method") => true
-                    _ => false
-                } && (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
-                    let start = node.location().start()
-                    self_.on_def(self__cx, body_pnode(block.body()), true, start)
-                }
-            }
-            prism.Kind.IfNode => {
-                if !self_.is_pattern_guard(self__cx, node) {
-                    self_.on_if(self__cx, IfLike.If(rs.opt.unwrap(node.as_if_node())))
-                }
-            }
-            _ => {
-                if !self_.is_pattern_guard(self__cx, node) {
-                    self_.on_if(self__cx, IfLike.Unless(rs.opt.unwrap(node.as_unless_node())))
-                }
-            }
+        let result: Result<(), rn.corrector.CorrectorError> = .Ok(())
+        if node.as_def_node() is .Some(def) {
+            result = cop.check_body(file, def.body(), def.end_keyword_loc().is_some(), mut offenses)
+        } else if node.as_call_node() is .Some(call) {
+            if !defines_method(call) { continue }
+            if rn.shapes.literal_block(call) is .Some(block) { result = cop.check_body(file, block.body(), true, mut offenses) }
+        } else {
+            result = cop.check_branches(file, node, mut offenses)
         }
+        if result.is_err() { raise(file, node.location().start()) }
     }
+    move offenses
 }
 
-/// `parser_eq.def_forwarding` of the innermost `def` around (or at)
-/// the node being visited.
-pub fn Walker.forwarding(self_: Walker, self__cx: WalkerCx) -> u8 {
-    let nodes = self__cx.nodes
-    (match ({
-        let o21_: Option<prism.DefNode> = .None
-        for x20_ in ({
-            let o22_: Vec<u32> = []
-            for x23_ in [self_.cur] { o22_.push(x23_) }
-            for x23_ in nodes.ancestors(self_.cur) { o22_.push(x23_) }
-            o22_
-        }) {
-            let a = x20_
-            o21_ = nodes.node(a).as_def_node()
-            if o21_.is_some() { break }
-        }
-        o21_
-    }) { .Some(d) => rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(d.parameters()), .None => 0 })
+priv fn defines_method(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    name == b"define_method" || name == b"define_singleton_method"
 }
 
-/// The Prism ancestors of the node being visited, nearest first (the
-/// node itself excluded).
-pub fn Walker.ancestors(self_: Walker, self__cx: WalkerCx) -> Vec<prism.Node> {
-    let (nodes, id) = (self__cx.nodes, self_.cur)
-    ({
-        let o26_: Vec<prism.Node> = []
-        let n28_: u64 = 0
-        for a in ({
-            let o29_: Vec<u32> = []
-            for q31_ in [id] {
-                let a = q31_
-                if !(ancestors_held(nodes, a)) { continue }
-                let x30_ = q31_
-                o29_.push(x30_)
-            }
-            for q32_ in nodes.ancestors(id) {
-                let a = q32_
-                if !(ancestors_held(nodes, a)) { continue }
-                let x30_ = q32_
-                o29_.push(x30_)
-            }
-            o29_
-        }) {
-            n28_ += 1
-            if n28_ <= 1 { continue }
-            let x27_ = nodes.node(a)
-            o26_.push(x27_)
-        }
-        o26_
-    })
+/// Reports what upstream raises in the callback for the node at `begin`.
+priv fn raise(file: rn.cops.FileContext, begin: u64) needs { rn.cops.Report } {
+    let (line, column) = (rn.cops.util.line0(file.source, begin) + 1, rn.cops.util.column(file.source, begin))
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
 }
 
-/// An `IfNode`/`UnlessNode` that is an `InNode`'s pattern is Parser's
-/// `if_guard`/`unless_guard`.
-pub fn Walker.is_pattern_guard(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool {
-    (match (match rs.seq.first(self_.ancestors(self__cx)) { .Some(p) => p.as_in_node(), .None => Option<prism.InNode>.None }) { .Some(i) => range(i.pattern()) == range(node), .None => false })
+/// An `if` or `unless` that the cop could rewrite: one with an `end` and no
+/// `elsif`, so no modifier, no ternary and no `elsif` itself.
+@derive(Copy)
+struct Conditional {
+    node: prism.Node
+    keyword: prism.Location
+    condition: prism.Node
+    /// The keyword `then`.
+    then: Option<prism.Location>
+    body: Option<prism.StatementsNode>
+    alternative: Option<prism.ElseNode>
+    end: prism.Location
 }
 
-/// `statement?` for the `if` being visited, from its Prism ancestors.
-pub fn Walker.statement_from_stack(self_: Walker, self__cx: WalkerCx) -> bool {
-    let anc = self_.ancestors(self__cx)
-    let .Some(parent) = rs.seq.first(anc) else { return true }
-    if parent.as_statements_node() is .Some(s) {
-        if s.body().len() >= 2 {
-            // A `begin` (or `kwbegin`) holding it.
-            return true
-        }
-        let .Some(owner) = rs.seq.get(anc, 1) else { return true }
-        if owner.as_else_node().is_some() {
-            return match rs.seq.get(anc, 2) {
-                .Some(o) => match o.as_if_node() {
-                    .Some(i) => i.if_keyword_loc().is_some()
-                    .None => {
-                        o.as_unless_node().is_some() || o.as_case_node().is_some() || o.as_case_match_node().is_some() || o.as_begin_node().is_some()
-                    }
-                }
-                .None => false
-            }
-        }
-        if owner.as_def_node() is .Some(d) { return d.end_keyword_loc().is_some() }
-        if owner.as_if_node() is .Some(i) { return i.if_keyword_loc().is_some() }
-        return owner.as_program_node().is_some() || owner.as_block_node().is_some() || owner.as_lambda_node().is_some() || owner.as_class_node().is_some() || owner.as_module_node().is_some() || owner.as_singleton_class_node().is_some() || owner.as_begin_node().is_some() || owner.as_rescue_node().is_some() || owner.as_ensure_node().is_some() || owner.as_unless_node().is_some() || owner.as_when_node().is_some() || owner.as_in_node().is_some() || owner.as_while_node().is_some() || owner.as_until_node().is_some() || owner.as_for_node().is_some() || owner.as_parentheses_node().is_some() || owner.as_embedded_statements_node().is_some()
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(n) {
+        let keyword = n.if_keyword_loc()?
+        if keyword.as_slice() == b"elsif" { return .None }
+        let alternative: Option<prism.ElseNode> = .None
+        if n.subsequent() is .Some(next) { alternative = .Some(next.as_else_node()?) }
+        return .Some(Conditional { node, keyword, condition: n.predicate(), then: only_then(n.then_keyword_loc()), body: n.statements(), alternative, end: n.end_keyword_loc()? })
     }
-    if parent.as_parentheses_node().is_some() { return true }
+    let n = node.as_unless_node()?
+    .Some(Conditional { node, keyword: n.unless_keyword_loc(), condition: n.predicate(), then: only_then(n.then_keyword_loc()), body: n.statements(), alternative: n.else_clause(), end: n.end_keyword_loc()? })
+}
+
+/// Prism has a `;` there too.
+priv fn only_then(move location: Option<prism.Location>) -> Option<prism.Location> { if location is .Some(then) && then.as_slice() == b"then" { location } else { .None } }
+
+priv fn is_conditional(node: prism.Node) -> bool { node.kind() is .IfNode | .UnlessNode }
+
+priv fn Conditional.inverse_keyword(conditional: Conditional) -> str { if conditional.keyword.as_slice() == b"if" { "unless" } else { "if" } }
+
+priv fn Conditional.branch(conditional: Conditional, side: Side) -> Option<prism.StatementsNode> {
+    let branch = match side {
+        .If => conditional.body?
+        .Else => conditional.alternative?.statements()?
+    }
+    if branch.body().is_empty() { .None } else { .Some(branch) }
+}
+
+@derive(Copy, Eq)
+enum Side { If, Else }
+
+priv fn Side.other(side: Side) -> Side { if side == .If { .Else } else { .If } }
+
+/// What both checks accept: a condition over several lines, or one that assigns
+/// a variable which the body reads.
+priv fn Conditional.is_accepted(conditional: Conditional, file: rn.cops.FileContext) -> bool {
+    let condition = conditional.condition.location()
+    rn.cops.util.line0(file.source, condition.start()) != rn.cops.util.line0(file.source, condition.end()) || conditional.body_reads_assigned(file.nodes())
+}
+
+/// `assigned_lvar_used_in_if_branch?`. Descendants do not include the condition
+/// or the branch itself.
+priv fn Conditional.body_reads_assigned(conditional: Conditional, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let condition = conditional.condition
+    let begin = condition.index()
+    // Other assignments (`a ||= b`) have an `lvasgn` in them.
+    if condition.kind() == .LocalVariableWriteNode { begin += 1 }
+    let names: Vec<[u8]> = []
+    for at in begin..condition.end() {
+        if rn.cops.util.variable_assignment.local(nodes, at) is .Some(name) { names.push(name) }
+    }
+    if names.is_empty() { return false }
+    let .Some(branch) = conditional.branch(.If) else { return false }
+    let list = branch.body()
+    if list.len() == 1 && list.at(0).kind() == .LocalVariableReadNode { return false }
+    for at in branch.as_node().index()..branch.as_node().end() {
+        if nodes.node(at).as_local_variable_read_node() is .Some(variable) && names.contains(variable.name().as_slice()) { return true }
+    }
     false
 }
 
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, move body: Option<PNode>, statement: bool, start: u64) needs { rn.cops.Report } {
-    let .Some(body) = body else { return }
-    if self_.check_ending_body(self__cx, body, Ctx.Container { statement }).is_err() { self_.raised(self__cx, start) }
+// ---- a conditional that ends a method ----
+
+/// `on_def` and `on_block`. The body of an endless method is no statement.
+priv fn Configured.check_body(cop: Configured, file: rn.cops.FileContext, body: Option<prism.Node>, is_statement: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    let .Some(node) = body else { return .Ok(()) }
+    let .Some(statements) = node.as_statements_node() else { return .Ok(()) }
+    if !is_statement && statements.body().len() == 1 && is_conditional(statements.body().at(0)) { return .Ok(()) }
+    cop.check_ending(file, statements, false, mut offenses)
 }
 
-/// Records the `ClobberingError` upstream's callback at the node
-/// starting at `start` raised.
-pub fn Walker.raised(self_: Walker, self__cx: WalkerCx, start: u64) needs { rn.cops.Report } {
-    let src = self__cx.file.source
-    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, start) + 1), column: Option.Some(rn.cops.util.column(src, start)), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+/// `check_ending_body`. `is_consecutive` is for a conditional alone in the body.
+priv fn Configured.check_ending(cop: Configured, file: rn.cops.FileContext, body: prism.StatementsNode, is_consecutive: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    if body.body().len() == 1 && is_conditional(body.body().at(0)) { return cop.check_ending_if(file, body.body().at(0), is_consecutive, mut offenses) }
+    let .Some(children) = rn.shapes.parser_begin_children(body.as_node()) else { return .Ok(()) }
+    if children.is_empty() { return .Ok(()) }
+    let last = children[children.len() - 1]
+    if !is_conditional(last) { return .Ok(()) }
+    cop.check_ending_if(file, last, cop.allows_consecutive && follows_conditional(file, children), mut offenses)
 }
 
-pub fn Walker.check_ending_body(mut self_: Walker, self__cx: WalkerCx, body: PNode, move ctx: Ctx) -> Result<(), Raised> {
-    if body.if_like() is .Some(node) { return self_.check_ending_if(self__cx, move node, move ctx) }
-    if body.begin_children() is .Some(children) && (match rs.seq.last(children) { .Some(x33_) => IfLike.from_node(x33_), .None => Option<IfLike>.None }) is .Some(last) {
-        return self_.check_ending_if(self__cx, move last, Ctx.Begin(children.clone()))
+/// `consecutive_conditionals?`: whether the child before the last is a
+/// conditional too. Upstream stops at the first child that is `==` to the last.
+priv fn follows_conditional(file: rn.cops.FileContext, children: [prism.Node]) -> bool needs { std.sys.Env } {
+    let last = children[children.len() - 1]
+    let equality = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let follows = false
+    for child in children {
+        if child.index() == last.index() || (child.kind() == last.kind() && equality.equal(child, last)) { break }
+        follows = is_conditional(child)
     }
+    follows
+}
+
+/// `check_ending_if`
+priv fn Configured.check_ending_if(cop: Configured, file: rn.cops.FileContext, node: prism.Node, is_consecutive: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    let .Some(conditional) = Conditional.of(node) else { return .Ok(()) }
+    if conditional.alternative.is_some() || (cop.allows_consecutive && is_consecutive) { return .Ok(()) }
+    // `min_body_length?`
+    let lines = rn.cops.util.line0(file.source, conditional.end.start()) - rn.cops.util.line0(file.source, conditional.keyword.start())
+    if lines.to_i64() <= cop.min_body_length || conditional.is_accepted(file) { return .Ok(()) }
+    let exit = rn.source.Quote { text: "return", binary: false }
+    cop.register(file, Rewrite { conditional, exit, keyword: conditional.inverse_keyword(), guard: .None }, mut offenses)?
+    let .Some(branch) = conditional.branch(.If) else { return .Ok(()) }
+    cop.check_ending(file, branch, is_conditional(conditional.condition), mut offenses)
+}
+
+// ---- a conditional with a guard clause for a branch ----
+
+/// `on_if`
+priv fn Configured.check_branches(cop: Configured, file: rn.cops.FileContext, node: prism.Node, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(conditional) = Conditional.of(node) else { return .Ok(()) }
+    if conditional.alternative.is_none() { return .Ok(()) }
+    let side: Side = .If
+    let exit = exit_of(conditional.branch(.If))
+    if exit.is_none() {
+        side = .Else
+        exit = exit_of(conditional.branch(.Else))
+    }
+    let .Some(found) = exit else { return .Ok(()) }
+    if !is_statement(file.nodes(), node) || conditional.is_accepted(file) { return .Ok(()) }
+    let keyword = if side == .If { conditional.keyword.as_slice() == b"if" } else { conditional.keyword.as_slice() != b"if" }
+    // The guard clause after `and` or `or` is not one that can be corrected.
+    let guard: Option<Side> = if found.kind() is .AndNode | .OrNode { .None } else { .Some(side) }
+    let exit_source = file.source.quote(found.location().start(), found.location().end())
+    cop.register(file, Rewrite { conditional, exit: move exit_source, keyword: if keyword { "if" } else { "unless" }, guard }, mut offenses)
+}
+
+/// `guard_clause?`: the branch, when it is a guard clause on one line or an
+/// `and` or `or` before one.
+priv fn exit_of(branch: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let statements = branch?.body()
+    if statements.len() != 1 { return .None }
+    let node = statements.at(0)
+    let guard = node
+    if node.as_and_node() is .Some(operation) { guard = operation.right() }
+    if node.as_or_node() is .Some(operation) { guard = operation.right() }
+    if is_guard_clause(guard) && std.bytes.find_byte_opt(guard.location().as_slice(), '\n').is_none() { .Some(node) } else { .None }
+}
+
+/// `{(send nil? {:raise :fail} ...) return break next}`
+priv fn is_guard_clause(node: prism.Node) -> bool {
+    if node.kind() is .ReturnNode | .BreakNode | .NextNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"raise" || name == b"fail") && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+}
+
+/// `statement?`: whether the value of the conditional is not used by the node
+/// around it. A pattern's guard is not even an `if` in Parser.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    let .Some(parent) = nodes.parent_node(node.index()) else { return true }
+    if parent.kind() == .ParenthesesNode { return true }
+    let .Some(statements) = parent.as_statements_node() else { return false }
+    if statements.body().len() > 1 { return true }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return true }
+    if owner.as_def_node() is .Some(def) { return def.end_keyword_loc().is_some() }
+    rn.cops.util.statement_position.holds_statements(nodes, owner)
+}
+
+// ---- the offense ----
+
+/// A guard clause to put in place of a conditional.
+struct Rewrite {
+    conditional: Conditional
+    /// What leaves the method: `return`, or the source of a branch.
+    exit: rn.source.Quote
+    keyword: str
+    /// The branch that is a guard clause.
+    guard: Option<Side>
+}
+
+/// `register_offense`
+priv fn Configured.register(cop: Configured, file: rn.cops.FileContext, move rewrite: Rewrite, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> {
+    let conditional = rewrite.conditional
+    let range = conditional.condition.location()
+    let condition = file.source.quote(range.start(), range.end())
+    let state = rn.source.Quote.state_of([rewrite.exit.clone(), condition.clone()], rn.rstring.State.FORMATTED_BINARY)
+    let example = "${rewrite.exit.text} ${rewrite.keyword} ${condition.text}"
+    let text = example.clone()
+    let is_multiline = cop.is_too_long(file.source, conditional, example)
+    if is_multiline {
+        if conditional.is_trivial() { return .Ok(()) }
+        example = "${rewrite.keyword} ${condition.text}; ${rewrite.exit.text}; end"
+        text = "${rewrite.keyword} ${condition.text}\n  ${rewrite.exit.text}"
+    }
+
+    let (begin, end) = (conditional.keyword.start(), conditional.keyword.end())
+    let offense = rn.offense.Offense.new(COP_NAME, "Use a guard clause (`${example}`) instead of wrapping the code inside a conditional expression.", begin, end).with_message_state(state)
+    offense.correction_safe = cop.corrects_safely
+    let can_correct = conditional.alternative.is_none() || rewrite.guard.is_some()
+    if can_correct && file.enabled_lines(COP_NAME, begin, end) {
+        let heredoc = guard_heredoc(conditional, rewrite.guard ?? .If)
+        if heredoc.is_none() || !needs_conditional(file.source.raw, conditional.end.end()) {
+            let corrector = correction(file.source, conditional, rewrite.guard, heredoc, file.source.text_bytes(text), is_multiline)?
+            offense = (move offense).corrected_with(move corrector)
+        }
+    }
+    offenses.push(move offense)
     .Ok(())
 }
 
-pub fn Walker.check_ending_if(mut self_: Walker, self__cx: WalkerCx, move node: IfLike, move ctx: Ctx) -> Result<(), Raised> {
-    if self_.accepted_form(self__cx, node, true, ctx.statement()) || !self_.min_body_length(self__cx, node) { return .Ok(()) }
-    if self__cx.cfg.allow_consecutive_conditionals && self_.consecutive_conditionals(self__cx, ctx, node) { return .Ok(()) }
-    let scope_ = rn.source.Quote { text: "return", binary: false }
-    (match self_.register_offense(self__cx, node, move scope_, node.inverse_keyword(), Option<Side>.None) { .Ok(t34_) => t34_, .Err(e_) => return .Err(e_) })
-    if node.if_branch() is .Some(branch) {
-        let condition_is_if = IfLike.from_node(node.condition()).is_some()
-        (match self_.check_ending_body(self__cx, branch, Ctx.If { condition_is_if }) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) })
-    }
-    .Ok(())
+/// `too_long_for_single_line?`
+priv fn Configured.is_too_long(cop: Configured, source: rn.source.SourceFile, conditional: Conditional, example: str) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let length = if source.encoding().is_binary() { source.text_bytes(example).len() } else { example.char_count() }
+    (rn.cops.util.column(source, conditional.node.location().start()) + length).to_i64() > max
 }
 
-pub fn Walker.consecutive_conditionals(self_: Walker, self__cx: WalkerCx, ctx: Ctx, node: IfLike) -> bool {
-    match ctx {
-        Ctx.Container { .. } => false
-        Ctx.If { condition_is_if } => condition_is_if
-        Ctx.Begin(children) => {
-            let me = node.range()
-            let acc: bool = false
-            for child in children {
-                if range(child) == me || self_.parser_equal(self__cx, child, node.node()) { return acc }
-                acc = IfLike.from_node(child).is_some()
-            }
-            acc
+/// `trivial?`: whether the only branch is one node, and neither a conditional
+/// nor in parentheses.
+priv fn Conditional.is_trivial(conditional: Conditional) -> bool {
+    let .Some(body) = conditional.branch(.If) else { return false }
+    let only = body.body().at(0)
+    conditional.branch(.Else).is_none() && body.body().len() == 1 && !is_conditional(only) && only.kind() != .ParenthesesNode
+}
+
+/// `code_after_end_needs_conditional?`: whether code follows the `end` on its
+/// line, where a heredoc's terminator would go.
+priv fn needs_conditional(raw: [u8], end: u64) -> bool {
+    let at = end
+    let line_end = rn.cops.util.line_end_of(raw, end)
+    while at < line_end && rn.cops.util.is_space(raw[at]) { at += 1 }
+    at < line_end && !(raw[at] is '#' | ';' | ')' | ']' | '}')
+}
+
+/// The heredoc that the guard clause has for an argument.
+priv fn guard_heredoc(conditional: Conditional, side: Side) -> Option<rn.cops.util.heredoc.Heredoc> {
+    find_heredoc(conditional.branch(side)?.body().at(0))
+}
+
+/// `find_heredoc_argument`: in the first statement, its last argument that has
+/// one, or its receiver.
+priv fn find_heredoc(statement: prism.Node) -> Option<rn.cops.util.heredoc.Heredoc> {
+    let node = statement
+    while node.as_parentheses_node() is .Some(parens) {
+        node = parens.body()?
+        if node.as_statements_node() is .Some(statements) { node = statements.body().first()? }
+    }
+    if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) { return .Some(heredoc) }
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            if find_heredoc(list.at(list.len() - 1 - i)) is .Some(heredoc) { return .Some(heredoc) }
         }
     }
+    find_heredoc(call.receiver()?)
 }
 
-/// Parser's structural `==`.
-pub fn Walker.parser_equal(self_: Walker, self__cx: WalkerCx, a: prism.Node, b: prism.Node) -> bool {
-    let o = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: self__cx.file.source.raw, path: self__cx.file.path, engine: self__cx.cfg.engine, forwarding: self_.forwarding(self__cx) }
-    rn.cops.style_redundant_self_assignment.parser_eq.equal(o, Option.Some(a), Option.Some(b))
-}
-
-pub fn Walker.min_body_length(self_: Walker, self__cx: WalkerCx, node: IfLike) -> bool {
-    let src = self__cx.file.source
-    let (.Some(end), .Some(kw)) = (node.end_kw(), node.kw()) else { return false }
-    (rn.cops.util.line0(src, end.0).to_i64() - rn.cops.util.line0(src, kw.0).to_i64()) > self__cx.cfg.min_body_length
-}
-
-pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, move node: IfLike) needs { rn.cops.Report } {
-    let statement = self_.statement_from_stack(self__cx)
-    if self_.accepted_form(self__cx, node, false, statement) { return }
-    let (guard_clause, kw, side) = if (match node.if_branch() { .Some(x36_) => guard_clause(x36_), .None => Option<((u64, u64), bool)>.None }) is .Some(g) { (g, (rs.bytes.utf8(node.keyword()) ?? ""), Side.If) } else if (match node.else_branch() { .Some(x37_) => guard_clause(x37_), .None => Option<((u64, u64), bool)>.None }) is .Some(g) { (g, node.inverse_keyword(), Side.Else) } else { return }
-    let (source_range, and_or) = guard_clause
-    let guard = (if (!and_or) { Option.Some(side) } else { Option<Side>.None })
-    let src = self__cx.file.source.quote(source_range.0, source_range.1)
-    let start = node.range().0
-    if self_.register_offense(self__cx, node, move src, kw, guard).is_err() { self_.raised(self__cx, start) }
-}
-
-pub fn Walker.accepted_form(self_: Walker, self__cx: WalkerCx, node: IfLike, ending: bool, statement: bool) -> bool {
-    if self_.accepted_if(self__cx, node, ending) || self_.multiline(self__cx, node.condition()) { return true }
-    !statement
-}
-
-pub fn Walker.accepted_if(self_: Walker, self__cx: WalkerCx, node: IfLike, ending: bool) -> bool {
-    if node.modifier_form() || node.ternary() || node.elsif_conditional() || self_.assigned_lvar_used_in_if_branch(self__cx, node) { return true }
-    if ending { node.has_else() } else { !node.has_else() || node.elsif() }
-}
-
-pub fn Walker.multiline(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool {
-    let (b, e) = range(node)
-    let src = self__cx.file.source
-    rn.cops.util.line0(src, b) != rn.cops.util.line0(src, e)
-}
-
-pub fn Walker.assigned_lvar_used_in_if_branch(self_: Walker, self__cx: WalkerCx, node: IfLike) -> bool {
-    let .Some(if_branch) = node.if_branch() else { return false }
-    let assigned = Lvasgns.default()
-    let condition = node.condition()
-    match condition.as_local_variable_write_node() {
-        .Some(w) => assigned.visit(w.value())
-        .None => assigned.visit(condition)
-    }
-    if assigned.names.is_empty() { return false }
-    let used = Lvars.default()
-    match if_branch {
-        PNode.Stmts(s) => { for n in s.body().iter() { used.visit(n) } }
-        PNode.One(n) => {
-            if n.as_local_variable_read_node().is_none() { used.visit(n) }
-        }
-    }
-    assigned.names.any({ a => used.sources.contains(a) })
-}
-
-pub fn Walker.too_long_for_single_line(self_: Walker, self__cx: WalkerCx, node: IfLike, example: str) -> bool {
-    let .Some(max) = self__cx.cfg.max_line_length else { return false }
-    // `example.length`: bytes in a binary source (whose text is
-    // spelled).
-    let length = if self__cx.file.source.encoding().is_binary() { rn.rstring.unspell(example).len() } else {
-        ({
-            let o41_: u64 = 0
-            for x40_ in rs.text.chars(example) { o41_ += 1 }
-            o41_
-        })
-    }
-    (rn.cops.util.column(self__cx.file.source, node.range().0) + length).to_i64() > max
-}
-
-pub fn Walker.trivial(self_: Walker, self__cx: WalkerCx, node: IfLike) -> bool {
-    let .Some(if_branch) = node.if_branch() else { return false }
-    // `branches.one?` (else? only when there is no `elsif` here).
-    let one = !node.has_else() || node.else_branch().is_none()
-    one && if_branch.if_like().is_none() && if_branch.begin_children().is_none()
-}
-
-pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, node: IfLike, move scope_: rn.source.Quote, conditional_keyword: str, guard: Option<Side>) -> Result<(), Raised> {
-    let src = self__cx.file.source
-    let condition = range(node.condition())
-    let condition = src.quote(condition.0, condition.1)
-    // Interpolated into `example`, which `format` quotes.
-    let message_state = rn.source.Quote.state_of([scope_.clone(), condition.clone()], rn.rstring.State.FORMATTED_BINARY)
-    let (scope_exiting_keyword, condition) = (scope_.text, condition.text)
-    let example = "${scope_exiting_keyword} ${conditional_keyword} ${condition}"
-    let replacement = Option<str>.None
-    if self_.too_long_for_single_line(self__cx, node, example) {
-        if self_.trivial(self__cx, node) { return .Ok(()) }
-        example = "${conditional_keyword} ${condition}; ${scope_exiting_keyword}; end"
-        replacement = Option.Some("${conditional_keyword} ${condition}\n  ${scope_exiting_keyword}")
-    }
-    let kw = rs.opt.unwrap(node.kw())
-    if !self_.seen.insert(kw) { return .Ok(()) }
-    let message = "Use a guard clause (`${example}`) instead of wrapping the code inside a conditional expression."
-    let corrector = Option<rn.corrector.Corrector>.None
-    if self__cx.file.enabled_lines(COP_NAME, kw.0, kw.1) && !(node.has_else() && guard.is_none()) && !self_.code_after_end_needs_conditional(self__cx, node, guard) {
-        match self_.autocorrect(self__cx, node, example, replacement, guard) {
-            .Ok(c) => { corrector = (match Option.Some(move c) { .Some(x42_) if (match x42_ { c => !c.is_empty() }) => Option.Some(x42_), _ => Option<rn.corrector.Corrector>.None }) }
-            .Err(_) => return .Err(Raised {})
-        }
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, message_state, begin: kw.0, end: kw.1, correctable: corrector.is_some(), correction_safe: self__cx.cfg.safe, corrector, ..rn.offense.Offense.default() })
-    .Ok(())
-}
-
-pub fn Walker.branches(self_: Walker, self__cx: WalkerCx, node: IfLike, guard: Option<Side>) -> (Option<PNode>, Option<PNode>) {
-    if guard == Option.Some(Side.Else) { (node.else_branch(), node.if_branch()) } else { (node.if_branch(), node.else_branch()) }
-}
-
-pub fn Walker.code_after_end_needs_conditional(self_: Walker, self__cx: WalkerCx, node: IfLike, guard: Option<Side>) -> bool {
-    let (guard_branch, _) = self_.branches(self__cx, node, guard)
-    if (match guard_branch { .Some(b) => self_.find_heredoc(self__cx, move b), .None => Option<(u64, u64)>.None }).is_none() { return false }
-    let .Some(end) = node.end_kw() else { return false }
-    let raw = self__cx.file.source.raw
-    let rest = raw[end.1..rn.cops.util.line_end_of(raw, end.1)]
-    let rest = rest[({
-        let o44_: u64 = 0
-        for q45_ in rest {
-            let b = q45_
-            if !(rn.cops.util.is_space(b)) { break }
-            o44_ += 1
-        }
-        o44_
-    })..]
-    !(rest.is_empty() || match (rest[0]) {
-        '#' | ';' | ')' | ']' | '}' => true
-        _ => false
-    })
-}
-
-/// `find_heredoc_argument`: the heredoc's `loc.heredoc_end`.
-pub fn Walker.find_heredoc(self_: Walker, self__cx: WalkerCx, move node: PNode) -> Option<(u64, u64)> {
-    match node {
-        PNode.One(n) => self_.find_heredoc_node(self__cx, n)
-        PNode.Stmts(s) => {
-            let .Some(first) = s.body().first() else { return .None }
-            self_.find_heredoc_node(self__cx, first)
-        }
-    }
-}
-
-pub fn Walker.find_heredoc_node(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<(u64, u64)> {
-    let node = (match unwrap_begin(node) { .Some(t47_) => t47_, .None => return .None })
-    if heredoc_closing(node) is .Some(closing) {
-        let raw = self__cx.file.source.raw
-        let start = rn.cops.util.line_start_of(self__cx.file.source, closing)
-        return .Some((start, rn.cops.util.line_end_of(raw, closing)))
-    }
-    let call = (match node.as_call_node() { .Some(t48_) => t48_, .None => return .None })
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    if call.arguments() is .Some(args) {
-        let args: Vec<prism.Node> = ({
-            let o50_: Vec<prism.Node> = []
-            for x49_ in args.arguments().iter() { o50_.push(x49_) }
-            o50_
-        })
-        let v52_ = ({
-            let o53_: Vec<prism.Node> = []
-            for x54_ in args { o53_.push(x54_) }
-            o53_
-        })
-        for i51_ in 0..v52_.len() {
-            let arg = v52_[v52_.len() - 1 - i51_]
-            if self_.find_heredoc_node(self__cx, arg) is .Some(h) { return .Some(h) }
-        }
-    }
-    self_.find_heredoc_node(self__cx, (match call.receiver() { .Some(t55_) => t55_, .None => return .None }))
-}
-
-pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, node: IfLike, example: str, multiline_replacement: Option<str>, guard: Option<Side>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
-    let raw = self__cx.file.source.raw
-    let c = rn.corrector.Corrector.new(raw.len())
-    let kw = rs.opt.unwrap(node.kw())
-    let cond = range(node.condition())
-    let range = (std.num.min(kw.0, cond.0), std.num.max(kw.1, cond.1))
-    // A binary source's text is spelled: write its bytes.
-    let text = (multiline_replacement ?? example)
-    let text = if self__cx.file.source.encoding().is_binary() { rn.rstring.unspell(text).clone() } else { std.bytes.of_str(text) }
-    (match c.replace(range.0, range.1, text) { .Ok(t56_) => t56_, .Err(e_) => return .Err(e_) })
-    if node.then_loc() is .Some(t) {
-        (match c.replace(t.0, t.1, "\n") { .Ok(t57_) => t57_, .Err(e_) => return .Err(e_) })
-    }
-    let (guard_branch, leave_branch) = self_.branches(self__cx, node, guard)
-    let heredoc = (match guard_branch { .Some(b) => self_.find_heredoc(self__cx, move b), .None => Option<(u64, u64)>.None })
-    if multiline_replacement.is_some() {
-        let at = match (guard, heredoc) {
-            (.Some(_), .Some(h)) => h
-            _ => range
-        }
-        (match c.insert_after(at.0, at.1, "\nend") { .Ok(t58_) => t58_, .Err(e_) => return .Err(e_) })
-    }
-    let end = rs.opt.unwrap(node.end_kw())
-    if heredoc is .Some(heredoc) {
-        // `autocorrect_heredoc_argument`.
-        let line = self__cx.file.source.line_text(rn.cops.util.line0(self__cx.file.source, end.0))
-        let stripped = rs.text.trim_matches_by(line, { ch => ch == '\0' || rs.char.is_ascii_whitespace(ch) || ch == '\x0b' })
-        if rs.text.bytes(stripped) == raw[end.0..end.1] {
-            (match self_.remove_whole_lines(self__cx, mut c, end) { .Ok(t59_) => t59_, .Err(e_) => return .Err(e_) })
+/// `autocorrect`
+priv fn correction(source: rn.source.SourceFile, conditional: Conditional, guard: Option<Side>, heredoc: Option<rn.cops.util.heredoc.Heredoc>, text: [u8], is_multiline: bool) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = (conditional.keyword.start(), conditional.condition.location().end())
+    corrector.replace(begin, end, text)?
+    if conditional.then is .Some(then) { corrector.replace(then.start(), then.end(), "\n")? }
+    if is_multiline {
+        if guard.is_some() && heredoc is .Some(found) {
+            corrector.insert_after(found.closing.start(), found.end(), "\nend")?
         } else {
-            (match c.remove(end.0, end.1) { .Ok(t60_) => t60_, .Err(e_) => return .Err(e_) })
+            corrector.insert_after(begin, end, "\nend")?
         }
-        if !node.has_else() { return .Ok(move c) }
-        if leave_branch is .Some(leave) {
-            let r = leave.range()
-            (match self_.remove_whole_lines(self__cx, mut c, r) { .Ok(t61_) => t61_, .Err(e_) => return .Err(e_) })
-            let text = "\n${self__cx.file.source.text(r.0, r.1)}"
-            (match c.insert_after(heredoc.0, heredoc.1, text) { .Ok(t62_) => t62_, .Err(e_) => return .Err(e_) })
+    }
+    let side = guard ?? .If
+    match heredoc {
+        .Some(found) => correct_heredoc(mut corrector, source, conditional, side, found)?
+        .None => {
+            corrector.remove(conditional.end.start(), conditional.end.end())?
+            let .Some(alternative) = conditional.alternative else { return .Ok(move corrector) }
+            corrector.remove(alternative.else_keyword_loc().start(), alternative.else_keyword_loc().end())?
+            if conditional.branch(side) is .Some(branch) {
+                let (from, to) = range_of(branch)
+                corrector.remove(from, to)?
+            }
         }
-        (match self_.remove_whole_lines(self__cx, mut c, rs.opt.unwrap(node.else_kw())) { .Ok(t63_) => t63_, .Err(e_) => return .Err(e_) })
-        let r = self_.branch_to_remove(self__cx, node, guard)
-        (match self_.remove_whole_lines(self__cx, mut c, r) { .Ok(t64_) => t64_, .Err(e_) => return .Err(e_) })
-        return .Ok(move c)
     }
-    (match c.remove(end.0, end.1) { .Ok(t65_) => t65_, .Err(e_) => return .Err(e_) })
-    if !node.has_else() { return .Ok(move c) }
-    let e = rs.opt.unwrap(node.else_kw())
-    (match c.remove(e.0, e.1) { .Ok(t66_) => t66_, .Err(e_) => return .Err(e_) })
-    let r = self_.branch_to_remove(self__cx, node, guard)
-    (match c.remove(r.0, r.1) { .Ok(t67_) => t67_, .Err(e_) => return .Err(e_) })
-    .Ok(move c)
+    .Ok(move corrector)
 }
 
-pub fn Walker.branch_to_remove(self_: Walker, self__cx: WalkerCx, node: IfLike, guard: Option<Side>) -> (u64, u64) {
-    let branch = match guard {
-        .Some(Side.Else) => node.else_branch()
-        _ => node.if_branch()
+/// `autocorrect_heredoc_argument`
+priv fn correct_heredoc(mut corrector: rn.corrector.Corrector, source: rn.source.SourceFile, conditional: Conditional, side: Side, heredoc: rn.cops.util.heredoc.Heredoc) -> Result<(), rn.corrector.CorrectorError> {
+    let raw = source.raw
+    let (end_begin, end) = (conditional.end.start(), conditional.end.end())
+    if is_alone(source, end_begin, end) { remove_lines(mut corrector, raw, end_begin, end)? } else { corrector.remove(end_begin, end)? }
+    let .Some(alternative) = conditional.alternative else { return .Ok(()) }
+    if conditional.branch(side.other()) is .Some(branch) {
+        let (from, to) = range_of(branch)
+        remove_lines(mut corrector, raw, from, to)?
+        corrector.insert_after(heredoc.closing.start(), heredoc.end(), "\n${source.text(from, to)}")?
     }
-    rs.opt.unwrap(branch).range()
-}
-
-pub fn Walker.remove_whole_lines(self_: Walker, self__cx: WalkerCx, mut c: rn.corrector.Corrector, r: (u64, u64)) -> Result<(), rn.corrector.CorrectorError> {
-    let e = rn.shapes.whole_lines_removal(self__cx.file.source.raw, r.0, r.1)
-    c.remove(e.begin, e.end)
-}
-
-/// `guard_clause?` on a branch: the matched node's range and whether it is
-/// the right-hand side of an `and`/`or` (then the source reported is the
-/// whole `and`/`or`, which is the branch).
-pub fn guard_clause(move branch: PNode) -> Option<((u64, u64), bool)> {
-    let PNode.One(n) = branch else { return .None }
-    let whole = range(n)
-    let (target, and_or) = if n.as_and_node() is .Some(a) { (a.right(), true) } else if n.as_or_node() is .Some(o) { (o.right(), true) } else { (n, false) }
-    // `single_line?`.
-    if !match_guard_clause(target) || rs.seq.contains(target.location().as_slice(), '\n') { return .None }
-    .Some((whole, and_or))
-}
-
-/// `(send nil? {:raise :fail} ...)`, `return`, `break` or `next`.
-pub fn match_guard_clause(node: prism.Node) -> bool {
-    if node.as_return_node().is_some() || node.as_break_node().is_some() || node.as_next_node().is_some() { return true }
-    (match node.as_call_node() { .Some(c) => ({
-        c.receiver().is_none() && match (c.name().as_slice()) {
-            k68_ if (k68_ == b"raise" || k68_ == b"fail") => true
-            _ => false
-        } && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    }), .None => false })
-}
-
-/// The terminator offset of a heredoc string, if `node` is one.
-pub fn heredoc_closing(node: prism.Node) -> Option<u64> {
-    let (opening, closing) = if node.as_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if node.as_interpolated_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if node.as_x_string_node() is .Some(s) {
-        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
-    } else {
-        let s = (match node.as_interpolated_x_string_node() { .Some(t69_) => t69_, .None => return .None })
-        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
+    remove_lines(mut corrector, raw, alternative.else_keyword_loc().start(), alternative.else_keyword_loc().end())?
+    if conditional.branch(side) is .Some(branch) {
+        let (from, to) = range_of(branch)
+        remove_lines(mut corrector, raw, from, to)?
     }
-    if !(match opening { .Some(t70_) => t70_, .None => return .None }).as_slice().starts_with(b"<<") { return .None }
-    .Some((match closing { .Some(t71_) => t71_, .None => return .None }).start())
+    .Ok(())
 }
 
-/// Parser `lvasgn` names below a node.
-@derive(Default)
-pub struct Lvasgns {
-    names: Vec<Vec<u8>>
-    in_pattern: bool
+priv fn range_of(branch: prism.StatementsNode) -> (u64, u64) {
+    let list = branch.body()
+    (list.at(0).location().start(), list.at(list.len() - 1).location().end())
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Lvasgns.visit(mut self_: Lvasgns, node: prism.Node) {
-    self_.visit_direct(node)
+/// Whether `begin..end` is all its line has once stripped.
+priv fn is_alone(source: rn.source.SourceFile, begin: u64, end: u64) -> bool {
+    let raw = source.raw
+    rn.cops.util.strip(raw[rn.cops.util.line_start_of(source, begin)..begin]).is_empty() && rn.cops.util.strip(raw[end..rn.cops.util.line_end_of(raw, end)]).is_empty()
 }
 
-pub fn Lvasgns.visit_direct(mut self_: Lvasgns, node: prism.Node) {
-    match node.kind() {
-        .LocalVariableWriteNode => self_.visit_local_variable_write_node(rs.opt.unwrap(node.as_local_variable_write_node()))
-        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(rs.opt.unwrap(node.as_local_variable_operator_write_node()))
-        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(rs.opt.unwrap(node.as_local_variable_or_write_node()))
-        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(rs.opt.unwrap(node.as_local_variable_and_write_node()))
-        .LocalVariableTargetNode => self_.visit_local_variable_target_node(rs.opt.unwrap(node.as_local_variable_target_node()))
-        .MatchWriteNode => self_.visit_match_write_node(rs.opt.unwrap(node.as_match_write_node()))
-        .InNode => self_.visit_in_node(rs.opt.unwrap(node.as_in_node()))
-        .MatchPredicateNode => self_.visit_match_predicate_node(rs.opt.unwrap(node.as_match_predicate_node()))
-        .MatchRequiredNode => self_.visit_match_required_node(rs.opt.unwrap(node.as_match_required_node()))
-        .PinnedExpressionNode => self_.visit_pinned_expression_node(rs.opt.unwrap(node.as_pinned_expression_node()))
-        _ => self_.visit_below(node)
-    }
+priv fn remove_lines(mut corrector: rn.corrector.Corrector, raw: [u8], begin: u64, end: u64) -> Result<(), rn.corrector.CorrectorError> {
+    let lines = rn.shapes.whole_lines_removal(raw, begin, end)
+    corrector.remove(lines.begin, lines.end)
 }
-
-pub fn Lvasgns.visit_below(mut self_: Lvasgns, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn Lvasgns.visit_local_variable_write_node(mut self_: Lvasgns, node: prism.LocalVariableWriteNode) {
-    self_.names.push(node.name().as_slice().to_vec())
-    self_.visit_below(node.as_node())
-}
-
-pub fn Lvasgns.visit_local_variable_operator_write_node(mut self_: Lvasgns, node: prism.LocalVariableOperatorWriteNode) {
-    self_.names.push(node.name().as_slice().to_vec())
-    self_.visit_below(node.as_node())
-}
-
-pub fn Lvasgns.visit_local_variable_or_write_node(mut self_: Lvasgns, node: prism.LocalVariableOrWriteNode) {
-    self_.names.push(node.name().as_slice().to_vec())
-    self_.visit_below(node.as_node())
-}
-
-pub fn Lvasgns.visit_local_variable_and_write_node(mut self_: Lvasgns, node: prism.LocalVariableAndWriteNode) {
-    self_.names.push(node.name().as_slice().to_vec())
-    self_.visit_below(node.as_node())
-}
-
-pub fn Lvasgns.visit_local_variable_target_node(mut self_: Lvasgns, node: prism.LocalVariableTargetNode) {
-    if !self_.in_pattern { self_.names.push(node.name().as_slice().to_vec()) }
-}
-
-pub fn Lvasgns.visit_match_write_node(mut self_: Lvasgns, node: prism.MatchWriteNode) {
-    // `match_with_lvasgn` has no `lvasgn` children.
-    self_.visit_direct(node.call().as_node())
-}
-
-pub fn Lvasgns.visit_in_node(mut self_: Lvasgns, node: prism.InNode) {
-    let saved = std.mem.replace(mut self_.in_pattern, true)
-    self_.visit(node.pattern())
-    self_.in_pattern = saved
-    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
-}
-
-pub fn Lvasgns.visit_match_predicate_node(mut self_: Lvasgns, node: prism.MatchPredicateNode) {
-    self_.visit(node.value())
-    let saved = std.mem.replace(mut self_.in_pattern, true)
-    self_.visit(node.pattern())
-    self_.in_pattern = saved
-}
-
-pub fn Lvasgns.visit_match_required_node(mut self_: Lvasgns, node: prism.MatchRequiredNode) {
-    self_.visit(node.value())
-    let saved = std.mem.replace(mut self_.in_pattern, true)
-    self_.visit(node.pattern())
-    self_.in_pattern = saved
-}
-
-pub fn Lvasgns.visit_pinned_expression_node(mut self_: Lvasgns, node: prism.PinnedExpressionNode) {
-    let saved = std.mem.replace(mut self_.in_pattern, false)
-    self_.visit_below(node.as_node())
-    self_.in_pattern = saved
-}
-
-/// Parser `lvar` sources below a node.
-@derive(Default)
-pub struct Lvars {
-    sources: Set<Vec<u8>>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Lvars.visit(mut self_: Lvars, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn Lvars.visit_direct(mut self_: Lvars, node: prism.Node) {
-    match node.kind() {
-        .LocalVariableReadNode => self_.visit_local_variable_read_node(rs.opt.unwrap(node.as_local_variable_read_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn Lvars.visit_below(mut self_: Lvars, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn Lvars.visit_local_variable_read_node(mut self_: Lvars, node: prism.LocalVariableReadNode) {
-    let _ = self_.sources.insert(node.location().as_slice().to_vec())
-}
-
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(x1_) => x1_.truthy(), .None => true }) }
-
-pub fn ancestors_held(nodes: rn.cops.nodes.NodeIndex, a: u32) -> bool { nodes.entered(a) || pushed_by_typed_visit(nodes.kind(a)) }

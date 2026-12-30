@@ -4,330 +4,176 @@ pub const COP_NAME: str = "Style/ExponentialNotation"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleExponentialNotation), notes: "0 diffs: spec corpus, src+default repos, all three styles, parser_whitequark/parser_prism, spaced/commented unary signs, CRLF/multibyte/heredoc scratch dirs; no correction upstream, -a/-A spec and full corpus 0 diffs" }
 
-@derive(Copy)
-pub struct ExponentialNotation {
+pub const AUTOCORRECTS: bool = true
 
-}
-
-@derive(Copy, Eq)
-pub enum Style {
-    Scientific
-    Engineering
-    Integral
-}
-
-pub fn Style.message(move self_: Style) -> str from {} {
-    match self_ {
-        Style.Scientific => "Use a mantissa >= 1 and < 10."
-        Style.Engineering => {
-            "Use an exponent divisible by 3 and a mantissa >= 0.1 and < 1000."
-        }
-        Style.Integral => "Use an integer as mantissa, without trailing zero."
-    }
-}
-
-@derive(Copy)
-pub struct Cfg {
-    style: Style
-    /// `parser_whitequark`: fold spaced unary signs as the Parser gem does.
-    parser_gem: bool
-}
-
-pub fn ExponentialNotation.name(self_: ExponentialNotation) -> str from {} { COP_NAME }
-
-pub fn ExponentialNotation.configure(self_: ExponentialNotation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let name = match cop_config.str("EnforcedStyle") {
-        .Some(s) => s
-        .None => return .Err("unsupported EnforcedStyle")
-    }
-    let style = match name {
-        "scientific" => Style.Scientific
-        "engineering" => Style.Engineering
-        "integral" => Style.Integral
-        other => return .Err("unsupported EnforcedStyle ${other}")
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(name) = options.str("EnforcedStyle") else { return .Err("unsupported EnforcedStyle") }
+    let style: Style = match name {
+        "scientific" => .Scientific
+        "engineering" => .Engineering
+        "integral" => .Integral
+        _ => return .Err("unsupported EnforcedStyle ${name}")
     }
     // `ConfigurableEnforcedStyle#style` raises for a style missing from
     // `SupportedStyles`; let the bridge reproduce that.
-    if !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
-    let parser_gem = match config.parser_engine() {
+    if !options.strings("SupportedStyles").contains(name) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
+    let folds_signs = match config.parser_engine() {
         "parser_whitequark" => true
         "parser_prism" => false
-        other => return .Err("unsupported ParserEngine ${other}")
+        engine => return .Err("unsupported ParserEngine ${engine}")
     }
-    .Ok(rn.cops.ConfiguredCop.StyleExponentialNotationCfg(Box.new(Cfg { style, parser_gem })))
+    .Ok(.StyleExponentialNotation(Box.new(Configured { style, folds_signs })))
 }
 
-/// Upstream has no correction, so there is nothing to keep in the bridge.
-pub fn ExponentialNotation.native_autocorrect(self_: ExponentialNotation) -> bool { true }
+@derive(Copy, Eq)
+enum Style { Scientific, Engineering, Integral }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { style: self_.style, parser_gem: self_.parser_gem, sign_starts: Map.new(), offenses: [] }, WalkerCx { src: file.source.raw, source: file.source })
-    let nodes = file.nodes()
-    let skip_until: u32 = 0
-    for id in nodes.ids_of_any([prism.Kind.FloatNode, prism.Kind.ImaginaryNode, prism.Kind.CallNode]) {
-        if id < skip_until { continue }
-        let node = nodes.node(id)
-        if node.as_float_node() is .Some(f) { w.on_float(w_cx, f) } else if node.as_imaginary_node().is_some() {
-            // A Parser `complex`, not a `float`; it has no other children.
-            skip_until = nodes.subtree(id).end
-        } else if node.as_call_node() is .Some(c) { w.on_unary(w_cx, c) }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    style: Style
-    parser_gem: bool
-    /// FloatNode start -> start of the spaced unary sign Parser folds in.
-    sign_starts: Map<u64, u64>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Whether `**` (Parser's `tPOW`) follows the number ending at `end`.
-pub fn Walker.pow_follows(self_: Walker, self__cx: WalkerCx, i: u64) -> bool {
-    let i = i
-    let s = self__cx.src
-    loop {
-        match rs.seq.get(s, i) {
-            .Some(' ' | '\t' | '\x0b' | '\x0c') => { i += 1 }
-            .Some('\\') if rs.seq.get(s, i + 1) == Option.Some('\n') => { i += 2 }
-            .Some('\\') if rs.seq.get(s, i + 1) == Option.Some('\r') && rs.seq.get(s, i + 2) == Option.Some('\n') => { i += 3 }
-            _ => break
-        }
-    }
-    s[std.num.min(i, s.len())..].starts_with(b"**")
-}
-
-/// `on_float`.
-pub fn Walker.on_float(mut self_: Walker, self__cx: WalkerCx, node: prism.FloatNode) {
-    let loc = node.location()
-    let float_start = loc.start()
-    let end = loc.end()
-    let begin = match self_.sign_starts.get_cloned(float_start) {
-        .Some(sign) => sign
-        .None if self_.parser_gem && match (self__cx.src[float_start]) {
-            '+' | '-' => true
-            _ => false
-        } && self_.pow_follows(self__cx, end) => { float_start + 1 }
-        .None => float_start
-    }
-    // Upstream's `Range#source`: transcoded to UTF-8 (a comment folded
-    // into the range may hold multibyte text), CRLF as LF.
-    let text = self__cx.source.text(begin, end)
-    if offense_in(text, self_.style) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, self_.style.message().clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
-    }
-}
-
-/// A unary `-@`/`+@` call whose operand starts with a float that Parser
-/// lexes as `tUNARY_NUM`: records the sign's start for that float.
-pub fn Walker.on_unary(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if !self_.parser_gem { return }
-    let name = call.name()
-    let name = name.as_slice()
-    if name != b"-@" && name != b"+@" { return }
-    if call.call_operator_loc().is_some() || call.arguments().is_some() { return }
-    let (.Some(msg), .Some(receiver)) = (call.message_loc(), call.receiver()) else { return }
-    let start = call.location().start()
-    if msg.start() != start || (receiver.location().start()) < (msg.end()) { return }
-    let .Some(float) = leftmost_float(receiver) else { return }
-    // An already signed float (`- -1e5`) keeps its own sign: Parser
-    // folds only the inner one.
-    let float_start = float.location().start()
-    if match (self__cx.src[float_start]) {
-        '+' | '-' => true
-        _ => false
-    } { return }
-    if self_.pow_follows(self__cx, float.location().end()) { return }
-    let _ = self_.sign_starts.insert(float.location().start(), start)
-}
-
-/// The float that begins `node`, through receivers that begin it.
-pub fn leftmost_float(node: prism.Node) -> Option<prism.FloatNode> {
-    let node = node
-    loop {
-        if node.as_float_node() is .Some(f) { return .Some(f) }
-        let start = node.location().start()
-        let next = (match if node.as_call_node() is .Some(c) { c.receiver() } else if node.as_constant_path_node() is .Some(c) { c.parent() } else { Option<prism.Node>.None } { .Some(t2_) => t2_, .None => return .None })
-        if next.location().start() != start { return .None }
-        node = next
-    }
-}
-
-/// `offense?(node)` on the float's source.
-pub fn offense_in(source: str, style: Style) -> bool {
-    if !source.contains("e") { return false }
-    let pieces: Vec<str> = []
-    for x4_ in rs.text.split(source, "e") { pieces.push(x4_.to_owned()) }
-    let mantissa: str = pieces[0]
-    let exponent: Option<view str> = if pieces.len() > 1 { .Some(pieces[1]) } else { .None }
+priv fn Style.message(style: Style) -> str {
     match style {
-        Style.Scientific => !any_line(mantissa, scientific_line)
-        Style.Engineering => !engineering(mantissa, exponent)
-        Style.Integral => !any_line(mantissa, integral_line)
+        .Scientific => "Use a mantissa >= 1 and < 10."
+        .Engineering => "Use an exponent divisible by 3 and a mantissa >= 0.1 and < 1000."
+        .Integral => "Use an integer as mantissa, without trailing zero."
     }
 }
 
-/// Ruby's `^...$` anchors match at line boundaries, and none of the
-/// patterns can cross a newline, so a pattern matches when one line does.
-pub fn any_line(s: str, f: ([u32]) -> bool) -> bool {
-    ({
-        let o6_ = false
-        for x5_ in rs.text.split(s, "\n") {
-            let line = x5_
-            if (({
-                let chars: Vec<u32> = ({
-                    let o8_: Vec<u32> = []
-                    for x7_ in rs.text.chars(line) { o8_.push(x7_) }
-                    o8_
-                })
-                f(chars)
-            })) {
-                o6_ = true
-                break
-            }
-        }
-        o6_
-    })
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// The Parser gem lexes `- 1e5` as one literal.
+    folds_signs: bool
 }
 
-/// Strips an optional leading `-` (`-?`).
-pub fn opt_minus(l: [u32]) -> [u32] { if l.len() > 0 && l[0] == '-' { l[1..] } else { l } }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.FloatNode) {
+        let node = nodes.node(id)
+        // `1.5i` is a `complex`, not a `float`.
+        if nodes.parent_node(id) is .Some(parent) && parent.kind() == .ImaginaryNode { continue }
+        let begin = if cop.folds_signs { literal_begin(nodes, node, file.source.raw) } else { node.location().start() }
+        let end = node.location().end()
+        if std.bytes.find_byte_opt(file.source.raw[begin..end], 'e').is_none() { continue }
+        // A comment after a folded sign may hold text in any encoding.
+        if is_offense(file.source.text(begin, end), cop.style) { offenses.push(rn.offense.Offense.new(COP_NAME, cop.style.message(), begin, end)) }
+    }
+    move offenses
+}
 
-pub fn is_digit(c: u32) -> bool { rs.char.is_ascii_digit(c) }
+/// Where the Parser gem's literal starts. A sign belongs to the literal, even
+/// with space after it, unless the number is raised to a power.
+priv fn literal_begin(nodes: rn.cops.nodes.NodeIndex, float: prism.Node, raw: [u8]) -> u64 {
+    let begin = float.location().start()
+    let is_signed = raw[begin] == '-' || raw[begin] == '+'
+    if is_power_base(raw, float.location().end()) { return if is_signed { begin + 1 } else { begin } }
+    // Of the signs of `- -1e5`, only the inner one is folded.
+    if is_signed { begin } else { spaced_sign(nodes, float) ?? begin }
+}
 
-pub fn nonzero_digit(c: u32) -> bool {
-    match c {
-        k9_ if (k9_ >= '1' && k9_ <= '9') => true
-        _ => false
+/// Whether `**` follows the number that ends at `end`.
+priv fn is_power_base(raw: [u8], end: u64) -> bool {
+    let at = end
+    while at < raw.len() {
+        let byte = raw[at]
+        if byte == ' ' || byte == '\t' || byte == '\x0b' || byte == '\x0c' {
+            at += 1
+        } else if raw[at..].starts_with(b"\\\n") {
+            at += 2
+        } else if raw[at..].starts_with(b"\\\r\n") {
+            at += 3
+        } else {
+            return raw[at..].starts_with(b"**")
+        }
+    }
+    false
+}
+
+/// The start of the unary `-@` or `+@` call whose operand the float begins:
+/// `- 1e5`, `- 1e5.abs`.
+priv fn spaced_sign(nodes: rn.cops.nodes.NodeIndex, float: prism.Node) -> Option<u64> {
+    let begin = float.location().start()
+    let node = float
+    while node.location().start() == begin {
+        let parent = nodes.parent_node(node.index())?
+        if parent.as_call_node() is .Some(call) {
+            if call.receiver()?.index() != node.index() { return .None }
+            if is_unary_sign(call) { return .Some(call.location().start()) }
+        } else if parent.kind() != .ConstantPathNode {
+            return .None
+        }
+        node = parent
+    }
+    .None
+}
+
+priv fn is_unary_sign(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    (method == b"-@" || method == b"+@") && call.call_operator_loc().is_none() && call.arguments().is_none() && call.message_loc() is .Some(selector) && selector.start() == call.location().start()
+}
+
+/// `offense?`, for the source of a float.
+priv fn is_offense(source: [u8], style: Style) -> bool {
+    let point = std.bytes.find_byte(source, 0, source.len(), 'e')
+    if point == source.len() { return false }
+    let mantissa = source[..point]
+    match style {
+        .Scientific => !any_line(mantissa, is_scientific)
+        .Integral => !any_line(mantissa, is_integral)
+        .Engineering => !is_engineering(mantissa, source[point + 1..std.bytes.find_byte(source, point + 1, source.len(), 'e')])
     }
 }
 
-/// `/^-?[1-9](\.\d*[0-9])?$/` on one line.
-pub fn scientific_line(l: [u32]) -> bool {
-    let l = opt_minus(l)
-    match rs.seq.split_first(l) {
-        .Some((c, rest)) if nonzero_digit(c) => match rs.seq.split_first(rest) {
-            .None => true
-            .Some(('.', digits)) => !digits.is_empty() && ({
-                let o11_ = true
-                for x10_ in digits {
-                    let x12_ = x10_
-                    if !(is_digit(x12_)) {
-                        o11_ = false
-                        break
-                    }
-                }
-                o11_
-            })
-            .Some(_) => false
-        }
-        _ => false
+/// Whether `matches` accepts a line after its optional `-`. Upstream's patterns
+/// start with `^-?`, end with `$` if anchored there, and never cross a newline.
+priv fn any_line(text: [u8], matches: [u8] -> bool) -> bool {
+    let begin: u64 = 0
+    while begin <= text.len() {
+        let end = std.bytes.find_byte(text, begin, text.len(), '\n')
+        let line = text[begin..end]
+        if matches(if line.starts_with(b"-") { line[1..] } else { line }) { return true }
+        begin = end + 1
     }
+    false
 }
 
-/// `/^-?[1-9](\d*[1-9])?$/` on one line.
-pub fn integral_line(l: [u32]) -> bool {
-    let l = opt_minus(l)
-    match rs.seq.split_first(l) {
-        .Some((c, rest)) if nonzero_digit(c) => {
-            rest.is_empty() || (({
-                let o14_ = true
-                for x13_ in rest {
-                    let x15_ = x13_
-                    if !(is_digit(x15_)) {
-                        o14_ = false
-                        break
-                    }
-                }
-                o14_
-            }) && nonzero_digit(rs.opt.unwrap(rs.seq.last(rest))))
-        }
-        _ => false
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// `\d+`
+priv fn is_number(text: [u8]) -> bool { !text.is_empty() && std.slice.all(text, is_digit) }
+
+priv fn starts_nonzero(text: [u8]) -> bool { !text.is_empty() && is_digit(text[0]) && text[0] != '0' }
+
+/// `/^-?[1-9](\.\d*[0-9])?$/`
+priv fn is_scientific(line: [u8]) -> bool { starts_nonzero(line) && (line.len() == 1 || (line[1] == '.' && is_number(line[2..]))) }
+
+/// `/^-?[1-9](\d*[1-9])?$/`
+priv fn is_integral(line: [u8]) -> bool { starts_nonzero(line) && is_number(line) && line[line.len() - 1] != '0' }
+
+/// `engineering?`
+priv fn is_engineering(mantissa: [u8], exponent: [u8]) -> bool {
+    // `/^-?\d+$/`
+    if !any_line(exponent, is_number) || !is_to_i_divisible_by_3(exponent) { return false }
+    // `/^-?\d{4}/`, `/^-?0\d/` and `/^-?0.0/`
+    !any_line(mantissa, { line => (line.len() >= 4 && is_number(line[..4])) || (line.len() >= 2 && line[0] == '0' && is_digit(line[1])) || has_zero_after_any(line) })
+}
+
+/// `/^0.0/`, where `.` is any character.
+priv fn has_zero_after_any(line: [u8]) -> bool {
+    if line.len() < 3 || line[0] != '0' { return false }
+    let at = 1 + std.text.scalar_len(line[1])
+    at < line.len() && line[at] == '0'
+}
+
+/// `(text.to_i % 3).zero?`. `String#to_i` reads leading whitespace, a sign, then
+/// digits with single underscores between them.
+priv fn is_to_i_divisible_by_3(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() && rn.cops.util.is_space(text[at]) { at += 1 }
+    if at < text.len() && (text[at] == '-' || text[at] == '+') { at += 1 }
+    let sum: u64 = 0
+    while at < text.len() && is_digit(text[at]) {
+        sum += (text[at] - '0').to_u64()
+        at += 1
+        if at + 1 < text.len() && text[at] == '_' && is_digit(text[at + 1]) { at += 1 }
     }
-}
-
-/// `engineering?(node)`.
-pub fn engineering(mantissa: str, exponent: Option<view str>) -> bool {
-    // `Regexp#match?(nil)` is false.
-    let .Some(exponent) = exponent else { return false }
-    if !any_line(exponent, { x19_ => engineering_exp_line(x19_) }) { return false }
-    if !ruby_to_i_divisible_by_3(exponent) { return false }
-    // `/^-?\d{4}/`
-    if any_line(mantissa, { l => ({
-        let l = opt_minus(l)
-        l.len() >= 4 && ({
-            let o21_ = true
-            for x20_ in l[..4] {
-                let x22_ = x20_
-                if !(is_digit(x22_)) {
-                    o21_ = false
-                    break
-                }
-            }
-            o21_
-        })
-    }) }) { return false }
-    // `/^-?0\d/`
-    if any_line(mantissa, { l => ({
-        let l = opt_minus(l)
-        l.len() >= 2 && l[0] == '0' && is_digit(l[1])
-    }) }) { return false }
-    // `/^-?0.0/` (`.` is any character but a newline)
-    if any_line(mantissa, { l => ({
-        let l = opt_minus(l)
-        l.len() >= 3 && l[0] == '0' && l[2] == '0'
-    }) }) { return false }
-    true
-}
-
-/// `(s.to_i % 3).zero?`, with `String#to_i`'s parse: leading whitespace, an
-/// optional sign, then digits with single underscores between them.
-pub fn ruby_to_i_divisible_by_3(s: str) -> bool {
-    let b = rs.text.bytes(s)
-    let i: u64 = 0
-    while i < b.len() && match (b[i]) {
-        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
-        _ => false
-    } { i += 1 }
-    if i < b.len() && match (b[i]) {
-        '+' | '-' => true
-        _ => false
-    } { i += 1 }
-    let rem: u32 = 0u32
-    let prev_digit: bool = false
-    while i < b.len() {
-        match b[i] {
-            d if (d >= '0' && d <= '9') => {
-                rem = (rem * 10 + (d.to_u32() - 48u32)) % 3
-                prev_digit = true
-            }
-            '_' if prev_digit && (match rs.seq.get(b, i + 1) { .Some(x23_) => rs.byte.is_ascii_digit(x23_), .None => false }) => { prev_digit = false }
-            _ => break
-        }
-        i += 1
-    }
-    rem == 0
-}
-
-pub fn engineering_exp_line(l: [u32]) -> bool {
-    let l = opt_minus(l)
-    !l.is_empty() && ({
-        let o17_ = true
-        for x16_ in l {
-            let x18_ = x16_
-            if !(is_digit(x18_)) {
-                o17_ = false
-                break
-            }
-        }
-        o17_
-    })
+    sum % 3 == 0
 }

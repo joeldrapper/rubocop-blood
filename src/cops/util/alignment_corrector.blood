@@ -1,305 +1,186 @@
-/// Upstream's `RuboCop::Cop::AlignmentCorrector.correct`: shifts every line
-/// of a node by a column delta, leaving the insides of strings and heredocs
-/// alone, as byte-range edits into the raw source.
+/// `AlignmentCorrector`: moves the lines of a range sideways, but not the
+/// insides of its strings and heredocs.
 ///
-/// Positions: upstream works on Parser's buffer (CRLF as LF, characters);
-/// the edits here only ever insert or remove spaces and tabs at line
-/// starts, so byte arithmetic on the raw source gives the same edits.
-///
-/// Two outputs: `correct`/`correct_range` give the flattened `edits` (what
-/// `Offense#corrections` shows), and `correct_into`/`correct_range_into`/
-/// `align_end_into` make upstream's corrector calls one by one
-/// (`insert_before`, `remove`, `replace`, `insert_after`) on a
-/// [`Corrector`], so the team's merge combines or clobbers them the way
-/// upstream's does (two cops inserting two spaces at one line start make
-/// four). [`corrector`] wraps one of those into an `Offense::corrector`.
+/// Only blanks at line starts are inserted and removed, so offsets into the
+/// raw source give the edits upstream makes to its decoded buffer.
 namespace rn.cops.util.alignment_corrector
 
-/// The `taboo_ranges` of a file: for every Parser `str`/`dstr`/`xstr` node
-/// that has them, the range `inside_string_range` gives (a heredoc's body
-/// through its terminator, or a delimited literal's content), keyed by the
-/// node's start so a node's descendants can be found by position.
-pub struct StringRanges {
-    /// `(node start, begin, end)`, sorted by node start.
-    ranges: Vec<(u64, u64, u64)>
-    /// `=begin`/`=end` comments, `(begin, end)`.
-    doc_comments: Vec<(u64, u64)>
+/// What lines are indented with, and whether a cop corrects them.
+@derive(Copy, Eq)
+pub enum Blanks {
+    Spaces
+    /// `Layout/IndentationStyle: tabs`, which most cops leave alone.
+    Tabs
+    /// The same for a cop passing `tab_indentation: true`, with the width of
+    /// a tab.
+    TabsOf(i64)
 }
 
-pub fn StringRanges.new(src: [u8], parse: prism.Tree) -> StringRanges {
-    let ranges: Vec<(u64, u64, u64)> = []
-    let nodes = rn.cops.nodes.NodeIndex.of_tree(parse)
-    for id in nodes.ids_of(.StringNode) {
-        if nodes.node(id).as_string_node() is .Some(s) && s.opening_loc() is .Some(open) && s.closing_loc() is .Some(close) {
-            add(mut ranges, src, s.location().start(), open, .Some(s.content_loc().start()), close)
-        }
-    }
-    for id in nodes.ids_of(.InterpolatedStringNode) {
-        if nodes.node(id).as_interpolated_string_node() is .Some(s) && s.opening_loc() is .Some(open) && s.closing_loc() is .Some(close) {
-            add(mut ranges, src, s.location().start(), open, first_start(s.parts()), close)
-        }
-    }
-    for id in nodes.ids_of(.XStringNode) {
-        if nodes.node(id).as_x_string_node() is .Some(s) {
-            add(mut ranges, src, s.location().start(), s.opening_loc(), .Some(s.content_loc().start()), s.closing_loc())
-        }
-    }
-    for id in nodes.ids_of(.InterpolatedXStringNode) {
-        if nodes.node(id).as_interpolated_x_string_node() is .Some(s) {
-            add(mut ranges, src, s.location().start(), s.opening_loc(), first_start(s.parts()), s.closing_loc())
-        }
-    }
-    ranges.sort_by({ a, b => cmp_range(a, b) })
-    let doc_comments: Vec<(u64, u64)> = []
-    for c in parse.comments() {
-        if c.type_() == .EmbDocComment {
-            let l = c.location()
-            doc_comments.push((l.start(), l.end()))
-        }
-    }
-    StringRanges { ranges: move ranges, doc_comments: move doc_comments }
+pub struct Shifter {
+    raw: [u8]
+    tree: view prism.Tree
+    blanks: Blanks
+    /// The strings that span lines, by where their nodes start. Found when the
+    /// first correction needs them.
+    strings: Vec<StringBody>
+    has_strings: bool
 }
 
-fn cmp_range(a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering {
-    if a.0 != b.0 { return a.0.cmp(b.0) }
-    if a.1 != b.1 { return a.1.cmp(b.1) }
-    a.2.cmp(b.2)
-}
-
-fn first_start(parts: prism.NodeList) -> Option<u64> {
-    if parts.is_empty() { return .None }
-    .Some(parts.at(0).location().start())
-}
-
-fn add(mut ranges: Vec<(u64, u64, u64)>, src: [u8], node_start: u64, open: prism.Location, content_start: Option<u64>, close: prism.Location) {
-    if !open.as_slice().starts_with(b"<<") {
-        ranges.push((node_start, open.end(), close.start()))
-        return
-    }
-    // `heredoc_body.join(heredoc_end)`: the body through the terminator,
-    // without the terminator's line break.
-    let end = close.end()
-    if end > 0 && src[end - 1] == '\n' {
-        end -= 1
-        if end > 0 && src[end - 1] == '\r' { end -= 1 }
-    }
-    // The body starts at the start of the line holding its first part (a
-    // squiggly heredoc's parts may start after indentation).
-    let begin = content_start ?? close.start()
-    while begin > 0 && src[begin - 1] != '\n' { begin -= 1 }
-    ranges.push((node_start, begin, end))
-}
-
-/// `inside_string_ranges(node)` for a node spanning `begin..end`.
-fn within(self_: StringRanges, begin: u64, end: u64) -> Vec<(u64, u64)> {
-    let lo: u64 = 0
-    let hi = self_.ranges.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if self_.ranges[mid].0 < begin { lo = mid + 1 } else { hi = mid }
-    }
-    let out: Vec<(u64, u64)> = []
-    while lo < self_.ranges.len() && self_.ranges[lo].0 < end {
-        out.push((self_.ranges[lo].1, self_.ranges[lo].2))
-        lo += 1
-    }
-    move out
-}
-
-/// Every string of the file (`source_string_ranges`).
-fn all_ranges(self_: StringRanges) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = Vec.with_capacity(self_.ranges.len())
-    for r in self_.ranges { out.push((r.1, r.2)) }
-    move out
-}
-
-/// `block_comment_within?(expr)`.
-fn block_comment_within(self_: StringRanges, begin: u64, end: u64) -> bool {
-    for (b, e) in self_.doc_comments {
-        if b >= begin && e <= end { return true }
-    }
-    false
-}
-
-/// How lines are re-indented.
+/// `inside_string_range` of a `str`, `dstr` or `xstr`.
 @derive(Copy)
-pub struct Indentation {
-    /// `Layout/IndentationStyle: EnforcedStyle: tabs`.
-    using_tabs: bool
-    /// `Layout/IndentationWidth: Width` (default 2), for tab conversion.
-    width: i64
+priv struct StringBody {
+    node: u64
+    begin: u64
+    end: u64
 }
 
-/// `AlignmentCorrector.correct(corrector, processed_source, node, delta,
-/// tab_indentation:)` for the node spanning `begin..end`; the edits it
-/// makes (none: upstream's corrector stays empty).
-pub fn correct(src: [u8], strings: StringRanges, begin: u64, end: u64, column_delta: i64, tab_indentation: bool, ind: Indentation) -> Vec<rn.offense.Edit> {
-    edits_of(ops(src, strings, begin, end, column_delta, tab_indentation, ind, within(strings, begin, end)))
+pub fn Shifter.new(file: rn.cops.FileContext, blanks: Blanks) -> Shifter {
+    Shifter { raw: file.source.raw, tree: file.parse, blanks, strings: [], has_strings: false }
 }
 
-/// `AlignmentCorrector.correct` given a source range rather than a node
-/// (`inside_string_ranges` then takes every string of the file,
-/// `source_string_ranges`, not just the node's own).
-pub fn correct_range(src: [u8], strings: StringRanges, begin: u64, end: u64, column_delta: i64, tab_indentation: bool, ind: Indentation) -> Vec<rn.offense.Edit> {
-    edits_of(ops(src, strings, begin, end, column_delta, tab_indentation, ind, all_ranges(strings)))
+/// `AlignmentCorrector.correct` for the node at `begin..end`: its own strings
+/// keep their content.
+pub fn Shifter.shift_node(mut shifter: Shifter, begin: u64, end: u64, delta: i64) -> Vec<rn.offense.Edit> {
+    if !shifter.is_correctable(begin, end) { return [] }
+    shifter.find_strings()
+    let from = std.slice.partition_point(shifter.strings, { string => string.node < begin })
+    let until = std.slice.partition_point(shifter.strings, { string => string.node < end })
+    shifter.shift(begin, end, delta, shifter.strings[from..until])
 }
 
-/// One corrector call upstream's `AlignmentCorrector` makes.
-enum Op {
-    /// `corrector.insert_before(range, ' ' * column_delta)` on the empty
-    /// range at a line start.
-    InsertBefore(u64, Vec<u8>)
-    /// `corrector.remove(range)`.
-    Remove(u64, u64)
-    /// `corrector.replace(leading_range, target)` (tab indentation).
-    Replace(u64, u64, Vec<u8>)
+/// `AlignmentCorrector.correct` for a range, where every string of the file
+/// keeps its content (`source_string_ranges`).
+pub fn Shifter.shift_range(mut shifter: Shifter, begin: u64, end: u64, delta: i64) -> Vec<rn.offense.Edit> {
+    if !shifter.is_correctable(begin, end) { return [] }
+    shifter.find_strings()
+    shifter.shift(begin, end, delta, shifter.strings[..])
 }
 
-fn edits_of(move made: Vec<Op>) -> Vec<rn.offense.Edit> {
-    let out: Vec<rn.offense.Edit> = Vec.with_capacity(made.len())
-    for op in move made {
-        match move op {
-            .InsertBefore(p, t) => out.push(rn.offense.Edit { begin: p, end: p, replacement: move t, replacement_json: .None })
-            .Remove(b, e) => out.push(rn.offense.Edit { begin: b, end: e, replacement: [], replacement_json: .None })
-            .Replace(b, e, t) => out.push(rn.offense.Edit { begin: b, end: e, replacement: move t, replacement_json: .None })
+/// Not with tabs, nor around a `=begin` comment (`block_comment_within?`).
+priv fn Shifter.is_correctable(shifter: Shifter, begin: u64, end: u64) -> bool {
+    if shifter.blanks == .Tabs { return false }
+    !std.slice.any(shifter.tree.comment_list, { comment => comment.kind == .EmbDocComment && comment.start.to_u64() >= begin && comment.start.to_u64() + comment.len.to_u64() <= end })
+}
+
+priv fn Shifter.find_strings(mut shifter: Shifter) {
+    if shifter.has_strings { return }
+    shifter.strings = strings_spanning_lines(shifter.raw, shifter.tree)
+    shifter.has_strings = true
+}
+
+priv fn strings_spanning_lines(raw: [u8], tree: prism.Tree) -> Vec<StringBody> {
+    let strings: Vec<StringBody> = []
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if string_body(raw, nodes.node(id)) is .Some(string) { strings.push(string) }
+    }
+    strings.sort_by_key({ string => string.node })
+    move strings
+}
+
+priv fn string_body(raw: [u8], node: prism.Node) -> Option<StringBody> {
+    let start = node.location().start()
+    if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) {
+        // A squiggly heredoc's first part may start after its indentation.
+        return .Some(StringBody { node: start, begin: line_start(raw, heredoc.body), end: heredoc.end() })
+    }
+    let (open, close): (prism.Location, prism.Location) = match node.kind() {
+        .StringNode => {
+            let string = node.as_string_node()?
+            (string.opening_loc()?, string.closing_loc()?)
+        }
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            (string.opening_loc()?, string.closing_loc()?)
+        }
+        .XStringNode => {
+            let string = node.as_x_string_node()?
+            (string.opening_loc(), string.closing_loc())
+        }
+        _ => {
+            let string = node.as_interpolated_x_string_node()?
+            (string.opening_loc(), string.closing_loc())
         }
     }
-    move out
+    if !std.slice.any(raw[open.start()..close.end()], { byte => byte == '\n' }) { return .None }
+    .Some(StringBody { node: start, begin: open.end(), end: close.start() })
 }
 
-fn apply(made: [Op], mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
-    for op in made {
-        let done = match op {
-            .InsertBefore(p, t) => corrector.insert_before(p, p, t.view_of())
-            .Remove(b, e) => corrector.remove(b, e)
-            .Replace(b, e, t) => corrector.replace(b, e, t.view_of())
-        }
-        if done is .Err(_) { return done }
+priv fn line_start(raw: [u8], at: u64) -> u64 {
+    let start = at
+    while start > 0 && raw[start - 1] != '\n' { start -= 1 }
+    start
+}
+
+/// `each_line` of the range, the first where the range begins.
+priv fn Shifter.shift(shifter: Shifter, begin: u64, end: u64, delta: i64, strings: [StringBody]) -> Vec<rn.offense.Edit> {
+    let edits: Vec<rn.offense.Edit> = []
+    let at = begin
+    loop {
+        let edit = if shifter.blanks is .TabsOf(width) { retab(shifter.raw, at, delta, width, strings) } else { respace(shifter.raw, at, delta, strings) }
+        if edit is .Some(edit) { edits.push(move edit) }
+        if at + 1 >= end { break }
+        let line_break = std.bytes.find_byte(shifter.raw, at, end - 1, '\n')
+        if line_break == end - 1 { break }
+        at = line_break + 1
     }
-    .Ok(())
+    move edits
 }
 
-/// `AlignmentCorrector.correct(corrector, ...)` for the node spanning
-/// `begin..end`, made on `corrector` action by action (see [`correct`]).
-pub fn correct_into(mut corrector: rn.corrector.Corrector, src: [u8], strings: StringRanges, begin: u64, end: u64, column_delta: i64, tab_indentation: bool, ind: Indentation) -> Result<(), rn.corrector.CorrectorError> {
-    let made = ops(src, strings, begin, end, column_delta, tab_indentation, ind, within(strings, begin, end))
-    apply(made.view_of(), mut corrector)
-}
-
-/// [`correct_range`] made on `corrector` action by action.
-pub fn correct_range_into(mut corrector: rn.corrector.Corrector, src: [u8], strings: StringRanges, begin: u64, end: u64, column_delta: i64, tab_indentation: bool, ind: Indentation) -> Result<(), rn.corrector.CorrectorError> {
-    let made = ops(src, strings, begin, end, column_delta, tab_indentation, ind, all_ranges(strings))
-    apply(made.view_of(), mut corrector)
-}
-
-/// `AlignmentCorrector.align_end(corrector, processed_source, node,
-/// align_to)`: `whitespace` is `begin..end_begin`, from the start of the
-/// `end` keyword's line to the keyword, and `indentation` the
-/// `indentation_string` of the alignment column. A blank `whitespace` is
-/// replaced by it, otherwise `"\n" + indentation` is inserted after it.
-pub fn align_end_into(mut corrector: rn.corrector.Corrector, src: [u8], begin: u64, end_begin: u64, indentation: [u8]) -> Result<(), rn.corrector.CorrectorError> {
-    // `whitespace.source.strip.empty?` (`strip` also drops NULs).
-    let blank = true
-    for b in src[begin..end_begin] {
-        if !(b == ' ' || (b >= '\t' && b <= '\r') || b == 0) { blank = false }
+/// `autocorrect_line`.
+priv fn respace(raw: [u8], at: u64, delta: i64, strings: [StringBody]) -> Option<rn.offense.Edit> {
+    if delta > 0 {
+        if raw[at..].starts_with(b"\n") || raw[at..].starts_with(b"\r\n") || is_inside(strings, at, at) { return .None }
+        return .Some(rn.offense.Edit.insert(at, Vec.filled(delta.to_u64(), ' ')))
     }
-    if blank { return corrector.replace(begin, end_begin, indentation) }
-    let text: Vec<u8> = ['\n']
-    text.push_bytes(indentation)
-    corrector.insert_after(begin, end_begin, text.view_of())
+    // `calculate_range`: the blanks after `at`, or those before it.
+    let width = delta.abs().to_u64()
+    let begin = if at < raw.len() && raw[at] == ' ' { at } else if width <= at { at - width } else { return .None }
+    let end = begin + width
+    if width == 0 || end > raw.len() || !std.slice.all(raw[begin..end], { byte => byte == ' ' || byte == '\t' }) || is_inside(strings, begin, end) { return .None }
+    .Some(rn.offense.Edit.remove(begin, end))
 }
 
-/// A new corrector over `src` with `f`'s corrections, for
-/// `Offense::corrector`; `None` when a call fails (upstream would raise),
-/// which leaves the offense to its `edits`.
-pub fn corrector(src: [u8], f: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Option<rn.corrector.Corrector> {
-    let c = rn.corrector.Corrector.new(src.len())
-    if f(mut c) is .Err(_) { return .None }
-    .Some(move c)
-}
-
-/// The corrector calls `AlignmentCorrector.correct` makes, in order.
-fn ops(src: [u8], strings: StringRanges, begin: u64, end: u64, column_delta: i64, tab_indentation: bool, ind: Indentation, move taboo: Vec<(u64, u64)>) -> Vec<Op> {
-    let made: Vec<Op> = []
-    if block_comment_within(strings, begin, end) { return move made }
-    if ind.using_tabs {
-        if !tab_indentation { return move made }
-        for pos in line_begins(src, begin, end) {
-            correct_tab_line(src, pos, column_delta, ind.width, taboo.view_of(), mut made)
-        }
-        return move made
+/// `autocorrect_line_with_tabs`: indents the line with whole tabs only.
+priv fn retab(raw: [u8], at: u64, delta: i64, width: i64, strings: [StringBody]) -> Option<rn.offense.Edit> {
+    if width <= 0 { return .None }
+    let start = line_start(raw, at)
+    let end = start
+    let column: i64 = 0
+    while end < raw.len() && (raw[end] == ' ' || raw[end] == '\t') {
+        column += if raw[end] == '\t' { width } else { 1 }
+        end += 1
     }
-    let width: u64 = if column_delta >= 0 { column_delta.to_u64() } else { (0i64 - column_delta).to_u64() }
-    for pos in line_begins(src, begin, end) {
-        let b = pos
-        let e = pos
-        if column_delta <= 0 {
-            if pos < src.len() && src[pos] == ' ' {
-                e = pos + width
-            } else {
-                if width > pos { continue }
-                b = pos - width
-            }
-        }
-        if in_taboo(taboo.view_of(), b, e) { continue }
-        if column_delta > 0 {
-            let at_newline = pos < src.len() && (src[pos] == '\n' || (src[pos] == '\r' && pos + 1 < src.len() && src[pos + 1] == '\n'))
-            if !at_newline { made.push(.InsertBefore(pos, Vec.filled(width, ' '))) }
-        } else if e <= src.len() && e > b && all_blank(src[b..e]) {
-            made.push(.Remove(b, e))
-        }
-    }
-    move made
+    if end == rn.cops.util.line_end_of(raw, start) || is_inside(strings, start, end) { return .None }
+    let tabs: Vec<u8> = Vec.filled((std.num.max(column + delta, 0) / width).to_u64(), '\t')
+    if raw[start..end] == tabs[..] { return .None }
+    .Some(rn.offense.Edit.replace(start, end, move tabs))
 }
 
-fn in_taboo(taboo: [(u64, u64)], b: u64, e: u64) -> bool {
-    for (tb, te) in taboo {
-        if b >= tb && e <= te { return true }
+priv fn is_inside(strings: [StringBody], begin: u64, end: u64) -> bool { std.slice.any(strings, { string => begin >= string.begin && end <= string.end }) }
+
+/// The offense with a shift's edits, made as the corrector calls upstream
+/// makes, so that the indentation two cops add to a line adds up.
+pub fn corrected(move offense: rn.offense.Offense, raw: [u8], move edits: Vec<rn.offense.Edit>) -> rn.offense.Offense {
+    if edits.is_empty() { return move offense }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    for edit in edits {
+        let made = if edit.begin == edit.end { corrector.insert_before(edit.begin, edit.end, edit.replacement) } else { corrector.replace(edit.begin, edit.end, edit.replacement) }
+        if made.is_err() { return offense.corrected_by(move edits) }
     }
-    false
+    offense.corrected_with(move corrector)
 }
 
-fn all_blank(s: [u8]) -> bool {
-    for c in s {
-        if c != ' ' && c != '\t' { return false }
-    }
-    true
-}
-
-/// `each_line(expr)`: where each line of `begin..end` starts (the first at
-/// `begin`).
-fn line_begins(src: [u8], begin: u64, end: u64) -> Vec<u64> {
-    let v: Vec<u64> = [begin]
-    let i = begin
-    while i + 1 < end {
-        if src[i] == '\n' { v.push(i + 1) }
-        i += 1
-    }
-    move v
-}
-
-fn correct_tab_line(src: [u8], pos: u64, column_delta: i64, width: i64, taboo: [(u64, u64)], mut made: Vec<Op>) {
-    let start = pos
-    while start > 0 && src[start - 1] != '\n' { start -= 1 }
-    let end = rn.cops.util.line_end_of(src, start)
-    let leading: u64 = 0
-    while start + leading < end && (src[start + leading] == ' ' || src[start + leading] == '\t') { leading += 1 }
-    if leading == end - start { return }
-    if in_taboo(taboo, start, start + leading) { return }
-    let lead = src[start..start + leading]
-    let target: Vec<u8> = []
-    if width > 0 {
-        let visual: i64 = 0
-        for b in lead { visual += if b == '\t' { width } else { 1i64 } }
-        target = Vec.filled((std.num.max(visual + column_delta, 0i64) / width).to_u64(), '\t')
-    } else {
-        target.push_bytes(lead)
-    }
-    if target.view_of() != lead { made.push(.Replace(start, start + leading, move target)) }
-}
-
-/// The start offset of a node, for callers holding a Prism node.
-pub fn node_range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
+/// `AlignmentCorrector.align_end`: puts the `end` at `at` in `column`, on a
+/// line of its own. Nothing when there is nothing to change.
+pub fn align_end(source: rn.source.SourceFile, at: u64, column: u64, blanks: Blanks) -> Option<rn.corrector.Corrector> {
+    let start = rn.cops.util.line_start_of(source, at)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let blank: u8 = if blanks == .Spaces { ' ' } else { '\t' }
+    // `strip` drops NULs too.
+    let is_first = std.slice.all(source.raw[start..at], { byte => rn.cops.util.is_space(byte) || byte == 0 })
+    let text: Vec<u8> = if is_first { [] } else { ['\n'] }
+    for _ in 0..column { text.push(blank) }
+    let made = if is_first { corrector.replace(start, at, text) } else { corrector.insert_after(start, at, text) }
+    if made.is_err() || corrector.is_empty() { .None } else { .Some(move corrector) }
 }

@@ -4,187 +4,124 @@ pub const COP_NAME: str = "Security/IoMethods"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityIoMethods), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match)" }
 
-@derive(Copy)
-pub struct IoMethods {
+pub const AUTOCORRECTS: bool = true
 
+const METHODS: [[u8]; 6] = [b"read", b"binread", b"write", b"binwrite", b"foreach", b"readlines"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityIoMethods(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub const METHODS: [[u8]; 6] = [b"read", b"binread", b"write", b"binwrite", b"foreach", b"readlines"]
-
-pub fn IoMethods.name(self_: IoMethods) -> str from {} { COP_NAME }
-
-pub fn IoMethods.configure(self_: IoMethods, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.SecurityIoMethodsCfg(Box.new(Cfg {})))
-}
-
-pub fn IoMethods.native_autocorrect(self_: IoMethods) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
-    let enc = file.source.encoding()
-    let (w, w_cx) = (Walker { binary: enc.is_binary(), transcoded: !enc.is_binary() && enc.name != "UTF-8", offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    /// String values are ASCII-8BIT, so `strip` never raises.
-    binary: bool
-    /// Parser transcodes the file to UTF-8.
-    transcoded: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// What `argument.value.strip.start_with?('|')` does.
-pub enum Strip {
-    Pipe
-    Other
-    /// The exception class `strip` raises.
-    Raises(view str)
-}
-
-/// `String#strip` then `start_with?('|')` on a string value.
-pub fn strip_pipe(value: [u8], utf8: bool) -> Strip {
-    let lead = (({
-        let o1_: Option<u64> = .None
-        let i2_: u64 = 0
-        for x0_ in value {
-            let b = x0_
-            if (!match b {
-                0 | '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
-                _ => false
-            }) {
-                o1_ = .Some(i2_)
-                break
-            }
-            i2_ += 1
-        }
-        o1_
-    }) ?? value.len())
-    if utf8 && rs.bytes.utf8(value[lead..]).is_none() {
-        // `Utf8Error::valid_up_to() == 0`: the invalid byte comes first.
-        let chunks = rs.bytes.utf8_chunks(value[lead..])
-        return Strip.Raises(if chunks[0].valid.is_empty() { "ArgumentError" } else { "Encoding::CompatibilityError" })
-    }
-    if rs.seq.get(value, lead) == Option.Some('|') { Strip.Pipe } else { Strip.Other }
-}
-
-/// A valid UTF-8 stand-in for one transcoded literal non-ASCII character
-/// (in a literal without escapes).
-pub const PLACEHOLDER: [u8] = rs.text.bytes("\u{e9}")
-
-/// Replaces each run of non-ASCII bytes with a valid UTF-8 placeholder.
-pub fn placeholder_literals(value: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity(value.len())
-    let in_run: bool = false
-    for b in value {
-        if rs.byte.is_ascii(b) {
-            out.push(b)
-            in_run = false
-        } else if !in_run {
-            rs.bytes.extend(mut out, PLACEHOLDER)
-            in_run = true
-        }
-    }
-    out
-}
-
-/// Parser's view of a string literal in a transcoded file: whether it is a
-/// `dstr` and its value, from its transcoded (UTF-8) source, delimiters and
-/// all, re-parsed by Prism. Literal characters are then valid UTF-8, escaped
-/// bytes stay as they are, and a multibyte character's ASCII-valued trail
-/// byte (Shift_JIS `ソ` is 0x83 0x5C) is never read as a backslash.
-/// `None` if the rebuilt literal does not parse back to one string.
-pub fn transcoded_literal(opening: [u8], text: [u8], closing: [u8]) -> Option<(bool, Vec<u8>)> needs { prism.C, std.sys.Env } {
-    let src = Vec.with_capacity(opening.len() + text.len() + closing.len() + 1)
-    rs.bytes.extend(mut src, opening)
-    if opening.starts_with(b"<<") { src.push('\n') }
-    rs.bytes.extend(mut src, text)
-    rs.bytes.extend(mut src, closing)
-    let result = prism.parse_latest(src)
-    let stmts = (match result.node().as_program_node() { .Some(t3_) => t3_, .None => return .None }).statements()
-    let body = rs.iter(stmts.body().iter())
-    let first = (match body.next() { .Some(t4_) => t4_, .None => return .None })
-    if body.next().is_some() { return .None }
-    let value = (match first.as_string_node() { .Some(t5_) => t5_, .None => return .None }).unescaped().to_vec()
-    .Some((rn.cops.util.parser_eq.parser_sexp(src, first)[..].starts_with(b"(dstr"), value))
-}
-
-/// `on_send` for a send `name` on `receiver` spanning `range`.
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, name: [u8], receiver: Option<prism.Node>, first_arg: Option<prism.Node>, range: (u64, u64)) needs { prism.C, rn.cops.Report, std.sys.Env } {
-    if !rs.seq.contains(METHODS, name) { return }
-    let .Some(receiver) = receiver else { return }
-    let rloc = receiver.location()
-    if rloc.as_slice() != b"IO" { return }
-    if first_arg is .Some(arg) && arg.as_string_node() is .Some(s) {
-        let content = s.content_loc().as_slice()
-        let transcoded = self_.transcoded && !rs.bytes.is_ascii(content)
-        let reparsed = rs.opt.flatten((if transcoded { Option.Some(({
-            let loc = s.content_loc()
-            let text = self__cx.file.source.text(loc.start(), loc.end())
-            let opening = ((match s.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None }) ?? b"")
-            let closing = ((match s.closing_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None }) ?? b"")
-            transcoded_literal(opening, text, closing)
-        })) } else { Option<Option<(bool, Vec<u8>)>>.None }))
-        let (dstr, value) = match reparsed {
-            .Some((dstr, value)) => (dstr, value)
-            .None => (rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, arg)[..].starts_with(b"(dstr"), if transcoded { placeholder_literals(s.unescaped()) } else { s.unescaped().to_vec() })
-        }
-        // A multi-line literal is a Parser `dstr`, which is never skipped.
-        if !dstr {
-            match strip_pipe(value, !self_.binary) {
-                Strip.Pipe => return
-                Strip.Other => {}
-                Strip.Raises(class) => {
-                    let (line, column) = self__cx.file.source.line_index().line_col(range.0)
-                    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: class.to_owned(), message: "invalid byte sequence in UTF-8" })
-                    return
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        let .Some(receiver) = call.receiver() else { continue }
+        if call.is_safe_navigation() || !is_io_method(receiver, call.name().as_slice()) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        if rn.cops.util.arguments.first(call) is .Some(argument) {
+            match opens_pipe(file.source, argument) {
+                .Ok(true) => continue
+                .Ok(false) => {}
+                .Err(class) => {
+                    let (line, column) = file.source.line_index().line_col(begin)
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: "invalid byte sequence in UTF-8" })
+                    continue
                 }
             }
         }
+        offenses.push(offense(receiver, call.name().as_slice(), begin, end))
     }
-    let name = std.text.from_utf8_lossy(name)
-    let edit = rn.offense.Edit { begin: rloc.start(), end: rloc.end(), replacement: b"File".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "`File.${name}` is safer than `IO.${name}`.", range.0, range.1, Option<Vec<rn.offense.Edit>>.Some([edit])))
-}
-
-/// The send inside `recv.name op= value`.
-pub fn Walker.op_asgn(mut self_: Walker, self__cx: WalkerCx, name: [u8], receiver: Option<prism.Node>, call_op: Option<prism.Location>, message: Option<prism.Location>) needs { prism.C, rn.cops.Report, std.sys.Env } {
-    if (match call_op { .Some(l) => l.as_slice() == b"&.", .None => false }) { return }
-    let (.Some(r), .Some(m)) = (receiver, message) else { return }
-    let range = (r.location().start(), m.end())
-    self_.check(self__cx, name, receiver, Option<prism.Node>.None, range)
-}
-
-/// The old walk's `visit_*` overrides, before they recursed.
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, n: prism.Node) needs { prism.C, rn.cops.Report, std.sys.Env } {
-    if n.as_call_node() is .Some(node) {
-        let node = node
-        if !node.is_safe_navigation() {
-            let first = (match (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(x7_) => Option.Some(x7_), .None => ({
-                (match node.block() { .Some(x6_) if (match x6_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x6_), _ => Option<prism.Node>.None })
-            }) })
-            self_.check(self__cx, node.name().as_slice(), node.receiver(), first, rn.shapes.send_range(node))
+    for kind in rn.cops.util.attribute_write.KINDS {
+        for id in nodes.ids_of(kind) {
+            let .Some(write) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+            if is_io_method(write.receiver, write.name) { offenses.push(offense(write.receiver, write.name, write.receiver.location().start(), write.selector.end())) }
         }
-    } else if n.as_call_operator_write_node() is .Some(node) {
-        let node = node
-        self_.op_asgn(self__cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
-    } else if n.as_call_or_write_node() is .Some(node) {
-        let node = node
-        self_.op_asgn(self__cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
-    } else if n.as_call_and_write_node() is .Some(node) {
-        let node = node
-        self_.op_asgn(self__cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
     }
+    move offenses
+}
+
+priv fn is_io_method(receiver: prism.Node, method: [u8]) -> bool {
+    std.slice.any(METHODS, { known => known == method }) && receiver.location().as_slice() == b"IO"
+}
+
+priv fn offense(receiver: prism.Node, method: [u8], begin: u64, end: u64) -> rn.offense.Offense {
+    let name = std.text.from_utf8_lossy(method)
+    let class = receiver.location()
+    let edit = rn.offense.Edit.replace(class.start(), class.end(), b"File")
+    rn.offense.Offense.new(COP_NAME, "`File.${name}` is safer than `IO.${name}`.", begin, end).with_severity(.Warning).corrected_by([move edit])
+}
+
+/// Whether the argument is a string that names a command, as [starts_with_pipe].
+priv fn opens_pipe(source: rn.source.SourceFile, argument: prism.Node) -> Result<bool, str> needs { prism.C, std.sys.Env } {
+    let .Some(string) = argument.as_string_node() else { return .Ok(false) }
+    let encoding = source.encoding()
+    if !encoding.is_binary() && encoding.name != "UTF-8" && !std.bytes.is_ascii(string.content_loc().as_slice()) { return transcoded_opens_pipe(source, string) }
+    if is_dstr(source.raw, argument) { return .Ok(false) }
+    starts_with_pipe(string.unescaped(), !encoding.is_binary())
+}
+
+/// A literal over several lines is a `dstr`, which upstream does not look into.
+priv fn is_dstr(source: [u8], node: prism.Node) -> bool needs { std.sys.Env } {
+    rn.cops.util.parser_eq.parser_sexp(source, node).view_of().starts_with(b"(dstr")
+}
+
+/// `value.strip.start_with?('|')`, or the class of what `strip` raises for a
+/// string that is not valid UTF-8.
+priv fn starts_with_pipe(value: [u8], utf8: bool) -> Result<bool, str> {
+    let at: u64 = 0
+    while at < value.len() && (value[at] == 0 || rn.cops.util.is_space(value[at])) { at += 1 }
+    let rest = value[at..]
+    if utf8 && !std.bytes.is_valid_utf8(rest) { return .Err(if starts_with_character(rest) { "Encoding::CompatibilityError" } else { "ArgumentError" }) }
+    .Ok(rest.starts_with(b"|"))
+}
+
+priv fn starts_with_character(bytes: [u8]) -> bool {
+    for len in 1..=std.num.min(4, bytes.len()) {
+        if std.bytes.is_valid_utf8(bytes[..len]) { return true }
+    }
+    false
+}
+
+/// [opens_pipe] in a file that Parser transcodes to UTF-8, for a literal with
+/// non-ASCII characters. The transcoded literal is parsed again, delimiters and
+/// all: its characters are then valid UTF-8, its escaped bytes stay as they are,
+/// and the second byte of a Shift_JIS `ソ` (0x83 0x5C) is no backslash.
+priv fn transcoded_opens_pipe(source: rn.source.SourceFile, string: prism.StringNode) -> Result<bool, str> needs { prism.C, std.sys.Env } {
+    let content = string.content_loc()
+    let literal: Vec<u8> = []
+    if string.opening_loc() is .Some(opening) {
+        literal.push_bytes(opening.as_slice())
+        if opening.as_slice().starts_with(b"<<") { literal.push('\n') }
+    }
+    literal.push_str(source.text(content.start(), content.end()))
+    if string.closing_loc() is .Some(closing) { literal.push_bytes(closing.as_slice()) }
+
+    let tree = prism.parse_latest(literal)
+    if tree.node().as_program_node() is .Some(program) && program.statements().body().len() == 1 {
+        let node = program.statements().body().at(0)
+        if node.as_string_node() is .Some(parsed) {
+            if is_dstr(literal, node) { return .Ok(false) }
+            return starts_with_pipe(parsed.unescaped(), true)
+        }
+    }
+    // It did not parse back to one string: any character stands for another.
+    if is_dstr(source.raw, string.as_node()) { return .Ok(false) }
+    starts_with_pipe(with_placeholders(string.unescaped()), true)
+}
+
+/// The value with an `é` for each run of non-ASCII bytes.
+priv fn with_placeholders(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(value.len())
+    for i in 0..value.len() {
+        if value[i] < 0x80 {
+            out.push(value[i])
+        } else if i == 0 || value[i - 1] < 0x80 {
+            out.push_str("\u{e9}")
+        }
+    }
+    move out
 }

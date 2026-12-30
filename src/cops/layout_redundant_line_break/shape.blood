@@ -1,1209 +1,210 @@
+/// Whether two sources parse to the same Parser AST, decided on Prism's trees:
+/// each is written as bytes that hold what Parser's nodes would, in order.
 namespace rn.cops.layout_redundant_line_break.shape
 
-@derive(Eq)
-pub struct T {
-    kind: u16
-    flags: u16
-    data: Vec<u8>
-    kids: Vec<T>
+// What comes where a node's kind (at most 151) could.
+const ABSENT: u8 = 255
+const STRING: u8 = 254
+const TEXT: u8 = 253
+const SEND: u8 = 252
+const BLOCK: u8 = 251
+const END: u8 = 250
+
+struct Writer {
+    out: Vec<u8>
+    /// See [of].
+    tagged: bool
 }
 
-/// An absent optional child.
-pub const NIL: u16 = u16.MAX
-
-/// A node list.
-pub const LIST: u16 = u16.MAX - 1
-
-/// Parser's `str`, with its value.
-pub const STR: u16 = u16.MAX - 2
-
-/// Parser's `dstr`.
-pub const DSTR: u16 = u16.MAX - 3
-
-/// Parser's `begin` of several top-level statements.
-pub const BEGIN: u16 = u16.MAX - 4
-
-/// Parser's `send`/`csend` (`CallNode` without its literal block).
-pub const SEND: u16 = u16.MAX - 5
-
-/// Parser's `block` around a `send`.
-pub const BLOCK: u16 = u16.MAX - 6
-
-// Flags kept per node type: Parser's AST has none of
-// `PM_NODE_FLAG_NEWLINE` / `PM_NODE_FLAG_STATIC_LITERAL`, string
-// encodings and frozenness, integer bases, or call flags other than
-// safe navigation; a regexp's options are its `regopt`.
-pub const GENERIC: u16 = 0xfffc
-
-pub const NONE: u16 = 0
-
-pub const SAFE_NAV: u16 = 4
-
-pub const REGEXP_OPTIONS: u16 = 0x3fc
-
-pub fn T.new(kind: u16, flags: u16) -> T { T { kind, flags, data: [], kids: [] } }
-
-pub fn T.kid(mut self_: T, node: prism.Node, tag: bool) { self_.kids.push(of(node, tag)) }
-
-pub fn T.opt(mut self_: T, node: Option<prism.Node>, tag: bool) {
-    self_.kids.push(match node {
-        .Some(n) => of(n, tag)
-        .None => T.new(NIL, 0)
-    })
+/// The shape of `node`. `tagged` marks strings as being in the file's
+/// (non-UTF-8) encoding: Parser's literals carry the encoding of the source they
+/// were parsed from, and two strings with non-ASCII characters in different
+/// encodings are never `==`. A fragment parsed on its own has no magic comment
+/// and is UTF-8.
+pub fn of(node: prism.Node, tagged: bool) -> Vec<u8> {
+    let writer = Writer { out: [], tagged }
+    writer.node(node)
+    move writer.out
 }
 
-pub fn T.list(mut self_: T, nodes: prism.NodeList, tag: bool) {
-    let t = T.new(LIST, 0)
-    t.kids = ({
-        let o83_: Vec<T> = []
-        for n in nodes.iter() {
-            let x82_ = of(n, tag)
-            o83_.push(x82_)
-        }
-        o83_
-    })
-    self_.kids.push(move t)
-}
-
-pub fn T.bytes(mut self_: T, b: [u8]) {
-    rs.bytes.extend(mut self_.data, rs.num.le_u32((b.len().to_u32())))
-    rs.bytes.extend(mut self_.data, b)
-}
-
-pub fn T.opt_bytes(mut self_: T, b: Option<[u8]>) {
-    match b {
-        .Some(b) => {
-            self_.data.push(1)
-            self_.bytes(b)
-        }
-        .None => self_.data.push(0)
+/// The shape of a whole parse, `processed_source.ast`: nothing, the only
+/// statement, or a `begin`.
+pub fn of_tree(tree: prism.Tree, tagged: bool) -> Vec<u8> {
+    let writer = Writer { out: [], tagged }
+    if tree.node().as_program_node() is .Some(program) {
+        let body = program.statements().body()
+        for i in 0..body.len() { writer.node(body.at(i)) }
     }
+    move writer.out
 }
 
-pub fn T.integer(mut self_: T, i: prism.Integer) {
-    let (negative, digits) = i.to_u32_digits()
-    self_.data.push((if negative { 1u8 } else { 0u8 }))
-    rs.bytes.extend(mut self_.data, rs.num.le_u32((digits.len().to_u32())))
-    for d in digits { rs.bytes.extend(mut self_.data, rs.num.le_u32(d)) }
-}
+priv fn Writer.node(mut writer: Writer, node: prism.Node) {
+    if is_string(node) { return writer.string(node) }
+    if node.as_call_node() is .Some(call) { return writer.call(call) }
+    if node.as_shareable_constant_node() is .Some(constant) { return writer.node(constant.write()) }
 
-/// A string field (`unescaped`, `filepath`), with its encoding tag.
-pub fn T.string(mut self_: T, b: [u8], tag: bool) {
-    self_.bytes(b)
-    self_.data.push(encoding_tag(b, tag).to_u8())
-}
-
-pub fn T.str(move value: Vec<u8>, tag: bool) -> T {
-    let t = T.new(STR, encoding_tag(value, tag))
-    t.data = value
-    t
-}
-
-pub fn T.stringish(self_: T) -> bool { self_.kind == STR || self_.kind == DSTR }
-
-/// `tag` marks string values as being in the file's (non-UTF-8) encoding:
-/// Parser's literals carry the encoding of the source they were parsed
-/// from, and two strings with non-ASCII characters in different encodings
-/// are never `==`. A fragment parsed on its own has no magic comment and is
-/// UTF-8.
-pub fn encoding_tag(b: [u8], tag: bool) -> u16 { if tag && !rs.bytes.is_ascii(b) { 1 } else { 0 } }
-
-/// The parse's `ast`: nothing, the only statement, or a `begin`.
-pub fn root(parse: prism.Tree, tag: bool) -> T { root_node(parse.node(), tag) }
-
-pub fn root_node(program: prism.Node, tag: bool) -> T {
-    let body = rs.opt.unwrap(program.as_program_node()).statements().body()
-    let nodes: Vec<prism.Node> = ({
-        let o85_: Vec<prism.Node> = []
-        for x84_ in body.iter() { o85_.push(x84_) }
-        o85_
-    })
-    match nodes.len() {
-        0 => T.new(NIL, 0)
-        1 => of(rs.opt.unwrap(nodes.try_pop()), tag)
-        _ => {
-            let t = T.new(BEGIN, 0)
-            t.kids = ({
-                let o87_: Vec<T> = []
-                for x88_ in nodes {
-                    let x86_ = of(x88_, tag)
-                    o87_.push(x86_)
-                }
-                o87_
-            })
-            t
-        }
-    }
-}
-
-/// Appends `part`, joining it to a preceding `str` if it is one.
-pub fn merge_part(mut merged: Vec<T>, move part: T) {
-    let n = merged.len()
-    if n > 0 && merged[n - 1].kind == STR && part.kind == STR {
-        merged[n - 1].data.push_bytes(part.data)
-        merged[n - 1].flags |= part.flags
-    } else {
-        merged.push(move part)
-    }
-}
-
-/// `merge_string_parts`: nested `dstr`s flattened, adjacent `str`s
-/// merged; one `str` left is that `str`, otherwise a `dstr`.
-pub fn merge_string_parts(move parts: Vec<T>) -> T {
-    let merged: Vec<T> = []
-    parts.reverse()
-    while parts.try_pop() is .Some(p) {
-        if p.kind != DSTR {
-            merge_part(mut merged, move p)
-            continue
-        }
-        let nested = move p
-        let kids = std.mem.replace(mut nested.kids, [])
-        kids.reverse()
-        while kids.try_pop() is .Some(part) { merge_part(mut merged, move part) }
-    }
-    if merged.len() == 1 && merged[0].kind == STR { return rs.opt.unwrap(merged.try_pop()) }
-    let t = T.new(DSTR, 0)
-    t.kids = merged
-    t
-}
-
-/// A `send`: `(send receiver name args...)`, folded by
-/// `string_concatenation_parts` when it is a `+` of strings.
-pub fn send(call: prism.CallNode, tag: bool) -> T {
-    let t = T.new(SEND, call.flags().to_u16() & SAFE_NAV)
-    t.bytes(call.name().as_slice())
-    t.opt(call.receiver(), tag)
-    if call.arguments() is .Some(args) { for a in args.arguments().iter() { t.kid(a, tag) } }
-    if (match call.block() { .Some(x92_) if (match x92_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x92_), _ => Option<prism.Node>.None }) is .Some(b) { t.kid(b, tag) }
-    if !call.is_safe_navigation() && call.name().as_slice() == b"+" && t.kids.all({ x95_ => x95_.stringish() }) { return merge_string_parts(t.kids) }
-    t
-}
-
-pub fn of(node: prism.Node, tag: bool) -> T {
-    match node {
-        k96_ if k96_.kind() == prism.Kind.CallNode => {
-            let call = rs.opt.unwrap(node.as_call_node())
-            match (match call.block() { .Some(x97_) if (match x97_ { b => b.as_block_node().is_some() }) => Option.Some(x97_), _ => Option<prism.Node>.None }) {
-                .Some(block) => {
-                    let t = T.new(BLOCK, 0)
-                    t.kids.push(send(call, tag))
-                    t.kid(block, tag)
-                    t
-                }
-                .None => send(call, tag)
+    let tree = node.t
+    let kind = tree.word(node.id, 0).to_u64()
+    writer.out.push(kind.to_u8())
+    writer.number(node.flags() & kept_flags(node.kind()))
+    // The fields, as in [prism.dump].
+    let at: u64 = 5
+    for field in prism.FIELD_STARTS[kind].to_u64()..prism.FIELD_STARTS[kind + 1].to_u64() {
+        let word = tree.word(node.id, at)
+        match prism.FIELDS[field] & 15 {
+            1 => {
+                if word == 0 { writer.out.push(ABSENT) } else { writer.node(prism.Node { t: tree, id: word }) }
+                at += 1
+            }
+            2 => {
+                let list = prism.NodeList { t: tree, at: word, size: tree.word(node.id, at + 1) }
+                writer.number(list.size)
+                for i in 0..list.len() { writer.node(list.at(i)) }
+                at += 2
+            }
+            3 => {
+                writer.text(tree.bytes(word, tree.word(node.id, at + 1)))
+                at += 2
+            }
+            4 => {
+                if word == 0 { writer.out.push(ABSENT) } else { writer.bytes(prism.ConstantId { t: tree, id: word }.as_slice()) }
+                at += 1
+            }
+            // The names of local variables and locations are not in the AST.
+            5 | 6 | 7 => { at += 2 }
+            8 | 9 => {
+                writer.number(word)
+                at += 1
+            }
+            10 => {
+                // Sign, then digits.
+                let size = tree.word(node.id, at + 1)
+                writer.number(tree.word(node.id, at + 2))
+                writer.number(size)
+                for i in word..word + size { writer.number(tree.lists[i.to_u64()]) }
+                at += 3
+            }
+            _ => {
+                writer.number(word)
+                writer.number(tree.word(node.id, at + 1))
+                at += 2
             }
         }
-        k98_ if k98_.kind() == prism.Kind.StringNode => T.str(rs.opt.unwrap(node.as_string_node()).unescaped().to_vec(), tag)
-        k99_ if k99_.kind() == prism.Kind.SourceFileNode => T.str(rs.opt.unwrap(node.as_source_file_node()).filepath().to_vec(), tag)
-        k100_ if k100_.kind() == prism.Kind.InterpolatedStringNode => {
-            let parts = rs.opt.unwrap(node.as_interpolated_string_node()).parts()
-            merge_string_parts(({
-                let o102_: Vec<T> = []
-                for p in parts.iter() {
-                    let x101_ = of(p, tag)
-                    o102_.push(x101_)
-                }
-                o102_
-            }))
-        }
-        k103_ if k103_.kind() == prism.Kind.ShareableConstantNode => of(rs.opt.unwrap(node.as_shareable_constant_node()).write(), tag)
-        k104_ if k104_.kind() == prism.Kind.AliasGlobalVariableNode => {
-            let n = rs.opt.unwrap(node.as_alias_global_variable_node())
-            let t = T.new(0, n.flags().to_u16() & GENERIC)
-            t.kid(n.new_name(), tag)
-            t.kid(n.old_name(), tag)
-            t
-        }
-        k105_ if k105_.kind() == prism.Kind.AliasMethodNode => {
-            let n = rs.opt.unwrap(node.as_alias_method_node())
-            let t = T.new(1, n.flags().to_u16() & GENERIC)
-            t.kid(n.new_name(), tag)
-            t.kid(n.old_name(), tag)
-            t
-        }
-        k106_ if k106_.kind() == prism.Kind.AlternationPatternNode => {
-            let n = rs.opt.unwrap(node.as_alternation_pattern_node())
-            let t = T.new(2, n.flags().to_u16() & GENERIC)
-            t.kid(n.left(), tag)
-            t.kid(n.right(), tag)
-            t
-        }
-        k107_ if k107_.kind() == prism.Kind.AndNode => {
-            let n = rs.opt.unwrap(node.as_and_node())
-            let t = T.new(3, n.flags().to_u16() & GENERIC)
-            t.kid(n.left(), tag)
-            t.kid(n.right(), tag)
-            t
-        }
-        k108_ if k108_.kind() == prism.Kind.ArgumentsNode => {
-            let n = rs.opt.unwrap(node.as_arguments_node())
-            let t = T.new(4, n.flags().to_u16() & GENERIC)
-            t.list(n.arguments(), tag)
-            t
-        }
-        k109_ if k109_.kind() == prism.Kind.ArrayNode => {
-            let n = rs.opt.unwrap(node.as_array_node())
-            let t = T.new(5, n.flags().to_u16() & GENERIC)
-            t.list(n.elements(), tag)
-            t
-        }
-        k110_ if k110_.kind() == prism.Kind.ArrayPatternNode => {
-            let n = rs.opt.unwrap(node.as_array_pattern_node())
-            let t = T.new(6, n.flags().to_u16() & GENERIC)
-            t.opt(n.constant(), tag)
-            t.list(n.requireds(), tag)
-            t.opt(n.rest(), tag)
-            t.list(n.posts(), tag)
-            t
-        }
-        k111_ if k111_.kind() == prism.Kind.AssocNode => {
-            let n = rs.opt.unwrap(node.as_assoc_node())
-            let t = T.new(7, n.flags().to_u16() & GENERIC)
-            t.kid(n.key(), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k112_ if k112_.kind() == prism.Kind.AssocSplatNode => {
-            let n = rs.opt.unwrap(node.as_assoc_splat_node())
-            let t = T.new(8, n.flags().to_u16() & GENERIC)
-            t.opt(n.value(), tag)
-            t
-        }
-        k113_ if k113_.kind() == prism.Kind.BackReferenceReadNode => {
-            let n = rs.opt.unwrap(node.as_back_reference_read_node())
-            let t = T.new(9, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k114_ if k114_.kind() == prism.Kind.BeginNode => {
-            let n = rs.opt.unwrap(node.as_begin_node())
-            let t = T.new(10, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.rescue_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.else_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.ensure_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k115_ if k115_.kind() == prism.Kind.BlockArgumentNode => {
-            let n = rs.opt.unwrap(node.as_block_argument_node())
-            let t = T.new(11, n.flags().to_u16() & GENERIC)
-            t.opt(n.expression(), tag)
-            t
-        }
-        k116_ if k116_.kind() == prism.Kind.BlockLocalVariableNode => {
-            let n = rs.opt.unwrap(node.as_block_local_variable_node())
-            let t = T.new(12, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k117_ if k117_.kind() == prism.Kind.BlockNode => {
-            let n = rs.opt.unwrap(node.as_block_node())
-            let t = T.new(13, n.flags().to_u16() & GENERIC)
-            t.opt(n.parameters(), tag)
-            t.opt(n.body(), tag)
-            t
-        }
-        k118_ if k118_.kind() == prism.Kind.BlockParameterNode => {
-            let n = rs.opt.unwrap(node.as_block_parameter_node())
-            let t = T.new(14, n.flags().to_u16() & GENERIC)
-            t.opt_bytes((match n.name() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-            t
-        }
-        k119_ if k119_.kind() == prism.Kind.BlockParametersNode => {
-            let n = rs.opt.unwrap(node.as_block_parameters_node())
-            let t = T.new(15, n.flags().to_u16() & GENERIC)
-            t.opt((match n.parameters() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.list(n.locals(), tag)
-            t
-        }
-        k120_ if k120_.kind() == prism.Kind.BreakNode => {
-            let n = rs.opt.unwrap(node.as_break_node())
-            let t = T.new(16, n.flags().to_u16() & GENERIC)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k121_ if k121_.kind() == prism.Kind.CallAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_and_write_node())
-            let t = T.new(17, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.bytes(n.read_name().as_slice())
-            t.bytes(n.write_name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k122_ if k122_.kind() == prism.Kind.CallOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_operator_write_node())
-            let t = T.new(19, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.bytes(n.read_name().as_slice())
-            t.bytes(n.write_name().as_slice())
-            t.bytes(n.binary_operator().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k123_ if k123_.kind() == prism.Kind.CallOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_or_write_node())
-            let t = T.new(20, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.bytes(n.read_name().as_slice())
-            t.bytes(n.write_name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k124_ if k124_.kind() == prism.Kind.CallTargetNode => {
-            let n = rs.opt.unwrap(node.as_call_target_node())
-            let t = T.new(21, n.flags().to_u16() & SAFE_NAV)
-            t.kid(n.receiver(), tag)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k125_ if k125_.kind() == prism.Kind.CapturePatternNode => {
-            let n = rs.opt.unwrap(node.as_capture_pattern_node())
-            let t = T.new(22, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.kid(n.target().as_node(), tag)
-            t
-        }
-        k126_ if k126_.kind() == prism.Kind.CaseMatchNode => {
-            let n = rs.opt.unwrap(node.as_case_match_node())
-            let t = T.new(23, n.flags().to_u16() & GENERIC)
-            t.opt(n.predicate(), tag)
-            t.list(n.conditions(), tag)
-            t.opt((match n.else_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k127_ if k127_.kind() == prism.Kind.CaseNode => {
-            let n = rs.opt.unwrap(node.as_case_node())
-            let t = T.new(24, n.flags().to_u16() & GENERIC)
-            t.opt(n.predicate(), tag)
-            t.list(n.conditions(), tag)
-            t.opt((match n.else_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k128_ if k128_.kind() == prism.Kind.ClassNode => {
-            let n = rs.opt.unwrap(node.as_class_node())
-            let t = T.new(25, n.flags().to_u16() & GENERIC)
-            t.kid(n.constant_path(), tag)
-            t.opt(n.superclass(), tag)
-            t.opt(n.body(), tag)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k129_ if k129_.kind() == prism.Kind.ClassVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_and_write_node())
-            let t = T.new(26, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k130_ if k130_.kind() == prism.Kind.ClassVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_operator_write_node())
-            let t = T.new(27, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t
-        }
-        k131_ if k131_.kind() == prism.Kind.ClassVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_or_write_node())
-            let t = T.new(28, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k132_ if k132_.kind() == prism.Kind.ClassVariableReadNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_read_node())
-            let t = T.new(29, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k133_ if k133_.kind() == prism.Kind.ClassVariableTargetNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_target_node())
-            let t = T.new(30, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k134_ if k134_.kind() == prism.Kind.ClassVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_write_node())
-            let t = T.new(31, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k135_ if k135_.kind() == prism.Kind.ConstantAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_and_write_node())
-            let t = T.new(32, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k136_ if k136_.kind() == prism.Kind.ConstantOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_operator_write_node())
-            let t = T.new(33, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t
-        }
-        k137_ if k137_.kind() == prism.Kind.ConstantOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_or_write_node())
-            let t = T.new(34, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k138_ if k138_.kind() == prism.Kind.ConstantPathAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_and_write_node())
-            let t = T.new(35, n.flags().to_u16() & GENERIC)
-            t.kid(n.target().as_node(), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k139_ if k139_.kind() == prism.Kind.ConstantPathNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_node())
-            let t = T.new(36, n.flags().to_u16() & GENERIC)
-            t.opt(n.parent(), tag)
-            t.opt_bytes((match n.name() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-            t
-        }
-        k140_ if k140_.kind() == prism.Kind.ConstantPathOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_operator_write_node())
-            let t = T.new(37, n.flags().to_u16() & GENERIC)
-            t.kid(n.target().as_node(), tag)
-            t.kid(n.value(), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t
-        }
-        k141_ if k141_.kind() == prism.Kind.ConstantPathOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_or_write_node())
-            let t = T.new(38, n.flags().to_u16() & GENERIC)
-            t.kid(n.target().as_node(), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k142_ if k142_.kind() == prism.Kind.ConstantPathTargetNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_target_node())
-            let t = T.new(39, n.flags().to_u16() & GENERIC)
-            t.opt(n.parent(), tag)
-            t.opt_bytes((match n.name() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-            t
-        }
-        k143_ if k143_.kind() == prism.Kind.ConstantPathWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_write_node())
-            let t = T.new(40, n.flags().to_u16() & GENERIC)
-            t.kid(n.target().as_node(), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k144_ if k144_.kind() == prism.Kind.ConstantReadNode => {
-            let n = rs.opt.unwrap(node.as_constant_read_node())
-            let t = T.new(41, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k145_ if k145_.kind() == prism.Kind.ConstantTargetNode => {
-            let n = rs.opt.unwrap(node.as_constant_target_node())
-            let t = T.new(42, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k146_ if k146_.kind() == prism.Kind.ConstantWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_write_node())
-            let t = T.new(43, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k147_ if k147_.kind() == prism.Kind.DefNode => {
-            let n = rs.opt.unwrap(node.as_def_node())
-            let t = T.new(44, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.opt(n.receiver(), tag)
-            t.opt((match n.parameters() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt(n.body(), tag)
-            t
-        }
-        k148_ if k148_.kind() == prism.Kind.DefinedNode => {
-            let n = rs.opt.unwrap(node.as_defined_node())
-            let t = T.new(45, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t
-        }
-        k149_ if k149_.kind() == prism.Kind.ElseNode => {
-            let n = rs.opt.unwrap(node.as_else_node())
-            let t = T.new(46, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k150_ if k150_.kind() == prism.Kind.EmbeddedStatementsNode => {
-            let n = rs.opt.unwrap(node.as_embedded_statements_node())
-            let t = T.new(47, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k151_ if k151_.kind() == prism.Kind.EmbeddedVariableNode => {
-            let n = rs.opt.unwrap(node.as_embedded_variable_node())
-            let t = T.new(48, n.flags().to_u16() & GENERIC)
-            t.kid(n.variable(), tag)
-            t
-        }
-        k152_ if k152_.kind() == prism.Kind.EnsureNode => {
-            let n = rs.opt.unwrap(node.as_ensure_node())
-            let t = T.new(49, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k153_ if k153_.kind() == prism.Kind.ErrorRecoveryNode => {
-            let n = rs.opt.unwrap(node.as_error_recovery_node())
-            let t = T.new(50, n.flags().to_u16() & GENERIC)
-            t.opt(n.unexpected(), tag)
-            t
-        }
-        k154_ if k154_.kind() == prism.Kind.FalseNode => {
-            let n = rs.opt.unwrap(node.as_false_node())
-            let t = T.new(51, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k155_ if k155_.kind() == prism.Kind.FindPatternNode => {
-            let n = rs.opt.unwrap(node.as_find_pattern_node())
-            let t = T.new(52, n.flags().to_u16() & GENERIC)
-            t.opt(n.constant(), tag)
-            t.kid(n.left().as_node(), tag)
-            t.list(n.requireds(), tag)
-            t.kid(n.right().as_node(), tag)
-            t
-        }
-        k156_ if k156_.kind() == prism.Kind.FlipFlopNode => {
-            let n = rs.opt.unwrap(node.as_flip_flop_node())
-            let t = T.new(53, n.flags().to_u16() & GENERIC)
-            t.opt(n.left(), tag)
-            t.opt(n.right(), tag)
-            t
-        }
-        k157_ if k157_.kind() == prism.Kind.FloatNode => {
-            let n = rs.opt.unwrap(node.as_float_node())
-            let t = T.new(54, n.flags().to_u16() & GENERIC)
-            t.bytes(rs.num.le_u64(n.value().to_bits()))
-            t
-        }
-        k158_ if k158_.kind() == prism.Kind.ForNode => {
-            let n = rs.opt.unwrap(node.as_for_node())
-            let t = T.new(55, n.flags().to_u16() & GENERIC)
-            t.kid(n.index(), tag)
-            t.kid(n.collection(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k159_ if k159_.kind() == prism.Kind.ForwardingArgumentsNode => {
-            let n = rs.opt.unwrap(node.as_forwarding_arguments_node())
-            let t = T.new(56, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k160_ if k160_.kind() == prism.Kind.ForwardingParameterNode => {
-            let n = rs.opt.unwrap(node.as_forwarding_parameter_node())
-            let t = T.new(57, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k161_ if k161_.kind() == prism.Kind.ForwardingSuperNode => {
-            let n = rs.opt.unwrap(node.as_forwarding_super_node())
-            let t = T.new(58, n.flags().to_u16() & GENERIC)
-            t.opt((match n.block() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k162_ if k162_.kind() == prism.Kind.GlobalVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_and_write_node())
-            let t = T.new(59, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k163_ if k163_.kind() == prism.Kind.GlobalVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_operator_write_node())
-            let t = T.new(60, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t
-        }
-        k164_ if k164_.kind() == prism.Kind.GlobalVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_or_write_node())
-            let t = T.new(61, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k165_ if k165_.kind() == prism.Kind.GlobalVariableReadNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_read_node())
-            let t = T.new(62, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k166_ if k166_.kind() == prism.Kind.GlobalVariableTargetNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_target_node())
-            let t = T.new(63, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k167_ if k167_.kind() == prism.Kind.GlobalVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_write_node())
-            let t = T.new(64, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k168_ if k168_.kind() == prism.Kind.HashNode => {
-            let n = rs.opt.unwrap(node.as_hash_node())
-            let t = T.new(65, n.flags().to_u16() & GENERIC)
-            t.list(n.elements(), tag)
-            t
-        }
-        k169_ if k169_.kind() == prism.Kind.HashPatternNode => {
-            let n = rs.opt.unwrap(node.as_hash_pattern_node())
-            let t = T.new(66, n.flags().to_u16() & GENERIC)
-            t.opt(n.constant(), tag)
-            t.list(n.elements(), tag)
-            t.opt(n.rest(), tag)
-            t
-        }
-        k170_ if k170_.kind() == prism.Kind.IfNode => {
-            let n = rs.opt.unwrap(node.as_if_node())
-            let t = T.new(67, n.flags().to_u16() & GENERIC)
-            t.kid(n.predicate(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt(n.subsequent(), tag)
-            t
-        }
-        k171_ if k171_.kind() == prism.Kind.ImaginaryNode => {
-            let n = rs.opt.unwrap(node.as_imaginary_node())
-            let t = T.new(68, n.flags().to_u16() & GENERIC)
-            t.kid(n.numeric(), tag)
-            t
-        }
-        k172_ if k172_.kind() == prism.Kind.ImplicitNode => {
-            let n = rs.opt.unwrap(node.as_implicit_node())
-            let t = T.new(69, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t
-        }
-        k173_ if k173_.kind() == prism.Kind.ImplicitRestNode => {
-            let n = rs.opt.unwrap(node.as_implicit_rest_node())
-            let t = T.new(70, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k174_ if k174_.kind() == prism.Kind.InNode => {
-            let n = rs.opt.unwrap(node.as_in_node())
-            let t = T.new(71, n.flags().to_u16() & GENERIC)
-            t.kid(n.pattern(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k175_ if k175_.kind() == prism.Kind.IndexAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_and_write_node())
-            let t = T.new(72, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.block() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k176_ if k176_.kind() == prism.Kind.IndexOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_operator_write_node())
-            let t = T.new(73, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.block() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k177_ if k177_.kind() == prism.Kind.IndexOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_or_write_node())
-            let t = T.new(74, n.flags().to_u16() & SAFE_NAV)
-            t.opt(n.receiver(), tag)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.block() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k178_ if k178_.kind() == prism.Kind.IndexTargetNode => {
-            let n = rs.opt.unwrap(node.as_index_target_node())
-            let t = T.new(75, n.flags().to_u16() & SAFE_NAV)
-            t.kid(n.receiver(), tag)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.block() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k179_ if k179_.kind() == prism.Kind.InstanceVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_and_write_node())
-            let t = T.new(76, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k180_ if k180_.kind() == prism.Kind.InstanceVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_operator_write_node())
-            let t = T.new(77, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t.bytes(n.binary_operator().as_slice())
-            t
-        }
-        k181_ if k181_.kind() == prism.Kind.InstanceVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_or_write_node())
-            let t = T.new(78, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k182_ if k182_.kind() == prism.Kind.InstanceVariableReadNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_read_node())
-            let t = T.new(79, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k183_ if k183_.kind() == prism.Kind.InstanceVariableTargetNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_target_node())
-            let t = T.new(80, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k184_ if k184_.kind() == prism.Kind.InstanceVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_write_node())
-            let t = T.new(81, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k185_ if k185_.kind() == prism.Kind.IntegerNode => {
-            let n = rs.opt.unwrap(node.as_integer_node())
-            let t = T.new(82, n.flags().to_u16() & NONE)
-            t.integer(n.value())
-            t
-        }
-        k186_ if k186_.kind() == prism.Kind.InterpolatedMatchLastLineNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_match_last_line_node())
-            let t = T.new(83, n.flags().to_u16() & REGEXP_OPTIONS)
-            t.list(n.parts(), tag)
-            t
-        }
-        k187_ if k187_.kind() == prism.Kind.InterpolatedRegularExpressionNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_regular_expression_node())
-            let t = T.new(84, n.flags().to_u16() & REGEXP_OPTIONS)
-            t.list(n.parts(), tag)
-            t
-        }
-        k188_ if k188_.kind() == prism.Kind.InterpolatedSymbolNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_symbol_node())
-            let t = T.new(86, n.flags().to_u16() & GENERIC)
-            t.list(n.parts(), tag)
-            t
-        }
-        k189_ if k189_.kind() == prism.Kind.InterpolatedXStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_x_string_node())
-            let t = T.new(87, n.flags().to_u16() & GENERIC)
-            t.list(n.parts(), tag)
-            t
-        }
-        k190_ if k190_.kind() == prism.Kind.ItLocalVariableReadNode => {
-            let n = rs.opt.unwrap(node.as_it_local_variable_read_node())
-            let t = T.new(88, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k191_ if k191_.kind() == prism.Kind.ItParametersNode => {
-            let n = rs.opt.unwrap(node.as_it_parameters_node())
-            let t = T.new(89, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k192_ if k192_.kind() == prism.Kind.KeywordHashNode => {
-            let n = rs.opt.unwrap(node.as_keyword_hash_node())
-            let t = T.new(90, n.flags().to_u16() & GENERIC)
-            t.list(n.elements(), tag)
-            t
-        }
-        k193_ if k193_.kind() == prism.Kind.KeywordRestParameterNode => {
-            let n = rs.opt.unwrap(node.as_keyword_rest_parameter_node())
-            let t = T.new(91, n.flags().to_u16() & GENERIC)
-            t.opt_bytes((match n.name() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-            t
-        }
-        k194_ if k194_.kind() == prism.Kind.LambdaNode => {
-            let n = rs.opt.unwrap(node.as_lambda_node())
-            let t = T.new(92, n.flags().to_u16() & GENERIC)
-            t.opt(n.parameters(), tag)
-            t.opt(n.body(), tag)
-            t
-        }
-        k195_ if k195_.kind() == prism.Kind.LocalVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_and_write_node())
-            let t = T.new(93, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.bytes(n.name().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t
-        }
-        k196_ if k196_.kind() == prism.Kind.LocalVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_operator_write_node())
-            let t = T.new(94, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.bytes(n.name().as_slice())
-            t.bytes(n.binary_operator().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t
-        }
-        k197_ if k197_.kind() == prism.Kind.LocalVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_or_write_node())
-            let t = T.new(95, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.bytes(n.name().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t
-        }
-        k198_ if k198_.kind() == prism.Kind.LocalVariableReadNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_read_node())
-            let t = T.new(96, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t
-        }
-        k199_ if k199_.kind() == prism.Kind.LocalVariableTargetNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_target_node())
-            let t = T.new(97, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t
-        }
-        k200_ if k200_.kind() == prism.Kind.LocalVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_write_node())
-            let t = T.new(98, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.bytes(rs.num.le_u32(n.depth()))
-            t.kid(n.value(), tag)
-            t
-        }
-        k201_ if k201_.kind() == prism.Kind.MatchLastLineNode => {
-            let n = rs.opt.unwrap(node.as_match_last_line_node())
-            let t = T.new(99, n.flags().to_u16() & REGEXP_OPTIONS)
-            t.string(n.unescaped(), tag)
-            t
-        }
-        k202_ if k202_.kind() == prism.Kind.MatchPredicateNode => {
-            let n = rs.opt.unwrap(node.as_match_predicate_node())
-            let t = T.new(100, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.kid(n.pattern(), tag)
-            t
-        }
-        k203_ if k203_.kind() == prism.Kind.MatchRequiredNode => {
-            let n = rs.opt.unwrap(node.as_match_required_node())
-            let t = T.new(101, n.flags().to_u16() & GENERIC)
-            t.kid(n.value(), tag)
-            t.kid(n.pattern(), tag)
-            t
-        }
-        k204_ if k204_.kind() == prism.Kind.MatchWriteNode => {
-            let n = rs.opt.unwrap(node.as_match_write_node())
-            let t = T.new(102, n.flags().to_u16() & GENERIC)
-            t.kid(n.call().as_node(), tag)
-            t.list(n.targets(), tag)
-            t
-        }
-        k205_ if k205_.kind() == prism.Kind.ModuleNode => {
-            let n = rs.opt.unwrap(node.as_module_node())
-            let t = T.new(103, n.flags().to_u16() & GENERIC)
-            t.kid(n.constant_path(), tag)
-            t.opt(n.body(), tag)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k206_ if k206_.kind() == prism.Kind.MultiTargetNode => {
-            let n = rs.opt.unwrap(node.as_multi_target_node())
-            let t = T.new(104, n.flags().to_u16() & GENERIC)
-            t.list(n.lefts(), tag)
-            t.opt(n.rest(), tag)
-            t.list(n.rights(), tag)
-            t
-        }
-        k207_ if k207_.kind() == prism.Kind.MultiWriteNode => {
-            let n = rs.opt.unwrap(node.as_multi_write_node())
-            let t = T.new(105, n.flags().to_u16() & GENERIC)
-            t.list(n.lefts(), tag)
-            t.opt(n.rest(), tag)
-            t.list(n.rights(), tag)
-            t.kid(n.value(), tag)
-            t
-        }
-        k208_ if k208_.kind() == prism.Kind.NextNode => {
-            let n = rs.opt.unwrap(node.as_next_node())
-            let t = T.new(106, n.flags().to_u16() & GENERIC)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k209_ if k209_.kind() == prism.Kind.NilNode => {
-            let n = rs.opt.unwrap(node.as_nil_node())
-            let t = T.new(107, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k210_ if k210_.kind() == prism.Kind.NoBlockParameterNode => {
-            let n = rs.opt.unwrap(node.as_no_block_parameter_node())
-            let t = T.new(108, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k211_ if k211_.kind() == prism.Kind.NoKeywordsParameterNode => {
-            let n = rs.opt.unwrap(node.as_no_keywords_parameter_node())
-            let t = T.new(109, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k212_ if k212_.kind() == prism.Kind.NumberedParametersNode => {
-            let n = rs.opt.unwrap(node.as_numbered_parameters_node())
-            let t = T.new(110, n.flags().to_u16() & GENERIC)
-            t.bytes(rs.num.le_u32(n.maximum().to_u32()))
-            t
-        }
-        k213_ if k213_.kind() == prism.Kind.NumberedReferenceReadNode => {
-            let n = rs.opt.unwrap(node.as_numbered_reference_read_node())
-            let t = T.new(111, n.flags().to_u16() & GENERIC)
-            t.bytes(rs.num.le_u32(n.number()))
-            t
-        }
-        k214_ if k214_.kind() == prism.Kind.OptionalKeywordParameterNode => {
-            let n = rs.opt.unwrap(node.as_optional_keyword_parameter_node())
-            let t = T.new(112, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k215_ if k215_.kind() == prism.Kind.OptionalParameterNode => {
-            let n = rs.opt.unwrap(node.as_optional_parameter_node())
-            let t = T.new(113, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t.kid(n.value(), tag)
-            t
-        }
-        k216_ if k216_.kind() == prism.Kind.OrNode => {
-            let n = rs.opt.unwrap(node.as_or_node())
-            let t = T.new(114, n.flags().to_u16() & GENERIC)
-            t.kid(n.left(), tag)
-            t.kid(n.right(), tag)
-            t
-        }
-        k217_ if k217_.kind() == prism.Kind.ParametersNode => {
-            let n = rs.opt.unwrap(node.as_parameters_node())
-            let t = T.new(115, n.flags().to_u16() & GENERIC)
-            t.list(n.requireds(), tag)
-            t.list(n.optionals(), tag)
-            t.opt(n.rest(), tag)
-            t.list(n.posts(), tag)
-            t.list(n.keywords(), tag)
-            t.opt(n.keyword_rest(), tag)
-            t.opt(n.block(), tag)
-            t
-        }
-        k218_ if k218_.kind() == prism.Kind.ParenthesesNode => {
-            let n = rs.opt.unwrap(node.as_parentheses_node())
-            let t = T.new(116, n.flags().to_u16() & GENERIC)
-            t.opt(n.body(), tag)
-            t
-        }
-        k219_ if k219_.kind() == prism.Kind.PinnedExpressionNode => {
-            let n = rs.opt.unwrap(node.as_pinned_expression_node())
-            let t = T.new(117, n.flags().to_u16() & GENERIC)
-            t.kid(n.expression(), tag)
-            t
-        }
-        k220_ if k220_.kind() == prism.Kind.PinnedVariableNode => {
-            let n = rs.opt.unwrap(node.as_pinned_variable_node())
-            let t = T.new(118, n.flags().to_u16() & GENERIC)
-            t.kid(n.variable(), tag)
-            t
-        }
-        k221_ if k221_.kind() == prism.Kind.PostExecutionNode => {
-            let n = rs.opt.unwrap(node.as_post_execution_node())
-            let t = T.new(119, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k222_ if k222_.kind() == prism.Kind.PreExecutionNode => {
-            let n = rs.opt.unwrap(node.as_pre_execution_node())
-            let t = T.new(120, n.flags().to_u16() & GENERIC)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k223_ if k223_.kind() == prism.Kind.ProgramNode => {
-            let n = rs.opt.unwrap(node.as_program_node())
-            let t = T.new(121, n.flags().to_u16() & GENERIC)
-            t.kid(n.statements().as_node(), tag)
-            t
-        }
-        k224_ if k224_.kind() == prism.Kind.RangeNode => {
-            let n = rs.opt.unwrap(node.as_range_node())
-            let t = T.new(122, n.flags().to_u16() & GENERIC)
-            t.opt(n.left(), tag)
-            t.opt(n.right(), tag)
-            t
-        }
-        k225_ if k225_.kind() == prism.Kind.RationalNode => {
-            let n = rs.opt.unwrap(node.as_rational_node())
-            let t = T.new(123, n.flags().to_u16() & NONE)
-            t.integer(n.numerator())
-            t.integer(n.denominator())
-            t
-        }
-        k226_ if k226_.kind() == prism.Kind.RedoNode => {
-            let n = rs.opt.unwrap(node.as_redo_node())
-            let t = T.new(124, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k227_ if k227_.kind() == prism.Kind.RegularExpressionNode => {
-            let n = rs.opt.unwrap(node.as_regular_expression_node())
-            let t = T.new(125, n.flags().to_u16() & REGEXP_OPTIONS)
-            t.string(n.unescaped(), tag)
-            t
-        }
-        k228_ if k228_.kind() == prism.Kind.RequiredKeywordParameterNode => {
-            let n = rs.opt.unwrap(node.as_required_keyword_parameter_node())
-            let t = T.new(126, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k229_ if k229_.kind() == prism.Kind.RequiredParameterNode => {
-            let n = rs.opt.unwrap(node.as_required_parameter_node())
-            let t = T.new(127, n.flags().to_u16() & GENERIC)
-            t.bytes(n.name().as_slice())
-            t
-        }
-        k230_ if k230_.kind() == prism.Kind.RescueModifierNode => {
-            let n = rs.opt.unwrap(node.as_rescue_modifier_node())
-            let t = T.new(128, n.flags().to_u16() & GENERIC)
-            t.kid(n.expression(), tag)
-            t.kid(n.rescue_expression(), tag)
-            t
-        }
-        k231_ if k231_.kind() == prism.Kind.RescueNode => {
-            let n = rs.opt.unwrap(node.as_rescue_node())
-            let t = T.new(129, n.flags().to_u16() & GENERIC)
-            t.list(n.exceptions(), tag)
-            t.opt(n.reference(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.subsequent() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k232_ if k232_.kind() == prism.Kind.RestParameterNode => {
-            let n = rs.opt.unwrap(node.as_rest_parameter_node())
-            let t = T.new(130, n.flags().to_u16() & GENERIC)
-            t.opt_bytes((match n.name() { .Some(c) => Option.Some(c.as_slice()), .None => Option<[u8]>.None }))
-            t
-        }
-        k233_ if k233_.kind() == prism.Kind.RetryNode => {
-            let n = rs.opt.unwrap(node.as_retry_node())
-            let t = T.new(131, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k234_ if k234_.kind() == prism.Kind.ReturnNode => {
-            let n = rs.opt.unwrap(node.as_return_node())
-            let t = T.new(132, n.flags().to_u16() & GENERIC)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k235_ if k235_.kind() == prism.Kind.SelfNode => {
-            let n = rs.opt.unwrap(node.as_self_node())
-            let t = T.new(133, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k236_ if k236_.kind() == prism.Kind.SingletonClassNode => {
-            let n = rs.opt.unwrap(node.as_singleton_class_node())
-            let t = T.new(135, n.flags().to_u16() & GENERIC)
-            t.kid(n.expression(), tag)
-            t.opt(n.body(), tag)
-            t
-        }
-        k237_ if k237_.kind() == prism.Kind.SourceEncodingNode => {
-            let n = rs.opt.unwrap(node.as_source_encoding_node())
-            let t = T.new(136, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k238_ if k238_.kind() == prism.Kind.SourceLineNode => {
-            let n = rs.opt.unwrap(node.as_source_line_node())
-            let t = T.new(138, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k239_ if k239_.kind() == prism.Kind.SplatNode => {
-            let n = rs.opt.unwrap(node.as_splat_node())
-            let t = T.new(139, n.flags().to_u16() & GENERIC)
-            t.opt(n.expression(), tag)
-            t
-        }
-        k240_ if k240_.kind() == prism.Kind.StatementsNode => {
-            let n = rs.opt.unwrap(node.as_statements_node())
-            let t = T.new(140, n.flags().to_u16() & GENERIC)
-            t.list(n.body(), tag)
-            t
-        }
-        k241_ if k241_.kind() == prism.Kind.SuperNode => {
-            let n = rs.opt.unwrap(node.as_super_node())
-            let t = T.new(142, n.flags().to_u16() & GENERIC)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt(n.block(), tag)
-            t
-        }
-        k242_ if k242_.kind() == prism.Kind.SymbolNode => {
-            let n = rs.opt.unwrap(node.as_symbol_node())
-            let t = T.new(143, n.flags().to_u16() & NONE)
-            t.string(n.unescaped(), tag)
-            t
-        }
-        k243_ if k243_.kind() == prism.Kind.TrueNode => {
-            let n = rs.opt.unwrap(node.as_true_node())
-            let t = T.new(144, n.flags().to_u16() & GENERIC)
-            t
-        }
-        k244_ if k244_.kind() == prism.Kind.UndefNode => {
-            let n = rs.opt.unwrap(node.as_undef_node())
-            let t = T.new(145, n.flags().to_u16() & GENERIC)
-            t.list(n.names(), tag)
-            t
-        }
-        k245_ if k245_.kind() == prism.Kind.UnlessNode => {
-            let n = rs.opt.unwrap(node.as_unless_node())
-            let t = T.new(146, n.flags().to_u16() & GENERIC)
-            t.kid(n.predicate(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t.opt((match n.else_clause() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k246_ if k246_.kind() == prism.Kind.UntilNode => {
-            let n = rs.opt.unwrap(node.as_until_node())
-            let t = T.new(147, n.flags().to_u16() & GENERIC)
-            t.kid(n.predicate(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k247_ if k247_.kind() == prism.Kind.WhenNode => {
-            let n = rs.opt.unwrap(node.as_when_node())
-            let t = T.new(148, n.flags().to_u16() & GENERIC)
-            t.list(n.conditions(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k248_ if k248_.kind() == prism.Kind.WhileNode => {
-            let n = rs.opt.unwrap(node.as_while_node())
-            let t = T.new(149, n.flags().to_u16() & GENERIC)
-            t.kid(n.predicate(), tag)
-            t.opt((match n.statements() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        k249_ if k249_.kind() == prism.Kind.XStringNode => {
-            let n = rs.opt.unwrap(node.as_x_string_node())
-            let t = T.new(150, n.flags().to_u16() & NONE)
-            t.string(n.unescaped(), tag)
-            t
-        }
-        k250_ if k250_.kind() == prism.Kind.YieldNode => {
-            let n = rs.opt.unwrap(node.as_yield_node())
-            let t = T.new(151, n.flags().to_u16() & GENERIC)
-            t.opt((match n.arguments() { .Some(x) => Option.Some(x.as_node()), .None => Option<prism.Node>.None }), tag)
-            t
-        }
-        _ => rs.panic<T>("a node without a shape")
     }
+}
+
+/// The flags that show in Parser's AST: not whether a node starts a line or is a
+/// static literal, a string's encoding or frozenness, an integer's base, or a
+/// call's flags but safe navigation. A regexp's options are its `regopt`.
+priv fn kept_flags(kind: prism.Kind) -> u32 {
+    match kind {
+        .IntegerNode | .RationalNode | .SymbolNode | .XStringNode => 0
+        .CallAndWriteNode | .CallOperatorWriteNode | .CallOrWriteNode | .CallTargetNode | .IndexAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexTargetNode => 4
+        .RegularExpressionNode | .MatchLastLineNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => 0x3fc
+        _ => 0xfffc
+    }
+}
+
+priv fn Writer.number(mut writer: Writer, value: u32) {
+    for shift in [0u32, 8, 16, 24] { writer.out.push((value >> shift & 0xff).to_u8()) }
+}
+
+priv fn Writer.bytes(mut writer: Writer, bytes: [u8]) {
+    writer.number(bytes.len().to_u32())
+    writer.out.push_bytes(bytes)
+}
+
+/// A string's value, and whether its encoding can tell it from another.
+priv fn Writer.text(mut writer: Writer, value: [u8]) {
+    writer.bytes(value)
+    writer.out.push(if writer.tagged && !std.bytes.is_ascii(value) { 1 } else { 0 })
+}
+
+/// `(send receiver name args...)`, in a `block` when it has a literal one.
+priv fn Writer.call(mut writer: Writer, call: prism.CallNode) {
+    let block = rn.shapes.literal_block(call)
+    if block.is_some() { writer.out.push(BLOCK) }
+    if is_concatenation(call) { writer.string(call.as_node()) } else { writer.send(call) }
+    if block is .Some(block) { writer.node(block.as_node()) }
+}
+
+priv fn Writer.send(mut writer: Writer, call: prism.CallNode) {
+    writer.out.push(SEND)
+    writer.out.push(if call.is_safe_navigation() { 1 } else { 0 })
+    writer.bytes(call.name().as_slice())
+    if call.receiver() is .Some(receiver) { writer.node(receiver) } else { writer.out.push(ABSENT) }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() { writer.node(list.at(i)) }
+    }
+    if call.block() is .Some(pass) && pass.kind() == .BlockArgumentNode { writer.node(pass) }
+    writer.out.push(END)
+}
+
+/// A `str`, or a `dstr` with its parts flattened and adjacent `str`s joined
+/// (`merge_string_parts`), which one `str` alone also comes to.
+priv fn Writer.string(mut writer: Writer, node: prism.Node) {
+    let tree = node.t
+    let parts: Vec<u32> = []
+    add_parts(node, mut parts)
+    writer.out.push(STRING)
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = tree.at(parts[i])
+        if string_value(part).is_none() {
+            writer.node(part)
+            i += 1
+            continue
+        }
+        let text: Vec<u8> = []
+        while i < parts.len() && string_value(tree.at(parts[i])) is .Some(value) {
+            text.push_bytes(value)
+            i += 1
+        }
+        writer.out.push(TEXT)
+        writer.text(text)
+    }
+    writer.out.push(END)
+}
+
+/// Adds the numbers of a string's parts, those of strings in it included.
+priv fn add_parts(node: prism.Node, mut parts: Vec<u32>) {
+    if node.as_interpolated_string_node() is .Some(string) {
+        let list = string.parts()
+        for i in 0..list.len() {
+            let part = list.at(i)
+            if is_string(part) { add_parts(part, mut parts) } else { parts.push(part.index()) }
+        }
+    } else if node.as_call_node() is .Some(call) {
+        if call.receiver() is .Some(receiver) { add_parts(receiver, mut parts) }
+        if call.arguments() is .Some(arguments) {
+            let list = arguments.arguments()
+            for i in 0..list.len() { add_parts(list.at(i), mut parts) }
+        }
+    } else {
+        parts.push(node.index())
+    }
+}
+
+/// The value of a Parser `str`, which `__FILE__` is too.
+priv fn string_value(node: prism.Node) -> Option<[u8]> {
+    if node.as_string_node() is .Some(string) { return .Some(string.unescaped()) }
+    .Some(node.as_source_file_node()?.filepath())
+}
+
+/// `stringish?`, once `string_concatenation_parts` has folded what it can.
+priv fn is_string(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .SourceFileNode | .InterpolatedStringNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.block().is_none() && is_concatenation(call)
+        _ => false
+    }
+}
+
+/// `string_concatenation_parts`: a `+` of strings.
+priv fn is_concatenation(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"+" || call.is_safe_navigation() { return false }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return false }
+    if call.arguments() is .Some(arguments) && !arguments.arguments().all({ argument => is_string(argument) }) { return false }
+    call.receiver() is .Some(receiver) && is_string(receiver)
 }

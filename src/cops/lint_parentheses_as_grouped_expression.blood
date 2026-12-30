@@ -4,253 +4,180 @@ pub const COP_NAME: str = "Lint/ParenthesesAsGroupedExpression"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintParenthesesAsGroupedExpression), notes: "zero diffs (no options): spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos and the spec mini corpus; ~165 edge files at TargetRubyVersion 2.7/3.0/3.3/3.4 (send/csend/`::`, operators after parens, ranges, hash/array args, blocks/numblock/`it`, yield/super, semicolons, comments, multi-line, heredocs, all assignment/keyword/modifier/command-call shapes, CRLF, BOM, Latin-1, Shift_JIS, binary, directives, __END__), -a/-A alone and with Style/RedundantParentheses; `x in y` is Parser's `match_pattern` (offense) before 3.0" }
 
-/// rubocop-ast's `OPERATOR_METHODS`.
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
+pub const AUTOCORRECTS: bool = true
 
-/// rubocop-ast's `COMPARISON_OPERATORS`.
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintParenthesesAsGroupedExpression(Box.new(Configured { in_is_predicate: config.target_ruby_version() >= 3.0 })))
+}
 
 @derive(Copy)
-pub struct ParenthesesAsGroupedExpression {
-
+pub struct Configured {
+    /// Whether Parser has `x in y` as a `match_pattern_p`. Before Ruby 3.0 it
+    /// is a `match_pattern`, which upstream does not look for.
+    in_is_predicate: bool
 }
 
-pub fn ParenthesesAsGroupedExpression.name(self_: ParenthesesAsGroupedExpression) -> str from {} { COP_NAME }
-
-pub fn ParenthesesAsGroupedExpression.configure(self_: ParenthesesAsGroupedExpression, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintParenthesesAsGroupedExpressionCfg(Box.new(Cfg {})))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn ParenthesesAsGroupedExpression.native_autocorrect(self_: ParenthesesAsGroupedExpression) -> bool { true }
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    // `valid_context?`: only a `begin` in parentheses passes all its tests.
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || arguments.at(0).kind() != .ParenthesesNode { return .None }
+    if has_block_argument(call.block()) || is_closed_by_parenthesis(call.closing_loc()) { return .None }
+    if call.equal_loc().is_some() || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return .None }
+    let argument = arguments.at(0).location()
+    let space = call.message_loc()?.end()
+    if argument.start() <= space { return .None }
 
-@derive(Copy)
-pub struct Cfg {
-
+    let expression = only_expression(arguments.at(0))?
+    if has_semicolon(argument, expression.location(), file.tokens()) || cop.is_invalid_bare(innermost_expression(expression)) { return .None }
+    let quote = file.source.quote(argument.start(), argument.end())
+    let message = "`${quote.text}` interpreted as grouped expression."
+    let offense = rn.shapes.offense(COP_NAME, .Warning, move message, space, argument.start(), .Some([rn.offense.Edit.remove(space, argument.start())]))
+    .Some((move offense).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
-    for (_, node) in file.nodes().calls() { w.check(w_cx, node) }
-    w.offenses
+priv fn has_block_argument(block: Option<prism.Node>) -> bool { block is .Some(node) && node.kind() == .BlockArgumentNode }
+
+priv fn is_closed_by_parenthesis(closing: Option<prism.Location>) -> bool { closing is .Some(location) && location.as_slice() == b")" }
+
+/// What the parentheses hold, when it is one expression.
+priv fn only_expression(node: prism.Node) -> Option<prism.Node> {
+    let body = node.as_parentheses_node()?.body()?
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    if statements.body().len() == 1 { .Some(statements.body().at(0)) } else { .None }
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+/// `innermost_expression`
+priv fn innermost_expression(node: prism.Node) -> prism.Node {
+    let inner = node
+    while only_expression(inner) is .Some(expression) { inner = expression }
+    inner
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
+/// Whether there is a semicolon in the parentheses, before or after the
+/// expression.
+priv fn has_semicolon(parentheses: prism.Location, expression: prism.Location, tokens: rn.tokens.Tokens) -> bool {
+    std.slice.any(tokens.within(parentheses.start(), parentheses.end()), { token => token.semicolon() && (token.begin < expression.start() || token.end > expression.end()) })
 }
 
-pub fn loc_is(loc: Option<prism.Location>, text: [u8]) -> bool {
-    (match loc { .Some(l) => l.as_slice() == text, .None => false })
+/// Whether the expression would not do as an argument without parentheses.
+priv fn Configured.is_invalid_bare(cop: Configured, node: prism.Node) -> bool {
+    is_multiple_values_assignment(node) || cop.is_keyword_operator(node) || is_modifier(node) || is_command_call_operand(node)
 }
 
-pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
-
-pub fn is_operator(name: [u8]) -> bool { rs.seq.contains(OPERATOR_METHODS, name) }
-
-/// Parser's `index`/`indexasgn`: `a[i]`, `a[i] = v` (not `a.[](i)`).
-pub fn is_index(call: prism.CallNode) -> bool {
-    call.call_operator_loc().is_none() && match (call.name().as_slice()) {
-        k0_ if (k0_ == b"[]" || k0_ == b"[]=") => true
+/// Whether `node` is an assignment, or a call of an assignment method.
+priv fn is_assignment(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode | .GlobalVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode | .CallOperatorWriteNode | .IndexOperatorWriteNode => true
+        .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .CallOrWriteNode | .IndexOrWriteNode => true
+        .LocalVariableAndWriteNode | .InstanceVariableAndWriteNode | .ClassVariableAndWriteNode | .GlobalVariableAndWriteNode | .ConstantAndWriteNode | .ConstantPathAndWriteNode | .CallAndWriteNode | .IndexAndWriteNode => true
+        .CallNode => node.as_call_node() is .Some(call) && (call.equal_loc().is_some() || is_assignment_method(call))
         _ => false
     }
 }
 
-pub fn has_block_arg(call: prism.CallNode) -> bool {
-    (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+priv fn is_assignment_method(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if !method.ends_with(b"=") || is_index(call) { return false }
+    method != b"==" && method != b"===" && method != b"!=" && method != b"<=" && method != b">="
 }
 
-/// Parser's argument count of a call (a `&blk` counts).
-pub fn arg_count(call: prism.CallNode) -> u64 {
-    (match call.arguments() { .Some(a) => a.arguments().len(), .None => 0 }) + (if has_block_arg(call) { 1u64 } else { 0u64 })
+/// Parser's `index` and `indexasgn`: `a[i]`, but not `a.[](i)`.
+priv fn is_index(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    (method == b"[]" || method == b"[]=") && call.call_operator_loc().is_none()
 }
 
-/// The Parser children of a parenthesized `begin`.
-pub fn paren_children(node: prism.Node) -> Option<Vec<prism.Node>> {
-    let p = (match node.as_parentheses_node() { .Some(t1_) => t1_, .None => return .None })
-    .Some(match p.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o3_: Vec<prism.Node> = []
-                for x2_ in s.body().iter() { o3_.push(x2_) }
-                o3_
-            })
-            .None => [b]
-        }
-    })
+/// The value of an assignment, which is its last child.
+priv fn assigned_value(assignment: prism.Node) -> Option<prism.Node> {
+    if assignment.as_call_node() is .Some(call) {
+        return if has_block_argument(call.block()) { .None } else { call.arguments()?.arguments().last() }
+    }
+    let child = assignment.t.at(assignment.index() + 1)
+    while child.end() < assignment.end() { child = assignment.t.at(child.end()) }
+    .Some(child)
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.tokens.lex.Lexer } {
-    // `valid_context?`
-    if arg_count(node) != 1 { return }
-    let .Some(first) = (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) else { return }
-    // Only a parenthesized `begin` passes `parenthesized_call?`,
-    // `start_with?('(')` and `chained_calls?` (see the module doc).
-    let .Some(children) = paren_children(first) else { return }
-    if is_operator(node.name().as_slice()) || node.equal_loc().is_some() { return }
-    // `spaces_before_left_parenthesis` (checked first: it is cheaper)
-    if loc_is(node.closing_loc(), b")") { return }
-    let .Some(selector) = node.message_loc() else { return }
-    let (begin, end) = range(first.location())
-    let sel_end = selector.end()
-    if begin <= sel_end || self_.invalid_bare_argument(self__cx, first, children) { return }
-    let argument = self__cx.file.source.quote(begin, end)
-    let message = "`${argument.text}` interpreted as grouped expression."
-    if self_.offenses.any({ o => o.begin == sel_end && o.end == begin }) { return }
-    let edit = rn.offense.Edit { begin: sel_end, end: begin, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, sel_end, begin, Option<Vec<rn.offense.Edit>>.Some([edit])).with_message_state(argument.state(rn.rstring.State.FORMATTED_BINARY)))
+/// `multiple_values_assignment?`: `a, b = c` or `a = b, c`. An assignment
+/// method called without a value counts too.
+priv fn is_multiple_values_assignment(node: prism.Node) -> bool {
+    if node.kind() == .MultiWriteNode { return true }
+    if !is_assignment(node) { return false }
+    if assigned_value(node) is .Some(value) { return value.as_array_node() is .Some(array) && array.opening_loc().is_none() }
+    node.as_call_node() is .Some(call) && !rn.shapes.has_parser_args(call)
 }
 
-pub fn Walker.invalid_bare_argument(self_: Walker, self__cx: WalkerCx, arg: prism.Node, children: [prism.Node]) -> bool needs { rn.tokens.lex.Lexer } {
-    // `multiple_statements?` / `not_a_single_expression?`
-    let .Some(expression) = rs.seq.first(children) else { return true }
-    if children.len() > 1 { return true }
-    let (b, e) = range(arg.location())
-    let (eb, ee) = range(expression.location())
-    if ({
-        let o7_ = false
-        for x6_ in self__cx.file.tokens().within(b, e) {
-            let t = x6_
-            if (t.semicolon() && !(t.begin >= eb && t.end <= ee)) {
-                o7_ = true
-                break
-            }
-        }
-        o7_
-    }) { return true }
-    // Parser before 3.0 reads `x in y` as `match_pattern`, not
-    // `match_pattern_p`.
-    innermost_invalid(expression, self__cx.file.config.target_ruby_version() >= 3.0)
-}
-
-/// The checks on `innermost_expression`: through `begin`s of one child.
-pub fn innermost_invalid(node: prism.Node, match_pattern_p: bool) -> bool {
-    if (match paren_children(node) { .Some(x8_) if (match x8_ { c => c.len() == 1 }) => Option.Some(x8_), _ => Option<Vec<prism.Node>>.None }) is .Some(c) { return innermost_invalid(c[0], match_pattern_p) }
-    multiple_values_assignment(node) || keyword_operator(node, match_pattern_p) || modifier_expression(node) || command_call_operand(node)
-}
-
-/// `node.assignment? || (node.call_type? && node.assignment_method?)`, with
-/// `node.children.last`: `Some(None)` when that is no value node.
-pub fn assignment(node: prism.Node) -> Option<Option<prism.Node>> {
-    if node.as_local_variable_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_instance_variable_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_class_variable_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_global_variable_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_path_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_multi_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_local_variable_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_instance_variable_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_class_variable_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_global_variable_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_path_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_call_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_index_operator_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_local_variable_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_instance_variable_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_class_variable_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_global_variable_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_path_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_call_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_index_or_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_local_variable_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_instance_variable_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_class_variable_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_global_variable_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_constant_path_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_call_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    if node.as_index_and_write_node() is .Some(n) { return .Some(Option.Some(n.value())) }
-    let call = (match node.as_call_node() { .Some(t9_) => t9_, .None => return .None })
-    let name = call.name().as_slice()
-    let assignment_method = !is_index(call) && name.ends_with(b"=") && !rs.seq.contains(COMPARISON_OPERATORS, name)
-    if call.equal_loc().is_none() && !assignment_method { return .None }
-    if has_block_arg(call) { return .Some(Option<prism.Node>.None) }
-    .Some((match call.arguments() { .Some(a) => ({
-        let o11_: Option<prism.Node> = .None
-        for x10_ in a.arguments().iter() { o11_ = .Some(x10_) }
-        o11_
-    }), .None => Option<prism.Node>.None }))
-}
-
-pub fn multiple_values_assignment(node: prism.Node) -> bool {
-    if node.as_multi_write_node().is_some() { return true }
-    match assignment(node) {
-        .None => false
-        .Some(.Some(v)) => (match v.as_array_node() { .Some(a) => a.opening_loc().is_none(), .None => false })
-        .Some(.None) => (match node.as_call_node() { .Some(c) => c.arguments().is_none() && !has_block_arg(c), .None => false })
+/// `keyword_operator?`
+priv fn Configured.is_keyword_operator(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .AndNode => node.as_and_node() is .Some(operation) && operation.operator_loc().as_slice() == b"and"
+        .OrNode => node.as_or_node() is .Some(operation) && operation.operator_loc().as_slice() == b"or"
+        .RescueModifierNode => true
+        .MatchPredicateNode => cop.in_is_predicate
+        _ => negated(node, b"not").is_some()
     }
 }
 
-/// `negation_method?` with the selector `!` or `not`, on a `send`.
-pub fn prefix_negation(node: prism.Node, selector: [u8]) -> bool {
-    (match node.as_call_node() { .Some(c) => ({
-        !c.is_safe_navigation() && c.receiver().is_some() && c.name().as_slice() == b"!" && loc_is(c.message_loc(), selector)
-    }), .None => false })
+/// The operand of a `!` written as `selector`.
+priv fn negated(node: prism.Node, selector: [u8]) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"!" || call.is_safe_navigation() || call.message_loc()?.as_slice() != selector { return .None }
+    call.receiver()
 }
 
-pub fn keyword_operator(node: prism.Node, match_pattern_p: bool) -> bool {
-    if node.as_and_node() is .Some(n) { return n.operator_loc().as_slice() == b"and" }
-    if node.as_or_node() is .Some(n) { return n.operator_loc().as_slice() == b"or" }
-    node.as_rescue_modifier_node().is_some() || (match_pattern_p && node.as_match_predicate_node().is_some()) || prefix_negation(node, b"not")
+/// `modifier_expression?`
+priv fn is_modifier(node: prism.Node) -> bool {
+    match node.kind() {
+        // A ternary has no `if`.
+        .IfNode => node.as_if_node() is .Some(conditional) && conditional.if_keyword_loc().is_some() && conditional.end_keyword_loc().is_none()
+        .UnlessNode => node.as_unless_node() is .Some(conditional) && conditional.end_keyword_loc().is_none()
+        .WhileNode => node.as_while_node() is .Some(loop_) && !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_none()
+        .UntilNode => node.as_until_node() is .Some(loop_) && !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_none()
+        _ => false
+    }
 }
 
-pub fn modifier_expression(node: prism.Node) -> bool {
-    if node.as_if_node() is .Some(n) {
-        return n.if_keyword_loc().is_some() && n.end_keyword_loc().is_none()
+/// `command_call_operand?`: whether the value of an assignment, or what `!`
+/// negates, is a command call.
+priv fn is_command_call_operand(node: prism.Node) -> bool {
+    let operand = if is_assignment(node) {
+        assigned_value(node)
+    } else {
+        if negated(node, b"!") is .None { return is_command_call_with_do_block(node) }
+        negated(node, b"!")
     }
-    if node.as_unless_node() is .Some(n) { return n.end_keyword_loc().is_none() }
-    if node.as_while_node() is .Some(n) {
-        return !n.is_begin_modifier() && n.end_keyword_loc().is_none()
-    }
-    if node.as_until_node() is .Some(n) {
-        return !n.is_begin_modifier() && n.end_keyword_loc().is_none()
-    }
-    false
+    operand is .Some(value) && (is_command_call(value) || is_command_call_operand(value))
 }
 
-pub fn command_call_operand(node: prism.Node) -> bool {
-    if assignment(node) is .Some(value) {
-        (match value { .Some(v) => command_call_value(v), .None => false })
-    } else if prefix_negation(node, b"!") {
-        command_call_value(rs.opt.unwrap(rs.opt.unwrap(node.as_call_node()).receiver()))
-    } else { command_call_with_do_block(node) }
+/// `command_call?`: arguments without parentheses. A block is judged by its
+/// call.
+priv fn is_command_call(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) {
+        return rn.shapes.has_parser_args(call) && !is_closed_by_parenthesis(call.closing_loc()) && !is_index(call) && !rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+    }
+    if node.as_super_node() is .Some(call) { return (call.arguments().is_some() || has_block_argument(call.block())) && !is_closed_by_parenthesis(call.rparen_loc()) }
+    node.as_yield_node() is .Some(call) && call.arguments().is_some() && !is_closed_by_parenthesis(call.rparen_loc())
 }
 
-pub fn command_call_value(node: prism.Node) -> bool { command_call(node) || command_call_operand(node) }
-
-/// `command_call?`: a block is judged by its call (`send_node`).
-pub fn command_call(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(c) {
-        return !is_index(c) && (c.arguments().is_some() || has_block_arg(c)) && !loc_is(c.closing_loc(), b")") && !is_operator(c.name().as_slice())
+/// `command_call_with_do_block?`, on the call at the start of the chain.
+priv fn is_command_call_with_do_block(node: prism.Node) -> bool {
+    let first = node
+    while first.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) {
+        if is_index(call) || rn.shapes.literal_block(call).is_some() { break }
+        first = receiver
     }
-    if node.as_super_node() is .Some(s) {
-        let block_arg = (match s.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
-        return (s.arguments().is_some() || block_arg) && !loc_is(s.rparen_loc(), b")")
-    }
-    if node.as_yield_node() is .Some(y) {
-        return y.arguments().is_some() && !loc_is(y.rparen_loc(), b")")
-    }
-    false
+    has_do_block(first) is .Some(true) && is_command_call(first)
 }
 
-pub fn command_call_with_do_block(node: prism.Node) -> bool {
-    // `node = node.receiver while node.call_type? && node.receiver`
-    if node.as_call_node() is .Some(c) {
-        let literal_block = (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-        if (match c.receiver() { .Some(x12_) if (match x12_ { _ => !literal_block && !is_index(c) }) => Option.Some(x12_), _ => Option<prism.Node>.None }) is .Some(r) { return command_call_with_do_block(r) }
-    }
-    let block = if node.as_call_node() is .Some(c) {
-        (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
-    } else if node.as_super_node() is .Some(s) {
-        (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
-    } else { Option<prism.BlockNode>.None }
-    (match block { .Some(b) => b.closing_loc().as_slice() == b"end", .None => false }) && command_call(node)
+priv fn has_do_block(node: prism.Node) -> Option<bool> {
+    let block = if node.as_call_node() is .Some(call) { call.block()? } else { node.as_super_node()?.block()? }
+    .Some(block.as_block_node()?.closing_loc().as_slice() == b"end")
 }
