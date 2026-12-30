@@ -265,7 +265,7 @@ the same arguments and compare the JSON:
 . bench/specs/env.sh                         # plugins on GEM_PATH
 cd $CORPUS/specs/rubocop-rails
 rubocop _1.92.3_ --format json --parallel --cache-root /tmp/rc-cache > upstream.json
-rubocop-native   --format json            > native.json
+rubocop-blood   --format json            > native.json
 ruby bench/diff_offenses.rb upstream.json native.json --root .
 ```
 

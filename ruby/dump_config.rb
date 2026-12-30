@@ -56,7 +56,7 @@ registry = RuboCop::Cop::Registry.global.filter_by_badge do |badge|
 end
 
 doc = {
-  'rubocop_native_config' => 0,
+  'rubocop_blood_config' => 0,
   'rubocop_version' => RuboCop::Version::STRING,
   'dir' => dir,
   'loaded_path' => config.loaded_path,

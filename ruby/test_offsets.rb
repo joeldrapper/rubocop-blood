@@ -59,7 +59,7 @@ def apply(src, edits)
 end
 
 config_doc = File.binread(ARGV.fetch(0))
-dir = Dir.mktmpdir('rubocop-native-offsets')
+dir = Dir.mktmpdir('rubocop-blood-offsets')
 failures = 0
 checked = 0
 skipped = 0

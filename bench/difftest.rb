@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Differential harness: upstream RuboCop 1.92.3 vs rubocop-native on the
+# Differential harness: upstream RuboCop 1.92.3 vs rubocop-blood on the
 # corpus, compared exactly.
 #
 #   ruby bench/difftest.rb [options]
@@ -14,9 +14,9 @@
 #                       src = the repo's own config (/home/user/corpus/src/<repo>),
 #                       default = default config (/home/user/corpus/default/<repo>)
 #   --modes bridge,native
-#                       bridge = RUBOCOP_NATIVE_BRIDGE_ONLY=1 (every cop in Ruby);
+#                       bridge = RUBOCOP_BLOOD_BRIDGE_ONLY=1 (every cop in Ruby);
 #                       native = native cops on (the default)
-#   --native BIN        rubocop-native binary (default: target/release/rubocop-native)
+#   --native BIN        rubocop-blood binary (default: target/release/rubocop-blood)
 #   --corpus DIR        corpus root (default: $CORPUS or /home/user/corpus)
 #   --cache DIR         upstream output cache (default: <corpus>/upstream-cache)
 #   --out DIR           per-diff details (default: tmp/difftest)
@@ -29,8 +29,8 @@
 #   --allow-bridged     with `--only COPS` in --args, don't stop when one of
 #                       COPS runs in the Ruby bridge in native mode
 #
-# In native mode with `--only COPS` in --args, rubocop-native runs with
-# RUBOCOP_NATIVE_EXPECT_NATIVE=COPS: if one would run in the bridge (no native
+# In native mode with `--only COPS` in --args, rubocop-blood runs with
+# RUBOCOP_BLOOD_EXPECT_NATIVE=COPS: if one would run in the bridge (no native
 # implementation, `configure` failing for the repo's config, or
 # `native_autocorrect` false under --autocorrect), it exits 2 and says why,
 # instead of comparing upstream with upstream.
@@ -41,7 +41,7 @@
 # file repeats "Inspecting N files" once per forked worker, an upstream quirk)
 # and its outputs, stderr and exit status are cached on disk, keyed by the
 # repo SHA, the arguments and the installed rubocop gems, so reruns only run
-# rubocop-native. rubocop-native runs with the same arguments (minus the
+# rubocop-blood. rubocop-blood runs with the same arguments (minus the
 # cache options, which it ignores anyway).
 #
 # Compared: exit status; the inspected file list (in order); the JSON
@@ -71,7 +71,7 @@ opts = {
   corpus: ENV.fetch('CORPUS', '/home/user/corpus'),
   variants: %w[src default],
   modes: %w[bridge native],
-  native: File.join(ROOT, 'target/release/rubocop-native'),
+  native: File.join(ROOT, 'target/release/rubocop-blood'),
   out: File.join(ROOT, 'tmp/difftest'),
   args: [],
   show: 10
@@ -106,7 +106,7 @@ end
 # plugin may preprocess it, or the Parser gem reads it differently from
 # Prism): every cop runs there for that file, as designed, so it is neither
 # a NOT NATIVE failure nor a stderr difference.
-BRIDGED_FILE = /RUBOCOP_NATIVE_EXPECT_NATIVE: \S+ ran in the Ruby bridge for /
+BRIDGED_FILE = /RUBOCOP_BLOOD_EXPECT_NATIVE: \S+ ran in the Ruby bridge for /
 EXPECT_NATIVE = opts[:allow_bridged] ? '' : only_cops(opts[:args])
 
 CORPUS = File.readlines(File.join(HERE, 'corpus.txt')).filter_map do |l|
@@ -178,7 +178,7 @@ end
 # Each run has its own root, so concurrent runs (several worktrees on one
 # box) never share a copy.
 def work_dir(repo, variant)
-  @work_root ||= Dir.mktmpdir('rubocop-native-difftest-').tap do |root|
+  @work_root ||= Dir.mktmpdir('rubocop-blood-difftest-').tap do |root|
     at_exit { FileUtils.rm_rf(root) }
   end
   File.join(@work_root, "#{repo[:name]}-#{variant}")
@@ -275,9 +275,9 @@ def native(opts, repo, variant, mode, dir, env)
   FileUtils.mkdir_p(ndir)
   cmd = [opts[:native], '--format', 'progress',
          '--format', 'json', '--out', File.join(ndir, 'out.json'), '-P', *opts[:args]]
-  menv = BASE_ENV.merge(env).merge('RUBOCOP_NATIVE_STATS' => '1',
-                                   'RUBOCOP_NATIVE_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil,
-                                   'RUBOCOP_NATIVE_EXPECT_NATIVE' =>
+  menv = BASE_ENV.merge(env).merge('RUBOCOP_BLOOD_STATS' => '1',
+                                   'RUBOCOP_BLOOD_BRIDGE_ONLY' => mode == 'bridge' ? '1' : nil,
+                                   'RUBOCOP_BLOOD_EXPECT_NATIVE' =>
                                      mode == 'native' && !EXPECT_NATIVE.empty? ? EXPECT_NATIVE : nil)
   run_dir = dir
   if opts[:autocorrect]
@@ -285,7 +285,7 @@ def native(opts, repo, variant, mode, dir, env)
     fresh_copy(dir, run_dir)
   end
   out, err, status, secs = run_cmd(menv, cmd, run_dir)
-  utf8(err).lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
+  utf8(err).lines.grep(/RUBOCOP_BLOOD_EXPECT_NATIVE/).grep_v(BRIDGED_FILE).each do |l|
     warn "  NOT NATIVE (pass --allow-bridged to compare anyway): #{l}"
   end
   File.write(File.join(ndir, 'progress.txt'), out)
@@ -403,7 +403,7 @@ end
 
 def stderr_lines(dir)
   File.binread(File.join(dir, 'stderr.txt')).lines.map(&:chomp)
-      .reject { _1.start_with?('rubocop-native stats:') || BRIDGED_FILE.match?(_1) }.uniq.sort
+      .reject { _1.start_with?('rubocop-blood stats:') || BRIDGED_FILE.match?(_1) }.uniq.sort
 rescue Errno::ENOENT
   []
 end

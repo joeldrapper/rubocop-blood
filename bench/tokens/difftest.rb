@@ -2,7 +2,7 @@
 
 # Token-stream differential test: `processed_source.tokens` from upstream
 # (rubocop-ast 1.53.0 via RuboCop 1.92.3) against `src/tokens` in
-# rubocop-native, file by file.
+# rubocop-blood, file by file.
 #
 #   ruby bench/tokens/difftest.rb [--ruby 3.4] [--native BIN] [--show N] DIR_OR_FILE...
 #
@@ -18,7 +18,7 @@ gem 'rubocop', '1.92.3'
 require 'rubocop'
 
 ROOT = File.expand_path('../..', __dir__)
-opts = { ruby: 3.4, native: File.join(ROOT, 'target/release/rubocop-native'), show: 10 }
+opts = { ruby: 3.4, native: File.join(ROOT, 'target/release/rubocop-blood'), show: 10 }
 OptionParser.new do |o|
   o.on('--ruby V', Float) { |v| opts[:ruby] = v }
   o.on('--native BIN') { |v| opts[:native] = v }
@@ -44,7 +44,7 @@ end
 
 native = {}
 files.each_slice(500) do |batch|
-  env = { 'RUBOCOP_NATIVE_DUMP_TOKENS' => '1', 'RUBOCOP_NATIVE_TOKENS_WHITEQUARK' => opts[:ruby] < 3.3 ? '1' : '0' }
+  env = { 'RUBOCOP_BLOOD_DUMP_TOKENS' => '1', 'RUBOCOP_BLOOD_TOKENS_WHITEQUARK' => opts[:ruby] < 3.3 ? '1' : '0' }
   out, err, st = Open3.capture3(env, opts[:native], *batch)
   abort "native failed: #{err}" unless st.success?
   out.each_line do |l|

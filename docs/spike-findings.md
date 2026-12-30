@@ -190,7 +190,7 @@ sources (`ruby/test_offsets.rb`).
 
 ## Proposed speedup target N
 
-Proposal: **N = 20**: with default config, cold rubocop-native must finish the
+Proposal: **N = 20**: with default config, cold rubocop-blood must finish the
 benchmark corpus in at most 109.0 s / 20 = **5.4 s** total wall on this
 machine class.
 

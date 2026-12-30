@@ -3,7 +3,7 @@
 # A RuboCop formatter that dumps exactly what formatters are given, for the
 # formatter differential test in src/formatter/mod_tests.blood:
 #
-#   rubocop -r ./ruby/dump_offenses_formatter.rb -f RuboCopNative::DumpFormatter
+#   rubocop -r ./ruby/dump_offenses_formatter.rb -f RuboCopBlood::DumpFormatter
 #
 # Prints JSON: for every file, the source buffers its offenses are located
 # in (with autocorrect, each iteration's offenses refer to the source that
@@ -11,7 +11,7 @@
 # line/column positions.
 require 'json'
 
-module RuboCopNative
+module RuboCopBlood
   class DumpFormatter < RuboCop::Formatter::BaseFormatter
     def started(_target_files)
       @files = []

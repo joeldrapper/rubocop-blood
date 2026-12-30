@@ -20,7 +20,7 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 - **No project index.** With `AllCops: UseProjectIndex` and the `rubydex`
   gem installed, upstream builds a project-wide index that changes what
-  several Lint cops report. rubocop-native always behaves as upstream does
+  several Lint cops report. rubocop-blood always behaves as upstream does
   without `rubydex` and prints the same warning. No corpus repo has
   `rubydex`. Accepted for now, until the index-aware Lint cops go native
   (then port the index). Signed off by Joel, 2026-11-19 ("Accept for now").
@@ -40,7 +40,7 @@ Upstream bugs are reproduced, not fixed; they are listed under
   investigation raises out of `Commissioner#investigate` (e.g. rubocop-ast's
   traversal on `begin; else; end` under `TargetRubyVersion: 2.5`), upstream
   aborts the run: `CLI#run` prints the message and the whole backtrace and
-  exits 2. rubocop-native does the same, with the same stdout and exit
+  exits 2. rubocop-blood does the same, with the same stdout and exit
   status, but the backtrace it prints ends at the Commissioner frame.
   Upstream's remaining frames (`Team`, `Runner`, `CLI`, `exe/rubocop` and the
   binstub) belong to code the native runner replaces, and their paths depend
@@ -116,7 +116,7 @@ Upstream bugs are reproduced, not fixed; they are listed under
 - **Duplicate offenses collapse to the first.** `Runner` returns
   `offenses.uniq`, and `Offense#==` ignores where an offense ends, so of
   `Style/MultilineBlockChain`'s offenses for one chain (same start,
-  different ends) only the first is reported. rubocop-native does the same.
+  different ends) only the first is reported. rubocop-blood does the same.
 - **A non-string correction replacement.** `Lint/UselessTimes` passes an
   Array to `corrector.replace` for `1.times(&:something)`, and
   upstream's `--format json` prints the object as the edit's `replacement`
@@ -124,7 +124,7 @@ Upstream bugs are reproduced, not fixed; they are listed under
   and the formatter prints it verbatim; the edit is never applied. Upstream
   prints a String instead (`"[:something]"`, `Array#to_s`) when the offense
   comes from its result cache, which `CachedData` serializes with `to_s`;
-  rubocop-native has no result cache yet, so it matches upstream's fresh
+  rubocop-blood has no result cache yet, so it matches upstream's fresh
   (and the harness's cold-cache) runs. The result cache has to reproduce the
   `to_s` form.
 - **Style/ConditionalAssignment drops the leading `::` of a nested absolute

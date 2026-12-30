@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Offense-level diff of upstream RuboCop 1.92.3 and rubocop-native for a few
+# Offense-level diff of upstream RuboCop 1.92.3 and rubocop-blood for a few
 # cops, for porting work: faster and more focused than bench/difftest.rb.
 #
 #   ruby bench/copdiff.rb [options] COPS DIR... [-- EXTRA RUBOCOP ARGS]
@@ -9,14 +9,14 @@
 #   DIR...          directories to run in (each run is `cd DIR && rubocop ...`);
 #                   a directory with gNN subdirectories (a spec corpus cop dir,
 #                   e.g. <corpus>/specs/rubocop/metrics/abc_size) runs in each
-#   --native BIN    rubocop-native binary (default: target/release/rubocop-native)
+#   --native BIN    rubocop-blood binary (default: target/release/rubocop-blood)
 #   --specs         use the spec corpus plugin gems (bench/specs/env.sh) on both
 #                   sides; on by default for directories under <corpus>/specs
 #   --show N        diffs to print per directory (default 20)
 #   --jobs N        directories run concurrently (default 4)
 #   --allow-bridged don't stop when a cop in COPS runs in the Ruby bridge
 #
-# rubocop-native runs with RUBOCOP_NATIVE_EXPECT_NATIVE=COPS: if a cop in
+# rubocop-blood runs with RUBOCOP_BLOOD_EXPECT_NATIVE=COPS: if a cop in
 # COPS would run in the bridge (no native implementation, its `configure`
 # failing for the config, or `native_autocorrect` false under -a/-A), it
 # exits 2 and says why, rather than compare upstream with upstream.
@@ -40,7 +40,7 @@ require_relative 'pinned_gems'
 ROOT = File.expand_path('..', __dir__)
 CORPUS = ENV.fetch('CORPUS', '/home/user/corpus')
 
-opts = { native: File.join(ROOT, 'target/release/rubocop-native'), show: 20, jobs: 4 }
+opts = { native: File.join(ROOT, 'target/release/rubocop-blood'), show: 20, jobs: 4 }
 argv = ARGV.dup
 extra = []
 if (i = argv.index('--'))
@@ -126,7 +126,7 @@ threads = Array.new([opts[:jobs], dirs.size].min) do
     end)
       dir, i = item
       env = dir_env(dir, opts[:specs])
-      nenv = opts[:allow_bridged] ? env : env.merge('RUBOCOP_NATIVE_EXPECT_NATIVE' => cops)
+      nenv = opts[:allow_bridged] ? env : env.merge('RUBOCOP_BLOOD_EXPECT_NATIVE' => cops)
       results[i] = [dir, run(env, upstream, dir), run(nenv, native, dir)]
     end
   end
@@ -166,7 +166,7 @@ printf("TOTAL %d dirs: upstream %d offenses, native %d, diffs %d (%.1fs / %.1fs)
        results.size, total[:up], total[:native], total[:diffs], total[:up_secs], total[:native_secs])
 # A file the runner bridges whole on purpose (a plugin may preprocess it, or
 # the Parser gem reads it differently) is only a note, not a failure.
-bridged = results.flat_map { |_, _, nat| nat[:err].b.lines.grep(/RUBOCOP_NATIVE_EXPECT_NATIVE/) }
+bridged = results.flat_map { |_, _, nat| nat[:err].b.lines.grep(/RUBOCOP_BLOOD_EXPECT_NATIVE/) }
                  .grep_v(/ ran in the Ruby bridge for /).uniq
 unless bridged.empty?
   puts "\nNOT NATIVE: these runs stopped because a cop under test would run in the Ruby bridge"

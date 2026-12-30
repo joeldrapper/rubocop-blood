@@ -38,7 +38,7 @@ task with its own differential run, never a side effect.
 
 ## 2026-11-19: Speedup target N = 20 (signed off by Joel, 2026-11-19)
 
-**N = 20**, measured as below: with default config, cold rubocop-native must
+**N = 20**, measured as below: with default config, cold rubocop-blood must
 finish the benchmark corpus in at most 109.0 s / 20 = 5.4 s total wall on
 the reference machine class (4 cores). Revisit once the 50 costliest cops are
 ported and the number is measured rather than projected. See `docs/spike-findings.md` for
@@ -57,7 +57,7 @@ the evidence and projection.
 - "Cold" = no result cache. Upstream is run the way users run it:
   `rubocop -P --cache-root <empty dir>` (parallel is the default, and
   RuboCop's parallel mode needs the cache, so `--cache false` silently runs
-  single-process). rubocop-native runs with no cache.
+  single-process). rubocop-blood runs with no cache.
 - The gate number is the sum of per-repo median wall times over 3 runs, on
   the same machine, idle (`bench/bench_cold.sh`).
 - Per-cop cost is measured in-process with `bench/cop_cost.rb` (timer around

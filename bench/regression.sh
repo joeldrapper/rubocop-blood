@@ -10,7 +10,7 @@
 #   SKIP_PREPARE=1 bench/regression.sh
 #
 # Env: CORPUS (default /home/user/corpus), NATIVE (default
-# target/release/rubocop-native, built here unless SKIP_BUILD=1), OUT (diff
+# target/release/rubocop-blood, built here unless SKIP_BUILD=1), OUT (diff
 # details, default tmp/regression). Upstream outputs are cached in
 # $CORPUS/upstream-cache, so reruns mostly time the native side. On a 4-core
 # box a run takes one to two hours (most of it upstream when its cache is cold).
@@ -26,7 +26,7 @@ cd "$(dirname "$0")/.."
 export CORPUS=${CORPUS:-/home/user/corpus}
 OUT=${OUT:-tmp/regression}
 SPECS=rubocop,rubocop-performance,rubocop-rails,rubocop-rspec
-NATIVE=${NATIVE:-target/release/rubocop-native}
+NATIVE=${NATIVE:-target/release/rubocop-blood}
 # difftest.rb's work dirs live under TMPDIR: keep parallel runs apart.
 TMPDIR=$(mktemp -d)
 export TMPDIR
@@ -41,7 +41,7 @@ if [ "${SKIP_PREPARE:-}" != 1 ]; then
   done
 fi
 if [ "${SKIP_BUILD:-}" != 1 ]; then
-  mkdir -p target/release && blood build --release -o target/release/rubocop-native || exit 1
+  mkdir -p target/release && blood build --release -o target/release/rubocop-blood || exit 1
 fi
 
 failed=()
