@@ -2,94 +2,50 @@ namespace rn.cops.style_numbered_parameters_limit
 
 pub const COP_NAME: str = "Style/NumberedParametersLimit"
 
-/// `DEFAULT_MAX_VALUE`.
-pub const DEFAULT_MAX_VALUE: i64 = 1
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNumberedParametersLimit), notes: "zero diffs: spec corpus, real-world corpus (default config and Max 0/2/9), edge cases (lambdas, super/zsuper, &., pins, nesting, CRLF, BOM, multibyte) with Max -1/0/2/3/9/20, parser_whitequark, TargetRubyVersion 2.6/2.7/3.4; non-Integer Max goes to the bridge" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct NumberedParametersLimit {
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNumberedParametersLimit(Box.new(Configured { max_count: max_count(options)? })))
+}
 
+/// `max_count`: `[cop_config.fetch('Max', DEFAULT_MAX_VALUE), 9].min`.
+/// Anything but an Integer (nil, a Float, a String) compares or formats
+/// differently upstream (or raises); leave it to the bridge.
+priv fn max_count(options: rn.config.config.CopConfig) -> Result<i64, str> {
+    match options.get("Max") {
+        .None => .Ok(1)
+        .Some(.Int(max)) => .Ok(std.num.min(max, 9))
+        .Some(other) => .Err("unsupported Max ${other.inspect()}")
+    }
 }
 
 @derive(Copy)
 pub struct Configured {
-    /// `max_count`: `[cop_config.fetch('Max', DEFAULT_MAX_VALUE), 9].min`.
     max_count: i64
 }
 
-pub fn NumberedParametersLimit.name(self_: NumberedParametersLimit) -> str from {} { COP_NAME }
-
-pub fn NumberedParametersLimit.configure(self_: NumberedParametersLimit, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `max_count`. Anything but an Integer (nil, a Float, a String)
-    // compares or formats differently upstream (or raises); leave it to
-    // the bridge.
-    let max = match cop_config.get("Max") {
-        .None => DEFAULT_MAX_VALUE
-        .Some(rn.config.value.Value.Int(i)) => i
-        .Some(other) => return .Err("unsupported Max ${other.inspect()}")
-    }
-    .Ok(rn.cops.ConfiguredCop.StyleNumberedParametersLimit(Box.new(Configured { max_count: std.num.min(max, 9) })))
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let v = Checker { max_count: self_.max_count, offenses: [] }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.LambdaNode]) {
-        let node = nodes.node(id)
-        let numblock = if node.as_call_node() is .Some(n) { is_numblock(n.block()) } else if node.as_super_node() is .Some(n) { is_numblock(n.block()) } else if node.as_forwarding_super_node() is .Some(n) {
-            is_numblock((match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-        } else if node.as_lambda_node() is .Some(n) {
-            (match n.parameters() { .Some(p) => p.as_numbered_parameters_node().is_some(), .None => false })
-        } else { false }
-        if numblock { v.on_numblock(node, numbered_parameter_names(nodes, id)) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in rn.cops.util.blocks.numblocks(nodes) {
+        let count = numbered_parameter_count(nodes, id)
+        if count <= cop.max_count { continue }
+        let parameter = if cop.max_count > 1 { "parameters" } else { "parameter" }
+        let message = "Avoid using more than ${cop.max_count} numbered ${parameter}; ${count} detected."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, nodes.node(id).location().start(), nodes.node(id).location().end()))
     }
-    v.offenses
+    move offenses
 }
 
-pub struct Checker {
-    max_count: i64
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Whether a block is a Parser `numblock`.
-pub fn is_numblock(block: Option<prism.Node>) -> bool {
-    (match (match block { .Some(x0_) => x0_.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => ({
-        (match b.parameters() { .Some(p) => p.as_numbered_parameters_node().is_some(), .None => false })
-    }), .None => false })
-}
-
-/// `on_numblock`, for the `numblock` spanning `node`.
-/// `names`: [`numbered_parameter_names`] of `node`.
-pub fn Checker.on_numblock(mut self_: Checker, node: prism.Node, names: u16) {
-    // `numbered_parameter_nodes(node).uniq.count`.
-    let param_count = names.popcount().to_i64()
-    if param_count <= self_.max_count { return }
-    let parameter = if self_.max_count > 1 { "parameters" } else { "parameter" }
-    let message = "Avoid using more than ${self_.max_count} numbered ${parameter}; ${param_count} detected."
-    let loc = node.location()
-    // Each `numblock` has its own range, so `add_offense` never drops one.
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
-}
-
-/// `numbered_parameter_nodes`: the `lvar` descendants whose source matches
-/// `NUMBERED_PARAMETER_PATTERN` (`/\A_[1-9]\z/`), as a bit set of their
-/// digits (`uniq`).
-pub fn numbered_parameter_names(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u16 {
-    let range = nodes.subtree(id)
-    let lvars = nodes.ids_of(prism.Kind.LocalVariableReadNode)
-    let from_ = rs.seq.partition_point(lvars, { l => l < range.start })
-    let names: u16 = 0u16
-    for q2_ in lvars[from_..] {
-        let l = q2_
-        if !(l < range.end) { break }
-        let l = q2_
-        if nodes.node(l).location().as_slice().len() == 2 && nodes.node(l).location().as_slice()[0] == '_' && (nodes.node(l).location().as_slice()[1] >= '1' && nodes.node(l).location().as_slice()[1] <= '9') {
-            let d = nodes.node(l).location().as_slice()[1]
-            names |= 1u16 << (d - '0').to_u16()
-        }
+/// `numbered_parameter_nodes(node).uniq.count`: the different `lvar`
+/// descendants whose source matches `/\A_[1-9]\z/`.
+priv fn numbered_parameter_count(nodes: rn.cops.nodes.NodeIndex, id: u32) -> i64 {
+    let reads = nodes.ids_of(.LocalVariableReadNode)
+    let digits: u16 = 0
+    for at in reads.partition_point({ read => read < id })..reads.len() {
+        if reads[at] >= nodes.end(id) { break }
+        let name = nodes.node(reads[at]).location().as_slice()
+        if name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' { digits |= 1u16 << (name[1] - '0').to_u16() }
     }
-    names
+    digits.popcount().to_i64()
 }

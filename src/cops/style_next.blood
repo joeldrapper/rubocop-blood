@@ -4,502 +4,265 @@ pub const COP_NAME: str = "Style/Next"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNext), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec+repos (502), difftest repos and full spec suite, autocorrect -a/-A (repos, spec mini corpus); scratch configs MinBodyLength 1/2/5 (and nil/false/invalid) x EnforcedStyle both x AllowConsecutiveConditionals both, at Ruby 2.7 and 3.4 whitequark/prism, on repos and edge files (&., numblock/itblock, CRLF, multibyte, tabs, heredocs, nested reindent, disable directives); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error" }
 
-pub const MSG: str = "Use `next` to skip iteration."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct Next {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNext(Box.new(Configured {
+        skips_modifiers: skips_modifiers(options)?
+        min_body_length: min_body_length(options)?
+        allows_consecutive: options.get("AllowConsecutiveConditionals") is .Some(value) && value.truthy()
+    })))
 }
 
-pub fn Next.name(self_: Next) -> str from {} { COP_NAME }
-
-pub fn Next.native_autocorrect(self_: Next) -> bool { true }
-
-pub fn Next.configure(self_: Next, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let skip_modifier_ifs = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s)) if s == "skip_modifier_ifs" => true
-        .Some(rn.config.value.Value.Str(s)) if s == "always" => false
-        other => return .Err("EnforcedStyle ${rs.debug_option(other)}")
+priv fn skips_modifiers(options: rn.config.config.CopConfig) -> Result<bool, str> {
+    match options.get("EnforcedStyle") {
+        .Some(.Str(style)) if style == "skip_modifier_ifs" => .Ok(true)
+        .Some(.Str(style)) if style == "always" => .Ok(false)
+        .Some(value) => .Err("unsupported EnforcedStyle ${value.inspect()}")
+        .None => .Err("no EnforcedStyle")
     }
-    // `cop_config['MinBodyLength'] || 1`, a positive Integer or a raise.
-    let min_body_length = match cop_config.get("MinBodyLength") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 1
-        .Some(rn.config.value.Value.Int(i)) if i > 0 => i
-        other => return .Err("MinBodyLength ${rs.debug_option(other)}")
+}
+
+/// `cop_config['MinBodyLength'] || 1`, a positive Integer or a raise.
+priv fn min_body_length(options: rn.config.config.CopConfig) -> Result<u64, str> {
+    match options.get("MinBodyLength") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok(1)
+        .Some(.Int(length)) if length > 0 => .Ok(length.to_u64())
+        .Some(value) => .Err("unsupported MinBodyLength ${value.inspect()}")
     }
-    let allow_consecutive = (match cop_config.get("AllowConsecutiveConditionals") { .Some(x0_) => x0_.truthy(), .None => false })
-    .Ok(rn.cops.ConfiguredCop.StyleNextSettings(Box.new(Settings { skip_modifier_ifs, min_body_length, allow_consecutive })))
 }
 
 @derive(Copy)
-pub struct Settings {
-    skip_modifier_ifs: bool
-    min_body_length: i64
-    allow_consecutive: bool
+pub struct Configured {
+    skips_modifiers: bool
+    min_body_length: u64
+    allows_consecutive: bool
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (c, c_cx) = (Checker { offenses: [], seen: Set.new(), reindented: Map.new() }, CheckerCx { file, settings: self_ })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.ForNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(n) { c.visit_call_node(c_cx, n) } else if node.as_while_node() is .Some(n) { c.visit_while_node(c_cx, n) } else if node.as_until_node() is .Some(n) { c.visit_until_node(c_cx, n) } else if node.as_for_node() is .Some(n) { c.visit_for_node(c_cx, n) }
-    }
-    c.offenses
-}
-
-/// An `if`/`unless`/ternary as rubocop-ast's `IfNode` sees it. Ranges are
-/// byte offsets.
-@derive(Copy)
-pub struct IfLike {
-    loc: (u64, u64)
-    unless: bool
-    ternary: bool
-    elsif: bool
-    /// `else?` (an `else` or `elsif`; never for a ternary).
-    has_else: bool
-    keyword: Option<(u64, u64)>
-    predicate: prism.Node
-    then_end: Option<u64>
-    statements: Option<prism.StatementsNode>
-    end_loc: Option<(u64, u64)>
-}
-
-pub fn range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-pub fn IfLike.of(node: prism.Node) -> Option<IfLike> {
-    if node.as_if_node() is .Some(n) {
-        let ternary = n.if_keyword_loc().is_none()
-        .Some(IfLike { loc: range(n.location()), unless: false, ternary, elsif: (match n.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false }), has_else: !ternary && n.subsequent().is_some(), keyword: (match n.if_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }), predicate: n.predicate(), then_end: (match n.then_keyword_loc() { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None }), statements: n.statements(), end_loc: (match n.end_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }) })
-    } else {
-        (match node.as_unless_node() { .Some(n) => Option.Some(IfLike { loc: range(n.location()), unless: true, ternary: false, elsif: false, has_else: n.else_clause().is_some(), keyword: Option.Some(range(n.unless_keyword_loc())), predicate: n.predicate(), then_end: (match n.then_keyword_loc() { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None }), statements: n.statements(), end_loc: (match n.end_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }) }), .None => Option<IfLike>.None })
-    }
-}
-
-pub fn IfLike.pred(self_: IfLike) -> (u64, u64) { range(self_.predicate.location()) }
-
-/// `modifier_form?`: `if`/`unless` (not ternary, not `elsif`) without
-/// `end`.
-pub fn IfLike.modifier(self_: IfLike) -> bool { !self_.ternary && self_.end_loc.is_none() && !self_.elsif }
-
-/// `inverse_keyword`.
-pub fn IfLike.inverse_keyword(self_: IfLike) -> str from {} {
-    if self_.ternary || self_.elsif { "" } else if self_.unless { "if" } else { "unless" }
-}
-
-/// The branch as one Parser node, when it is a single statement.
-pub fn IfLike.single_branch(self_: IfLike) -> Option<prism.Node> {
-    let body = (match self_.statements { .Some(t1_) => t1_, .None => return .None }).body()
-    if body.len() == 1 { body.first() } else { .None }
-}
-
-pub fn is_if_like(node: prism.Node) -> bool {
-    node.as_if_node().is_some() || node.as_unless_node().is_some()
-}
-
-/// The children of a Parser `begin` that `node` is (a parenthesised
-/// expression), if it is one.
-pub fn paren_children(node: prism.Node) -> Option<Vec<prism.Node>> {
-    let p = (match node.as_parentheses_node() { .Some(t2_) => t2_, .None => return .None })
-    .Some(match p.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o4_: Vec<prism.Node> = []
-                for x3_ in s.body().iter() { o4_.push(x3_) }
-                o4_
-            })
-            .None => [b]
-        }
-    })
-}
-
-pub const ENUMERATOR_METHODS: [[u8]; 20] = [b"collect", b"collect_concat", b"detect", b"downto", b"each", b"find", b"find_all", b"find_index", b"inject", b"loop", b"map!", b"map", b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"times", b"upto"]
-
-pub fn enumerator_method(name: [u8]) -> bool {
-    rs.seq.contains(ENUMERATOR_METHODS, name) || name.starts_with(b"each_")
-}
-
-/// Ruby's `\s` (ASCII only).
-pub fn is_space(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
-}
-
-/// `source_line =~ /\S/`, or `None` for a blank line.
-pub fn indent_of(line: str) -> Option<u64> {
-    ({
-        let o6_: Option<u64> = .None
-        let i7_: u64 = 0
-        for x5_ in rs.text.bytes(line) {
-            let b = x5_
-            if (!is_space(b)) {
-                o6_ = .Some(i7_)
-                break
+    let source = file.source
+    let offenses: Vec<rn.offense.Offense> = []
+    // `@reindented_lines`: how far earlier corrections moved each line.
+    let reindented: Map<u64, i64> = Map.new()
+    for id in nodes.ids_of_any([.CallNode, .WhileNode, .UntilNode, .ForNode]) {
+        let iteration = nodes.node(id)
+        let .Some(body) = loop_body(iteration) else { continue }
+        let .Some(condition) = cop.last_condition(body, source) else { continue }
+        let (begin, end) = (condition.begin, condition.predicate.location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `next` to skip iteration.", begin, end)
+        offense.correctable = true
+        if file.enabled_lines(COP_NAME, begin, end) {
+            if condition.is_ternary {
+                raise(file, iteration, "NoMethodError", "undefined method `begin' for an instance of Parser::Source::Map::Ternary")
+                continue
             }
-            i7_ += 1
+            match condition.autocorrect(source, mut reindented) {
+                .Ok(corrector) => { offense.corrector = .Some(move corrector) }
+                .Err(error) => {
+                    match error {
+                        .Clobbering => raise(file, iteration, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+                        .OutOfBounds => raise(file, iteration, "IndexError", "The range is outside the bounds of the source")
+                    }
+                    continue
+                }
+            }
         }
-        o6_
-    })
+        offenses.push(move offense)
+    }
+    move offenses
 }
 
 /// An exception upstream's corrector block raises.
-pub enum Raise {
-    Corrector(rn.corrector.CorrectorError)
-    TernaryBegin
+priv fn raise(file: rn.cops.FileContext, iteration: prism.Node, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(iteration.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
 }
 
-pub fn Raise.from_(e: rn.corrector.CorrectorError) -> Raise { Raise.Corrector(e) }
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    settings: view Settings
+/// The statements of a `while`, `until`, `for` or block of an enumerator.
+priv fn loop_body(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_call_node() is .Some(call) {
+        let block = rn.shapes.literal_block(call)?
+        if !is_enumerator_method(call.name().as_slice()) { return .None }
+        return .Some(block.body()?.as_statements_node()?.body())
+    }
+    if node.as_while_node() is .Some(n) { return if n.is_begin_modifier() { .None } else { .Some(n.statements()?.body()) } }
+    if node.as_until_node() is .Some(n) { return if n.is_begin_modifier() { .None } else { .Some(n.statements()?.body()) } }
+    .Some(node.as_for_node()?.statements()?.body())
 }
 
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    seen: Set<(u64, u64)>
-    /// `@reindented_lines`, by 0-based line.
-    reindented: Map<u64, i64>
+const ENUMERATOR_METHODS: [[u8]; 20] = [b"collect", b"collect_concat", b"detect", b"downto", b"each", b"find", b"find_all", b"find_index", b"inject", b"loop", b"map!", b"map", b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"times", b"upto"]
+
+/// `enumerator_method?`.
+priv fn is_enumerator_method(name: [u8]) -> bool { name.starts_with(b"each_") || ENUMERATOR_METHODS.any({ method => method == name }) }
+
+/// `ends_with_condition?`, and the `if` or `unless` to report for it.
+priv fn Configured.last_condition(cop: Configured, body: prism.NodeList, source: rn.source.SourceFile) -> Option<Condition> {
+    let body = body
+    let last = body.last()?
+    if body.len() == 1 {
+        if cop.simple_condition(last, source) is .Some(condition) {
+            // `*_, condition = *body`: the last child of an `unless` is its branch.
+            if condition.is_unless && condition.single_branch() is .Some(branch) && Condition.of(branch) is .Some(inner) { return .Some(inner) }
+            return .Some(condition)
+        }
+        // A Parser `begin`.
+        body = last.as_parentheses_node()?.body()?.as_statements_node()?.body()
+        last = body.last()?
+    }
+    let condition = cop.simple_condition(last, source)?
+    if cop.allows_consecutive && body.len() >= 2 && body.at(body.len() - 2).kind() is .IfNode | .UnlessNode { return .None }
+    .Some(condition)
 }
-
-pub fn Checker.src(self_: Checker, self__cx: CheckerCx) -> [u8] { self__cx.file.source.raw }
-
-pub fn Checker.line_of(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.file.source.line_index().line_of(byte) }
-
-pub fn Checker.line_start(self_: Checker, self__cx: CheckerCx, line0: u64) -> u64 { self__cx.file.source.line_index().line_start(line0) }
 
 /// `simple_if_without_break?`.
-pub fn Checker.simple_if_without_break(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
-    let .Some(i) = IfLike.of(node) else { return false }
-    // `if_without_else?`
-    if i.ternary || i.has_else { return false }
-    // `if_else_children?`: a direct child `if` with `else`.
-    if simple_if_without_break_has_else(i.predicate) || (match i.single_branch() { .Some(b) => simple_if_without_break_has_else(b), .None => false }) { return false }
-    // `allowed_modifier_if?`
-    let allowed = if i.modifier() { self__cx.settings.skip_modifier_ifs } else {
-        // `min_body_length?`
-        let (.Some(end), .Some(kw)) = (i.end_loc, i.keyword) else { return false }
-        let lines = self_.line_of(self__cx, end.0).to_i64() - self_.line_of(self__cx, kw.0).to_i64()
-        lines <= self__cx.settings.min_body_length
+priv fn Configured.simple_condition(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Condition> {
+    let condition = Condition.of(node)?
+    if condition.is_ternary || condition.has_else || has_else(condition.predicate) { return .None }
+    // `allowed_modifier_if?` and `min_body_length?`
+    let is_allowed = match condition.end_keyword {
+        .None => cop.skips_modifiers
+        .Some(end) => rn.cops.util.line0(source, end.start()) - rn.cops.util.line0(source, condition.begin) <= cop.min_body_length
     }
-    if allowed { return false }
-    // `exit_body_type?`
-    !(match i.single_branch() { .Some(b) => b.as_break_node().is_some() || b.as_return_node().is_some(), .None => false })
+    if is_allowed { return .None }
+    // `if_else_children?` and `exit_body_type?`
+    if condition.single_branch() is .Some(branch) && (has_else(branch) || branch.kind() is .BreakNode | .ReturnNode) { return .None }
+    .Some(condition)
 }
 
-/// `check`: `body` is the loop's statements; `at` is where the loop
-/// node starts (for an error's position).
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, body: Option<prism.StatementsNode>, at: u64) needs { rn.cops.Report } {
-    let .Some(body) = body else { return }
-    let stmts: Vec<prism.Node> = ({
-        let o9_: Vec<prism.Node> = []
-        for x8_ in body.body().iter() { o9_.push(x8_) }
-        o9_
-    })
-    // The offending node, and whether its left sibling in a `begin`
-    // parent is an `if`.
-    let (offending, left_if): (prism.Node, bool) = match stmts.len() {
-        0 => return
-        1 => {
-            let n = rs.opt.unwrap(stmts.try_pop())
-            if self_.simple_if_without_break(self__cx, n) {
-                // `*_, condition = *body`: an `unless`'s last child is
-                // its branch.
-                let i = rs.opt.unwrap(IfLike.of(n))
-                let inner = if i.unless {
-                    (match i.single_branch() { .Some(x11_) if (match x11_ { x10_ => is_if_like(x10_) }) => Option.Some(x11_), _ => Option<prism.Node>.None })
-                } else { Option<prism.Node>.None }
-                ((inner ?? n), false)
-            } else if paren_children(n) is .Some(kids) {
-                let kids = kids
-                let left_if = kids.len() >= 2 && is_if_like(kids[kids.len() - 2])
-                match kids.try_pop() {
-                    .Some(last) if self_.simple_if_without_break(self__cx, last) => (last, left_if)
-                    _ => return
-                }
-            } else { return }
-        }
-        k => {
-            if !self_.simple_if_without_break(self__cx, stmts[k - 1]) { return }
-            let left_if = is_if_like(stmts[k - 2])
-            (rs.opt.unwrap(stmts.try_pop()), left_if)
-        }
-    }
-    if self__cx.settings.allow_consecutive && left_if { return }
-    let node = rs.opt.unwrap(IfLike.of(offending))
-    let (begin, end) = (node.loc.0, node.pred().1)
-    if !self_.seen.insert((begin, end)) { return }
-    let corrector = Option<rn.corrector.Corrector>.None
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) {
-        match self_.correct(self__cx, offending, node) {
-            .Ok(c) => { corrector = Option.Some(move c) }
-            .Err(e) => {
-                self_.error(self__cx, at, move e)
-                return
-            }
-        }
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
+priv fn has_else(node: prism.Node) -> bool { Condition.of(node) is .Some(condition) && condition.has_else }
+
+/// An `if`, `unless` or ternary as rubocop-ast's `IfNode` sees it.
+@derive(Copy)
+struct Condition {
+    begin: u64
+    end: u64
+    is_unless: bool
+    is_ternary: bool
+    /// `else?` (an `else` or `elsif`; never for a ternary).
+    has_else: bool
+    predicate: prism.Node
+    then: Option<prism.Location>
+    statements: Option<prism.StatementsNode>
+    /// `None` for a modifier or a ternary.
+    end_keyword: Option<prism.Location>
 }
 
-pub fn Checker.error(self_: Checker, self__cx: CheckerCx, at: u64, move e: Raise) needs { rn.cops.Report } {
-    let (line, column) = self__cx.file.source.line_index().line_col(at)
-    let (class, message) = match e {
-        Raise.TernaryBegin => ("NoMethodError", "undefined method `begin' for an instance of Parser::Source::Map::Ternary")
-        Raise.Corrector(rn.corrector.CorrectorError.Clobbering) => ("Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
-        Raise.Corrector(rn.corrector.CorrectorError.OutOfBounds) => ("IndexError", "The range is outside the bounds of the source")
+priv fn Condition.of(node: prism.Node) -> Option<Condition> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(n) {
+        return .Some(Condition { begin, end, is_unless: true, is_ternary: false, has_else: n.else_clause().is_some(), predicate: n.predicate(), then: n.then_keyword_loc(), statements: n.statements(), end_keyword: n.end_keyword_loc() })
     }
-    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class, message })
+    let n = node.as_if_node()?
+    let is_ternary = n.if_keyword_loc().is_none()
+    .Some(Condition { begin, end, is_unless: false, is_ternary, has_else: !is_ternary && n.subsequent().is_some(), predicate: n.predicate(), then: n.then_keyword_loc(), statements: n.statements(), end_keyword: n.end_keyword_loc() })
 }
 
-/// The corrector block.
-pub fn Checker.correct(mut self_: Checker, self__cx: CheckerCx, offending: prism.Node, node: IfLike) -> Result<rn.corrector.Corrector, Raise> {
-    let c = rn.corrector.Corrector.new(self_.src(self__cx).len())
-    let (nb, ne) = node.loc
-    let cond = node.pred()
-    let cond_src = self__cx.file.source.text(cond.0, cond.1).clone()
-    if node.modifier() {
+/// The branch as one Parser node, when it is a single statement.
+priv fn Condition.single_branch(condition: Condition) -> Option<prism.Node> {
+    let body = condition.statements?.body()
+    if body.len() == 1 { body.first() } else { .None }
+}
+
+priv fn Condition.autocorrect(condition: Condition, source: rn.source.SourceFile, mut reindented: Map<u64, i64>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = (condition.begin, condition.end)
+    let predicate = condition.predicate.location()
+    let inverse_keyword = if condition.is_unless { "if" } else { "unless" }
+    let next_code = "next ${inverse_keyword} ${source.text(predicate.start(), predicate.end())}"
+
+    let .Some(end_keyword) = condition.end_keyword else {
         // `autocorrect_modifier`
-        let column = self__cx.file.source.line_index().line_col(nb).1
-        let next_code = "next ${node.inverse_keyword()} ${cond_src}\n${rs.text.repeat(" ", column)}"
-        let body_end = (match (match node.statements { .Some(s) => ({
-            let o13_: Option<prism.Node> = .None
-            for x12_ in s.body().iter() { o13_ = .Some(x12_) }
-            o13_
-        }), .None => Option<prism.Node>.None }) { .Some(b) => b.location().end(), .None => ne })
-        (match c.insert_before(nb, ne, next_code) { .Ok(t14_) => t14_, .Err(e_) => return .Err(Raise.from_(e_)) })
-        (match c.remove(body_end, ne) { .Ok(t15_) => t15_, .Err(e_) => return .Err(Raise.from_(e_)) })
-        return .Ok(move c)
+        corrector.insert_before(begin, end, "${next_code}\n${std.text.repeat(" ", rn.cops.util.column(source, begin))}")?
+        corrector.remove(condition.body_end(), end)?
+        return .Ok(move corrector)
     }
     // `autocorrect_block`
-    let next_code = "next ${node.inverse_keyword()} ${cond_src}"
-    (match c.insert_before(nb, ne, next_code) { .Ok(t16_) => t16_, .Err(e_) => return .Err(Raise.from_(e_)) })
-    if node.ternary { return .Err(Raise.TernaryBegin) }
-    (match c.remove(nb, self_.cond_range_end(self__cx, node)) { .Ok(t17_) => t17_, .Err(e_) => return .Err(Raise.from_(e_)) })
-    let end_loc = rs.opt.unwrap(node.end_loc)
-    let (eb, ee) = self_.end_range(self__cx, end_loc)
-    (match c.remove(eb, ee) { .Ok(t18_) => t18_, .Err(e_) => return .Err(Raise.from_(e_)) })
-    let lines = self_.reindentable_lines(self__cx, offending, node, end_loc)
-    if lines.is_empty() { return .Ok(move c) }
-    (match self_.reindent(self__cx, mut c, lines, cond.0) { .Ok(t19_) => t19_, .Err(e_) => return .Err(Raise.from_(e_)) })
-    .Ok(move c)
+    corrector.insert_before(begin, end, next_code)?
+    corrector.remove(begin, condition.head_end(source.raw))?
+    corrector.remove(start_of_end_line(source, end_keyword), end_keyword.end())?
+    reindent(source, condition.reindentable_lines(source, end_keyword), predicate.start(), mut reindented, mut corrector)?
+    .Ok(move corrector)
+}
+
+priv fn Condition.body_end(condition: Condition) -> u64 {
+    if condition.statements is .Some(statements) && statements.body().last() is .Some(last) { last.location().end() } else { condition.end }
 }
 
 /// `cond_range`'s end: after `loc.begin` (`then`, or the `;` of
 /// `if a; b`), else after the condition.
-pub fn Checker.cond_range_end(self_: Checker, self__cx: CheckerCx, node: IfLike) -> u64 {
-    if node.then_end is .Some(t) { return t }
-    let src = self_.src(self__cx)
-    let i = node.pred().1
-    while i < src.len() {
-        match src[i] {
-            ' ' | '\t' => { i += 1 }
-            '\\' if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-            '\\' if rs.bytes.slice(src, i + 1, i + 3) == Option.Some(b"\r\n") => { i += 3 }
-            ';' => return i + 1
-            _ => break
-        }
+priv fn Condition.head_end(condition: Condition, raw: [u8]) -> u64 {
+    if condition.then is .Some(then) { return then.end() }
+    let end = condition.predicate.location().end()
+    if rn.cops.util.conditional.semicolon_after(raw, end) is .Some(semicolon) { semicolon + 1 } else { end }
+}
+
+/// `end_range`'s start: that of `end`'s line, or the line break before it when
+/// only whitespace follows `end`.
+priv fn start_of_end_line(source: rn.source.SourceFile, end_keyword: prism.Location) -> u64 {
+    let raw = source.raw
+    let begin = rn.cops.util.line_start_of(source, end_keyword.start())
+    // `/\A\s*$/`
+    let at = end_keyword.end()
+    while at < raw.len() && raw[at] != '\n' && rn.cops.util.is_space(raw[at]) { at += 1 }
+    if begin == 0 || (at < raw.len() && raw[at] != '\n') { return begin }
+    // One character back: the `\n`, or a whole `\r\n`.
+    if raw[..begin].ends_with(b"\r\n") { begin - 2 } else { begin - 1 }
+}
+
+/// A line to move, and the width of its indentation.
+@derive(Copy)
+struct IndentedLine { number: u64, start: u64, indent: u64 }
+
+/// `reindentable_lines`: the lines between `if` and `end` that are not blank
+/// and do not start inside a string (`string_content_lines`).
+priv fn Condition.reindentable_lines(condition: Condition, source: rn.source.SourceFile, end_keyword: prism.Location) -> Vec<IndentedLine> {
+    let strings = rn.cops.util.string_literals.in_node(condition.predicate)
+    if condition.statements is .Some(statements) {
+        for literal in rn.cops.util.string_literals.in_node(statements.as_node()) { strings.push(literal) }
     }
-    node.pred().1
-}
-
-/// `end_range`: from the start of `end`'s line (or the line break
-/// before it, when only whitespace follows `end` on its line) to the
-/// end of `end`.
-pub fn Checker.end_range(self_: Checker, self__cx: CheckerCx, end_loc: (u64, u64)) -> (u64, u64) {
-    let src = self_.src(self__cx)
-    let end_pos = end_loc.1
-    let begin = self_.line_start(self__cx, self_.line_of(self__cx, end_loc.0))
-    // `/\A\s*$/`: whitespace up to a line break or the end.
-    let i = end_pos
-    while i < src.len() && match (src[i]) {
-        ' ' | '\t' | '\r' | 0x0b | 0x0c => true
-        _ => false
-    } { i += 1 }
-    if (i >= src.len() || src[i] == '\n') && begin > 0 {
-        // One character back: the `\n`, or a whole `\r\n`.
-        begin -= if begin >= 2 && src[begin - 2..begin] == b"\r\n" { 2 } else { 1 }
+    let index = source.line_index()
+    let lines: Vec<IndentedLine> = []
+    for number in index.line_of(condition.begin) + 1..index.line_of(end_keyword.start()) {
+        let start = index.line_start(number)
+        let .Some(indent) = indent_of(source.line_bytes(number)) else { continue }
+        if strings.any({ string => string.content_begin <= start && start < string.content_end }) { continue }
+        lines.push(IndentedLine { number, start, indent })
     }
-    (begin, end_pos)
+    move lines
 }
 
-/// `reindentable_lines`, 0-based.
-pub fn Checker.reindentable_lines(self_: Checker, self__cx: CheckerCx, offending: prism.Node, node: IfLike, end_loc: (u64, u64)) -> Vec<u64> {
-    let first = self_.line_of(self__cx, node.loc.0) + 1
-    let last = self_.line_of(self__cx, end_loc.0)
-    if first >= last { return [] }
-    let strings = self_.string_content_lines(self__cx, offending)
-    ({
-        let o21_: Vec<u64> = []
-        for q23_ in first..last {
-            let l = q23_
-            if !(!strings.contains(l)) { continue }
-            let q22_ = q23_
-            let l = q22_
-            if !(indent_of(self__cx.file.source.line_text(l)).is_some()) { continue }
-            let x20_ = q22_
-            o21_.push(x20_)
-        }
-        o21_
-    })
-}
+/// `source_line =~ /\S/`, or `None` for a blank line.
+priv fn indent_of(line: [u8]) -> Option<u64> { line.find_index({ byte => !rn.cops.util.is_space(byte) }) }
 
-/// `string_content_lines`: lines starting inside a string literal's
-/// content or a heredoc body.
-pub fn Checker.string_content_lines(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Set<u64> {
-    let v = StringRanges { ranges: [] }
-    v.visit(node)
-    let lines: Set<u64> = Set.new()
-    for (b, e) in v.ranges {
-        if b >= e { continue }
-        let (lb, le) = (self_.line_of(self__cx, b), self_.line_of(self__cx, e))
-        for l in lb..=le {
-            let s = self_.line_start(self__cx, l)
-            if b <= s && s < e { let _ = lines.insert(l) }
-        }
-    }
-    lines
-}
-
-/// `reindent`: `cond_at` is where the condition starts.
-pub fn Checker.reindent(mut self_: Checker, self__cx: CheckerCx, mut c: rn.corrector.Corrector, lines: [u64], cond_at: u64) -> Result<(), rn.corrector.CorrectorError> {
-    let source = self__cx.file.source
-    let target = (indent_of(source.line_text(self_.line_of(self__cx, cond_at))) ?? 0).to_i64()
-    let actual = (rs.seq.min(({
-        let o26_: Vec<u64> = []
-        for l in lines {
-            let .Some(x27_) = indent_of(source.line_text(l)) else { continue }
-            o26_.push(x27_)
-        }
-        o26_
-    })) ?? 0).to_i64()
-    let delta = actual - target
-    for l in lines {
-        let adjustment = delta + (self_.reindented.get_cloned(l) ?? 0)
-        let _ = self_.reindented.insert(l, adjustment)
-        if adjustment > 0 {
-            let start = self_.line_start(self__cx, l)
-            let stop = advance_chars(source.raw, start, adjustment.to_u64())
-            (match c.remove(start, stop) { .Ok(t28_) => t28_, .Err(e_) => return .Err(e_) })
-        }
+/// `reindent`: moves the lines out to the indentation of the condition's, on
+/// top of what earlier corrections moved them.
+priv fn reindent(source: rn.source.SourceFile, lines: [IndentedLine], condition_at: u64, mut reindented: Map<u64, i64>, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    if lines.is_empty() { return .Ok(()) }
+    let target = indent_of(source.line_bytes(rn.cops.util.line0(source, condition_at))) ?? 0
+    let actual = lines[0].indent
+    for line in lines { actual = std.num.min(actual, line.indent) }
+    for line in lines {
+        let adjustment = actual.to_i64() - target.to_i64() + (reindented.get_cloned(line.number) ?? 0)
+        let _ = reindented.insert(line.number, adjustment)
+        if adjustment > 0 { corrector.remove(line.start, advance(source.raw, line.start, adjustment.to_u64()))? }
     }
     .Ok(())
 }
 
-/// The byte offset `n` characters (as Parser's buffer counts them: UTF-8,
-/// CRLF as one) after `at`.
-pub fn advance_chars(src: [u8], at: u64, n: u64) -> u64 {
+/// The byte offset `count` characters (as Parser's buffer counts them: UTF-8,
+/// CRLF as one) after `at`; past the end when there are too few.
+priv fn advance(raw: [u8], at: u64, count: u64) -> u64 {
     let at = at
-    for _ in 0..n {
-        if at >= src.len() { return at + 1 }
-        at += if src[at] == '\r' && rs.seq.get(src, at + 1) == Option.Some('\n') { 2 } else if src[at] < 0x80 { 1 } else {
-            1 + ({
-                let o30_: u64 = 0
-                for q31_ in src[at + 1..] {
-                    let b = q31_
-                    if !((b & 0xC0) == 0x80) { break }
-                    o30_ += 1
-                }
-                o30_
-            })
+    for _ in 0..count {
+        if at >= raw.len() { return at + 1 }
+        if raw[at..].starts_with(b"\r\n") {
+            at += 2
+            continue
         }
+        let is_multibyte = raw[at] >= 0x80
+        at += 1
+        while is_multibyte && at < raw.len() && raw[at] & 0xc0 == 0x80 { at += 1 }
     }
     at
 }
-
-/// Collects the content ranges of Parser `str`/`dstr`/`xstr` nodes
-/// (`string_content_range`).
-pub struct StringRanges {
-    ranges: Vec<(u64, u64)>
-}
-
-pub fn is_heredoc(opening: prism.Location) -> bool { opening.as_slice().starts_with(b"<<") }
-
-/// Visits a node, with the enter and leave hooks.
-pub fn StringRanges.visit(mut self_: StringRanges, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn StringRanges.visit_direct(mut self_: StringRanges, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn StringRanges.visit_below(mut self_: StringRanges, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn StringRanges.visit_string_node(mut self_: StringRanges, node: prism.StringNode) {
-    if node.opening_loc() is .Some(o) && node.closing_loc() is .Some(c) {
-        if is_heredoc(o) { self_.ranges.push((node.content_loc().start(), c.start())) } else { self_.ranges.push((o.end(), c.start())) }
-    }
-    self_.visit_below(node.as_node())
-}
-
-pub fn StringRanges.visit_interpolated_string_node(mut self_: StringRanges, node: prism.InterpolatedStringNode) {
-    if node.opening_loc() is .Some(o) && node.closing_loc() is .Some(c) {
-        if is_heredoc(o) {
-            let b = (match node.parts().first() { .Some(p) => p.location().start(), .None => c.start() })
-            self_.ranges.push((b, c.start()))
-        } else { self_.ranges.push((o.end(), c.start())) }
-    }
-    self_.visit_below(node.as_node())
-}
-
-pub fn StringRanges.visit_x_string_node(mut self_: StringRanges, node: prism.XStringNode) {
-    let (o, c) = (node.opening_loc(), node.closing_loc())
-    if is_heredoc(o) { self_.ranges.push((node.content_loc().start(), c.start())) } else { self_.ranges.push((o.end(), c.start())) }
-    self_.visit_below(node.as_node())
-}
-
-pub fn StringRanges.visit_interpolated_x_string_node(mut self_: StringRanges, node: prism.InterpolatedXStringNode) {
-    let (o, c) = (node.opening_loc(), node.closing_loc())
-    if is_heredoc(o) {
-        let b = (match node.parts().first() { .Some(p) => p.location().start(), .None => c.start() })
-        self_.ranges.push((b, c.start()))
-    } else { self_.ranges.push((o.end(), c.start())) }
-    self_.visit_below(node.as_node())
-}
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rn.cops.Report } {
-    if (match (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(x32_) if (match x32_ { _ => enumerator_method(node.name().as_slice()) }) => Option.Some(x32_), _ => Option<prism.BlockNode>.None }) is .Some(block) {
-        let body = (match block.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None })
-        self_.check(self__cx, body, node.location().start())
-    }
-}
-
-pub fn Checker.visit_while_node(mut self_: Checker, self__cx: CheckerCx, node: prism.WhileNode) needs { rn.cops.Report } {
-    if !node.is_begin_modifier() {
-        self_.check(self__cx, node.statements(), node.location().start())
-    }
-}
-
-pub fn Checker.visit_until_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UntilNode) needs { rn.cops.Report } {
-    if !node.is_begin_modifier() {
-        self_.check(self__cx, node.statements(), node.location().start())
-    }
-}
-
-pub fn Checker.visit_for_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ForNode) needs { rn.cops.Report } {
-    self_.check(self__cx, node.statements(), node.location().start())
-}
-
-pub fn simple_if_without_break_has_else(n: prism.Node) -> bool { (match IfLike.of(n) { .Some(c) => c.has_else, .None => false }) }

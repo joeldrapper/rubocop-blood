@@ -4,159 +4,85 @@ pub const COP_NAME: str = "Style/ModuleMemberExistenceCheck"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleModuleMemberExistenceCheck), notes: "0 diffs: spec corpus, real repos (default and own config), edge cases (argument-send double offense, forwarded `*`/`...`, block-pass, kwargs, blocks, `&.`, CRLF, BOM, multibyte, heredoc); -a/-A autocorrect. No options." }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleModuleMemberExistenceCheck(Box.new(Configured {})))
+}
+
+/// The cop has no options.
 @derive(Copy)
-pub struct ModuleMemberExistenceCheck {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, test_call) in file.nodes().calls() {
+        let .Some((receiver, member)) = member_test(test_call) else { continue }
+        // `on_send` runs for every send, and asks only whether its parent is
+        // such a test: the argument can be one of the methods as well.
+        if offense_for(receiver, test_call, member, file.source) is .Some(offense) { offenses.push(move offense) }
+        if as_send(member) is .Some(argument) && offense_for(argument, test_call, member, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn ModuleMemberExistenceCheck.name(self_: ModuleMemberExistenceCheck) -> str from {} { COP_NAME }
-
-pub fn ModuleMemberExistenceCheck.configure(self_: ModuleMemberExistenceCheck, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleModuleMemberExistenceCheckCfg(Box.new(Cfg {})))
-}
-
-pub fn ModuleMemberExistenceCheck.native_autocorrect(self_: ModuleMemberExistenceCheck) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
-    for (_, node) in file.nodes().calls() { w.check_parent(w_cx, node) }
-    w.offenses
-}
-
-/// `METHOD_REPLACEMENTS` (the keys are `RESTRICT_ON_SEND`).
-pub fn replacement_method(name: [u8]) -> Option<view str> from {} {
-    .Some(match name {
-        k0_ if k0_ == b"class_variables" => "class_variable_defined?"
-        k1_ if k1_ == b"instance_methods" => "method_defined?"
-        k2_ if k2_ == b"private_instance_methods" => "private_method_defined?"
-        k3_ if k3_ == b"protected_instance_methods" => "protected_method_defined?"
-        k4_ if k4_ == b"public_instance_methods" => "public_method_defined?"
-        _ => return .None
-    })
-}
-
-/// `METHODS_WITHOUT_INHERIT_PARAM`.
-pub fn without_inherit_param(name: [u8]) -> bool { name == b"class_variables" }
-
-/// A Parser argument of a call: Prism's arguments, then a block-pass.
-pub enum Arg {
-    Node(prism.Node)
-    BlockPass
-}
-
-/// The call's Parser arguments (`node.arguments`).
-pub fn parser_args(call: prism.CallNode) -> Vec<Arg> {
-    let args: Vec<Arg> = ((match call.arguments() { .Some(a) => Option<Vec<Arg>>.Some(({
-        let o6_: Vec<Arg> = []
-        for x7_ in a.arguments().iter() {
-            let x5_ = Arg.Node(x7_)
-            o6_.push(x5_)
-        }
-        o6_
-    })), .None => Option<Vec<Arg>>.None }) ?? [])
-    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { args.push(Arg.BlockPass) }
-    args
+/// `module_member_inclusion?`: `Foo.instance_methods.include?(member)`, as the
+/// call listing the members and the one looked for.
+priv fn member_test(call: prism.CallNode) -> Option<(prism.CallNode, prism.Node)> {
+    let name = call.name().as_slice()
+    if name != b"include?" && name != b"member?" { return .None }
+    let receiver = as_send(call.receiver()?)?
+    let members = receiver.name().as_slice()
+    if replacement_method(members).is_none() || rn.cops.util.arguments.count(receiver) > most_arguments(members) { return .None }
+    if rn.cops.util.arguments.count(call) != 1 || !has_simple_arguments(call) { return .None }
+    .Some((receiver, call.arguments()?.arguments().at(0)))
 }
 
 /// A Parser `send`/`csend` (not wrapped in a `block`).
-pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
-    (match node.as_call_node() { .Some(x8_) if (match x8_ { c => rn.shapes.literal_block(c).is_none() }) => Option.Some(x8_), _ => Option<prism.CallNode>.None })
+priv fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_none() { .Some(call) } else { .None }
 }
 
-/// The receiver half of `module_member_inclusion?`:
-/// `{(call _ %METHODS_WITH_INHERIT_PARAM _?) (call _ %METHODS_WITHOUT_INHERIT_PARAM)}`.
-pub fn member_list_call(call: prism.CallNode) -> bool {
-    let name = call.name().as_slice()
-    if replacement_method(name).is_none() { return false }
-    let n = parser_args(call).len()
-    if without_inherit_param(name) { n == 0 } else { n <= 1 }
+/// `METHOD_REPLACEMENTS` (the keys are `RESTRICT_ON_SEND`).
+priv fn replacement_method(name: [u8]) -> Option<str> {
+    if name == b"class_variables" { return .Some("class_variable_defined?") }
+    if name == b"instance_methods" { return .Some("method_defined?") }
+    if name == b"private_instance_methods" { return .Some("private_method_defined?") }
+    if name == b"protected_instance_methods" { return .Some("protected_method_defined?") }
+    if name == b"public_instance_methods" { return .Some("public_method_defined?") }
+    .None
 }
 
-/// `simple_method_argument?`.
-pub fn simple_method_argument(call: prism.CallNode) -> bool {
-    let args = parser_args(call)
-    // `splat_argument?`: any `splat` (or `restarg`) argument.
-    if args.any({ a => ({
-        match a {
-            Arg.Node(n) if ((match n.as_splat_node() { .Some(s) => s.expression().is_some(), .None => false })) => true
-            _ => false
-        }
-    }) }) { return false }
-    // `block_argument?`: the last argument is a block-pass.
-    if match (rs.seq.last_view(args)) {
-        .Some(Arg.BlockPass) => true
-        _ => false
-    } { return false }
-    // `node.first_argument&.hash_type?`.
-    if match (rs.seq.first_view(args)) {
-        .Some(Arg.Node(n)) if (n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some()) => true
-        _ => false
-    } { return false }
-    true
+/// All but `METHODS_WITHOUT_INHERIT_PARAM` take `inherit`.
+priv fn most_arguments(name: [u8]) -> u64 { if name == b"class_variables" { 0 } else { 1 } }
+
+/// `simple_method_argument?`: no splat, no block-pass and no leading hash.
+priv fn has_simple_arguments(call: prism.CallNode) -> bool {
+    if rn.cops.util.arguments.block_pass(call).is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return true }
+    let list = arguments.arguments()
+    if list.first() is .Some(first) && first.kind() is .HashNode | .KeywordHashNode { return false }
+    !list.any({ node => node.as_splat_node() is .Some(splat) && splat.expression().is_some() })
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+/// `on_send` for `listing`, once its parent is known to be a `member_test`.
+priv fn offense_for(listing: prism.CallNode, test_call: prism.CallNode, member: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = replacement_method(listing.name().as_slice())?
+    if !has_simple_arguments(listing) { return .None }
+    let begin = listing.message_loc()?.start()
+    let (_, end) = rn.shapes.send_range(test_call)
+    let replacement = "${method}(${text_of(member, source)}${inherit_argument(listing, source)})"
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, "Use `${replacement}` instead.", begin, end).corrected_by([move edit]))
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
+/// The `inherit` argument to carry over: `true` is the default.
+priv fn inherit_argument(listing: prism.CallNode, source: rn.source.SourceFile) -> str {
+    if most_arguments(listing.name().as_slice()) == 0 { return "" }
+    let .Some(arguments) = listing.arguments() else { return "" }
+    let inherit = arguments.arguments().at(0)
+    if inherit.kind() == .TrueNode { "" } else { ", ${text_of(inherit, source)}" }
 }
 
-/// `module_member_inclusion?(parent)` for every `include?`/`member?`
-/// call, then `on_send` for each send whose Parser parent it is.
-pub fn Walker.check_parent(mut self_: Walker, self__cx: WalkerCx, parent: prism.CallNode) {
-    if !match (parent.name().as_slice()) {
-        k11_ if (k11_ == b"include?" || k11_ == b"member?") => true
-        _ => false
-    } { return }
-    let args = parser_args(parent)
-    // One argument exactly; a lone block-pass fails
-    // `simple_method_argument?(parent)` anyway.
-    if args.len() != 1 { return }
-    let .Node(arg) = args[0] else { return }
-    let .Some(receiver) = (match parent.receiver() { .Some(r) => as_send(r), .None => Option<prism.CallNode>.None }) else { return }
-    if !member_list_call(receiver) || !simple_method_argument(parent) { return }
-    // The sends whose parent is `parent`: its receiver and its argument.
-    self_.on_send(self__cx, receiver, parent, arg)
-    if as_send(arg) is .Some(arg_send) { self_.on_send(self__cx, arg_send, parent, arg) }
-}
-
-/// `on_send` for `node` once its parent is known to match.
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode, parent: prism.CallNode, parent_arg: prism.Node) {
-    let name = node.name().as_slice()
-    let .Some(method) = replacement_method(name) else { return }
-    if !simple_method_argument(node) { return }
-    let .Some(selector) = node.message_loc() else { return }
-    let begin = selector.start()
-    let (_, end) = rn.shapes.send_range(parent)
-    let replacement = self_.replacement_for(self__cx, node, method, parent_arg)
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `${replacement}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// `replacement_for`.
-pub fn Walker.replacement_for(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, method: str, parent_arg: prism.Node) -> str {
-    let member = replacement_for_src(self__cx, self_, parent_arg)
-    // `node.first_argument` (a block-pass was rejected by
-    // `simple_method_argument?`).
-    let first = (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None })
-    match first {
-        .Some(f) if !without_inherit_param(node.name().as_slice()) && f.as_true_node().is_none() => {
-            "${method}(${member}, ${replacement_for_src(self__cx, self_, f)})"
-        }
-        _ => "${method}(${member})"
-    }
-}
-
-pub fn replacement_for_src(self__cx: WalkerCx, self_: Walker, n: prism.Node) -> str {
-    let loc = n.location()
-    self__cx.file.source.text(loc.start(), loc.end()).clone()
-}
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()).clone() }
