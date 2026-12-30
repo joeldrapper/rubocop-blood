@@ -2,61 +2,58 @@ namespace rn.cops.security_yaml_load
 
 pub const COP_NAME: str = "Security/YAMLLoad"
 
-pub const MSG: str = "Prefer using `YAML.safe_load` over `YAML.load`."
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityYamlLoad), notes: "0 diffs: spec corpus, 10 corpus variants (difftest + copdiff), src corpus at TargetRubyVersion 2.7, -a/-A (corpus, spec mini corpus), fixtures at TargetRubyVersion 2.0/2.2/2.5/2.6/2.7/3.0/3.1/3.2/3.3/3.4 and from .ruby-version (2.7, 3.1) and gemspec required_ruby_version (2.5), each with -a/-A: cbase, Foo::YAML, csend, YAML::load, no-args/parens, blocks (_1/it/&blk), op-assigns, setters/masgn, (YAML), multiline receivers, heredoc/dstr/xstr interpolation, defined?, lambdas, disable/enable directives (an enable directive reports at 3.1+ like upstream), CRLF, ISO-8859-1" }
 
-@derive(Copy)
-pub struct YamlLoad {
+const MSG: str = "Prefer using `YAML.safe_load` over `YAML.load`."
 
+const KINDS: [prism.Kind; 4] = [.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityYamlLoad(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn YamlLoad.name(self_: YamlLoad) -> str from {} { COP_NAME }
-
-pub fn YamlLoad.configure(self_: YamlLoad, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.SecurityYamlLoadCfg(Box.new(Cfg {})))
-}
-
-pub fn YamlLoad.native_autocorrect(self_: YamlLoad) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) { w.on_node(nodes.node(id)) }
-    w.offenses
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Checks a Parser `send` with this receiver, name and selector.
-pub fn Walker.check(mut self_: Walker, safe_nav: bool, receiver: Option<prism.Node>, name: [u8], selector: Option<prism.Location>) {
-    if safe_nav || name != b"load" || !(match receiver { .Some(r) => rn.shapes.is_global_const(r, [b"YAML"]), .None => false }) { return }
-    let .Some(sel) = selector else { return }
-    let (begin, end) = (sel.start(), sel.end())
-    let edit = rn.offense.Edit { begin, end, replacement: b"safe_load".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
-}
-
-/// The old walk's `visit_*` overrides, before they recursed.
-pub fn Walker.on_node(mut self_: Walker, n: prism.Node) {
-    if n.as_call_node() is .Some(node) {
-        let node = node
-        self_.check(node.is_safe_navigation(), node.receiver(), node.name().as_slice(), node.message_loc())
-    } else if n.as_call_operator_write_node() is .Some(node) {
-        let node = node
-        self_.check(node.is_safe_navigation(), node.receiver(), node.read_name().as_slice(), node.message_loc())
-    } else if n.as_call_or_write_node() is .Some(node) {
-        let node = node
-        self_.check(node.is_safe_navigation(), node.receiver(), node.read_name().as_slice(), node.message_loc())
-    } else if n.as_call_and_write_node() is .Some(node) {
-        let node = node
-        self_.check(node.is_safe_navigation(), node.receiver(), node.read_name().as_slice(), node.message_loc())
+    let offenses: Vec<rn.offense.Offense> = []
+    for kind in KINDS {
+        for id in nodes.ids_of(kind) {
+            let .Some((begin, end)) = yaml_load(nodes.node(id)) else { continue }
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, MSG.clone(), begin, end, .Some([rn.offense.Edit.replace(begin, end, b"safe_load".to_vec())])))
+        }
     }
+    move offenses
+}
+
+/// The selector of `YAML.load`, called or read by `YAML.load += 1` and the like.
+priv fn yaml_load(node: prism.Node) -> Option<(u64, u64)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            load_selector(call.name(), call.is_safe_navigation(), call.receiver(), call.message_loc())
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            load_selector(write.read_name(), write.is_safe_navigation(), write.receiver(), write.message_loc())
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            load_selector(write.read_name(), write.is_safe_navigation(), write.receiver(), write.message_loc())
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            load_selector(write.read_name(), write.is_safe_navigation(), write.receiver(), write.message_loc())
+        }
+        _ => .None
+    }
+}
+
+priv fn load_selector(name: prism.ConstantId, safe_navigation: bool, receiver: Option<prism.Node>, selector: Option<prism.Location>) -> Option<(u64, u64)> {
+    if name.as_slice() != b"load" || safe_navigation || !rn.shapes.is_global_const(receiver?, [b"YAML"]) { return .None }
+    let selector = selector?
+    .Some((selector.start(), selector.end()))
 }
