@@ -374,8 +374,9 @@ priv struct Queue {
     plan_of: [u64]
     next: view std.sync.Atomic<u64>
     /// Files put back because they needed a Ruby worker while none was
-    /// free ([rn.runner.inspect.inspect_file]), inspected once every file has
-    /// had its first turn.
+    /// free ([rn.runner.inspect.inspect_file]), inspected once one is, or
+    /// every file has had its first turn. The reports of the files after them
+    /// are held until then.
     deferred: view Mutex<Vec<u64>>
     /// The run stops early.
     stopped: view std.sync.Atomic<bool>
@@ -428,16 +429,18 @@ priv fn work(context: rn.runner.inspect.RunContext, queue: Queue, messages: std.
     let count = queue.plan_of.len()
     provide { rn.cops.Report.Live(), std.sys.Env.Fixed(queue.env.clone()) } {
         while !is_set(queue.stopped) {
-            let at = take_next(queue.next)
-            let first_turn = at < count
-            if !first_turn {
-                let put_back: Option<u64> = queue.deferred.with { mut waiting => waiting.try_remove(0) }
-                let .Some(again) = put_back else { break }
-                context.pool.retry_deferred()
-                at = again
+            let put_back: Option<u64> = if context.pool.idle_now() { queue.take_deferred() } else { .None }
+            let at = put_back ?? take_next(queue.next)
+            // There may be another worker soon, unless this is all that is left.
+            let may_defer = at < count && count > 1
+            if !(at < count) {
+                put_back = queue.take_deferred()
+                let .Some(last) = put_back else { break }
+                at = last
             }
+            if put_back.is_some() { context.pool.retry_deferred() }
             let start = worker.profile.start()
-            let report = rn.runner.inspect.inspect_file(context, mut worker, queue.files[at], context.plans[queue.plan_of[at]], first_turn && count > 1)
+            let report = rn.runner.inspect.inspect_file(context, mut worker, queue.files[at], context.plans[queue.plan_of[at]], may_defer)
             worker.profile.charge(rn.runner.profile.FILE_TOTAL, start)
             if report.deferred {
                 queue.deferred.with { mut waiting => waiting.push(at) }
@@ -449,6 +452,8 @@ priv fn work(context: rn.runner.inspect.RunContext, queue: Queue, messages: std.
     let rn.runner.inspect.Worker { profile, .. } = move worker
     let _ = messages.send(.Done(move profile))
 }
+
+priv fn Queue.take_deferred(queue: Queue) -> Option<u64> { queue.deferred.with { mut waiting => waiting.try_remove(0) } }
 
 priv fn is_set(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Relaxed) }
 
