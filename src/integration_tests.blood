@@ -306,6 +306,90 @@ test "the bridge runs without a cache directory" {
     }
 }
 
+/// A cop can run on every file, even when none of its restricted sends
+/// occur. It can ask for tokens, comments, and corrections in that callback.
+@tag("integration")
+test "custom Ruby cops see the same source in forked and standalone workers" {
+    provide { std.sys.Host } {
+        let project = Project.configured("ruby-workers", "require: ./check.rb\nAllCops:\n  UseCache: false\n  TargetRubyVersion: 3.4\n  NewCops: enable\n")?
+        defer project.drop()
+        project.put("check.rb", r##"
+module RuboCop
+  module Cop
+    module Example
+      class Check < Base
+        extend AutoCorrector
+        RESTRICT_ON_SEND = [:puts].freeze
+
+        def on_new_investigation
+          return unless processed_source.comments.first&.text == '# check'
+
+          token = processed_source.tokens.find { |t| t.text == 'old' }
+          return unless token
+
+          add_offense(token.pos, message: 'Rename the identifier.') do |corrector|
+            corrector.replace(token.pos, 'fresh')
+          end
+        end
+
+        def on_send(node)
+          add_offense(node, message: 'Unexpected output.')
+        end
+      end
+    end
+  end
+end
+"##)?
+        project.put("a.rb", "# check\r\n'é'; old\r\n")?
+        project.put("b.rb", "puts 1\n")?
+        let args = "--only Example/Check --format json a.rb b.rb"
+        let run = project.run(args, ["RUBOCOP_BLOOD_WORKER", "RUBOCOP_BLOOD_RUBY_FLAGS"], [("RUBOCOP_BLOOD_WORKERS", "2"), ("RUBOCOP_BLOOD_STATS", "1")])?
+        std.test.assert_msg(run.status == 1 && run.err().contains("2 requests"), run.err())
+        std.test.assert_msg(run.out().contains("Rename the identifier.") && run.out().contains("Unexpected output."), run.out())
+        let standalone = project.run(args, [], [("RUBOCOP_BLOOD_FORK", "0"), ("RUBOCOP_BLOOD_STATS", "1")])?
+        std.test.assert_msg(standalone.status == 1, standalone.err())
+        std.test.assert_msg(standalone.err().contains("0 forked"), standalone.err())
+        same(run.stdout, standalone.stdout)
+        let fixed = project.run("-A --only Example/Check a.rb", [], [])?
+        std.test.assert_msg(fixed.status == 0, fixed.err())
+        same(std.sys.Fs.read_os(project.path("a.rb"))?, "# check\n'é'; fresh\n")
+    }
+}
+
+/// Workers forked from the config helper end as standalone ones do.
+@tag("integration")
+test "a forked worker runs at_exit blocks and says how it died" {
+    provide { std.sys.Host } {
+        let project = Project.configured("worker-exits", "require: ./check.rb\nAllCops:\n  DisabledByDefault: true\nExample/Check:\n  Enabled: true\n")?
+        defer project.drop()
+        project.put("check.rb", r##"
+at_exit { File.write('ended', 'yes') }
+module RuboCop
+  module Cop
+    module Example
+      class Check < Base
+        def on_send(node)
+          exit! 4 if node.method?(:leave)
+          Process.kill(:KILL, Process.pid) if node.method?(:die)
+        end
+      end
+    end
+  end
+end
+"##)?
+        project.put("a.rb", "stay\n")?
+        project.put("b.rb", "leave\n")?
+        project.put("c.rb", "die\n")?
+        let run = project.run("--cache false a.rb", ["RUBOCOP_BLOOD_WORKER", "RUBOCOP_BLOOD_RUBY_FLAGS"], [("RUBOCOP_BLOOD_STATS", "1")])?
+        std.test.assert_msg(run.status == 0 && run.err().contains("1 forked"), run.err())
+        same(std.sys.Fs.read_os(project.path("ended"))?, "yes")
+        for (name, reason) in [("b.rb", "(exit status: 4)"), ("c.rb", "(signal: 9 (SIGKILL))")] {
+            let run = project.run("--cache false ${name}", ["RUBOCOP_BLOOD_WORKER", "RUBOCOP_BLOOD_RUBY_FLAGS"], [("RUBOCOP_BLOOD_STATS", "1")])?
+            std.test.assert_msg(run.err().contains("1 forked") && run.err().contains("worker exited ${reason}"), run.err())
+        }
+    }
+}
+
 /// Files without permissions, which root reads and writes all the same.
 @tag("integration")
 test "denied files read as upstream's" {
@@ -727,5 +811,46 @@ test "a file nested too deeply" {
         assert run.status == 1
         assert run.out() == ""
         assert run.err().contains("stack level too deep (SystemStackError)")
+    }
+}
+
+@tag("integration")
+test "native only skips Ruby inspections and preserves their disable comments" {
+    provide { std.sys.Host } {
+        let project = Project.configured("native-only", "require: ./check.rb\nAllCops:\n  UseCache: false\n  TargetRubyVersion: 3.4\n  NewCops: enable\n  DisabledByDefault: true\nExample/Check:\n  Enabled: true\nStyle/StringLiterals:\n  Enabled: true\nLint/RedundantCopDisableDirective:\n  Enabled: true\n")?
+        defer project.drop()
+        project.put("check.rb", r##"
+module RuboCop
+  module Cop
+    module Example
+      class Check < Base
+        def on_send(node)
+          add_offense(node, message: 'Custom offense.')
+        end
+      end
+    end
+  end
+end
+"##)?
+        project.put("a.rb", "puts \"hello\" # rubocop:disable Example/Check\nputs 1\n")?
+        let quick = project.run("--native-only -f json a.rb", [], [NO_WORKER, ("RUBOCOP_BLOOD_STATS", "1")])?
+        std.test.assert_msg(quick.status == 1 && quick.err().contains("0 workers started") && quick.err().contains("partial check"), quick.err())
+        std.test.assert_msg(quick.out().contains("Style/StringLiterals") && !quick.out().contains("Custom offense.") && !quick.out().contains("Lint/RedundantCopDisableDirective"), quick.out())
+        let corrected = project.run("--native -a a.rb", [], [NO_WORKER])?
+        std.test.assert_msg(corrected.status == 0, corrected.err())
+        same(std.sys.Fs.read_os(project.path("a.rb"))?, "puts 'hello' # rubocop:disable Example/Check\nputs 1\n")
+        let full = project.run("-f json a.rb", ["RUBOCOP_BLOOD_WORKER"], [])?
+        std.test.assert_msg(full.status == 1 && full.out().contains("Custom offense."), full.out())
+        project.put("invalid.rb", "def broken(\n")?
+        let invalid = project.run("--native-only --only Style/StringLiterals -f json invalid.rb", [], [NO_WORKER])?
+        std.test.assert_msg(invalid.status == 1 && invalid.out().contains("Lint/Syntax"), invalid.out())
+        // Prism can parse this file. Only the regexp syntax check needs Ruby.
+        let uncertain = "puts \"hello\", /abc/n\n"
+        project.put("regexp.rb", uncertain)?
+        let partial = project.run("--native-only -f json regexp.rb", [], [NO_WORKER])?
+        std.test.assert_msg(partial.err().contains("skipped Lint/Syntax") && partial.out().contains("Style/StringLiterals"), partial.err())
+        let skipped = project.run("--native-only -a regexp.rb", [], [NO_WORKER])?
+        std.test.assert_msg(skipped.err().contains("skipped file"), skipped.err())
+        same(std.sys.Fs.read_os(project.path("regexp.rb"))?, uncertain)
     }
 }

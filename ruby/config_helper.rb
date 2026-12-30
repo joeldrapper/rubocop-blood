@@ -106,8 +106,96 @@ module RuboCopBloodConfigHelper
   # What `Plugin.integrate_plugins` reads from the configuration it is given.
   TargetRubyOnly = Struct.new(:target_ruby_version)
 
+  def prepare_workers
+    return {} unless RUBY_ENGINE == 'ruby' && Process.respond_to?(:fork) && Thread.list.one?
+    return {} unless RuboCop::Version::STRING == ENV.fetch('RUBOCOP_BLOOD_RUBOCOP_VERSION', '1.92.3')
+    return {} unless File.file?(File.join(__dir__, 'worker.rb'))
+
+    require_relative 'worker'
+    require 'socket'
+    require 'tmpdir'
+    @worker_dir = Dir.mktmpdir('rb-')
+    path = File.join(@worker_dir, 'w')
+    @listener = UNIXServer.new(path)
+    { 'socket' => path }
+  rescue SystemCallError, ArgumentError
+    close_listener
+    {}
+  end
+
+  def close_listener
+    return unless @worker_dir
+
+    @listener&.close
+    FileUtils.remove_entry(@worker_dir)
+    @worker_dir = @listener = nil
+  end
+
+  # The runner connects all its sockets before asking us to fork. Never
+  # block on accept, even if it couldn't open all the connections.
+  def accept
+    socket = @listener.accept_nonblock(exception: false)
+    socket unless socket == :wait_readable
+  end
+
+  # Each worker has two sockets: its own, and one on which we report how it
+  # ended.
+  def fork_workers(count)
+    children = {}
+    count.times do
+      socket = accept
+      status = accept
+      break unless socket && status
+
+      pid = fork do
+        [@listener, status, *children.values].each(&:close)
+        PROTO_IN.close
+        PROTO_OUT.close
+        STDOUT.reopen(STDERR)
+        $stdout = STDOUT
+        $stderr = STDERR
+        RuboCopBloodWorker.run(socket.binmode, socket)
+      end
+      children[pid] = status
+    rescue SystemCallError
+      break # The runner can start the remaining workers itself.
+    ensure
+      socket&.close
+      status&.close unless children.value?(status)
+    end
+    # Only now: a process with threads can't fork safely.
+    @waiters = children.map { |pid, status| Thread.new { report_exit(pid, status) } }
+    { 'pids' => children.keys }
+  ensure
+    close_listener
+  end
+
+  # Only a worker's parent can learn how it ended.
+  def report_exit(pid, socket)
+    status = Process.wait2(pid).last
+    socket.write(if status.signaled?
+                   "signal: #{status.termsig} (SIG#{Signal.signame(status.termsig)})\n"
+                 else
+                   "exit status: #{status.exitstatus}\n"
+                 end)
+  rescue SystemCallError
+    nil # The runner is done with the worker and has closed its end.
+  ensure
+    socket.close
+  end
+
+  # Waits for the workers, whose `at_exit` blocks may still be running.
+  def reap_workers
+    @waiters&.each(&:join)
+    @waiters = nil
+    {}
+  end
+
   def handle(req)
     case req['op']
+    when 'prepare_workers' then prepare_workers
+    when 'fork_workers' then fork_workers(req.fetch('count'))
+    when 'reap_workers' then reap_workers
     when 'init'
       loader = RuboCop::ConfigLoader
       loader.debug = req['debug']
@@ -268,6 +356,8 @@ module RuboCopBloodConfigHelper
       PROTO_OUT.write(JSON.generate(resp))
       PROTO_OUT.write("\n")
     end
+  ensure
+    close_listener
   end
 end
 

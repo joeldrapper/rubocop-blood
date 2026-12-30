@@ -17,7 +17,7 @@ Gem::Specification.new do |spec|
   spec.required_ruby_version = '>= 4.0'
   spec.files = %w[
     LICENSE README.md THIRD-PARTY-NOTICES.md exe/rubocop-blood lib/rubocop-blood.rb
-    lib/rubocop/blood/version.rb libexec/rubocop-blood ruby/config_helper.rb
+    lib/rubocop/blood/version.rb libexec/rubocop-blood ruby/config_helper.rb ruby/worker.rb
   ]
   spec.bindir = 'exe'
   spec.executables = ['rubocop-blood']

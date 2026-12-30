@@ -47,15 +47,41 @@ Mastodon, Discourse, rubocop-rspec and Sinatra gives the same offenses as RuboCo
 more than 700,000 of them, and `-a` and `-A` leave the same files. The few
 known differences are listed in [DIVERGENCES.md](DIVERGENCES.md).
 
-The first three parts of the version are RuboCop's: rubocop-blood 1.92.3.0 does
-what RuboCop 1.92.3 does.
+The first three parts of the version identify the matching RuboCop release.
+The fourth counts rubocop-blood revisions, so rubocop-blood 1.92.3.1 still
+targets RuboCop 1.92.3.
 
 ## Plugins and your own cops
 
-They work, configured as they are now. Extensions such as rubocop-rails and
-rubocop-rspec, and cops you wrote yourself, run in Ruby on the real RuboCop, next to
-the compiled ones. They take the time they always took, so a project with many of
-them gains less: with its own configuration, Discourse takes 8.1 s instead of 13.7 s.
+Keep your existing `.rubocop.yml`. RuboCop runs your custom cops and plugins
+such as rubocop-rails and rubocop-rspec in Ruby alongside the compiled cops.
+When possible, workers fork from the process that loaded your plugins. With
+the pinned Prism parser, workers also wait until a cop asks for tokens before
+building the token list. Each run checks the files again, so a custom cop can
+use information from outside the file.
+
+On Rails (about 3,600 files), a full check took 1.6 s with one custom cop and
+2.3 s with rubocop-rails, rubocop-performance and rubocop-rspec together. Both
+figures are medians of seven runs of the compiled CLI on a 16-core Mac,
+including startup. Set `RUBOCOP_BLOOD_STATS=1` to see how much time your
+project spends in Ruby.
+
+### A quick local check
+
+Use `--native-only` (or `--native`) to skip checks that need a Ruby worker.
+Keep the full command in CI.
+
+```sh
+rubocop-blood --native-only    # local, partial check
+rubocop-blood                  # full check, including Ruby cops
+```
+
+This option is specific to rubocop-blood. It still loads your configuration
+and plugins, which can run Ruby code.
+If it cannot verify syntax, it warns on stderr and runs other native checks
+where possible. Autocorrect leaves those files untouched. As with `--only`,
+it leaves disable comments alone because a skipped cop may need them.
+The exit status only covers the checks that ran.
 
 ## Not supported yet
 

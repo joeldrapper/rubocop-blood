@@ -11,6 +11,7 @@ pub fn execute(options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given
     let run = Run { options, pwd_path: env.cwd, pwd, cache, color, limit, pool }
     let ended = run.inspect(mut store, move stdin)
     let bridge = rn.bridge.pool.Pool.shutdown(move pool)
+    if bridge.forked > 0 { rn.runner.workers.reap(store) }
     let inspected = match move ended {
         .Ok(inspected) => move inspected
         .Err(status) => return status
@@ -127,9 +128,9 @@ priv fn Run.inspect(run: Run, mut store: rn.config.loader.ConfigStore, move stdi
     // working directory's config has loaded its plugins), report later.
     let qualified = rn.runner.qualify.qualify(options, config.registry())
     let selection = run.selection(qualified)
-    // Pre-warm one worker as soon as we know the bridge will be needed, so
-    // its boot overlaps discovery.
-    if !options.list_target_files && qualified.error.is_none() && rn.runner.selection.needs_bridge(config, selection) { run.pool.prewarm(1) }
+    // Standalone Ruby can boot during discovery. Forking waits for discovery
+    // so the workers also inherit extensions from nested configurations.
+    if !options.list_target_files && qualified.error.is_none() && !options.native_only && !rn.runner.workers.can_fork(store) && rn.runner.selection.needs_bridge(config, selection) { run.pool.prewarm(1) }
 
     // `Runner#find_target_files`.
     let search_start = std.sys.Clock.now()
@@ -235,6 +236,7 @@ priv fn Run.selection(run: Run, qualified: rn.runner.qualify.Qualified) -> rn.ru
             preview: options.preview,
         },
         except: qualified.except.clone(),
+        native_only: options.native_only,
         only_guide_cops: options.only_guide_cops,
         bridge_only: std.sys.Env.var("RUBOCOP_BLOOD_BRIDGE_ONLY") == .Some("1"),
         autocorrect: if options.autocorrect { .Some(rn.runner.selection.AutocorrectMode { safe: options.safe_autocorrect, disable_uncorrectable: options.disable_uncorrectable }) } else { .None },
@@ -320,7 +322,9 @@ priv fn Run.inspect_planned(run: Run, store: view rn.config.loader.ConfigStore, 
     let core = rn.directives.registry.CopIndex.rubocop_1_92_3()
     let plans: Vec<rn.runner.selection.ConfigPlan> = []
     for i in 0..configs.len() { plans.push(rn.runner.selection.ConfigPlan.new(i, configs[i], selection, index, core)) }
-    if plans.any({ plan => plan.needs_bridge() }) { run.pool.prewarm(std.num.min(job.plan_of.len(), run.limit)) }
+    if selection.native_only {
+        std.sys.Stdio.eprintln("rubocop-blood: --native-only is a partial check. Run without it for full coverage.")
+    } else if plans.any({ plan => plan.needs_bridge() }) { rn.runner.workers.prewarm(run.pool, store, std.num.min(job.plan_of.len(), run.limit)) }
     inspected.threads = std.num.min(std.num.max(run.limit, 1), job.plan_of.len())
     let set_ids: Mutex<Map<str, ()>> = Mutex.new(Map.new())
     let context = rn.runner.inspect.RunContext {
@@ -464,7 +468,7 @@ priv fn print_stats(bridge: rn.bridge.pool.Stats, inspected: Inspected, start: u
     let threads = inspected.threads
     let wall = (end - start).to_f64() / 1e9
     let share = if wall > 0.0 { bridge.busy_us.to_f64() / 1e6 / (wall * std.num.max(threads, 1).to_f64()) * 100.0 } else { 0.0 }
-    std.sys.Stdio.eprintln("rubocop-blood stats: ${inspected.files} files, wall ${rn.runner.profile.fixed(wall, 3)}s; bridge: ${bridge.workers_started} workers started, first worker ready after ${seconds(bridge.first_boot_us)}s, ${bridge.requests} requests, ${seconds(bridge.busy_us)}s in bridge calls (${rn.runner.profile.fixed(share, 1)}% of ${threads} threads' wall time, ${seconds(inspected.summary.bridge_us)}s attributed to files)")
+    std.sys.Stdio.eprintln("rubocop-blood stats: ${inspected.files} files, wall ${rn.runner.profile.fixed(wall, 3)}s; bridge: ${bridge.workers_started} workers started, ${bridge.forked} forked, first worker ready after ${seconds(bridge.first_boot_us)}s, ${bridge.requests} requests, ${seconds(bridge.busy_us)}s in bridge calls (${rn.runner.profile.fixed(share, 1)}% of ${threads} threads' wall time, ${seconds(inspected.summary.bridge_us)}s attributed to files)")
     let startup = seconds((inspected.search_end - start) / 1000)
     let search = seconds((inspected.search_end - inspected.search_start) / 1000)
     std.sys.Stdio.eprintln("rubocop-blood stats: start-up ${startup}s before the first file (file discovery ${search}s); ${threads} threads, ${std.tasks.Tasks.width()} cores")
