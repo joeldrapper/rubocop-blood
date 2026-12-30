@@ -147,8 +147,9 @@ pub enum SyntaxVerdict {
 /// Parses the file as upstream's parser does when that is Prism. Only for
 /// a plain Ruby file: with a plugin or required feature loaded, only `.rb`
 /// files count (`core_ruby`), since a plugin may turn other files into Ruby
-/// first (rubocop-md does).
-pub fn prism_syntax(plan: rn.runner.selection.ConfigPlan, core_ruby: bool, src: rn.source.SourceFile, mut profile: rn.runner.profile.Profile) -> SyntaxVerdict needs { prism.C, rx.Cache, std.sys.Clock, std.sys.Env } {
+/// first (rubocop-md does). `tree` is the file's parse for the newest Ruby,
+/// which serves when an older one cannot differ.
+pub fn prism_syntax(plan: rn.runner.selection.ConfigPlan, core_ruby: bool, src: rn.source.SourceFile, tree: prism.Tree, mut profile: rn.runner.profile.Profile) -> SyntaxVerdict needs { prism.C, rx.Cache, std.sys.Clock, std.sys.Env } {
     let old_target: Option<u32> = .None
     if plan.prism_version.is_none() {
         match old_syntax_target(plan) {
@@ -176,20 +177,15 @@ pub fn prism_syntax(plan: rn.runner.selection.ConfigPlan, core_ruby: bool, src: 
     if src.encoding() != rn.source.encodings.Encoding.UTF_8 { return .Unknown("its source isn't UTF-8") }
     // Prism parses Parser's `Buffer#source`, with CRLF turned into LF.
     let normalized = src.buffer_source()
+    if normalized.is_none() && parses_alike(tree, src.raw) { return clean_verdict(tree, src.raw, old_target) }
     let buffer: [u8] = match normalized { .Some(n) => n.0, .None => src.raw }
     // `Prism::Translation::Parser#prism_options` (and rubocop-ast's
     // `PrismParser`): UTF-8 source, `partial_script: true`.
     let t0 = profile.start()
     let result = prism.parse_with_options(buffer, prism.Options.default().version(version).encoding("UTF-8").encoding_locked(true).partial_script(true).build())
     profile.charge(PARSE, t0)
-    if old_target is .Some(target) {
-        if !result.error_list.is_empty() { return .Unknown("Prism rejects it at Ruby 3.3") }
-        return match rn.runner.old_syntax.required(result.node(), buffer) {
-            .Ok(v) => if v <= target { regexp_verdict(result, false) } else { .Unknown("it has syntax newer than the target Ruby") }
-            .Err(why) => .Unknown(why.clone())
-        }
-    }
     if !result.error_list.is_empty() {
+        if old_target.is_some() { return .Unknown("Prism rejects it at Ruby 3.3") }
         if rn.cops.lint_syntax.prism_offenses(buffer, version, plan.target_ruby) is .Some(offenses) {
             if !offenses.is_empty() {
                 if normalized is .Some(n) {
@@ -200,8 +196,61 @@ pub fn prism_syntax(plan: rn.runner.selection.ConfigPlan, core_ruby: bool, src: 
         }
         return .Unknown("Prism reports a syntax error the runner can't word natively")
     }
-    regexp_verdict(result, false)
+    clean_verdict(result, buffer, old_target)
 }
+
+/// The verdict on a file Prism accepts, at `old_target` when the Parser gem
+/// reads it.
+priv fn clean_verdict(tree: prism.Tree, raw: [u8], old_target: Option<u32>) -> SyntaxVerdict needs { rx.Cache } {
+    if old_target is .Some(target) {
+        match rn.runner.old_syntax.required(tree.node(), raw) {
+            .Ok(version) => if version > target { return .Unknown("it has syntax newer than the target Ruby") }
+            .Err(why) => return .Unknown(why.clone())
+        }
+    }
+    regexp_verdict(tree, false)
+}
+
+/// Whether Prism, having made `tree` of `raw` as the newest Ruby without an
+/// error, makes the same of it as Ruby 3.3 and up. Newer Rubies mostly reject
+/// more; here is all that they accept or read otherwise, with some of what
+/// looks like it:
+///
+/// - `it` (3.4) and circular default arguments, `def f(a = a)` (3.4);
+/// - a line starting with `&&`, `||`, `and` or `or` (4.0);
+/// - an endless method whose body is a command, as an argument (4.0);
+/// - a trailing comma in a method's parameters, and `&nil` (4.1);
+/// - a `begin` with `rescue` and `else` as a value (4.1).
+pub fn parses_alike(tree: prism.Tree, raw: [u8]) -> bool {
+    if !tree.utf8 || !tree.error_list.is_empty() { return false }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for kind in ONLY_NEWER { if !nodes.ids_of(kind).is_empty() { return false } }
+    !std.slice.any(nodes.ids_of(.AndNode), { id => nodes.node(id).as_and_node() is .Some(node) && starts_line(raw, node.operator_loc().start()) })
+        && !std.slice.any(nodes.ids_of(.OrNode), { id => nodes.node(id).as_or_node() is .Some(node) && starts_line(raw, node.operator_loc().start()) })
+        && !std.slice.any(nodes.ids_of(.DefNode), { id => nodes.node(id).as_def_node() is .Some(node) && (node.equal_loc().is_some() || ends_in_comma(raw, node)) })
+        && !std.slice.any(nodes.ids_of(.BeginNode), { id => nodes.node(id).as_begin_node() is .Some(node) && node.rescue_clause().is_some() && node.else_clause().is_some() })
+        && !std.slice.any(nodes.ids_of(.OptionalParameterNode), { id => nodes.node(id).as_optional_parameter_node() is .Some(node) && mentions(node.value(), node.name()) })
+        && !std.slice.any(nodes.ids_of(.OptionalKeywordParameterNode), { id => nodes.node(id).as_optional_keyword_parameter_node() is .Some(node) && mentions(node.value(), node.name()) })
+}
+
+const ONLY_NEWER: [prism.Kind; 3] = [prism.Kind.ItLocalVariableReadNode, prism.Kind.ItParametersNode, prism.Kind.NoBlockParameterNode]
+
+priv fn starts_line(raw: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && raw[i - 1] != '\n' && rn.cops.util.is_space(raw[i - 1]) { i -= 1 }
+    i == 0 || raw[i - 1] == '\n'
+}
+
+/// Whether a comma follows the last of a method's parameters. A comment after
+/// them may hold one too, which only costs a parse.
+priv fn ends_in_comma(raw: [u8], def: prism.DefNode) -> bool {
+    if def.parameters() is .Some(parameters) && def.rparen_loc() is .Some(closing) {
+        return std.bytes.find_byte_opt(raw[parameters.location().end()..closing.start()], ',').is_some()
+    }
+    false
+}
+
+priv fn mentions(value: prism.Node, name: prism.ConstantId) -> bool { find(value.location().as_slice(), 0, name.as_slice()).is_some() }
 
 const PARSE: str = "(Prism parse for Lint/Syntax)"
 
