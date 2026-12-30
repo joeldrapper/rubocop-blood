@@ -2,586 +2,234 @@ namespace rn.cops.style_super_arguments
 
 pub const COP_NAME: str = "Style/SuperArguments"
 
-pub const MSG: str = "Call `super` without arguments and parentheses when the signature is identical."
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.StyleSuperArguments), notes: "0 diffs incl. -a/-A corrections (pending cop, run with --only; no options): spec corpus (g01-g03), 5 repos src/default, rubocop spec suite, edge cases at TargetRubyVersion 2.7 and 3.4 (anonymous `*`/`**`/`&`/`...` and leading-arg `...`, shorthand hashes, literal/numblock/itblock blocks on super, super in blocks/lambdas/define_method/instance_exec, nested super blocks, block-arg reassignment via ||=/+=/for/rescue/patterns, mlhs params, endless defs, heredoc args, CRLF, Latin-1, Shift_JIS, binary)" }
 
-pub const MSG_INLINE_BLOCK: str = "Call `super` without arguments and parentheses when all positional and keyword arguments are forwarded."
+const MSG: str = "Call `super` without arguments and parentheses when the signature is identical."
+const MSG_INLINE_BLOCK: str = "Call `super` without arguments and parentheses when all positional and keyword arguments are forwarded."
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSuperArguments), notes: "0 diffs incl. -a/-A corrections (pending cop, run with --only; no options): spec corpus (g01-g03), 5 repos src/default, rubocop spec suite, edge cases at TargetRubyVersion 2.7 and 3.4 (anonymous `*`/`**`/`&`/`...` and leading-arg `...`, shorthand hashes, literal/numblock/itblock blocks on super, super in blocks/lambdas/define_method/instance_exec, nested super blocks, block-arg reassignment via ||=/+=/for/rescue/patterns, mlhs params, endless defs, heredoc args, CRLF, Latin-1, Shift_JIS, binary)" }
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct SuperArguments {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSuperArguments(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } { check(file.source.raw, file.nodes()) }
 
-pub fn SuperArguments.name(self_: SuperArguments) -> str from {} { COP_NAME }
-
-pub fn SuperArguments.configure(self_: SuperArguments, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleSuperArguments(Box.new(Configured {})))
-}
-
-pub fn SuperArguments.native_autocorrect(self_: SuperArguments) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } { check_nodes(file.source.raw, file.nodes()) }
-
-pub fn check_nodes(src: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let (v, v_cx) = (Checker { frames: [], offenses: [] }, CheckerCx { src })
-    for (id, node) in nodes.of(prism.Kind.SuperNode) {
-        // The old walk's frames: the `def`, lambda and literal-block
-        // ancestors (a block of a call, `super` or zsuper), outermost first.
-        v.frames.clear()
-        for a in nodes.ancestors(id) {
-            match nodes.kind(a) {
-                prism.Kind.DefNode => v.frames.push(Frame.Def(rs.opt.unwrap(nodes.node(a).as_def_node()).as_node()))
-                prism.Kind.LambdaNode => v.frames.push(Frame.Lambda)
-                prism.Kind.BlockNode => {
-                    let p = rs.opt.unwrap(nodes.parent(a))
-                    if match (nodes.kind(p)) {
-                        prism.Kind.CallNode | prism.Kind.SuperNode | prism.Kind.ForwardingSuperNode => true
-                        _ => false
-                    } {
-                        v.frames.push(Frame.Block { call: owned(nodes.node(p)), sole: sole_statement(nodes.node(a)) })
-                    }
-                }
-                _ => {}
-            }
-        }
-        v.frames.reverse()
-        v.on_super(v_cx, rs.opt.unwrap(node.as_super_node()))
+priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.SuperNode) {
+        let .Some(call) = nodes.node(id).as_super_node() else { continue }
+        if enclosing_def(source, nodes, call) is .Some(method) && check_super(nodes, call, method) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// An owned copy of a call, `super` or zsuper node.
-pub fn owned(n: prism.Node) -> prism.Node {
-    if n.as_call_node() is .Some(c) { c.as_node() } else if n.as_super_node() is .Some(s) { s.as_node() } else { rs.opt.unwrap(n.as_forwarding_super_node()).as_node() }
-}
-
-/// A Parser `def`/`block` ancestor that `find_def_node` stops at.
-pub enum Frame {
-    Def(prism.Node)
-    /// A literal block: the call it belongs to (`CallNode`, `SuperNode` or
-    /// `ForwardingSuperNode`), and the range of its body when the body is a
-    /// single statement (that statement's Parser parent is the block).
-    Block { call: prism.Node, sole: Option<(u64, u64)> }
-    /// A lambda: its send node (`(lambda)`) never holds a `super`.
-    Lambda
-}
-
-/// An element of Parser's `argument_list`.
-@derive(Eq)
-pub enum DefArg {
-    /// `arg`, `optarg`.
-    Arg([u8])
-    Rest(Option<[u8]>)
-    /// `kwarg`, `kwoptarg`.
-    Kw([u8])
-    KwRest(Option<[u8]>)
-    Block(Option<[u8]>)
-    Forward
-    Shadow
-}
-
-/// What `block_pass.children.first.children.first` is.
-@derive(Eq)
-pub enum BlockPassName {
-    /// `&` (the block pass has no child).
-    Anonymous
-    Name(Vec<u8>)
-    /// A child without children, or whose first child is `nil`.
-    Nil
-    Other
-}
-
-/// A `super` argument after `preprocess_super_args`.
-@derive(Eq)
-pub enum SuperArg {
-    Lvar([u8])
-    /// `*lvar` (`Some`), `*expr` (`None`).
-    Splat(Option<[u8]>)
-    ForwardedRest
-    /// A pair `name: name` whose value is that local variable (`Some`).
-    Pair(Option<[u8]>)
-    KwSplat(Option<[u8]>)
-    ForwardedKwRest
-    BlockPass(BlockPassName)
-    ForwardedArgs
-    Other
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
-    frames: Vec<Frame>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The Parser children of a `super` node (its literal block excluded),
-/// serialized for `AST::Node#==`.
-pub fn signature(src: [u8], node: prism.SuperNode) -> Vec<Vec<u8>> needs { std.sys.Env } {
-    ({
-        let o1_: Vec<Vec<u8>> = []
-        for n in rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()) {
-            let x0_ = rn.cops.util.parser_eq.parser_sexp(src, n)
-            o1_.push(x0_)
-        }
-        o1_
-    })
-}
-
-/// What [SuperFinder] reads but never changes.
-@derive(Copy)
-pub struct SuperFinderCx {
-    src: [u8]
-}
-
-/// Collects the signatures of the `super` nodes below a node.
-pub struct SuperFinder {
-    sigs: Vec<Vec<Vec<u8>>>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn SuperFinder.visit(mut self_: SuperFinder, self__cx: SuperFinderCx, node: prism.Node) needs { std.sys.Env } {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn SuperFinder.visit_direct(mut self_: SuperFinder, self__cx: SuperFinderCx, node: prism.Node) needs { std.sys.Env } {
-    match node.kind() {
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn SuperFinder.visit_below(mut self_: SuperFinder, self__cx: SuperFinderCx, node: prism.Node) needs { std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn SuperFinder.visit_super_node(mut self_: SuperFinder, self__cx: SuperFinderCx, node: prism.SuperNode) needs { std.sys.Env } {
-    self_.sigs.push(signature(self__cx.src, node))
-    self_.visit_below(self__cx, node.as_node())
-}
-
-/// Whether the send node of the block of `call` holds a `super` equal
-/// to `sig` (`block_sends_to_super?`).
-pub fn Checker.send_node_has_super(self_: Checker, self__cx: CheckerCx, call: prism.Node, sig: [Vec<u8>]) -> bool needs { std.sys.Env } {
-    let (finder, finder_cx) = (SuperFinder { sigs: [] }, SuperFinderCx { src: self__cx.src })
-    if call.as_call_node() is .Some(c) {
-        if c.receiver() is .Some(r) { finder.visit(finder_cx, r) }
-        if c.arguments() is .Some(a) { finder.visit_direct(finder_cx, a.as_node()) }
-    } else if call.as_super_node() is .Some(s) {
-        finder.sigs.push(signature(self__cx.src, s))
-        if s.arguments() is .Some(a) { finder.visit_direct(finder_cx, a.as_node()) }
-    }
-    finder.sigs.any({ s => s == sig })
-}
-
-/// `find_def_node`.
-pub fn Checker.find_def(self_: Checker, self__cx: CheckerCx, sig: [Vec<u8>]) -> Option<prism.DefNode> needs { std.sys.Env } {
-    let v5_ = self_.frames
-    for i4_ in 0..v5_.len() {
-        let frame = v5_[v5_.len() - 1 - i4_]
-        match frame {
-            Frame.Def(def) => return def.as_def_node()
-            Frame.Lambda => return .None
-            Frame.Block { call, .. } => {
-                if !self_.send_node_has_super(self__cx, call, sig) { return .None }
-            }
+/// `find_def_node`: the method that the `super` is in. A block hides it, unless
+/// the call that the block belongs to holds an equal `super`.
+priv fn enclosing_def(source: [u8], nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode) -> Option<prism.DefNode> needs { std.sys.Env } {
+    for id in nodes.ancestors(call.as_node().index()) {
+        let ancestor = nodes.node(id)
+        match ancestor.kind() {
+            .DefNode => return ancestor.as_def_node()
+            .LambdaNode => return .None
+            .BlockNode => if !sends_to_super(source, nodes, nodes.parent(id)?, id, call) { return .None }
+            _ => {}
         }
     }
     .None
 }
 
-pub fn Checker.on_super(mut self_: Checker, self__cx: CheckerCx, node: prism.SuperNode) needs { std.sys.Env } {
-    let sig = signature(self__cx.src, node)
-    let .Some(def) = self_.find_def(self__cx, sig) else { return }
-    let params = def.parameters()
-    if params is .Some(p) && ({
-        let o7_ = false
-        for x6_ in ({
-            let o8_: Vec<prism.Node> = []
-            for x9_ in p.requireds().iter() { o8_.push(x9_) }
-            for x9_ in p.posts().iter() { o8_.push(x9_) }
-            o8_
-        }) {
-            let n = x6_
-            if (n.as_multi_target_node().is_some()) {
-                o7_ = true
-                break
-            }
-        }
-        o7_
-    }) { return }
-    let collector = ArgCollector { out: [] }
-    if params is .Some(p) { collector.visit_parameters_node(p) }
-    let def_args = collector.out
-    let super_args = super_args(node)
-    let loc = node.location()
-    let begin = loc.start()
-    // `block_sends_to_super?(super_node)`: the parent is a block, which
-    // (as the def was found through it) sends to this `super`.
-    let block_sends = (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || match (rs.seq.last_view(self_.frames)) {
-        .Some(Frame.Block { sole: .Some((b, e)), .. }) if (b == begin && e == loc.end()) => true
-        _ => false
+/// `block_sends_to_super?` of the block `block` of `owner`, whose receiver and
+/// arguments come before it.
+priv fn sends_to_super(source: [u8], nodes: rn.cops.nodes.NodeIndex, owner: u32, block: u32, call: prism.SuperNode) -> bool needs { std.sys.Env } {
+    for id in owner..block {
+        if nodes.node(id).as_super_node() is .Some(other) && has_equal_arguments(source, other, call) { return true }
     }
-    let has_blockarg = def_args.any({ a => match a {
-        DefArg.Block(_) => true
-        _ => false
-    } })
-    let def_size = def_args.len() - (if has_blockarg && block_sends { 1u64 } else { 0u64 })
-    if def_size != super_args.len() { return }
-    let identical = ({
-        let o13_ = true
-        let i14_: u64 = 0
-        for x15_ in def_args {
-            let x12_ = (i14_, x15_)
-            i14_ += 1
-            let (i, def_arg) = x12_
-            if !(({
-                arg_same(def_arg, rs.seq.get_view(super_args, i), block_sends, { => def.as_node() })
-            })) {
-                o13_ = false
-                break
-            }
-        }
-        o13_
-    })
-    if !identical { return }
-    let message = if def_args.len() == super_args.len() { MSG } else { MSG_INLINE_BLOCK }
-    let end = super_end(node)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: b"super".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+    false
 }
 
-/// The end of Parser's `super` node: before a literal block.
-pub fn super_end(node: prism.SuperNode) -> u64 {
-    if node.rparen_loc() is .Some(r) { return r.end() }
-    if node.block() is .Some(b) && b.as_block_argument_node().is_some() { return b.location().end() }
-    if node.arguments() is .Some(a) { return a.location().end() }
-    node.keyword_loc().end()
+priv fn has_equal_arguments(source: [u8], left: prism.SuperNode, right: prism.SuperNode) -> bool needs { std.sys.Env } {
+    let ours = rn.cops.util.parser_eq.parser_args(left.arguments(), left.block())
+    let theirs = rn.cops.util.parser_eq.parser_args(right.arguments(), right.block())
+    if ours.len() != theirs.len() { return false }
+    for i in 0..ours.len() {
+        if rn.cops.util.parser_eq.parser_sexp(source, ours[i]) != rn.cops.util.parser_eq.parser_sexp(source, theirs[i]) { return false }
+    }
+    true
 }
 
-/// `arguments_identical?` for one pair of the zip.
-pub fn arg_same(def_arg: DefArg, super_arg: Option<view SuperArg>, block_sends: bool, def: () -> prism.Node) -> bool {
-    match def_arg {
-        DefArg.Arg(n) => match super_arg {
-            .Some(SuperArg.Lvar(m)) if (m == n) => true
-            _ => false
-        }
-        DefArg.Rest(n) => match super_arg {
-            .Some(SuperArg.ForwardedRest) => n.is_none()
-            .Some(SuperArg.Splat(.Some(m))) => n == Option.Some(m)
-            _ => false
-        }
-        DefArg.Kw(n) => match super_arg {
-            .Some(SuperArg.Pair(.Some(m))) if (m == n) => true
-            _ => false
-        }
-        DefArg.KwRest(n) => match super_arg {
-            .Some(SuperArg.ForwardedKwRest) => n.is_none()
-            .Some(SuperArg.KwSplat(.Some(m))) => n == Option.Some(m)
-            _ => false
-        }
-        DefArg.Block(n) => {
-            if block_sends { return true }
-            match super_arg {
-                .Some(SuperArg.BlockPass(BlockPassName.Anonymous)) => n.is_none()
-                .Some(SuperArg.BlockPass(BlockPassName.Nil)) => n.is_none()
-                .Some(SuperArg.BlockPass(BlockPassName.Name(m))) => { n == Option.Some(m) && !block_reassigned(def(), m) }
-                _ => false
-            }
-        }
-        DefArg.Forward => match super_arg {
-            .Some(SuperArg.ForwardedArgs) => true
-            _ => false
-        }
-        DefArg.Shadow => false
+priv fn check_super(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode, method: prism.DefNode) -> Option<rn.offense.Offense> {
+    let parameters: Vec<Parameter> = []
+    if method.parameters() is .Some(list) {
+        if destructures(list) { return .None }
+        parameters = argument_list(nodes, list)
     }
+    let arguments = super_arguments(call)
+    let has_block = has_literal_block(nodes, call)
+    let ignores_block = has_block && parameters.any({ parameter => parameter is .Block(_) })
+    if parameters.len() != arguments.len() + (if ignores_block { 1u64 } else { 0u64 }) { return .None }
+    for i in 0..parameters.len() {
+        if has_block && parameters[i] is .Block(_) { continue }
+        if i >= arguments.len() || !is_forwarded(nodes, method, parameters[i], arguments[i]) { return .None }
+    }
+    let message = if parameters.len() == arguments.len() { MSG } else { MSG_INLINE_BLOCK }
+    let (begin, end) = (call.location().start(), super_end(call))
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"super".to_vec())]))
 }
 
-/// `preprocess_super_args(super_node.arguments)`.
-pub fn super_args(node: prism.SuperNode) -> Vec<SuperArg> {
-    let out: Vec<SuperArg> = []
-    if node.arguments() is .Some(args) {
-        for arg in args.arguments().iter() {
-            if arg.as_keyword_hash_node() is .Some(hash) {
-                for el in hash.elements().iter() { out.push(hash_element(el)) }
-            } else if arg.as_splat_node() is .Some(splat) {
-                out.push(match splat.expression() {
-                    .None => SuperArg.ForwardedRest
-                    .Some(e) => SuperArg.Splat(lvar_name(e))
-                })
-            } else if arg.as_forwarding_arguments_node().is_some() { out.push(SuperArg.ForwardedArgs) } else if lvar_name(arg) is .Some(name) { out.push(SuperArg.Lvar(name)) } else { out.push(SuperArg.Other) }
-        }
-    }
-    if node.block() is .Some(b) && b.as_block_argument_node() is .Some(pass) {
-        out.push(SuperArg.BlockPass(match pass.expression() {
-            .None => BlockPassName.Anonymous
-            .Some(e) => block_pass_name(e)
-        }))
-    }
-    out
+/// Whether a parameter of the method itself is a `(a, b)`.
+priv fn destructures(parameters: prism.ParametersNode) -> bool {
+    for parameter in parameters.requireds().iter() { if parameter.kind() == .MultiTargetNode { return true } }
+    for parameter in parameters.posts().iter() { if parameter.kind() == .MultiTargetNode { return true } }
+    false
 }
 
-pub fn lvar_name(node: prism.Node) -> Option<[u8]> {
-    (match node.as_local_variable_read_node() { .Some(l) => Option.Some(l.name().as_slice()), .None => Option<[u8]>.None })
-}
-
-/// An element of an unbraced hash argument: `pair`, `kwsplat` or
-/// `forwarded_kwrestarg`.
-pub fn hash_element(el: prism.Node) -> SuperArg {
-    if el.as_assoc_splat_node() is .Some(splat) {
-        return match splat.value() {
-            .None => SuperArg.ForwardedKwRest
-            .Some(v) => SuperArg.KwSplat(lvar_name(v))
-        }
-    }
-    let .Some(assoc) = el.as_assoc_node() else { return SuperArg.Other }
-    // `sym_node.source == lvar_node.source`: a plain label (`name:`) whose
-    // value is the local variable of that name, written out or shorthand.
-    let value = assoc.value()
-    let value = match value.as_implicit_node() {
-        .Some(i) => i.value()
-        .None => value
-    }
-    let same = (match assoc.key().as_symbol_node() { .Some(sym) => rs.run({ () -> Option<[u8]> =>
-        let label = sym.opening_loc().is_none() && (match sym.closing_loc() { .Some(c) => c.as_slice() == b":", .None => false })
-        let name = (match lvar_name(value) { .Some(t16_) => t16_, .None => return .None })
-        (if (label && sym.content_loc().as_slice() == name) { Option.Some(name) } else { Option<[u8]>.None })
-    }), .None => Option<[u8]>.None })
-    SuperArg.Pair(same)
-}
-
-/// Parser's `block_pass.children.first.children.first` for a block pass
-/// with an argument.
-pub fn block_pass_name(node: prism.Node) -> BlockPassName {
-    match node {
-        k17_ if k17_.kind() == prism.Kind.LocalVariableReadNode => { BlockPassName.Name((lvar_name(node) ?? b"").to_vec()) }
-        k18_ if k18_.kind() == prism.Kind.SymbolNode => {
-            let sym = rs.opt.unwrap(node.as_symbol_node())
-            BlockPassName.Name(sym.unescaped().to_vec())
-        }
-        k19_ if k19_.kind() == prism.Kind.CallNode => {
-            let call = rs.opt.unwrap(node.as_call_node())
-            if call.receiver().is_none() && call.block().is_none() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        k20_ if (k20_.kind() == prism.Kind.ConstantReadNode || k20_.kind() == prism.Kind.SelfNode || k20_.kind() == prism.Kind.NilNode || k20_.kind() == prism.Kind.TrueNode || k20_.kind() == prism.Kind.FalseNode) => BlockPassName.Nil
-        k21_ if k21_.kind() == prism.Kind.ForwardingSuperNode => {
-            if rs.opt.unwrap(node.as_forwarding_super_node()).block().is_none() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        k22_ if k22_.kind() == prism.Kind.YieldNode => {
-            if rs.opt.unwrap(node.as_yield_node()).arguments().is_none() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        k23_ if k23_.kind() == prism.Kind.ArrayNode => {
-            if rs.opt.unwrap(node.as_array_node()).elements().is_empty() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        k24_ if k24_.kind() == prism.Kind.HashNode => {
-            if rs.opt.unwrap(node.as_hash_node()).elements().is_empty() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        k25_ if k25_.kind() == prism.Kind.ParenthesesNode => {
-            if rs.opt.unwrap(node.as_parentheses_node()).body().is_none() { BlockPassName.Nil } else { BlockPassName.Other }
-        }
-        _ => BlockPassName.Other
-    }
-}
-
-/// Collects Parser's `argument_list` from a `ParametersNode`.
-pub struct ArgCollector {
-    out: Vec<DefArg>
-}
-
-/// A required parameter, or a destructuring one (`mlhs`) below a
-/// default value.
-pub fn ArgCollector.required(mut self_: ArgCollector, node: prism.Node) {
-    if node.as_required_parameter_node() is .Some(r) { self_.out.push(DefArg.Arg(r.name().as_slice())) } else if node.as_multi_target_node() is .Some(m) {
-        for n in m.lefts().iter() { self_.required(n) }
-        if m.rest() is .Some(rest) && rest.as_splat_node() is .Some(splat) {
-            let name = (match (match splat.expression() { .Some(e) => e.as_required_parameter_node(), .None => Option<prism.RequiredParameterNode>.None }) { .Some(r) => Option.Some(r.name().as_slice()), .None => Option<[u8]>.None })
-            self_.out.push(DefArg.Rest(name))
-        }
-        for n in m.rights().iter() { self_.required(n) }
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn ArgCollector.visit(mut self_: ArgCollector, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn ArgCollector.visit_direct(mut self_: ArgCollector, node: prism.Node) {
-    match node.kind() {
-        .ParametersNode => self_.visit_parameters_node(rs.opt.unwrap(node.as_parameters_node()))
-        .BlockLocalVariableNode => self_.visit_block_local_variable_node(rs.opt.unwrap(node.as_block_local_variable_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn ArgCollector.visit_below(mut self_: ArgCollector, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn ArgCollector.visit_parameters_node(mut self_: ArgCollector, node: prism.ParametersNode) {
-    for n in node.requireds().iter() { self_.required(n) }
-    for n in node.optionals().iter() {
-        if n.as_optional_parameter_node() is .Some(o) {
-            self_.out.push(DefArg.Arg(o.name().as_slice()))
-            self_.visit(o.value())
-        }
-    }
-    if node.rest() is .Some(rest) && rest.as_rest_parameter_node() is .Some(r) {
-        self_.out.push(DefArg.Rest((match r.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None })))
-    }
-    for n in node.posts().iter() { self_.required(n) }
-    for n in node.keywords().iter() {
-        if n.as_required_keyword_parameter_node() is .Some(k) { self_.out.push(DefArg.Kw(k.name().as_slice())) } else if n.as_optional_keyword_parameter_node() is .Some(k) {
-            self_.out.push(DefArg.Kw(k.name().as_slice()))
-            self_.visit(k.value())
-        }
-    }
-    if node.keyword_rest() is .Some(kr) {
-        if kr.as_keyword_rest_parameter_node() is .Some(k) {
-            self_.out.push(DefArg.KwRest((match k.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None })))
-        } else if kr.as_forwarding_parameter_node().is_some() { self_.out.push(DefArg.Forward) }
-    }
-    if node.block() is .Some(b) && b.as_block_parameter_node() is .Some(b) {
-        self_.out.push(DefArg.Block((match b.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None })))
-    }
-}
-
-pub fn ArgCollector.visit_block_local_variable_node(mut self_: ArgCollector, _node: prism.BlockLocalVariableNode) { self_.out.push(DefArg.Shadow) }
-
-/// `block_reassigned?`: an `lvasgn` of `name` anywhere in the def.
-pub fn block_reassigned(def: prism.Node, name: [u8]) -> bool {
-    let (finder, finder_cx) = (Reassigned { in_pattern: false, found: false }, ReassignedCx { name })
-    finder.visit(finder_cx, def)
-    finder.found
-}
-
-/// What [Reassigned] reads but never changes.
 @derive(Copy)
-pub struct ReassignedCx {
-    name: [u8]
+enum Parameter {
+    Positional([u8])
+    Rest(Option<[u8]>)
+    Keyword([u8])
+    KeywordRest(Option<[u8]>)
+    Block(Option<[u8]>)
+    /// `...`
+    Forward
+    /// A block-local variable.
+    Shadow
 }
 
-pub struct Reassigned {
-    /// Inside a pattern, where captures are `match_var`s.
-    in_pattern: bool
-    found: bool
+/// `def_node.argument_list`, which upstream collects from all descendants: the
+/// parameters of a block in a default value are among them.
+priv fn argument_list(nodes: rn.cops.nodes.NodeIndex, parameters: prism.ParametersNode) -> Vec<Parameter> {
+    let list: Vec<Parameter> = []
+    let root = parameters.as_node()
+    for id in root.index()..root.end() {
+        if parameter_at(nodes, id) is .Some(parameter) { list.push(parameter) }
+    }
+    move list
 }
 
-pub fn Reassigned.pattern(mut self_: Reassigned, self__cx: ReassignedCx, pattern: prism.Node) {
-    let saved = std.mem.replace(mut self_.in_pattern, true)
-    self_.visit(self__cx, pattern)
-    self_.in_pattern = saved
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Reassigned.visit(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Reassigned.visit_direct(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.Node) {
+priv fn parameter_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Parameter> {
+    let node = nodes.node(id)
     match node.kind() {
-        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
-        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
-        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
-        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
-        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
-        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
-        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
-        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
-        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
-        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
-        _ => self_.visit_below(self__cx, node)
+        .RequiredParameterNode => {
+            // The name of the `*b` in `(a, *b)`.
+            if nodes.kind(nodes.parent(id)?) == .SplatNode { return .None }
+            .Some(.Positional(node.as_required_parameter_node()?.name().as_slice()))
+        }
+        .SplatNode => {
+            if !is_in_destructuring(nodes, id) { return .None }
+            let name = node.as_splat_node()?.expression()
+            .Some(.Rest(if name is .Some(name) { .Some(name.as_required_parameter_node()?.name().as_slice()) } else { .None }))
+        }
+        .OptionalParameterNode => .Some(.Positional(node.as_optional_parameter_node()?.name().as_slice()))
+        .RestParameterNode => .Some(.Rest(name_of(node.as_rest_parameter_node()?.name())))
+        .RequiredKeywordParameterNode => .Some(.Keyword(node.as_required_keyword_parameter_node()?.name().as_slice()))
+        .OptionalKeywordParameterNode => .Some(.Keyword(node.as_optional_keyword_parameter_node()?.name().as_slice()))
+        .KeywordRestParameterNode => .Some(.KeywordRest(name_of(node.as_keyword_rest_parameter_node()?.name())))
+        .BlockParameterNode => .Some(.Block(name_of(node.as_block_parameter_node()?.name())))
+        .ForwardingParameterNode => .Some(.Forward)
+        .BlockLocalVariableNode => .Some(.Shadow)
+        _ => .None
     }
 }
 
-pub fn Reassigned.visit_below(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
+priv fn name_of(name: Option<prism.ConstantId>) -> Option<[u8]> { .Some(name?.as_slice()) }
+
+/// Whether a `*` is of a parameter like `(a, *b)`, not of an assignment.
+priv fn is_in_destructuring(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let parent = nodes.parent(id)
+    while parent is .Some(target) && nodes.kind(target) == .MultiTargetNode { parent = nodes.parent(target) }
+    parent is .Some(list) && nodes.kind(list) == .ParametersNode
+}
+
+/// The arguments with those of a hash without braces (`preprocess_super_args`)
+/// and the `&block`.
+priv fn super_arguments(call: prism.SuperNode) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = []
+    for argument in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+        if argument.as_keyword_hash_node() is .Some(hash) {
+            for element in hash.elements().iter() { list.push(element) }
+        } else {
+            list.push(argument)
+        }
+    }
+    move list
+}
+
+/// `block_sends_to_super?(super_node)`, which also holds for a `super` that is
+/// all the body of a block, as the method is only found through a block that
+/// sends to an equal one.
+priv fn has_literal_block(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode) -> bool {
+    if call.block() is .Some(block) && block.kind() == .BlockNode { return true }
+    let .Some(parent) = nodes.parent_node(call.as_node().index()) else { return false }
+    parent.as_statements_node() is .Some(body) && body.body().len() == 1
+        && nodes.parent_node(parent.index()) is .Some(owner) && owner.kind() == .BlockNode
+}
+
+/// The end of Parser's `super` node, which has no literal block.
+priv fn super_end(call: prism.SuperNode) -> u64 {
+    if call.rparen_loc() is .Some(paren) { return paren.end() }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return block.location().end() }
+    if call.arguments() is .Some(arguments) { return arguments.location().end() }
+    call.keyword_loc().end()
+}
+
+/// Whether the argument passes on the parameter.
+priv fn is_forwarded(nodes: rn.cops.nodes.NodeIndex, method: prism.DefNode, parameter: Parameter, argument: prism.Node) -> bool {
+    match parameter {
+        .Positional(name) => rn.cops.util.block_parameter.reads(argument, name)
+        .Rest(name) => argument.as_splat_node() is .Some(splat) && is_named(splat.expression(), name)
+        .Keyword(name) => argument.as_assoc_node() is .Some(pair) && is_label(pair.key(), name) && rn.cops.util.block_parameter.reads(written_out(pair.value()), name)
+        .KeywordRest(name) => argument.as_assoc_splat_node() is .Some(splat) && is_named(splat.value(), name)
+        .Block(name) => argument.as_block_argument_node() is .Some(pass) && passes_block(nodes, method, pass, name)
+        .Forward => argument.kind() == .ForwardingArgumentsNode
+        .Shadow => false
     }
 }
 
-pub fn Reassigned.visit_local_variable_write_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.LocalVariableWriteNode) {
-    if (node.name().as_slice() == self__cx.name) { self_.found = true }
-    self_.visit_below(self__cx, node.as_node())
+/// Whether the variable has the name, or both are left out.
+priv fn is_named(variable: Option<prism.Node>, name: Option<[u8]>) -> bool {
+    let .Some(name) = name else { return variable.is_none() }
+    variable is .Some(variable) && rn.cops.util.block_parameter.reads(variable, name)
 }
 
-pub fn Reassigned.visit_local_variable_operator_write_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.LocalVariableOperatorWriteNode) {
-    if (node.name().as_slice() == self__cx.name) { self_.found = true }
-    self_.visit_below(self__cx, node.as_node())
+/// Whether the key is written `name:`.
+priv fn is_label(key: prism.Node, name: [u8]) -> bool {
+    key.as_symbol_node() is .Some(symbol) && symbol.opening_loc().is_none()
+        && symbol.closing_loc() is .Some(closing) && closing.as_slice() == b":" && symbol.content_loc().as_slice() == name
 }
 
-pub fn Reassigned.visit_local_variable_or_write_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.LocalVariableOrWriteNode) {
-    if (node.name().as_slice() == self__cx.name) { self_.found = true }
-    self_.visit_below(self__cx, node.as_node())
+/// The value that a pair like `name:` stands for.
+priv fn written_out(value: prism.Node) -> prism.Node { if value.as_implicit_node() is .Some(implicit) { implicit.value() } else { value } }
+
+/// Whether `&expression` passes the block parameter. Upstream compares the name
+/// with `block_pass.children.first.children.first`, which `&:name` has too, and
+/// which for an anonymous block is `nil` as it is for any expression that lacks
+/// a first child.
+priv fn passes_block(nodes: rn.cops.nodes.NodeIndex, method: prism.DefNode, pass: prism.BlockArgumentNode, name: Option<[u8]>) -> bool {
+    let .Some(expression) = pass.expression() else { return name.is_none() }
+    let .Some(name) = name else { return has_no_first_child(expression) }
+    let has_name = rn.cops.util.block_parameter.reads(expression, name) || expression.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name
+    has_name && !is_reassigned(nodes, method.as_node(), name)
 }
 
-pub fn Reassigned.visit_local_variable_and_write_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.LocalVariableAndWriteNode) {
-    if (node.name().as_slice() == self__cx.name) { self_.found = true }
-    self_.visit_below(self__cx, node.as_node())
+/// Whether the first child of Parser's node is `nil` or missing.
+priv fn has_no_first_child(node: prism.Node) -> bool {
+    match node.kind() {
+        .CallNode => node.as_call_node() is .Some(call) && call.receiver().is_none() && call.block().is_none()
+        .ConstantReadNode | .SelfNode | .NilNode | .TrueNode | .FalseNode => true
+        .ForwardingSuperNode | .YieldNode | .ArrayNode | .HashNode | .ParenthesesNode => node.end() == node.index() + 1
+        _ => false
+    }
 }
 
-pub fn Reassigned.visit_local_variable_target_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.LocalVariableTargetNode) {
-    if (!self_.in_pattern && node.name().as_slice() == self__cx.name) { self_.found = true }
-}
-
-pub fn Reassigned.visit_match_write_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.MatchWriteNode) {
-    // Named captures: `match_with_lvasgn` has no `lvasgn` children.
-    self_.visit_direct(self__cx, node.call().as_node())
-}
-
-pub fn Reassigned.visit_in_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.InNode) {
-    self_.pattern(self__cx, node.pattern())
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-}
-
-pub fn Reassigned.visit_match_predicate_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.MatchPredicateNode) {
-    self_.visit(self__cx, node.value())
-    self_.pattern(self__cx, node.pattern())
-}
-
-pub fn Reassigned.visit_match_required_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.MatchRequiredNode) {
-    self_.visit(self__cx, node.value())
-    self_.pattern(self__cx, node.pattern())
-}
-
-pub fn Reassigned.visit_pinned_expression_node(mut self_: Reassigned, self__cx: ReassignedCx, node: prism.PinnedExpressionNode) {
-    let saved = std.mem.replace(mut self_.in_pattern, false)
-    self_.visit_below(self__cx, node.as_node())
-    self_.in_pattern = saved
-}
-
-/// The range of a block body that is a single statement.
-pub fn sole_statement(block: prism.Node) -> Option<(u64, u64)> {
-    let body = (match (match block.as_block_node() { .Some(t27_) => t27_, .None => return .None }).body() { .Some(t26_) => t26_, .None => return .None })
-    let stmts = (match body.as_statements_node() { .Some(t28_) => t28_, .None => return .None })
-    let list = stmts.body()
-    if list.len() != 1 { return .None }
-    let only = (match list.first() { .Some(t29_) => t29_, .None => return .None })
-    let l = only.location()
-    .Some((l.start(), l.end()))
+/// `block_reassigned?`
+priv fn is_reassigned(nodes: rn.cops.nodes.NodeIndex, method: prism.Node, name: [u8]) -> bool {
+    for id in method.index()..method.end() {
+        if rn.cops.util.variable_assignment.local(nodes, id) is .Some(assigned) && assigned == name { return true }
+    }
+    false
 }

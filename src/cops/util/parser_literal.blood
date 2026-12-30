@@ -5,8 +5,16 @@ namespace rn.cops.util.parser_literal
 /// (`:""`, `%s()`) or that spans lines.
 pub fn is_dsym(symbol: prism.SymbolNode) -> bool {
     let .Some(opening) = symbol.opening_loc() else { return false }
-    let content = symbol.content_loc().as_slice()
-    content.is_empty() || splits_lines(content, interpolates(opening.as_slice()))
+    symbol.unescaped().is_empty() || splits_lines(symbol.content_loc().as_slice(), interpolates(opening.as_slice()))
+}
+
+/// Whether Parser makes a `str` of the string: not of one that spans lines,
+/// nor of an empty heredoc or `%()`.
+pub fn is_str(string: prism.StringNode) -> bool {
+    let .Some(opening) = string.opening_loc() else { return true }
+    let opening = opening.as_slice()
+    if string.unescaped().is_empty() && (opening.starts_with(b"%") || opening.starts_with(b"<<")) { return false }
+    !is_dstr(string)
 }
 
 /// Whether Parser makes a `dstr` of the string: a quoted one or a heredoc
@@ -46,7 +54,10 @@ pub fn splits_lines(content: [u8], interpolating: bool) -> bool {
 /// Prism's value (`unescaped`) keeps the source encoding and cannot tell the
 /// two apart, so the literal's source is transcoded and parsed on its own.
 pub fn literal_value(node: prism.Node, unescaped: [u8], source: rn.source.SourceFile) -> Vec<u8> needs { prism.C } {
-    if !source.encoding().transcodes() { return unescaped.to_vec() }
+    if !source.encoding().transcodes() || std.bytes.is_ascii(unescaped) { return unescaped.to_vec() }
+    // A word of a `%w` or `%i` array, or the bare name of an `alias`.
+    if node.as_string_node() is .Some(string) && string.opening_loc().is_none() { return part_value(string.content_loc().as_slice(), unescaped, source) }
+    if node.as_symbol_node() is .Some(symbol) && symbol.opening_loc().is_none() { return part_value(symbol.content_loc().as_slice(), unescaped, source) }
     let snippet: Vec<u8> = []
     if node.as_string_node() is .Some(string) && string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") {
         snippet.push_bytes(opening.as_slice())
@@ -55,13 +66,19 @@ pub fn literal_value(node: prism.Node, unescaped: [u8], source: rn.source.Source
         if string.closing_loc() is .Some(closing) { snippet.push_bytes(closing.as_slice()) }
         snippet.push('\n')
     } else {
-        // The bare name of an `alias`.
-        if node.as_symbol_node() is .Some(symbol) && symbol.opening_loc().is_none() { snippet.push(':') }
         snippet.push_bytes(node.location().as_slice())
     }
     if std.bytes.is_ascii(snippet) { return unescaped.to_vec() }
     let tree = prism.parse_latest(source.decode_bytes(snippet))
     reparsed_value(tree) ?? std.bytes.of_str(source.decode_bytes(unescaped))
+}
+
+/// [literal_value] of a piece of a literal without delimiters of its own, by
+/// its source and Prism's value.
+pub fn part_value(content: [u8], unescaped: [u8], source: rn.source.SourceFile) -> Vec<u8> {
+    if !source.encoding().transcodes() { return unescaped.to_vec() }
+    if content == unescaped { return std.bytes.of_str(source.decode_bytes(content)) }
+    rn.cops.lint_symbol_conversion.segment_value(source, content, unescaped) ?? std.bytes.of_str(std.text.from_utf8_lossy(unescaped))
 }
 
 priv fn reparsed_value(tree: prism.Tree) -> Option<Vec<u8>> {
