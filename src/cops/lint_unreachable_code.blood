@@ -16,10 +16,15 @@ pub struct Configured {
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let walk = Walk { cop, redefined: [false; 6], instance_evals: 0, offenses: [] }
+    let nodes = file.nodes()
+    if !nodes.has_call_to(FLOW_COMMANDS) && std.slice.all(FLOW_KINDS, { kind => nodes.ids_of(kind).is_empty() }) { return [] }
+    let walk = Walk { cop, has_instance_eval: nodes.has_call_to([b"instance_eval"]), redefined: [false; 6], instance_evals: 0, offenses: [] }
     walk.visit(file.parse.node())
     move walk.offenses
 }
+
+/// The keywords that never return.
+const FLOW_KINDS: [prism.Kind; 5] = [.ReturnNode, .NextNode, .BreakNode, .RetryNode, .RedoNode]
 
 /// The methods that never return. A program may redefine them.
 const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
@@ -28,6 +33,8 @@ const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!"
 /// definitions seen before them.
 struct Walk {
     cop: Configured
+    /// Whether the file calls `instance_eval` at all.
+    has_instance_eval: bool
     /// `@redefined`, by position in [FLOW_COMMANDS].
     redefined: [bool; 6]
     /// `@instance_eval_count`.
@@ -38,7 +45,7 @@ struct Walk {
 priv fn Walk.visit(mut walk: Walk, node: prism.Node) {
     if node.as_statements_node() is .Some(statements) {
         walk.check(statements.body())
-    } else if node.as_call_node() is .Some(call) && is_instance_eval_block(call) {
+    } else if walk.has_instance_eval && node.as_call_node() is .Some(call) && is_instance_eval_block(call) {
         walk.instance_evals += 1
         walk.visit_children(node)
         if !walk.cop.stays_counted(call) { walk.instance_evals -= 1 }
@@ -57,6 +64,11 @@ priv fn Walk.visit_children(mut walk: Walk, node: prism.Node) {
     let at = node.index() + 1
     while at < node.end() {
         let child = node.t.at(at)
+        // The children of any other node are simply the next ones.
+        if !(child.kind() is .StatementsNode | .CallNode | .UnlessNode) {
+            at += 1
+            continue
+        }
         walk.visit(child)
         at = child.end()
     }
