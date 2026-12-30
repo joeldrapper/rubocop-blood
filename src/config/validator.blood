@@ -9,274 +9,232 @@ priv const INTERNAL_PARAMS: [str; 10] = ["Description", "StyleGuide", "Preview",
 priv const NEW_COPS_VALUES: [str; 3] = ["pending", "disable", "enable"]
 priv const SEVERITIES: [str; 6] = ["info", "refactor", "convention", "warning", "error", "fatal"]
 
-priv fn among(names: [str], s: str) -> bool {
-    for n in names {
-        if n == s { return true }
-    }
-    false
-}
-
 /// What validation reads.
 struct Validation {
-    ctx: view rn.config.context.Ctx
+    context: view rn.config.context.Context
     hash: view Map<rn.config.value.Value, rn.config.value.Value>
+    /// The file's path as messages print it.
     path: str
 }
 
 /// `ConfigValidator#validate` of a file's hash.
-pub fn validate(mut ctx: rn.config.context.Ctx, hash: Map<rn.config.value.Value, rn.config.value.Value>, loaded_path: str) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
-    let path = ctx.tables.env.smart_path(loaded_path)
-    if check_cop_config_value(hash, "") is .Some(e) { return .Err(e) }
-    if reject_conflicting_safe_settings(hash, path) is .Some(e) { return .Err(e) }
-    let internal = ctx.tables.env.expand("${ctx.opts.rubocop_home}/config")
-    if ctx.tables.env.expand(loaded_path).starts_with(internal) { return .Ok(()) }
-    if rn.config.loader.default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
-    let ruby = rn.config.loader.target_ruby_version_of(mut ctx, hash, loaded_path)
-    let v = Validation { ctx, hash, path }
-    let valid: Vec<u64> = []
-    let invalid: Vec<u64> = []
-    for i in 0..hash.len() {
-        if ctx.tables.default_has(hash.keys_view()[i]) { valid.push(i) } else { invalid.push(i) }
-    }
-    if v.validate_parameter_shape(valid) is .Some(e) { return .Err(e) }
-    if v.check_obsoletions(ruby) is .Some(e) { return .Err(e) }
-    if v.alert_about_unrecognized_cops(invalid) is .Some(e) { return .Err(e) }
-    if v.validate_all_cops_parameters() is .Some(e) { return .Err(e) }
+pub fn validate(mut context: rn.config.context.Context, hash: Map<rn.config.value.Value, rn.config.value.Value>, loaded_path: str) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let path = context.tables.env.smart_path(loaded_path)
+    check_cop_config_value(hash, "")?
+    reject_conflicting_safe_settings(hash, path)?
+    let internal = context.tables.env.expand("${context.options.rubocop_home}/config")
+    if context.tables.env.expand(loaded_path).starts_with(internal) { return .Ok(()) }
+    rn.config.loader.default_configuration(mut context)?
+    let ruby = rn.config.loader.target_ruby_version_of(mut context, hash, loaded_path)
+    let v = Validation { context, hash, path }
+    let valid = [i for i in 0..hash.len() if context.tables.default_has(hash.keys_view()[i])]
+    let invalid = [i for i in 0..hash.len() if !context.tables.default_has(hash.keys_view()[i])]
+    v.validate_parameter_shape(valid)?
+    v.check_obsoletions(ruby)?
+    v.alert_about_unrecognized_cops(invalid)?
+    v.validate_new_cops_parameter()?
+    v.validate_department_new_cops()?
+    v.validate_fail_level()?
+    v.validate_preview()?
     v.validate_parameter_names(valid)
-    if v.validate_enforced_styles(valid) is .Some(e) { return .Err(e) }
-    if v.validate_syntax_cop() is .Some(e) { return .Err(e) }
-    if v.reject_mutually_exclusive_defaults() is .Some(e) { return .Err(e) }
+    v.validate_enforced_styles(valid)?
+    v.validate_syntax_cop()?
+    v.reject_mutually_exclusive_defaults()
+}
+
+priv fn rejected(message: str) -> Result<(), rn.config.error.ConfigError> { .Err(rn.config.error.ConfigError.validation(message)) }
+
+/// `ConfigValidator#check_cop_config_value`.
+priv fn check_cop_config_value(hash: Map<rn.config.value.Value, rn.config.value.Value>, parent: str) -> Result<(), rn.config.error.ConfigError> {
+    for i in 0..hash.len() {
+        let key = hash.keys_view()[i]
+        match hash.values_view()[i] {
+            .Hash(h) => check_cop_config_value(h, key.to_s())?
+            .Str(value) => {
+                if supposed_type(key.to_s(), value) is .Some(supposed) {
+                    return rejected("Property ${key.to_s()} of ${parent} cop is supposed to be ${supposed} and ${value} is not.")
+                }
+            }
+            _ => {}
+        }
+    }
     .Ok(())
 }
 
-priv fn invalid(message: str) -> Option<rn.config.error.ConfigError> { .Some(rn.config.error.ConfigError.validation(message)) }
-
-priv fn reject_conflicting_safe_settings(hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str) -> Option<rn.config.error.ConfigError> {
-    for i in 0..hash.len() {
-        let .Hash(h) = hash.values_view()[i] else { continue }
-        if rn.config.value.hget(h, "Safe") is .Some(.Bool(false)) && rn.config.value.hget(h, "SafeAutoCorrect") is .Some(.Bool(true)) {
-            return invalid("Unsafe cops cannot have a safe autocorrection (section ${hash.keys_view()[i].to_s()} in ${path})")
-        }
-    }
-    .None
-}
-
-priv fn Validation.validate_parameter_shape(self_: Validation, valid: [u64]) -> Option<rn.config.error.ConfigError> {
-    for i in valid {
-        let name = self_.hash.keys_view()[i].inspect()
-        let value = self_.hash.values_view()[i]
-        if value.is_nil() { return invalid("empty section ${name} found in ${self_.path}") }
-        if !value.is_hash() {
-            return invalid("The configuration for ${name} in ${self_.path} is not a Hash.\n\nFound: ${value.inspect()}\n")
-        }
-    }
-    .None
-}
-
-priv fn Validation.check_obsoletions(self_: Validation, ruby: f64) -> Option<rn.config.error.ConfigError> needs { rn.config.context.Output } {
-    let t = self_.ctx.tables
-    let subject = rn.config.obsoletion.Subject {
-        hash: self_.hash, smart_loaded_path: self_.path.clone(), loaded_plugins: t.loaded_plugins,
-        loaded_features: t.loaded_features, target_ruby_version: ruby,
-    }
-    let (errors, warnings) = t.obsoletion.check(subject)
-    if !errors.is_empty() { return invalid(std.text.join(errors, "\n")) }
-    if !warnings.is_empty() { self_.ctx.warn(.Yellow, "Warning: ${std.text.join(warnings, "\n")}") }
-    .None
-}
-
-priv fn Validation.alert_about_unrecognized_cops(self_: Validation, names: [u64]) -> Option<rn.config.error.ConfigError> needs { rn.config.context.Output } {
-    let t = self_.ctx.tables
-    let unknown: Vec<str> = []
-    for i in names {
-        let n = self_.hash.keys_view()[i].to_s()
-        if t.registry.contains_cop_matching([n.clone()]) || t.obsoletion.deprecated_cop_name(n) || n == "inherit_mode" { continue }
-        let message = "unrecognized cop or department ${n} found in ${self_.path}\n${suggestion(t.registry, n) ?? ""}"
-        unknown.push(message.trim_end().clone())
-    }
-    if unknown.is_empty() { return .None }
-    let text = std.text.join(unknown, "\n")
-    if !self_.ctx.opts.ignore_unrecognized_cops { return invalid(text) }
-    self_.ctx.warn(.Yellow, "The following cops or departments are not recognized and will be ignored:")
-    self_.ctx.warn(.None, text)
-    .None
-}
-
-priv fn Validation.all_cops(self_: Validation, key: str) -> Option<view rn.config.value.Value> {
-    match rn.config.value.hget(self_.hash, "AllCops") {
-        .Some(a) => a.get(key)
-        .None => .None
-    }
-}
-
-priv fn Validation.validate_all_cops_parameters(self_: Validation) -> Option<rn.config.error.ConfigError> needs { rx.Cache } {
-    let path = self_.path.clone()
-    if self_.all_cops("NewCops") is .Some(v) {
-        let ok = match v {
-            .Nil => true
-            .Str(s) => among(NEW_COPS_VALUES, s)
-            _ => false
-        }
-        if !ok { return invalid("invalid ${v.to_s()} for `NewCops` found in ${path}\nValid choices are: pending, disable, enable") }
-    }
-    for i in 0..self_.hash.len() {
-        let .Hash(section) = self_.hash.values_view()[i] else { continue }
-        let .Some(v) = rn.config.value.hget(section, "NewCops") else { continue }
-        let n = self_.hash.keys_view()[i].to_s()
-        if n == "AllCops" || !self_.ctx.tables.registry.is_department(n) { continue }
-        let ok = match v {
-            .Nil => true
-            .Float(_) => true
-            .Int(_) => true
-            .Str(s) => among(NEW_COPS_VALUES, s) || rx.ruby(r"\A\d+(\.\d+)*\z", 0).is_match(s)
-            _ => false
-        }
-        if !ok {
-            return invalid("invalid ${v.to_s()} for `NewCops` found in ${path}\nValid choices for a department are: pending, disable, enable, or a version string like '1.50'")
-        }
-    }
-    if self_.all_cops("FailLevel") is .Some(v) {
-        let ok = match v {
-            .Nil => true
-            .Str(s) => among(SEVERITIES, s)
-            .Sym(s) => among(SEVERITIES, s)
-            _ => false
-        }
-        if !ok {
-            return invalid("invalid ${v.to_s()} for `FailLevel` found in ${path}\nValid choices are: ${std.text.join(SEVERITIES.to_vec(), ", ")}")
-        }
-    }
-    if self_.all_cops("Preview") is .Some(v) {
-        if !(v is .Nil | .Bool(_)) {
-            return invalid("invalid ${v.to_s()} for `Preview` found in ${path}\nValid choices are: true, false")
-        }
-    }
-    .None
-}
-
-priv fn Validation.validate_parameter_names(self_: Validation, valid: [u64]) needs { rn.config.context.Output } {
-    let t = self_.ctx.tables
-    for i in valid {
-        let name = self_.hash.keys_view()[i]
-        let .Hash(cfg) = self_.hash.values_view()[i] else { continue }
-        let .Some(defaults) = t.default_section(name) else { continue }
-        for param in cfg.keys_view() {
-            let p = param.to_s()
-            if among(COMMON_PARAMS, p) || defaults.contains(param) { continue }
-            if p == "NewCops" && t.registry.is_department(name.to_s()) { continue }
-            let supported: Vec<str> = []
-            for k in defaults.keys_view() {
-                let s = k.to_s()
-                if !among(INTERNAL_PARAMS, s) { supported.push(s) }
-            }
-            self_.ctx.warn(.Yellow, "Warning: ${name.to_s()} does not support ${p} parameter.\n\nSupported parameters are:\n\n  - ${std.text.join(supported, "\n  - ")}\n")
-        }
-    }
-}
-
-priv fn Validation.validate_enforced_styles(self_: Validation, valid: [u64]) -> Option<rn.config.error.ConfigError> {
-    for i in valid {
-        let name = self_.hash.keys_view()[i]
-        let .Hash(cfg) = self_.hash.values_view()[i] else { continue }
-        for j in 0..cfg.len() {
-            let sn = cfg.keys_view()[j].to_s()
-            if !sn.starts_with("Enforced") { continue }
-            let .Some(defaults) = self_.ctx.tables.default_section(name) else { continue }
-            let styles = rn.config.tables.truthy_param(defaults, to_supported_styles(sn))
-            if styles.is_nil() { continue }
-            let list = styles.to_array()
-            let style = cfg.values_view()[j]
-            if holds(list, style) { continue }
-            if !rn.config.tables.truthy_param(defaults, "AllowMultipleStyles").is_nil() && style is .Array(formats) {
-                let known = true
-                for f in formats {
-                    if !holds(list, f) { known = false }
-                }
-                if known { continue }
-            }
-            let choices = std.text.join([v.to_s() for v in list], ", ")
-            return invalid("invalid ${sn} '${style.to_s()}' for ${name.to_s()} found in ${self_.path}\nValid choices are: ${choices}")
-        }
-    }
-    .None
-}
-
-/// `Array#include?`.
-priv fn holds(list: [rn.config.value.Value], v: rn.config.value.Value) -> bool {
-    for x in list {
-        if x.ruby_eq(v) { return true }
-    }
+priv fn among(names: [str], s: str) -> bool {
+    for name in names { if name == s { return true } }
     false
 }
 
-priv fn Validation.validate_syntax_cop(self_: Validation) -> Option<rn.config.error.ConfigError> {
-    let .Some(syntax) = rn.config.value.hget(self_.hash, "Lint/Syntax") else { return .None }
-    if !syntax.truthy() { return .None }
-    let .Some(defaults) = self_.ctx.tables.default_section(rn.config.value.hkey("Lint/Syntax")) else { return .None }
-    let merged = defaults.to_owned()
-    if syntax is .Hash(s) {
-        for i in 0..s.len() { merged.insert(s.keys_view()[i].clone(), s.values_view()[i].clone()) }
-    }
-    let after: rn.config.value.Value = .Hash(move merged)
-    let before: rn.config.value.Value = .Hash(defaults.to_owned())
-    if after.ruby_eq(before) { return .None }
-    invalid("configuration for Lint/Syntax cop found in ${self_.path}\nIt's not possible to disable this cop.")
+/// What a parameter should be if a string can't be its value.
+priv fn supposed_type(key: str, value: str) -> Option<str> {
+    if key == "Enabled" && !among(["pending", "preview", "override_department"], value) { return .Some("a boolean") }
+    if key == "AutoCorrect" && !among(["always", "contextual", "disabled"], value) { return .Some("`always`, `contextual`, `disabled`, or a boolean") }
+    if key == "References" { .Some("an array of strings") } else { .None }
 }
 
-priv fn Validation.reject_mutually_exclusive_defaults(self_: Validation) -> Option<rn.config.error.ConfigError> {
-    let .Some(.Hash(h)) = rn.config.value.hget(self_.hash, "AllCops") else { return .None }
-    if rn.config.tables.truthy_param(h, "DisabledByDefault").is_nil() || rn.config.tables.truthy_param(h, "EnabledByDefault").is_nil() { return .None }
-    invalid("Cops cannot be both enabled by default and disabled by default")
-}
-
-/// `ConfigValidator#check_cop_config_value`.
-priv fn check_cop_config_value(hash: Map<rn.config.value.Value, rn.config.value.Value>, parent: str) -> Option<rn.config.error.ConfigError> {
+priv fn reject_conflicting_safe_settings(hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str) -> Result<(), rn.config.error.ConfigError> {
     for i in 0..hash.len() {
-        let value = hash.values_view()[i]
-        if value is .Hash(h) {
-            let e = check_cop_config_value(h, hash.keys_view()[i].to_s())
-            if e.is_some() { return e }
+        let section = hash.values_view()[i]
+        if section.get("Safe") is .Some(.Bool(false)) && section.get("SafeAutoCorrect") is .Some(.Bool(true)) {
+            return rejected("Unsafe cops cannot have a safe autocorrection (section ${hash.keys_view()[i].to_s()} in ${path})")
         }
-        let .Str(v) = value else { continue }
-        let k = hash.keys_view()[i].to_s()
-        let supposed = if k == "Enabled" && v != "pending" && v != "preview" && v != "override_department" {
-            "a boolean"
-        } else if k == "AutoCorrect" && v != "always" && v != "contextual" && v != "disabled" {
-            "`always`, `contextual`, `disabled`, or a boolean"
-        } else if k == "References" {
-            "an array of strings"
-        } else {
-            continue
-        }
-        return invalid("Property ${k} of ${parent} cop is supposed to be ${supposed} and ${v} is not.")
     }
-    .None
+    .Ok(())
 }
 
-/// `Util.to_supported_styles`.
-priv fn to_supported_styles(enforced: str) -> str {
-    let s = if enforced.starts_with("Enforced") { "Supported${enforced[8..]}" } else { enforced.clone() }
-    match rs.text.split_once(s, "Style") {
-        .Some((a, b)) => "${a}Styles${b}"
-        .None => s
+priv fn Validation.validate_parameter_shape(v: Validation, valid: [u64]) -> Result<(), rn.config.error.ConfigError> {
+    for i in valid {
+        let name = v.hash.keys_view()[i].inspect()
+        let value = v.hash.values_view()[i]
+        if value.is_nil() { return rejected("empty section ${name} found in ${v.path}") }
+        if !value.is_hash() { return rejected("The configuration for ${name} in ${v.path} is not a Hash.\n\nFound: ${value.inspect()}\n") }
     }
+    .Ok(())
+}
+
+priv fn Validation.check_obsoletions(v: Validation, target_ruby_version: f64) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output } {
+    let tables = v.context.tables
+    let (errors, warnings) = tables.obsoletion.check(rn.config.obsoletion.Subject {
+        hash: v.hash, smart_loaded_path: v.path.clone(), loaded_plugins: tables.loaded_plugins
+        loaded_features: tables.loaded_features, target_ruby_version
+    })
+    if !errors.is_empty() { return rejected(std.text.join(errors, "\n")) }
+    if !warnings.is_empty() { v.context.warn(.Yellow, "Warning: ${std.text.join(warnings, "\n")}") }
+    .Ok(())
+}
+
+priv fn Validation.alert_about_unrecognized_cops(v: Validation, invalid: [u64]) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output } {
+    let tables = v.context.tables
+    let unknown: Vec<str> = []
+    for i in invalid {
+        let name = v.hash.keys_view()[i].to_s()
+        if name == "inherit_mode" || tables.obsoletion.deprecated_cop_name(name) || tables.registry.contains_cop_matching([name.clone()]) { continue }
+        let message = "unrecognized cop or department ${name} found in ${v.path}\n${suggestion(tables.registry, name) ?? ""}"
+        unknown.push(message.trim_end().clone())
+    }
+    if unknown.is_empty() { return .Ok(()) }
+    if !v.context.options.ignore_unrecognized_cops { return rejected(std.text.join(unknown, "\n")) }
+    v.context.warn(.Yellow, "The following cops or departments are not recognized and will be ignored:")
+    v.context.warn(.None, std.text.join(unknown, "\n"))
+    .Ok(())
 }
 
 priv fn suggestion(registry: rn.config.registry.Registry, name: str) -> Option<str> {
     let names = registry.departments.clone()
     names.append_move(registry.names())
-    let similar = find_similar_names(name, names)
+    let similar = rn.directives.names.find_similar_names(name, names)
     if !similar.is_empty() { return .Some("Did you mean `${std.text.join(similar, "`, `")}`?") }
     let prefix = "${name}/"
-    let depts: Vec<str> = []
-    for d in registry.departments {
-        if d.starts_with(prefix) { depts.push(d.clone()) }
-    }
-    if depts.is_empty() { return .None }
-    .Some("${name} is not a department. Use `${std.text.join(depts, "`, `")}`.")
+    let nested = [d.clone() for d in registry.departments if d.starts_with(prefix)]
+    if nested.is_empty() { return .None }
+    .Some("${name} is not a department. Use `${std.text.join(nested, "`, `")}`.")
 }
 
-/// `NameSimilarity.find_similar_names` (DidYouMean::SpellChecker), with
-/// Ruby's unstable `sort_by!` order for equal scores
-/// ([rn.directives.names.find_similar_names]).
-pub fn find_similar_names(target: str, names: [str]) -> Vec<str> { rn.directives.names.find_similar_names(target, names) }
+/// A parameter of `AllCops`, unless it is nil.
+priv fn Validation.all_cops(v: Validation, key: str) -> Option<view rn.config.value.Value> from { v } {
+    let section = rn.config.value.hget(v.hash, "AllCops")?
+    let value = section.get(key)?
+    if value.is_nil() { .None } else { .Some(value) }
+}
+
+priv fn Validation.validate_new_cops_parameter(v: Validation) -> Result<(), rn.config.error.ConfigError> {
+    let .Some(value) = v.all_cops("NewCops") else { return .Ok(()) }
+    if value is .Str(s) && among(NEW_COPS_VALUES, s) { return .Ok(()) }
+    rejected("invalid ${value.to_s()} for `NewCops` found in ${v.path}\nValid choices are: pending, disable, enable")
+}
+
+priv fn Validation.validate_department_new_cops(v: Validation) -> Result<(), rn.config.error.ConfigError> needs { rx.Cache } {
+    for i in 0..v.hash.len() {
+        let .Some(value) = v.hash.values_view()[i].get("NewCops") else { continue }
+        let name = v.hash.keys_view()[i].to_s()
+        if name == "AllCops" || !v.context.tables.registry.is_department(name) { continue }
+        let ok = match value {
+            .Nil | .Float(_) | .Int(_) => true
+            .Str(s) => among(NEW_COPS_VALUES, s) || rx.ruby(r"\A\d+(\.\d+)*\z", 0).is_match(s)
+            _ => false
+        }
+        if !ok {
+            return rejected("invalid ${value.to_s()} for `NewCops` found in ${v.path}\nValid choices for a department are: pending, disable, enable, or a version string like '1.50'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn Validation.validate_fail_level(v: Validation) -> Result<(), rn.config.error.ConfigError> {
+    let .Some(value) = v.all_cops("FailLevel") else { return .Ok(()) }
+    if value is .Str(_) | .Sym(_) && among(SEVERITIES, value.to_s()) { return .Ok(()) }
+    rejected("invalid ${value.to_s()} for `FailLevel` found in ${v.path}\nValid choices are: ${std.text.join(SEVERITIES.to_vec(), ", ")}")
+}
+
+priv fn Validation.validate_preview(v: Validation) -> Result<(), rn.config.error.ConfigError> {
+    let .Some(value) = v.all_cops("Preview") else { return .Ok(()) }
+    if value is .Bool(_) { return .Ok(()) }
+    rejected("invalid ${value.to_s()} for `Preview` found in ${v.path}\nValid choices are: true, false")
+}
+
+priv fn Validation.validate_parameter_names(v: Validation, valid: [u64]) needs { rn.config.context.Output } {
+    for i in valid {
+        let name = v.hash.keys_view()[i]
+        let .Hash(section) = v.hash.values_view()[i] else { continue }
+        let .Some(defaults) = v.context.tables.default_section(name) else { continue }
+        for param in section.keys_view() {
+            let p = param.to_s()
+            if among(COMMON_PARAMS, p) || defaults.contains(param) { continue }
+            if p == "NewCops" && v.context.tables.registry.is_department(name.to_s()) { continue }
+            let supported = [k.to_s() for k in defaults.keys_view() if !among(INTERNAL_PARAMS, k.to_s())]
+            v.context.warn(.Yellow, "Warning: ${name.to_s()} does not support ${p} parameter.\n\nSupported parameters are:\n\n  - ${std.text.join(supported, "\n  - ")}\n")
+        }
+    }
+}
+
+priv fn Validation.validate_enforced_styles(v: Validation, valid: [u64]) -> Result<(), rn.config.error.ConfigError> {
+    for i in valid {
+        let name = v.hash.keys_view()[i]
+        let .Hash(section) = v.hash.values_view()[i] else { continue }
+        let .Some(defaults) = v.context.tables.default_section(name) else { continue }
+        for j in 0..section.len() {
+            let param = section.keys_view()[j].to_s()
+            if !param.starts_with("Enforced") { continue }
+            let .Some(supported) = rn.config.tables.truthy_param(defaults, to_supported_styles(param)) else { continue }
+            let styles = supported.to_array()
+            let style = section.values_view()[j]
+            let several = rn.config.tables.truthy_param(defaults, "AllowMultipleStyles").is_some()
+            if includes(styles, style) || several && style is .Array(formats) && formats.all({ f => includes(styles, f) }) { continue }
+            let choices = std.text.join([s.to_s() for s in styles], ", ")
+            return rejected("invalid ${param} '${style.to_s()}' for ${name.to_s()} found in ${v.path}\nValid choices are: ${choices}")
+        }
+    }
+    .Ok(())
+}
+
+/// `Array#include?`.
+priv fn includes(list: [rn.config.value.Value], value: rn.config.value.Value) -> bool { list.any({ item => item.ruby_eq(value) }) }
+
+/// `Util.to_supported_styles` of a name that starts with `Enforced`.
+priv fn to_supported_styles(enforced: str) -> str {
+    let rest = enforced["Enforced".len()..]
+    match try std.text.find(rest, "Style") {
+        .Ok(at) => "Supported${rest[..at]}Styles${rest[at + "Style".len()..]}"
+        .Err(_) => "Supported${rest}"
+    }
+}
+
+priv fn Validation.validate_syntax_cop(v: Validation) -> Result<(), rn.config.error.ConfigError> {
+    let .Some(syntax) = rn.config.tables.truthy_param(v.hash, "Lint/Syntax") else { return .Ok(()) }
+    let .Some(defaults) = v.context.tables.default_section(.Str("Lint/Syntax")) else { return .Ok(()) }
+    if syntax is .Hash(section) {
+        for i in 0..section.len() {
+            let same = defaults.get_view(section.keys_view()[i]) is .Some(value) && value.ruby_eq(section.values_view()[i])
+            if !same { return rejected("configuration for Lint/Syntax cop found in ${v.path}\nIt's not possible to disable this cop.") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn Validation.reject_mutually_exclusive_defaults(v: Validation) -> Result<(), rn.config.error.ConfigError> {
+    if v.all_cops("DisabledByDefault") is .Some(disabled) && disabled.truthy() && v.all_cops("EnabledByDefault") is .Some(enabled) && enabled.truthy() {
+        return rejected("Cops cannot be both enabled by default and disabled by default")
+    }
+    .Ok(())
+}
