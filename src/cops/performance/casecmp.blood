@@ -1,0 +1,52 @@
+namespace rn.cops.performance.casecmp
+
+pub const COP_NAME: str = "Performance/Casecmp"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceCasecmp), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceCasecmp(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"==", b"eql?", b"!="]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let left = call.receiver()?
+    let right = rn.cops.util.arguments.only(call)?
+    let (variable, arg) = if converted(left) is .Some(lhs) && acceptable(right) {
+        (lhs, converted(right) ?? right)
+    } else if converted(right) is .Some(rhs) && acceptable(left) { (rhs, left) } else { return .None }
+    let bang = if call.name().as_slice() == b"!=" { "!" } else { "" }
+    let text = rn.cops.performance.common.text(file, arg)
+    let args = if arg.kind() == .ParenthesesNode { text.clone() } else { "(${text})" }
+    let value = "${bang}${rn.cops.performance.common.text(file, variable)}.casecmp${args}.zero?"
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Use `${value}` instead of `${file.source.exact_text(begin, end)}`."
+    .Some(rn.cops.performance.common.replace(file, COP_NAME, move message, begin, end, value))
+}
+
+priv fn converted(node: prism.Node) -> Option<prism.Node> {
+    let call = rn.shapes.plain_send(node)?
+    if !is_conversion(call) || rn.shapes.has_parser_args(call) { return .None }
+    call.receiver()
+}
+
+priv fn is_conversion(call: prism.CallNode) -> bool { call.name().as_slice() == b"upcase" || call.name().as_slice() == b"downcase" }
+
+priv fn acceptable(node: prism.Node) -> bool {
+    if rn.shapes.plain_send(node) is .Some(call) { return is_conversion(call) }
+    if node.as_parentheses_node() is .Some(parens) && parens.body() is .Some(body) && rn.shapes.only_statement(body.as_statements_node()) is .Some(inner) { return rn.cops.performance.common.string(inner).is_some() }
+    rn.cops.performance.common.string(node).is_some()
+}

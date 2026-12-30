@@ -1,0 +1,88 @@
+namespace rn.cops.performance.redundant_merge
+
+pub const COP_NAME: str = "Performance/RedundantMerge"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceRedundantMerge), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceRedundantMerge(Box.new(Configured { limit: rn.cops.performance.common.number_option(options, "MaxKeyValuePairs", 2), width: rn.cops.util.options.indentation_width(options, config)? })))
+}
+
+@derive(Copy)
+pub struct Configured { limit: i64, width: u64 }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"merge!"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?
+    let pairs = rn.shapes.hash_elements(rn.cops.util.arguments.only(call)?)?
+    if pairs.is_empty() || pairs.len().to_i64() > cop.limit || (pairs.len() > 1 && !rn.cops.performance.common.pure(file, receiver)) { return .None }
+    let path = rn.cops.util.parser_parent.path_to(file.nodes(), call.as_node().index())
+    if rn.cops.util.parser_parent.value_used(path, path.len() - 1) && !builder(file, call, receiver) { return .None }
+    let assignments: Vec<str> = []
+    for item in pairs.iter() {
+        let pair = item.as_assoc_node()?
+        let key = pair.key()
+        let text = if rn.cops.util.parser_literal.is_sym(key) && key.location().as_slice().ends_with(b":") {
+            ":${file.source.exact_text(key.location().start(), key.location().end() - 1)}"
+        } else { rn.cops.performance.common.text(file, key) }
+        assignments.push("${rn.cops.performance.common.text(file, receiver)}[${text}] = ${rn.cops.performance.common.text(file, pair.value())}")
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Use `${std.text.join(assignments, "; ")}` instead of `${file.source.exact_text(begin, end)}`."
+    let offense = rn.cops.performance.common.offense(file, COP_NAME, move message, begin, end)
+    let replacement = std.text.join(assignments, "\n")
+    if pairs.len() > 1 && file.nodes().parent_node(call.as_node().index()) is .Some(statements) && statements.kind() == .StatementsNode {
+        let start = begin
+        while start > 0 && file.source.raw[start - 1] != 10 { start -= 1 }
+        let pos = start
+        while pos < begin && (file.source.raw[pos] == 32 || file.source.raw[pos] == 9) { pos += 1 }
+        let spaces = file.source.exact_text(start, pos)
+        if file.nodes().parent_node(statements.index()) is .Some(parent) && modifier(parent) is .Some((keyword, condition)) {
+            let indent = " ".repeat(cop.width)
+            let body = replacement.replace("\n", "\n${indent}${spaces}")
+            replacement = "${keyword} ${rn.cops.performance.common.text(file, condition)}\n${spaces}${indent}${body}\n${spaces}end"
+            end = parent.location().end()
+        } else {
+            replacement = replacement.replace("\n", "\n${spaces}")
+        }
+    }
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, file.source.text_bytes(replacement))]))
+}
+
+priv fn modifier(parent: prism.Node) -> Option<(str, prism.Node)> {
+    if parent.as_if_node() is .Some(n) && n.end_keyword_loc().is_none() { return .Some(("if", n.predicate())) }
+    if parent.as_unless_node() is .Some(n) && n.end_keyword_loc().is_none() { return .Some(("unless", n.predicate())) }
+    if parent.as_while_node() is .Some(n) && n.end_keyword_loc().is_none() { return .Some(("while", n.predicate())) }
+    if parent.as_until_node() is .Some(n) && n.end_keyword_loc().is_none() { return .Some(("until", n.predicate())) }
+    .None
+}
+
+priv fn builder(file: rn.cops.FileContext, call: prism.CallNode, receiver: prism.Node) -> bool {
+    let root = receiver
+    while rn.shapes.plain_send(root) is .Some(method) {
+        let .Some(next) = method.receiver() else { return false }
+        root = next
+    }
+    if root.kind() != .LocalVariableReadNode { return false }
+    let .Some(body) = file.nodes().parent_node(call.as_node().index()) else { return false }
+    if body.kind() != .StatementsNode { return false }
+    let .Some(parent) = file.nodes().parent_node(body.index()) else { return false }
+    let .Some(block) = parent.as_block_node() else { return false }
+    let .Some(outer) = file.nodes().parent_node(parent.index()) else { return false }
+    let .Some(each) = outer.as_call_node() else { return false }
+    if each.name().as_slice() != b"each_with_object" || each.is_safe_navigation() || rn.cops.util.arguments.count(each) != 1 { return false }
+    let .Some(params) = block.parameters() else { return false }
+    let .Some(args) = params.as_block_parameters_node() else { return false }
+    let .Some(list) = args.parameters() else { return false }
+    list.requireds().len() == 2 && list.requireds().at(1).location().as_slice() == root.location().as_slice()
+}

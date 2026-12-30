@@ -125,7 +125,9 @@ resolution will produce the same shape.
 - `requires`: features to `require` (`ConfigLoader.loaded_features`), a
   relative one (`./x`, `../x`) already joined to its config file's directory
   as `FeatureLoader` does; `a-b` falls back to `a/b`.
-- `plugins`: plugin names (`ConfigLoader.loaded_plugins`), integrated with
+- `plugins`: plugin names (`ConfigLoader.loaded_plugins`) or, for a bundled
+  plugin, a RuboCop plugin mapping with its absolute `require_path` and
+  `plugin_class_name`. The worker integrates them with
   `Plugin.integrate_plugins` so their cops register and their defaults join
   `ConfigLoader.default_configuration`, which cops read through
   `default_cop_config` (their settings are already merged into `config`).

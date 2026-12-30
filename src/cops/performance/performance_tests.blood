@@ -1,0 +1,124 @@
+namespace rn.cops.performance
+
+priv fn run(name: str, source: str) -> Vec<rn.offense.Offense> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let result = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", "Performance/${name}", source)
+    assert result.errors.is_empty()
+    result.offenses
+}
+
+test "Performance corrections preserve the receiver and surrounding calls" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for (name, source, expected) in [
+            ("ArraySemiInfiniteRangeSlice", "xs[..2]", "xs.take(3)"),
+            ("BigDecimalWithNumericArgument", "BigDecimal(0.25)", "BigDecimal('0.25')"),
+            ("BlockGivenWithExplicitBlock", "def f(&blk); block_given?; end", "def f(&blk); blk; end"),
+            ("Caller", "caller_locations(3)[2]", "caller_locations(5..5).first"),
+            ("CaseWhenSplat", "case n; when *xs, 1 then a; end", "case n; when 1, *xs then a; end"),
+            ("Casecmp", "lhs.downcase != rhs.downcase", "!lhs.casecmp(rhs).zero?"),
+            ("CompareWithBlock", "xs.sort { |x, y| x.name <=> y.name }", "xs.sort_by(&:name)"),
+            ("ConstantRegexp", "/a#{CONST}/i", "/a#{CONST}/io"),
+            ("Count", "xs.reject { |x| x.ok? }.length", "xs.count { |x| !(x.ok?) }"),
+            ("DeletePrefix", "s&.sub!(/\\Afoo/, '')", "s&.delete_prefix!('foo')"),
+            ("DeleteSuffix", "s.gsub(/\\.rb\\z/, '')", "s.delete_suffix('.rb')"),
+            ("Detect", "xs.select(&:ok?).last", "xs.reverse.find(&:ok?)"),
+            ("DoubleStartEndWith", "s.start_with?('x') || s.start_with?('y')", "s.start_with?('x', 'y')"),
+            ("EndWith", "s.match?(/abc\\z/)", "s.end_with?('abc')"),
+            ("FlatMap", "xs.map(&:values).flatten(1)", "xs.flat_map(&:values)"),
+            ("InefficientHashSearch", "h&.keys.include?(key)", "h&.key?(key)"),
+            ("IoReadlines", "io.readlines.each { |l| p l }", "io.each_line { |l| p l }"),
+            ("MapCompact", "xs.map(&:id).compact", "xs.filter_map(&:id)"),
+            ("MapCompact", "xs.map do |x|\n  x.id\nend.compact.sort_by do |id|\n  id\nend", "xs.filter_map do |x|\n  x.id\nend.sort_by do |id|\n  id\nend"),
+            ("RedundantBlockCall", "def f(&block); block.call(x); end", "def f(&block); yield(x); end"),
+            ("RedundantEqualityComparisonBlock", "xs.all? { |x| x.is_a?(String) }", "xs.all?(String)"),
+            ("RedundantMatch", "return if s.match(/abc/)", "return if s =~ /abc/"),
+            ("RedundantMerge", "h = {}; h.merge!(foo: 1)", "h = {}; h[:foo] = 1"),
+            ("RedundantSplitRegexpArgument", "s.split(/\\./)", "s.split(\".\")"),
+            ("RedundantStringChars", "s.chars.first(2)", "s[0...2].chars"),
+            ("RegexpMatch", "return if s !~ /abc/", "return if !/abc/.match?(s)"),
+            ("RegexpMatch", "return if s =~ /x/\nreturn if a =~ /b/\np $1", "return if /x/.match?(s)\nreturn if a =~ /b/\np $1"),
+            ("ReverseEach", "xs.reverse.each { |x| p x }", "xs.reverse_each { |x| p x }"),
+            ("Squeeze", "str.gsub!(/a+/, 'a')", "str.squeeze!('a')"),
+            ("StartWith", "/\\Aabc/ =~ s", "s.start_with?('abc')"),
+            ("StringIdentifierArgument", "attr_accessor 'foo'", "attr_accessor :foo"),
+            ("StringInclude", "s !~ /abc/", "!s.include?('abc')"),
+            ("StringReplacement", "s.gsub(/x/, '')", "s.delete('x')"),
+            ("Sum", "xs.map(&:cost).sum(0)", "xs.sum(&:cost)"),
+            ("TimesMap", "3.times.map { |i| i }", "Array.new(3) { |i| i }"),
+            ("UnfreezeString", "String.new('x').strip", "(+'x').strip"),
+            ("AncestorsInclude", "A::B.ancestors.include?(M)", "A::B <= M"),
+            ("AncestorsInclude", "ancestors.include?(M)", "self <= M"),
+            ("BindCall", "m.bind(obj).(x,y, &f)", "m.bind_call(obj, x, y, &f)"),
+            ("BindCall", "m.bind(obj).call { run }", "m.bind_call(obj) { run }"),
+            ("ConcurrentMonotonicTime", "::Concurrent.monotonic_time(:second)", "Process.clock_gettime(Process::CLOCK_MONOTONIC, :second)"),
+            ("RangeInclude", "(1...n)&.member?(x)", "(1...n)&.cover?(x)"),
+            ("RedundantSortBlock", "a.sort { |x, y| x <=> y }.last", "a.sort.last"),
+            ("ReverseFirst", "a.reverse&.first(3)", "a.last(3)&.reverse"),
+            ("ReverseFirst", "a.reverse.first(__LINE__)", "a.last(__LINE__).reverse"),
+            ("Size", "Array(xs)&.count()", "Array(xs)&.size()"),
+            ("SortReverse", "xs&.sort { _2 <=> _1 }", "xs&.sort&.reverse"),
+            ("StringBytesize", "str&.bytes.length", "str&.bytesize"),
+            ("UriDefaultParser", "::URI::Parser.new().parse(s)", "::URI::DEFAULT_PARSER.parse(s)"),
+            ("ZipWithoutBlock", "xs.map { [it] }", "xs.zip"),
+            ("ZipWithoutBlock", "xs.collect { [_1] }", "xs.zip"),
+        ] {
+            let found = run(name, source)
+            std.test.assert_msg(found.len() == 1, source)
+            std.test.assert_msg(rn.testing.corrected(source, found[0]) == expected, source)
+        }
+    }
+}
+
+test "Performance rejects similar calls with different arguments, scopes or blocks" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for (name, source) in [
+            ("RegexpMatch", "puts $1 if s =~ /a/"),
+            ("RegexpMatch", "if s.match(/a/); p Regexp.last_match; end"),
+            ("RegexpMatch", "if /(?<x>a)/ =~ s; p x; end"),
+            ("RedundantBlockCall", "def f(&b); b.call; b.call(&run); end"),
+            ("BlockGivenWithExplicitBlock", "def f(&b); b = nil; block_given?; end"),
+            ("DoubleStartEndWith", "s.start_with?('x') || s.start_with?(compute)"),
+            ("CollectionLiteralInLoop", "xs.each { |x| [1, 2].include?(x) }"),
+            ("RedundantMerge", "result = h.merge!(a: 1)"),
+            ("StartWith", "s =~ /^abc/"),
+            ("FlatMap", "xs.map(&:items).flatten(2)"),
+            ("ReverseEach", "result = xs.reverse.each { |x| p x }"),
+            ("UnfreezeString", "'abc'.dup"),
+            ("AncestorsInclude", "klass.ancestors.include?(M)"),
+            ("BindCall", "m.bind(obj)&.call"),
+            ("ConcurrentMonotonicTime", "App::Concurrent.monotonic_time"),
+            ("MethodObjectAsBlock", "a.map(&method('run'))"),
+            ("OpenStruct", "App::OpenStruct.new"),
+            ("RangeInclude", "((1..2)).include?(x)"),
+            ("RedundantSortBlock", "xs.sort { |x, y| y <=> x }"),
+            ("ReverseFirst", "xs.reverse.first(n)"),
+            ("Size", "[1].count(&:odd?); [1].count { |x| x }; [1].count(1)"),
+            ("Size", "foo { |xs| xs.to_a.count }; -> { [1].count }"),
+            ("SortReverse", "xs.sort { |x, y| y.key <=> x.key }"),
+            ("StringBytesize", "1.bytes.size; bytes.size; s.bytes.count(0); __LINE__.bytes.size"),
+            ("UriDefaultParser", "URI::Parser.new(options)"),
+            ("ZipWithoutBlock", "xs.map { |x| [x, x] }"),
+        ] {
+            std.test.assert_msg(run(name, source).is_empty(), source)
+        }
+    }
+}
+
+test "Performance diagnostics without corrections have precise ranges" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for (name, source, marked) in [
+            ("ChainArrayAllocation", "xs.sort.reverse", "reverse"),
+            ("CollectionLiteralInLoop", "loop { [1, 2].size }", "[1, 2]"),
+            ("FixedSize", "[1, 2].size", "[1, 2].size"),
+            ("MapMethodChain", "xs.map(&:a).map(&:b)", "map(&:a).map(&:b)"),
+            ("SelectMap", "xs.select(&:ok?).map(&:id)", "select(&:ok?).map(&:id)"),
+            ("IoReadlines", "File.readlines(path).each", "readlines(path).each"),
+            ("OpenStruct", "::OpenStruct.new(x: 1)", "new"),
+            ("MethodObjectAsBlock", "a.map(&obj.method(:run))", "&obj.method(:run)"),
+        ] {
+            let found = run(name, source)
+            std.test.assert_msg(found.len() == 1, source)
+            std.test.assert_msg(source[found[0].begin..found[0].end] == marked, source)
+            std.test.assert_msg(!found[0].correctable, source)
+        }
+    }
+}

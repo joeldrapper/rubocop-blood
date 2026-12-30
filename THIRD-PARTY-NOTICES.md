@@ -2,10 +2,10 @@
 
 The program in this gem contains or derives from the works below.
 
-## RuboCop
+## RuboCop and RuboCop Performance
 
 The cops, messages, default configuration and formatters are ported from
-RuboCop 1.92.3.
+RuboCop 1.92.3 and rubocop-performance 1.27.0.
 
 Copyright (c) 2012-26 Bozhidar Batsov
 

@@ -1,0 +1,49 @@
+/// The two directions of a sort block comparing its arguments with <=>.
+namespace rn.cops.performance.sort_block
+
+@derive(Copy)
+pub struct Configured { reverse: bool, numblocks: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"sort"]) {
+        if call.arguments().is_some() { continue }
+        let .Some(block) = rn.shapes.literal_block(call) else { continue }
+        if !cop.matches(block) { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        let begin = selector.start()
+        let end = block.closing_loc().end()
+        let name = rn.cops.performance.redundant_sort_block.COP_NAME
+        let replacement = "sort"
+        let message = "Use `sort` without block."
+        if cop.reverse {
+            name = rn.cops.performance.sort_reverse.COP_NAME
+            // SortReverse reads loc.dot.source even on a receiverless sort.
+            let .Some(dot) = call.call_operator_loc() else {
+                file.cop_error(rn.cops.CopError { cop: name.clone(), line: .Some(rn.cops.util.line0(file.source, begin) + 1), column: .Some(rn.cops.util.column(file.source, begin)), class: "NoMethodError", message: "undefined method `source' for nil" })
+                continue
+            }
+            replacement = "sort${std.text.from_utf8_lossy(dot.as_slice())}reverse"
+            message = "Use `${replacement}` instead."
+        }
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+        offenses.push(rn.offense.Offense.new(name, move message, begin, end).corrected_by([move edit]))
+    }
+    move offenses
+}
+
+priv fn Configured.matches(cop: Configured, block: prism.BlockNode) -> bool {
+    let .Some((a, b)) = cop.parameters(block) else { return false }
+    let .Some(body) = rn.cops.util.blocks.only_statement(block) else { return false }
+    let .Some(call) = rn.shapes.plain_send(body) else { return false }
+    if call.name().as_slice() != b"<=>" { return false }
+    let .Some(left) = call.receiver() else { return false }
+    let .Some(right) = rn.cops.util.arguments.only_value(call) else { return false }
+    rn.cops.util.block_parameter.reads(left, if cop.reverse { b } else { a }) && rn.cops.util.block_parameter.reads(right, if cop.reverse { a } else { b })
+}
+
+priv fn Configured.parameters(cop: Configured, block: prism.BlockNode) -> Option<([u8], [u8])> from { block } {
+    let parameters = block.parameters()?
+    if cop.numblocks && parameters.as_numbered_parameters_node() is .Some(numbers) && numbers.maximum() == 2 { return .Some((b"_1", b"_2")) }
+    rn.cops.performance.common.pair(block)
+}

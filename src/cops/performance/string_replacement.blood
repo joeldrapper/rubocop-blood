@@ -1,0 +1,56 @@
+namespace rn.cops.performance.string_replacement
+
+pub const COP_NAME: str = "Performance/StringReplacement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceStringReplacement), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceStringReplacement(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"gsub", b"gsub!"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rx.Cache, prism.C } {
+    if rn.cops.util.arguments.count(call) != 2 { return .None }
+    let second = rn.cops.performance.common.string(rn.cops.util.arguments.last(call)?)?
+    if rn.cops.util.char_count(std.bytes.of_str(second), false) > 1 { return .None }
+    let first = rn.cops.util.arguments.first(call)?
+    let text = if rn.cops.performance.common.string(first) is .Some(string) { string.clone() } else {
+        let pattern = source(first)?
+        if !rn.cops.performance.literal_pattern.deterministic(std.bytes.of_str(pattern)) { return .None }
+        rn.cops.performance.literal_pattern.interpret(pattern)
+    }
+    if rn.cops.util.char_count(std.bytes.of_str(text), false) != 1 { return .None }
+    let current = rn.cops.performance.common.method(call)
+    let method = if second == "" { "delete" } else { "tr" }
+    let prefer = if current.ends_with("!") { "${method}!" } else { method.clone() }
+    let selector = call.message_loc()?
+    let (_, end) = rn.shapes.send_range(call)
+    let edits: Vec<rn.offense.Edit> = [rn.cops.performance.common.rename(selector, prefer)]
+    if first.kind() != .StringNode { edits.push(rn.offense.Edit.replace(first.location().start(), first.location().end(), file.source.text_bytes(rn.cops.performance.literal_pattern.quote(text)))) }
+    if second == "" {
+        let suffix: Vec<u8> = if call.closing_loc() is .Some(close) { close.as_slice().to_vec() } else { [] }
+        edits.push(rn.offense.Edit.replace(first.location().end(), end, move suffix))
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use `${prefer}` instead of `${current}`.", selector.start(), end).corrected_by(move edits))
+}
+
+priv fn source(node: prism.Node) -> Option<str> {
+    if rn.cops.performance.common.regexp(node) { return rn.cops.performance.literal_pattern.pattern(node) }
+    let call = rn.shapes.plain_send(node)?
+    let receiver = call.receiver()?
+    if receiver.kind() != .ConstantReadNode || !rn.shapes.is_global_const(receiver, [b"Regexp"]) || (call.name().as_slice() != b"new" && call.name().as_slice() != b"compile") { return .None }
+    let arg = rn.cops.util.arguments.only(call)?
+    if rn.cops.performance.common.regexp(arg) { rn.cops.performance.literal_pattern.pattern(arg) } else { rn.cops.performance.common.string(arg) }
+}

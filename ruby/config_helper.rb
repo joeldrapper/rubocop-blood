@@ -99,12 +99,41 @@ module RuboCopBloodConfigHelper
       'default_config' => encode_ordered(RuboCop::ConfigLoader.default_configuration.to_h),
       'registry' => registry,
       'obsoletion_files' => RuboCop::ConfigObsoletion.files.map(&:to_s),
-      'loaded_plugins' => RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+      'loaded_plugins' => RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name },
+      'bundled_plugins' => @bundled_plugins || {}
     }
   end
 
   # What `Plugin.integrate_plugins` reads from the configuration it is given.
   TargetRubyOnly = Struct.new(:target_ruby_version)
+
+  def bundled?(name)
+    name == 'rubocop-performance' && Gem::Specification.find_all_by_name(name).empty?
+  end
+
+  # Resolve once in the project's gem environment. Workers need the same
+  # absolute require path, even when they run outside this package.
+  def plugin_spec(plugin)
+    name, options = plugin.is_a?(Hash) ? plugin.first : [plugin, {}]
+    return plugin unless bundled?(name) && options.is_a?(Hash)
+    return plugin if options.key?('require_path') || options.key?('plugin_class_name') || !options.fetch('enabled', true)
+
+    @bundled_plugins ||= {}
+    @bundled_plugins[name] = {
+      name => options.merge(
+        'require_path' => File.expand_path('../vendor/rubocop-performance/lib/rubocop-performance', __dir__),
+        'plugin_class_name' => 'RuboCop::Performance::Plugin'
+      )
+    }
+  end
+
+  def integrate_plugins(config, plugins)
+    plugins = Array(plugins) - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
+    return if plugins.empty?
+
+    loaded = RuboCop::Plugin.integrate_plugins(config, plugins.map { |plugin| plugin_spec(plugin) })
+    RuboCop::ConfigLoader.add_loaded_plugins(loaded)
+  end
 
   def handle(req)
     case req['op']
@@ -126,35 +155,28 @@ module RuboCopBloodConfigHelper
     when 'gem_path'
       { 'path' => gem_path(req['gem']) }
     when 'plugins'
-      config = TargetRubyOnly.new(req['target_ruby_version'])
-      plugins = Array(req['plugins']) - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
-      unless plugins.empty?
-        loaded = RuboCop::Plugin.integrate_plugins(config, plugins)
-        RuboCop::ConfigLoader.add_loaded_plugins(loaded)
-      end
+      integrate_plugins(TargetRubyOnly.new(req['target_ruby_version']), req['plugins'])
       state
     when 'require'
       feature = req['feature']
-      if RuboCop::Plugin.plugin_capable?(feature)
+      if bundled?(feature) || RuboCop::Plugin.plugin_capable?(feature)
         warn Rainbow(<<~MESSAGE).yellow
           #{feature} extension supports plugin, specify `plugins: #{feature}` instead of `require: #{feature}` in #{req['path']}.
           For more information, see https://docs.rubocop.org/rubocop/plugin_migration_guide.html.
         MESSAGE
-        config = TargetRubyOnly.new(req['target_ruby_version'])
-        plugins = [feature] - RuboCop::ConfigLoader.loaded_plugins.map { |p| p.about.name }
-        unless plugins.empty?
-          loaded = RuboCop::Plugin.integrate_plugins(config, plugins)
-          RuboCop::ConfigLoader.add_loaded_plugins(loaded)
-        end
+        integrate_plugins(TargetRubyOnly.new(req['target_ruby_version']), [feature])
       else
         RuboCop::FeatureLoader.load(config_directory_path: req['config_dir'], feature: feature)
       end
       state
-    when 'cli_require'
-      RuboCop::Options.new.send(:require_feature, req['feature'])
-      state
-    when 'cli_plugin'
-      RuboCop::Options.new.send(:plugin_feature, req['feature'])
+    when 'cli_require', 'cli_plugin'
+      feature = req['feature']
+      if bundled?(feature) || (feature == 'rubocop-performance' && req['op'] == 'cli_plugin')
+        integrate_plugins(RuboCop::Config.new, [feature])
+      else
+        method = req['op'] == 'cli_plugin' ? :plugin_feature : :require_feature
+        RuboCop::Options.new.send(method, feature)
+      end
       state
     when 'state'
       state

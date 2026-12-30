@@ -1,0 +1,54 @@
+namespace rn.cops.performance.chain_array_allocation
+
+pub const COP_NAME: str = "Performance/ChainArrayAllocation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceChainArrayAllocation), notes: "rubocop-performance 1.27.0" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceChainArrayAllocation(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([
+        b"collect", b"compact", b"flatten", b"map", b"reject", b"reverse",
+        b"rotate", b"select", b"shuffle", b"sort", b"uniq"
+    ]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?
+    let first = receiver.as_call_node()?
+    if first.is_safe_navigation() { return .None }
+    let fm = rn.cops.performance.common.method(first)
+    let sm = rn.cops.performance.common.method(call)
+    let block = rn.shapes.literal_block(first).is_some()
+    if sm == "select" && (!block || rn.shapes.has_parser_args(first)) { return .None }
+    if std.slice.any(["first", "last", "pop", "sample", "shift"], { item => item == fm }) {
+        if block { return .None }
+        let arg = rn.cops.util.arguments.only(first)?
+        if !std.slice.any([prism.Kind.IntegerNode, .LocalVariableReadNode, .InstanceVariableReadNode, .ClassVariableReadNode, .GlobalVariableReadNode], { item => item == arg.kind() }) && rn.shapes.plain_send(arg).is_none() { return .None }
+    } else if fm == "zip" || fm == "product" {
+        if block { return .None }
+    } else if (block && rn.shapes.has_parser_args(first)) || !std.slice.any([
+        "*", "+", "-", "collect", "collect_concat", "compact",
+        "drop", "drop_while", "filter_map", "flat_map", "flatten", "map",
+        "reject", "reverse", "rotate", "select", "shuffle", "sort",
+        "take", "take_while", "transpose", "uniq", "values_at", "|"
+    ], { item => item == fm }) { return .None }
+    let (_, end) = rn.shapes.send_range(call)
+    if file.nodes().has_call_to([b"lazy"]) {
+        for id in receiver.index()..call.as_node().end() {
+            if file.nodes().node(id).as_call_node() is .Some(child) && child.location().start() < end && !child.is_safe_navigation() && child.name().as_slice() == b"lazy" { return .None }
+        }
+    }
+    let message = "Use unchained `${fm}` and `${sm}!` (followed by `return array` if required) instead of chaining `${fm}...${sm}`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, call.message_loc()?.start(), end))
+}

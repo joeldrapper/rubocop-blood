@@ -1,0 +1,84 @@
+namespace rn.cops.performance.sum
+
+pub const COP_NAME: str = "Performance/Sum"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceSum), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceSum(Box.new(Configured { initial: options.is_on("OnlySumOrWithInitialValue"), safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured { initial: bool, safe: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"sum", b"reduce", b"inject"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.name().as_slice() == b"sum" { return map_sum(call, file) }
+    let args = rn.cops.util.arguments.all(call)
+    if args.len() > 2 { return .None }
+    let name = rn.cops.performance.common.method(call)
+    let (_, send_end) = rn.shapes.send_range(call)
+    let (initial, bad, end, warn) = if rn.shapes.literal_block(call) is .Some(block) && args.len() <= 1 && addition(block) {
+        let body = rn.cops.util.blocks.only_statement(block)?
+        let (a, b) = rn.cops.performance.common.pair(block)?
+        let init = if rn.cops.util.arguments.first(call) is .Some(value) { "(${rn.cops.performance.common.text(file, value)})" } else { "" }
+        (rn.cops.util.arguments.first(call), "${name}${init} { |${std.text.from_utf8_lossy(a)}, ${std.text.from_utf8_lossy(b)}| ${rn.cops.performance.common.text(file, body)} }", call.location().end(), false)
+    } else {
+        if args.is_empty() || (cop.initial && args.len() == 1) { return .None }
+        let op = rn.cops.util.arguments.last(call)?
+        let symbol = if op.as_block_argument_node() is .Some(pass) { pass.expression()? } else { op }
+        if !rn.cops.util.parser_literal.is_sym(symbol) || symbol.as_symbol_node()?.unescaped() != b"+" { return .None }
+        let array = call.receiver() is .Some(r) && r.kind() == .ArrayNode
+        if array && call.receiver()?.as_array_node()?.elements().is_empty() { return .None }
+        let init: Option<prism.Node> = if args.len() == 2 { .Some(args[0]) } else { .None }
+        let prefix = if init is .Some(value) { "${rn.cops.performance.common.text(file, value)}, " } else { "" }
+        let operation = if op.kind() == .BlockArgumentNode { "&:+" } else { ":+" }
+        (init, "${name}(${prefix}${operation})", send_end, !array && init.is_none())
+    }
+    let good = sum(file, initial, .None)
+    let suffix = if warn { ", unless calling `${bad}` on an empty array" } else { "" }
+    let message = "Use `${good}` instead of `${bad}`${suffix}."
+    let begin = call.message_loc()?.start()
+    if initial.is_none() && cop.safe { return .Some(rn.cops.performance.common.offense(file, COP_NAME, move message, begin, end)) }
+    .Some(rn.cops.performance.common.replace(file, COP_NAME, move message, begin, end, good))
+}
+
+priv fn addition(block: prism.BlockNode) -> bool {
+    let .Some((a, b)) = rn.cops.performance.common.pair(block) else { return false }
+    let .Some(body) = rn.cops.util.blocks.only_statement(block) else { return false }
+    let .Some(plus) = rn.shapes.plain_send(body) else { return false }
+    if plus.name().as_slice() != b"+" { return false }
+    let .Some(x) = plus.receiver() else { return false }
+    let .Some(y) = rn.cops.util.arguments.only(plus) else { return false }
+    (rn.cops.util.block_argument.is_read(x, a) && rn.cops.util.block_argument.is_read(y, b)) || (rn.cops.util.block_argument.is_read(x, b) && rn.cops.util.block_argument.is_read(y, a))
+}
+
+priv fn sum(file: rn.cops.FileContext, initial: Option<prism.Node>, pass: Option<prism.Node>) -> str {
+    let args: Vec<str> = []
+    if initial is .Some(value) && !(rn.cops.performance.common.integer(file, value) is .Some(n) && n.is_zero()) { args.push(rn.cops.performance.common.text(file, value)) }
+    if pass is .Some(arg) { args.push(rn.cops.performance.common.text(file, arg)) }
+    if args.is_empty() { "sum" } else { "sum(${std.text.join(args, ", ")})" }
+}
+
+priv fn map_sum(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    if call.block().is_some() || rn.cops.util.arguments.count(call) > 1 { return .None }
+    let map = call.receiver()?.as_call_node()?
+    if !rn.cops.performance.common.mapping(map) || !rn.cops.performance.common.enumerable(file, map) { return .None }
+    let dot = if map.call_operator_loc() is .Some(op) { std.text.from_utf8_lossy(op.as_slice()) } else { "" }
+    let good = sum(file, rn.cops.util.arguments.first(call), .None)
+    let message = "Use `${good} { ... }` instead of `${rn.cops.performance.common.method(map)} { ... }${if dot == "" { "." } else { dot.clone() }}${good}`."
+    let (start, end) = rn.shapes.send_range(map)
+    let begin = if map.receiver() is .Some(r) { r.location().end() } else { start }
+    let replacement = "${dot}${sum(file, rn.cops.util.arguments.first(call), rn.cops.util.arguments.block_pass(map))}"
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(begin, end, file.source.text_bytes(replacement)), rn.offense.Edit.remove(map.location().end(), call.location().end())]
+    .Some(rn.cops.performance.common.offense(file, COP_NAME, move message, map.message_loc()?.start(), call.location().end()).corrected_by(move edits))
+}

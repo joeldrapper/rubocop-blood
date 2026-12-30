@@ -1,0 +1,51 @@
+namespace rn.cops.performance.compare_with_block
+
+pub const COP_NAME: str = "Performance/CompareWithBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Ported, native: Option.Some(rn.cops.NativeCop.PerformanceCompareWithBlock), notes: "rubocop-performance 1.27.0" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.PerformanceCompareWithBlock(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"sort", b"sort!", b"min", b"max", b"minmax"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    if call.is_safe_navigation() || rn.shapes.has_parser_args(call) { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let (a, b) = rn.cops.performance.common.pair(block)?
+    let body = rn.shapes.plain_send(rn.cops.util.blocks.only_statement(block)?)?
+    if body.name().as_slice() != b"<=>" { return .None }
+    let left = rn.shapes.plain_send(body.receiver()?)?
+    let right = rn.shapes.plain_send(rn.cops.util.arguments.only(body)?)?
+    if !rn.cops.util.block_argument.is_read(left.receiver()?, a) || !rn.cops.util.block_argument.is_read(right.receiver()?, b) || left.name().as_slice() != right.name().as_slice() { return .None }
+    let method = rn.cops.performance.common.method(left)
+    let (instead, suffix) = if method == "[]" {
+        let key = rn.cops.util.arguments.only(left)?
+        if !rn.cops.util.parser_literal.is_sym(key) && rn.cops.performance.common.string(key).is_none() && rn.cops.performance.common.integer(file, key).is_none() { return .None }
+        if !rn.cops.util.parser_eq.ParserEq.for_file(file).equal(key, rn.cops.util.arguments.only(right)?) { return .None }
+        let text = rn.cops.performance.common.text(file, key)
+        (" { |a| a[${text}] }", "[${text}]")
+    } else {
+        if rn.shapes.has_parser_args(left) || rn.shapes.has_parser_args(right) { return .None }
+        ("(&:${method})", ".${method}")
+    }
+    let name = rn.cops.performance.common.method(call)
+    let preferred = if name == "sort!" { "sort_by!" } else { "${name}_by" }
+    let x = std.text.from_utf8_lossy(a)
+    let y = std.text.from_utf8_lossy(b)
+    let value = "${preferred}${instead}"
+    let message = "Use `${value}` instead of `${name} { |${x}, ${y}| ${x}${suffix} <=> ${y}${suffix} }`."
+    .Some(rn.cops.performance.common.replace(file, COP_NAME, move message, call.message_loc()?.start(), call.location().end(), value))
+}
