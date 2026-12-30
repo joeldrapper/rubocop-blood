@@ -1,981 +1,424 @@
-/// `MultilineExpressionIndentation` (rubocop 1.92.3), shared by
-/// `Layout/MultilineMethodCallIndentation` and
-/// `Layout/MultilineOperationIndentation`, on a Parser-shaped view of
-/// Prism's AST.
+/// `MultilineExpressionIndentation`: the questions the cops for multiline method
+/// calls and operations ask about what is around an expression.
 ///
-/// Upstream's mixin walks Parser nodes and their ancestors, so [`build`]
-/// first makes a small tree that has the Parser shape for everything the
-/// two cops look at:
-///
-/// * a call with a literal block is a `block` node whose first child is the
-///   `send`/`csend` (whose range then ends before the block); `-> {}` is a
-///   `block` around `(send nil :lambda)`; `_1` / `it` blocks are
-///   `numblock` / `itblock` when the target Ruby has them;
-/// * `(...)` and `#{...}` are `begin` nodes with a `loc.begin`; several
-///   statements in a block body are a `begin` without one; `begin ... end`
-///   is `kwbegin`; other statement lists, `else` and `ImplicitNode` wrappers
-///   are transparent;
-/// * keyword arguments are a `hash`, `a.b += 1` is an `op_asgn` around
-///   `(send a :b)` (likewise `||=`, `&&=` and index forms), `a.b, c = ...`
-///   targets are sends;
-/// * `&&`/`and` and `||`/`or` are `and`/`or` nodes, `def`/`defs` are `def`;
-/// * the regexp match of `/(?<x>.)/ =~ y` is not a send
-///   (`match_with_lvasgn`), and the guard of `in pat if cond` is no `if`
-///   (`if_guard`).
-///
-/// Every other Prism node is an opaque node with Prism's range. Nodes are
-/// created in Parser's pre-order, the order upstream's callbacks run in.
-///
-/// [`Expr`] holds the tree with the file and answers the mixin's questions
-/// (upstream's method names); a cop wraps it and adds its own.
+/// They are about Parser's tree, which [Tree] reads from Prism's as they climb.
 namespace rn.cops.mixins.multiline_expression_indentation
 
-// ---------------------------------------------------------------------------
-// The Parser-shaped tree.
+/// `configured_indentation_width`, and what a prefix keyword adds to it.
+@derive(Copy)
+pub struct Widths {
+    pub own: i64
+    keyword: i64
+}
 
-/// No node (the root's parent).
-pub const NONE: u64 = u64.MAX
+pub fn Widths.from_config(options: rn.config.config.CopConfig, config: rn.config.config.Config, style: str) -> Result<Widths, str> {
+    // `validate_config` raises.
+    if style == "aligned" && options.get("IndentationWidth") is .Some(own) && own.truthy() { return .Err("IndentationWidth with EnforcedStyle aligned") }
+    // Only this style adds a width that is not there, and raises.
+    let has_width = config.for_cop("Layout/IndentationWidth") is .Some(shared) && shared.get("Width") is .Some(width) && width.truthy()
+    if style == "indented" && !has_width { return .Err("Layout/IndentationWidth Width is not set") }
+    .Ok(Widths { own: rn.cops.mixins.alignment.configured_indentation_width(options, config)?, keyword: rn.cops.mixins.alignment.layout_width(config)? })
+}
 
-/// The Parser node types the mixin and its cops tell apart.
+/// Whether the target Ruby has `numblock` and `itblock` nodes.
+@derive(Copy)
+pub struct BlockTypes {
+    has_numblock: bool
+    has_itblock: bool
+}
+
+pub fn BlockTypes.from_config(config: rn.config.config.Config) -> BlockTypes { BlockTypes { has_numblock: config.target_ruby_version() >= 2.7, has_itblock: config.it_block() } }
+
+/// `block_type?` for a block with these parameters.
+pub fn BlockTypes.is_plain(types: BlockTypes, parameters: Option<prism.Node>) -> bool {
+    let .Some(node) = parameters else { return true }
+    match node.kind() {
+        .NumberedParametersNode => !types.has_numblock
+        .ItParametersNode => !types.has_itblock
+        _ => true
+    }
+}
+
+/// Whether Prism's `if` is the guard of `in pattern if condition`, which is no
+/// `if` in Parser. The pattern is the first child of an `in`.
+pub fn is_guard(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool { nodes.parent(id) is .Some(parent) && parent + 1 == id && nodes.kind(parent) == .InNode }
+
+/// `begins_its_line?`, without looking the line up.
+pub fn begins_line(raw: [u8], at: u64) -> bool {
+    let start = at
+    while start > 0 && raw[start - 1] != '\n' {
+        if !rn.cops.util.is_space(raw[start - 1]) { return false }
+        start -= 1
+    }
+    true
+}
+
 @derive(Copy, Eq)
-pub enum K {
+pub struct Range {
+    pub begin: u64
+    pub end: u64
+}
+
+priv fn range(location: prism.Location) -> Range { Range { begin: location.start(), end: location.end() } }
+
+priv fn range_of(location: Option<prism.Location>) -> Option<Range> { if location is .Some(found) { .Some(range(found)) } else { .None } }
+
+/// A node of Parser's tree: a Prism node, or the call inside of one. That is the
+/// call of a block, for which Prism has one node, and the `a.b` of `a.b += 1`.
+@derive(Copy, Eq)
+pub struct Node {
+    pub id: u32
+    is_inner: bool
+}
+
+pub fn Node.whole(id: u32) -> Node { Node { id, is_inner: false } }
+
+@derive(Copy, Eq)
+pub enum Kind {
     Send
     Csend
     Block
-    Numblock
-    Itblock
-    Begin
+    /// `numblock` and `itblock`.
+    ParameterlessBlock
+    /// A `begin` with parentheses, or that of an interpolation.
+    Parentheses
     Kwbegin
     Pair
     Hash
     Array
     If
-    While
-    Until
+    Ternary
+    /// `while` and `until`.
+    Loop
     For
     Return
     Splat
     Kwsplat
-    /// Every assignment type (`lvasgn` ... `masgn`, `op_asgn`, `or_asgn`,
-    /// `and_asgn`): its right-hand side is its last child.
-    Asgn
-    And
-    Or
-    /// `def` / `defs`.
-    Def
+    Assignment
     Other
 }
 
-pub fn is_call(k: K) -> bool { k is .Send | .Csend }
+pub fn Kind.is_any_block(kind: Kind) -> bool { kind is .Block | .ParameterlessBlock }
 
-pub fn is_any_block(k: K) -> bool { k is .Block | .Numblock | .Itblock }
-
-/// One Parser-shaped node.
-pub struct PNode {
-    pub kind: K
-    pub start: u64
-    pub end: u64
-    pub parent: u64
-    pub children: Vec<u64>
-    // send / csend
-    pub name: [u8]
-    pub has_recv: bool
-    pub dot: Option<(u64, u64)>
-    pub selector: Option<(u64, u64)>
-    /// `loc.begin` / `loc.end` when they are parentheses.
-    pub lparen: Option<(u64, u64)>
-    pub rparen: Option<(u64, u64)>
-    /// `setter_method?` (`loc.operator`).
-    pub setter: bool
-    // any_block
-    pub bopen: (u64, u64)
-    pub bclose: (u64, u64)
-    pub body: Option<(u64, u64)>
-    // begin
-    pub paren: bool
-    // if / while / until / for / return
-    pub ternary: bool
-    pub keyword: Option<(u64, u64)>
-    pub has_end: bool
-}
-
-pub fn PNode.new(kind: K, start: u64, end: u64, parent: u64) -> PNode {
-    PNode { kind, start, end, parent, children: [], name: b"", has_recv: false, dot: .None, selector: .None, lparen: .None, rparen: .None, setter: false, bopen: (0, 0), bclose: (0, 0), body: .None, paren: false, ternary: false, keyword: .None, has_end: false }
-}
-
-priv fn lr(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-priv fn opt_lr(l: Option<prism.Location>) -> Option<(u64, u64)> {
-    match l {
-        .Some(l) => .Some(lr(l))
-        .None => .None
-    }
-}
-
-pub fn join(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (std.num.min(a.0, b.0), std.num.max(a.1, b.1)) }
-
-priv fn stmts_range(st: prism.StatementsNode) -> Option<(u64, u64)> {
-    let body = st.body()
-    let .Some(first) = body.first() else { return .None }
-    let .Some(last) = body.last() else { return .None }
-    .Some((first.location().start(), last.location().end()))
-}
-
-priv fn opt_stmts_range(st: Option<prism.StatementsNode>) -> Option<(u64, u64)> {
-    match st {
-        .Some(s) => stmts_range(s)
-        .None => .None
-    }
-}
-
-/// Parser's `resbody` expression (`rescue_body_map`).
-priv fn resbody_range(r: prism.RescueNode) -> (u64, u64) {
-    let kw = lr(r.keyword_loc())
-    if opt_stmts_range(r.statements()) is .Some(x) { return (kw.0, x.1) }
-    if r.then_keyword_loc() is .Some(l) { return (kw.0, l.end()) }
-    if r.reference() is .Some(n) { return (kw.0, n.location().end()) }
-    if r.exceptions().last() is .Some(n) { return (kw.0, n.location().end()) }
-    (kw.0, kw.1)
-}
-
-/// The expression of the `rescue` / `ensure` node Parser makes of a body
-/// without `begin` (`eh_keyword_map`).
-priv fn implicit_begin_range(bn: prism.BeginNode) -> Option<(u64, u64)> {
-    let compound = opt_stmts_range(bn.statements())
-    if bn.rescue_clause() is .Some(resc) {
-        let first = resbody_range(resc)
-        let last = first
-        let cur = resc.subsequent()
-        while cur is .Some(r) {
-            last = resbody_range(r)
-            cur = r.subsequent()
-        }
-        let begin = match compound {
-            .Some(c) => c.0
-            .None => first.0
-        }
-        let end = match bn.else_clause() {
-            .Some(el) => match opt_stmts_range(el.statements()) {
-                .Some(r) => r.1
-                .None => el.else_keyword_loc().end()
-            }
-            .None => last.1
-        }
-        compound = .Some((begin, end))
-    } else if bn.else_clause() is .Some(el) {
-        let e = match opt_stmts_range(el.statements()) {
-            .Some(r) => r
-            .None => lr(el.else_keyword_loc())
-        }
-        compound = .Some(match compound {
-            .Some(c) => join(c, e)
-            .None => e
-        })
-    }
-    if bn.ensure_clause() is .Some(en) {
-        let kw = lr(en.ensure_keyword_loc())
-        let begin = match compound {
-            .Some(c) => c.0
-            .None => kw.0
-        }
-        let end = match opt_stmts_range(en.statements()) {
-            .Some(r) => r.1
-            .None => kw.1
-        }
-        compound = .Some((begin, end))
-    }
-    compound
-}
-
-/// A block's `body` range.
-priv fn body_range(body: Option<prism.Node>) -> Option<(u64, u64)> {
-    let .Some(b) = body else { return .None }
-    if b.as_statements_node() is .Some(st) { return stmts_range(st) }
-    if b.as_begin_node() is .Some(bn) && bn.begin_keyword_loc().is_none() { return implicit_begin_range(bn) }
-    .Some(lr(b.location()))
-}
-
-/// Where a call's `send` ends when Prism's range includes its block.
-priv fn call_end_without_block(c: prism.CallNode) -> u64 {
-    let end = c.location().start()
-    if c.closing_loc() is .Some(r) { end = std.num.max(end, r.end()) }
-    if c.message_loc() is .Some(r) { end = std.num.max(end, r.end()) }
-    if c.call_operator_loc() is .Some(r) { end = std.num.max(end, r.end()) }
-    if c.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
-    if c.receiver() is .Some(r) { end = std.num.max(end, r.location().end()) }
-    end
-}
-
-priv struct Builder {
-    src: [u8]
-    nodes: Vec<PNode>
-    stack: Vec<u64>
-    /// `BlockNode` start offset => the `block` node made for its call.
-    pending: Map<u64, u64>
-    /// String interiors and heredoc bodies (`AlignmentCorrector`'s taboo
-    /// ranges).
-    strings: Vec<(u64, u64)>
-    /// The call of a `MatchWriteNode`, which is no send in Parser.
-    match_call: Option<(u64, u64)>
-    /// Starts of the `IfNode`/`UnlessNode`s Prism makes of `in pat if
-    /// cond` guards, which are `if_guard`/`unless_guard` in Parser.
-    guards: Vec<u64>
-    numblock: bool
-    itblock: bool
-}
-
-priv fn Builder.top(self_: Builder) -> u64 {
-    let n = self_.stack.len()
-    if n == 0 { NONE } else { self_.stack[n - 1] }
-}
-
-priv fn Builder.pop(mut self_: Builder) { let _ = (try self_.stack.pop()).ok() }
-
-priv fn Builder.add(mut self_: Builder, kind: K, start: u64, end: u64) -> u64 {
-    let parent = self_.top()
-    let id = self_.nodes.len()
-    self_.nodes.push(PNode.new(kind, start, end, parent))
-    if parent != NONE { self_.nodes[parent].children.push(id) }
-    id
-}
-
-priv fn Builder.block_kind(self_: Builder, params: Option<prism.Node>) -> K {
-    let .Some(p) = params else { return .Block }
-    match p.kind() {
-        .NumberedParametersNode => if self_.numblock { .Numblock } else { .Block }
-        .ItParametersNode => if self_.itblock { .Itblock } else { .Block }
-        _ => .Block
-    }
-}
-
-priv fn Builder.add_block(mut self_: Builder, kind: K, range: (u64, u64), open: prism.Location, close: prism.Location, body: Option<prism.Node>) -> u64 {
-    let b = self_.add(kind, range.0, range.1)
-    self_.nodes[b].bopen = lr(open)
-    self_.nodes[b].bclose = lr(close)
-    self_.nodes[b].body = body_range(body)
-    b
-}
-
-priv fn Builder.line_start(self_: Builder, pos: u64) -> u64 {
-    let i = pos
-    while i > 0 && self_.src[i - 1] != '\n' { i -= 1 }
-    i
-}
-
-/// Records a string literal's taboo range. `first` is where the first line
-/// of a heredoc body's first part is looked for, `otherwise` its start when it
-/// has none.
-priv fn Builder.string(mut self_: Builder, open: Option<prism.Location>, close: Option<prism.Location>, first: Option<u64>, otherwise: u64) {
-    let .Some(open) = open else { return }
-    let .Some(close) = close else { return }
-    if open.as_slice().starts_with(b"<<") {
-        // heredoc_body.join(heredoc_end): the body through the end of
-        // the terminator (without its line break).
-        let end = close.end()
-        while end > close.start() && (self_.src[end - 1] == '\n' || self_.src[end - 1] == '\r') { end -= 1 }
-        let begin = match first {
-            .Some(p) => self_.line_start(p)
-            .None => otherwise
-        }
-        self_.strings.push((begin, end))
-    } else {
-        self_.strings.push((open.end(), close.start()))
-    }
-}
-
-priv fn Builder.enter_call(mut self_: Builder, c: prism.CallNode, s: u64, e: u64) -> u64 {
-    if self_.match_call is .Some(m) && m.0 == s && m.1 == e {
-        self_.match_call = .None
-        return self_.top()
-    }
-    let send_end = e
-    let has_block = false
-    if c.block() is .Some(blk) && blk.as_block_node() is .Some(bn) {
-        let kind = self_.block_kind(bn.parameters())
-        let b = self_.add_block(kind, (s, e), bn.opening_loc(), bn.closing_loc(), bn.body())
-        self_.pending.insert(bn.location().start(), b)
-        send_end = call_end_without_block(c)
-        self_.stack.push(b)
-        has_block = true
-    }
-    let kind: K = if c.is_safe_navigation() { .Csend } else { .Send }
-    let id = self_.add(kind, s, send_end)
-    if has_block { self_.pop() }
-    self_.nodes[id].has_recv = c.receiver().is_some()
-    self_.nodes[id].name = c.name().as_slice()
-    self_.nodes[id].dot = opt_lr(c.call_operator_loc())
-    self_.nodes[id].selector = opt_lr(c.message_loc())
-    if c.opening_loc() is .Some(o) && c.closing_loc() is .Some(cl) && o.as_slice() == b"(" {
-        self_.nodes[id].lparen = .Some(lr(o))
-        self_.nodes[id].rparen = .Some(lr(cl))
-    }
-    self_.nodes[id].setter = c.equal_loc().is_some()
-    id
-}
-
-/// A node with a literal block that is not a `CallNode` (`super`).
-priv fn Builder.enter_with_block(mut self_: Builder, s: u64, e: u64, block: Option<prism.Node>, own_end: u64) -> u64 {
-    if block is .Some(blk) && blk.as_block_node() is .Some(bn) {
-        let kind = self_.block_kind(bn.parameters())
-        let b = self_.add_block(kind, (s, e), bn.opening_loc(), bn.closing_loc(), bn.body())
-        self_.pending.insert(bn.location().start(), b)
-        self_.stack.push(b)
-        let x = self_.add(.Other, s, own_end)
-        self_.pop()
-        return x
-    }
-    self_.add(.Other, s, e)
-}
-
-priv fn Builder.keyword(mut self_: Builder, kind: K, s: u64, e: u64, kw: Option<prism.Location>) -> u64 {
-    let id = self_.add(kind, s, e)
-    self_.nodes[id].keyword = opt_lr(kw)
-    id
-}
-
-/// The node Parser has for `node`, which becomes the parent of its children.
-priv fn Builder.enter(mut self_: Builder, node: prism.Node) {
-    let (s, e) = lr(node.location())
-    let id = match node.kind() {
-        .ProgramNode | .ElseNode | .ImplicitNode | .ShareableConstantNode | .ArgumentsNode => self_.top()
-        .StatementsNode => {
-            let st = rs.opt.unwrap(node.as_statements_node())
-            let top = self_.top()
-            if st.body().len() > 1 && top != NONE && is_any_block(self_.nodes[top].kind) {
-                let r = match stmts_range(st) {
-                    .Some(r) => r
-                    .None => (s, e)
-                }
-                self_.add(.Begin, r.0, r.1)
-            } else {
-                top
-            }
-        }
-        .CallNode => self_.enter_call(rs.opt.unwrap(node.as_call_node()), s, e)
-        .BlockNode => match self_.pending.remove(s) {
-            .Some(b) => b
-            .None => self_.add(.Other, s, e)
-        }
-        .LambdaNode => {
-            let l = rs.opt.unwrap(node.as_lambda_node())
-            let kind = self_.block_kind(l.parameters())
-            let b = self_.add_block(kind, (s, e), l.opening_loc(), l.closing_loc(), l.body())
-            self_.stack.push(b)
-            let op = lr(l.operator_loc())
-            let snd = self_.add(.Send, op.0, op.1)
-            self_.pop()
-            self_.nodes[snd].name = b"lambda"
-            self_.nodes[snd].selector = .Some(op)
-            b
-        }
-        .SuperNode => {
-            let sn = rs.opt.unwrap(node.as_super_node())
-            let own_end = sn.keyword_loc().end()
-            if sn.rparen_loc() is .Some(r) {
-                own_end = r.end()
-                if sn.arguments() is .Some(a) { own_end = std.num.max(own_end, a.location().end()) }
-            } else if sn.arguments() is .Some(a) {
-                own_end = a.location().end()
-            }
-            self_.enter_with_block(s, e, sn.block(), own_end)
-        }
-        .ForwardingSuperNode => {
-            let sn = rs.opt.unwrap(node.as_forwarding_super_node())
-            let own_end = sn.keyword_loc().end()
-            let block: Option<prism.Node> = match sn.block() {
-                .Some(b) => .Some(b.as_node())
-                .None => .None
-            }
-            self_.enter_with_block(s, e, block, own_end)
-        }
-        .ParenthesesNode | .EmbeddedStatementsNode => {
-            let id = self_.add(.Begin, s, e)
-            self_.nodes[id].paren = true
-            id
-        }
-        .BeginNode => {
-            let b = rs.opt.unwrap(node.as_begin_node())
-            let top = self_.top()
-            if b.begin_keyword_loc().is_some() {
-                self_.add(.Kwbegin, s, e)
-            } else if top != NONE && is_any_block(self_.nodes[top].kind) {
-                let r = match implicit_begin_range(b) {
-                    .Some(r) => r
-                    .None => (s, e)
-                }
-                self_.add(.Other, r.0, r.1)
-            } else {
-                top
-            }
-        }
-        .InNode => {
-            let p = rs.opt.unwrap(node.as_in_node()).pattern()
-            if p.kind() is .IfNode | .UnlessNode { self_.guards.push(p.location().start()) }
-            self_.add(.Other, s, e)
-        }
-        .IfNode => {
-            if self_.guards.contains(s) {
-                self_.add(.Other, s, e)
-            } else {
-                let n = rs.opt.unwrap(node.as_if_node())
-                let id = self_.keyword(.If, s, e, n.if_keyword_loc())
-                self_.nodes[id].ternary = n.if_keyword_loc().is_none()
-                self_.nodes[id].has_end = n.end_keyword_loc().is_some()
-                id
-            }
-        }
-        .UnlessNode => {
-            if self_.guards.contains(s) {
-                self_.add(.Other, s, e)
-            } else {
-                let n = rs.opt.unwrap(node.as_unless_node())
-                let id = self_.keyword(.If, s, e, .Some(n.unless_keyword_loc()))
-                self_.nodes[id].has_end = n.end_keyword_loc().is_some()
-                id
-            }
-        }
-        .WhileNode => {
-            let n = rs.opt.unwrap(node.as_while_node())
-            if n.is_begin_modifier() { self_.add(.Other, s, e) } else { self_.keyword(.While, s, e, .Some(n.while_keyword_loc())) }
-        }
-        .UntilNode => {
-            let n = rs.opt.unwrap(node.as_until_node())
-            if n.is_begin_modifier() { self_.add(.Other, s, e) } else { self_.keyword(.Until, s, e, .Some(n.until_keyword_loc())) }
-        }
-        .ForNode => self_.keyword(.For, s, e, .Some(rs.opt.unwrap(node.as_for_node()).for_keyword_loc()))
-        .ReturnNode => self_.keyword(.Return, s, e, .Some(rs.opt.unwrap(node.as_return_node()).keyword_loc()))
-        .HashNode | .KeywordHashNode => self_.add(.Hash, s, e)
-        .AssocNode => self_.add(.Pair, s, e)
-        .AssocSplatNode => self_.add(.Kwsplat, s, e)
-        .SplatNode => self_.add(.Splat, s, e)
-        .ArrayNode => self_.add(.Array, s, e)
-        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode | .LocalVariableOperatorWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode | .InstanceVariableOperatorWriteNode | .InstanceVariableOrWriteNode | .InstanceVariableAndWriteNode | .ClassVariableOperatorWriteNode | .ClassVariableOrWriteNode | .ClassVariableAndWriteNode | .GlobalVariableOperatorWriteNode | .GlobalVariableOrWriteNode | .GlobalVariableAndWriteNode | .ConstantOperatorWriteNode | .ConstantOrWriteNode | .ConstantAndWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => self_.add(.Asgn, s, e)
-        .CallTargetNode => {
-            let c = rs.opt.unwrap(node.as_call_target_node())
-            let kind: K = if c.is_safe_navigation() { .Csend } else { .Send }
-            let id = self_.add(kind, s, e)
-            self_.nodes[id].has_recv = true
-            self_.nodes[id].name = c.name().as_slice()
-            self_.nodes[id].dot = .Some(lr(c.call_operator_loc()))
-            self_.nodes[id].selector = .Some(lr(c.message_loc()))
-            id
-        }
-        .IndexTargetNode => {
-            let c = rs.opt.unwrap(node.as_index_target_node())
-            let id = self_.add(.Send, s, e)
-            self_.nodes[id].has_recv = true
-            self_.nodes[id].name = b"[]="
-            self_.nodes[id].selector = .Some((c.opening_loc().start(), c.closing_loc().end()))
-            id
-        }
-        .MatchWriteNode => {
-            let m = rs.opt.unwrap(node.as_match_write_node())
-            self_.match_call = .Some(lr(m.call().location()))
-            self_.add(.Other, s, e)
-        }
-        .StringNode => {
-            let n = rs.opt.unwrap(node.as_string_node())
-            let content = n.content_loc().start()
-            self_.string(n.opening_loc(), n.closing_loc(), .None, content)
-            self_.add(.Other, s, e)
-        }
-        .XStringNode => {
-            let n = rs.opt.unwrap(node.as_x_string_node())
-            let content = n.content_loc().start()
-            self_.string(.Some(n.opening_loc()), .Some(n.closing_loc()), .None, content)
-            self_.add(.Other, s, e)
-        }
-        .InterpolatedStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_string_node())
-            let first: Option<u64> = match n.parts().first() {
-                .Some(p) => .Some(p.location().start())
-                .None => .None
-            }
-            let cstart = match n.closing_loc() {
-                .Some(c) => c.start()
-                .None => 0
-            }
-            self_.string(n.opening_loc(), n.closing_loc(), first, cstart)
-            self_.add(.Other, s, e)
-        }
-        .InterpolatedXStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_x_string_node())
-            let first: Option<u64> = match n.parts().first() {
-                .Some(p) => .Some(p.location().start())
-                .None => .None
-            }
-            let close = n.closing_loc()
-            self_.string(.Some(n.opening_loc()), .Some(close), first, close.start())
-            self_.add(.Other, s, e)
-        }
-        .AndNode => self_.add(.And, s, e)
-        .OrNode => self_.add(.Or, s, e)
-        .DefNode => self_.add(.Def, s, e)
-        _ => self_.add(.Other, s, e)
-    }
-    self_.stack.push(id)
-}
-
-/// Visits `node` as Prism's visitor does through a generic field, with the
-/// enter and leave hooks.
-priv fn Builder.visit(mut self_: Builder, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) {
-    self_.enter(node)
-    self_.visit_direct(nodes, node)
-    self_.pop()
-}
-
-/// The node's own visit method: its children, without its hooks.
-priv fn Builder.visit_direct(mut self_: Builder, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) {
-    match node.kind() {
-        .ForwardingSuperNode => {
-            if rs.opt.unwrap(node.as_forwarding_super_node()).block() is .Some(b) { self_.visit(nodes, b.as_node()) }
-        }
-        .CallOperatorWriteNode => {
-            let w = rs.opt.unwrap(node.as_call_operator_write_node())
-            self_.virtual_call(nodes, w.receiver(), w.call_operator_loc(), w.message_loc(), w.read_name().as_slice(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        .CallOrWriteNode => {
-            let w = rs.opt.unwrap(node.as_call_or_write_node())
-            self_.virtual_call(nodes, w.receiver(), w.call_operator_loc(), w.message_loc(), w.read_name().as_slice(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        .CallAndWriteNode => {
-            let w = rs.opt.unwrap(node.as_call_and_write_node())
-            self_.virtual_call(nodes, w.receiver(), w.call_operator_loc(), w.message_loc(), w.read_name().as_slice(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        .IndexOperatorWriteNode => {
-            let w = rs.opt.unwrap(node.as_index_operator_write_node())
-            self_.virtual_index(nodes, w.receiver(), w.call_operator_loc(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        .IndexOrWriteNode => {
-            let w = rs.opt.unwrap(node.as_index_or_write_node())
-            self_.virtual_index(nodes, w.receiver(), w.call_operator_loc(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        .IndexAndWriteNode => {
-            let w = rs.opt.unwrap(node.as_index_and_write_node())
-            self_.virtual_index(nodes, w.receiver(), w.call_operator_loc(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block(), w.is_safe_navigation())
-            self_.visit(nodes, w.value())
-        }
-        _ => {
-            let id = node.index()
-            let end = nodes.end(id)
-            let at = id + 1
-            while at < end {
-                if nodes.entered(at) { self_.visit(nodes, nodes.node(at)) } else { self_.visit_direct(nodes, nodes.node(at)) }
-                at = nodes.end(at)
-            }
-        }
-    }
-}
-
-/// The `send` of `recv.name op= value` (Parser: `(op_asgn (send recv
-/// :name) ...)`), under the assignment node on the stack.
-priv fn Builder.virtual_call(mut self_: Builder, nodes: rn.cops.nodes.NodeIndex, receiver: Option<prism.Node>, dot: Option<prism.Location>, message: Option<prism.Location>, name: [u8], safe: bool) {
-    let dot = opt_lr(dot)
-    let message = opt_lr(message)
-    let start = if receiver is .Some(r) {
-        r.location().start()
-    } else if message is .Some(m) {
-        m.0
-    } else {
-        0
-    }
-    let end = if message is .Some(m) {
-        m.1
-    } else if dot is .Some(d) {
-        d.1
-    } else {
-        start
-    }
-    let kind: K = if safe { .Csend } else { .Send }
-    let id = self_.add(kind, start, end)
-    self_.nodes[id].has_recv = receiver.is_some()
-    self_.nodes[id].name = name
-    self_.nodes[id].dot = dot
-    self_.nodes[id].selector = message
-    self_.stack.push(id)
-    if receiver is .Some(r) { self_.visit(nodes, r) }
-    self_.pop()
-}
-
-/// The `send` of `recv[args] op= value`.
-priv fn Builder.virtual_index(mut self_: Builder, nodes: rn.cops.nodes.NodeIndex, receiver: Option<prism.Node>, dot: Option<prism.Location>, open: prism.Location, args: Option<prism.ArgumentsNode>, close: prism.Location, block: Option<prism.BlockArgumentNode>, safe: bool) {
-    let start = match receiver {
-        .Some(r) => r.location().start()
-        .None => open.start()
-    }
-    let end = close.end()
-    let kind: K = if safe { .Csend } else { .Send }
-    let id = self_.add(kind, start, end)
-    self_.nodes[id].has_recv = receiver.is_some()
-    self_.nodes[id].name = b"[]"
-    self_.nodes[id].dot = opt_lr(dot)
-    self_.nodes[id].selector = .Some((open.start(), end))
-    self_.stack.push(id)
-    if receiver is .Some(r) { self_.visit(nodes, r) }
-    if args is .Some(a) {
-        let list = a.arguments()
-        for i in 0..list.len() { self_.visit(nodes, list.at(i)) }
-    }
-    if block is .Some(b) { self_.visit(nodes, b.as_node()) }
-    self_.pop()
-}
-
-/// The Parser-shaped tree of one file.
-pub struct Tree {
-    /// In creation order (Parser's pre-order).
-    pub nodes: Vec<PNode>
-    /// String interiors and heredoc bodies (`AlignmentCorrector`'s taboo
-    /// ranges).
-    pub strings: Vec<(u64, u64)>
-}
-
-/// Builds the tree of `root`; `numblock` / `itblock`: whether the target
-/// Ruby parses `_1` / `it` blocks as `numblock` / `itblock`.
-pub fn build(src: [u8], root: prism.Node, numblock: bool, itblock: bool) -> Tree {
-    let b = Builder { src, nodes: [], stack: [], pending: Map.new(), strings: [], match_call: .None, guards: [], numblock, itblock }
-    b.visit(rn.cops.nodes.NodeIndex.build(root), root)
-    Tree { nodes: b.nodes.clone(), strings: b.strings.clone() }
-}
-
-// ---------------------------------------------------------------------------
-// Configuration.
-
-priv fn int_param(v: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
-    let .Some(value) = v else { return .Ok(.None) }
-    match value {
-        .Nil => .Ok(.None)
-        .Int(i) => .Ok(.Some(i))
-        _ => .Err("unsupported integer parameter ${value.to_s()}")
-    }
-}
-
-/// `(configured_indentation_width, Layout/IndentationWidth Width)`, or
-/// `Err` (the cop then runs in the bridge) for a value that is not an
-/// integer or a missing `Width`.
-pub fn indentation_widths(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<(i64, i64), str> {
-    let own = match int_param(cop_config.get("IndentationWidth")) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e.clone())
-    }
-    let base: Option<i64> = .None
-    if config.for_cop("Layout/IndentationWidth") is .Some(c) {
-        match int_param(c.get("Width")) {
-            .Ok(v) => { base = v }
-            .Err(e) => return .Err(e.clone())
-        }
-    }
-    let .Some(base_width) = base else { return .Err("Layout/IndentationWidth Width is not set") }
-    let width = match own {
-        .Some(w) => w
-        .None => base_width
-    }
-    .Ok((width, base_width))
-}
-
-// ---------------------------------------------------------------------------
-// Shared helpers.
-
-/// `begins_its_line?` for a range starting at `pos`.
-pub fn begins_line(src: [u8], pos: u64) -> bool {
-    let i = pos
-    while i > 0 {
-        let b = src[i - 1]
-        if b == '\n' { return true }
-        if !rn.cops.util.is_space(b) { return false }
-        i -= 1
-    }
-    true
-}
-
-/// rubocop-ast's `OPERATOR_METHODS`.
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
-
-/// rubocop-ast's `COMPARISON_OPERATORS`.
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
-
-/// `within_node?(inner, outer)` on ranges.
-pub fn within(inner: (u64, u64), outer: (u64, u64)) -> bool { inner.0 >= outer.0 && inner.1 <= outer.1 }
-
-/// `argument_in_method_call`'s `kind`.
-@derive(Copy, Eq)
-pub enum ArgKind {
-    WithParentheses
-    WithOrWithoutParentheses
-}
-
-/// The tree with its file, and the mixin's methods.
+/// A `send` or `csend`.
 @derive(Copy)
-pub struct Expr {
-    pub t: [PNode]
-    pub src: [u8]
-    pub idx: view rn.source.LineIndex
-    /// `configured_indentation_width`.
-    pub width: i64
-    /// `Layout/IndentationWidth` `Width` (the extra indentation after a
-    /// prefix keyword).
-    pub base_width: i64
+pub struct Send {
+    pub name: [u8]
+    pub receiver: Option<Node>
+    pub dot: Option<Range>
+    pub selector: Option<Range>
+    /// From the opening parenthesis to the closing one.
+    pub parentheses: Option<Range>
+    is_safe_navigation: bool
 }
 
-pub fn Expr.kind(self_: Expr, n: u64) -> K { self_.t[n].kind }
-
-pub fn Expr.parent(self_: Expr, n: u64) -> Option<u64> {
-    let p = self_.t[n].parent
-    if p != NONE { .Some(p) } else { .None }
+/// The dot and the selector, or the parenthesis of `a.()` (`dot_with_method_name`).
+pub fn Send.dot_with_name(send: Send) -> Option<Range> {
+    let dot = send.dot?
+    if send.selector is .Some(selector) { return .Some(Range { begin: dot.begin, end: selector.end }) }
+    .Some(Range { begin: dot.begin, end: send.parentheses?.begin + 1 })
 }
 
-/// The parents of `n`, innermost first.
-pub fn Expr.ancestors(self_: Expr, n: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let p = self_.t[n].parent
-    while p != NONE {
-        out.push(p)
-        p = self_.t[p].parent
-    }
-    move out
+/// `assignment_method?`.
+priv fn Send.is_assignment(send: Send) -> bool { send.name.ends_with(b"=") && !(send.name == b"==" || send.name == b"===" || send.name == b"!=" || send.name == b"<=" || send.name == b">=") }
+
+@derive(Copy)
+pub struct Tree {
+    pub source: view rn.source.SourceFile
+    pub nodes: rn.cops.nodes.NodeIndex
+    types: BlockTypes
+    widths: Widths
 }
 
-pub fn Expr.range(self_: Expr, n: u64) -> (u64, u64) { (self_.t[n].start, self_.t[n].end) }
+pub fn Tree.new(file: rn.cops.FileContext, types: BlockTypes, widths: Widths) -> Tree { Tree { source: file.source, nodes: file.nodes(), types, widths } }
 
-pub fn Expr.line(self_: Expr, pos: u64) -> u64 { self_.idx.line_of(pos) }
+/// The call at a Prism node that has one.
+pub fn Tree.call_at(tree: Tree, id: u32) -> Node { Node { id, is_inner: literal_block(tree.nodes.node(id)).is_some() || is_call_write(tree.nodes.kind(id)) } }
 
-pub fn Expr.col(self_: Expr, pos: u64) -> i64 { self_.idx.line_col(pos).1.to_i64() }
-
-pub fn Expr.first_line(self_: Expr, n: u64) -> u64 { self_.line(self_.t[n].start) }
-
-pub fn Expr.last_line(self_: Expr, n: u64) -> u64 { self_.line(self_.t[n].end) }
-
-pub fn Expr.text(self_: Expr, r: (u64, u64)) -> [u8] { self_.src[r.0..r.1] }
-
-/// `Node#receiver` / `SendNode#receiver`.
-pub fn Expr.receiver(self_: Expr, n: u64) -> Option<u64> {
-    match self_.t[n].kind {
-        .Send | .Csend => if self_.t[n].has_recv && !self_.t[n].children.is_empty() { .Some(self_.t[n].children[0]) } else { .None }
-        .Block | .Numblock | .Itblock => {
-            let .Some(s) = self_.send_node(n) else { return .None }
-            if is_call(self_.kind(s)) { self_.receiver(s) } else { .None }
-        }
+priv fn literal_block(node: prism.Node) -> Option<prism.BlockNode> {
+    match node.kind() {
+        .CallNode => node.as_call_node()?.block()?.as_block_node()
+        .SuperNode => node.as_super_node()?.block()?.as_block_node()
+        .ForwardingSuperNode => node.as_forwarding_super_node()?.block()
         _ => .None
     }
 }
 
-pub fn Expr.send_node(self_: Expr, b: u64) -> Option<u64> {
-    if self_.t[b].children.is_empty() { .None } else { .Some(self_.t[b].children[0]) }
+priv fn is_call_write(kind: prism.Kind) -> bool { kind is .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode }
+
+/// The parent, leaving out a `begin` of several statements.
+pub fn Tree.parent(tree: Tree, node: Node) -> Option<Node> {
+    if node.is_inner { return .Some(Node.whole(node.id)) }
+    let nodes = tree.nodes
+    let child = node.id
+    let parent = nodes.parent(child)?
+    while is_unknown_to_parser(nodes, parent) {
+        child = parent
+        parent = nodes.parent(parent)?
+    }
+    if nodes.kind(parent) == .BlockNode { return .Some(Node.whole(nodes.parent(parent)?)) }
+    let is_inner = if is_call_write(nodes.kind(parent)) { nodes.end(child) != nodes.end(parent) } else { literal_block(nodes.node(parent)).is_some() }
+    .Some(Node { id: parent, is_inner })
 }
 
-pub fn Expr.block_node(self_: Expr, s: u64) -> Option<u64> {
-    let .Some(p) = self_.parent(s) else { return .None }
-    if is_any_block(self_.kind(p)) && self_.send_node(p) is .Some(x) && x == s { .Some(p) } else { .None }
+priv fn is_unknown_to_parser(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match nodes.kind(id) {
+        .StatementsNode | .ElseNode | .ArgumentsNode | .ImplicitNode | .ShareableConstantNode | .ProgramNode => true
+        // The `=~` of a `match_with_lvasgn`.
+        .CallNode => !nodes.entered(id)
+        _ => false
+    }
 }
 
-pub fn Expr.unwrap_block(self_: Expr, n: Option<u64>) -> Option<u64> {
-    let .Some(n) = n else { return .None }
-    if is_any_block(self_.kind(n)) { self_.send_node(n) } else { .Some(n) }
+pub fn Tree.kind(tree: Tree, node: Node) -> Kind {
+    if tree.send(node) is .Some(send) { return if send.is_safe_navigation { .Csend } else { .Send } }
+    let found = tree.nodes.node(node.id)
+    match found.kind() {
+        .CallNode | .SuperNode | .ForwardingSuperNode => {
+            if node.is_inner { return .Other }
+            let .Some(block) = literal_block(found) else { return .Other }
+            tree.block_kind(block.parameters())
+        }
+        .LambdaNode => if found.as_lambda_node() is .Some(lambda) { tree.block_kind(lambda.parameters()) } else { .Other }
+        .ParenthesesNode | .EmbeddedStatementsNode => .Parentheses
+        .BeginNode => if found.as_begin_node() is .Some(body) && body.begin_keyword_loc().is_some() { .Kwbegin } else { .Other }
+        .AssocNode => .Pair
+        .HashNode | .KeywordHashNode => .Hash
+        .ArrayNode => .Array
+        .IfNode => {
+            if is_guard(tree.nodes, node.id) { return .Other }
+            if found.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_none() { .Ternary } else { .If }
+        }
+        .UnlessNode => if is_guard(tree.nodes, node.id) { .Other } else { .If }
+        // `begin ... end while` is a `while_post`.
+        .WhileNode => if found.as_while_node() is .Some(repeat) && repeat.is_begin_modifier() { .Other } else { .Loop }
+        .UntilNode => if found.as_until_node() is .Some(repeat) && repeat.is_begin_modifier() { .Other } else { .Loop }
+        .ForNode => .For
+        .ReturnNode => .Return
+        .SplatNode => .Splat
+        .AssocSplatNode => .Kwsplat
+        _ => if rn.cops.mixins.assignment.Assignment.of(found).is_some() { .Assignment } else { .Other }
+    }
 }
 
-pub fn Expr.dot(self_: Expr, n: u64) -> Option<(u64, u64)> { if is_call(self_.kind(n)) { self_.t[n].dot } else { .None } }
+priv fn Tree.block_kind(tree: Tree, parameters: Option<prism.Node>) -> Kind { if tree.types.is_plain(parameters) { .Block } else { .ParameterlessBlock } }
 
-pub fn Expr.selector(self_: Expr, n: u64) -> Option<(u64, u64)> {
-    if is_call(self_.kind(n)) { self_.t[n].selector } else { .None }
+pub fn Tree.send(tree: Tree, node: Node) -> Option<Send> {
+    let found = tree.nodes.node(node.id)
+    if !node.is_inner && is_call_write(found.kind()) { return .None }
+    match found.kind() {
+        .CallNode => {
+            let call = found.as_call_node()?
+            if !node.is_inner && literal_block(found).is_some() { return .None }
+            let parentheses: Option<Range> = if call.opening_loc() is .Some(open) && open.as_slice() == b"(" && call.closing_loc() is .Some(close) { .Some(Range { begin: open.start(), end: close.end() }) } else { .None }
+            .Some(Send { name: call.name().as_slice(), receiver: whole(call.receiver()), dot: range_of(call.call_operator_loc()), selector: range_of(call.message_loc()), parentheses, is_safe_navigation: call.is_safe_navigation() })
+        }
+        .LambdaNode => if node.is_inner { written(b"lambda", .None, .None, range_of(.Some(found.as_lambda_node()?.operator_loc())), false) } else { .None }
+        .CallTargetNode => { let call = found.as_call_target_node()?; written(call.name().as_slice(), .Some(call.receiver()), .Some(call.call_operator_loc()), .Some(range(call.message_loc())), call.is_safe_navigation()) }
+        .IndexTargetNode => { let call = found.as_index_target_node()?; written(b"[]=", .Some(call.receiver()), .None, brackets(call.opening_loc(), call.closing_loc()), false) }
+        .CallOperatorWriteNode => { let call = found.as_call_operator_write_node()?; written(call.read_name().as_slice(), call.receiver(), call.call_operator_loc(), range_of(call.message_loc()), call.is_safe_navigation()) }
+        .CallOrWriteNode => { let call = found.as_call_or_write_node()?; written(call.read_name().as_slice(), call.receiver(), call.call_operator_loc(), range_of(call.message_loc()), call.is_safe_navigation()) }
+        .CallAndWriteNode => { let call = found.as_call_and_write_node()?; written(call.read_name().as_slice(), call.receiver(), call.call_operator_loc(), range_of(call.message_loc()), call.is_safe_navigation()) }
+        .IndexOperatorWriteNode => { let call = found.as_index_operator_write_node()?; written(b"[]", call.receiver(), call.call_operator_loc(), brackets(call.opening_loc(), call.closing_loc()), call.is_safe_navigation()) }
+        .IndexOrWriteNode => { let call = found.as_index_or_write_node()?; written(b"[]", call.receiver(), call.call_operator_loc(), brackets(call.opening_loc(), call.closing_loc()), call.is_safe_navigation()) }
+        .IndexAndWriteNode => { let call = found.as_index_and_write_node()?; written(b"[]", call.receiver(), call.call_operator_loc(), brackets(call.opening_loc(), call.closing_loc()), call.is_safe_navigation()) }
+        _ => .None
+    }
 }
 
-pub fn Expr.args(self_: Expr, n: u64) -> [u64] {
-    let skip: u64 = if self_.t[n].has_recv && !self_.t[n].children.is_empty() { 1 } else { 0 }
-    self_.t[n].children[skip..]
+/// A call without parentheses.
+priv fn written(name: [u8], receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<Range>, is_safe_navigation: bool) -> Option<Send> {
+    .Some(Send { name, receiver: whole(receiver), dot: range_of(dot), selector, parentheses: .None, is_safe_navigation })
+}
+
+priv fn whole(node: Option<prism.Node>) -> Option<Node> { if node is .Some(found) { .Some(Node.whole(found.index())) } else { .None } }
+
+priv fn brackets(open: prism.Location, close: prism.Location) -> Option<Range> { .Some(Range { begin: open.start(), end: close.end() }) }
+
+/// `receiver`, which a block has from its call.
+pub fn Tree.receiver(tree: Tree, node: Node) -> Option<Node> { tree.send(tree.without_block(node))?.receiver }
+
+/// `unwrap_block_node`.
+pub fn Tree.without_block(tree: Tree, node: Node) -> Node {
+    if node.is_inner { return node }
+    let found = tree.nodes.node(node.id)
+    if literal_block(found).is_some() || found.kind() == .LambdaNode { Node { id: node.id, is_inner: true } } else { node }
+}
+
+/// The block a call has.
+pub fn Tree.block_of(tree: Tree, call: Node) -> Option<Node> { if call.is_inner && !is_call_write(tree.nodes.kind(call.id)) { .Some(Node.whole(call.id)) } else { .None } }
+
+/// `multiline?` for a block: whether it is closed on a later line.
+pub fn Tree.is_multiline_block(tree: Tree, block: Node) -> bool {
+    let node = tree.nodes.node(block.id)
+    if literal_block(node) is .Some(literal) { return tree.line(literal.opening_loc().start()) != tree.line(literal.closing_loc().start()) }
+    node.as_lambda_node() is .Some(lambda) && tree.line(lambda.opening_loc().start()) != tree.line(lambda.closing_loc().start())
+}
+
+pub fn Tree.range(tree: Tree, node: Node) -> Range {
+    let found = tree.nodes.node(node.id)
+    let location = range(found.location())
+    if !node.is_inner { return location }
+    match found.kind() {
+        .CallNode | .SuperNode | .ForwardingSuperNode => {
+            let (begin, end) = rn.cops.layout_first_argument_indentation.send_range(found)
+            Range { begin, end }
+        }
+        _ => {
+            let .Some(send) = tree.send(node) else { return location }
+            Range { begin: location.begin, end: if send.selector is .Some(selector) { selector.end } else if send.dot is .Some(dot) { dot.end } else { location.end } }
+        }
+    }
+}
+
+pub fn Tree.line(tree: Tree, at: u64) -> u64 { rn.cops.util.line0(tree.source, at) }
+
+pub fn Tree.column(tree: Tree, at: u64) -> i64 { rn.cops.util.column(tree.source, at).to_i64() }
+
+/// `indentation`.
+pub fn Tree.indentation(tree: Tree, node: Node) -> i64 { rn.cops.mixins.alignment.line_indentation(tree.source, tree.range(node).begin).to_i64() }
+
+/// `find_base_receiver`.
+pub fn Tree.base_receiver(tree: Tree, node: Node) -> Node {
+    let base = node
+    while tree.receiver(base) is .Some(receiver) { base = receiver }
+    base
+}
+
+/// `left_hand_side`: the last call of the chain of calls with a dot that starts
+/// here.
+pub fn Tree.left_hand_side(tree: Tree, receiver: Node) -> Node {
+    let top = receiver
+    while tree.parent(top) is .Some(parent) {
+        if !(tree.send(parent) is .Some(send) && send.dot.is_some() && !send.is_assignment()) { break }
+        top = parent
+    }
+    top
 }
 
 /// `setter_method?`.
-pub fn Expr.setter(self_: Expr, n: u64) -> bool { is_call(self_.kind(n)) && self_.t[n].setter }
+priv fn Tree.is_setter(tree: Tree, node: Node) -> bool { tree.nodes.node(node.id).as_call_node() is .Some(call) && call.equal_loc().is_some() }
 
-/// `assignment_method?`.
-pub fn Expr.assignment_method(self_: Expr, n: u64) -> bool {
-    let name = self_.t[n].name
-    for op in COMPARISON_OPERATORS {
-        if op == name { return false }
-    }
-    name.ends_with(b"=")
+/// `grouped_expression?` or `inside_arg_list_parentheses?`.
+pub fn Tree.is_in_parentheses(tree: Tree, node: Node, ancestor: Node) -> bool {
+    if tree.nodes.kind(ancestor.id) is .ParenthesesNode | .EmbeddedStatementsNode { return true }
+    let .Some(send) = tree.send(ancestor) else { return false }
+    if send.is_safe_navigation { return false }
+    let .Some(parentheses) = send.parentheses else { return false }
+    let range = tree.range(node)
+    range.begin > parentheses.begin && range.end < parentheses.end
 }
 
-pub fn Expr.block_multiline(self_: Expr, b: u64) -> bool {
-    self_.line(self_.t[b].bopen.0) != self_.line(self_.t[b].bclose.0)
-}
-
-/// `grouped_expression?(node)`.
-pub fn Expr.grouped_expression(self_: Expr, n: u64) -> bool { self_.kind(n) == .Begin && self_.t[n].paren }
-
-/// `inside_arg_list_parentheses?(node, ancestor)`.
-pub fn Expr.inside_arg_list_parentheses(self_: Expr, node: u64, a: u64) -> bool {
-    if self_.kind(a) != .Send { return false }
-    let .Some(lp) = self_.t[a].lparen else { return false }
-    let .Some(rp) = self_.t[a].rparen else { return false }
-    let r = self_.range(node)
-    r.0 > lp.0 && r.1 < rp.1
-}
-
-/// The receiver at the bottom of `n`'s receiver chain.
-pub fn Expr.find_base_receiver(self_: Expr, n: u64) -> u64 {
-    let cur = n
-    while self_.receiver(cur) is .Some(r) { cur = r }
-    cur
-}
-
-/// `left_hand_side(lhs)`: the top of the chain of dotted calls `lhs`
-/// starts (the base for the indentation of the lines that follow).
-pub fn Expr.left_hand_side(self_: Expr, lhs: u64) -> u64 {
-    let cur = lhs
-    while self_.parent(cur) is .Some(p) {
-        if is_call(self_.kind(p)) && self_.t[p].dot.is_some() && !self_.assignment_method(p) { cur = p } else { break }
-    }
-    cur
-}
-
-/// `begins_its_line?(range)`.
-pub fn Expr.begins_its_line(self_: Expr, r: (u64, u64)) -> bool { begins_line(self_.src, r.0) }
-
-/// `indentation(node)`: the column of the first non-blank character of
-/// the node's first line.
-pub fn Expr.indentation(self_: Expr, n: u64) -> i64 {
-    let start = self_.t[n].start
-    let i = self_.idx.line_start(self_.line(start))
-    while i < self_.src.len() && self_.src[i] != '\n' && rn.cops.util.is_space(self_.src[i]) { i += 1 }
-    self_.col(i)
-}
-
-/// `correct_indentation(node)`: `IndentationWidth`, plus
-/// `Layout/IndentationWidth` after a prefix keyword (not a modifier).
-pub fn Expr.correct_indentation(self_: Expr, node: u64) -> i64 {
-    if self_.kw_node_with_special_indentation(node) is .Some(kw) && !self_.postfix_conditional(kw) {
-        self_.width + self_.base_width
-    } else {
-        self_.width
-    }
-}
-
-/// `postfix_conditional?(node)`: a modifier `if` / `unless`.
-pub fn Expr.postfix_conditional(self_: Expr, n: u64) -> bool {
-    if self_.kind(n) != .If || self_.t[n].ternary || self_.t[n].has_end { return false }
-    let .Some(k) = self_.t[n].keyword else { return false }
-    let kw = self_.text(k)
-    kw == b"if" || kw == b"unless"
-}
-
-/// `indented_keyword_expression(node)`: a `for`'s collection, else the
-/// first child.
-pub fn Expr.indented_keyword_expression(self_: Expr, n: u64) -> Option<u64> {
-    let at: u64 = if self_.kind(n) == .For { 1 } else { 0 }
-    if at < self_.t[n].children.len() { .Some(self_.t[n].children[at]) } else { .None }
-}
-
-/// `kw_node_with_special_indentation(node)`: the nearest `for`/`if`
-/// (not ternary)/`while`/`until`/`return` whose keyword expression
-/// holds `node`.
-pub fn Expr.kw_node_with_special_indentation(self_: Expr, node: u64) -> Option<u64> {
-    let r = self_.range(node)
-    let a = self_.t[node].parent
-    while a != NONE {
-        let k = self_.kind(a)
-        if k is .For | .If | .While | .Until | .Return && !(k == .If && self_.t[a].ternary) {
-            if self_.indented_keyword_expression(a) is .Some(e) && within(r, self_.range(e)) { return .Some(a) }
-        }
-        a = self_.t[a].parent
-    }
-    .None
-}
-
-/// `part_of_assignment_rhs(node, candidate)`: the assignment (or setter
-/// call) whose right-hand side holds `cand`, stopping at
-/// `UNALIGNED_RHS_TYPES` and at a `block` whose body holds it.
-pub fn Expr.part_of_assignment_rhs(self_: Expr, node: u64, cand: (u64, u64)) -> Option<u64> {
-    let a = self_.t[node].parent
-    while a != NONE {
-        let k = self_.kind(a)
-        if k is .If | .While | .Until | .For | .Return | .Array | .Kwbegin { return .None }
-        if k == .Block && self_.t[a].body is .Some(b) && within(cand, b) { return .None }
-        let valid = match k {
-            .Send | .Csend => self_.setter(a) && ends_within(self_, self_.args(a), cand)
-            .Asgn => ends_within(self_, self_.t[a].children, cand)
-            _ => false
-        }
-        if valid { return .Some(a) }
-        a = self_.t[a].parent
-    }
-    .None
-}
-
-/// Whether the last of `list` holds `cand`.
-priv fn ends_within(x: Expr, list: [u64], cand: (u64, u64)) -> bool {
-    !list.is_empty() && within(cand, x.range(list[list.len() - 1]))
-}
-
-/// `assignment_rhs(node)` (also `CheckAssignment.extract_rhs`): a
-/// call's last argument, an assignment's last child.
-pub fn Expr.assignment_rhs(self_: Expr, n: u64) -> Option<u64> {
-    if is_call(self_.kind(n)) {
-        let args = self_.args(n)
-        if args.is_empty() { .None } else { .Some(args[args.len() - 1]) }
-    } else {
-        let count = self_.t[n].children.len()
-        if count == 0 { .None } else { .Some(self_.t[n].children[count - 1]) }
-    }
-}
-
-/// `not_for_this_cop?(node)`: inside parentheses (grouping, or a
-/// call's argument list).
-pub fn Expr.not_for_this_cop(self_: Expr, node: u64) -> bool {
-    let a = self_.t[node].parent
-    while a != NONE {
-        if self_.grouped_expression(a) || self_.inside_arg_list_parentheses(node, a) { return true }
-        a = self_.t[a].parent
+/// `not_for_this_cop?`.
+pub fn Tree.is_anywhere_in_parentheses(tree: Tree, node: Node) -> bool {
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        if tree.is_in_parentheses(node, ancestor) { return true }
+        at = ancestor
     }
     false
 }
 
-/// `argument_in_method_call(node, kind)`: the `send` ancestor (not a
-/// setter) one of whose arguments holds `node`, looking no further than
-/// the nearest `block`; `None` for upstream's `nil` and `false`.
-pub fn Expr.argument_in_method_call(self_: Expr, node: u64, kind: ArgKind) -> Option<u64> {
-    let r = self_.range(node)
-    let a = self_.t[node].parent
-    while a != NONE {
-        let k = self_.kind(a)
-        if k == .Block { return .None }
-        if k == .Send && !self_.setter(a) && !(kind == .WithParentheses && self_.t[a].rparen.is_none()) {
-            for arg in self_.args(a) {
-                if within(r, self_.range(arg)) { return .Some(a) }
-            }
-        }
-        a = self_.t[a].parent
+/// `argument_in_method_call`: the call with the node in its arguments, inside of
+/// the nearest block.
+pub fn Tree.call_with_argument(tree: Tree, node: Node, needs_parentheses: bool) -> Option<Node> {
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        if tree.send(ancestor) is .Some(send) {
+            let is_in_receiver = send.receiver is .Some(receiver) && tree.nodes.contains(receiver.id, node.id)
+            if !send.is_safe_navigation && !is_in_receiver && (!needs_parentheses || send.parentheses.is_some()) && !tree.is_setter(ancestor) { return .Some(ancestor) }
+        } else if tree.kind(ancestor) == .Block { return .None }
+        at = ancestor
     }
     .None
 }
 
-/// `operation_description(node, rhs)` (with `keyword_message_tail`).
-pub fn Expr.operation_description(self_: Expr, node: u64, rhs: (u64, u64)) -> str {
-    if self_.kw_node_with_special_indentation(node) is .Some(kw) {
-        let keyword: [u8] = if self_.kind(kw) == .For {
-            b"for"
-        } else if self_.t[kw].keyword is .Some(k) {
-            self_.text(k)
-        } else {
-            b""
-        }
-        let kind = if keyword == b"for" { "collection" } else { "condition" }
-        let article = if keyword.starts_with(b"i") || keyword.starts_with(b"u") { "an" } else { "a" }
-        let word = std.text.from_utf8_lossy(keyword)
-        return "a $kind in $article `$word` statement"
-    }
-    if self_.part_of_assignment_rhs(node, rhs).is_some() { return "an expression in an assignment" }
-    "an expression"
+/// A `for`, `if`, `while`, `until` or `return`, with the expression after its
+/// keyword.
+@derive(Copy)
+pub struct Keyword {
+    id: u32
+    pub expression: Node
 }
 
-/// `Buffer#line_range` of the 0-based line: the line without its break.
-pub fn Expr.line_range(self_: Expr, line: u64) -> (u64, u64) {
-    let start = self_.idx.line_start(line)
-    let end = if line + 1 < self_.idx.line_count() { self_.idx.line_start(line + 1) - 1 } else { self_.src.len() }
-    if end > start && self_.src[end - 1] == '\r' { end -= 1 }
-    (start, end)
+/// `kw_node_with_special_indentation`: the nearest with the node in its
+/// expression.
+pub fn Tree.keyword_around(tree: Tree, node: Node) -> Option<Keyword> {
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        at = ancestor
+        // `indented_keyword_expression`.
+        let expression = match tree.kind(ancestor) {
+            .For => tree.nodes.node(ancestor.id).as_for_node()?.collection().index()
+            .If | .Loop => ancestor.id + 1
+            // The first one in its list of arguments.
+            .Return => ancestor.id + 2
+            _ => continue
+        }
+        if tree.nodes.contains(expression, node.id) { return .Some(Keyword { id: ancestor.id, expression: Node.whole(expression) }) }
+    }
+    .None
+}
+
+priv fn Tree.keyword_text(tree: Tree, keyword: Keyword) -> str {
+    let node = tree.nodes.node(keyword.id)
+    match node.kind() {
+        .ForNode => "for"
+        .WhileNode => "while"
+        .UntilNode => "until"
+        .ReturnNode => "return"
+        .UnlessNode => "unless"
+        _ => if node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(text) && text.as_slice() == b"elsif" { "elsif" } else { "if" }
+    }
+}
+
+/// `postfix_conditional?`.
+priv fn Tree.is_modifier(tree: Tree, keyword: Keyword) -> bool {
+    let node = tree.nodes.node(keyword.id)
+    if node.as_unless_node() is .Some(branch) { return branch.end_keyword_loc().is_none() }
+    node.as_if_node() is .Some(branch) && branch.end_keyword_loc().is_none() && branch.if_keyword_loc() is .Some(text) && text.as_slice() == b"if"
+}
+
+/// `correct_indentation`: more after a keyword, but not after a modifier.
+pub fn Tree.correct_indentation(tree: Tree, node: Node) -> i64 {
+    if tree.keyword_around(node) is .Some(keyword) && !tree.is_modifier(keyword) { tree.widths.own + tree.widths.keyword } else { tree.widths.own }
+}
+
+/// `part_of_assignment_rhs`: the right-hand side the node is in, of an
+/// assignment or a setter.
+pub fn Tree.assigned_value(tree: Tree, node: Node) -> Option<Node> {
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        at = ancestor
+        let found = tree.nodes.node(ancestor.id)
+        let value: Option<prism.Node> = match tree.kind(ancestor) {
+            .If | .Ternary | .Loop | .For | .Return | .Array | .Kwbegin => return .None
+            .Block => {
+                if tree.is_in_body(node, found) { return .None }
+                .None
+            }
+            .Send | .Csend => if tree.is_setter(ancestor) { found.as_call_node()?.arguments()?.arguments().last() } else { .None }
+            .Assignment => .Some(rn.cops.mixins.assignment.Assignment.of(found)?.value)
+            _ => .None
+        }
+        if value is .Some(side) && tree.nodes.contains(side.index(), node.id) { return .Some(Node.whole(side.index())) }
+    }
+    .None
+}
+
+/// `part_of_block_body?`.
+priv fn Tree.is_in_body(tree: Tree, node: Node, block: prism.Node) -> bool {
+    let body: Option<prism.Node> = if literal_block(block) is .Some(literal) { literal.body() } else if block.as_lambda_node() is .Some(lambda) { lambda.body() } else { .None }
+    body is .Some(statements) && tree.nodes.contains(statements.index(), node.id)
+}
+
+/// `operation_description`.
+pub fn Tree.description(tree: Tree, node: Node) -> str {
+    if tree.keyword_around(node) is .Some(keyword) {
+        let text = tree.keyword_text(keyword)
+        let kind = if text == "for" { "collection" } else { "condition" }
+        let article = if text == "if" || text == "unless" || text == "until" { "an" } else { "a" }
+        return "a $kind in $article `$text` statement"
+    }
+    if tree.assigned_value(node).is_some() { "an expression in an assignment" } else { "an expression" }
 }
