@@ -4,217 +4,82 @@ pub const COP_NAME: str = "Lint/SendWithMixinArgument"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSendWithMixinArgument), notes: "0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos, specs), statement? edge cases; no options" }
 
-pub const MIXIN_METHODS: [[u8]; 3] = [b"include", b"prepend", b"extend"]
+pub const AUTOCORRECTS: bool = true
 
-pub const SEND_METHODS: [[u8]; 3] = [b"send", b"public_send", b"__send__"]
-
-@derive(Copy)
-pub struct SendWithMixinArgument {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSendWithMixinArgument(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn SendWithMixinArgument.name(self_: SendWithMixinArgument) -> str from {} { COP_NAME }
-
-pub fn SendWithMixinArgument.configure(self_: SendWithMixinArgument, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintSendWithMixinArgumentCfg(Box.new(Cfg {})))
-}
-
-pub fn SendWithMixinArgument.native_autocorrect(self_: SendWithMixinArgument) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let root = file.parse.node()
-    let (w, w_cx) = (Walker { statements: Set.new(), offenses: [] }, WalkerCx { src: file.source.raw, source: file.source })
-    if root.as_program_node() is .Some(program) {
-        // A single top-level statement has no parent; several are a `begin`.
-        w.single(w_cx, program.statements())
-    }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.StatementsNode, prism.Kind.ParenthesesNode, prism.Kind.EmbeddedStatementsNode, prism.Kind.PinnedExpressionNode, prism.Kind.BeginNode, prism.Kind.ClassNode, prism.Kind.ModuleNode, prism.Kind.SingletonClassNode, prism.Kind.DefNode, prism.Kind.BlockNode, prism.Kind.LambdaNode, prism.Kind.IfNode, prism.Kind.UnlessNode]) { w.enter(w_cx, nodes.node(id)) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    /// Ranges of nodes whose Parser parent makes them a `statement?`.
-    statements: Set<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-pub fn is_const(node: prism.Node) -> bool {
-    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some()
-}
-
-/// `({sym str} $#mixin_method?)`: the value.
-pub fn mixin_method(node: prism.Node) -> Option<Vec<u8>> {
-    let value = match node.as_symbol_node() {
-        .Some(s) => s.unescaped().to_vec()
-        .None => (match node.as_string_node() { .Some(t0_) => t0_, .None => return .None }).unescaped().to_vec()
-    }
-    (if rs.seq.contains(MIXIN_METHODS, value) { Option.Some(value) } else { Option<Vec<u8>>.None })
-}
-
-pub fn Walker.mark(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) { let _ = self_.statements.insert(range(node)) }
-
-/// Marks a body's only statement (`parent.body.equal?(node)`).
-pub fn Walker.single(mut self_: Walker, self__cx: WalkerCx, stmts: prism.StatementsNode) {
-    let body = stmts.body()
-    if body.len() == 1 && body.first() is .Some(n) { self_.mark(self__cx, n) }
-}
-
-pub fn Walker.single_body(mut self_: Walker, self__cx: WalkerCx, body: Option<prism.Node>) {
-    if (match body { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { self_.single(self__cx, s) }
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if call.is_safe_navigation() || !rs.seq.contains(SEND_METHODS, call.name().as_slice()) { return }
-    if !(match call.receiver() { .Some(r) => r.as_self_node().is_some() || is_const(r), .None => true }) { return }
-    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
-    let .Some(args) = call.arguments() else { return }
-    let args: Vec<prism.Node> = ({
-        let o2_: Vec<prism.Node> = []
-        for x1_ in args.arguments().iter() { o2_.push(x1_) }
-        o2_
-    })
-    if args.len() < 2 || !({
-        let o4_ = true
-        for x3_ in args[1..] {
-            let x5_ = x3_
-            if !(is_const(x5_)) {
-                o4_ = false
-                break
-            }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        let .Some(mixin) = sent_mixin(call) else { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        let arguments = mixin.arguments
+        let modules: Vec<u8> = []
+        for i in 1..arguments.len() {
+            if i > 1 { modules.push_str(", ") }
+            let constant = arguments.at(i).location()
+            file.source.buffer_bytes(constant.start(), constant.end(), mut modules)
         }
-        o4_
-    }) { return }
-    let .Some(method) = mixin_method(args[0]) else { return }
-    let .Some(selector) = call.message_loc() else { return }
-    let begin = selector.start()
-    let (_, end) = rn.shapes.send_range(call)
-    // Node sources as Parser's buffer gives them: CRLF as LF, re-encoded
-    // to UTF-8, except that an ASCII-8BIT buffer keeps its bytes.
-    let binary = self__cx.source.encoding().is_binary()
-    let names: Vec<u8> = Vec.new()
-    let i6_: u64 = 0
-    for x7_ in args[1..] {
-        let (i, a) = (i6_, x7_)
-        i6_ += 1
-        if i > 0 { rs.bytes.extend(mut names, b", ") }
-        let (b, e) = range(a)
-        if binary { rs.bytes.extend(mut names, crlf_to_lf(self__cx.src[b..e])) } else { rs.bytes.extend(mut names, self__cx.source.text(b, e)) }
+        let begin = selector.start()
+        let (_, end) = rn.shapes.send_range(call)
+        let method = std.text.from_utf8_lossy(mixin.method)
+        let message = "Use `${method} ${std.text.from_utf8_lossy(modules)}` instead of `${file.source.text(begin, end)}`."
+        let command = call.block().is_none() && is_statement(nodes, id)
+        let text = mixin.method.to_vec()
+        text.push(if command { ' ' } else { '(' })
+        text.push_bytes(modules)
+        if !command { text.push(')') }
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, move message, begin, end, .Some([rn.offense.Edit.replace(begin, end, move text)])))
     }
-    let method_s = std.text.from_utf8_lossy(method)
-    let names_s = std.text.from_utf8_lossy(names)
-    let message = "Use `${method_s} ${names_s}` instead of `${self__cx.source.text(begin, end)}`."
-    let statement = call.block().is_none() && self_.statements.contains((call.location().start(), call.location().end()))
-    let replacement = method.clone()
-    if statement {
-        replacement.push(' ')
-        rs.bytes.extend(mut replacement, names)
-    } else {
-        replacement.push('(')
-        rs.bytes.extend(mut replacement, names)
-        replacement.push(')')
-    }
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+    move offenses
 }
 
-/// What the old walk's `visit_*` did on reaching `node`, before
-/// recursing (a node's marks are made before its descendants are
-/// checked, as the walk reached them in preorder).
-pub fn Walker.enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    match node {
-        k10_ if k10_.kind() == prism.Kind.CallNode => self_.on_send(self__cx, rs.opt.unwrap(node.as_call_node()))
-        k11_ if k11_.kind() == prism.Kind.StatementsNode => {
-            self_.statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
-        }
-        k12_ if k12_.kind() == prism.Kind.ParenthesesNode => {
-            self_.parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
-        }
-        k13_ if k13_.kind() == prism.Kind.EmbeddedStatementsNode => {
-            self_.embedded_statements_node(self__cx, rs.opt.unwrap(node.as_embedded_statements_node()))
-        }
-        k14_ if k14_.kind() == prism.Kind.PinnedExpressionNode => {
-            self_.pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
-        }
-        k15_ if k15_.kind() == prism.Kind.BeginNode => self_.begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
-        k16_ if k16_.kind() == prism.Kind.ClassNode => self_.single_body(self__cx, rs.opt.unwrap(node.as_class_node()).body())
-        k17_ if k17_.kind() == prism.Kind.ModuleNode => self_.single_body(self__cx, rs.opt.unwrap(node.as_module_node()).body())
-        k18_ if k18_.kind() == prism.Kind.SingletonClassNode => {
-            self_.single_body(self__cx, rs.opt.unwrap(node.as_singleton_class_node()).body())
-        }
-        k19_ if k19_.kind() == prism.Kind.DefNode => self_.def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
-        k20_ if k20_.kind() == prism.Kind.BlockNode => self_.single_body(self__cx, rs.opt.unwrap(node.as_block_node()).body())
-        k21_ if k21_.kind() == prism.Kind.LambdaNode => self_.single_body(self__cx, rs.opt.unwrap(node.as_lambda_node()).body())
-        k22_ if k22_.kind() == prism.Kind.IfNode => self_.if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        k23_ if k23_.kind() == prism.Kind.UnlessNode => self_.unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        _ => {}
+/// `include`, `prepend` or `extend` as the first of `arguments`, and constants
+/// after it.
+struct Mixin {
+    method: [u8]
+    arguments: prism.NodeList
+}
+
+/// `send_with_mixin_argument?`.
+priv fn sent_mixin(call: prism.CallNode) -> Option<Mixin> {
+    let name = call.name().as_slice()
+    if (name != b"send" && name != b"public_send" && name != b"__send__") || call.is_safe_navigation() { return .None }
+    if call.receiver() is .Some(receiver) && receiver.kind() != .SelfNode && !rn.shapes.is_const(receiver) { return .None }
+    if call.block().is_some() && rn.shapes.literal_block(call).is_none() { return .None }
+
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() < 2 { return .None }
+    for i in 1..arguments.len() {
+        if !rn.shapes.is_const(arguments.at(i)) { return .None }
+    }
+    let first = arguments.at(0)
+    let method = if first.as_symbol_node() is .Some(symbol) { symbol.unescaped() } else { first.as_string_node()?.unescaped() }
+    if method == b"include" || method == b"prepend" || method == b"extend" { .Some(Mixin { method, arguments }) } else { .None }
+}
+
+/// Whether the call stands alone, where a command call can replace it.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let .Some(statements) = parent.as_statements_node() else { return parent.kind() == .ParenthesesNode || parent.kind() == .PinnedExpressionNode }
+    if statements.body().len() > 1 { return true }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return false }
+    match owner.kind() {
+        .ProgramNode | .ParenthesesNode | .EmbeddedStatementsNode => true
+        .ClassNode | .ModuleNode | .SingletonClassNode | .BlockNode | .LambdaNode | .UnlessNode => true
+        .BeginNode => owner.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none()
+        .DefNode => owner.as_def_node() is .Some(def) && def.equal_loc().is_none()
+        .IfNode => has_keyword(owner)
+        .ElseNode => nodes.parent_node(owner.index()) is .Some(branch) && (branch.kind() == .UnlessNode || has_keyword(branch))
+        _ => false
     }
 }
 
-pub fn Walker.statements_node(mut self_: Walker, self__cx: WalkerCx, node: prism.StatementsNode) {
-    // Two or more statements are a Parser `begin`.
-    if node.body().len() >= 2 { for n in node.body().iter() { self_.mark(self__cx, n) } }
-}
-
-pub fn Walker.parentheses_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ParenthesesNode) {
-    match node.body() {
-        .Some(b) if b.as_statements_node().is_some() => self_.single_body(self__cx, Option.Some(b))
-        .Some(b) => self_.mark(self__cx, b)
-        .None => {}
-    }
-}
-
-pub fn Walker.embedded_statements_node(mut self_: Walker, self__cx: WalkerCx, node: prism.EmbeddedStatementsNode) {
-    if node.statements() is .Some(s) { self_.single(self__cx, s) }
-}
-
-pub fn Walker.pinned_expression_node(mut self_: Walker, self__cx: WalkerCx, node: prism.PinnedExpressionNode) { self_.mark(self__cx, node.expression()) }
-
-pub fn Walker.begin_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
-    if node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none() && node.statements() is .Some(s) { self_.single(self__cx, s) }
-}
-
-pub fn Walker.def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) {
-    if node.equal_loc().is_none() { self_.single_body(self__cx, node.body()) }
-}
-
-pub fn Walker.if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    if node.if_keyword_loc().is_some() {
-        if node.statements() is .Some(s) { self_.single(self__cx, s) }
-        if (match (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { self_.single(self__cx, s) }
-    }
-}
-
-pub fn Walker.unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    if node.statements() is .Some(s) { self_.single(self__cx, s) }
-    if (match node.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { self_.single(self__cx, s) }
-}
-
-pub fn crlf_to_lf(bytes: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity(bytes.len())
-    let i24_: u64 = 0
-    for x25_ in bytes {
-        let (i, b) = (i24_, x25_)
-        i24_ += 1
-        if b == '\r' && rs.seq.get(bytes, i + 1) == Option.Some('\n') { continue }
-        out.push(b)
-    }
-    out
-}
+/// An `if` that is no ternary.
+priv fn has_keyword(node: prism.Node) -> bool { node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() }

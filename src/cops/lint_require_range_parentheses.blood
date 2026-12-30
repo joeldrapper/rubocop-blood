@@ -31,7 +31,7 @@ priv fn check(file: rn.cops.FileContext, id: u32, left: Option<prism.Node>, oper
     let source = file.source
     if rn.cops.util.line0(source, operator.start()) == rn.cops.util.line0(source, right?.location().start()) { return .None }
     let nodes = file.nodes()
-    if in_begin(nodes, id) || is_condition(nodes, id) { return .None }
+    if in_begin(nodes, id) || condition_owner(nodes, id).is_some() { return .None }
     let message = "Wrap the range literal `${source.text(begin.start(), begin.end())}${source.text(operator.start(), operator.end())}` in parentheses to avoid confusion with an endless range."
     let whole = nodes.node(id).location()
     .Some(rn.shapes.offense(COP_NAME, .Warning, move message, whole.start(), whole.end(), .None))
@@ -76,29 +76,32 @@ priv fn is_bare_kwbegin(node: prism.Node) -> bool {
     block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.else_clause().is_none() && block.ensure_clause().is_none()
 }
 
-/// Whether the builder's `check_condition` reaches a range, making it a
-/// flip-flop.
-priv fn is_condition(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+/// The branch, loop or `!` from whose condition the builder's
+/// `check_condition` reaches a node: a range becomes a flip-flop there, and a
+/// regexp a `match_current_line`.
+pub fn condition_owner(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
     let child = id
-    while nodes.parent_node(child) is .Some(parent) {
-        match parent.kind() {
-            .AndNode | .OrNode | .RangeNode | .FlipFlopNode | .ParenthesesNode => {}
-            .StatementsNode => if holds_several(parent) || !in_parentheses(nodes, parent.index()) { return false }
-            .IfNode => return parent.as_if_node() is .Some(statement) && statement.predicate().index() == child
-            .UnlessNode => return parent.as_unless_node() is .Some(statement) && statement.predicate().index() == child
-            .WhileNode => return parent.as_while_node() is .Some(statement) && statement.predicate().index() == child
-            .UntilNode => return parent.as_until_node() is .Some(statement) && statement.predicate().index() == child
-            .CallNode => return parent.as_call_node() is .Some(not) && not.name().as_slice() == b"!" && not.call_operator_loc().is_none()
-            _ => return false
+    loop {
+        let parent = nodes.parent_node(child)?
+        let condition: Option<prism.Node> = match parent.kind() {
+            .IfNode => .Some(parent.as_if_node()?.predicate())
+            .UnlessNode => .Some(parent.as_unless_node()?.predicate())
+            .WhileNode => .Some(parent.as_while_node()?.predicate())
+            .UntilNode => .Some(parent.as_until_node()?.predicate())
+            .CallNode => .Some(negated(parent.as_call_node()?)?)
+            .StatementsNode => {
+                if holds_several(parent) || nodes.kind(nodes.parent(parent.index())?) != .ParenthesesNode { return .None }
+                .None
+            }
+            .AndNode | .OrNode | .RangeNode | .FlipFlopNode | .ParenthesesNode => .None
+            _ => return .None
         }
+        if condition is .Some(predicate) { return if predicate.index() == child { .Some(parent) } else { .None } }
         child = parent.index()
     }
-    false
 }
 
-priv fn in_parentheses(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
-    match nodes.parent(id) {
-        .Some(parent) => nodes.kind(parent) == .ParenthesesNode
-        .None => false
-    }
+/// What a prefix `!` or `not` negates.
+priv fn negated(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() == b"!" && call.call_operator_loc().is_none() { call.receiver() } else { .None }
 }
