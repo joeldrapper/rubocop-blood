@@ -300,12 +300,14 @@ struct Writer {
     imaginary: Vec<Imaginary>
     /// The sign the literal at the start of this chain takes, until it does.
     sign: Option<Sign>
+    /// What ends the regexp being written.
+    delimiter: u8
 }
 
 priv fn Writer.new(eq: ParserEq) -> Writer needs { std.sys.Env } {
     let encoding: Option<rn.source.encodings.Encoding> = .None
     if eq.transcoded && rn.source.encodings.recognize_encoding(eq.src) is .Ok(found) { encoding = found.clone() }
-    Writer { eq, out: [], encoding: move encoding, apart: false, imaginary: [], sign: .None }
+    Writer { eq, out: [], encoding: move encoding, apart: false, imaginary: [], sign: .None, delimiter: '/' }
 }
 
 priv fn Writer.comparing(eq: ParserEq) -> Writer needs { std.sys.Env } {
@@ -529,9 +531,13 @@ priv fn Writer.parser_node(mut w: Writer, node: prism.Node) -> Option<()> {
         }
         .InterpolatedRegularExpressionNode => {
             let n = node.as_interpolated_regular_expression_node()?
+            let closing = n.closing_loc().as_slice()
             w.open("regexp")
+            let outer = w.delimiter
+            w.delimiter = closing[0]
             w.parts(n.parts(), .Regexp)
-            w.regopt(n.closing_loc().as_slice())
+            w.delimiter = outer
+            w.regopt(closing)
         }
         .ArrayNode => w.array(node.as_array_node()?)
         .HashNode => {
@@ -1788,7 +1794,7 @@ priv fn Writer.parts(mut w: Writer, list: prism.NodeList, kind: Literal) {
         let part = list.at(i)
         if part.as_string_node() is .Some(text) && text.opening_loc().is_none() {
             let content = text.content_loc().as_slice()
-            let _ = w.strs(content, if kind == .Regexp { content } else { text.unescaped() }, kind)
+            if kind == .Regexp { w.regexp_text(content) } else { let _ = w.strs(content, text.unescaped(), kind) }
         } else if part.as_embedded_statements_node() is .Some(embedded) {
             w.out.push_str(" (begin")
             if embedded.statements() is .Some(statements) { w.children(statements.body()) }
@@ -1804,9 +1810,38 @@ priv fn Writer.parts(mut w: Writer, list: prism.NodeList, kind: Literal) {
 
 priv fn Writer.regexp(mut w: Writer, content: [u8], closing: [u8]) {
     w.open("regexp")
-    let _ = w.strs(content, content, .Regexp)
+    let outer = w.delimiter
+    w.delimiter = closing[0]
+    w.regexp_text(content)
+    w.delimiter = outer
     w.regopt(closing)
 }
+
+/// Parser keeps a regexp's source, but for the backslash of an escaped
+/// delimiter that means nothing to a regexp: `/\//` is `%r{/}`.
+priv fn Writer.regexp_text(mut w: Writer, content: [u8]) {
+    let escaped: [u8] = ['\\', w.delimiter]
+    if is_regexp_operator(w.delimiter) || std.bytes.find(content, 0, content.len(), escaped) == content.len() {
+        let _ = w.strs(content, content, .Regexp)
+        return
+    }
+    let text: Vec<u8> = Vec.with_capacity(content.len())
+    let at: u64 = 0
+    while at < content.len() {
+        if content[at] == '\\' && at + 1 < content.len() {
+            if content[at + 1] != w.delimiter { text.push('\\') }
+            text.push(content[at + 1])
+            at += 2
+        } else {
+            text.push(content[at])
+            at += 1
+        }
+    }
+    let _ = w.strs(text, text, .Regexp)
+}
+
+/// The Parser gem's `REGEXP_META_CHARACTERS`.
+priv fn is_regexp_operator(c: u8) -> bool { std.bytes.find_byte(b"\\$()*+.<>?[]^{|}", 0, 16, c) < 16 }
 
 /// The option letters, sorted and unique.
 priv fn Writer.regopt(mut w: Writer, closing: [u8]) {
