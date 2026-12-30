@@ -1,4 +1,4 @@
-/// `--disable-uncorrectable` for the offenses the port corrects itself
+/// `--disable-uncorrectable` for the offenses the runner corrects itself
 /// (`Lint/RedundantCopDisableDirective`): `AutocorrectLogic#disable_offense`,
 /// the `# rubocop:todo` comment `Base#attempt_correction` puts in place of
 /// a correction the cop cannot make.
@@ -24,218 +24,165 @@ pub enum Todo {
 @derive(Copy, Eq)
 pub struct Raised {}
 
-/// A line's start and the end of its text, without its line break.
-@derive(Copy)
-priv struct Line {
-    start: u64
-    end: u64
-}
-
-priv struct Lines {
-    lines: Vec<Line>
-    len: u64
-}
-
-priv fn Lines.new(src: [u8]) -> Lines {
-    let lines: Vec<Line> = []
-    let start: u64 = 0
-    for i in 0..src.len() {
-        if src[i] == '\n' {
-            let end = if i > start && src[i - 1] == '\r' { i - 1 } else { i }
-            lines.push(Line { start, end })
-            start = i + 1
-        }
-    }
-    lines.push(Line { start, end: src.len() })
-    Lines { lines: move lines, len: src.len() }
-}
-
-/// 0-based line of `pos` (`Buffer#line_for_position`).
-priv fn Lines.line(self_: Lines, pos: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = self_.lines.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if self_.lines[mid].start <= pos { lo = mid + 1 } else { hi = mid }
-    }
-    lo.saturating_sub(1)
-}
-
-/// Where the line after `line` starts (past its line break), or the end of
-/// the source.
-priv fn Lines.next_start(self_: Lines, line: u64) -> u64 {
-    if line + 1 < self_.lines.len() { self_.lines[line + 1].start } else { self_.len }
-}
-
-/// `Range#overlaps?` of two non-empty ranges.
-priv fn overlaps(a_begin: u64, a_end: u64, b_begin: u64, b_end: u64) -> bool {
-    if a_begin == a_end && b_begin == b_end { return a_begin == b_begin }
-    a_begin < b_end && b_begin < a_end
-}
-
-/// The number of characters in `bytes`, decoded lossily.
-priv fn char_count(bytes: [u8]) -> u64 {
-    let text = std.text.from_utf8_lossy(bytes)
-    let decoded: [u8] = text
-    let count: u64 = 0
-    for b in decoded {
-        if b < 128 || b >= 192 { count += 1 }
-    }
-    count
-}
-
 /// `AutocorrectLogic#disable_offense` for an offense of `cop` at
-/// `begin..end` of `src` (parsed as `parse`). `max_line_length` is
+/// `begin..end` of `source` (parsed as `tree`). `max_line_length` is
 /// `AutocorrectLogic#max_line_length` (`None` when `Layout/LineLength` is
 /// not enabled).
-pub fn disable_offense(src: [u8], parse: prism.Tree, begin: u64, end: u64, cop: str, max_line_length: Option<f64>) -> Result<Todo, Raised> {
-    let lines = Lines.new(src)
-    let eol_comment = " # rubocop:todo ${cop}"
+pub fn disable_offense(source: [u8], tree: prism.Tree, begin: u64, end: u64, cop: str, max_line_length: Option<f64>) -> Todo fails { Raised } {
+    let lines = Lines.of(source)
+    let comment = " # rubocop:todo ${cop}"
+    let first = lines.number(begin)
     // `line_with_eol_comment_too_long?`: the offense's first line.
-    let first = lines.line(begin)
     let too_long = false
     if max_line_length is .Some(max) {
-        let line = lines.lines[first]
-        let length = char_count(src[line.start..line.end]) + char_count(eol_comment)
+        let length = char_count(lines.text(first)) + comment.char_count()
         too_long = length.to_f64() > max
     }
     // `multiline_ranges(offense_range)&.find { ... }`, which upstream only
     // asks for a non-empty offense; `processed_source.ast` is `nil` (and
     // `each_node` raises) for a file without code.
-    let unbreakable: Option<Line> = .None
     if begin != end {
-        let program = parse.node()
-        if program.as_program_node() is .Some(p) {
-            let statements = p.statements()
-            if statements.body().is_empty() { return .Err(Raised {}) }
-        }
-        let finder = Finder { begin, end, offense_line: first, too_long, found: .None }
-        // `processed_source.ast.each_node`: the nodes Prism's visitor calls
-        // its enter hooks for, in the order it visits them.
-        finder.enter(program, src, lines)
-        for i in program.index() + 1..program.end() {
-            if finder.found.is_some() { break }
-            let below = program.t.at(i)
-            if below.entered() { finder.enter(below, src, lines) }
-        }
-        unbreakable = finder.found
+        if tree.node().as_program_node() is .Some(program) && program.statements().body().is_empty() { fail Raised {} }
+        let offense = Uncommentable { begin, end, line: first, too_long, source, lines }
+        if offense.enclosing(tree.node()) is .Some(literal) { return surround(source, lines, literal, cop)? }
     }
-    if unbreakable is .Some(range) { return surround(src, lines, range.start, range.end, cop) }
-    if too_long { return surround(src, lines, begin, end, cop) }
-    .Ok(.Eol { at: lines.lines[first].end, text: move eol_comment })
+    if too_long { return surround(source, lines, Range { begin, end }, cop)? }
+    .Eol { at: lines.ranges[first].end, text: move comment }
 }
 
-/// Wraps the lines of `begin..end` in `todo` and `enable` comments.
-priv fn surround(src: [u8], lines: Lines, begin: u64, end: u64, cop: str) -> Result<Todo, Raised> {
-    let first = lines.line(begin)
-    let last = lines.line(end)
+@derive(Copy)
+priv struct Range { begin: u64, end: u64 }
+
+/// Wraps the lines of `range` in `todo` and `enable` comments.
+priv fn surround(source: [u8], lines: Lines, range: Range, cop: str) -> Todo fails { Raised } {
+    let first = lines.ranges[lines.number(range.begin)]
+    let last = lines.number(range.end)
     // `range_by_lines.resize(size + 1)`: through the last line's break,
     // which must exist (`TreeRewriter` checks the range).
-    if lines.lines[last].end == lines.len { return .Err(Raised {}) }
-    let line = lines.lines[first]
-    let at = line.start
-    while at < line.end && is_indentation(src[at]) { at += 1 }
-    let ws = std.text.from_utf8_lossy(src[line.start..at])
-    .Ok(.Wrap {
-        begin: line.start,
-        end: lines.next_start(last),
-        before: "${ws}# rubocop:todo ${cop}\n",
-        after: "${ws}# rubocop:enable ${cop}\n",
-    })
+    if lines.ranges[last].end == source.len() { fail Raised {} }
+    let text = first.begin
+    while text < first.end && is_space(source[text]) { text += 1 }
+    let indentation = std.text.from_utf8_lossy(source[first.begin..text])
+    .Wrap {
+        begin: first.begin,
+        end: if last + 1 < lines.ranges.len() { lines.ranges[last + 1].begin } else { source.len() },
+        before: "${indentation}# rubocop:todo ${cop}\n",
+        after: "${indentation}# rubocop:enable ${cop}\n",
+    }
 }
 
-priv fn is_indentation(c: u8) -> bool { c == ' ' || c == '\t' || c == 11 || c == 12 || c == '\r' }
+/// The lines of a source, without their line breaks.
+priv struct Lines { source: [u8], ranges: Vec<Range> }
 
-/// Walks the tree as `processed_source.ast.each_node` does, for the first
-/// range of `multiline_ranges` that the offense overlaps and that a comment
-/// at the end of the offense's line would end up inside
+priv fn Lines.of(source: [u8]) -> Lines {
+    let ranges: Vec<Range> = []
+    let begin: u64 = 0
+    loop {
+        let newline = std.bytes.find_byte(source, begin, source.len(), '\n')
+        if newline == source.len() { break }
+        ranges.push(Range { begin, end: if newline > begin && source[newline - 1] == '\r' { newline - 1 } else { newline } })
+        begin = newline + 1
+    }
+    ranges.push(Range { begin, end: source.len() })
+    Lines { source, ranges }
+}
+
+/// 0-based line of `offset` (`Buffer#line_for_position`).
+priv fn Lines.number(lines: Lines, offset: u64) -> u64 { lines.ranges.view_of().partition_point({ line => line.begin <= offset }).saturating_sub(1) }
+
+priv fn Lines.text(lines: Lines, number: u64) -> [u8] { lines.source[lines.ranges[number].begin..lines.ranges[number].end] }
+
+/// The number of characters in `bytes`, decoded lossily.
+priv fn char_count(bytes: [u8]) -> u64 { std.text.from_utf8_lossy(bytes).char_count() }
+
+/// An offense, asked for the first range of `multiline_ranges` that it
+/// overlaps and that a comment at the end of its line would end up inside
 /// (`eol_comment_would_be_inside_literal?`).
-priv struct Finder {
+@derive(Copy)
+priv struct Uncommentable {
     begin: u64
     end: u64
-    offense_line: u64
+    line: u64
     too_long: bool
-    /// The range found, as a start and an end.
-    found: Option<Line>
+    source: [u8]
+    lines: view Lines
 }
 
-priv fn Finder.consider(mut self_: Finder, begin: u64, end: u64, lines: Lines) {
-    if self_.found.is_some() || !overlaps(self_.begin, self_.end, begin, end) { return }
-    if self_.too_long || self_.offense_line >= lines.line(begin) && self_.offense_line < lines.line(end) {
-        self_.found = .Some(Line { start: begin, end })
+/// Walks the tree as `processed_source.ast.each_node` does: the nodes
+/// Prism's visitor calls its enter hooks for, in the order it visits them.
+priv fn Uncommentable.enclosing(offense: Uncommentable, program: prism.Node) -> Option<Range> {
+    for i in program.index()..program.end() {
+        let node = program.t.at(i)
+        if i > program.index() && !node.entered() { continue }
+        if offense.literal_range(node) is .Some(range) && offense.is_inside(range) { return .Some(range) }
     }
+    .None
 }
 
-/// A string node of Parser's (`any_str_type?`): its range in
-/// `multiline_ranges`, if any.
-priv fn Finder.string(mut self_: Finder, begin: u64, end: u64, dstr: bool, src: [u8], lines: Lines) {
-    if continuation(src[begin..end]) {
-        // `range_by_lines(range)`.
-        let first = lines.line(begin)
-        let last = lines.line(end)
-        self_.consider(lines.lines[first].start, lines.lines[last].end, lines)
-    } else if dstr && lines.line(begin) != lines.line(end) {
-        self_.consider(begin, end, lines)
-    }
+priv fn Uncommentable.is_inside(offense: Uncommentable, range: Range) -> bool {
+    // `Range#overlaps?`; the offense is not empty.
+    if offense.begin >= range.end || range.begin >= offense.end { return false }
+    offense.too_long || offense.line >= offense.lines.number(range.begin) && offense.line < offense.lines.number(range.end)
 }
 
-/// `heredoc_range`: the opener through the terminator line.
-priv fn Finder.heredoc(mut self_: Finder, loc: prism.Location, closing: Option<prism.Location>, lines: Lines) {
-    let end = loc.end()
-    if closing is .Some(c) {
-        let line = lines.line(c.start())
-        end = lines.lines[line].end
-    }
-    self_.consider(loc.start(), end, lines)
-}
-
-priv fn Finder.literal(mut self_: Finder, loc: prism.Location, opening: Option<prism.Location>, closing: Option<prism.Location>, dstr: bool, src: [u8], lines: Lines) {
-    if opening is .Some(o) && o.as_slice().starts_with(b"<<") {
-        self_.heredoc(loc, closing, lines)
-    } else {
-        // A string on several lines is a `dstr` in Parser, but no comment
-        // can be inside one.
-        self_.string(loc.start(), loc.end(), dstr, src, lines)
-    }
-}
-
-priv fn Finder.enter(mut self_: Finder, node: prism.Node, src: [u8], lines: Lines) {
-    let loc = node.location()
+/// The range `multiline_ranges` has for a node, if any.
+priv fn Uncommentable.literal_range(offense: Uncommentable, node: prism.Node) -> Option<Range> {
+    let whole = Range { begin: node.location().start(), end: node.location().end() }
     match node.kind() {
-        .StringNode => if node.as_string_node() is .Some(n) {
-            self_.literal(loc, n.opening_loc(), n.closing_loc(), false, src, lines)
+        .StringNode => {
+            let string = node.as_string_node()?
+            offense.string_range(whole, string.opening_loc(), string.closing_loc(), false)
         }
-        .InterpolatedStringNode => if node.as_interpolated_string_node() is .Some(n) {
-            self_.literal(loc, n.opening_loc(), n.closing_loc(), true, src, lines)
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            offense.string_range(whole, string.opening_loc(), string.closing_loc(), true)
         }
-        .XStringNode => if node.as_x_string_node() is .Some(n) {
-            self_.literal(loc, .Some(n.opening_loc()), .Some(n.closing_loc()), false, src, lines)
+        .XStringNode => {
+            let string = node.as_x_string_node()?
+            offense.string_range(whole, .Some(string.opening_loc()), .Some(string.closing_loc()), false)
         }
-        .InterpolatedXStringNode => if node.as_interpolated_x_string_node() is .Some(n) {
-            self_.literal(loc, .Some(n.opening_loc()), .Some(n.closing_loc()), false, src, lines)
+        .InterpolatedXStringNode => {
+            let string = node.as_interpolated_x_string_node()?
+            offense.string_range(whole, .Some(string.opening_loc()), .Some(string.closing_loc()), false)
         }
-        .ArrayNode => if node.as_array_node() is .Some(n) {
-            if n.opening_loc() is .Some(o) && o.as_slice().starts_with(b"%") { self_.consider(loc.start(), loc.end(), lines) }
+        .ArrayNode => {
+            let opening = node.as_array_node()?.opening_loc()?
+            if opening.as_slice().starts_with(b"%") { Option.Some(whole) } else { .None }
         }
-        _ => {}
+        _ => Option<Range>.None
     }
+}
+
+/// The range of a string node: with `interpolated`, a `dstr` of Parser's. (So
+/// is a plain string on several lines, but no comment can be inside one.)
+priv fn Uncommentable.string_range(offense: Uncommentable, whole: Range, opening: Option<prism.Location>, closing: Option<prism.Location>, interpolated: bool) -> Option<Range> {
+    let lines = offense.lines
+    if opening is .Some(mark) && mark.as_slice().starts_with(b"<<") {
+        // `heredoc_range`: the opener through the terminator line.
+        let end = if closing is .Some(terminator) { lines.ranges[lines.number(terminator.start())].end } else { whole.end }
+        return .Some(Range { begin: whole.begin, end })
+    }
+    let first = lines.number(whole.begin)
+    let last = lines.number(whole.end)
+    // `range_by_lines(range)`.
+    if is_continued(offense.source[whole.begin..whole.end]) { return .Some(Range { begin: lines.ranges[first].begin, end: lines.ranges[last].end }) }
+    if interpolated && first != last { .Some(whole) } else { .None }
 }
 
 /// `node.source.match?(/\\\s*$/)`.
-priv fn continuation(source: [u8]) -> bool {
-    let n = source.len()
-    for i in 0..n {
+priv fn is_continued(source: [u8]) -> bool {
+    for i in 0..source.len() {
         if source[i] != '\\' { continue }
         // `$` matches at the end, or before any `\n` the run crosses.
         let at = i + 1
-        let crossed = false
-        while at < n && is_space(source[at]) {
-            if source[at] == '\n' { crossed = true }
+        while at < source.len() && is_space(source[at]) {
+            if source[at] == '\n' { return true }
             at += 1
         }
-        if at == n || crossed { return true }
+        if at == source.len() { return true }
     }
     false
 }
 
-priv fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+/// `\s`.
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte >= 9 && byte <= 13 }

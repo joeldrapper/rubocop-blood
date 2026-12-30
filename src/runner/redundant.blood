@@ -1,0 +1,158 @@
+/// `Runner#add_redundant_disables`: `Lint/RedundantCopDisableDirective` on the
+/// source the inspection loop ended with.
+namespace rn.runner.redundant
+
+/// The source the directives were read from.
+@derive(Copy)
+pub struct Directed {
+    directives: view rn.directives.comment_config.CommentConfig
+    /// The file's, or the Ruby a plugin made of it ([rn.runner.processed]).
+    source: [u8]
+    /// From the file to that Ruby, when it is not the file's own.
+    map: Option<view rn.runner.processed.LineMap> = .None
+}
+
+priv fn Directed.to_raw(directed: Directed, offset: u64) -> u64 { if directed.map is .Some(map) { map.to_raw(offset) } else { offset } }
+
+/// Where `offset` in the file is in the source with the directives.
+pub fn Directed.offset(directed: Directed, offset: u64) -> u64 { if directed.map is .Some(map) { map.to_processed(offset) } else { offset } }
+
+/// The cop's offenses, and its corrections.
+pub struct Redundant {
+    offenses: Vec<rn.offense.Offense> = []
+    corrector: Option<rn.corrector.Corrector> = .None
+}
+
+/// Checks the directives of a file of `len` bytes against its `offenses`.
+pub fn investigate(context: rn.runner.inspect.RunContext, plan: rn.runner.selection.ConfigPlan, path: str, len: u64, directed: Directed, offenses: [rn.offense.Offense], valid: bool, mut printed: rn.runner.report.Printed) -> Redundant needs { prism.C, rx.Cache } {
+    let cop = rn.runner.selection.REDUNDANT_DIRECTIVE_COP
+    let directives = directed.directives
+    if directives.cop_disabled_line_ranges().is_empty() && directives.detached_next_directives().is_empty() { return Redundant {} }
+    let options = rn.directives.redundant.RedundantOptions {
+        only: context.selection.registry.only.is_some(),
+        except: context.selection.except.clone(),
+        ignore_disable_comments: context.ignore_disable_comments,
+    }
+    let file = rn.runner.selection.FileDirectiveConfig { plan, redundant_excluded: !plan.config.cop_relevant_file(cop, path) }
+    if !rn.directives.redundant.redundant_check_runs(directives, file, options, valid) { return Redundant {} }
+    let everywhere = rn.runner.selection.FileDirectiveConfig { plan }
+    let result = if directed.map.is_none() {
+        rn.directives.redundant.redundant_disables(directed.source, directives, plan.index, everywhere, options, offenses)
+    } else {
+        let moved: Vec<rn.offense.Offense> = [rn.offense.Offense { begin: directed.offset(offense.begin), end: directed.offset(offense.end), ..offense.clone() } for offense in offenses]
+        rn.directives.redundant.redundant_disables(directed.source, directives, plan.index, everywhere, options, moved)
+    }
+    let checked = rn.runner.inspect.already_migrated(plan.config, path)
+    let cop_config = plan.config.for_badge_owned(cop)
+    let annotator = rn.runner.annotate.Annotator.new(plan.config, cop, cop_config, context.annotate)
+    let overrides = rn.runner.annotate.Overrides.of(cop_config, context.editor_mode)
+    let correction = Correction.new(plan, cop_config, context.editor_mode, len)
+    let out = Redundant {}
+    let raised = result.error.is_some()
+    for found in result.offenses {
+        if checked { break }
+        let offense = found.offense.clone()
+        offense.disabled = found.disabled
+        if directed.map.is_some() {
+            offense.begin = directed.to_raw(offense.begin)
+            offense.end = directed.to_raw(offense.end)
+            for i in 0..offense.edits.len() {
+                offense.edits[i].begin = directed.to_raw(offense.edits[i].begin)
+                offense.edits[i].end = directed.to_raw(offense.edits[i].end)
+            }
+        }
+        overrides.apply(mut offense)
+        if overrides.warning is .Some(warning) { printed.warn_red(warning) }
+        if offense.disabled {
+            offense.edits = []
+        } else if !correction.attempt(mut offense, directed, found.offense.begin, found.offense.end) {
+            // An error from `add_offense` ends the cop's
+            // `on_new_investigation`.
+            raised = true
+            break
+        }
+        // Upstream reports the edits of a preprocessed file's offense
+        // where they are in its Ruby (`Offense#corrections` is not
+        // moved by `range_for_original`); they apply to the file itself.
+        if directed.map.is_some() && !offense.edits.is_empty() { offense.edits = found.offense.edits.clone() }
+        annotator.annotate_offense(mut offense)
+        out.offenses.push(move offense)
+    }
+    if raised { printed.cop_error(cop, rn.runner.report.shown_path(path), "") }
+    let Correction { corrector, .. } = move correction
+    if !corrector.is_empty() { out.corrector = .Some(move corrector) }
+    out
+}
+
+/// The cop's corrections so far, and how it corrects in this run.
+priv struct Correction {
+    corrector: rn.corrector.Corrector
+    len: u64
+    corrects: bool
+    /// `--disable-uncorrectable`: `Base#attempt_correction` without a
+    /// correction.
+    disables_uncorrectable: bool
+    /// `skipped_unsafe_correction_with_disable_uncorrectable?`.
+    disables_unsafe: bool
+    max_line_length: Option<f64>
+    /// The lines with a `# rubocop:todo` comment, by the newlines before them.
+    todo_lines: Set<u64> = Set.new()
+}
+
+priv fn Correction.new(plan: rn.runner.selection.ConfigPlan, cop_config: rn.config.config.CopConfig, editor_mode: bool, len: u64) -> Correction {
+    let correction = Correction { corrector: rn.corrector.Corrector.new(len), len, corrects: false, disables_uncorrectable: false, disables_unsafe: false, max_line_length: .None }
+    if plan.autocorrect is .Some(mode) {
+        correction.corrects = rn.runner.correct.autocorrect_enabled(cop_config, mode, editor_mode)
+        if mode.disable_uncorrectable {
+            correction.max_line_length = max_line_length(plan.config)
+            correction.disables_uncorrectable = correction.corrects
+            correction.disables_unsafe = mode.safe && !correction.corrects && !rn.runner.correct.safe_autocorrect(cop_config)
+        }
+    }
+    correction
+}
+
+/// Corrects an enabled offense, found at `begin..end` of the source with the
+/// directives, or disables it with a comment. False when that raises.
+priv fn Correction.attempt(mut correction: Correction, mut offense: rn.offense.Offense, directed: Directed, begin: u64, end: u64) -> bool needs { prism.C } {
+    if correction.corrects {
+        offense.correctable = false
+        if rn.runner.correct.offense_corrector(offense, correction.len) is .Some(own) {
+            if correction.corrector.merge(own).is_err() { return false }
+            offense.correctable = true
+            offense.corrected = true
+            return true
+        }
+        if !correction.disables_uncorrectable { return true }
+    } else if !correction.disables_unsafe {
+        return true
+    }
+    // `disable_uncorrectable(range)`: one comment per line.
+    if correction.todo_lines.insert(std.bytes.count_byte(directed.source[..begin], '\n')) && !correction.add_todo(directed, begin, end) { return false }
+    offense.correctable = true
+    offense.corrected = true
+    offense.corrected_with_todo = true
+    true
+}
+
+priv fn Correction.add_todo(mut correction: Correction, directed: Directed, begin: u64, end: u64) -> bool needs { prism.C } {
+    let tree = prism.parse(directed.source, .Latest)
+    let .Ok(todo) = try rn.runner.todo.disable_offense(directed.source, tree, begin, end, rn.runner.selection.REDUNDANT_DIRECTIVE_COP, correction.max_line_length) else { return false }
+    let own = rn.corrector.Corrector.new(correction.len)
+    let placed = match todo {
+        .Eol { at, text } => own.insert_after(directed.to_raw(at), directed.to_raw(at), text)
+        .Wrap { begin, end, before, after } => own.wrap(directed.to_raw(begin), directed.to_raw(end), before, after)
+    }
+    placed.is_ok() && correction.corrector.merge(own).is_ok()
+}
+
+/// `AutocorrectLogic#max_line_length`: `Layout/LineLength`'s `Max` (120
+/// when unset), when the cop is enabled.
+priv fn max_line_length(config: rn.config.config.Config) -> Option<f64> {
+    if !config.cop_enabled_in_config("Layout/LineLength") { return .None }
+    match config.for_cop_owned("Layout/LineLength").get("Max") {
+        .Some(.Int(max)) => .Some(max.to_f64())
+        .Some(.Float(max)) => .Some(max)
+        _ => .Some(120.0)
+    }
+}
