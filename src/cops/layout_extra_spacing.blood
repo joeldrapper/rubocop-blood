@@ -58,7 +58,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     let checker = Checker {
         cop, file, alignment,
         assignments: if cop.equal_signs.is_some() { .Some(rn.cops.mixins.preceding_following_alignment.Assignments.new(file)) } else { .None },
-        corrected: Set.new(), gaps: Gaps.new(file, alignment), pairs: .None, offenses: [],
+        corrected: Set.new(), gaps: Gaps.new(file, alignment), aligned_comments: .None, pairs: .None, offenses: [],
     }
     let tokens = file.tokens().as_slice()
     for i in 1..tokens.len() {
@@ -77,6 +77,7 @@ priv struct Checker {
     /// `@corrected`, by where the `=` begins.
     corrected: Set<u64>
     gaps: Gaps
+    aligned_comments: Option<Set<u64>>
     /// `ignored_ranges`, sorted.
     pairs: Option<Vec<(u64, u64)>>
     offenses: Vec<rn.offense.Offense>
@@ -173,19 +174,33 @@ priv fn character_before(source: rn.source.SourceFile, byte: u64) -> u64 {
 
 /// `aligned_tok?`.
 priv fn Checker.is_aligned(mut checker: Checker, previous: rn.tokens.Token, token: rn.tokens.Token) -> bool {
-    if token.kind == .tCOMMENT { return aligned_with_comment(checker.file, token.begin) }
+    if token.kind == .tCOMMENT { return checker.is_aligned_comment(token.begin) }
     if !checker.alignment.aligned_with_something(token.begin, token.end) { return false }
     if rn.cops.mixins.preceding_following_alignment.is_assignment_or_comparison(token.kind) { return true }
     checker.gaps.varies(previous, token)
 }
 
-/// `@aligned_comments.include?`: whether the comment before or after the one
-/// at `begin` starts at the same column.
-priv fn aligned_with_comment(file: rn.cops.FileContext, begin: u64) -> bool {
+/// `@aligned_comments.include?`.
+priv fn Checker.is_aligned_comment(mut checker: Checker, begin: u64) -> bool {
+    if checker.aligned_comments.is_none() { checker.aligned_comments = .Some(aligned_comment_lines(checker.file)) }
+    checker.aligned_comments is .Some(lines) && lines.contains(rn.cops.util.line0(checker.file.source, begin))
+}
+
+/// `aligned_locations`: the lines of the comments that start in the column of
+/// the comment before or after. The parser finds the comments in a heredoc
+/// before the one on its opening line, so they are not in source order.
+priv fn aligned_comment_lines(file: rn.cops.FileContext) -> Set<u64> {
+    let aligned: Set<u64> = Set.new()
     let comments = file.parse.comment_list
-    let at = std.slice.partition_point(comments, { comment => comment.start.to_u64() < begin })
-    let column = rn.cops.util.column(file.source, begin)
-    (at > 0 && rn.cops.util.column(file.source, comments[at - 1].start.to_u64()) == column) || (at + 1 < comments.len() && rn.cops.util.column(file.source, comments[at + 1].start.to_u64()) == column)
+    let index = file.source.line_index()
+    for i in 1..comments.len() {
+        let (line, column) = index.line_col(comments[i - 1].start.to_u64())
+        let (next_line, next_column) = index.line_col(comments[i].start.to_u64())
+        if column != next_column { continue }
+        aligned.insert(line - 1)
+        aligned.insert(next_line - 1)
+    }
+    move aligned
 }
 
 /// `ignored_range?`: whether `start` is between the key and the value of a
