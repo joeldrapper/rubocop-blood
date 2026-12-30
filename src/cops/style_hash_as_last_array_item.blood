@@ -4,132 +4,73 @@ pub const COP_NAME: str = "Style/HashAsLastArrayItem"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashAsLastArrayItem), notes: "0 diffs: spec corpus; src+default corpus; EnforcedStyle no_braces; TargetRubyVersion 3.4 (parser_prism) both styles; parser_whitequark 3.3; adversarial + ISO-8859-1/Shift_JIS LF/CRLF fixtures (offenses and -a/-A output byte-identical); difftest -a/-A repos and -A specs 0 diffs" }
 
-pub const MSG_BRACES: str = "Wrap hash in `{` and `}`."
+pub const AUTOCORRECTS: bool = true
 
-pub const MSG_NO_BRACES: str = "Omit the braces around the hash."
+const MSG_BRACES: str = "Wrap hash in `{` and `}`."
+const MSG_NO_BRACES: str = "Omit the braces around the hash."
 
-@derive(Copy)
-pub struct HashAsLastArrayItem {
-
-}
-
-@derive(Copy)
-pub struct Cfg {
-    braces: bool
-}
-
-pub fn HashAsLastArrayItem.name(self_: HashAsLastArrayItem) -> str from {} { COP_NAME }
-
-pub fn HashAsLastArrayItem.configure(self_: HashAsLastArrayItem, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let braces = match cop_config.str("EnforcedStyle") {
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let braces = match options.str("EnforcedStyle") {
         .Some("braces") => true
         .Some("no_braces") => false
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
+        .Some(other) => return .Err("unsupported EnforcedStyle ${other}")
+        .None => return .Err("EnforcedStyle is not a string")
     }
-    .Ok(rn.cops.ConfiguredCop.StyleHashAsLastArrayItemCfg(Box.new(Cfg { braces })))
+    .Ok(.StyleHashAsLastArrayItem(Box.new(Configured { braces })))
 }
 
-pub fn HashAsLastArrayItem.native_autocorrect(self_: HashAsLastArrayItem) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { braces: self_.braces, offenses: [] }, WalkerCx { file })
-    for (_, node) in file.nodes().of(prism.Kind.ArrayNode) { w.on_array(w_cx, rs.opt.unwrap(node.as_array_node())) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
+pub struct Configured {
+    /// `EnforcedStyle: braces`, else `no_braces`.
     braces: bool
-    offenses: Vec<rn.offense.Offense>
 }
 
-/// A Parser `hash`: `Some(braced)`.
-pub fn hash_kind(node: prism.Node) -> Option<bool> {
-    if node.as_hash_node().is_some() { .Some(true) } else if node.as_keyword_hash_node().is_some() { .Some(false) } else { .None }
-}
-
-pub fn Walker.on_array(mut self_: Walker, self__cx: WalkerCx, array: prism.ArrayNode) {
-    if (match array.opening_loc() { .Some(l) => l.as_slice() != b"[", .None => true }) { return }
-    let elements: Vec<prism.Node> = ({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in array.elements().iter() { o1_.push(x0_) }
-        o1_
-    })
-    let .Some(last) = rs.seq.last(elements) else { return }
-    let .Some(braced) = hash_kind(last) else { return }
-    let pairs: Vec<prism.Node> = match (last.as_hash_node(), last.as_keyword_hash_node()) {
-        (.Some(h), _) => ({
-            let o3_: Vec<prism.Node> = []
-            for x2_ in h.elements().iter() { o3_.push(x2_) }
-            o3_
-        })
-        (_, .Some(h)) => ({
-            let o5_: Vec<prism.Node> = []
-            for x4_ in h.elements().iter() { o5_.push(x4_) }
-            o5_
-        })
-        _ => rs.panic("unreachable")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ArrayNode) {
+        if nodes.node(id).as_array_node() is .Some(array) && cop.check(array, file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    if (match rs.seq.first(pairs) { .Some(p) => p.as_assoc_splat_node().is_some(), .None => false }) { return }
-    if elements.all({ e => (match hash_kind(e) { .Some(b) => b == self_.braces, .None => false }) }) { return }
-    if elements.len() >= 2 && hash_kind(elements[elements.len() - 2]).is_some() { return }
-    let loc = last.location()
-    let (begin, end) = (loc.start(), loc.end())
-    if self_.braces {
-        if braced { return }
-        self_.check_braces(self__cx, array, begin, end)
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, array: prism.ArrayNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let elements = array.elements()
+    let last = elements.last()?
+    let wrong_kind: prism.Kind = if cop.braces { .KeywordHashNode } else { .HashNode }
+    if last.kind() != wrong_kind || array.opening_loc()?.as_slice() != b"[" { return .None }
+    if elements.len() > 1 && is_hash(elements.at(elements.len() - 2)) { return .None }
+    let first_pair = first_element(last)
+    if first_pair is .Some(pair) && pair.kind() == .AssocSplatNode { return .None }
+    if cop.braces { return .Some(add_braces(array, last, source)) }
+    if first_pair.is_none() { return .None }
+    .Some(remove_braces(last, source.raw))
+}
+
+priv fn is_hash(node: prism.Node) -> bool { node.kind() == .HashNode || node.kind() == .KeywordHashNode }
+
+priv fn first_element(hash: prism.Node) -> Option<prism.Node> {
+    if hash.as_hash_node() is .Some(braced) { return braced.elements().first() }
+    hash.as_keyword_hash_node()?.elements().first()
+}
+
+priv fn add_braces(array: prism.ArrayNode, hash: prism.Node, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = (hash.location().start(), hash.location().end())
+    let first_line = rn.cops.util.line0(source, begin)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if first_line == rn.cops.util.line0(source, end) || first_line == rn.cops.util.line0(source, array.location().start()) {
+        let _ = corrector.wrap(begin, end, "{", "}")
     } else {
-        if !braced || pairs.is_empty() { return }
-        self_.check_no_braces(self__cx, begin, end)
+        let indent = " ".repeat(rn.cops.util.column(source, begin))
+        let _ = corrector.wrap(begin, end, "{\n${indent}", "\n${indent}}")
     }
+    rn.offense.Offense.new(COP_NAME, MSG_BRACES.clone(), begin, end).corrected_with(move corrector)
 }
 
-pub fn Walker.check_braces(mut self_: Walker, self__cx: WalkerCx, array: prism.ArrayNode, begin: u64, end: u64) {
-    let src = self__cx.file.source
-    let idx = src.line_index()
-    let c = rn.corrector.Corrector.new(src.raw.len())
-    let first_line = idx.line_of(begin)
-    let single_line = first_line == idx.line_of(end)
-    let same_line = first_line == idx.line_of(array.location().start())
-    let res = if single_line || same_line { c.wrap(begin, end, "{", "}") } else {
-        let indent = rs.text.repeat(" ", rn.cops.util.column(src, begin))
-        c.wrap(begin, end, "{\n${indent}", "\n${indent}}")
-    }
-    rs.res.unwrap(res)
-    self_.push(self__cx, MSG_BRACES, begin, end, move c)
-}
-
-pub fn Walker.check_no_braces(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) {
-    let raw = self__cx.file.source.raw
-    let c = rn.corrector.Corrector.new(raw.len())
-    // `range_with_surrounding_space(side: :right)`: `[ \t]*`, then
-    // newlines (a CRLF is one LF in Parser's buffer).
-    let p = end
-    while match (rs.seq.get(raw, p)) {
-        .Some(' ' | '\t') => true
-        _ => false
-    } { p += 1 }
-    loop {
-        match rs.seq.get(raw, p) {
-            .Some('\n') => { p += 1 }
-            .Some('\r') => {
-                if rs.seq.get(raw, p + 1) != Option.Some('\n') { break }
-                p += 2
-            }
-            _ => break
-        }
-    }
-    if rs.seq.get(raw, p) == Option.Some(',') { rs.res.unwrap(c.remove(p, p + 1)) }
-    rs.res.unwrap(c.remove(begin, begin + 1))
-    rs.res.unwrap(c.remove(end - 1, end))
-    self_.push(self__cx, MSG_NO_BRACES, begin, end, move c)
-}
-
-pub fn Walker.push(mut self_: Walker, self__cx: WalkerCx, msg: str, begin: u64, end: u64, move corrector: rn.corrector.Corrector) {
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: msg.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+priv fn remove_braces(hash: prism.Node, raw: [u8]) -> rn.offense.Offense {
+    let (begin, end) = (hash.location().start(), hash.location().end())
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, begin + 1), rn.offense.Edit.remove(end - 1, end)]
+    let comma = rn.cops.util.range_help.space_right(raw, end, true)
+    if comma < raw.len() && raw[comma] == ',' { edits.push(rn.offense.Edit.remove(comma, comma + 1)) }
+    rn.offense.Offense.new(COP_NAME, MSG_NO_BRACES.clone(), begin, end).corrected_by(move edits)
 }

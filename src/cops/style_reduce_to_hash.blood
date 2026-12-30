@@ -4,402 +4,158 @@ pub const COP_NAME: str = "Style/ReduceToHash"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleReduceToHash), notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), TargetRubyVersion 2.5/2.6/2.7/3.3/3.4, adversarial set incl. CRLF, BOM, ISO-8859-1, tabs, heredocs, numblocks, `&.`; no cop options" }
 
-/// `RESTRICT_ON_SEND`.
-pub const METHODS: [[u8]; 3] = [b"each_with_object", b"inject", b"reduce"]
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleReduceToHash(Box.new(Configured { ruby: config.target_ruby_version(), it_block: config.it_block() })))
+}
 
 @derive(Copy)
-pub struct ReduceToHash {
-
+pub struct Configured {
+    ruby: f64
+    /// Whether Parser reads `it` as a local variable (`Config#it_block`).
+    it_block: bool
 }
 
-pub fn ReduceToHash.name(self_: ReduceToHash) -> str from {} { COP_NAME }
-
-pub fn ReduceToHash.configure(self_: ReduceToHash, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.StyleReduceToHashCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let .Some(fold) = cop.fold(call) else { continue }
+        if cop.is_correctable(fold.key, fold) && cop.is_correctable(fold.value, fold) && offense(call, fold, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn ReduceToHash.native_autocorrect(self_: ReduceToHash) -> bool { true }
-
+/// A call that builds a hash: `each_with_object({}) { |x, h| h[k] = v }`, or
+/// `inject({}) { |h, x| h[k] = v; h }`.
 @derive(Copy)
-pub struct Cfg {
-    /// Target Ruby 2.7+: `_1` blocks are `numblock`s.
-    numblock: bool
-    /// Target Ruby 3.4+: `it` is `(lvar :it)`.
-    itblock: bool
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, file })
-    for (_, node) in file.nodes().calls() { w.on_send(w_cx, node) }
-    w.offenses
-}
-
-/// A block that matched `each_with_object_to_hash?` / `inject_to_hash?`.
-pub struct Match {
-    /// `each_with_object` (else `inject`/`reduce`).
-    ewo: bool
-    numblock: bool
-    /// The accumulator's name (`accumulator_name`).
-    acc: Vec<u8>
-    /// The element parameter (`element_arg_source`), for a `block`.
-    elem: Option<prism.Node>
-    /// The `[]=` assignment and, for `inject`, the trailing accumulator.
+struct Fold {
+    /// `inject` or `reduce`, whose block takes and returns the hash.
+    is_reduce: bool
+    /// The block's name for the hash.
+    hash: [u8]
+    /// The parameter for the element. `None` in a numblock.
+    element: Option<prism.Node>
     assignment: prism.Node
-    trailing: Option<prism.Node>
+    /// The hash at the end of an `inject` block.
+    result: Option<prism.Node>
     key: prism.Node
     value: prism.Node
 }
 
-/// `(send (lvar name) :[]= $_key $_value)`.
-pub fn hash_assignment(node: prism.Node, name: [u8]) -> Option<(prism.Node, prism.Node)> {
-    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+/// `each_with_object_to_hash?` and `inject_to_hash?`
+priv fn Configured.fold(cop: Configured, call: prism.CallNode) -> Option<Fold> {
+    let method = call.name().as_slice()
+    let is_reduce = method == b"inject" || method == b"reduce"
+    if !is_reduce && method != b"each_with_object" { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !arguments.at(0).as_hash_node()?.elements().is_empty() { return .None }
+
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != (if is_reduce { 2 } else { 1 }) { return .None }
+    let (hash, element) = cop.parameters(block, is_reduce)?
+    let result: Option<prism.Node> = .None
+    if is_reduce {
+        if statements.at(1).as_local_variable_read_node()?.name().as_slice() != hash { return .None }
+        result = .Some(statements.at(1))
+    }
+    let (key, value) = hash_assignment(statements.at(0), hash)?
+    .Some(Fold { is_reduce, hash, element, assignment: statements.at(0), result, key, value })
+}
+
+/// The block's name for the hash and its parameter for the element, of two
+/// plain ones.
+priv fn Configured.parameters(cop: Configured, block: prism.BlockNode, hash_first: bool) -> Option<([u8], Option<prism.Node>)> {
+    let params = block.parameters()?
+    if params.as_numbered_parameters_node() is .Some(numbered) {
+        if cop.ruby < 2.7 || numbered.maximum() != 2 { return .None }
+        return if hash_first { .Some((b"_1", .None)) } else { .Some((b"_2", .None)) }
+    }
+    let outer = params.as_block_parameters_node()?
+    if !outer.locals().is_empty() { return .None }
+    let inner = outer.parameters()?
+    let requireds = inner.requireds()
+    if requireds.len() != 2 || !rn.cops.util.block_argument.only_requireds(inner) { return .None }
+    let first = requireds.at(0).as_required_parameter_node()?.name().as_slice()
+    let second = requireds.at(1).as_required_parameter_node()?.name().as_slice()
+    if hash_first { .Some((first, .Some(requireds.at(1)))) } else { .Some((second, .Some(requireds.at(0)))) }
+}
+
+/// `(send (lvar hash) :[]= $_key $_value)`
+priv fn hash_assignment(node: prism.Node, hash: [u8]) -> Option<(prism.Node, prism.Node)> {
+    let call = node.as_call_node()?
     if call.is_safe_navigation() || call.name().as_slice() != b"[]=" || call.block().is_some() { return .None }
-    let recv = (match (match call.receiver() { .Some(t2_) => t2_, .None => return .None }).as_local_variable_read_node() { .Some(t1_) => t1_, .None => return .None })
-    if recv.name().as_slice() != name { return .None }
-    let args: Vec<prism.Node> = ({
-        let o4_: Vec<prism.Node> = []
-        for x3_ in (match call.arguments() { .Some(t5_) => t5_, .None => return .None }).arguments().iter() { o4_.push(x3_) }
-        o4_
-    })
-    if args.len() != 2 { return .None }
-    .Some((args[0], args[1]))
+    if call.receiver()?.as_local_variable_read_node()?.name().as_slice() != hash { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 2 { return .None }
+    .Some((arguments.at(0), arguments.at(1)))
 }
 
-/// `each_with_object_to_hash?` / `inject_to_hash?` on the call's block
-/// (the method name picks the matcher, as `check_offense` and
-/// `nested_match?` do).
-pub fn Cfg.match_block(self_: Cfg, call: prism.CallNode) -> Option<Match> {
-    let block = (match rn.shapes.literal_block(call) { .Some(t8_) => t8_, .None => return .None })
-    let ewo = call.name().as_slice() == b"each_with_object"
-    // `(call _ :name (hash))`
-    let args = (match call.arguments() { .Some(t9_) => t9_, .None => return .None }).arguments()
-    if args.len() != 1 { return .None }
-    let hash = (match (match args.first() { .Some(t11_) => t11_, .None => return .None }).as_hash_node() { .Some(t10_) => t10_, .None => return .None })
-    if !hash.elements().is_empty() { return .None }
-    let stmts: Vec<prism.Node> = ({
-        let o13_: Vec<prism.Node> = []
-        for x12_ in (match (match block.body() { .Some(t15_) => t15_, .None => return .None }).as_statements_node() { .Some(t14_) => t14_, .None => return .None }).body().iter() { o13_.push(x12_) }
-        o13_
-    })
-    let (acc, elem, numblock) = (match self_.block_args(block, ewo) { .Some(t16_) => t16_, .None => return .None })
-    let (assignment, trailing) = if ewo {
-        if stmts.len() != 1 { return .None }
-        (stmts[0], Option<prism.Node>.None)
-    } else {
-        if stmts.len() != 2 { return .None }
-        let t = stmts[1]
-        if (match t.as_local_variable_read_node() { .Some(t21_) => t21_, .None => return .None }).name().as_slice() != acc { return .None }
-        (stmts[0], Option.Some(t))
+/// Whether the key or value can move into a `to_h` block: it does not use the
+/// hash (`accumulator_used_in_expressions?`), holds no other fold
+/// (`nested_match?`), and has no heredoc to renumber
+/// (`heredoc_in_inject_numblock?`).
+priv fn Configured.is_correctable(cop: Configured, expression: prism.Node, fold: Fold) -> bool {
+    let renumbers = fold.is_reduce && fold.element.is_none()
+    for id in expression.index()..expression.end() {
+        let node = expression.t.at(id)
+        let obstructs = match node.kind() {
+            .LocalVariableReadNode => rn.cops.util.block_argument.is_read(node, fold.hash)
+            .ItLocalVariableReadNode => cop.it_block && fold.hash == b"it"
+            .CallNode => node.as_call_node() is .Some(call) && cop.fold(call).is_some()
+            .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode => renumbers && is_heredoc(node)
+            _ => false
+        }
+        if obstructs { return false }
     }
-    let (key, value) = (match hash_assignment(assignment, acc) { .Some(t22_) => t22_, .None => return .None })
-    .Some(Match { ewo, numblock, acc, elem, assignment, trailing, key, value })
+    true
 }
 
-/// The accumulator's name, the element parameter (`None` for a
-/// numblock) and whether the block is a numblock: `(args (arg _elem)
-/// (arg _hash))` (`_hash` first for `inject`) or numblock `2`.
-pub fn Cfg.block_args(self_: Cfg, block: prism.BlockNode, ewo: bool) -> Option<(Vec<u8>, Option<prism.Node>, bool)> {
-    let params = (match block.parameters() { .Some(t23_) => t23_, .None => return .None })
-    if params.as_numbered_parameters_node() is .Some(n) {
-        if !self_.numblock || n.maximum() != 2 { return .None }
-        let acc: [u8] = if ewo { b"_2" } else { b"_1" }
-        return .Some((acc.to_vec(), Option<prism.Node>.None, true))
+priv fn is_heredoc(node: prism.Node) -> bool { opening_of(node) is .Some(opening) && opening.as_slice().starts_with(b"<<") }
+
+priv fn opening_of(node: prism.Node) -> Option<prism.Location> {
+    if node.as_string_node() is .Some(string) { return string.opening_loc() }
+    if node.as_interpolated_string_node() is .Some(string) { return string.opening_loc() }
+    if node.as_x_string_node() is .Some(command) { return .Some(command.opening_loc()) }
+    .Some(node.as_interpolated_x_string_node()?.opening_loc())
+}
+
+/// `register_offense`
+priv fn offense(call: prism.CallNode, fold: Fold, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(selector.start(), rn.shapes.send_range(call).1, b"to_h".to_vec())]
+    if fold.element is .Some(element) {
+        let params = rn.shapes.literal_block(call)?.parameters()?.location()
+        edits.push(rn.offense.Edit.replace(params.start(), params.end(), std.bytes.of_str("|${text_of(element, source)}|")))
     }
-    let bp = (match params.as_block_parameters_node() { .Some(t24_) => t24_, .None => return .None })
-    if !bp.locals().is_empty() { return .None }
-    let p = (match bp.parameters() { .Some(t25_) => t25_, .None => return .None })
-    if !p.optionals().is_empty() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) || !p.posts().is_empty() || !p.keywords().is_empty() || p.keyword_rest().is_some() || p.block().is_some() { return .None }
-    let req: Vec<prism.Node> = ({
-        let o27_: Vec<prism.Node> = []
-        for x26_ in p.requireds().iter() { o27_.push(x26_) }
-        o27_
-    })
-    if req.len() != 2 { return .None }
-    let (first, second) = (req[0], req[1])
-    let first_name = (match first.as_required_parameter_node() { .Some(t30_) => t30_, .None => return .None }).name()
-    let second_name = (match second.as_required_parameter_node() { .Some(t31_) => t31_, .None => return .None }).name()
-    .Some(if ewo {
-        (second_name.as_slice().to_vec(), Option.Some(first), false)
-    } else {
-        (first_name.as_slice().to_vec(), Option.Some(second), false)
-    })
-}
+    let assignment = fold.assignment.location()
+    let pair = "[${element_source(fold.key, source)}, ${element_source(fold.value, source)}]"
+    // `adjusted_source` has the element first, by plain text substitution.
+    if fold.is_reduce && fold.element.is_none() { pair = "[${element_source(fold.key, source).replace("_2", "_1")}, ${element_source(fold.value, source).replace("_2", "_1")}]" }
+    edits.push(rn.offense.Edit.replace(assignment.start(), assignment.end(), std.bytes.of_str(pair)))
+    if fold.result is .Some(result) { edits.push(rn.offense.Edit.remove(before_result(source.raw, result.location().start()), result.location().end())) }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_send` / `on_csend` and `check_offense`.
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if !rs.seq.contains(METHODS, call.name().as_slice()) { return }
-    let .Some(m) = self__cx.cfg.match_block(call) else { return }
-    // `accumulator_used_in_expressions?`
-    if self_.references_variable(self__cx, m.key, m.acc) || self_.references_variable(self__cx, m.value, m.acc) { return }
-    if self_.nested_match(self__cx, m.key) || self_.nested_match(self__cx, m.value) { return }
-    // `heredoc_in_inject_numblock?`
-    if m.numblock && !m.ewo && (contains_heredoc(m.key) || contains_heredoc(m.value)) { return }
-    self_.register_offense(self__cx, call, m)
-}
-
-/// `references_variable?`: an `lvar` named `name` in the subtree.
-pub fn Walker.references_variable(self_: Walker, self__cx: WalkerCx, node: prism.Node, name: [u8]) -> bool {
-    let (f, f_cx) = (LvarFinder { it: self__cx.cfg.itblock, found: false }, LvarFinderCx { name })
-    f.visit(f_cx, node)
-    f.found
-}
-
-/// `nested_match?`: a `call` in the subtree whose block matches.
-pub fn Walker.nested_match(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool {
-    let (f, f_cx) = (NestedFinder { found: false }, NestedFinderCx { cfg: self__cx.cfg })
-    f.visit(f_cx, node)
-    f.found
-}
-
-/// `register_offense`.
-pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, m: Match) {
-    let src = self__cx.file.source
-    let .Some(sel) = call.message_loc() else { return }
-    let (sel_b, sel_e) = (sel.start(), sel.end())
     let message = "Use `to_h { ... }` instead of `${std.text.from_utf8_lossy(call.name().as_slice())}`."
-    let edits: Vec<rn.offense.Edit> = []
-    // `corrector.replace(method_call_range(send_node), 'to_h')`
-    let send_end = rn.shapes.send_range(call).1
-    edits.push(register_offense_edit(sel_b, send_end, "to_h"))
-    // `corrector.replace(block_node.arguments, "|#{element_arg_source}|")`
-    if m.elem is .Some(elem) && (match rn.shapes.literal_block(call) { .Some(b) => b.parameters(), .None => Option<prism.Node>.None }) is .Some(params) {
-        let loc = params.location()
-        let el = elem.location()
-        let text = src.text(el.start(), el.end())
-        edits.push(register_offense_edit(loc.start(), loc.end(), "|${text}|"))
-    }
-    // `correct_body`
-    let key = self_.adjusted_source(self__cx, m.key, m)
-    let value = self_.adjusted_source(self__cx, m.value, m)
-    let al = m.assignment.location()
-    edits.push(register_offense_edit(al.start(), al.end(), "[${key}, ${value}]"))
-    if m.trailing is .Some(t) {
-        let tl = t.location()
-        let begin = accumulator_begin(src.raw, tl.start())
-        edits.push(register_offense_edit(begin, tl.end(), ""))
-    }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, sel_b, sel_e, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).corrected_by(move edits))
 }
 
-/// `adjusted_source`: `element_source`, with `_2` read as `_1` in an
-/// `inject`/`reduce` numblock (a plain text substitution, as upstream's
-/// `gsub`).
-pub fn Walker.adjusted_source(self_: Walker, self__cx: WalkerCx, node: prism.Node, m: Match) -> str {
-    let source = self_.element_source(self__cx, node)
-    if m.numblock && !m.ewo { rs.text.replace(source, "_2", "_1") } else { source }
+/// `element_source`: the expression as an element of an array.
+priv fn element_source(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let text = text_of(node, source)
+    if rn.cops.util.expression.is_command_call(node) || rn.cops.util.expression.is_assignment(node) || node.kind() == .RescueModifierNode { return "($text)" }
+    if node.as_array_node() is .Some(array) && array.opening_loc().is_none() { return "[$text]" }
+    move text
 }
 
-/// `element_source`.
-pub fn Walker.element_source(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> str {
-    let loc = node.location()
-    let text = self__cx.file.source.text(loc.start(), loc.end())
-    if command_call(node) || assignment(node) || node.as_rescue_modifier_node().is_some() { return "(${text})" }
-    if node.as_array_node() is .Some(a) && a.opening_loc().is_none() { return "[${text}]" }
-    text.clone()
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()) }
+
+/// The start of `accumulator_range`, which takes in the space and the `;` before
+/// the result.
+priv fn before_result(src: [u8], start: u64) -> u64 {
+    let at = rn.cops.util.range_help.space_left(src, start)
+    if at == 0 || src[at - 1] != ';' { return at }
+    at -= 1
+    while at > 0 && (src[at - 1] == ' ' || src[at - 1] == '\t') { at -= 1 }
+    at
 }
-
-/// `command_call?`: a call, `super` or `yield` with arguments, without
-/// parentheses, that is neither an operator method nor a setter.
-pub fn command_call(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(c) {
-        return rn.shapes.has_parser_args(c) && (match c.closing_loc() { .Some(l) => l.as_slice() != b")", .None => true }) && !rn.cops.util.nil_methods.operator_method(c.name().as_slice()) && !c.is_attribute_write()
-    }
-    if node.as_super_node() is .Some(s) {
-        let args = s.arguments().is_some() || (match s.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
-        return args && s.rparen_loc().is_none()
-    }
-    if node.as_yield_node() is .Some(y) { return y.arguments().is_some() && y.rparen_loc().is_none() }
-    false
-}
-
-/// `Node#assignment?`: `lvasgn ivasgn cvasgn gvasgn casgn masgn op_asgn
-/// or_asgn and_asgn`; for a send, `MethodDispatchNode#assignment?`
-/// (`setter_method?`).
-pub fn assignment(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(c) { return c.is_attribute_write() }
-    match node {
-        k32_ if (k32_.kind() == prism.Kind.LocalVariableWriteNode || k32_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k32_.kind() == prism.Kind.LocalVariableOrWriteNode || k32_.kind() == prism.Kind.LocalVariableAndWriteNode || k32_.kind() == prism.Kind.InstanceVariableWriteNode || k32_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k32_.kind() == prism.Kind.InstanceVariableOrWriteNode || k32_.kind() == prism.Kind.InstanceVariableAndWriteNode || k32_.kind() == prism.Kind.ClassVariableWriteNode || k32_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k32_.kind() == prism.Kind.ClassVariableOrWriteNode || k32_.kind() == prism.Kind.ClassVariableAndWriteNode || k32_.kind() == prism.Kind.GlobalVariableWriteNode || k32_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k32_.kind() == prism.Kind.GlobalVariableOrWriteNode || k32_.kind() == prism.Kind.GlobalVariableAndWriteNode || k32_.kind() == prism.Kind.ConstantWriteNode || k32_.kind() == prism.Kind.ConstantOperatorWriteNode || k32_.kind() == prism.Kind.ConstantOrWriteNode || k32_.kind() == prism.Kind.ConstantAndWriteNode || k32_.kind() == prism.Kind.ConstantPathWriteNode || k32_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k32_.kind() == prism.Kind.ConstantPathOrWriteNode || k32_.kind() == prism.Kind.ConstantPathAndWriteNode || k32_.kind() == prism.Kind.CallOperatorWriteNode || k32_.kind() == prism.Kind.CallOrWriteNode || k32_.kind() == prism.Kind.CallAndWriteNode || k32_.kind() == prism.Kind.IndexOperatorWriteNode || k32_.kind() == prism.Kind.IndexOrWriteNode || k32_.kind() == prism.Kind.IndexAndWriteNode || k32_.kind() == prism.Kind.MultiWriteNode) => true
-        _ => false
-    }
-}
-
-/// `accumulator_range`'s start: `range_with_surrounding_space(side:
-/// :left)` (spaces/tabs, then newlines), then through a preceding `;` and
-/// the spaces/tabs before it.
-pub fn accumulator_begin(raw: [u8], begin: u64) -> u64 {
-    let p = skip_blanks_left(raw, begin)
-    // Parser's buffer has `\r\n` as one `\n`.
-    while p > 0 && raw[p - 1] == '\n' {
-        p -= 1
-        if p > 0 && raw[p - 1] == '\r' { p -= 1 }
-    }
-    if p > 0 && raw[p - 1] == ';' { p = skip_blanks_left(raw, p - 1) }
-    p
-}
-
-/// `move_pos` left over `[ \t]`.
-pub fn skip_blanks_left(raw: [u8], p: u64) -> u64 {
-    let p = p
-    while p > 0 && match (raw[p - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { p -= 1 }
-    p
-}
-
-/// `each_node(:any_str).any?(&:heredoc?)`.
-pub fn contains_heredoc(node: prism.Node) -> bool {
-    let f = HeredocFinder { found: false }
-    f.visit(node)
-    f.found
-}
-
-pub fn is_heredoc(opening: Option<prism.Location>) -> bool {
-    (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
-}
-
-@derive(Copy)
-pub struct HeredocFinder {
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, node: prism.StringNode) { if (is_heredoc(node.opening_loc())) { self_.found = true } }
-
-pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, node: prism.XStringNode) {
-    if (is_heredoc(Option.Some(node.opening_loc()))) { self_.found = true }
-}
-
-pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, node: prism.InterpolatedStringNode) {
-    if (is_heredoc(node.opening_loc())) { self_.found = true }
-    self_.visit_below(node.as_node())
-}
-
-pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, node: prism.InterpolatedXStringNode) {
-    if (is_heredoc(Option.Some(node.opening_loc()))) { self_.found = true }
-    self_.visit_below(node.as_node())
-}
-
-/// What [LvarFinder] reads but never changes.
-@derive(Copy)
-pub struct LvarFinderCx {
-    name: [u8]
-}
-
-/// `each_node(:lvar).any? { |lvar| lvar.children.first == name }`.
-pub struct LvarFinder {
-    it: bool
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn LvarFinder.visit(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn LvarFinder.visit_direct(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
-    match node.kind() {
-        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
-        .ItLocalVariableReadNode => self_.visit_it_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_it_local_variable_read_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn LvarFinder.visit_below(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn LvarFinder.visit_local_variable_read_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableReadNode) {
-    if (node.name().as_slice() == self__cx.name) { self_.found = true }
-}
-
-pub fn LvarFinder.visit_it_local_variable_read_node(mut self_: LvarFinder, self__cx: LvarFinderCx, _node: prism.ItLocalVariableReadNode) {
-    if (self_.it && self__cx.name == b"it") { self_.found = true }
-}
-
-/// What [NestedFinder] reads but never changes.
-@derive(Copy)
-pub struct NestedFinderCx {
-    cfg: view Cfg
-}
-
-/// `nested_match?`: a `call` named like `RESTRICT_ON_SEND` whose literal
-/// block matches the method's pattern.
-pub struct NestedFinder {
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn NestedFinder.visit(mut self_: NestedFinder, self__cx: NestedFinderCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn NestedFinder.visit_direct(mut self_: NestedFinder, self__cx: NestedFinderCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn NestedFinder.visit_below(mut self_: NestedFinder, self__cx: NestedFinderCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn NestedFinder.visit_call_node(mut self_: NestedFinder, self__cx: NestedFinderCx, node: prism.CallNode) {
-    if self_.found { return }
-    if rs.seq.contains(METHODS, node.name().as_slice()) && self__cx.cfg.match_block(node).is_some() {
-        self_.found = true
-        return
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn register_offense_edit(begin: u64, end: u64, move text: str) -> rn.offense.Edit { rn.offense.Edit { begin, end, replacement: std.bytes.of_str(text), replacement_json: Option<rn.offense.ReplacementJson>.None } }

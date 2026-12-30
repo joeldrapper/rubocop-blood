@@ -4,366 +4,177 @@ pub const COP_NAME: str = "Style/MultilineIfModifier"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineIfModifier), notes: "verified 0 diffs: spec corpus, 5 default repos, IndentationWidth 3 / Layout/IndentationWidth Width 0 and 4 on 3 repos, edge cases (CRLF, BOM, multibyte, tabs, heredocs, comments, &., numbered/it blocks, Ruby 2.7/3.4); -a/-A 0 diffs on spec+rails/mastodon/sinatra, Width 4 and edge variants; a non-integer or negative width goes to the bridge" }
 
-@derive(Copy)
-pub struct MultilineIfModifier {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineIfModifier(Box.new(Configured { width: rn.cops.util.options.indentation_width(options, config)? })))
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {
     width: u64
 }
 
-/// A non-negative integer setting; `None` for unset/`nil`/`false` (Ruby's
-/// `||` falls through). Anything else makes `' ' * width` raise or behave
-/// differently, so the bridge handles it.
-pub fn width_param(v: Option<view rn.config.value.Value>) -> Result<Option<u64>, str> {
-    match v {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<u64>.None)
-        .Some(rn.config.value.Value.Int(i)) if i >= 0 => .Ok(Option.Some(i.to_u64()))
-        .Some(other) => .Err("unsupported IndentationWidth ${other.to_s()}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), cop.width) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, width: u64) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in conditionals(nodes) {
+        let .Some(modifier) = Modifier.of(nodes.node(id)) else { continue }
+        if !is_multiline(modifier.body, source) { continue }
+        let (begin, end) = (modifier.begin, modifier.end)
+        // `part_of_ignored_node?`
+        if offenses.any({ offense => offense.begin <= begin && offense.end >= end }) { continue }
+        let message = "Favor a normal ${modifier.keyword}-statement over a modifier clause in a multiline statement."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by(modifier.autocorrect(source, width)))
     }
+    move offenses
 }
 
-pub fn MultilineIfModifier.name(self_: MultilineIfModifier) -> str from {} { COP_NAME }
+/// The `if` and `unless` nodes in the order upstream visits them.
+priv fn conditionals(nodes: rn.cops.nodes.NodeIndex) -> Vec<u32> {
+    let ids = nodes.ids_of_any([.IfNode, .UnlessNode])
+    if !ids.any({ id => rn.cops.util.conditional.is_guard(nodes, id) }) { return move ids }
+    let ordered: Vec<u32> = []
+    push_conditionals(nodes, 0, nodes.end(0), mut ordered)
+    move ordered
+}
 
-pub fn MultilineIfModifier.configure(self_: MultilineIfModifier, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['IndentationWidth'] ||
-    //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-    let width = match (match width_param(cop_config.get("IndentationWidth")) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) {
-        .Some(w) => w
-        .None => {
-            let iw = config.for_cop("Layout/IndentationWidth")
-            ((match width_param((match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) ?? 2)
+/// The guard of an `in` clause is no `if` in Parser, and its condition comes
+/// after the pattern, which Prism has as the body.
+priv fn push_conditionals(nodes: rn.cops.nodes.NodeIndex, from: u32, to: u32, mut ordered: Vec<u32>) {
+    let id = from
+    while id < to {
+        if rn.cops.util.conditional.is_guard(nodes, id) {
+            let (condition, end) = (id + 1, nodes.end(id))
+            push_conditionals(nodes, nodes.end(condition), end, mut ordered)
+            push_conditionals(nodes, condition, nodes.end(condition), mut ordered)
+            id = end
+            continue
         }
+        if nodes.kind(id) is .IfNode | .UnlessNode { ordered.push(id) }
+        id += 1
     }
-    .Ok(rn.cops.ConfiguredCop.StyleMultilineIfModifierSettings(Box.new(Settings { width })))
 }
 
-pub fn MultilineIfModifier.native_autocorrect(self_: MultilineIfModifier) -> bool { true }
+/// `body if predicate`.
+struct Modifier {
+    begin: u64
+    end: u64
+    keyword: str
+    predicate: prism.Node
+    body: prism.Node
+}
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_.width) }
-
-pub fn check(src: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, width: u64) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { width, ignored: [], out: [] }, WalkerCx { src })
-    // An `in` guard (`in pat if cond`) is not an `if`; the walk visits its
-    // pattern before its condition, so when both hold an `if`/`unless`
-    // that is not preorder, and the cop walks the tree itself.
-    let ids = nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode])
-    let reordered = ids.any({ id => ({
-        check_guard(nodes, id) && ({
-            let o5_ = false
-            for d in id + 1..nodes.subtree(id).end {
-                if (match (nodes.kind(d)) {
-                    prism.Kind.IfNode | prism.Kind.UnlessNode => true
-                    _ => false
-                }) {
-                    o5_ = true
-                    break
-                }
-            }
-            o5_
-        })
-    }) })
-    if reordered {
-        w.visit(w_cx, nodes.node(nodes.root()))
-        return w.out
+priv fn Modifier.of(node: prism.Node) -> Option<Modifier> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(n) {
+        if n.end_keyword_loc().is_some() { return .None }
+        return .Some(Modifier { begin, end, keyword: "unless", predicate: n.predicate(), body: n.statements()?.body().first()? })
     }
-    for id in ids {
-        if check_guard(nodes, id) { continue }
-        let node = nodes.node(id)
-        if node.as_if_node() is .Some(n) { w.on_if_node(w_cx, n) } else if node.as_unless_node() is .Some(n) { w.on_unless_node(w_cx, n) }
-    }
-    w.out
+    let n = node.as_if_node()?
+    if n.end_keyword_loc().is_some() || n.if_keyword_loc()?.as_slice() != b"if" { return .None }
+    .Some(Modifier { begin, end, keyword: "if", predicate: n.predicate(), body: n.statements()?.body().first()? })
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    width: u64
-    /// Ranges of the nodes flagged so far (`ignore_node`).
-    ignored: Vec<(u64, u64)>
-    out: Vec<rn.offense.Offense>
-}
-
-pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
-
-pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, keyword: str, node: (u64, u64), predicate: prism.Node, body: prism.Node) {
-    let (nb, ne) = node
-    if self_.ignored.any({ p9_ =>
-        let (b, e) = p9_
-        b <= nb && e >= ne
-    }) { return }
-    let (bb, be) = match block_delimiters(body) {
+/// `multiline?`: a block compares the lines of its delimiters, not the
+/// expression's.
+priv fn is_multiline(body: prism.Node, source: rn.source.SourceFile) -> bool {
+    let (begin, end) = match rn.cops.util.blocks.delimiters_of(body) {
         .Some((open, close)) => (open.start(), close.start())
-        .None => range(body.location())
+        .None => (body.location().start(), body.location().end())
     }
-    if rn.cops.util.line0(self__cx.src, bb) == rn.cops.util.line0(self__cx.src, be) { return }
-    let edits = self_.autocorrect(self__cx, keyword, node, predicate, body)
-    self_.out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Favor a normal ${keyword}-statement over a modifier clause in a multiline statement.", nb, ne, Option<Vec<rn.offense.Edit>>.Some(move edits)))
-    self_.ignored.push(node)
+    rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end)
 }
 
-pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, keyword: str, node: (u64, u64), predicate: prism.Node, body: prism.Node) -> Vec<rn.offense.Edit> {
+/// Rewrites the statement, moving the heredoc bodies below it to follow the
+/// line that opens them.
+priv fn Modifier.autocorrect(modifier: Modifier, source: rn.source.SourceFile, width: u64) -> Vec<rn.offense.Edit> {
+    let column = rn.cops.util.column(source, modifier.begin)
+    let condition = modifier.predicate.location()
     let edits: Vec<rn.offense.Edit> = []
-    let condition_heredoc = autocorrect_heredoc_after(self__cx, self_, node, mut edits, predicate)
-    let body_heredoc = autocorrect_heredoc_after(self__cx, self_, node, mut edits, body)
-    let col = rn.cops.util.column(self__cx.src, node.0)
-    let offset = rs.text.repeat(" ", col)
-    let (pb, pe) = range(predicate.location())
-    let lines = [Option.Some("${keyword} ${self__cx.src.exact_text(pb, pe)}"), condition_heredoc, Option.Some(self_.indented_body(self__cx, body, col)), body_heredoc, Option.Some("${offset}end")]
-    let parts: Vec<str> = []
-    for line in lines {
-        if line is .Some(text) { parts.push(text.clone()) }
+    let text = "${modifier.keyword} ${source.exact_text(condition.start(), condition.end())}"
+    if modifier.heredocs_after(modifier.predicate, source) is .Some(lines) {
+        text.push("\n${chomped(source.exact_text(lines.begin, lines.end))}")
+        edits.push(move lines)
     }
-    let replacement = rs.seq.join(parts, "\n")
-    edits.push(rn.offense.Edit { begin: node.0, end: node.1, replacement: self__cx.src.text_bytes(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })
-    rs.seq.sort_by_key(mut edits, { e => e.begin })
-    edits
+    text.push("\n${indented(modifier.body, column, width, source)}")
+    if modifier.heredocs_after(modifier.body, source) is .Some(lines) {
+        text.push("\n${chomped(source.exact_text(lines.begin, lines.end))}")
+        edits.push(move lines)
+    }
+    text.push("\n${std.text.repeat(" ", column)}end")
+    edits.push(rn.offense.Edit.replace(modifier.begin, modifier.end, source.text_bytes(text)))
+    edits.sort_by_key({ edit => edit.begin })
+    move edits
 }
 
-/// `heredoc_after`: the whole lines of the part's heredoc bodies that
-/// start after the node's last line, as their removal.
-pub fn Walker.heredoc_after(self_: Walker, self__cx: WalkerCx, part: prism.Node, node: (u64, u64)) -> Option<rn.offense.Edit> {
-    let last_line = rn.cops.util.line0(self__cx.src, node.1)
-    let strs = Strings.default()
-    strs.visit(part)
-    let joined: Option<(u64, u64)> = Option<(u64, u64)>.None
-    for h in strs.heredocs {
-        if rn.cops.util.line0(self__cx.src, h.body_start) <= last_line { continue }
-        joined = Option.Some(match joined {
-            .None => (h.body_start, h.end_start)
-            .Some((b, e)) => (std.num.min(b, h.body_start), std.num.max(e, h.end_start))
-        })
+/// `heredoc_after`: the whole lines of the heredoc bodies of `part` that start
+/// after the statement's last line, as their removal.
+priv fn Modifier.heredocs_after(modifier: Modifier, part: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Edit> {
+    let last_line = rn.cops.util.line0(source, modifier.end)
+    let (begin, end) = (source.raw.len(), 0u64)
+    for literal in rn.cops.util.string_literals.in_node(part) {
+        if !literal.is_heredoc || rn.cops.util.line0(source, literal.content_begin) <= last_line { continue }
+        begin = std.num.min(begin, literal.content_begin)
+        end = std.num.max(end, literal.content_end)
     }
-    let (b, e) = (match joined { .Some(t16_) => t16_, .None => return .None })
-    .Some(rn.shapes.whole_lines_removal(self__cx.src.raw, b, e))
-}
-
-pub fn Walker.indented_body(self_: Walker, self__cx: WalkerCx, body: prism.Node, col: u64) -> str {
-    let (bb, be) = range(body.location())
-    let body_source = "${rs.text.repeat(" ", col)}${self__cx.src.exact_text(bb, be)}"
-    let indentation = rs.text.repeat(" ", col + self_.width)
-    let verbatim = self_.verbatim_lines_in(self__cx, body)
-    let first_line = rn.cops.util.line0(self__cx.src, bb)
-    let out = std.text.with_capacity(body_source.len())
-    let i22_: u64 = 0
-    for x23_ in rs.text.split_inclusive(body_source, '\n') {
-        let (i, line) = (i22_, x23_)
-        i22_ += 1
-        let n = first_line + i
-        // `line.sub(/^\s{col}/, indentation(node))`: `\s` is ASCII, so
-        // `col` characters are `col` bytes.
-        let b = rs.text.bytes(line)
-        if line == "\n" || verbatim.any({ p19_ =>
-            let (f, l) = p19_
-            f <= n && n <= l
-        }) || b.len() < col || !({
-            let o21_ = true
-            for x20_ in b[..col] {
-                let c = x20_
-                if !(rn.cops.util.is_space(c)) {
-                    o21_ = false
-                    break
-                }
-            }
-            o21_
-        }) { out.push(line) } else {
-            out.push(indentation)
-            out.push(line[col..])
-        }
-    }
-    out
-}
-
-/// `verbatim_lines_in`: inclusive 0-based line ranges.
-pub fn Walker.verbatim_lines_in(self_: Walker, self__cx: WalkerCx, body: prism.Node) -> Vec<(u64, u64)> {
-    let strs = Strings.default()
-    strs.visit(body)
-    let out: Vec<(u64, u64)> = []
-    for h in strs.heredocs {
-        if !h.squiggly {
-            out.push((rn.cops.util.line0(self__cx.src, h.body_start), rn.cops.util.line0(self__cx.src, h.end_start)))
-        }
-    }
-    for (b, e) in strs.delimited {
-        out.push((rn.cops.util.line0(self__cx.src, b) + 1, rn.cops.util.line0(self__cx.src, e)))
-    }
-    out
-}
-
-/// The `loc.begin`/`loc.end` of a Parser `block`/`numblock`/`itblock` node:
-/// a call (or `super`) with a literal block, or a lambda literal. Their
-/// `multiline?` compares those two lines, not the expression's.
-pub fn block_delimiters(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
-    if node.as_lambda_node() is .Some(l) { return .Some((l.opening_loc(), l.closing_loc())) }
-    let block = (match if node.as_call_node() is .Some(c) { c.block() } else if node.as_super_node() is .Some(s) { s.block() } else if node.as_forwarding_super_node() is .Some(s) {
-        (match s.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })
-    } else { Option<prism.Node>.None } { .Some(t24_) => t24_, .None => return .None })
-    let b = (match block.as_block_node() { .Some(t25_) => t25_, .None => return .None })
-    .Some((b.opening_loc(), b.closing_loc()))
+    if end == 0 { .None } else { .Some(rn.shapes.whole_lines_removal(source.raw, begin, end)) }
 }
 
 /// Ruby's `String#chomp`.
-pub fn chomp(s: str) -> view str {
-    ((match (match rs.text.strip_suffix(s, "\r\n") { .Some(x27_) => Option.Some(x27_), .None => rs.text.strip_suffix(s, "\n") }) { .Some(x26_) => Option.Some(x26_), .None => rs.text.strip_suffix(s, "\r") }) ?? s)
+priv fn chomped(text: str) -> str {
+    let end = text.len()
+    if end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+    text[..end].clone()
 }
 
-/// A heredoc (Parser `any_str` with a `Heredoc` map).
-@derive(Copy)
-pub struct Heredoc {
-    /// Start of `heredoc_body` (on its first line).
-    body_start: u64
-    /// Start of the terminator's line content (`heredoc_end`'s line).
-    end_start: u64
-    /// The opener is `<<~`.
-    squiggly: bool
-}
-
-/// The `str`/`dstr`/`xstr` nodes of a subtree that the cop reads
-/// (`each_node(:any_str)`, the node itself included).
-@derive(Default)
-pub struct Strings {
-    heredocs: Vec<Heredoc>
-    /// Non-heredoc literals with both delimiters (`loc?(:begin) &&
-    /// loc?(:end)`): their expression ranges.
-    delimited: Vec<(u64, u64)>
-}
-
-pub fn Strings.literal(mut self_: Strings, node: (u64, u64), opening: Option<prism.Location>, closing: Option<prism.Location>, body_start: Option<u64>) {
-    let .Some(open) = opening else { return }
-    let o = open.as_slice()
-    if o.starts_with(b"<<") {
-        let .Some(close) = closing else { return }
-        let end_start = close.start()
-        self_.heredocs.push(Heredoc { body_start: std.num.min((body_start ?? end_start), end_start), end_start, squiggly: o.starts_with(b"<<~") })
-    } else if closing.is_some() { self_.delimited.push(node) }
-}
-
-pub fn first_part(parts: prism.NodeList) -> Option<u64> {
-    (match parts.first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None })
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Strings.visit(mut self_: Strings, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn Strings.visit_direct(mut self_: Strings, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
+/// `indented_body`: the lines of `body`, one level deeper.
+priv fn indented(body: prism.Node, column: u64, width: u64, source: rn.source.SourceFile) -> str {
+    let range = body.location()
+    let text = "${std.text.repeat(" ", column)}${source.exact_text(range.start(), range.end())}"
+    let indentation = std.text.repeat(" ", column + width)
+    let verbatim = verbatim_lines(body, source)
+    let out = std.text.with_capacity(text.len() + indentation.len())
+    let number = rn.cops.util.line0(source, range.start())
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_after(text, at)
+        // `line.sub(/^\s{column}/, indentation(node))`: `\s` is ASCII, so
+        // `column` characters are `column` bytes.
+        let is_kept = text[at..end] == "\n" || !starts_with_spaces(text[at..end], column) || verbatim.any({ lines => lines.0 <= number && number <= lines.1 })
+        if !is_kept {
+            out.push(indentation)
+            at += column
+        }
+        out.push(text[at..end])
+        at = end
+        number += 1
     }
+    move out
 }
 
-pub fn Strings.visit_below(mut self_: Strings, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
+/// Where the line after the one at `from` starts.
+priv fn line_after(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    std.num.min(end + 1, text.len())
+}
+
+priv fn starts_with_spaces(line: str, count: u64) -> bool { line.len() >= count && std.bytes.of_str(line[..count]).all({ byte => rn.cops.util.is_space(byte) }) }
+
+/// `verbatim_lines_in`: the first and last lines of each string's text that
+/// indentation would change.
+priv fn verbatim_lines(body: prism.Node, source: rn.source.SourceFile) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    for literal in rn.cops.util.string_literals.in_node(body) {
+        if literal.is_squiggly { continue }
+        if literal.is_heredoc {
+            lines.push((rn.cops.util.line0(source, literal.content_begin), rn.cops.util.line0(source, literal.content_end)))
+        } else {
+            lines.push((rn.cops.util.line0(source, literal.begin) + 1, rn.cops.util.line0(source, literal.end)))
+        }
     }
-}
-
-pub fn Strings.visit_string_node(mut self_: Strings, node: prism.StringNode) {
-    self_.literal(range(node.location()), node.opening_loc(), node.closing_loc(), Option.Some(node.content_loc().start()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn Strings.visit_interpolated_string_node(mut self_: Strings, node: prism.InterpolatedStringNode) {
-    self_.literal(range(node.location()), node.opening_loc(), node.closing_loc(), first_part(node.parts()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn Strings.visit_x_string_node(mut self_: Strings, node: prism.XStringNode) {
-    self_.literal(range(node.location()), Option.Some(node.opening_loc()), Option.Some(node.closing_loc()), Option.Some(node.content_loc().start()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn Strings.visit_interpolated_x_string_node(mut self_: Strings, node: prism.InterpolatedXStringNode) {
-    self_.literal(range(node.location()), Option.Some(node.opening_loc()), Option.Some(node.closing_loc()), first_part(node.parts()))
-    self_.visit_below(node.as_node())
-}
-
-pub fn Walker.on_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    if node.if_keyword_loc() is .Some(kw) && kw.as_slice() == b"if" && node.end_keyword_loc().is_none() && (match node.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(body) {
-        self_.on_if(self__cx, "if", range(node.location()), node.predicate(), body)
-    }
-}
-
-pub fn Walker.on_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    if node.end_keyword_loc().is_none() && (match node.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(body) {
-        self_.on_if(self__cx, "unless", range(node.location()), node.predicate(), body)
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    match node.kind() {
-        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    self_.on_if_node(self__cx, node)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    self_.on_unless_node(self__cx, node)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_in_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InNode) {
-    // A guard (`in pat if cond`) is an `if_guard`/`unless_guard` in
-    // Parser, not an `if`: visit its parts only.
-    let pattern = node.pattern()
-    if pattern.as_if_node() is .Some(g) {
-        if g.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-        self_.visit(self__cx, g.predicate())
-    } else if pattern.as_unless_node() is .Some(g) {
-        if g.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-        self_.visit(self__cx, g.predicate())
-    } else { self_.visit(self__cx, pattern) }
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-}
-
-pub fn check_guard(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
-    match (nodes.kind(id)) {
-        prism.Kind.IfNode | prism.Kind.UnlessNode => true
-        _ => false
-    } && (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.InNode && p + 1 == id, .None => false })
-}
-
-pub fn autocorrect_heredoc_after(self__cx: WalkerCx, self_: Walker, node: (u64, u64), mut edits: Vec<rn.offense.Edit>, part: prism.Node) -> Option<str> {
-    let edit = (match self_.heredoc_after(self__cx, part, node) { .Some(t10_) => t10_, .None => return .None })
-    let exact = self__cx.src.exact_text(edit.begin, edit.end)
-    let text = "${chomp(exact)}"
-    edits.push(move edit)
-    Option.Some(move text)
+    move lines
 }
