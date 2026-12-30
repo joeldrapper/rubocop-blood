@@ -66,7 +66,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
                     registered.insert(found.parens.id, items.len())
                     messages.push(found.message())
                     ranges.push((found.parens.open.0, found.parens.close.1))
-                    items.push(reparse.Item { parentheses: checker.offsets_of(found.parens), scope: checker.reparse_scope(found.parens) })
+                    items.push(reparse.Item { parentheses: buffer.parentheses(found.parens.open, found.parens.close, found.parens.last, checker.is_before_question(found.parens)), scope: checker.reparse_scope(found.parens) })
                 }
             }
             .Ok(.None) => {}
@@ -84,7 +84,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
         offense.correctable = true
         offense.correction_safe = cop.safe
         let corrector = rn.corrector.Corrector.new(file.source.raw.len())
-        if rn.cops.util.parentheses_corrector.correct(mut corrector, items[i].parentheses, buffer.text(), { at => buffer.to_raw(at) }).is_ok() { offense = offense.corrected_with(move corrector) }
+        if buffer.correct(mut corrector, items[i].parentheses).is_ok() { offense = offense.corrected_with(move corrector) }
         offenses.push(move offense)
     }
     move offenses
@@ -399,7 +399,7 @@ priv fn Checker.is_allowed(checker: Checker, parens: Parens) -> bool {
         if checker.is_keyword(parent) && is_next_to_letter(parens, checker.source.raw) { return true }
     }
     // `disallowed_heredoc_position?`
-    if !holds_heredoc_body(parens, checker.source.raw) { return false }
+    if !rn.cops.util.parentheses_corrector.has_heredoc_before(checker.source.raw, parens.last, parens.close.0) { return false }
     let after = rn.cops.util.parentheses_corrector.text_after(checker.buffer.text(), checker.buffer.from_raw(parens.close.1))
     !after.is_empty() && !after.starts_with(b".") && !after.starts_with(b"&.") && !after.starts_with(b",")
 }
@@ -452,17 +452,6 @@ priv fn is_paren(closing: Option<prism.Location>) -> bool { closing is .Some(par
 priv fn Checker.is_multiline(checker: Checker, node: prism.Node) -> bool {
     let (range, lines) = (node.location(), checker.source.line_index())
     lines.line_of(range.start()) != lines.line_of(range.end())
-}
-
-/// `heredoc_body_before_close_paren?`
-priv fn holds_heredoc_body(parens: Parens, raw: [u8]) -> bool {
-    let close = parens.close.0
-    if std.bytes.find_byte(raw, parens.open.1, close, '\n') == close { return false }
-    let last = parens.last
-    for id in last.index()..last.end() {
-        if rn.cops.util.heredoc.heredoc(last.t.at(id)) is .Some(heredoc) && heredoc.closing.start() < close { return true }
-    }
-    false
 }
 
 /// `(Proc.new)`, where upstream calls `braces?` on a `send`.
@@ -793,19 +782,11 @@ priv fn is_indexable(node: prism.Node) -> bool {
     }
 }
 
-/// What the corrector needs of the parentheses.
-priv fn Checker.offsets_of(checker: Checker, parens: Parens) -> rn.cops.util.parentheses_corrector.Parentheses {
-    let (buffer, lines) = (checker.buffer, checker.source.line_index())
-    let last = parens.last.location()
-    rn.cops.util.parentheses_corrector.Parentheses {
-        open: (buffer.from_raw(parens.open.0), buffer.from_raw(parens.open.1)),
-        close: (buffer.from_raw(parens.close.0), buffer.from_raw(parens.close.1)),
-        last: (buffer.from_raw(last.start()), buffer.from_raw(last.end())),
-        is_last_heredoc: rn.cops.util.heredoc.heredoc(parens.last).is_some(),
-        heredoc_before_close: holds_heredoc_body(parens, checker.source.raw),
-        // `next_char_is_question_mark?` compares the columns, not the lines.
-        before_question: parens.parent is .Some(parent) && checker.question_of(parent) is .Some(question) && lines.line_col(parens.close.1).1 == lines.line_col(question).1,
-    }
+/// `ternary_condition? && next_char_is_question_mark?`, which compares the
+/// columns, not the lines.
+priv fn Checker.is_before_question(checker: Checker, parens: Parens) -> bool {
+    let lines = checker.source.line_index()
+    parens.parent is .Some(parent) && checker.question_of(parent) is .Some(question) && lines.line_col(parens.close.1).1 == lines.line_col(question).1
 }
 
 /// `reparse_scope`: the innermost `def`, class or module that is met going down

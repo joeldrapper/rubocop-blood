@@ -70,7 +70,7 @@ priv fn Configured.on_resbody(cop: Configured, file: rn.cops.FileContext, nodes:
     let range = node.location()
     let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), range.start(), range.end())
     // `add_offense` runs the block only on enabled lines.
-    let runs = file.enabled_lines(COP_NAME, range.start(), range.end()) && !within_ignored && heredoc_end(nodes, node.rescue_expression().index(), file.source.raw).is_none()
+    let runs = file.enabled_lines(COP_NAME, range.start(), range.end()) && !within_ignored && heredoc_end(node.rescue_expression()).is_none()
     if !runs { return (.Some(move offense), false) }
     match cop.correct(file.source, nodes, id, node) {
         .Ok(corrector) => {
@@ -107,7 +107,7 @@ priv fn Configured.correct(cop: Configured, source: rn.source.SourceFile, nodes:
     if operation.as_array_node() is .Some(array) && array.opening_loc().is_none() { corrector.wrap(begin, end, "[", "]")? }
     corrector.remove(end, node.location().end())?
     corrector.insert_before(begin, end, "begin\n${indentation}")?
-    let after = heredoc_end(nodes, operation.index(), src) ?? (begin, end)
+    let after = heredoc_end(operation) ?? (begin, end)
     let rescued = node.rescue_expression().location()
     let clause: Vec<u8> = []
     clause.push_bytes(std.bytes.of_str("\n${offset}rescue\n${indentation}"))
@@ -118,83 +118,35 @@ priv fn Configured.correct(cop: Configured, source: rn.source.SourceFile, nodes:
     .Ok(move corrector)
 }
 
-/// The nearest ancestor that Prism's visitor enters (not one in a typed
-/// field, which upstream's node stack never held).
-priv fn entered_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
-    let current = id
-    while nodes.parent(current) is .Some(parent) {
-        if nodes.entered(parent) { return .Some(parent) }
-        current = parent
-    }
-    .None
-}
-
 /// The Parser parent of the node, skipping a `StatementsNode` (Parser has none
 /// unless it holds several statements, and then only in a `begin`), when that
 /// is a `ParenthesesNode`.
 priv fn enclosing_parentheses(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
-    let parent = entered_parent(nodes, id)?
-    if nodes.kind(parent) == .StatementsNode { parent = entered_parent(nodes, parent)? }
+    let parent = nodes.entered_parent(id)?
+    if nodes.kind(parent) == .StatementsNode { parent = nodes.entered_parent(parent)? }
     if nodes.kind(parent) == .ParenthesesNode { .Some(parent) } else { .None }
 }
 
 /// `ParenthesesCorrector.correct(corrector, node)` for the `ParenthesesNode`
 /// numbered `id`.
 priv fn correct_parentheses(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
-    let src = source.raw
     let .Some(node) = nodes.node(id).as_parentheses_node() else { return .Ok(()) }
-    let open = node.opening_loc()
-    let close = node.closing_loc()
-    let close_begin = close.start()
-    let close_end = close.end()
-    let last_child: Option<prism.Node> = .None
-    if node.body() is .Some(body) {
-        last_child = .Some(body)
-        if body.as_statements_node() is .Some(statements) { last_child = statements.body().last() }
-    }
-    // Remove `(` and the space after it.
-    corrector.remove(open.start(), final_pos_right(src, open.end(), false, true, true))?
-    // `remove_close_paren`.
-    let after = text_after_close_paren(src, close_end)
-    let heredoc_before = last_child is .Some(child) && any_heredoc_before(nodes, child.index(), src, close_begin)
-    if heredoc_before && (after.starts_with(b".") || after.starts_with(b"&.")) {
-        corrector.replace(final_pos_left(src, close_begin, false, true, false), close_end, "\n")?
-    } else {
-        let comment_swallows = if last_child is .Some(child) {
-            let body_end = child.location().end()
-            body_end < close_begin && comment_line(src[body_end..close_begin]) && !after.is_empty() && !after.starts_with(b"#")
-        } else {
-            false
-        }
-        corrector.remove(final_pos_left(src, close_begin, false, !comment_swallows, false), close_end)?
-    }
-    // `handle_orphaned_comma`.
-    let line = src[rn.cops.util.line_start_of(source, close_begin)..rn.cops.util.line_end_of(src, close_begin)]
-    if paren_comma_at_start(line) {
-        let begin = final_pos_left(src, close_begin, true, true, true)
-        let end = close_end
-        let heredoc_last = last_child is .Some(child) && heredoc_of(child, src).is_some()
-        if heredoc_last { end += comma_after_paren_len(line) }
-        corrector.remove(begin, end)?
-        if heredoc_last && last_child is .Some(child) {
-            let range = child.location()
-            corrector.insert_after(range.start(), range.end(), ",")?
-        }
-    }
-    // A ternary condition followed directly by `?`.
-    if ternary_question(nodes, id) is .Some(question) {
-        let lines = source.line_index()
-        if lines.line_col(close_end).1 == lines.line_col(question).1 { corrector.insert_after(close_begin, close_end, " ")? }
-    }
-    .Ok(())
+    let .Some(last) = node.body() else { return .Ok(()) }
+    if last.as_statements_node() is .Some(statements) && statements.body().last() is .Some(statement) { last = statement }
+    let (open, close) = (node.opening_loc(), node.closing_loc())
+    // A ternary condition followed directly by `?`, by the columns.
+    let lines = source.line_index()
+    let before_question = ternary_question(nodes, id) is .Some(question) && lines.line_col(close.end()).1 == lines.line_col(question).1
+    let buffer = rn.cops.util.parentheses_corrector.Buffer.of(source)
+    buffer.correct(mut corrector, buffer.parentheses((open.start(), open.end()), (close.start(), close.end()), last, before_question))
 }
 
 /// The `?` of the ternary that is the Parser parent of the node.
 priv fn ternary_question(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
-    let parent = entered_parent(nodes, id)?
+    let parent = nodes.entered_parent(id)?
     if nodes.kind(parent) == .StatementsNode {
-        parent = entered_parent(nodes, parent)?
-        if nodes.kind(parent) == .ElseNode { parent = entered_parent(nodes, parent)? }
+        parent = nodes.entered_parent(parent)?
+        if nodes.kind(parent) == .ElseNode { parent = nodes.entered_parent(parent)? }
     }
     let branch = nodes.node(parent).as_if_node()?
     if branch.if_keyword_loc().is_some() { return .None }
@@ -202,139 +154,13 @@ priv fn ternary_question(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64>
     if question.as_slice() == b"?" { .Some(question.start()) } else { .None }
 }
 
-/// `#[^\n]*\n` somewhere in `text`.
-priv fn comment_line(text: [u8]) -> bool {
-    for i in 0..text.len() {
-        if text[i] == '#' { return std.slice.any(text[i..], { b => b == '\n' }) }
-    }
-    false
-}
-
-/// `close_paren.source_line[(close_paren.column + 1)..].to_s.lstrip`.
-priv fn text_after_close_paren(src: [u8], close_end: u64) -> [u8] {
-    let line_end = rn.cops.util.line_end_of(src, close_end)
-    let at = std.num.min(close_end, line_end)
-    while at < line_end && (src[at] == 0 || rn.cops.util.is_space(src[at])) { at += 1 }
-    src[at..line_end]
-}
-
-priv fn skip_space(line: [u8], at: u64) -> u64 {
-    let at = at
-    while at < line.len() && rn.cops.util.is_space(line[at]) { at += 1 }
-    at
-}
-
-/// `line.start_with?(/\s*\)\s*,/)`.
-priv fn paren_comma_at_start(line: [u8]) -> bool {
-    let paren = skip_space(line, 0)
-    if paren >= line.len() || line[paren] != ')' { return false }
-    let comma = skip_space(line, paren + 1)
-    comma < line.len() && line[comma] == ','
-}
-
-/// `line.match(/(?<=\))\s*,/)[0].size`.
-priv fn comma_after_paren_len(line: [u8]) -> u64 {
-    for after in 1..=line.len() {
-        if line[after - 1] != ')' { continue }
-        let comma = skip_space(line, after)
-        if comma < line.len() && line[comma] == ',' { return comma + 1 - after }
-    }
-    0
-}
-
-/// The length of the newline (Parser's `\n`, `\r\n` in the raw source) ending at
-/// `pos`, or 0.
-priv fn newline_before(src: [u8], pos: u64) -> u64 {
-    if pos == 0 || src[pos - 1] != '\n' { return 0 }
-    if pos >= 2 && src[pos - 2] == '\r' { 2 } else { 1 }
-}
-
-/// The length of the newline starting at `pos`, or 0.
-priv fn newline_at(src: [u8], pos: u64) -> u64 {
-    if pos >= src.len() { return 0 }
-    if src[pos] == '\n' { return 1 }
-    if src[pos] == '\r' && pos + 1 < src.len() && src[pos + 1] == '\n' { 2 } else { 0 }
-}
-
-/// `RangeHelp#final_pos` moving right from `pos`.
-priv fn final_pos_right(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
-    let pos = pos
-    while pos < src.len() && (src[pos] == ' ' || src[pos] == '\t') { pos += 1 }
-    if continuations {
-        while pos < src.len() && src[pos] == '\\' && newline_at(src, pos + 1) > 0 { pos += 1 + newline_at(src, pos + 1) }
-    }
-    while newlines && newline_at(src, pos) > 0 { pos += newline_at(src, pos) }
-    while whitespace && pos < src.len() && rn.cops.util.is_space(src[pos]) { pos += 1 }
-    pos
-}
-
-/// `RangeHelp#final_pos` moving left from `pos`.
-priv fn final_pos_left(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
-    let pos = pos
-    while pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t') { pos -= 1 }
-    if continuations {
-        while true {
-            let n = newline_before(src, pos)
-            if n == 0 || pos < n + 1 || src[pos - n - 1] != '\\' { break }
-            pos -= n + 1
-        }
-    }
-    while newlines && newline_before(src, pos) > 0 { pos -= newline_before(src, pos) }
-    while whitespace && pos > 0 && rn.cops.util.is_space(src[pos - 1]) { pos -= 1 }
-    pos
-}
-
-/// `loc.heredoc_end` of a heredoc `str`/`dstr`/`xstr`: `(begin, end)`.
-priv fn heredoc_of(node: prism.Node, src: [u8]) -> Option<(u64, u64)> {
-    let (opening, closing) = delimiters(node)?
-    if !opening.as_slice().starts_with(b"<<") { return .None }
-    let begin = closing.start()
-    let end = closing.end()
-    if end > begin && src[end - 1] == '\n' {
-        end -= 1
-        if end > begin && src[end - 1] == '\r' { end -= 1 }
-    }
-    .Some((begin, end))
-}
-
-priv fn delimiters(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
-    match node.kind() {
-        .StringNode => {
-            let string = node.as_string_node()?
-            .Some((string.opening_loc()?, string.closing_loc()?))
-        }
-        .InterpolatedStringNode => {
-            let string = node.as_interpolated_string_node()?
-            .Some((string.opening_loc()?, string.closing_loc()?))
-        }
-        .XStringNode => {
-            let string = node.as_x_string_node()?
-            .Some((string.opening_loc(), string.closing_loc()))
-        }
-        .InterpolatedXStringNode => {
-            let string = node.as_interpolated_x_string_node()?
-            .Some((string.opening_loc(), string.closing_loc()))
-        }
-        _ => .None
-    }
-}
-
-/// `heredoc_end(node)`: the `heredoc_end` ending last in the subtree.
-priv fn heredoc_end(nodes: rn.cops.nodes.NodeIndex, top: u32, src: [u8]) -> Option<(u64, u64)> {
+/// `heredoc_end(node)`: the `loc.heredoc_end` ending last in the subtree.
+priv fn heredoc_end(node: prism.Node) -> Option<(u64, u64)> {
     let last: Option<(u64, u64)> = .None
-    for id in top..nodes.end(top) {
-        if heredoc_of(nodes.node(id), src) is .Some(found) {
-            if last is .Some(best) && found.1 <= best.1 { continue }
-            last = .Some(found)
-        }
+    for id in node.index()..node.end() {
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(node.t.at(id)) else { continue }
+        if last is .Some(found) && heredoc.end() <= found.1 { continue }
+        last = .Some((heredoc.closing.start(), heredoc.end()))
     }
     last
-}
-
-/// Whether a heredoc of the subtree ends by `limit`.
-priv fn any_heredoc_before(nodes: rn.cops.nodes.NodeIndex, top: u32, src: [u8], limit: u64) -> bool {
-    for id in top..nodes.end(top) {
-        if heredoc_of(nodes.node(id), src) is .Some(found) && found.1 <= limit { return true }
-    }
-    false
 }
