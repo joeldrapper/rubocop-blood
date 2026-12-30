@@ -153,19 +153,52 @@ pub fn NodeIndex.iter(x: NodeIndex) -> Vec<(u32, prism.Node)> {
     move out
 }
 
-/// Nodes nested deeper than this are walked on a thread with [DEEP_STACK]
-/// by the cops whose recursion needs much stack for each level.
-const DEEP: u64 = 200
-pub const DEEP_STACK: u64 = 512 << 20
+const DEEP: u64 = 100
 
-/// Whether the tree nests deeper than [DEEP].
+/// Whether the tree may nest too deeply for cops to recurse over it on the
+/// stack of a task. True of every tree over twice [DEEP] levels deep, and of
+/// none under [DEEP]: in one that deep, the node [DEEP] levels down holds
+/// [DEEP] nodes with consecutive ids, so one id in [DEEP] is enough to look at.
 pub fn NodeIndex.is_deep(x: NodeIndex) -> bool {
-    if x.len() <= DEEP { return false }
-    let depth: Vec<u32> = Vec.filled(x.len(), 0)
-    for id in 1..x.len() {
-        let d = depth[(x.parent(id.to_u32()) ?? 0).to_u64()] + 1
-        if d.to_u64() >= DEEP { return true }
-        depth[id] = d
+    let id = DEEP
+    while id < x.len() {
+        let depth: u64 = 0
+        let ancestor = x.parent(id.to_u32())
+        while ancestor is .Some(parent) {
+            depth += 1
+            if depth == DEEP { return true }
+            ancestor = x.parent(parent)
+        }
+        id += DEEP
     }
     false
+}
+
+/// How many levels of Parser nodes the tree has, give or take one or two. With
+/// `in_force`, at least how many of them `VariableForce` recurses over: it takes
+/// a shorter way to the value of an operator assignment, and from a block to
+/// its call.
+pub fn NodeIndex.parser_depth(x: NodeIndex, in_force: bool) -> u32 {
+    let deepest: u32 = 0
+    let depths: Vec<u32> = Vec.filled(x.len(), 0)
+    for id: u32 in 1..x.len().to_u32() {
+        let node = x.node(id)
+        let parent = x.parent(id) ?? 0
+        let above = depths[parent.to_u64()]
+        let depth = match node.kind() {
+            .ArgumentsNode | .BlockParametersNode | .ElseNode | .ImplicitNode => above
+            // Several statements are a `begin`, unless their parent is one.
+            .StatementsNode => {
+                let is_begin = node.as_statements_node() is .Some(list) && list.body().len() > 1 && !(x.node(parent).kind() is .ParenthesesNode | .EmbeddedStatementsNode | .BeginNode)
+                if is_begin { above + 1 } else { above }
+            }
+            // A `block` is around its call.
+            .CallNode => if !in_force && node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { above + 2 } else { above + 1 }
+            .BlockNode => if !in_force && x.node(parent).kind() == .CallNode { above - 1 } else { above }
+            _ => if in_force && rn.cops.util.operator_write.OperatorWrite.of(node).is_some() { above } else { above + 1 }
+        }
+        depths[id.to_u64()] = depth
+        deepest = std.num.max(deepest, depth)
+    }
+    deepest
 }
