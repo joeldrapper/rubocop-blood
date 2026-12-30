@@ -70,7 +70,7 @@ pub fn Launch.new() -> Launch needs { std.sys.Env } {
 }
 
 priv fn cache_home() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) { return dir }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) && !dir.is_empty() { return dir }
     if std.sys.Env.var("HOME") is .Some(home) { return "${home}/.cache" }
     std.sys.Env.var("TMPDIR") ?? "/tmp"
 }
@@ -86,24 +86,29 @@ priv fn Launch.command(launch: Launch, cwd: Option<str>) -> std.sys.Command need
         std.sys.arg(mut command, launch.ruby)
     }
     for flag in launch.flags { std.sys.arg(mut command, flag) }
-    std.sys.arg(mut command, launch.script ?? launch.extracted_script())
+    let script: Option<str> = if launch.script is .Some(path) { .Some(path.clone()) } else { launch.extracted_script() }
+    if script is .Some(path) {
+        std.sys.arg(mut command, path)
+    } else {
+        std.sys.arg(mut command, "-e")
+        std.sys.arg(mut command, std.text.from_utf8_lossy(WORKER_RB))
+    }
     // A directory that is not UTF-8 can only be the current one, inherited.
     if cwd is .Some(dir) && !rn.rstring.path_is_raw(dir) { std.sys.in_dir(mut command, dir) }
     move command
 }
 
 /// The path of the embedded worker script, written once to the cache
-/// directory under a name that changes with its content.
-priv fn Launch.extracted_script(launch: Launch) -> str needs { std.sys.Fs, std.sys.Process } {
+/// directory under a name that changes with its content; `None` if it can't be.
+priv fn Launch.extracted_script(launch: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let script: [u8] = WORKER_RB
     let name = "${launch.cache_dir}/worker-${std.text.fmt_hex_u64(std.hash.fnv1a(script), 16)}"
     let path = "${name}.rb"
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(meta) && meta.kind == .File { return path }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(meta) && meta.kind == .File { return .Some(path) }
     let _ = try std.sys.Fs.make_dir_all(launch.cache_dir)
     // Another process may be writing it too: each renames its own copy.
     let own = "${name}.${std.sys.Process.pid()}.${std.sync.next_unique_id()}.tmp"
-    if (try std.sys.Fs.write(own, script.to_vec())).is_ok() { let _ = try std.sys.Fs.rename(own, path) }
-    move path
+    if (try std.sys.Fs.write(own, script.to_vec())).is_ok() && (try std.sys.Fs.rename(own, path)).is_ok() { .Some(move path) } else { .None }
 }
 
 /// How to start a worker.
