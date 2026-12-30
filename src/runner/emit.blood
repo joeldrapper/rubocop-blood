@@ -1,0 +1,189 @@
+/// Takes the files' reports in target order: writes corrected sources back,
+/// prints what the inspection printed, and hands the offenses to the
+/// formatters.
+namespace rn.runner.emit
+
+/// What the run has to say once every file is inspected.
+pub struct Summary {
+    /// The error that ended the run.
+    fatal: Option<rn.runner.fatal.Fatal> = .None
+    /// The exception a formatter raised.
+    crash: Option<str> = .None
+    errors: Vec<str> = []
+    warnings: Vec<str> = []
+    all_passed: bool = true
+    corrected_stdin: Option<Vec<u8>> = .None
+    bridge_us: u64 = 0
+}
+
+pub struct Emitter {
+    options: view rn.cli.options.Options
+    formatters: rn.formatter.FormatterSet
+    minimum: rn.offense.Severity
+    /// The default configuration, for `mark_as_safe_by_config?`.
+    defaults: Option<rn.config.loader.ConfigId>
+    /// `run_in_parallel?`: the offenses reach the formatters through
+    /// `Marshal` from `Parallel`'s worker processes (none with
+    /// `PARALLEL_PROCESSOR_COUNT=0`, which inspects in the parent), which
+    /// matters for messages Ruby has a wrong coderange cached for.
+    marshaled: bool
+    /// The path a `--stdin` name makes, when the name is text that could also
+    /// spell raw bytes; else empty.
+    text_path: str
+    summary: Summary = Summary {}
+    /// False once the run stops early.
+    going: bool = true
+    inspected: Vec<str> = []
+    /// Whether each cop seen corrects safely by `defaults`.
+    safe: Map<str, bool> = Map.new()
+    /// `--max-offenses-per-cop`: how many offenses each cop had.
+    offered: Map<str, i64> = Map.new()
+}
+
+/// Reports one file; false when the run stops there.
+pub fn Emitter.take(mut emitter: Emitter, path: str, move report: rn.runner.report.FileReport, store: rn.config.loader.ConfigStore) -> bool needs { rn.runner.Running } {
+    if emitter.text_path.is_empty() { return emitter.take_file(path, move report, store) }
+    provide { StdinNamed(emitter.text_path.clone()) } { emitter.take_file(path, move report, store) }
+}
+
+priv fn Emitter.take_file(mut emitter: Emitter, path: str, move given: rn.runner.report.FileReport, store: rn.config.loader.ConfigStore) -> bool needs { rn.runner.Running } {
+    let report = given
+    report.write_source(path)
+    if !report.printed.stdout.is_empty() { let _ = try emitter.formatters.stream.write_all(report.printed.stdout) }
+    if report.fatal is .Some(fatal) {
+        let traced = fatal.clone()
+        traced.trace(store)
+        emitter.summary.fatal = .Some(move traced)
+        return false
+    }
+    if !report.printed.stderr.is_empty() {
+        let _ = try emitter.formatters.stream.flush()
+        let _ = try std.sys.Stdio.write_err_bytes(report.printed.stderr)
+    }
+    emitter.summary.bridge_us += report.bridge_us
+    if report.corrected_stdin { emitter.summary.corrected_stdin = .Some(report.source.raw.clone()) }
+    emitter.formatters.file_started()
+    let rn.runner.report.FileReport { source, offenses, printed, .. } = move report
+    let rn.runner.report.Printed { errors, warnings, .. } = move printed
+    if !errors.is_empty() || !warnings.is_empty() { emitter.formatters.file_problems(path, errors, warnings) }
+    emitter.summary.errors.append_move(move errors)
+    emitter.summary.warnings.append_move(move warnings)
+
+    // `offenses_to_report`.
+    let facts: Vec<rn.cli.status.OffenseFacts> = [emitter.facts(offense, store) for offense in offenses]
+    let passed = rn.cli.status.file_passed(emitter.options, emitter.minimum, facts)
+    if !passed { emitter.summary.all_passed = false }
+    let shown: Vec<rn.offense.Offense> = Vec.with_capacity(offenses.len())
+    let next: u64 = 0
+    for each in move offenses {
+        let offense = move each
+        let displayed = facts[next].is_displayed(emitter.options, emitter.minimum)
+        next += 1
+        if !displayed || !emitter.within_limit(offense.cop_name) { continue }
+        if emitter.marshaled { offense.forget_message_coderange() }
+        shown.push(move offense)
+    }
+    emitter.inspected.push(path.clone())
+    if (try emitter.formatters.file_finished(path, source, shown)) is .Err(raised) {
+        // A formatter raised (a message that is not UTF-8): upstream's
+        // file loop ends here.
+        emitter.summary.crash = .Some(raised.message.clone())
+        return false
+    }
+    passed || !emitter.options.fail_fast
+}
+
+priv fn Emitter.facts(mut emitter: Emitter, offense: rn.offense.Offense, store: rn.config.loader.ConfigStore) -> rn.cli.status.OffenseFacts {
+    let correctable = offense.is_correctable()
+    rn.cli.status.OffenseFacts {
+        severity: offense.severity,
+        disabled: offense.disabled,
+        correctable,
+        corrected: offense.is_corrected(),
+        safe_correctable: correctable && emitter.is_safe(offense.cop_name, store),
+    }
+}
+
+/// `Runner#mark_as_safe_by_config?`.
+priv fn Emitter.is_safe(mut emitter: Emitter, cop: str, store: rn.config.loader.ConfigStore) -> bool {
+    if emitter.safe.lookup(cop) is .Some(known) { return known }
+    let safe = is_safe_by_default(store, emitter.defaults, cop)
+    emitter.safe.insert(cop.clone(), safe)
+    safe
+}
+
+/// `Safe` and `SafeAutoCorrect` of `cop` in the default configuration.
+pub fn is_safe_by_default(store: rn.config.loader.ConfigStore, defaults: Option<rn.config.loader.ConfigId>, cop: str) -> bool {
+    let .Some(id) = defaults else { return true }
+    let config = store.config(id)
+    if config.section(cop) is .Some(section) { rn.runner.correct.safe_section(section) } else { true }
+}
+
+/// Whether `--max-offenses-per-cop` leaves room for another offense of `cop`.
+priv fn Emitter.within_limit(mut emitter: Emitter, cop: str) -> bool {
+    let .Some(max) = emitter.options.max_offenses_per_cop else { return true }
+    let count = (emitter.offered.lookup(cop) ?? 0) + 1
+    emitter.offered.insert(cop.clone(), count)
+    count <= max
+}
+
+/// `Runner#inspect_files` calls `finished` in an `ensure`, so after a
+/// formatter raised too; an exception there replaces the first error and
+/// skips the rest of the `ensure` (closing `-o` files, which Ruby then
+/// does at exit, and the elided offenses warning).
+pub fn Emitter.finish(mut emitter: Emitter, color: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let inspected = std.mem.take(mut emitter.inspected)
+    let finished = if emitter.text_path.is_empty() {
+        try emitter.formatters.finished(inspected)
+    } else {
+        provide { StdinNamed(emitter.text_path.clone()) } { try emitter.formatters.finished(inspected) }
+    }
+    emitter.formatters.close()
+    if finished is .Err(raised) {
+        emitter.summary.fatal = .None
+        emitter.summary.crash = .Some(raised.message.clone())
+    } else if emitter.elided() is .Some(notice) {
+        std.sys.Stdio.eprintln(rn.formatter.color.paint(color, notice, .Yellow))
+    }
+}
+
+/// The warning about offenses `--max-offenses-per-cop` left out.
+priv fn Emitter.elided(emitter: Emitter) -> Option<str> {
+    let max = emitter.options.max_offenses_per_cop?
+    let cops: Vec<str> = []
+    let total: i64 = 0
+    for (cop, count) in emitter.offered.entries() {
+        if count <= max { continue }
+        cops.push(cop.clone())
+        total += count - max
+    }
+    if cops.is_empty() { return .None }
+    cops.sort()
+    .Some("${total} more offenses were not reported because of --max-offenses-per-cop=${max} (${std.text.join(cops, ", ")}).")
+}
+
+/// Lets a `--stdin` name that no file has be looked up, as text and not as
+/// the raw bytes its characters also spell: [rn.rstring.fs_path] asks the
+/// filesystem which of the two a name is.
+layer StdinNamed(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        match try std.sys.Fs.stat_os(path) {
+            .Ok(found) => found
+            .Err(error) => if leads_to(std.path.OsPath.view_of(path), name) { std.sys.Fs.stat("/")? } else { fail error }
+        }
+    }
+    ..
+}
+
+/// Whether `asked` is `path` or a directory on the way to it.
+priv fn leads_to(asked: [u8], path: [u8]) -> bool {
+    !asked.is_empty() && path.starts_with(asked) && (path.len() == asked.len() || path[asked.len()] == '/')
+}
+
+/// Whether the `--stdin` name is text that could also spell raw bytes
+/// ([rn.rstring.os_text]), and not one of the arguments' own raw bytes.
+pub fn stdin_name_is_text(options: rn.cli.options.Options) -> bool needs { std.sys.Env } {
+    let .Some(name) = options.stdin else { return false }
+    if ![char for char in std.text.chars(name)].any({ char => rn.rstring.is_path_raw_char(char) }) { return false }
+    std.os.args_bytes().all({ argument => std.bytes.is_valid_utf8(argument.view_of()) || !rn.rstring.os_text(argument.view_of()).contains(name) })
+}
