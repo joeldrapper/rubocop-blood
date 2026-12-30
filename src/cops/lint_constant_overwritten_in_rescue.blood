@@ -2,60 +2,41 @@ namespace rn.cops.lint_constant_overwritten_in_rescue
 
 pub const COP_NAME: str = "Lint/ConstantOverwrittenInRescue"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintConstantOverwrittenInRescue), notes: "0 diffs (no options; native-confirmed): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; edge files (constant, ::, nested and expression-scoped targets, rescue lists, splat/nil lists, non-constant targets, modifier rescue, begin/block/numblock/itblock/lambda/class/module bodies, else/ensure, comment-only/;/then/nil/() bodies, spacing, comments and line continuation around `=>`, non-ASCII names, CRLF, BOM, ISO-8859-1, no final newline, __END__, dynamic-constant syntax errors) at default target, 2.7, 3.4, 3.4 parser_prism and 3.4 parser_whitequark, with -a/-A; difftest -a and -A on rails/mastodon/discourse and the rubocop spec corpus" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintConstantOverwrittenInRescue), status: rn.cops.Status.Verified, notes: "0 diffs (no options; native-confirmed): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; edge files (constant, ::, nested and expression-scoped targets, rescue lists, splat/nil lists, non-constant targets, modifier rescue, begin/block/numblock/itblock/lambda/class/module bodies, else/ensure, comment-only/;/then/nil/() bodies, spacing, comments and line continuation around `=>`, non-ASCII names, CRLF, BOM, ISO-8859-1, no final newline, __END__, dynamic-constant syntax errors) at default target, 2.7, 3.4, 3.4 parser_prism and 3.4 parser_whitequark, with -a/-A; difftest -a and -A on rails/mastodon/discourse and the rubocop spec corpus" }
 
-@derive(Copy)
-pub struct ConstantOverwrittenInRescue {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintConstantOverwrittenInRescue(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// `ParserEngine: parser_whitequark`: non-ASCII-initial names are not
-    /// constants.
+pub struct Configured {
+    /// `ParserEngine: parser_whitequark`, where a name with a non-ASCII initial
+    /// is not a constant.
     whitequark: bool
 }
 
-pub fn ConstantOverwrittenInRescue.name(self_: ConstantOverwrittenInRescue) -> str from {} { COP_NAME }
-
-pub fn ConstantOverwrittenInRescue.configure(self_: ConstantOverwrittenInRescue, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintConstantOverwrittenInRescueCfg(Box.new(Cfg { whitequark: config.parser_engine() == "parser_whitequark" })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.whitequark)
 }
 
-pub fn ConstantOverwrittenInRescue.native_autocorrect(self_: ConstantOverwrittenInRescue) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_.whitequark) }
-
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { whitequark, offenses: [] }, WalkerCx { source })
-    for (_, node) in nodes.of(prism.Kind.RescueNode) { w.on_resbody(w_cx, rs.opt.unwrap(node.as_rescue_node())) }
-    w.offenses
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        if nodes.node(id).as_rescue_node() is .Some(clause) && overwritten(clause, source, whitequark) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.on_resbody(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueNode) {
-    if !node.exceptions().is_empty() || node.statements().is_some() { return }
-    let .Some(reference) = node.reference() else { return }
-    // The first byte of the target's own name.
-    let first = if reference.as_constant_target_node() is .Some(c) { rs.seq.first(c.name().as_slice()) } else if reference.as_constant_path_target_node() is .Some(c) {
-        (match c.name() { .Some(n) => rs.seq.first(n.as_slice()), .None => Option<u8>.None })
-    } else { return }
-    if self_.whitequark && !(match first { .Some(b) => rs.byte.is_ascii(b), .None => false }) { return }
-    let .Some(assoc) = node.operator_loc() else { return }
-    let constant = reference.location()
-    // The message quotes the constant in Parser's (UTF-8 transcoded)
-    // buffer text, so non-UTF-8 sources decode through the source.
-    let constant = self__cx.source.text(constant.start(), constant.end())
-    let (begin, end) = (assoc.start(), assoc.end())
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: "`${constant}` is overwritten by `rescue =>`.", begin, end, correctable: true, edits: [(rn.offense.Edit { begin: node.keyword_loc().end(), end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+/// `overwritten_constant`: `rescue => Constant` with an empty body.
+priv fn overwritten(clause: prism.RescueNode, source: rn.source.SourceFile, whitequark: bool) -> Option<rn.offense.Offense> {
+    if !clause.exceptions().is_empty() || clause.statements().is_some() { return .None }
+    let reference = clause.reference()?
+    let name = if reference.as_constant_target_node() is .Some(target) { target.name() } else { reference.as_constant_path_target_node()?.name()? }
+    if whitequark && name.as_slice()[0] >= 0x80 { return .None }
+    let arrow = clause.operator_loc()?
+    let constant = source.text(reference.location().start(), reference.location().end())
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(clause.keyword_loc().end(), arrow.end())]
+    .Some(rn.shapes.offense(COP_NAME, .Warning, "`${constant}` is overwritten by `rescue =>`.", arrow.start(), arrow.end(), .Some(move edits)))
 }

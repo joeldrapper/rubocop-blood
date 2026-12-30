@@ -2,111 +2,40 @@ namespace rn.cops.lint_empty_when
 
 pub const COP_NAME: str = "Lint/EmptyWhen"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintEmptyWhen), notes: "0 diffs: spec corpus, 5 repos src+default, AllowComments: false variant, edge cases (then/;/splat, else with comment-only/stmts, disable ranges, heredoc, CRLF, multibyte, case-in). No autocorrect upstream." }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyWhen), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos src+default, AllowComments: false variant, edge cases (then/;/splat, else with comment-only/stmts, disable ranges, heredoc, CRLF, multibyte, case-in). No autocorrect upstream." }
 
-pub const MSG: str = "Avoid `when` branches without a body."
+const MSG: str = "Avoid `when` branches without a body."
 
-@derive(Copy)
-pub struct EmptyWhen {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintEmptyWhen(Box.new(Configured { allow_comments: options.get("AllowComments") is .Some(value) && value.truthy() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     allow_comments: bool
 }
 
-pub fn EmptyWhen.name(self_: EmptyWhen) -> str from {} { COP_NAME }
-
-pub fn EmptyWhen.configure(self_: EmptyWhen, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let allow_comments = (match cop_config.get("AllowComments") { .Some(v) => v.truthy(), .None => false })
-    .Ok(rn.cops.ConfiguredCop.LintEmptyWhenCfg(Box.new(Cfg { allow_comments })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let lines = file.source.line_index()
-    let comment_lines: Vec<i64> = ({
-        let o1_: Vec<i64> = []
-        for c in file.parse.comments() {
-            let x0_ = lines.line_of(c.location().start()).to_i64() + 1
-            o1_.push(x0_)
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CaseNode) {
+        let .Some(case) = nodes.node(id).as_case_node() else { continue }
+        let branches = case.conditions()
+        for i in 0..branches.len() {
+            let .Some(branch) = branches.at(i).as_when_node() else { continue }
+            if branch.statements().is_some() { continue }
+            let keyword = branch.when_keyword_loc()
+            let next = if i + 1 < branches.len() { branches.at(i + 1).location().start() } else { end_of_branches(case) }
+            if cop.allow_comments && rn.cops.mixins.comments_help.is_excused(file, COP_NAME, keyword.start(), next) { continue }
+            let end = if branch.conditions().last() is .Some(condition) { condition.location().end() } else { keyword.end() }
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, MSG.clone(), keyword.start(), end, .None))
         }
-        o1_
-    })
-    let (w, w_cx) = (Walker { comment_lines, offenses: [] }, WalkerCx { cfg: self_, file })
-    for (_, n) in file.nodes().of(prism.Kind.CaseNode) { w.check(w_cx, rs.opt.unwrap(n.as_case_node())) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    /// 1-based line of every comment.
-    comment_lines: Vec<i64>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u32) -> i64 {
-    self__cx.file.source.line_index().line_of(byte.to_u64()).to_i64() + 1
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) {
-    let whens: Vec<prism.WhenNode> = ({
-        let o3_: Vec<prism.WhenNode> = []
-        for n in node.conditions().iter() {
-            let .Some(x2_) = n.as_when_node() else { continue }
-            o3_.push(x2_)
-        }
-        o3_
-    })
-    let i6_: u64 = 0
-    for x7_ in whens {
-        let (i, w) = (i6_, x7_)
-        i6_ += 1
-        if w.statements().is_some() { continue }
-        let begin = w.when_keyword_loc().start().to_u32()
-        let end = (match ({
-            let o5_: Option<prism.Node> = .None
-            for x4_ in w.conditions().iter() { o5_ = .Some(x4_) }
-            o5_
-        }) { .Some(c) => c.location().end().to_u32(), .None => w.when_keyword_loc().end().to_u32() })
-        let start_line = self_.line(self__cx, begin)
-        let next = match rs.seq.get(whens, i + 1) {
-            .Some(n) => n.when_keyword_loc().start().to_u32()
-            .None => (match (match (match node.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }) { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(s) => s.location().start().to_u32(), .None => node.end_keyword_loc().start().to_u32() })
-        }
-        let end_line = self_.line(self__cx, next)
-        if self__cx.cfg.allow_comments && self_.contains_comments(self__cx, start_line, end_line) && !self_.comments_contain_disables(self__cx, start_line, end_line) { continue }
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin.to_u64(), end.to_u64(), Option<Vec<rn.offense.Edit>>.None))
     }
+    move offenses
 }
 
-pub fn Walker.contains_comments(self_: Walker, self__cx: WalkerCx, s: i64, e: i64) -> bool { self_.comment_lines.any({ l => s <= l && l < e }) }
-
-/// `disable_range.cover?(s...e) || (s...e).cover?(disable_range)`.
-pub fn Walker.comments_contain_disables(self_: Walker, self__cx: WalkerCx, s: i64, e: i64) -> bool {
-    let .Some(ranges) = (match self__cx.file.comment_config { .Some(cc) => cc.disabled_ranges_for(COP_NAME), .None => Option<[rn.directives.comment_config.DirectiveRange]>.None }) else { return false }
-    ({
-        let o11_ = false
-        for x10_ in ranges {
-            let r = x10_
-            if (({
-                let (a, b) = (r.begin, r.end)
-                // (a..b).cover?(s...e): non-empty, a <= s, b >= max = e - 1.
-                let outer = s < e && a <= s && b >= e - 1
-                // (s...e).cover?(a..b): non-empty, s <= a, b < e.
-                let inner = a <= b && s <= a && b < e
-                outer || inner
-            })) {
-                o11_ = true
-                break
-            }
-        }
-        o11_
-    })
+/// `find_end_line` of the last branch: where the `else` body is, or the end.
+priv fn end_of_branches(case: prism.CaseNode) -> u64 {
+    if case.else_clause() is .Some(clause) && clause.statements() is .Some(statements) && statements.body().first() is .Some(first) { return first.location().start() }
+    case.end_keyword_loc().start()
 }

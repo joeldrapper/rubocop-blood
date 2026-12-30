@@ -2,84 +2,40 @@ namespace rn.cops.lint_empty_class
 
 pub const COP_NAME: str = "Lint/EmptyClass"
 
-pub const CLASS_MSG: str = "Empty class detected."
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyClass), status: rn.cops.Status.Verified, notes: "0 diffs, native-confirmed (RUBOCOP_NATIVE_WORKER=/nonexistent.rb) for default and AllowComments false/true/~/\"false\": spec corpus (g01 default, g02 AllowComments true); corpus src/* + default/* (own config); src/* with AllowComments true; default/* with each AllowComments value; difftest rails/mastodon/discourse src+default and rubocop spec suite (default and AllowComments true); edge files (CRLF, BOM, iso-8859-1 magic encoding, `=begin`, `__END__`, heredocs, one-line classes) for each AllowComments value at TargetRubyVersion 2.7, 3.4 and 3.4 + parser_prism. No autocorrect." }
 
-pub const METACLASS_MSG: str = "Empty metaclass detected."
+const CLASS_MSG: str = "Empty class detected."
+const METACLASS_MSG: str = "Empty metaclass detected."
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintEmptyClass), notes: "0 diffs, native-confirmed (RUBOCOP_NATIVE_WORKER=/nonexistent.rb) for default and AllowComments false/true/~/\"false\": spec corpus (g01 default, g02 AllowComments true); corpus src/* + default/* (own config); src/* with AllowComments true; default/* with each AllowComments value; difftest rails/mastodon/discourse src+default and rubocop spec suite (default and AllowComments true); edge files (CRLF, BOM, iso-8859-1 magic encoding, `=begin`, `__END__`, heredocs, one-line classes) for each AllowComments value at TargetRubyVersion 2.7, 3.4 and 3.4 + parser_prism. No autocorrect." }
-
-@derive(Copy)
-pub struct EmptyClass {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintEmptyClass(Box.new(Configured { allow_comments: options.get("AllowComments") is .Some(value) && value.truthy() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     allow_comments: bool
 }
 
-pub fn EmptyClass.name(self_: EmptyClass) -> str from {} { COP_NAME }
-
-pub fn EmptyClass.configure(self_: EmptyClass, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintEmptyClassCfg(Box.new(Cfg { allow_comments: (match cop_config.get("AllowComments") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.parse, cop.allow_comments)
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    check(file.source.raw, file.parse, file.nodes(), self_.allow_comments)
-}
-
-pub fn check(src: [u8], parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, allow_comments: bool) -> Vec<rn.offense.Offense> {
-    let line_starts: Vec<u64> = []
-    line_starts.push(0)
-    for i in 0..src.len() {
-        if src[i] == '\n' { line_starts.push(i + 1) }
-    }
-    let w = Walker { line_starts, comment_lines: [], allow_comments, out: [] }
-    if allow_comments {
-        let lines: Vec<u64> = []
-        for c in parse.comments() { lines.push(w.line(c.location().start())) }
-        rs.seq.sort_unstable(mut lines)
-        w.comment_lines = lines
-    }
-    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.SingletonClassNode]) {
+priv fn check(tree: prism.Tree, allow_comments: bool) -> Vec<rn.offense.Offense> {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
         let node = nodes.node(id)
-        if node.as_class_node() is .Some(node) { w.on_class(node) } else if node.as_singleton_class_node() is .Some(node) { w.on_sclass(node) }
+        if node.as_class_node() is .Some(class) && class.body().is_none() && class.superclass().is_none() { add_offense(mut offenses, CLASS_MSG, node, tree, allow_comments) }
     }
-    w.out
+    for id in nodes.ids_of(.SingletonClassNode) {
+        let node = nodes.node(id)
+        if node.as_singleton_class_node() is .Some(class) && class.body().is_none() { add_offense(mut offenses, METACLASS_MSG, node, tree, allow_comments) }
+    }
+    move offenses
 }
 
-pub struct Walker {
-    /// Byte offset of each line's start.
-    line_starts: Vec<u64>
-    /// 0-based first line of every comment, sorted (`comment_index`).
-    comment_lines: Vec<u64>
-    allow_comments: bool
-    out: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.line(self_: Walker, byte: u64) -> u64 {
-    rs.seq.partition_point(self_.line_starts, { s => s <= byte }) - 1
-}
-
-/// `cop_config['AllowComments'] && processed_source.contains_comment?(node.source_range)`.
-pub fn Walker.allowed_comment(self_: Walker, loc: prism.Location) -> bool {
-    if !self_.allow_comments { return false }
-    let first = self_.line(loc.start())
-    let last = self_.line(loc.end())
-    let i = rs.seq.partition_point(self_.comment_lines, { l => l < first })
-    (match rs.seq.get(self_.comment_lines, i) { .Some(l) => l <= last, .None => false })
-}
-
-pub fn Walker.add(mut self_: Walker, loc: prism.Location, msg: str) {
-    self_.out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, msg.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn Walker.on_class(mut self_: Walker, node: prism.ClassNode) {
-    let loc = node.location()
-    if node.body().is_none() && node.superclass().is_none() && !self_.allowed_comment(loc) { self_.add(loc, CLASS_MSG) }
-}
-
-pub fn Walker.on_sclass(mut self_: Walker, node: prism.SingletonClassNode) {
-    let loc = node.location()
-    if node.body().is_none() && !self_.allowed_comment(loc) { self_.add(loc, METACLASS_MSG) }
+priv fn add_offense(mut offenses: Vec<rn.offense.Offense>, message: str, class: prism.Node, tree: prism.Tree, allow_comments: bool) {
+    let (begin, end) = (class.location().start(), class.location().end())
+    if allow_comments && rn.cops.mixins.comments_help.contains_comment(tree, begin, end) { return }
+    offenses.push(rn.shapes.offense(COP_NAME, .Warning, message.clone(), begin, end, .None))
 }
