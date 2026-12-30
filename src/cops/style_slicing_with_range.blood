@@ -2,63 +2,42 @@ namespace rn.cops.style_slicing_with_range
 
 pub const COP_NAME: str = "Style/SlicingWithRange"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSlicingWithRange), notes: "0 diffs vs 1.92.3: spec corpus (16 offenses), 5 repos src+default (308), TargetRubyVersion 2.5/2.6/3.3/3.4 and 3.4 with parser_whitequark on the default repos, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A (rails, mastodon, discourse) and -A on the spec corpus; `- 1` is `(int -1)` on the Parser engine only" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct SlicingWithRange {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSlicingWithRange(Box.new(Configured { ruby27: config.target_ruby_version() >= 2.7, whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
-@derive(Copy, Default)
-pub struct Config {
+@derive(Copy)
+pub struct Configured {
     /// `target_ruby_version >= 2.7`: beginless ranges are suggested.
     ruby27: bool
     /// The Parser gem's AST (`parser_whitequark`): `- 1` is `(int -1)`.
     whitequark: bool
 }
 
-pub fn SlicingWithRange.name(self_: SlicingWithRange) -> str from {} { COP_NAME }
-
-pub fn SlicingWithRange.configure(self_: SlicingWithRange, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity`, `AutoCorrect` and `Safe` are applied
-    // by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleSlicingWithRange(Box.new(Config { ruby27: config.target_ruby_version() >= 2.7, whitequark: config.parser_engine() == "parser_whitequark" })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    cop.check_file(file.source, file.nodes())
 }
 
-pub fn SlicingWithRange.native_autocorrect(self_: SlicingWithRange) -> bool { true }
-
-pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_) }
-
-/// Runs the cop over one parsed file.
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { source, cfg })
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(node) { v.visit_call_node(v_cx, node) } else if node.as_index_operator_write_node() is .Some(node) { v.visit_index_operator_write_node(v_cx, node) } else if node.as_index_or_write_node() is .Some(node) { v.visit_index_or_write_node(v_cx, node) } else if node.as_index_and_write_node() is .Some(node) { v.visit_index_and_write_node(v_cx, node) }
+fn Configured.check_file(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let .Some(slice) = slice_of(nodes.node(id)) else { continue }
+        if cop.check(source, slice) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
+/// A Parser `send` of `[]` with a range for its only argument.
 @derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-    cfg: Config
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The parts of a Parser `send` of `[]` the cop looks at.
-pub struct Send {
-    /// Parser's arguments (a `&blk` included).
-    args: Vec<prism.Node>
-    /// `loc.dot`.
-    dot: Option<prism.Location>
-    /// `loc.selector` for the index form.
+priv struct Slice {
+    range: prism.RangeNode
+    /// Where `loc.dot` starts.
+    dot: Option<u64>
+    /// `loc.selector` of the index form.
     selector: (u64, u64)
     /// End of the `send`'s `source_range`.
     end: u64
@@ -66,152 +45,134 @@ pub struct Send {
     parenthesized: bool
 }
 
-pub fn args_with_block_pass(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> {
-    let args: Vec<prism.Node> = ((match arguments { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in a.arguments().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    rs.seq.extend_opt(mut args, (match block { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None }))
-    args
-}
-
-pub fn span(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    if node.name().as_slice() == b"[]" {
-        let dot = node.call_operator_loc()
-        let selector = match (node.opening_loc(), node.closing_loc()) {
-            (.Some(o), .Some(c)) => (o.start(), c.end())
-            _ => (match node.message_loc() { .Some(m) => span(m), .None => (0u64, 0u64) })
+priv fn slice_of(node: prism.Node) -> Option<Slice> {
+    if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"[]" { return .None }
+        let range = only_range(call.arguments(), rn.shapes.literal_block(call).is_none() && call.block().is_some())?
+        let selector: (u64, u64) = if call.opening_loc() is .Some(opening) && call.closing_loc() is .Some(closing) {
+            (opening.start(), closing.end())
+        } else if call.message_loc() is .Some(message) {
+            (message.start(), message.end())
+        } else {
+            (0, 0)
         }
-        let send = Send { args: args_with_block_pass(node.arguments(), node.block()), dot, selector, end: rn.shapes.send_range(node).1, parenthesized: (match node.closing_loc() { .Some(c) => c.as_slice() == b")", .None => false }) }
-        self_.on_send(self__cx, send)
+        let dot: Option<u64> = .None
+        if call.call_operator_loc() is .Some(operator) { dot = .Some(operator.start()) }
+        let parenthesized = if call.closing_loc() is .Some(closing) { closing.as_slice() == b")" } else { false }
+        return .Some(Slice { range, dot, selector, end: rn.shapes.send_range(call).1, parenthesized })
     }
-}
-
-pub fn Checker.visit_index_operator_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOperatorWriteNode) {
-    let (o, c) = (node.opening_loc(), node.closing_loc())
-    self_.on_index_write(self__cx, node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }), o.start(), c.end())
-}
-
-pub fn Checker.visit_index_or_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOrWriteNode) {
-    let (o, c) = (node.opening_loc(), node.closing_loc())
-    self_.on_index_write(self__cx, node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }), o.start(), c.end())
-}
-
-pub fn Checker.visit_index_and_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexAndWriteNode) {
-    let (o, c) = (node.opening_loc(), node.closing_loc())
-    self_.on_index_write(self__cx, node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }), o.start(), c.end())
-}
-
-/// A side of a range as the patterns see it.
-@derive(Copy, Eq)
-pub enum Side {
-    /// Missing (`nil` in a pattern).
-    Absent
-    /// A `nil` literal.
-    NilLit
-    /// `(int 0)`.
-    Zero
-    /// `(int -1)`.
-    MinusOne
-    /// Anything else.
-    Other
-}
-
-/// Classifies a range side; `whitequark` folds `- 1` into `(int -1)`.
-pub fn side(node: Option<prism.Node>, whitequark: bool) -> Side {
-    let .Some(node) = node else { return Side.Absent }
-    if node.as_nil_node().is_some() { return Side.NilLit }
-    let (int, negate) = match node.as_integer_node() {
-        .Some(int) => (int, false)
-        .None => {
-            let folded = (match (match node.as_call_node() { .Some(x5_) if (match x5_ { _ => whitequark }) => Option.Some(x5_), _ => Option<prism.CallNode>.None }) { .Some(call) => rs.run({ () -> Option<(prism.IntegerNode, bool)> =>
-                let int = (match (match rn.cops.util.parser_eq.signed_numeric(call) { .Some(t4_) => t4_, .None => return .None }).as_integer_node() { .Some(t3_) => t3_, .None => return .None })
-                Option.Some((int, call.name().as_slice() == b"-@"))
-            }), .None => Option<(prism.IntegerNode, bool)>.None })
-            let .Some(folded) = folded else { return Side.Other }
-            folded
-        }
+    if node.as_index_operator_write_node() is .Some(write) {
+        return index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
     }
-    let value = int.value()
-    let (neg, digits) = value.to_u32_digits()
-    let neg = neg != negate
-    let len = (match rs.seq.rposition(digits, { d => d != 0 }) { .Some(i) => i + 1, .None => 0 })
-    match (digits[..len], neg) {
-        (s8_, _) if s8_.len() == 0 => Side.Zero
-        (s9_, true) if s9_.len() == 1 && s9_[0] == 1 => Side.MinusOne
-        _ => Side.Other
+    if node.as_index_or_write_node() is .Some(write) {
+        return index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
     }
+    let write = node.as_index_and_write_node()?
+    index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
+}
+
+priv fn index_write(range: Option<prism.RangeNode>, opening: prism.Location, closing: prism.Location) -> Option<Slice> {
+    .Some(Slice { range: range?, dot: .None, selector: (opening.start(), closing.end()), end: closing.end(), parenthesized: false })
+}
+
+/// The range when it is Parser's only argument (a `&blk` is one too).
+priv fn only_range(arguments: Option<prism.ArgumentsNode>, block_pass: bool) -> Option<prism.RangeNode> {
+    let list = arguments?.arguments()
+    if block_pass || list.len() != 1 { return .None }
+    list.at(0).as_range_node()
 }
 
 /// What the cop does with a matching range.
-pub enum Kind {
+@derive(Copy, Eq)
+priv enum Kind {
     Useless
     Endless
     Beginless
 }
 
-pub fn Checker.on_index_write(mut self_: Checker, self__cx: CheckerCx, arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>, open: u64, close: u64) {
-    let send = Send { args: args_with_block_pass(arguments, block), dot: Option<prism.Location>.None, selector: (open, close), end: close, parenthesized: false }
-    self_.on_send(self__cx, send)
-}
-
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: Send) {
-    if node.args.len() != 1 { return }
-    let .Some(range) = node.args[0].as_range_node() else { return }
-    let offense = match node.dot {
-        .Some(d) => (d.start(), node.end)
-        .None => node.selector
+priv fn Configured.check(cop: Configured, source: rn.source.SourceFile, slice: Slice) -> Option<rn.offense.Offense> {
+    let range = slice.range
+    let kind = cop.kind(range)?
+    let (begin, end) = match slice.dot {
+        .Some(dot) => (dot, slice.end)
+        .None => slice.selector
     }
-    let .Some(kind) = self_.kind(self__cx, range) else { return }
-    let removal = match kind {
-        Kind.Useless => offense
-        Kind.Endless => span(rs.opt.unwrap(range.right()).location())
-        Kind.Beginless => span(rs.opt.unwrap(range.left()).location())
+    let removed = match kind {
+        .Useless => (begin, end)
+        .Endless => span(range.right()?.location())
+        .Beginless => span(range.left()?.location())
     }
     // Making the range beginless or endless changes the meaning of an
     // unparenthesized method-form call.
-    if removal != offense && node.dot.is_some() && !node.parenthesized { return }
-    let message = match kind {
-        Kind.Useless => "Remove the useless `${on_send_text(self__cx, self_, offense)}`."
-        Kind.Endless | Kind.Beginless => {
-            let op = on_send_text(self__cx, self_, span(range.operator_loc()))
-            let prefer = match kind {
-                Kind.Endless => {
-                    "${on_send_text(self__cx, self_, span(rs.opt.unwrap(range.left()).location()))}${op}"
-                }
-                _ => "${op}${on_send_text(self__cx, self_, span(rs.opt.unwrap(range.right()).location()))}"
-            }
-            let (current, prefer) = if node.dot.is_some() {
-                (on_send_text(self__cx, self_, span(range.location())), prefer)
-            } else { (on_send_text(self__cx, self_, offense), "[${prefer}]") }
-            "Prefer `${prefer}` over `${current}`."
+    if kind != .Useless && slice.dot.is_some() && !slice.parenthesized { return .None }
+    let message = if kind == .Useless {
+        "Remove the useless `${source.text(begin, end)}`."
+    } else {
+        let operator = text_of(source, range.operator_loc())
+        let prefer = if kind == .Endless {
+            "${text_of(source, range.left()?.location())}${operator}"
+        } else {
+            "${operator}${text_of(source, range.right()?.location())}"
+        }
+        if slice.dot.is_some() {
+            "Prefer `${prefer}` over `${text_of(source, range.location())}`."
+        } else {
+            "Prefer `[${prefer}]` over `${source.text(begin, end)}`."
         }
     }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, offense.0, offense.1, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: removal.0, end: removal.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+    let edit = rn.offense.Edit.remove(removed.0, removed.1)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}
+
+priv fn span(location: prism.Location) -> (u64, u64) { (location.start(), location.end()) }
+
+priv fn text_of(source: rn.source.SourceFile, location: prism.Location) -> str {
+    source.text(location.start(), location.end()).clone()
+}
+
+/// A side of a range as the patterns see it.
+@derive(Copy, Eq)
+priv enum Side {
+    /// Missing (`nil` in a pattern).
+    Absent
+    /// A `nil` literal.
+    Nil
+    /// `(int 0)`.
+    Zero
+    /// `(int -1)`.
+    MinusOne
+    Other
 }
 
 /// `offense_message_with_removal_range`'s choice of pattern.
-pub fn Checker.kind(self_: Checker, self__cx: CheckerCx, range: prism.RangeNode) -> Option<Kind> {
-    let excl = range.is_exclude_end()
-    let wq = self__cx.cfg.whitequark
-    let (b, e) = (side(range.left(), wq), side(range.right(), wq))
-    let till_end = if excl { side_is_nil(e) } else { e == Side.MinusOne || side_is_nil(e) }
-    if b == Side.Zero && till_end { return .Some(Kind.Useless) }
-    if present(b) && till_end { return .Some(Kind.Endless) }
-    if !excl && side_is_nil(b) && present(e) && self__cx.cfg.ruby27 { return .Some(Kind.Beginless) }
+priv fn Configured.kind(cop: Configured, range: prism.RangeNode) -> Option<Kind> {
+    let exclusive = range.is_exclude_end()
+    let (from, to) = (cop.side(range.left()), cop.side(range.right()))
+    let to_the_end = to == .Nil || (!exclusive && to == .MinusOne)
+    if from == .Zero && to_the_end { return .Some(.Useless) }
+    if from != .Absent && to_the_end { return .Some(.Endless) }
+    if !exclusive && from == .Nil && to != .Absent && cop.ruby27 { return .Some(.Beginless) }
     .None
 }
 
-/// The pattern `nil`.
-pub fn side_is_nil(s: Side) -> bool { s == Side.NilLit }
+priv fn Configured.side(cop: Configured, node: Option<prism.Node>) -> Side {
+    let .Some(node) = node else { return .Absent }
+    if node.kind() == .NilNode { return .Nil }
+    if node.as_integer_node() is .Some(integer) { return integer_side(integer, false) }
+    // `- 1` is one literal to the Parser gem.
+    if cop.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call) is .Some(literal)
+        && literal.as_integer_node() is .Some(integer) {
+        return integer_side(integer, call.name().as_slice() == b"-@")
+    }
+    .Other
+}
 
-/// The pattern `!nil?`.
-pub fn present(s: Side) -> bool { s != Side.Absent }
-
-pub fn on_send_text(self__cx: CheckerCx, self_: Checker, a10_: (u64, u64)) -> str {
-    let (b, e) = a10_
-    self__cx.source.text(b, e).clone()
+priv fn integer_side(integer: prism.IntegerNode, negate: bool) -> Side {
+    let value = integer.value()
+    let (negative, digits) = value.to_u32_digits()
+    let length = digits.len()
+    while length > 0 && digits[length - 1] == 0 { length -= 1 }
+    if length == 0 { return .Zero }
+    if negative != negate && length == 1 && digits[0] == 1 { return .MinusOne }
+    .Other
 }
