@@ -1,0 +1,128 @@
+namespace rn.cops.style_self_assignment
+
+pub const COP_NAME: str = "Style/SelfAssignment"
+
+pub const OPS: [[u8]; 11] = [b"+", b"-", b"*", b"**", b"/", b"%", b"^", b"<<", b">>", b"|", b"&"]
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSelfAssignment), notes: "no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite" }
+
+@derive(Copy)
+pub struct SelfAssignment {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn SelfAssignment.name(self_: SelfAssignment) -> str from {} { COP_NAME }
+
+pub fn SelfAssignment.configure(self_: SelfAssignment, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleSelfAssignment(Box.new(Configured {})))
+}
+
+pub fn SelfAssignment.native_autocorrect(self_: SelfAssignment) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.LocalVariableWriteNode, prism.Kind.InstanceVariableWriteNode, prism.Kind.ClassVariableWriteNode]) { v.on_node(v_cx, nodes.node(id)) }
+    v.offenses
+}
+
+@derive(Copy, Eq)
+pub enum VarType {
+    Lvar
+    Ivar
+    Cvar
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `unparenthesized`: strips Parser `begin`s with exactly one child.
+pub fn unparenthesized(node: prism.Node) -> prism.Node {
+    let node = node
+    while node.as_parentheses_node() is .Some(p) {
+        let .Some(body) = p.body() else { break }
+        let inner = match body.as_statements_node() {
+            .Some(s) => {
+                let list = s.body()
+                if list.len() != 1 { break }
+                rs.opt.unwrap(list.first())
+            }
+            .None => body
+        }
+        node = inner
+    }
+    node
+}
+
+/// Whether `node` is `s(var_type, name)`.
+pub fn is_var(node: prism.Node, var_type: VarType, name: [u8]) -> bool {
+    match var_type {
+        VarType.Lvar => (match node.as_local_variable_read_node() { .Some(n) => n.name().as_slice() == name, .None => false })
+        VarType.Ivar => (match node.as_instance_variable_read_node() { .Some(n) => n.name().as_slice() == name, .None => false })
+        VarType.Cvar => (match node.as_class_variable_read_node() { .Some(n) => n.name().as_slice() == name, .None => false })
+    }
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, node: (u64, u64), name: [u8], operator: (u64, u64), value: prism.Node, var_type: VarType) {
+    let (vb, ve) = range(value.location())
+    let rhs = unparenthesized(value)
+    // (operator text, new rhs range)
+    let found: Option<(Vec<u8>, (u64, u64))> = if rhs.as_call_node() is .Some(call) {
+        if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
+        let args: Vec<(u64, u64)> = ((match call.arguments() { .Some(a) => Option<Vec<(u64, u64)>>.Some(({
+            let o1_: Vec<(u64, u64)> = []
+            for n in a.arguments().iter() {
+                let x0_ = range(n.location())
+                o1_.push(x0_)
+            }
+            o1_
+        })), .None => Option<Vec<(u64, u64)>>.None }) ?? [])
+        if call.block() is .Some(b) { args.push(range(b.location())) }
+        if args.len() != 1 { return }
+        let method = call.name().as_slice()
+        if !rs.seq.contains(OPS, method) { return }
+        if !(match call.receiver() { .Some(r) => is_var(r, var_type, name), .None => false }) { return }
+        Option.Some((method.to_vec(), args[0]))
+    } else if rhs.as_and_node() is .Some(and) {
+        let op = and.operator_loc().as_slice()
+        if op != b"&&" || !is_var(and.left(), var_type, name) { return }
+        Option.Some((op.to_vec(), range(and.right().location())))
+    } else if rhs.as_or_node() is .Some(or) {
+        let op = or.operator_loc().as_slice()
+        if op != b"||" || !is_var(or.left(), var_type, name) { return }
+        Option.Some((op.to_vec(), range(or.right().location())))
+    } else { Option<(Vec<u8>, (u64, u64))>.None }
+    let .Some((op, new_rhs)) = found else { return }
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    let _ = c.insert_before(operator.0, operator.1, op.clone())
+    let _ = c.replace(vb, ve, self__cx.src[new_rhs.0..new_rhs.1].to_vec())
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use self-assignment shorthand `${std.text.from_utf8_lossy(op)}=`.", begin: node.0, end: node.1, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    if node.as_local_variable_write_node() is .Some(node) {
+        let node = node
+        self_.check(self__cx, range(node.location()), node.name().as_slice(), range(node.operator_loc()), node.value(), VarType.Lvar)
+    } else if node.as_instance_variable_write_node() is .Some(node) {
+        let node = node
+        self_.check(self__cx, range(node.location()), node.name().as_slice(), range(node.operator_loc()), node.value(), VarType.Ivar)
+    } else if node.as_class_variable_write_node() is .Some(node) {
+        let node = node
+        self_.check(self__cx, range(node.location()), node.name().as_slice(), range(node.operator_loc()), node.value(), VarType.Cvar)
+    }
+}

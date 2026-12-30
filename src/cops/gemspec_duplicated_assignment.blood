@@ -1,0 +1,578 @@
+namespace rn.cops.gemspec_duplicated_assignment
+
+pub const COP_NAME: str = "Gemspec/DuplicatedAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.GemspecDuplicatedAssignment), notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff), difftest --only; fixtures (default, TargetRubyVersion 2.6/3.4, parser_prism 3.3, Include override, Severity override) for duplicate attrs/`[]=`/masgn/csend, separate/identical/nested spec blocks, first-block variable name, non-spec `_1`/`it` blocks, every literal key kind (str/dstr/xstr/sym/dsym/%w/array/hash/range/regexp/rational/negative/float/nil/true/heredoc/__FILE__), squiggly heredoc keys/values, multi-line nodes (odd ranges), CRLF, ISO-8859-1, disable directives; no autocorrect upstream" }
+
+@derive(Copy)
+pub struct DuplicatedAssignment {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    help: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    stale_heredoc_hash: bool
+}
+
+pub fn DuplicatedAssignment.name(self_: DuplicatedAssignment) -> str from {} { COP_NAME }
+
+pub fn DuplicatedAssignment.configure(self_: DuplicatedAssignment, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.GemspecDuplicatedAssignmentCfg(Box.new(Cfg { help: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config), stale_heredoc_hash: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn span(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let root = file.parse.node()
+    let help = rn.cops.gemspec_attribute_assignment.gemspec_help.GemspecHelp.new(root, self_.help)
+    let assignments: Vec<rn.cops.gemspec_attribute_assignment.gemspec_help.SpecSend> = ({
+        let o1_: Vec<rn.cops.gemspec_attribute_assignment.gemspec_help.SpecSend> = []
+        for q2_ in help.assignment_method_declarations(root) {
+            let s = q2_
+            if !(rn.cops.gemspec_attribute_assignment.gemspec_help.is_assignment_method(s.method_name)) { continue }
+            let x0_ = q2_
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    let indexed = help.indexed_assignment_method_declarations(root)
+    if assignments.is_empty() && indexed.is_empty() { return [] }
+    let fpr = Fingerprint { src: file.source.raw, source: file.source, path: std.bytes.of_str(file.path), options: self_.help, stale_heredoc_hash: self_.stale_heredoc_hash }
+    let enclosing = Enclosing.build(file.nodes(), fpr)
+    let idx = file.source.line_index()
+    let out: Vec<rn.offense.Offense> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    let first: Map<(Option<u64>, [u8]), u64> = Map.new()
+    for s in assignments {
+        let key = (investigate_spec_of(enclosing, s.node), s.method_name)
+        match first.get_cloned(key) {
+            .None => { let _ = first.insert(key, investigate_line(idx, s.begin)) }
+            .Some(l) => investigate_report(idx, file, mut seen, mut out, s.begin, s.end, message(s.method_name, l))
+        }
+    }
+    let first: Map<(Option<u64>, [u8], Vec<u8>), u64> = Map.new()
+    for ia in indexed {
+        let key_fp: Vec<u8> = []
+        fpr.fp(ia.key, mut key_fp)
+        let key = (investigate_spec_of(enclosing, ia.call.as_node()), ia.attribute, key_fp)
+        match first.get_cloned(key) {
+            .None => {
+                let _ = first.insert(move key, investigate_line(idx, ia.begin))
+            }
+            .Some(l) => {
+                let (kb, ke) = span(ia.key)
+                let assignment = ia.attribute.to_vec()
+                assignment.push('[')
+                rs.bytes.extend(mut assignment, file.source.text(kb, ke))
+                rs.bytes.extend(mut assignment, b"]=")
+                investigate_report(idx, file, mut seen, mut out, ia.begin, ia.end, message(assignment, l))
+            }
+        }
+    }
+    out
+}
+
+pub fn message(assignment: [u8], line: u64) -> str {
+    "`${std.text.from_utf8_lossy(assignment)}` method calls already given on line ${line} of the gemspec."
+}
+
+/// `enclosing_specification` for every node, keyed by its range: the
+/// structural group of the innermost `gem_specification?` block around it.
+/// Only nodes the old walk's enter hooks saw (`entered`) count; the first
+/// node with a range wins (an earlier one with the same range is an
+/// ancestor).
+pub struct Enclosing {
+    map: Map<(u64, u64), Option<u64>>
+}
+
+pub fn Enclosing.build(nodes: rn.cops.nodes.NodeIndex, fpr: Fingerprint) -> Enclosing {
+    let map: Map<(u64, u64), Option<u64>> = Map.new()
+    // Structural fingerprint of each specification block seen, to its group.
+    let groups: Map<Vec<u8>, u64> = Map.new()
+    // (subtree end, group) of the specification calls around.
+    let stack: Vec<(u32, u64)> = []
+    for (id, node) in nodes.iter() {
+        if !nodes.entered(id) { continue }
+        while (match rs.seq.last(stack) { .Some((end, _)) => id >= end, .None => false }) { let _ = stack.try_pop() }
+        // Ancestors only: record before this node's own block is pushed.
+        rs.get_or_insert(mut map, span(node), (match rs.seq.last(stack) { .Some((_, g)) => Option.Some(g), .None => Option<u64>.None }))
+        if (match node.as_call_node() { .Some(x3_) if (match x3_ { c => rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(c).is_some() }) => Option.Some(x3_), _ => Option<prism.CallNode>.None }) is .Some(call) {
+            let fp: Vec<u8> = []
+            fpr.fp(call.as_node(), mut fp)
+            let n = groups.len()
+            let g = rs.get_or_insert(mut groups, fp, n)
+            stack.push((nodes.subtree(id).end, g))
+        }
+    }
+    Enclosing { map }
+}
+
+/// A structural fingerprint standing in for Parser's `Node#eql?`: equal
+/// fingerprints for nodes whose Parser ASTs are equal (ignoring locations).
+pub struct Fingerprint {
+    src: [u8]
+    source: view rn.source.SourceFile
+    /// The buffer name, which Parser's `__FILE__` (a `str`) holds.
+    path: Vec<u8>
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    /// `parser_whitequark` dedents a squiggly heredoc's strings in place
+    /// after their nodes cached `hash`, so `group_by` also tells apart
+    /// heredocs whose text differs before dedenting.
+    stale_heredoc_hash: bool
+}
+
+/// The pre-dedent text of a squiggly heredoc, as its stale hash sees it
+/// (its source; a plain string's is its value, `unescaped`).
+pub fn Fingerprint.heredoc_raw(self_: Fingerprint, opening: Option<prism.Location>, body: (u64, u64), unescaped: Option<[u8]>, mut out: Vec<u8>) {
+    if !self_.stale_heredoc_hash { return }
+    if (match opening { .Some(o) => o.as_slice().starts_with(b"<<~"), .None => false }) {
+        self_.tagged(b"raw", self_.src[body.0..std.num.max(body.1, body.0)], mut out)
+    } else if unescaped is .Some(u) { self_.tagged(b"raw", u, mut out) }
+}
+
+pub fn Fingerprint.parts_span(move parts: Vec<prism.Node>) -> (u64, u64) {
+    let spans: Vec<(u64, u64)> = ({
+        let o5_: Vec<(u64, u64)> = []
+        for p in parts {
+            let x4_ = span(p)
+            o5_.push(x4_)
+        }
+        o5_
+    })
+    match (rs.seq.first(spans), rs.seq.last(spans)) {
+        (.Some(f), .Some(l)) => (f.0, l.1)
+        _ => (0, 0)
+    }
+}
+
+pub fn Fingerprint.text(self_: Fingerprint, n: prism.Node) -> [u8] {
+    let (b, e) = span(n)
+    self_.src[b..e]
+}
+
+pub fn Fingerprint.list(self_: Fingerprint, move nodes: Vec<prism.Node>, mut out: Vec<u8>) {
+    for n in nodes {
+        out.push(' ')
+        self_.fp(n, mut out)
+    }
+}
+
+pub fn Fingerprint.opt(self_: Fingerprint, node: Option<prism.Node>, mut out: Vec<u8>) {
+    match node {
+        .Some(n) => self_.fp(n, mut out)
+        .None => rs.bytes.extend(mut out, b"nil")
+    }
+}
+
+pub fn Fingerprint.tagged(self_: Fingerprint, tag: [u8], value: [u8], mut out: Vec<u8>) {
+    rs.bytes.extend(mut out, tag)
+    out.push('(')
+    rs.bytes.extend(mut out, rs.num.le_u64(value.len()))
+    rs.bytes.extend(mut out, value)
+    out.push(')')
+}
+
+/// A body slot: one statement is itself, several are a `begin`, none is
+/// `nil`.
+pub fn Fingerprint.body(self_: Fingerprint, body: Option<prism.Node>, mut out: Vec<u8>) {
+    match body {
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => {
+                let stmts: Vec<prism.Node> = ({
+                    let o7_: Vec<prism.Node> = []
+                    for x6_ in s.body().iter() { o7_.push(x6_) }
+                    o7_
+                })
+                if stmts.len() == 1 { self_.fp(stmts[0], mut out) } else {
+                    rs.bytes.extend(mut out, b"begin(")
+                    self_.list(stmts, mut out)
+                    out.push(')')
+                }
+            }
+            .None => self_.fp(b, mut out)
+        }
+        .None => rs.bytes.extend(mut out, b"nil")
+    }
+}
+
+/// A string's content: `str`, or a `dstr` of its lines when it spans
+/// several (Parser splits string tokens at line breaks).
+pub fn Fingerprint.string(self_: Fingerprint, content: (u64, u64), unescaped: [u8], mut out: Vec<u8>) {
+    let raw = self_.src[content.0..content.1]
+    let inner = (rs.bytes.strip_suffix(raw, b"\n") ?? raw)
+    if !rs.seq.contains(inner, '\n') {
+        self_.tagged(b"str", unescaped, mut out)
+        return
+    }
+    rs.bytes.extend(mut out, b"dstr(")
+    for part in rs.bytes.split_inclusive(unescaped, { b => b == '\n' }) {
+        // As `list` separates an `InterpolatedStringNode`'s parts.
+        out.push(' ')
+        self_.tagged(b"str", part, mut out)
+    }
+    out.push(')')
+}
+
+pub fn Fingerprint.integer(self_: Fingerprint, value: prism.Integer, negate: bool, mut out: Vec<u8>) {
+    let (negative, digits) = value.to_u32_digits()
+    let digits = digits.to_vec()
+    while digits.len() > 1 && rs.seq.last(digits) == Option.Some(0) { let _ = digits.try_pop() }
+    let zero = digits.all({ d => d == 0 })
+    rs.bytes.extend(mut out, b"int(")
+    out.push(if (negative != negate) && !zero { '-' } else { '+' })
+    for d in digits { rs.bytes.extend(mut out, rs.num.le_u32(d)) }
+    out.push(')')
+}
+
+/// A numeric literal, negated for Parser's `- 1` (target Ruby <= 3.2).
+pub fn Fingerprint.numeric(self_: Fingerprint, node: prism.Node, negate: bool, mut out: Vec<u8>) -> bool {
+    if node.as_integer_node() is .Some(i) { self_.integer(i.value(), negate, mut out) } else if node.as_float_node() is .Some(f) {
+        let v = if negate { -f.value() } else { f.value() }
+        if v == 0.0 { v = 0.0 }
+        rs.bytes.extend(mut out, b"float(")
+        rs.bytes.extend(mut out, rs.num.le_u64(v.to_bits()))
+        out.push(')')
+    } else if node.as_rational_node() is .Some(r) {
+        rs.bytes.extend(mut out, b"rational(")
+        self_.integer(r.numerator(), negate, mut out)
+        self_.integer(r.denominator(), false, mut out)
+        out.push(')')
+    } else if node.as_imaginary_node() is .Some(c) {
+        rs.bytes.extend(mut out, b"complex(")
+        if !self_.numeric(c.numeric(), negate, mut out) { return false }
+        out.push(')')
+    } else { return false }
+    true
+}
+
+pub fn Fingerprint.block_params(self_: Fingerprint, block: prism.BlockNode, mut out: Vec<u8>) {
+    let .Some(params) = block.parameters() else {
+        rs.bytes.extend(mut out, b"args()")
+        return
+    }
+    if params.as_numbered_parameters_node() is .Some(n) {
+        rs.bytes.extend(mut out, b"numargs(")
+        out.push(n.maximum())
+        out.push(')')
+        return
+    }
+    if params.as_it_parameters_node().is_some() {
+        rs.bytes.extend(mut out, b"itargs")
+        return
+    }
+    // Plain required parameters by name; anything else by its text.
+    if params.as_block_parameters_node() is .Some(bp) && bp.locals().first().is_none() && bp.parameters() is .Some(p) && p.optionals().first().is_none() && (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true }) && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none() {
+        let names: Option<Vec<[u8]>> = ({
+            let o11_: Vec<[u8]> = []
+            let bad12_ = false
+            for r in p.requireds().iter() {
+                let x10_ = (match r.as_required_parameter_node() { .Some(r) => Option.Some(r.name().as_slice()), .None => Option<[u8]>.None })
+                let .Some(y_) = x10_ else {
+                    bad12_ = true
+                    break
+                }
+                o11_.push(y_)
+            }
+            if bad12_ { Option<Vec<[u8]>>.None } else { Option<Vec<[u8]>>.Some(o11_) }
+        })
+        if names is .Some(names) {
+            rs.bytes.extend(mut out, b"args(")
+            for n in names { self_.tagged(b"arg", n, mut out) }
+            out.push(')')
+            return
+        }
+    }
+    self_.fallback(params, mut out)
+}
+
+pub fn Fingerprint.call(self_: Fingerprint, c: prism.CallNode, mut out: Vec<u8>) {
+    let blk = rn.cops.util.shapes.literal_block(c)
+    let open: [u8] = if c.is_safe_navigation() { b"csend(" } else { b"send(" }
+    rs.bytes.extend(mut out, open)
+    self_.opt(c.receiver(), mut out)
+    self_.tagged(b"name", c.name().as_slice(), mut out)
+    if c.arguments() is .Some(a) { self_.list(a.arguments().iter(), mut out) }
+    if (match c.block() { .Some(x13_) if (match x13_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x13_), _ => Option<prism.Node>.None }) is .Some(b) {
+        out.push(' ')
+        self_.fp(b, mut out)
+    }
+    out.push(')')
+    if blk is .Some(b) {
+        rs.bytes.extend(mut out, b" block(")
+        self_.block_params(b, mut out)
+        out.push(' ')
+        self_.body(b.body(), mut out)
+        out.push(')')
+    }
+}
+
+pub fn Fingerprint.fp(self_: Fingerprint, node: prism.Node, mut out: Vec<u8>) {
+    if node.as_call_node() is .Some(c) {
+        // Parser's `- 1` literal for target Ruby <= 3.2.
+        if rn.cops.gemspec_attribute_assignment.gemspec_help.is_literal(node, self_.options) && c.receiver() is .Some(r) {
+            let at = out.len()
+            if self_.numeric(r, c.name().as_slice() == b"-@", mut out) { return }
+            out.truncate(at)
+        }
+        self_.call(c, mut out)
+        return
+    }
+    if self_.numeric(node, false, mut out) { return }
+    match node {
+        k14_ if k14_.kind() == prism.Kind.LocalVariableReadNode => fp_name(self_, b"lvar", rs.opt.unwrap(node.as_local_variable_read_node()).name().as_slice(), mut out)
+        k15_ if k15_.kind() == prism.Kind.ItLocalVariableReadNode => fp_name(self_, b"lvar", b"it", mut out)
+        k16_ if k16_.kind() == prism.Kind.InstanceVariableReadNode => fp_name(self_, b"ivar", rs.opt.unwrap(node.as_instance_variable_read_node()).name().as_slice(), mut out)
+        k17_ if k17_.kind() == prism.Kind.ClassVariableReadNode => fp_name(self_, b"cvar", rs.opt.unwrap(node.as_class_variable_read_node()).name().as_slice(), mut out)
+        k18_ if k18_.kind() == prism.Kind.GlobalVariableReadNode => fp_name(self_, b"gvar", rs.opt.unwrap(node.as_global_variable_read_node()).name().as_slice(), mut out)
+        k19_ if k19_.kind() == prism.Kind.LocalVariableWriteNode => {
+            let w = rs.opt.unwrap(node.as_local_variable_write_node())
+            fp_name(self_, b"lvasgn", w.name().as_slice(), mut out)
+            self_.fp(w.value(), mut out)
+        }
+        k20_ if k20_.kind() == prism.Kind.ConstantReadNode => {
+            rs.bytes.extend(mut out, b"const(nil")
+            fp_name(self_, b"", rs.opt.unwrap(node.as_constant_read_node()).name().as_slice(), mut out)
+            out.push(')')
+        }
+        k21_ if k21_.kind() == prism.Kind.ConstantPathNode => {
+            let p = rs.opt.unwrap(node.as_constant_path_node())
+            rs.bytes.extend(mut out, b"const(")
+            match p.parent() {
+                .Some(parent) => self_.fp(parent, mut out)
+                .None => rs.bytes.extend(mut out, b"cbase")
+            }
+            let none: [u8] = b""
+            let id = p.name()
+            fp_name(self_, b"", (match id { .Some(n) => n.as_slice(), .None => none }), mut out)
+            out.push(')')
+        }
+        k22_ if k22_.kind() == prism.Kind.SelfNode => rs.bytes.extend(mut out, b"self")
+        k23_ if k23_.kind() == prism.Kind.NilNode => rs.bytes.extend(mut out, b"nil")
+        k24_ if k24_.kind() == prism.Kind.TrueNode => rs.bytes.extend(mut out, b"true")
+        k25_ if k25_.kind() == prism.Kind.FalseNode => rs.bytes.extend(mut out, b"false")
+        k26_ if k26_.kind() == prism.Kind.StringNode => {
+            let s = rs.opt.unwrap(node.as_string_node())
+            let c = s.content_loc()
+            let body = (c.start(), c.end())
+            let v = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self_.source, s.unescaped(), s.is_forced_utf8_encoding())
+            self_.string(body, v, mut out)
+            self_.heredoc_raw(s.opening_loc(), body, Option.Some(v), mut out)
+        }
+        k27_ if k27_.kind() == prism.Kind.XStringNode => {
+            let s = rs.opt.unwrap(node.as_x_string_node())
+            let c = s.content_loc()
+            let body = (c.start(), c.end())
+            rs.bytes.extend(mut out, b"xstr(")
+            let v = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self_.source, s.unescaped(), s.is_forced_utf8_encoding())
+            self_.string(body, v, mut out)
+            out.push(')')
+            self_.heredoc_raw(Option.Some(s.opening_loc()), body, Option.Some(v), mut out)
+        }
+        k28_ if k28_.kind() == prism.Kind.SymbolNode => {
+            let sym = rs.opt.unwrap(node.as_symbol_node())
+            let v = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self_.source, sym.unescaped(), sym.is_forced_utf8_encoding())
+            fp_name(self_, b"sym", v, mut out)
+        }
+        k29_ if k29_.kind() == prism.Kind.SourceFileNode => self_.tagged(b"str", self_.path, mut out)
+        k30_ if k30_.kind() == prism.Kind.InterpolatedStringNode => {
+            let s = rs.opt.unwrap(node.as_interpolated_string_node())
+            rs.bytes.extend(mut out, b"dstr(")
+            self_.parts(s.parts().iter(), mut out)
+            out.push(')')
+            self_.heredoc_raw(s.opening_loc(), Fingerprint.parts_span(s.parts().iter()), Option<[u8]>.None, mut out)
+        }
+        k31_ if k31_.kind() == prism.Kind.InterpolatedSymbolNode => {
+            rs.bytes.extend(mut out, b"dsym(")
+            self_.parts(rs.opt.unwrap(node.as_interpolated_symbol_node()).parts().iter(), mut out)
+            out.push(')')
+        }
+        k32_ if k32_.kind() == prism.Kind.InterpolatedXStringNode => {
+            let s = rs.opt.unwrap(node.as_interpolated_x_string_node())
+            rs.bytes.extend(mut out, b"xstr(")
+            self_.parts(s.parts().iter(), mut out)
+            out.push(')')
+            self_.heredoc_raw(Option.Some(s.opening_loc()), Fingerprint.parts_span(s.parts().iter()), Option<[u8]>.None, mut out)
+        }
+        k33_ if k33_.kind() == prism.Kind.EmbeddedStatementsNode => {
+            let e = rs.opt.unwrap(node.as_embedded_statements_node())
+            rs.bytes.extend(mut out, b"begin(")
+            if e.statements() is .Some(s) { self_.list(s.body().iter(), mut out) }
+            out.push(')')
+        }
+        k34_ if k34_.kind() == prism.Kind.EmbeddedVariableNode => {
+            self_.fp(rs.opt.unwrap(node.as_embedded_variable_node()).variable(), mut out)
+        }
+        k35_ if k35_.kind() == prism.Kind.RegularExpressionNode => {
+            let r = rs.opt.unwrap(node.as_regular_expression_node())
+            let c = r.content_loc()
+            let opts: Vec<u8> = r.closing_loc().as_slice()[1..].to_vec()
+            rs.bytes.sort_unstable(mut opts)
+            rs.bytes.dedup(mut opts)
+            self_.tagged(b"regexp", self_.src[c.start()..c.end()], mut out)
+            self_.tagged(b"regopt", opts, mut out)
+        }
+        k36_ if k36_.kind() == prism.Kind.ArrayNode => {
+            rs.bytes.extend(mut out, b"array(")
+            self_.list(rs.opt.unwrap(node.as_array_node()).elements().iter(), mut out)
+            out.push(')')
+        }
+        k37_ if k37_.kind() == prism.Kind.HashNode => {
+            rs.bytes.extend(mut out, b"hash(")
+            self_.list(rs.opt.unwrap(node.as_hash_node()).elements().iter(), mut out)
+            out.push(')')
+        }
+        k38_ if k38_.kind() == prism.Kind.KeywordHashNode => {
+            rs.bytes.extend(mut out, b"hash(")
+            self_.list(rs.opt.unwrap(node.as_keyword_hash_node()).elements().iter(), mut out)
+            out.push(')')
+        }
+        k39_ if k39_.kind() == prism.Kind.AssocNode && node.as_assoc_node() is .Some(pair) && pair.value().as_implicit_node().is_none() => {
+            let a = rs.opt.unwrap(node.as_assoc_node())
+            rs.bytes.extend(mut out, b"pair(")
+            self_.fp(a.key(), mut out)
+            out.push(' ')
+            self_.fp(a.value(), mut out)
+            out.push(')')
+        }
+        k40_ if k40_.kind() == prism.Kind.AssocSplatNode => {
+            rs.bytes.extend(mut out, b"kwsplat(")
+            self_.opt(rs.opt.unwrap(node.as_assoc_splat_node()).value(), mut out)
+            out.push(')')
+        }
+        k41_ if k41_.kind() == prism.Kind.SplatNode => {
+            rs.bytes.extend(mut out, b"splat(")
+            self_.opt(rs.opt.unwrap(node.as_splat_node()).expression(), mut out)
+            out.push(')')
+        }
+        k42_ if k42_.kind() == prism.Kind.BlockArgumentNode => {
+            rs.bytes.extend(mut out, b"block_pass(")
+            self_.opt(rs.opt.unwrap(node.as_block_argument_node()).expression(), mut out)
+            out.push(')')
+        }
+        k43_ if k43_.kind() == prism.Kind.RangeNode => {
+            let r = rs.opt.unwrap(node.as_range_node())
+            rs.bytes.extend(mut out, if r.is_exclude_end() { b"erange(" } else { b"irange(" })
+            self_.opt(r.left(), mut out)
+            out.push(' ')
+            self_.opt(r.right(), mut out)
+            out.push(')')
+        }
+        k44_ if k44_.kind() == prism.Kind.ParenthesesNode => {
+            let p = rs.opt.unwrap(node.as_parentheses_node())
+            rs.bytes.extend(mut out, b"begin(")
+            if p.body() is .Some(b) {
+                match b.as_statements_node() {
+                    .Some(s) => self_.list(s.body().iter(), mut out)
+                    .None => self_.list([b], mut out)
+                }
+            }
+            out.push(')')
+        }
+        k45_ if k45_.kind() == prism.Kind.StatementsNode => {
+            let stmts: Vec<prism.Node> = ({
+                let o47_: Vec<prism.Node> = []
+                for x46_ in rs.opt.unwrap(node.as_statements_node()).body().iter() { o47_.push(x46_) }
+                o47_
+            })
+            if stmts.len() == 1 { self_.fp(stmts[0], mut out) } else {
+                rs.bytes.extend(mut out, b"begin(")
+                self_.list(stmts, mut out)
+                out.push(')')
+            }
+        }
+        _ => self_.fallback(node, mut out)
+    }
+}
+
+pub fn Fingerprint.parts(self_: Fingerprint, move parts: Vec<prism.Node>, mut out: Vec<u8>) { self_.list(move parts, mut out) }
+
+/// Anything else by its source text, which shows its AST unless it holds
+/// a heredoc (whose body is elsewhere) or `__LINE__`: those are unique.
+pub fn Fingerprint.fallback(self_: Fingerprint, node: prism.Node, mut out: Vec<u8>) {
+    if opaque(node) {
+        let (b, _) = span(node)
+        rs.bytes.extend(mut out, b"unique(")
+        rs.bytes.extend(mut out, rs.num.le_u64(b))
+        out.push(')')
+        return
+    }
+    self_.tagged(b"src", self_.text(node), mut out)
+}
+
+/// Whether a heredoc opens, or `__LINE__` is, anywhere in `node`.
+pub fn opaque(node: prism.Node) -> bool {
+    let f = Find_opaque { f0: false }
+    f.visit(node)
+    f.f0
+}
+
+pub fn investigate_spec_of(enclosing: Enclosing, n: prism.Node) -> Option<u64> { rs.opt.flatten(enclosing.map.get_cloned(span(n))) }
+
+pub fn investigate_report(idx: rn.source.LineIndex, file: rn.cops.FileContext, mut seen: Set<(u64, u64)>, mut out: Vec<rn.offense.Offense>, begin: u64, end: u64, move message: str) {
+    let (_, c1) = idx.line_col(begin)
+    let (_, c2) = idx.line_col(end)
+    let len = rs.num.saturating_sub(c2, c1)
+    let stop = rn.cops.util.byte_at_char(file.source, idx.char_offset(begin) + len)
+    if seen.insert((begin, stop)) {
+        out.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, stop, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+pub fn investigate_line(idx: rn.source.LineIndex, b: u64) -> u64 { idx.line_col(b).0 }
+
+pub fn fp_name(self_: Fingerprint, tag: [u8], n: [u8], mut out: Vec<u8>) { self_.tagged(tag, n, mut out) }
+
+@derive(Copy)
+pub struct Find_opaque {
+    f0: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Find_opaque.visit(mut self_: Find_opaque, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Find_opaque.visit_direct(mut self_: Find_opaque, node: prism.Node) {
+    match node.kind() {
+        .SourceLineNode => self_.visit_source_line_node(rs.opt.unwrap(node.as_source_line_node()))
+        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
+        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Find_opaque.visit_below(mut self_: Find_opaque, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Find_opaque.visit_source_line_node(mut self_: Find_opaque, _u48_: prism.SourceLineNode) { self_.f0 = true }
+
+pub fn Find_opaque.visit_string_node(mut self_: Find_opaque, n: prism.StringNode) {
+    if (match n.opening_loc() { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) { self_.f0 = true }
+}
+
+pub fn Find_opaque.visit_x_string_node(mut self_: Find_opaque, n: prism.XStringNode) {
+    if n.opening_loc().as_slice().starts_with(b"<<") { self_.f0 = true }
+}
+
+pub fn Find_opaque.visit_interpolated_string_node(mut self_: Find_opaque, n: prism.InterpolatedStringNode) {
+    if (match n.opening_loc() { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) { self_.f0 = true }
+    self_.visit_below(n.as_node())
+}
+
+pub fn Find_opaque.visit_interpolated_x_string_node(mut self_: Find_opaque, n: prism.InterpolatedXStringNode) {
+    if n.opening_loc().as_slice().starts_with(b"<<") { self_.f0 = true }
+    self_.visit_below(n.as_node())
+}

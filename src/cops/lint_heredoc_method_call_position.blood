@@ -1,0 +1,244 @@
+namespace rn.cops.lint_heredoc_method_call_position
+
+pub const COP_NAME: str = "Lint/HeredocMethodCallPosition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintHeredocMethodCallPosition), notes: "0 diffs (offenses and -a/-A corrections) on the rubocop spec corpus, the src/default repos and an edge-case set (block-wrapped chains, xstr, trailing comma, op-assign/masgn targets, CRLF); no options." }
+
+pub const MSG: str = "Put a method call with a HEREDOC receiver on the same line as the HEREDOC opening."
+
+@derive(Copy)
+pub struct HeredocMethodCallPosition {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn HeredocMethodCallPosition.name(self_: HeredocMethodCallPosition) -> str from {} { COP_NAME }
+
+pub fn HeredocMethodCallPosition.configure(self_: HeredocMethodCallPosition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintHeredocMethodCallPositionCfg(Box.new(Cfg {})))
+}
+
+pub fn HeredocMethodCallPosition.native_autocorrect(self_: HeredocMethodCallPosition) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { offenses: [], seen: Set.new() }, WalkerCx { src: file.source })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode]) { w.visit_send(w_cx, nodes.node(id)) }
+    w.offenses
+}
+
+/// A Parser `send`/`csend`: its range, receiver and argument ranges.
+pub struct Send {
+    begin: u64
+    end: u64
+    receiver: Option<prism.Node>
+    args: Vec<(u64, u64)>
+}
+
+pub fn range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+pub fn arg_ranges(args: Option<prism.ArgumentsNode>, block_arg: Option<prism.Node>) -> Vec<(u64, u64)> {
+    let v: Vec<(u64, u64)> = ((match args { .Some(a) => Option<Vec<(u64, u64)>>.Some(({
+        let o1_: Vec<(u64, u64)> = []
+        for n in a.arguments().iter() {
+            let x0_ = range(n.location())
+            o1_.push(x0_)
+        }
+        o1_
+    })), .None => Option<Vec<(u64, u64)>>.None }) ?? [])
+    if block_arg is .Some(b) { v.push(range(b.location())) }
+    v
+}
+
+pub fn from_call(call: prism.CallNode) -> Send {
+    let (begin, end) = rn.cops.util.shapes.send_range(call)
+    let block_arg = (match call.block() { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None })
+    Send { begin, end, receiver: call.receiver(), args: arg_ranges(call.arguments(), block_arg) }
+}
+
+/// The `send` a receiver is in Parser (`call_type?`), if it is one.
+pub fn receiver_send(node: prism.Node) -> Option<Send> {
+    let call = (match node.as_call_node() { .Some(t3_) => t3_, .None => return .None })
+    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
+    .Some(from_call(call))
+}
+
+/// The `Send` of an attribute op-assign / multiple-assignment target
+/// (`recv.foo`).
+pub fn attr_send(loc: prism.Location, receiver: Option<prism.Node>, call_op: Option<prism.Location>, message: Option<prism.Location>) -> Send {
+    let begin = (match receiver { .Some(r) => r.location().start(), .None => loc.start() })
+    let end = ((match (match (match message { .Some(x5_) => Option.Some(x5_), .None => call_op }) { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }) { .Some(x4_) => Option.Some(x4_), .None => (match receiver { .Some(r) => Option.Some(r.location().end()), .None => Option<u64>.None }) }) ?? loc.end())
+    Send { begin, end, receiver, args: [] }
+}
+
+/// The `Send` of an index op-assign / multiple-assignment target
+/// (`recv[args]`).
+pub fn index_send(loc: prism.Location, receiver: Option<prism.Node>, args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, closing: prism.Location) -> Send {
+    let begin = (match receiver { .Some(r) => r.location().start(), .None => loc.start() })
+    Send { begin, end: closing.end(), receiver, args: arg_ranges(args, (match block { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })) }
+}
+
+/// `heredoc_end.end_pos` when `node` is a heredoc (`heredoc?`).
+pub fn heredoc_end(node: prism.Node, src: [u8]) -> Option<u64> {
+    let (open, close) = if node.as_string_node() is .Some(s) {
+        ((match s.opening_loc() { .Some(t6_) => t6_, .None => return .None }), (match s.closing_loc() { .Some(t7_) => t7_, .None => return .None }))
+    } else if node.as_interpolated_string_node() is .Some(s) {
+        ((match s.opening_loc() { .Some(t8_) => t8_, .None => return .None }), (match s.closing_loc() { .Some(t9_) => t9_, .None => return .None }))
+    } else if node.as_x_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else {
+        let s = (match node.as_interpolated_x_string_node() { .Some(t10_) => t10_, .None => return .None })
+        (s.opening_loc(), s.closing_loc())
+    }
+    if !open.as_slice().starts_with(b"<<") { return .None }
+    let end = close.end()
+    if end > 0 && src[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && src[end - 1] == '\r' { end -= 1 }
+    }
+    .Some(end)
+}
+
+/// `heredoc_node_descendent_receiver`: the `heredoc_end` of the heredoc
+/// the receiver chain starting at `recv` reaches through `send`s.
+pub fn descendent_heredoc_end(recv: Option<prism.Node>, src: [u8]) -> Option<u64> {
+    let recv = (match recv { .Some(t11_) => t11_, .None => return .None })
+    if heredoc_end(recv, src) is .Some(e) { return .Some(e) }
+    let send = (match receiver_send(recv) { .Some(t12_) => t12_, .None => return .None })
+    descendent_heredoc_end(send.receiver, src)
+}
+
+/// Bytes of the buffer character at `i` (`\r\n` is one character there).
+pub fn char_len_at(src: [u8], i: u64) -> u64 {
+    match rs.seq.get(src, i) {
+        .None => 0
+        .Some('\r') if rs.seq.get(src, i + 1) == Option.Some('\n') => 2
+        .Some(b) => {
+            let n = match b {
+                k13_ if (k13_ >= 0xf0 && k13_ <= 0xff) => 4
+                k14_ if (k14_ >= 0xe0 && k14_ <= 0xef) => 3
+                k15_ if (k15_ >= 0xc0 && k15_ <= 0xdf) => 2
+                _ => 1
+            }
+            std.num.min(n, src.len() - i)
+        }
+    }
+}
+
+/// Ruby's `String#strip` (whitespace and NUL).
+pub fn strip(s: [u8]) -> [u8] {
+    let start = (({
+        let o17_: Option<u64> = .None
+        let i18_: u64 = 0
+        for x16_ in s {
+            let b = x16_
+            if (!strip_ws(b)) {
+                o17_ = .Some(i18_)
+                break
+            }
+            i18_ += 1
+        }
+        o17_
+    }) ?? s.len())
+    let end = (match rs.seq.rposition(s, { b => !strip_ws(b) }) { .Some(i) => i + 1, .None => start })
+    s[start..end]
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, move node: Send) {
+    let raw = self__cx.src.raw[..]
+    let .Some(he) = descendent_heredoc_end(node.receiver, raw) else { return }
+    if he > node.end { return }
+    let begin = he + char_len_at(raw, he)
+    let end = begin + char_len_at(raw, begin)
+    if !self_.seen.insert((begin, end)) { return }
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
+    if self_.autocorrect(self__cx, node, he) is .Some(c) {
+        o.correctable = true
+        o.corrector = Option.Some(move c)
+    }
+    self_.offenses.push(move o)
+}
+
+pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, node: Send, he: u64) -> Option<rn.corrector.Corrector> {
+    let raw = self__cx.src.raw[..]
+    let (b, e) = (match self_.call_range_to_safely_reposition(self__cx, node, he) { .Some(t21_) => t21_, .None => return .None })
+    let call_source = strip(raw[b..e]).to_vec()
+    let c = rn.corrector.Corrector.new(raw.len())
+    (match rs.res.ok(c.remove(b, e)) { .Some(t22_) => t22_, .None => return .None })
+    let line_b = rn.cops.util.line_start_of(self__cx.src, node.begin)
+    let line_e = rn.cops.util.line_end_of(raw, node.begin)
+    (match rs.res.ok(c.insert_after(line_b, line_e, call_source)) { .Some(t23_) => t23_, .None => return .None })
+    .Some(move c)
+}
+
+pub fn Walker.call_range_to_safely_reposition(self_: Walker, self__cx: WalkerCx, node: Send, he: u64) -> Option<(u64, u64)> {
+    if self_.calls_on_multiple_lines(self__cx, node) { return .None }
+    let raw = self__cx.src.raw[..]
+    let call_source = strip(raw[he..node.end])
+    let line_source = strip(raw[rn.cops.util.line_start_of(self__cx.src, node.end)..rn.cops.util.line_end_of(raw, node.end)])
+    if call_source == line_source { return .Some((he, node.end)) }
+    if line_source.len() == call_source.len() + 1 && line_source.starts_with(call_source) && line_source.ends_with(b",") { return .Some((he, node.end + 1)) }
+    .None
+}
+
+pub fn Walker.calls_on_multiple_lines(self_: Walker, self__cx: WalkerCx, node: Send) -> bool {
+    let last_line = calls_on_multiple_lines_line(self__cx, self_, node.end)
+    if calls_on_multiple_lines_check(self__cx, self_, last_line, node) { return true }
+    let cur = (match node.receiver { .Some(x24_) => receiver_send(x24_), .None => Option<Send>.None })
+    while cur is .Some(s) {
+        if calls_on_multiple_lines_check(self__cx, self_, last_line, s) { return true }
+        cur = (match s.receiver { .Some(x25_) => receiver_send(x25_), .None => Option<Send>.None })
+    }
+    false
+}
+
+/// `on_send` for each Parser `send`/`csend` shape.
+pub fn Walker.visit_send(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    if node.as_call_node() is .Some(node) { self_.on_send(self__cx, from_call(node)) } else if node.as_call_operator_write_node() is .Some(node) {
+        self_.on_send(self__cx, attr_send(node.location(), node.receiver(), node.call_operator_loc(), node.message_loc()))
+    } else if node.as_call_or_write_node() is .Some(node) {
+        self_.on_send(self__cx, attr_send(node.location(), node.receiver(), node.call_operator_loc(), node.message_loc()))
+    } else if node.as_call_and_write_node() is .Some(node) {
+        self_.on_send(self__cx, attr_send(node.location(), node.receiver(), node.call_operator_loc(), node.message_loc()))
+    } else if node.as_call_target_node() is .Some(node) {
+        self_.on_send(self__cx, attr_send(node.location(), Option.Some(node.receiver()), Option.Some(node.call_operator_loc()), Option.Some(node.message_loc())))
+    } else if node.as_index_operator_write_node() is .Some(node) {
+        self_.on_send(self__cx, index_send(node.location(), node.receiver(), node.arguments(), node.block(), node.closing_loc()))
+    } else if node.as_index_or_write_node() is .Some(node) {
+        self_.on_send(self__cx, index_send(node.location(), node.receiver(), node.arguments(), node.block(), node.closing_loc()))
+    } else if node.as_index_and_write_node() is .Some(node) {
+        self_.on_send(self__cx, index_send(node.location(), node.receiver(), node.arguments(), node.block(), node.closing_loc()))
+    } else if node.as_index_target_node() is .Some(node) {
+        self_.on_send(self__cx, index_send(node.location(), Option.Some(node.receiver()), node.arguments(), node.block(), node.closing_loc()))
+    }
+}
+
+pub fn strip_ws(b: u8) -> bool {
+    match b {
+        0 | ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+        _ => false
+    }
+}
+
+pub fn calls_on_multiple_lines_line(self__cx: WalkerCx, self_: Walker, b: u64) -> u64 { rn.cops.util.line0(self__cx.src, b) }
+
+pub fn calls_on_multiple_lines_check(self__cx: WalkerCx, self_: Walker, last_line: u64, s: Send) -> bool {
+    if calls_on_multiple_lines_line(self__cx, self_, s.end) != last_line { return true }
+    match (rs.seq.first(s.args), rs.seq.last(s.args)) {
+        (.Some(f), .Some(l)) => calls_on_multiple_lines_line(self__cx, self_, f.0) != calls_on_multiple_lines_line(self__cx, self_, l.1)
+        _ => false
+    }
+}

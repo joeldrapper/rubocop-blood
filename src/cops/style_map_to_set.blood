@@ -1,0 +1,110 @@
+namespace rn.cops.style_map_to_set
+
+pub const COP_NAME: str = "Style/MapToSet"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMapToSet), notes: "0 diffs: spec corpus, real repos (default and enabled config), edge cases (&., numbered/it blocks, block-pass, op-assign, multiline, CRLF, comments); -a/-A autocorrect. No options." }
+
+@derive(Copy)
+pub struct MapToSet {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn MapToSet.name(self_: MapToSet) -> str from {} { COP_NAME }
+
+pub fn MapToSet.configure(self_: MapToSet, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleMapToSetCfg(Box.new(Cfg {})))
+}
+
+pub fn MapToSet.native_autocorrect(self_: MapToSet) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(node) { w.on_send(w_cx, node) } else if node.as_call_operator_write_node() is .Some(node) {
+            w.on_op_asgn(w_cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
+        } else if node.as_call_or_write_node() is .Some(node) {
+            w.on_op_asgn(w_cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
+        } else if node.as_call_and_write_node() is .Some(node) {
+            w.on_op_asgn(w_cx, node.read_name().as_slice(), node.receiver(), node.call_operator_loc(), node.message_loc())
+        }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `map_to_set?`'s inner `(call _ {:map :collect} ...)`: a `map`/`collect`
+/// call with either a literal block and no arguments, or exactly a
+/// `&:sym` block-pass.
+pub fn map_node(receiver: Option<prism.Node>) -> Option<prism.CallNode> {
+    let map = (match (match receiver { .Some(t1_) => t1_, .None => return .None }).as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    if !match (map.name().as_slice()) {
+        k2_ if (k2_ == b"map" || k2_ == b"collect") => true
+        _ => false
+    } || map.arguments().is_some() { return .None }
+    let block = (match map.block() { .Some(t3_) => t3_, .None => return .None })
+    let matches = block.as_block_node().is_some() || (match (match block.as_block_argument_node() { .Some(b) => b.expression(), .None => Option<prism.Node>.None }) { .Some(e) => e.as_symbol_node().is_some(), .None => false })
+    (if matches { Option.Some(map) } else { Option<prism.CallNode>.None })
+}
+
+/// `RangeHelp#range_with_surrounding_space(side: :left)` begin from `pos`:
+/// spaces and tabs, then newlines (Parser's buffer reads `\r\n` as `\n`).
+pub fn left_space_begin(src: [u8], pos: u64) -> u64 {
+    let pos = pos
+    while pos > 0 && match (src[pos - 1]) {
+        ' ' | '\t' => true
+        _ => false
+    } { pos -= 1 }
+    while pos > 0 && src[pos - 1] == '\n' {
+        pos -= 1
+        if pos > 0 && src[pos - 1] == '\r' { pos -= 1 }
+    }
+    pos
+}
+
+/// `on_send` for a `to_set` send whose receiver is `receiver`, with
+/// its dot and selector.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: prism.Location) {
+    let .Some(map) = map_node(receiver) else { return }
+    let (.Some(map_selector), .Some(dot)) = (map.message_loc(), dot) else { return }
+    let (begin, end) = (map_selector.start(), map_selector.end())
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let message = "Pass a block to `to_set` instead of calling `${self__cx.file.source.text(begin, end)}.to_set`."
+    // `autocorrect`: remove `.to_set` with the space on its left and
+    // replace the `map` selector with `to_set`.
+    let removal_begin = left_space_begin(self__cx.file.source.raw, dot.start())
+    // Edits in source order, as upstream's corrector reports them (the
+    // `map` selector always precedes `.to_set`).
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: b"to_set".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: removal_begin, end: selector.end(), replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+/// `on_send`/`on_csend`: an argument-less `to_set` without a literal
+/// block of its own (`block_literal?`).
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    if call.name().as_slice() != b"to_set" || rn.cops.util.shapes.has_parser_args(call) { return }
+    if rn.cops.util.shapes.literal_block(call).is_some() { return }
+    let .Some(selector) = call.message_loc() else { return }
+    self_.check(self__cx, call.receiver(), call.call_operator_loc(), selector)
+}
+
+/// The `send` inside an `op_asgn`/`or_asgn`/`and_asgn` of an attribute.
+pub fn Walker.on_op_asgn(mut self_: Walker, self__cx: WalkerCx, name: [u8], receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<prism.Location>) {
+    if name != b"to_set" { return }
+    if selector is .Some(selector) { self_.check(self__cx, receiver, dot, selector) }
+}

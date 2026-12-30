@@ -1,0 +1,95 @@
+/// Upstream's `Alignment` mixin (`lib/rubocop/cop/mixin/alignment.rb`): the
+/// parts that do not depend on a cop's own offense bookkeeping. A cop keeps
+/// its `register_offense` (the `@current_offenses` check and the
+/// `AlignmentCorrector` call) itself.
+namespace rn.cops.mixins.alignment
+
+/// `configured_indentation_width`: `cop_config['IndentationWidth'] ||
+/// config.for_cop('Layout/IndentationWidth')['Width'] || 2`. A value that
+/// is not an integer is left to the bridge.
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    if cop_config.get("IndentationWidth") is .Some(v) {
+        match v {
+            .Nil | .Bool(false) => {}
+            .Int(i) => return .Ok(i)
+            _ => return .Err("unsupported indentation width ${v.to_s()}")
+        }
+    }
+    if config.for_cop("Layout/IndentationWidth") is .Some(iw) {
+        if iw.get("Width") is .Some(v) {
+            match v {
+                .Nil | .Bool(false) => {}
+                .Int(i) => return .Ok(i)
+                _ => return .Err("unsupported indentation width ${v.to_s()}")
+            }
+        }
+    }
+    .Ok(2)
+}
+
+/// `using_tabs?`: `Layout/IndentationStyle: EnforcedStyle: tabs`.
+pub fn using_tabs(config: rn.config.config.Config) -> bool {
+    if config.for_cop("Layout/IndentationStyle") is .Some(c) {
+        if c.str("EnforcedStyle") is .Some(s) { return s == "tabs" }
+    }
+    false
+}
+
+/// `/\S.*/.match(line).begin(0)` for the line holding `byte`: how many
+/// whitespace characters start it (the `with_fixed_indentation` base of
+/// the alignment cops, before adding the indentation width).
+pub fn line_indentation(src: rn.source.SourceFile, byte: u64) -> u64 {
+    let start = rn.cops.util.line_start_of(src, byte)
+    let at = start
+    while at < src.raw.len() && rn.cops.util.is_space(src.raw[at]) { at += 1 }
+    at - start
+}
+
+/// `display_column` read a line past `processed_source.lines`, where
+/// upstream raises `NoMethodError` (`nil[]`).
+@derive(Copy, Eq, Show)
+pub struct Raised {}
+
+/// `Alignment#display_column(range)` of the range starting at `byte`, with
+/// `processed_source.lines` holding `lines_len` lines
+/// ([`rn.cops.util.processed_lines_len`]): a line past them raises.
+pub fn checked_display_column(src: rn.source.SourceFile, lines_len: u64, byte: u64) -> Result<u64, Raised> needs { std.sys.Env } {
+    if rn.cops.util.line0(src, byte) >= lines_len { return .Err(Raised {}) }
+    .Ok(rn.cops.util.display_column(src, byte))
+}
+
+/// Records upstream's [`Raised`] error for the node starting at `at` whose
+/// callback raised, as `Commissioner#with_cop_error_handling` reports it.
+pub fn raise_display_column_error(file: rn.cops.FileContext, cop: str, at: u64) needs { rn.cops.Report } {
+    let src = file.source
+    file.cop_error(rn.cops.CopError {
+        cop: cop.clone(),
+        line: .Some(rn.cops.util.line0(src, at) + 1),
+        column: .Some(rn.cops.util.column(src, at)),
+        class: "NoMethodError",
+        message: "undefined method `[]' for nil",
+    })
+}
+
+/// `each_bad_alignment(items, base_column)`: for every item (a
+/// `(begin, end)` range, in order) that starts a new line and begins it,
+/// with a `column_delta` (`base_column - display_column`) that is not 0,
+/// calls `bad(begin, end, column_delta)`. With `processed_source.lines`
+/// holding `lines_len` lines, it stops with [`Raised`] at the first item it measures past them,
+/// after calling `bad` for the items before.
+pub fn try_each_bad_alignment(src: rn.source.SourceFile, lines_len: u64, items: [(u64, u64)], base_column: i64, bad: (u64, u64, i64) -> ()) -> Result<(), Raised> needs { std.sys.Env } {
+    let prev_line: i64 = -1
+    for (begin, end) in items {
+        let line = rn.cops.util.line0(src, begin).to_i64()
+        if line > prev_line && rn.cops.util.begins_its_line(src, begin) {
+            let column = match checked_display_column(src, lines_len, begin) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            let column_delta = base_column - column.to_i64()
+            if column_delta != 0 { bad(begin, end, column_delta) }
+        }
+        prev_line = line
+    }
+    .Ok(())
+}

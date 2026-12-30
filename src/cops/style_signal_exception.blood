@@ -1,0 +1,154 @@
+namespace rn.cops.style_signal_exception
+
+pub const COP_NAME: str = "Style/SignalException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSignalException), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff spec dirs + 10 repo runs (137), difftest repos (113) + full spec suite (82); repos with only_fail (8050) / semantic (7254) / semantic+parser_prism 3.4; edge file (all 3 styles x whitequark 2.7/3.4, prism 3.4; nested rescue/else/ensure, modifiers, numblock/itblock, heredoc, CRLF, multibyte, &., Kernel op-assigns, def fail) incl. -a/-A, Safe/SafeAutoCorrect/AutoCorrect false; autocorrect a/A 0 diffs on repos and mini spec corpus" }
+
+pub const FAIL_MSG: str = "Use `fail` instead of `raise` to signal exceptions."
+
+pub const RAISE_MSG: str = "Use `raise` instead of `fail` to rethrow exceptions."
+
+pub const ONLY_RAISE_MSG: str = "Always use `raise` to signal exceptions."
+
+pub const ONLY_FAIL_MSG: str = "Always use `fail` to signal exceptions."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SignalException {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    OnlyRaise
+    OnlyFail
+    Semantic
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    safe: bool
+}
+
+pub fn SignalException.name(self_: SignalException) -> str from {} { COP_NAME }
+
+/// `-a`/`-A` difftests: 0 diffs on the corpus and the cop's spec dirs.
+pub fn SignalException.native_autocorrect(self_: SignalException) -> bool { true }
+
+pub fn SignalException.configure(self_: SignalException, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .None => Style.OnlyRaise
+        .Some(v) => match v.as_str() {
+            .Some("only_raise") => Style.OnlyRaise
+            .Some("only_fail") => Style.OnlyFail
+            .Some("semantic") => Style.Semantic
+            _ => return .Err("unsupported EnforcedStyle ${v.to_s()}")
+        }
+    }
+    // `Offense#correction_safe` is `safe_autocorrect?`.
+    .Ok(rn.cops.ConfiguredCop.StyleSignalException(Box.new(Configured { style, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = check(file.nodes(), self_.style)
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// Runs the cop over one parsed file.
+pub fn check(nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    let v = Checker { style, scope_: Scope.Outside, fail_defined: false, offenses: [] }
+    v.walk(nodes)
+    if style == Style.OnlyRaise && v.fail_defined {
+        // `custom_fail_defined?`
+        return []
+    }
+    v.offenses
+}
+
+/// Which part of its nearest enclosing Parser `rescue` node a send is in.
+@derive(Copy, Eq)
+pub enum Scope {
+    /// No rescue, or the rescue's `else`.
+    Outside
+    Body
+    Resbody
+}
+
+pub struct Checker {
+    style: Style
+    scope_: Scope
+    fail_defined: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A `send` named `name` with `receiver`: `command_or_kernel_call?`
+/// for `raise`/`fail`, then the style's verdict.
+pub fn Checker.on_send(mut self_: Checker, name: [u8], receiver: Option<prism.Node>, safe_nav: bool, selector: Option<prism.Location>) {
+    if safe_nav { return }
+    let raise = match name {
+        k0_ if k0_ == b"raise" => true
+        k1_ if k1_ == b"fail" => false
+        _ => return
+    }
+    if (match receiver { .Some(r) => !rn.cops.util.shapes.is_global_const(r, [b"Kernel"]), .None => false }) { return }
+    let .Some(selector) = selector else { return }
+    let (message, replacement) = match (self_.style, raise) {
+        (Style.OnlyRaise, false) => (ONLY_RAISE_MSG, "raise")
+        (Style.OnlyFail, true) => (ONLY_FAIL_MSG, "fail")
+        (Style.Semantic, true) if self_.scope_ != Scope.Resbody => (FAIL_MSG, "fail")
+        (Style.Semantic, false) if self_.scope_ == Scope.Resbody => (RAISE_MSG, "raise")
+        _ => return
+    }
+    let (begin, end) = (selector.start(), selector.end())
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// The scope the old walk was in at node `id`: the part of the nearest
+/// enclosing Parser `rescue` (a `BeginNode` with a rescue clause, its
+/// `RescueNode`s, a `RescueModifierNode`) that holds it. A rescue's
+/// `else` belongs to no scope; its `ensure` keeps the outer one.
+pub fn Checker.scope_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Scope {
+    let child = id
+    for p in nodes.ancestors(id) {
+        match nodes.kind(p) {
+            prism.Kind.BeginNode if (match nodes.node(p).as_begin_node() { .Some(b) => b.rescue_clause().is_some(), .None => false }) => {
+                match nodes.kind(child) {
+                    prism.Kind.StatementsNode => return Scope.Body
+                    prism.Kind.ElseNode => return Scope.Outside
+                    _ => {}
+                }
+            }
+            prism.Kind.RescueNode if nodes.kind(child) != prism.Kind.RescueNode => { return Scope.Resbody }
+            prism.Kind.RescueModifierNode if child == p + 1 => return Scope.Body
+            prism.Kind.RescueModifierNode => return Scope.Resbody
+            _ => {}
+        }
+        child = p
+    }
+    Scope.Outside
+}
+
+pub fn Checker.walk(mut self_: Checker, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode, prism.Kind.DefNode]) {
+        let node = nodes.node(id)
+        if node.as_def_node() is .Some(node) {
+            // `{(def :fail ...) (defs _ :fail ...)}`
+            if node.name().as_slice() == b"fail" { self_.fail_defined = true }
+            continue
+        }
+        if self_.style == Style.Semantic { self_.scope_ = Checker.scope_at(nodes, id) }
+        if node.as_call_node() is .Some(node) {
+            self_.on_send(node.name().as_slice(), node.receiver(), node.is_safe_navigation(), node.message_loc())
+        } else if node.as_call_or_write_node() is .Some(node) {
+            self_.on_send(node.read_name().as_slice(), node.receiver(), node.is_safe_navigation(), node.message_loc())
+        } else if node.as_call_and_write_node() is .Some(node) {
+            self_.on_send(node.read_name().as_slice(), node.receiver(), node.is_safe_navigation(), node.message_loc())
+        } else if node.as_call_operator_write_node() is .Some(node) {
+            self_.on_send(node.read_name().as_slice(), node.receiver(), node.is_safe_navigation(), node.message_loc())
+        }
+    }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

@@ -1,0 +1,605 @@
+namespace rn.cops.style_it_block_parameter
+
+pub const COP_NAME: str = "Style/ItBlockParameter"
+
+pub const MSG_USE_IT_PARAMETER: str = "Use `it` block parameter."
+
+pub const MSG_AVOID_IT_PARAMETER: str = "Avoid using `it` block parameter."
+
+pub const MSG_AVOID_IT_PARAMETER_MULTILINE: str = "Avoid using `it` block parameter for multi-line blocks."
+
+@derive(Copy, Eq)
+pub enum Style {
+    AllowSingleLine
+    OnlyNumberedParameters
+    Always
+    Disallow
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+    /// `Config#it_block`: `it` blocks are `itblock`s (parser_whitequark's
+    /// `Ruby34` makes them plain blocks without arguments).
+    itblock: bool
+}
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleItBlockParameter), notes: "verified 0 diffs: spec corpus (4 styles, 3.3/3.4), 5 default repos, 4 styles at Ruby 3.4 (+parser_prism) on rails/mastodon/discourse (56k offenses with always), 3.3/2.7, -a/-A spec+repos+3.4 variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, &., numbered/it blocks, lambdas); quirk kept: a lone-variable body like `foo { _1 }` is not reported" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct ItBlockParameter {
+
+}
+
+pub fn ItBlockParameter.name(self_: ItBlockParameter) -> str from {} { COP_NAME }
+
+pub fn ItBlockParameter.configure(self_: ItBlockParameter, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) => s
+        v => return .Err("unsupported EnforcedStyle ${rs.debug_any(v)}")
+    }
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(items)) => items
+        v => return .Err("unsupported SupportedStyles ${rs.debug_any(v)}")
+    }
+    if !supported.all({ i => match i {
+        rn.config.value.Value.Str(_) => true
+        _ => false
+    } }) || !supported.any({ i => i.as_str() == Option.Some(style) }) { return .Err("Unknown style ${style} selected!") }
+    let style = match style {
+        "allow_single_line" => Style.AllowSingleLine
+        "only_numbered_parameters" => Style.OnlyNumberedParameters
+        "always" => Style.Always
+        "disallow" => Style.Disallow
+        _ => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleItBlockParameterCfg(Box.new(Cfg { style, itblock: config.it_block() })))
+}
+
+pub fn ItBlockParameter.native_autocorrect(self_: ItBlockParameter) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.nodes(), self_.style, self_.itblock)
+}
+
+/// Runs the cop over one parsed file.
+pub fn check(src: [u8], nodes: rn.cops.nodes.NodeIndex, style: Style, itblock: bool) -> Vec<rn.offense.Offense> {
+    // A scope (`def`, `defs`, `class`, `module`, `sclass`), by its start.
+    // `it_variable_definitions`: every `lvasgn`, `match_var` and
+    // `match_with_lvasgn` named `it`, with its nearest scope and range (a
+    // `MatchWriteNode`'s targets are not definitions of their own).
+    let it_defs: Vec<(Option<u64>, u64, u64)> = []
+    let def_kinds = [prism.Kind.LocalVariableWriteNode, prism.Kind.LocalVariableOperatorWriteNode, prism.Kind.LocalVariableOrWriteNode, prism.Kind.LocalVariableAndWriteNode, prism.Kind.LocalVariableTargetNode, prism.Kind.MatchWriteNode]
+    for id in nodes.ids_of_any(def_kinds) {
+        let node = nodes.node(id)
+        let found: Vec<([u8], prism.Location)> = []
+        if node.as_local_variable_write_node() is .Some(n) { found.push((n.name().as_slice(), n.location())) } else if node.as_local_variable_operator_write_node() is .Some(n) { found.push((n.name().as_slice(), n.name_loc())) } else if node.as_local_variable_or_write_node() is .Some(n) { found.push((n.name().as_slice(), n.name_loc())) } else if node.as_local_variable_and_write_node() is .Some(n) { found.push((n.name().as_slice(), n.name_loc())) } else if node.as_local_variable_target_node() is .Some(n) {
+            if (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.MatchWriteNode, .None => false }) { continue }
+            found.push((n.name().as_slice(), n.location()))
+        } else if node.as_match_write_node() is .Some(n) {
+            for target in n.targets().iter() {
+                if target.as_local_variable_target_node() is .Some(t) { found.push((t.name().as_slice(), n.location())) }
+            }
+        }
+        for (name, loc) in found {
+            if name == b"it" {
+                it_defs.push((check_nearest_scope(nodes, id), loc.start(), loc.end()))
+            }
+        }
+    }
+    let (checker, checker_cx) = (Checker { style, itblock, it_defs, scopes: [], blocks: [], offenses: [], seen: Set.new() }, CheckerCx { src })
+    // The old walk's Parser blocks: a call, `super` or `zsuper` with a
+    // literal block, and a lambda, each seen with the scopes and blocks
+    // around it.
+    let block_kinds = [prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.LambdaNode]
+    for id in nodes.ids_of_any(block_kinds) {
+        let .Some(b) = parser_block(nodes.node(id)) else { continue }
+        checker.scopes.clear()
+        checker.blocks.clear()
+        let chain: Vec<u32> = ({
+            let o5_: Vec<u32> = []
+            for x4_ in nodes.ancestors(id) { o5_.push(x4_) }
+            o5_
+        })
+        chain.reverse()
+        for a in chain {
+            let node = nodes.node(a)
+            if check_is_scope(nodes, a) {
+                let def_with_it_arg = (match node.as_def_node() { .Some(d) => ({
+                    (match d.parameters() { .Some(p) => has_it_argument(p.as_node()), .None => false })
+                }), .None => false })
+                checker.scopes.push(Scope { id: node.location().start(), def_with_it_arg })
+            } else if parser_block(node) is .Some(outer) {
+                let it_arg = (match (match outer.parameters { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) { .Some(p) => has_it_argument(p.as_node()), .None => false })
+                checker.blocks.push(BlockFrame { scope_: checker.nearest_scope(checker_cx), it_arg })
+            }
+        }
+        checker.on_any_block(checker_cx, b)
+    }
+    checker.offenses
+}
+
+/// The Parser block a call, `super` or `zsuper` with a literal block, or a
+/// lambda stands for.
+pub fn parser_block(node: prism.Node) -> Option<Block> {
+    let (loc, block) = if node.as_call_node() is .Some(n) {
+        (n.location(), (match n.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }))
+    } else if node.as_super_node() is .Some(n) {
+        (n.location(), (match n.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }))
+    } else if node.as_forwarding_super_node() is .Some(n) { (n.location(), n.block()) } else {
+        return (match node.as_lambda_node() { .Some(l) => Option.Some(Block.of_lambda(l)), .None => Option<Block>.None })
+    }
+    let block = (match block { .Some(t6_) => t6_, .None => return .None })
+    .Some(Block.of_block_node(loc.start(), loc.end(), block))
+}
+
+/// A scope node (`def`, `defs`, `class`, `module`, `sclass`), identified by
+/// its start offset.
+@derive(Copy)
+pub struct Scope {
+    id: u64
+    /// A `def` whose arguments include one named `it`.
+    def_with_it_arg: bool
+}
+
+/// `variable_definitions`' names (in `reassigned?`): every `lvasgn`,
+/// `match_var` and `match_with_lvasgn` name in a block's body.
+pub struct Definitions {
+    out: Vec<Vec<u8>>
+}
+
+pub fn Definitions.add(mut self_: Definitions, name: [u8]) { self_.out.push(name.to_vec()) }
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Definitions.visit(mut self_: Definitions, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Definitions.visit_direct(mut self_: Definitions, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(rs.opt.unwrap(node.as_local_variable_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(rs.opt.unwrap(node.as_match_write_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Definitions.visit_below(mut self_: Definitions, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Definitions.visit_local_variable_write_node(mut self_: Definitions, node: prism.LocalVariableWriteNode) {
+    self_.add(node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Definitions.visit_local_variable_operator_write_node(mut self_: Definitions, node: prism.LocalVariableOperatorWriteNode) {
+    self_.add(node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Definitions.visit_local_variable_or_write_node(mut self_: Definitions, node: prism.LocalVariableOrWriteNode) {
+    self_.add(node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Definitions.visit_local_variable_and_write_node(mut self_: Definitions, node: prism.LocalVariableAndWriteNode) {
+    self_.add(node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Definitions.visit_local_variable_target_node(mut self_: Definitions, node: prism.LocalVariableTargetNode) { self_.add(node.name().as_slice()) }
+
+pub fn Definitions.visit_match_write_node(mut self_: Definitions, node: prism.MatchWriteNode) {
+    for target in node.targets().iter() {
+        if target.as_local_variable_target_node() is .Some(t) { self_.add(t.name().as_slice()) }
+    }
+    // The targets are not definitions of their own.
+    self_.visit_direct(node.call().as_node())
+}
+
+/// A Parser `block` ancestor: its nearest scope and whether its
+/// `argument_list` has an argument named `it`.
+@derive(Copy)
+pub struct BlockFrame {
+    scope_: Option<u64>
+    it_arg: bool
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    style: Style
+    itblock: bool
+    /// `it_variable_definitions`: (nearest scope, begin, end).
+    it_defs: Vec<(Option<u64>, u64, u64)>
+    scopes: Vec<Scope>
+    blocks: Vec<BlockFrame>
+    offenses: Vec<rn.offense.Offense>
+    /// RuboCop drops a second offense at an already reported range.
+    seen: Set<(u64, u64)>
+}
+
+/// A Parser block node in Prism terms.
+@derive(Copy)
+pub struct Block {
+    /// The Parser node's range (the call with its block, or the lambda).
+    begin: u64
+    end: u64
+    parameters: Option<prism.Node>
+    body: Option<prism.Node>
+    /// `loc.begin` (`{` / `do`) and `loc.end`.
+    opening: (u64, u64)
+    closing: (u64, u64)
+}
+
+pub fn Block.of_block_node(begin: u64, end: u64, node: prism.BlockNode) -> Block {
+    let o = node.opening_loc()
+    let c = node.closing_loc()
+    Block { begin, end, parameters: node.parameters(), body: node.body(), opening: (o.start(), o.end()), closing: (c.start(), c.end()) }
+}
+
+pub fn Block.of_lambda(node: prism.LambdaNode) -> Block {
+    let loc = node.location()
+    let o = node.opening_loc()
+    let c = node.closing_loc()
+    Block { begin: loc.start(), end: loc.end(), parameters: node.parameters(), body: node.body(), opening: (o.start(), o.end()), closing: (c.start(), c.end()) }
+}
+
+pub fn Checker.nearest_scope(self_: Checker, self__cx: CheckerCx) -> Option<u64> {
+    (match rs.seq.last(self_.scopes) { .Some(s) => Option.Some(s.id), .None => Option<u64>.None })
+}
+
+/// The Parser callbacks for one block, called with the ancestor stacks
+/// of the block's own node.
+pub fn Checker.on_any_block(mut self_: Checker, self__cx: CheckerCx, block: Block) {
+    match block.parameters {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => {
+            let max = rs.opt.unwrap(p.as_numbered_parameters_node()).maximum()
+            self_.on_numblock(self__cx, block, max)
+        }
+        .Some(p) if p.as_it_parameters_node().is_some() && self_.itblock => { self_.on_itblock(self__cx, block) }
+        _ => self_.on_block(self__cx, block)
+    }
+}
+
+pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, block: Block) {
+    if self_.style != Style.Always { return }
+    let .Some(params) = (match block.parameters { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return }
+    let .Some(arg) = single_plain_arg(params) else { return }
+    let name = self__cx.src[arg.0..arg.1]
+    if self_.keep_parameter_name(self__cx, block.body, name) { return }
+    let args_loc = params.location()
+    let args = (args_loc.start(), args_loc.end())
+    for var in self_.find_block_variables(self__cx, block, name) {
+        let edits: Vec<rn.offense.Edit> = [(edit(args.0, args.1, b""))]
+        match var.pair_operator {
+            .Some((b, e)) => edits.push(edit(b, e, b": it"))
+            .None => edits.push(edit(var.begin, var.end, b"it"))
+        }
+        self_.add(self__cx, var.begin, var.end, MSG_USE_IT_PARAMETER, Option<Vec<rn.offense.Edit>>.Some(move edits))
+    }
+}
+
+pub fn Checker.on_numblock(mut self_: Checker, self__cx: CheckerCx, block: Block, maximum: u8) {
+    if self_.style == Style.Disallow || maximum != 1 { return }
+    for var in self_.find_block_variables(self__cx, block, b"_1") {
+        let edits: Vec<rn.offense.Edit> = [(edit(var.begin, var.end, b"it"))]
+        self_.add(self__cx, var.begin, var.end, MSG_USE_IT_PARAMETER, Option<Vec<rn.offense.Edit>>.Some(move edits))
+    }
+}
+
+pub fn Checker.on_itblock(mut self_: Checker, self__cx: CheckerCx, block: Block) {
+    match self_.style {
+        Style.AllowSingleLine => {
+            if on_itblock_line(self__cx, self_, block.opening.0) == on_itblock_line(self__cx, self_, block.closing.0) { return }
+            self_.add(self__cx, block.begin, block.end, MSG_AVOID_IT_PARAMETER_MULTILINE, Option<Vec<rn.offense.Edit>>.None)
+        }
+        Style.Disallow => {
+            for var in self_.find_block_variables(self__cx, block, b"it") {
+                self_.add(self__cx, var.begin, var.end, MSG_AVOID_IT_PARAMETER, Option<Vec<rn.offense.Edit>>.None)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, msg: str, move edits: Option<Vec<rn.offense.Edit>>) {
+    if !self_.seen.insert((begin, end)) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, msg.clone(), begin, end, move edits))
+}
+
+pub fn Checker.find_block_variables(self_: Checker, self__cx: CheckerCx, block: Block, name: [u8]) -> Vec<Var> {
+    let .Some(body) = block.body else { return [] }
+    if self_.it_variable_in_scope(self__cx, block) { return [] }
+    let ranges = inner_block_ranges(body)
+    ({
+        let o11_: Vec<Var> = []
+        for q14_ in block_variables(self__cx.src, body, name) {
+            let v = q14_
+            if !(!ranges.any({ r => contains(r, (v.begin, v.end)) })) { continue }
+            let x10_ = q14_
+            o11_.push(x10_)
+        }
+        o11_
+    })
+}
+
+pub fn Checker.it_variable_in_scope(self_: Checker, self__cx: CheckerCx, block: Block) -> bool {
+    let scope_ = self_.nearest_scope(self__cx)
+    let it_argument = self_.blocks.any({ b => b.scope_ == scope_ && b.it_arg }) || (match rs.seq.last(self_.scopes) { .Some(s) => s.def_with_it_arg, .None => false })
+    if it_argument { return true }
+    self_.it_defs.any({ p19_ =>
+        let (s, b, e) = p19_
+        ({
+            s == scope_ && (b < block.begin || contains((block.begin, block.end), (b, e)))
+        })
+    })
+}
+
+pub fn Checker.keep_parameter_name(self_: Checker, self__cx: CheckerCx, body: Option<prism.Node>, name: [u8]) -> bool {
+    let .Some(body) = body else { return false }
+    // `used_within_inner_block?`
+    let ranges = inner_block_ranges(body)
+    if block_variables(self__cx.src, body, name).any({ v => ranges.any({ r => contains(r, (v.begin, v.end)) }) }) { return true }
+    // `reassigned?`
+    let defs = Definitions { out: [] }
+    defs.visit(body)
+    defs.out.any({ d => d == name })
+}
+
+pub fn edit(begin: u64, end: u64, replacement: [u8]) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement: replacement.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+/// `Parser::Source.Range#contains?`.
+pub fn contains(outer: (u64, u64), inner: (u64, u64)) -> bool { outer.0 <= inner.0 && inner.1 <= outer.1 }
+
+/// `node.arguments.one? && node.first_argument.arg_type?`: the range of
+/// that single required positional parameter's name.
+pub fn single_plain_arg(params: prism.BlockParametersNode) -> Option<(u64, u64)> {
+    if params.locals().first().is_some() { return .None }
+    let p = (match params.parameters() { .Some(t26_) => t26_, .None => return .None })
+    let requireds = rs.iter(p.requireds().iter())
+    let first = (match (match requireds.next() { .Some(t28_) => t28_, .None => return .None }).as_required_parameter_node() { .Some(t27_) => t27_, .None => return .None })
+    if requireds.next().is_some() || p.optionals().first().is_some() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) || p.posts().first().is_some() || p.keywords().first().is_some() || p.keyword_rest().is_some() || p.block().is_some() { return .None }
+    let loc = first.location()
+    .Some((loc.start(), loc.end()))
+}
+
+/// Whether `argument_list` (every argument node below the args node) has
+/// one named `it`.
+pub fn has_it_argument(params: prism.Node) -> bool {
+    let f = Finder_has_it_argument { f0: false }
+    f.visit(params)
+    f.f0
+}
+
+/// `inner_block_ranges`: `loc.begin.join(loc.end)` of every block in the
+/// body, the body included.
+pub fn inner_block_ranges(body: prism.Node) -> Vec<(u64, u64)> {
+    let r = Ranges_inner_block_ranges { f0: [] }
+    r.visit(body)
+    r.f0
+}
+
+/// An `lvar` node.
+@derive(Copy)
+pub struct Var {
+    begin: u64
+    end: u64
+    /// The pair's operator (`:`) when the `lvar` is an omitted hash value.
+    pair_operator: Option<(u64, u64)>
+}
+
+/// `block_variables`: the `lvar` descendants of `body` whose source is
+/// `name`.
+pub fn block_variables(src: [u8], body: prism.Node, name: [u8]) -> Vec<Var> {
+    let skip = (match body.as_statements_node() { .Some(s) => rs.run({ () -> Option<u64> =>
+        let it = rs.iter(s.body().iter())
+        let first = (match it.next() { .Some(t29_) => t29_, .None => return .None })
+        if it.next().is_some() { return Option<u64>.None }
+        (if (first.as_local_variable_read_node().is_some() || first.as_it_local_variable_read_node().is_some()) { Option.Some(first.location().start()) } else { Option<u64>.None })
+    }), .None => Option<u64>.None })
+    let (v, v_cx) = (Lvars_block_variables { skip, out: [] }, Lvars_block_variablesCx { src, name })
+    v.visit(v_cx, body)
+    v.out
+}
+
+pub fn check_is_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match (nodes.kind(id)) {
+        prism.Kind.DefNode | prism.Kind.ClassNode | prism.Kind.ModuleNode | prism.Kind.SingletonClassNode => true
+        _ => false
+    }
+}
+
+pub fn check_nearest_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    (match rs.seq.find(nodes.ancestors(id), { a => check_is_scope(nodes, a) }) { .Some(a) => Option.Some(nodes.node(a).location().start()), .None => Option<u64>.None })
+}
+
+pub fn on_itblock_line(self__cx: CheckerCx, self_: Checker, b: u64) -> u64 {
+    ({
+        let o8_: u64 = 0
+        for q9_ in self__cx.src[..b] {
+            let c = q9_
+            if !(c == '\n') { continue }
+            let x7_ = q9_
+            o8_ += 1
+        }
+        o8_
+    })
+}
+
+@derive(Copy)
+pub struct Finder_has_it_argument {
+    f0: bool
+}
+
+pub fn Finder_has_it_argument.check(mut self_: Finder_has_it_argument, name: Option<prism.ConstantId>) {
+    if (match name { .Some(n) => n.as_slice() == b"it", .None => false }) { self_.f0 = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Finder_has_it_argument.visit(mut self_: Finder_has_it_argument, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Finder_has_it_argument.visit_direct(mut self_: Finder_has_it_argument, node: prism.Node) {
+    match node.kind() {
+        .RequiredParameterNode => self_.visit_required_parameter_node(rs.opt.unwrap(node.as_required_parameter_node()))
+        .OptionalParameterNode => self_.visit_optional_parameter_node(rs.opt.unwrap(node.as_optional_parameter_node()))
+        .RestParameterNode => self_.visit_rest_parameter_node(rs.opt.unwrap(node.as_rest_parameter_node()))
+        .RequiredKeywordParameterNode => self_.visit_required_keyword_parameter_node(rs.opt.unwrap(node.as_required_keyword_parameter_node()))
+        .OptionalKeywordParameterNode => self_.visit_optional_keyword_parameter_node(rs.opt.unwrap(node.as_optional_keyword_parameter_node()))
+        .KeywordRestParameterNode => self_.visit_keyword_rest_parameter_node(rs.opt.unwrap(node.as_keyword_rest_parameter_node()))
+        .BlockParameterNode => self_.visit_block_parameter_node(rs.opt.unwrap(node.as_block_parameter_node()))
+        .BlockLocalVariableNode => self_.visit_block_local_variable_node(rs.opt.unwrap(node.as_block_local_variable_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Finder_has_it_argument.visit_below(mut self_: Finder_has_it_argument, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Finder_has_it_argument.visit_required_parameter_node(mut self_: Finder_has_it_argument, n: prism.RequiredParameterNode) { self_.check(Option.Some(n.name())) }
+
+pub fn Finder_has_it_argument.visit_optional_parameter_node(mut self_: Finder_has_it_argument, n: prism.OptionalParameterNode) {
+    self_.check(Option.Some(n.name()))
+    self_.visit_below(n.as_node())
+}
+
+pub fn Finder_has_it_argument.visit_rest_parameter_node(mut self_: Finder_has_it_argument, n: prism.RestParameterNode) { self_.check(n.name()) }
+
+pub fn Finder_has_it_argument.visit_required_keyword_parameter_node(mut self_: Finder_has_it_argument, n: prism.RequiredKeywordParameterNode) { self_.check(Option.Some(n.name())) }
+
+pub fn Finder_has_it_argument.visit_optional_keyword_parameter_node(mut self_: Finder_has_it_argument, n: prism.OptionalKeywordParameterNode) {
+    self_.check(Option.Some(n.name()))
+    self_.visit_below(n.as_node())
+}
+
+pub fn Finder_has_it_argument.visit_keyword_rest_parameter_node(mut self_: Finder_has_it_argument, n: prism.KeywordRestParameterNode) { self_.check(n.name()) }
+
+pub fn Finder_has_it_argument.visit_block_parameter_node(mut self_: Finder_has_it_argument, n: prism.BlockParameterNode) { self_.check(n.name()) }
+
+pub fn Finder_has_it_argument.visit_block_local_variable_node(mut self_: Finder_has_it_argument, n: prism.BlockLocalVariableNode) { self_.check(Option.Some(n.name())) }
+
+pub struct Ranges_inner_block_ranges {
+    f0: Vec<(u64, u64)>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Ranges_inner_block_ranges.visit(mut self_: Ranges_inner_block_ranges, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Ranges_inner_block_ranges.visit_direct(mut self_: Ranges_inner_block_ranges, node: prism.Node) {
+    match node.kind() {
+        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Ranges_inner_block_ranges.visit_below(mut self_: Ranges_inner_block_ranges, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Ranges_inner_block_ranges.visit_block_node(mut self_: Ranges_inner_block_ranges, n: prism.BlockNode) {
+    self_.f0.push((n.opening_loc().start(), n.closing_loc().end()))
+    self_.visit_below(n.as_node())
+}
+
+pub fn Ranges_inner_block_ranges.visit_lambda_node(mut self_: Ranges_inner_block_ranges, n: prism.LambdaNode) {
+    self_.f0.push((n.opening_loc().start(), n.closing_loc().end()))
+    self_.visit_below(n.as_node())
+}
+
+/// What [Lvars_block_variables] reads but never changes.
+@derive(Copy)
+pub struct Lvars_block_variablesCx {
+    src: [u8]
+    name: [u8]
+}
+
+pub struct Lvars_block_variables {
+    /// A body that is itself an `lvar` is not its own descendant.
+    skip: Option<u64>
+    out: Vec<Var>
+}
+
+pub fn Lvars_block_variables.add(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, begin: u64, end: u64, pair_operator: Option<(u64, u64)>) {
+    if self_.skip == Option.Some(begin) || self__cx.src[begin..end] != self__cx.name { return }
+    self_.out.push(Var { begin, end, pair_operator })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Lvars_block_variables.visit(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Lvars_block_variables.visit_direct(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
+        .ItLocalVariableReadNode => self_.visit_it_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_it_local_variable_read_node()))
+        .AssocNode => self_.visit_assoc_node(self__cx, rs.opt.unwrap(node.as_assoc_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Lvars_block_variables.visit_below(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Lvars_block_variables.visit_local_variable_read_node(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, n: prism.LocalVariableReadNode) {
+    let loc = n.location()
+    self_.add(self__cx, loc.start(), loc.end(), Option<(u64, u64)>.None)
+}
+
+pub fn Lvars_block_variables.visit_it_local_variable_read_node(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, n: prism.ItLocalVariableReadNode) {
+    let loc = n.location()
+    self_.add(self__cx, loc.start(), loc.end(), Option<(u64, u64)>.None)
+}
+
+pub fn Lvars_block_variables.visit_assoc_node(mut self_: Lvars_block_variables, self__cx: Lvars_block_variablesCx, n: prism.AssocNode) {
+    let omitted = (match (match n.value().as_implicit_node() { .Some(i) => i.value().as_local_variable_read_node(), .None => Option<prism.LocalVariableReadNode>.None }) { .Some(_) => n.key().as_symbol_node(), .None => Option<prism.SymbolNode>.None })
+    if omitted is .Some(key) && key.closing_loc() is .Some(colon) {
+        let value = key.content_loc()
+        self_.add(self__cx, value.start(), value.end(), Option.Some((colon.start(), colon.end())))
+        return
+    }
+    self_.visit_below(self__cx, n.as_node())
+}

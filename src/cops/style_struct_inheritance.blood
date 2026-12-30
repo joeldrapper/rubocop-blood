@@ -1,0 +1,253 @@
+namespace rn.cops.style_struct_inheritance
+
+pub const COP_NAME: str = "Style/StructInheritance"
+
+pub const MSG: str = "Don't extend an instance initialized by `Struct.new`. Use a block to customize the struct."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleStructInheritance), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.3/3.4 (_1/it blocks), csend, ::Struct, Struct::new, brace/do/empty/one-line bodies, constant definitions (casgn, op-asgn, masgn, rescue/for targets, nested class/module), unparenthesized args (splat, kwargs, &blk, heredoc, xstr, dstr, %-literals), directives, CRLF, no final newline, ISO-8859-1 and Shift_JIS sources" }
+
+@derive(Copy)
+pub struct StructInheritance {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Parser emits `numblock` for `_1` blocks (target Ruby 2.7+).
+    numblock: bool
+    /// Parser emits `itblock` for `it` blocks (target Ruby 3.4+).
+    itblock: bool
+    /// `safe_autocorrect?`.
+    safe: bool
+}
+
+pub fn StructInheritance.name(self_: StructInheritance) -> str from {} { COP_NAME }
+
+pub fn StructInheritance.configure(self_: StructInheritance, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleStructInheritanceCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block(), safe: configure_truthy(cop_config, "Safe") && configure_truthy(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn StructInheritance.native_autocorrect(self_: StructInheritance) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = check(file.source, file.nodes(), self_)
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Cfg) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Visitor { offenses: [] }, VisitorCx { src: source.raw, source, cfg })
+    for (_, n) in nodes.of(prism.Kind.ClassNode) { v.on_class(v_cx, rs.opt.unwrap(n.as_class_node())) }
+    v.offenses
+}
+
+/// What [Visitor] reads but never changes.
+@derive(Copy)
+pub struct VisitorCx {
+    src: [u8]
+    source: view rn.source.SourceFile
+    cfg: view Cfg
+}
+
+pub struct Visitor {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Visitor.on_class(mut self_: Visitor, self__cx: VisitorCx, node: prism.ClassNode) {
+    let .Some(parent) = node.superclass() else { return }
+    let .Some(call) = parent.as_call_node() else { return }
+    if !self_.struct_constructor(self__cx, call) { return }
+    if node.body() is .Some(body) && defines_constants(body) { return }
+    let loc = parent.location()
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.Some([]))
+    if self_.correction(self__cx, node, call) is .Some(c) { o.corrector = Option.Some(move c) }
+    self_.offenses.push(move o)
+}
+
+/// `struct_constructor?`.
+pub fn Visitor.struct_constructor(self_: Visitor, self__cx: VisitorCx, call: prism.CallNode) -> bool {
+    if (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
+        let plain = match rn.cops.util.shapes.block_kind(b) {
+            rn.cops.util.shapes.BlockKind.Block => true
+            rn.cops.util.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
+            rn.cops.util.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
+        }
+        if !plain { return false }
+    }
+    !call.is_safe_navigation() && call.name().as_slice() == b"new" && (match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"Struct"]), .None => false })
+}
+
+pub fn Visitor.correction(self_: Visitor, self__cx: VisitorCx, node: prism.ClassNode, call: prism.CallNode) -> Option<rn.corrector.Corrector> {
+    let src = self__cx.src
+    let c = rn.corrector.Corrector.new(src.len())
+    let kw = node.class_keyword_loc()
+    let kw_end = skip_spaces_right(src, kw.end())
+    (match rs.res.ok(c.remove(kw.start(), kw_end)) { .Some(t0_) => t0_, .None => return .None })
+    let op = (match node.inheritance_operator_loc() { .Some(t1_) => t1_, .None => return .None })
+    (match rs.res.ok(c.replace(op.start(), op.end(), "=")) { .Some(t2_) => t2_, .None => return .None })
+    if (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+        let open = block.opening_loc()
+        let close = block.closing_loc()
+        let (ob, oe) = (open.start(), open.end())
+        if open.as_slice() == b"{" {
+            let range_end = skip_spaces_right(src, oe)
+            if block_content_follows(src, range_end, close.start()) {
+                (match rs.res.ok(c.replace(ob, range_end, "do ")) { .Some(t3_) => t3_, .None => return .None })
+            } else {
+                (match rs.res.ok(c.replace(ob, oe, "do")) { .Some(t4_) => t4_, .None => return .None })
+            }
+        }
+        let b = skip_spaces_left(src, close.start())
+        let e = skip_spaces_right(src, close.end())
+        (match rs.res.ok(c.remove(b, e)) { .Some(t5_) => t5_, .None => return .None })
+    } else if node.body().is_none() {
+        let (_, send_end) = rn.cops.util.shapes.send_range(call)
+        let class_loc = node.location()
+        let (cb, ce) = (class_loc.start(), class_loc.end())
+        if !rs.seq.contains(src[cb..ce], '\n') {
+            (match rs.res.ok(c.remove(send_end, ce)) { .Some(t6_) => t6_, .None => return .None })
+        } else {
+            let end_kw = node.end_keyword_loc()
+            let (b, e) = whole_lines(src, end_kw.start(), end_kw.end())
+            (match rs.res.ok(c.remove(b, e)) { .Some(t7_) => t7_, .None => return .None })
+        }
+    } else if unparenthesized_args(call) is .Some(args) {
+        // `source` of each argument: re-encoded to UTF-8, CRLF as LF.
+        let text = b"(".to_vec()
+        let i8_: u64 = 0
+        for x9_ in args {
+            let (i, a) = (i8_, x9_)
+            i8_ += 1
+            if i > 0 { rs.bytes.extend(mut text, b", ") }
+            let l = a.location()
+            self__cx.source.buffer_bytes(l.start(), l.end(), mut text)
+        }
+        rs.bytes.extend(mut text, b") do")
+        let selector_end = (match call.message_loc() { .Some(t10_) => t10_, .None => return .None }).end()
+        let (_, send_end) = rn.cops.util.shapes.send_range(call)
+        (match rs.res.ok(c.replace(selector_end, send_end, text)) { .Some(t11_) => t11_, .None => return .None })
+    } else {
+        let (b, e) = rn.cops.util.shapes.send_range(call)
+        (match rs.res.ok(c.insert_after(b, e, " do")) { .Some(t12_) => t12_, .None => return .None })
+    }
+    .Some(move c)
+}
+
+/// `unparenthesized_struct_new?`: the Parser arguments (a `&blk` included)
+/// of a send without parentheses, when it has any.
+pub fn unparenthesized_args(call: prism.CallNode) -> Option<Vec<prism.Node>> {
+    if call.opening_loc().is_some() { return .None }
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o14_: Vec<prism.Node> = []
+        for x13_ in a.arguments().iter() { o14_.push(x13_) }
+        o14_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
+    (if (!args.is_empty()) { Option.Some(args) } else { Option<Vec<prism.Node>>.None })
+}
+
+/// `range_with_surrounding_space(newlines: false)` to the right: past spaces
+/// and tabs.
+pub fn skip_spaces_right(src: [u8], pos: u64) -> u64 {
+    let pos = pos
+    while pos < src.len() && match (src[pos]) {
+        ' ' | '\t' => true
+        _ => false
+    } { pos += 1 }
+    pos
+}
+
+/// The same to the left.
+pub fn skip_spaces_left(src: [u8], pos: u64) -> u64 {
+    let pos = pos
+    while pos > 0 && match (src[pos - 1]) {
+        ' ' | '\t' => true
+        _ => false
+    } { pos -= 1 }
+    pos
+}
+
+/// `block_content_follows?`: the range `{` + spaces does not reach the
+/// closing brace and does not end its line (Parser's buffer has `\n` for
+/// `\r\n`).
+pub fn block_content_follows(src: [u8], range_end: u64, close_begin: u64) -> bool {
+    if range_end == close_begin { return false }
+    match rs.seq.get(src, range_end) {
+        .None | .Some('\n') => false
+        .Some('\r') => rs.seq.get(src, range_end + 1) != Option.Some('\n')
+        .Some(_) => true
+    }
+}
+
+/// `range_by_whole_lines(range, include_final_newline: true)`, clipped to
+/// the source.
+pub fn whole_lines(src: [u8], begin: u64, end: u64) -> (u64, u64) {
+    let start = (match rs.seq.rposition(src[..begin], { b => b == '\n' }) { .Some(i) => i + 1, .None => 0 })
+    let stop = match ({
+        let o18_: Option<u64> = .None
+        let i19_: u64 = 0
+        for x17_ in src[end..] {
+            let b = x17_
+            if (b == '\n') {
+                o18_ = .Some(i19_)
+                break
+            }
+            i19_ += 1
+        }
+        o18_
+    }) {
+        .Some(i) => end + i + 1
+        .None => src.len()
+    }
+    (start, stop)
+}
+
+/// `defines_constants?`: whether the body holds a Parser `casgn`, `class`
+/// or `module` node.
+pub fn defines_constants(body: prism.Node) -> bool {
+    let f = ConstantFinder { found: false }
+    f.visit(body)
+    f.found
+}
+
+@derive(Copy)
+pub struct ConstantFinder {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn ConstantFinder.visit(mut self_: ConstantFinder, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn ConstantFinder.visit_direct(mut self_: ConstantFinder, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn ConstantFinder.visit_below(mut self_: ConstantFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn ConstantFinder.visit_branch_node_enter(mut self_: ConstantFinder, node: prism.Node) { if is_definition(node) { self_.found = true } }
+
+pub fn ConstantFinder.visit_leaf_node_enter(mut self_: ConstantFinder, node: prism.Node) { if is_definition(node) { self_.found = true } }
+
+pub fn is_definition(node: prism.Node) -> bool {
+    match node {
+        k20_ if (k20_.kind() == prism.Kind.ConstantWriteNode || k20_.kind() == prism.Kind.ConstantOrWriteNode || k20_.kind() == prism.Kind.ConstantAndWriteNode || k20_.kind() == prism.Kind.ConstantOperatorWriteNode || k20_.kind() == prism.Kind.ConstantTargetNode || k20_.kind() == prism.Kind.ConstantPathWriteNode || k20_.kind() == prism.Kind.ConstantPathOrWriteNode || k20_.kind() == prism.Kind.ConstantPathAndWriteNode || k20_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k20_.kind() == prism.Kind.ConstantPathTargetNode || k20_.kind() == prism.Kind.ClassNode || k20_.kind() == prism.Kind.ModuleNode) => true
+        _ => false
+    }
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

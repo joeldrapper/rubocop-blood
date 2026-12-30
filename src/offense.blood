@@ -1,0 +1,278 @@
+/// Offenses as plain data.
+///
+/// Formatters (src/formatter/) turn them into upstream's output formats;
+/// `to_json` remains for the milestone 0 spike commands.
+namespace rn.offense
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Severity {
+    Info
+    Refactor
+    Convention
+    Warning
+    Error
+    Fatal
+}
+
+pub fn Severity.name(self_: Severity) -> str {
+    match self_ {
+        .Info => "info"
+        .Refactor => "refactor"
+        .Convention => "convention"
+        .Warning => "warning"
+        .Error => "error"
+        .Fatal => "fatal"
+    }
+}
+
+/// `Severity#code`: the upper-cased first letter of the name.
+pub fn Severity.code(self_: Severity) -> u32 {
+    match self_ {
+        .Info => 'I'
+        .Refactor => 'R'
+        .Convention => 'C'
+        .Warning => 'W'
+        .Error => 'E'
+        .Fatal => 'F'
+    }
+}
+
+pub fn Severity.parse(s: str) -> Option<Severity> {
+    match s {
+        "info" => .Some(Severity.Info)
+        "refactor" => .Some(Severity.Refactor)
+        "convention" => .Some(Severity.Convention)
+        "warning" => .Some(Severity.Warning)
+        "error" => .Some(Severity.Error)
+        "fatal" => .Some(Severity.Fatal)
+        _ => .None
+    }
+}
+
+/// One replacement of the byte range `begin..end` by `replacement`.
+@derive(Eq)
+pub struct Edit {
+    pub begin: u64
+    pub end: u64
+    /// Exact bytes, in the source's encoding (not always UTF-8).
+    pub replacement: Vec<u8>
+    /// How upstream's `--format json` prints the replacement when that is
+    /// not as plain text: see [`ReplacementJson`].
+    pub replacement_json: Option<ReplacementJson> = .None
+}
+
+/// [`Edit.replacement_json`].
+@derive(Eq)
+pub enum ReplacementJson {
+    /// A replacement that is not a string (a cop passed an array to
+    /// `corrector.replace`, an upstream bug): upstream prints the object as
+    /// JSON, kept here as that JSON text. Such an edit cannot be applied
+    /// (upstream raises when it tries); `replacement` is empty.
+    Object(str)
+    /// A string that is not plain UTF-8 text (from a `# encoding: binary`
+    /// source), with its Ruby state, which decides whether the generator
+    /// copies its bytes or raises (see `rn.rstring`). Without one, a
+    /// replacement counts as a binary string with its true coderange.
+    String(rn.rstring.State)
+}
+
+/// The replacement as text, for display.
+pub fn Edit.replacement_str(self_: Edit) -> str { std.text.from_utf8_lossy(self_.replacement) }
+
+/// An offense. Ranges are byte offsets into the file's source.
+///
+/// Upstream's `Offense#status` is spread over `correctable`, `corrected`,
+/// `corrected_with_todo` and `disabled`:
+///
+/// | upstream status        | fields set                                        |
+/// |------------------------|---------------------------------------------------|
+/// | `:unsupported`         | none                                              |
+/// | `:uncorrected`         | `correctable`                                     |
+/// | `:corrected`           | `correctable`, `corrected`                        |
+/// | `:corrected_with_todo` | `correctable`, `corrected`, `corrected_with_todo` |
+/// | `:disabled` / `:todo`  | `disabled`                                        |
+@derive(Eq)
+pub struct Offense {
+    pub cop_name: str
+    pub severity: Severity
+    /// The message as formatters print it: already annotated with the cop
+    /// name, details and style guide URL when those are on.
+    ///
+    /// Plain UTF-8 text unless `message_state` is set; then it is the Ruby
+    /// string's bytes, `rn.rstring.spell`ed (a cop that quotes a
+    /// `# encoding: binary` source builds it with
+    /// `rn.source.SourceFile.quote`).
+    pub message: str
+    /// The Ruby string `message` stands for, when it is not plain UTF-8
+    /// text: its encoding and cached coderange, which decide what upstream's
+    /// formatters print or raise (see `src/rstring.blood`).
+    pub message_state: Option<rn.rstring.State>
+    pub begin: u64
+    pub end: u64
+    /// The cop could correct it (status is not `:unsupported`).
+    pub correctable: bool
+    /// Edits autocorrect would make (`Offense#corrections`, the corrector's
+    /// flattened replacements). Empty when there is no correction.
+    pub edits: Vec<Edit>
+    /// The offense's correction as a corrector, for a native cop whose
+    /// correction is more than replacements (insertions combine with other
+    /// cops' insertions where replacements of an empty range clobber).
+    /// `None`: the correction is `edits`, each a `Corrector#replace`.
+    pub corrector: Option<rn.corrector.Corrector>
+    /// Autocorrect fixed it (`[Corrected]`).
+    pub corrected: bool
+    /// Fixed by disabling the cop in a TODO file (`--auto-gen-config`).
+    pub corrected_with_todo: bool
+    /// Suppressed by a directive; formatters only see these with
+    /// `--display-suppressed`.
+    pub disabled: bool
+    /// The directive's justification, for disabled offenses in JSON.
+    pub justification: Option<str>
+    /// `Offense#correction_safe` (JSON `correction.safe`).
+    pub correction_safe: bool
+    /// A global offense (`add_global_offense`), which has no source range:
+    /// reported at 1:1 with length 0 and no source line (upstream's
+    /// `NO_LOCATION`). `begin` and `end` are 0.
+    pub global: bool
+    /// The source the positions refer to when it is not the one the runner
+    /// passes to `Formatter.file_finished`. With autocorrect, upstream
+    /// reports the offenses of every iteration, each located in the source
+    /// that iteration inspected, and formatters show lines of that source.
+    pub source: Option<rn.source.SourceFile>
+    /// Where the node the cop was visiting when it added this offense
+    /// starts, when that is not `begin` (upstream reports a cop error, such
+    /// as a `ClobberingError` from the offense's correction, at the visited
+    /// node: `ErrorWithAnalyzedFileLocation`).
+    pub visited_at: Option<u64>
+    /// What correcting this offense does besides editing the source, as a
+    /// corrector block with a side effect does upstream. The runner performs
+    /// it when the cop corrects and the offense is not disabled by a
+    /// directive; the offense's status is unchanged by it.
+    pub effect: Option<Effect>
+}
+
+/// A side effect of an offense's correction.
+@derive(Copy, Eq)
+pub enum Effect {
+    /// `FileUtils.chmod('+x', file)` (`Lint/ScriptPermission`): the file's
+    /// mode gains 0o111, following symlinks, ignoring the umask.
+    ChmodPlusX
+}
+
+pub fn Offense.default() -> Offense {
+    Offense {
+        cop_name: "",
+        severity: Severity.Convention,
+        message: "",
+        message_state: .None,
+        begin: 0,
+        end: 0,
+        correctable: false,
+        edits: [],
+        corrector: .None,
+        corrected: false,
+        corrected_with_todo: false,
+        disabled: false,
+        justification: .None,
+        correction_safe: true,
+        global: false,
+        source: .None,
+        visited_at: .None,
+        effect: .None,
+    }
+}
+
+/// The message's bytes, as upstream writes them.
+pub fn Offense.message_bytes(self_: Offense) -> Vec<u8> {
+    if self_.message_state.is_some() { return rn.rstring.unspell(self_.message) }
+    let out: Vec<u8> = Vec.with_capacity(self_.message.len())
+    out.push_str(self_.message)
+    out
+}
+
+/// The message as the Ruby string upstream's formatters get.
+pub fn Offense.message_rstr(self_: Offense) -> rn.rstring.RStr {
+    if self_.message_state is .Some(state) {
+        let bytes = self_.message_bytes()
+        rn.rstring.RStr.new(bytes, state)
+    } else {
+        rn.rstring.RStr.utf8(self_.message)
+    }
+}
+
+/// The offense with `message_state` set: a cop's message that quotes binary
+/// source (`rn.source.Quote`).
+pub fn Offense.with_message_state(move self_: Offense, state: Option<rn.rstring.State>) -> Offense {
+    self_.message_state = state
+    self_
+}
+
+/// Sets the message from a Ruby string: plain text when it is plain, else
+/// spelled with its state.
+pub fn Offense.set_message_rstr(mut self_: Offense, move m: rn.rstring.RStr) {
+    if m.is_plain() {
+        self_.message = std.text.from_utf8_lossy(m.bytes)
+        self_.message_state = .None
+    } else {
+        self_.message = rn.rstring.spell(m.bytes)
+        self_.message_state = .Some(m.state())
+    }
+}
+
+/// The message after a `Marshal` round trip (upstream's parallel run sends
+/// offenses from its worker processes): the same bytes and encoding, the
+/// cached coderange gone.
+pub fn Offense.forget_message_coderange(mut self_: Offense) {
+    if self_.message_state.is_some() {
+        let m = self_.message_rstr()
+        m.cached = .None
+        self_.set_message_rstr(move m)
+    }
+}
+
+/// `Offense#correctable?`.
+pub fn Offense.is_correctable(self_: Offense) -> bool { self_.correctable && !self_.disabled }
+
+/// `Offense#corrected?`.
+pub fn Offense.is_corrected(self_: Offense) -> bool { self_.corrected || self_.corrected_with_todo }
+
+/// The offense in the shape of RuboCop's `--format json` offense hash (minus
+/// `correction`), for the spike commands. The formatters write JSON
+/// themselves (src/formatter/json.blood). Keys are in sorted order.
+pub fn Offense.to_json(self_: Offense, idx: rn.source.LineIndex) -> std.json.Value {
+    let (start_line, start_col) = idx.line_col(self_.begin)
+    let (last_line, last_col) = idx.line_col(self_.end)
+    let location = std.json.object()
+    location.push("column", std.json.Value.from_u64(start_col + 1))
+    location.push("last_column", std.json.Value.from_u64(if last_col == 0 { 1 } else { last_col }))
+    location.push("last_line", std.json.Value.from_u64(last_line))
+    location.push("length", std.json.Value.from_u64(idx.char_len(self_.begin, self_.end)))
+    location.push("line", std.json.Value.from_u64(start_line))
+    location.push("start_column", std.json.Value.from_u64(start_col + 1))
+    location.push("start_line", std.json.Value.from_u64(start_line))
+    let out = std.json.object()
+    out.push("cop_name", std.json.Value.Str(self_.cop_name.clone()))
+    out.push("correctable", std.json.Value.Bool(self_.correctable))
+    out.push("corrected", std.json.Value.Bool(false))
+    out.push("location", std.json.ObjectBuilder.finish(move location))
+    out.push("message", std.json.Value.Str(self_.message.clone()))
+    out.push("severity", std.json.Value.Str(self_.severity.name()))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn offense_order(a: Offense, b: Offense) -> Ordering {
+    if a.begin != b.begin { return if a.begin < b.begin { .Less } else { .Greater } }
+    let names = std.bytes.cmp(a.cop_name, b.cop_name)
+    if names != Ordering.Equal { return names }
+    if a.message_state.is_none() && b.message_state.is_none() {
+        return std.bytes.cmp(a.message, b.message)
+    }
+    let x = a.message_bytes()
+    let y = b.message_bytes()
+    std.bytes.cmp(x, y)
+}
+
+/// Sorts offenses the way RuboCop does: by line, then column, then cop name.
+pub fn sort(mut offenses: [Offense]) {
+    offenses.sort_by { a, b => offense_order(a, b) }
+}

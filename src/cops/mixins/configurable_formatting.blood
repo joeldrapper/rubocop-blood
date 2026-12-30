@@ -1,0 +1,116 @@
+/// Upstream's `ConfigurableFormatting` mixin
+/// (`lib/rubocop/cop/mixin/configurable_formatting.rb`), shared by the
+/// `ConfigurableNumbering` and `ConfigurableNaming` cops, plus the part of
+/// `ConfigurableEnforcedStyle` they need (`style`).
+///
+/// `check_name` is `valid_name?(node, name) ? correct_style_detected :
+/// add_offense(...)`; the style detection only feeds `--auto-gen-config`.
+/// `valid_name?` is `name.match?(FORMATS.fetch(style)) ||
+/// class_emitter_method?(node, name)`; the format half lives with each
+/// mixin (`configurable_numbering.rs`), the class emitter half here.
+namespace rn.cops.mixins.configurable_formatting
+
+fn name_of(v: rn.config.value.Value) -> Option<str> {
+    match v {
+        .Str(s) | .Sym(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// `ConfigurableEnforcedStyle#style`: `EnforcedStyle`, which must be one of
+/// `SupportedStyles` (upstream raises otherwise). `Err` for anything
+/// upstream would not accept, so the cop falls back to the bridge.
+pub fn enforced_style(cop_config: rn.config.config.CopConfig) -> Result<str, str> {
+    let found: Option<str> = match cop_config.get("EnforcedStyle") {
+        .Some(v) => name_of(v)
+        .None => .None
+    }
+    let .Some(style) = found else { return .Err("EnforcedStyle is not a string") }
+    let invalid = "SupportedStyles is not an array of strings"
+    let .Some(value) = cop_config.get("SupportedStyles") else { return .Err(move invalid) }
+    let .Array(a) = value else { return .Err(move invalid) }
+    let supported = false
+    for v in a {
+        let .Some(name) = name_of(v) else { return .Err(move invalid) }
+        if name == style { supported = true }
+    }
+    if !supported { return .Err("Unknown style ${style} selected!") }
+    .Ok(move style)
+}
+
+/// The Parser parent of a node, as `class_emitter_method?` sees it.
+enum ParserParent {
+    /// The node is the root.
+    Nil
+    /// A `defs`: the enclosing singleton method, at this ancestor index.
+    Defs(u64)
+    /// A `begin`/`kwbegin` holding the node among its statements: the
+    /// ancestor index of the statements.
+    Begin(u64)
+    /// Any other node.
+    Other
+}
+
+/// The Parser parent of `ancestors[i]` (`ancestors` runs from the root,
+/// every Prism branch node down to the node itself).
+///
+/// A Prism `StatementsNode` of two or more statements is a `begin` (or the
+/// `kwbegin` itself) in Parser. A single statement has no `begin`: its
+/// parent is the statements' owner, which is the root for the program and
+/// a `defs` for the body of a singleton method (unless a `rescue`/`ensure`
+/// sits in between, Prism's `BeginNode`).
+fn parser_parent(ancestors: [prism.Node], i: u64) -> ParserParent {
+    if i == 0 { return .Nil }
+    let .Some(stmts) = ancestors[i - 1].as_statements_node() else { return .Other }
+    if stmts.body().len() > 1 { return .Begin(i - 1) }
+    if i < 2 { return .Other }
+    let owner = ancestors[i - 2]
+    if owner.as_program_node().is_some() { return .Nil }
+    if owner.as_def_node() is .Some(def) && def.receiver().is_some() {
+        if def.body() is .Some(b) {
+            let at = stmts.as_node().location()
+            if b.as_statements_node().is_some() && b.location().start() == at.start() && b.location().end() == at.end() {
+                return .Defs(i - 2)
+            }
+        }
+    }
+    .Other
+}
+
+/// `class_emitter_method?(node, name)` for the singleton method definition
+/// at the end of `ancestors` (only a `defs` can be one):
+///
+/// ```ruby
+/// return false unless node.parent && node.defs_type?
+/// node = node.parent while node.parent.defs_type?
+/// node.parent.each_child_node(:class).any? { |c| c.loc.name.is?(name.to_s) }
+/// ```
+///
+/// `Err(())` when upstream raises `NoMethodError` (undefined method
+/// `defs_type?' for nil): a `defs` that is the only statement of a `defs`
+/// that is the only statement of the file. The parent's `class` children
+/// are only looked for in a `begin`, the one parent where a class and a
+/// singleton method sit side by side in real code.
+pub fn class_emitter_method(ancestors: [prism.Node], name: [u8]) -> Result<bool, ()> {
+    if ancestors.len() == 0 { return .Ok(false) }
+    let last = ancestors.len() - 1
+    let .Some(def) = ancestors[last].as_def_node() else { return .Ok(false) }
+    if def.receiver().is_none() { return .Ok(false) }
+    let parent = parser_parent(ancestors, last)
+    if parent is .Nil { return .Ok(false) }
+    while parent is .Defs(j) {
+        parent = parser_parent(ancestors, j)
+        if parent is .Nil { return .Err(()) }
+    }
+    if parent is .Begin(at) {
+        if ancestors[at].as_statements_node() is .Some(stmts) {
+            let body = stmts.body()
+            for i in 0..body.len() {
+                if body.at(i).as_class_node() is .Some(c) {
+                    if c.constant_path().location().as_slice() == name { return .Ok(true) }
+                }
+            }
+        }
+    }
+    .Ok(false)
+}

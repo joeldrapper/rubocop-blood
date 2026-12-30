@@ -1,0 +1,400 @@
+namespace rn.cops.lint_duplicate_set_element
+
+pub const COP_NAME: str = "Lint/DuplicateSetElement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateSetElement), notes: "0 diffs (native-confirmed, no options): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; difftest -a and -A on rails/mastodon/discourse and the rubocop spec suite, plus a plain spec-suite difftest; edge files (op-assign, csend, blocks and `&blk`, numerics and `- 1`, heredocs, `it`/`_1`, non-ASCII constants and their assignment scopes (under parser_whitequark the runner bridges such files since #407; the cop's own handling is unit-tested against upstream's offsets), CRLF, BOM, ISO-8859-1) at TargetRubyVersion 2.6, 2.7 and 3.4, parser_prism at 3.3 and 3.4 and parser_whitequark at 3.4, offenses and -a/-A output; elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported" }
+
+@derive(Copy)
+pub struct DuplicateSetElement {
+
+}
+
+pub fn DuplicateSetElement.name(self_: DuplicateSetElement) -> str from {} { COP_NAME }
+
+pub fn DuplicateSetElement.configure(self_: DuplicateSetElement, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintDuplicateSetElementCfg(Box.new(Cfg {})))
+}
+
+pub fn DuplicateSetElement.native_autocorrect(self_: DuplicateSetElement) -> bool { true }
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let it_lvar = file.config.it_block()
+    let numparam_lvar = file.config.target_ruby_version() >= 2.7
+    let enc = file.source.encoding()
+    let w: Walker = Walker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, stale_heredoc_hash: whitequark, legacy_static_regexp: false, it_blocks: it_lvar, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, it_lvar, numparam_lvar, whitequark, collecting: whitequark, stack: [0], next_scope: 1, scope_info: [(Option<u64>.None, true)], decls: [], reported: Set.new(), offenses: [] }
+    let nodes = file.nodes()
+    // The static-environment scopes only matter under parser_whitequark
+    // when a non-ASCII-initial constant is assigned (`declare`): without
+    // one `declared` is always false, and the walk is just the
+    // callbacks in order.
+    if whitequark && ({
+        let o1_ = false
+        for x0_ in nodes.ids_of_any([prism.Kind.ConstantWriteNode, prism.Kind.ConstantOrWriteNode, prism.Kind.ConstantAndWriteNode, prism.Kind.ConstantOperatorWriteNode, prism.Kind.ConstantTargetNode]) {
+            let id = x0_
+            if (non_ascii(constant_name(nodes.node(id)))) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    }) {
+        w.visit(file.parse.node())
+        w.collecting = false
+        w.stack = [0]
+        w.next_scope = 1
+        w.visit(file.parse.node())
+        return w.offenses
+    }
+    w.collecting = false
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(n) { w.on_call(n) } else if node.as_index_operator_write_node() is .Some(n) {
+            w.on_index_write(n.receiver(), n.is_safe_navigation(), n.arguments(), (match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        } else if node.as_index_or_write_node() is .Some(n) {
+            w.on_index_write(n.receiver(), n.is_safe_navigation(), n.arguments(), (match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        } else if node.as_index_and_write_node() is .Some(n) {
+            w.on_index_write(n.receiver(), n.is_safe_navigation(), n.arguments(), (match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        } else if node.as_call_operator_write_node() is .Some(n) { w.on_call_write(n.receiver(), n.read_name().as_slice()) } else if node.as_call_or_write_node() is .Some(n) { w.on_call_write(n.receiver(), n.read_name().as_slice()) } else if node.as_call_and_write_node() is .Some(n) { w.on_call_write(n.receiver(), n.read_name().as_slice()) }
+    }
+    w.offenses
+}
+
+pub struct Walker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    /// Target Ruby >= 3.4 under parser_prism: `it` is `(lvar :it)`; before
+    /// 3.4, or under parser_whitequark (which parses 3.4 as 3.3), it is
+    /// `(send nil :it)` (`Config.it_block`, as `ParserEq.it_blocks`,
+    /// which only shapes equality; this decides `variable?`).
+    it_lvar: bool
+    /// Target Ruby >= 2.7: a numbered parameter (`_1`, Prism's
+    /// `LocalVariableReadNode`) is `(lvar :_1)`; Parser before 2.7 has none,
+    /// so it is `(send nil :_1)`. (Prism reads `_1` only as a numbered
+    /// parameter: a local of that name is a syntax error at its version.)
+    numparam_lvar: bool
+    /// parser_whitequark: a constant name starting with a non-ASCII
+    /// character is an identifier, so a `send`, or an `lvar` once assigned.
+    whitequark: bool
+    /// The first pass (whitequark only): collect `decls`, check nothing.
+    collecting: bool
+    /// Parser's static environment for those names. Scopes are numbered in
+    /// visit order (the same in both passes); `stack` holds the open ones.
+    stack: Vec<u64>
+    next_scope: u64
+    /// Per scope: its parent and whether it is hard (`def`, `class`,
+    /// `module`, `class <<`) or a block's.
+    scope_info: Vec<(Option<u64>, bool)>
+    /// Non-ASCII-initial constant assignments: scope, name, name offset.
+    decls: Vec<(u64, Vec<u8>, u64)>
+    reported: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `Set`/`SortedSet` as `(const {nil? cbase} _)`: its name.
+pub fn set_const(recv: Option<prism.Node>) -> Option<[u8]> {
+    let recv = (match recv { .Some(t2_) => t2_, .None => return .None })
+    let name = if recv.as_constant_read_node() is .Some(c) { c.name().as_slice() } else {
+        let p = (match recv.as_constant_path_node() { .Some(t3_) => t3_, .None => return .None })
+        if p.parent().is_some() { return .None }
+        (match p.name() { .Some(t4_) => t4_, .None => return .None }).as_slice()
+    }
+    (if match name {
+        k5_ if (k5_ == b"Set" || k5_ == b"SortedSet") => true
+        _ => false
+    } { Option.Some(name) } else { Option<[u8]>.None })
+}
+
+/// The elements of `(call (array $...) :to_set)`, given the receiver and
+/// the Parser arguments.
+pub fn to_set_elements(recv: Option<prism.Node>, args: [prism.Node]) -> Option<Vec<prism.Node>> {
+    let arr = (match (match recv { .Some(t7_) => t7_, .None => return .None }).as_array_node() { .Some(t6_) => t6_, .None => return .None })
+    (if args.is_empty() { Option.Some(({
+        let o9_: Vec<prism.Node> = []
+        for x8_ in arr.elements().iter() { o9_.push(x8_) }
+        o9_
+    })) } else { Option<Vec<prism.Node>>.None })
+}
+
+pub fn args_of(args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> { rn.cops.util.parser_eq.parser_args(args, block) }
+
+pub fn Walker.on_call(mut self_: Walker, call: prism.CallNode) needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    let recv = call.receiver()
+    let args = args_of(call.arguments(), call.block())
+    match name {
+        k10_ if (k10_ == b"[]" || k10_ == b"new") && !call.is_safe_navigation() => {
+            let .Some(class) = set_const(recv) else { return }
+            if name == b"[]" { self_.check(class, args) } else if args[..].len() == 1 && args[..][0].as_array_node() is .Some(arr) {
+                let a = args[..][0]
+                let elems: Vec<prism.Node> = ({
+                    let o13_: Vec<prism.Node> = []
+                    for x12_ in arr.elements().iter() { o13_.push(x12_) }
+                    o13_
+                })
+                self_.check(class, elems)
+            }
+        }
+        k14_ if k14_ == b"to_set" => {
+            if to_set_elements(recv, args) is .Some(elems) { self_.check(b"Set", elems) }
+        }
+        _ => {}
+    }
+}
+
+pub fn Walker.on_index_write(mut self_: Walker, recv: Option<prism.Node>, safe_nav: bool, args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) needs { std.sys.Env } {
+    if safe_nav { return }
+    if set_const(recv) is .Some(class) { self_.check(class, args_of(args, block)) }
+}
+
+pub fn Walker.on_call_write(mut self_: Walker, recv: Option<prism.Node>, read_name: [u8]) needs { std.sys.Env } {
+    if read_name != b"to_set" { return }
+    if to_set_elements(recv, []) is .Some(elems) { self_.check(b"Set", elems) }
+}
+
+pub fn Walker.check(mut self_: Walker, class: [u8], elems: [prism.Node]) needs { std.sys.Env } {
+    if self_.collecting { return }
+    let seen: Set<Vec<u8>> = Set.new()
+    let i15_: u64 = 0
+    for x16_ in elems {
+        let (i, e) = (i15_, x16_)
+        i15_ += 1
+        if !(self_.literal(e) || self_.is_const(e) || self_.is_variable(e)) { continue }
+        if seen.insert(self_.eq.sexp(e)) { continue }
+        // `index - 1` is never negative here: the first element is
+        // always new.
+        let prev = elems[i - 1]
+        let l = e.location()
+        let (begin, end) = (l.start(), l.end())
+        if !self_.reported.insert((begin, end)) { continue }
+        let edit = rn.offense.Edit { begin: prev.location().end(), end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Remove the duplicate element in ${std.text.from_utf8_lossy(class)}.", begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+    }
+}
+
+/// rubocop-ast's `literal?` (shallow) on the Parser node for `node`.
+pub fn Walker.literal(self_: Walker, node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(c) {
+        return self_.eq.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(c).is_some()
+    }
+    node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() || node.as_x_string_node().is_some() || node.as_interpolated_x_string_node().is_some() || node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() || node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_array_node().is_some() || node.as_hash_node().is_some() || node.as_keyword_hash_node().is_some() || node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() || node.as_range_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some()
+}
+
+/// The name of a constant assignment `declare` records.
+pub fn constant_name(node: prism.Node) -> Vec<u8> {
+    if node.as_constant_write_node() is .Some(n) { n.name().as_slice().to_vec() } else if node.as_constant_or_write_node() is .Some(n) { n.name().as_slice().to_vec() } else if node.as_constant_and_write_node() is .Some(n) { n.name().as_slice().to_vec() } else if node.as_constant_operator_write_node() is .Some(n) { n.name().as_slice().to_vec() } else if node.as_constant_target_node() is .Some(n) { n.name().as_slice().to_vec() } else { [] }
+}
+
+/// A name Parser lexes as an identifier rather than a constant: its first
+/// character is not ASCII.
+pub fn non_ascii(name: [u8]) -> bool {
+    (match rs.seq.first(name) { .Some(b) => !rs.byte.is_ascii(b), .None => false })
+}
+
+/// `const_type?` (`__ENCODING__` is `Encoding.UTF_8`; under
+/// parser_whitequark `A.É` is a `send`, `É` a `send` or `lvar`).
+pub fn Walker.is_const(self_: Walker, node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) {
+        return !(self_.whitequark && non_ascii(c.name().as_slice()))
+    }
+    if node.as_constant_path_node() is .Some(p) {
+        return !(self_.whitequark && (match p.name() { .Some(n) => non_ascii(n.as_slice()), .None => false }))
+    }
+    node.as_source_encoding_node().is_some()
+}
+
+/// Under parser_whitequark, `É` is an `lvar` when an assignment to it
+/// precedes it in its scope or an enclosing block's (Parser's static
+/// environment).
+pub fn Walker.declared(self_: Walker, c: prism.ConstantReadNode) -> bool {
+    let name = c.name()
+    let name = name.as_slice()
+    if !(self_.whitequark && non_ascii(name)) { return false }
+    let pos = c.location().start()
+    let scope_ = rs.seq.last(self_.stack)
+    while scope_ is .Some(id) {
+        if self_.decls.any({ p19_ =>
+            let (s, n, at) = p19_
+            s == id && n == name && at < pos
+        }) { return true }
+        let (parent, hard) = self_.scope_info[id]
+        if hard { break }
+        scope_ = parent
+    }
+    false
+}
+
+pub fn Walker.declare(mut self_: Walker, name: [u8], at: u64) {
+    if self_.collecting && non_ascii(name) {
+        let scope_ = rs.opt.unwrap(rs.seq.last(self_.stack))
+        self_.decls.push((scope_, name.to_vec(), at))
+    }
+}
+
+pub fn Walker.push_scope(mut self_: Walker, hard: bool) {
+    let id = self_.next_scope
+    self_.next_scope += 1
+    if self_.collecting { self_.scope_info.push((rs.seq.last(self_.stack), hard)) }
+    self_.stack.push(id)
+}
+
+pub fn Walker.pop_scope(mut self_: Walker) { let _ = self_.stack.try_pop() }
+
+/// `variable?`: `lvar`, `ivar`, `cvar`, `gvar`.
+pub fn Walker.is_variable(self_: Walker, node: prism.Node) -> bool {
+    (match node.as_local_variable_read_node() { .Some(n) => ({
+        let name = n.name()
+        let name = name.as_slice()
+        self_.numparam_lvar || !(name.len() == 2 && name[0] == '_' && match (name[1]) {
+            k20_ if (k20_ >= '1' && k20_ <= '9') => true
+            _ => false
+        })
+    }), .None => false }) || (self_.it_lvar && node.as_it_local_variable_read_node().is_some()) || node.as_instance_variable_read_node().is_some() || node.as_class_variable_read_node().is_some() || node.as_global_variable_read_node().is_some() || (match node.as_constant_read_node() { .Some(c) => self_.declared(c), .None => false })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, node: prism.Node) needs { std.sys.Env } {
+    self_.visit_direct(node)
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, node: prism.Node) needs { std.sys.Env } {
+    match node.kind() {
+        .DefNode => self_.visit_def_node(rs.opt.unwrap(node.as_def_node()))
+        .ClassNode => self_.visit_class_node(rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(rs.opt.unwrap(node.as_singleton_class_node()))
+        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .ConstantWriteNode => self_.visit_constant_write_node(rs.opt.unwrap(node.as_constant_write_node()))
+        .ConstantOrWriteNode => self_.visit_constant_or_write_node(rs.opt.unwrap(node.as_constant_or_write_node()))
+        .ConstantAndWriteNode => self_.visit_constant_and_write_node(rs.opt.unwrap(node.as_constant_and_write_node()))
+        .ConstantOperatorWriteNode => self_.visit_constant_operator_write_node(rs.opt.unwrap(node.as_constant_operator_write_node()))
+        .ConstantTargetNode => self_.visit_constant_target_node(rs.opt.unwrap(node.as_constant_target_node()))
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(rs.opt.unwrap(node.as_index_operator_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(rs.opt.unwrap(node.as_index_or_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(rs.opt.unwrap(node.as_index_and_write_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(rs.opt.unwrap(node.as_call_operator_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(rs.opt.unwrap(node.as_call_or_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(rs.opt.unwrap(node.as_call_and_write_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, node: prism.Node) needs { std.sys.Env } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+// Parser extends its static environment after a `def`'s name (so after
+// a receiver), after a superclass and after a `class <<` expression.
+pub fn Walker.visit_def_node(mut self_: Walker, node: prism.DefNode) needs { std.sys.Env } {
+    if node.receiver() is .Some(r) { self_.visit(r) }
+    self_.push_scope(true)
+    if node.parameters() is .Some(p) { self_.visit_direct(p.as_node()) }
+    if node.body() is .Some(b) { self_.visit(b) }
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_class_node(mut self_: Walker, node: prism.ClassNode) needs { std.sys.Env } {
+    self_.visit(node.constant_path())
+    if node.superclass() is .Some(s) { self_.visit(s) }
+    self_.push_scope(true)
+    if node.body() is .Some(b) { self_.visit(b) }
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_module_node(mut self_: Walker, node: prism.ModuleNode) needs { std.sys.Env } {
+    self_.visit(node.constant_path())
+    self_.push_scope(true)
+    if node.body() is .Some(b) { self_.visit(b) }
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_singleton_class_node(mut self_: Walker, node: prism.SingletonClassNode) needs { std.sys.Env } {
+    self_.visit(node.expression())
+    self_.push_scope(true)
+    if node.body() is .Some(b) { self_.visit(b) }
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_block_node(mut self_: Walker, node: prism.BlockNode) needs { std.sys.Env } {
+    self_.push_scope(false)
+    self_.visit_below(node.as_node())
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_lambda_node(mut self_: Walker, node: prism.LambdaNode) needs { std.sys.Env } {
+    self_.push_scope(false)
+    self_.visit_below(node.as_node())
+    self_.pop_scope()
+}
+
+pub fn Walker.visit_constant_write_node(mut self_: Walker, node: prism.ConstantWriteNode) needs { std.sys.Env } {
+    self_.declare(node.name().as_slice(), node.name_loc().start())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_constant_or_write_node(mut self_: Walker, node: prism.ConstantOrWriteNode) needs { std.sys.Env } {
+    self_.declare(node.name().as_slice(), node.name_loc().start())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_constant_and_write_node(mut self_: Walker, node: prism.ConstantAndWriteNode) needs { std.sys.Env } {
+    self_.declare(node.name().as_slice(), node.name_loc().start())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_constant_operator_write_node(mut self_: Walker, node: prism.ConstantOperatorWriteNode) needs { std.sys.Env } {
+    self_.declare(node.name().as_slice(), node.name_loc().start())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_constant_target_node(mut self_: Walker, node: prism.ConstantTargetNode) needs { std.sys.Env } {
+    self_.declare(node.name().as_slice(), node.location().start())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, node: prism.CallNode) needs { std.sys.Env } {
+    self_.on_call(node)
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_index_operator_write_node(mut self_: Walker, node: prism.IndexOperatorWriteNode) needs { std.sys.Env } {
+    self_.on_index_write(node.receiver(), node.is_safe_navigation(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_index_or_write_node(mut self_: Walker, node: prism.IndexOrWriteNode) needs { std.sys.Env } {
+    self_.on_index_write(node.receiver(), node.is_safe_navigation(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_index_and_write_node(mut self_: Walker, node: prism.IndexAndWriteNode) needs { std.sys.Env } {
+    self_.on_index_write(node.receiver(), node.is_safe_navigation(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_call_operator_write_node(mut self_: Walker, node: prism.CallOperatorWriteNode) needs { std.sys.Env } {
+    self_.on_call_write(node.receiver(), node.read_name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_call_or_write_node(mut self_: Walker, node: prism.CallOrWriteNode) needs { std.sys.Env } {
+    self_.on_call_write(node.receiver(), node.read_name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Walker.visit_call_and_write_node(mut self_: Walker, node: prism.CallAndWriteNode) needs { std.sys.Env } {
+    self_.on_call_write(node.receiver(), node.read_name().as_slice())
+    self_.visit_below(node.as_node())
+}

@@ -1,0 +1,651 @@
+/// `Layout::EmptyLinesAroundBody` (rubocop 1.92.3,
+/// `lib/rubocop/cop/mixin/empty_lines_around_body.rb`), shared by the
+/// `Layout/EmptyLinesAround{Block,Class,Module,Method,Begin}Body` cops and
+/// `Layout/EmptyLinesAroundExceptionHandlingKeywords`.
+///
+/// # API
+///
+/// - [`Style`]: the mixin's `style` values, read with [`Style::from_config`]
+///   (`ConfigurableEnforcedStyle#style`) or fixed by the cop (upstream's
+///   `def style; :no_empty_lines; end` overrides).
+/// - [`Body`], built with [`Body::from_prism`]: Parser's body node (`nil`, a
+///   statement, a `begin`, a `rescue`/`ensure`) as the mixin reads it: its
+///   first and last line, and for the `empty_lines_special` and
+///   `empty_lines_except_namespace` styles its children.
+/// - [`Target`]: the node being checked (`node.single_line?`,
+///   `node.source_range.first_line`/`last_line`).
+/// - [`Checker`]: one per file and cop; holds the cop's offenses and
+///   `current_offense_locations`. Its methods carry upstream's names:
+///   [`Checker::check`] (`check(node, body, adjusted_first_line:)`),
+///   [`Checker::check_line`] (for cops with their own messages, such as
+///   `EmptyLinesAroundExceptionHandlingKeywords`), [`Checker::message`] and
+///   [`Checker::add_offense`] (for offenses of the cop's own, such as
+///   `EmptyLinesAroundMethodBody`'s endless-method one).
+///
+/// Lines are 1-based where upstream's are (`node.first_line`), and 0-based
+/// indices into `processed_source.lines` where upstream indexes it
+/// (`check_line`'s `line`). Emptiness is `String#empty?` on
+/// `Buffer#source_lines` (`SourceFile::line_bytes`): a whitespace-only line
+/// is not empty, a CRLF (or `\r\r\n`) line is.
+///
+/// # Quirks kept
+///
+/// - `check_line` reports `source_range(buffer, line + offset, 0)`, one
+///   character at the start of a line. Under `no_empty_lines` that is the
+///   empty line's line break (both bytes of a CRLF); the correction removes
+///   it. Under `empty_lines` it is the first character of the line that
+///   needs a blank line above it, and the correction replaces the line break
+///   before it with `"\n\n"`.
+/// - The offset is 2 only when the message includes `"end."`, which is how
+///   upstream tells an `end` check from a `beginning` one.
+/// - `empty_lines` skips a line whose first token is `.` or `&.`
+///   (`leading_dot_line?`), so it reads tokens only under that style.
+/// - `MSG_DEFERRED` has no final period.
+namespace rn.cops.mixins.empty_lines_around_body
+
+/// `MSG_EXTRA`, formatted by [`Checker.message`].
+pub const MSG_EXTRA: str = "Extra empty line detected at %<kind>s body %<location>s."
+/// `MSG_MISSING`, formatted by [`Checker.message`].
+pub const MSG_MISSING: str = "Empty line missing at %<kind>s body %<location>s."
+
+/// `EnforcedStyle` values the mixin understands.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    NoEmptyLines
+    EmptyLines
+    EmptyLinesExceptNamespace
+    EmptyLinesSpecial
+    BeginningOnly
+    EndingOnly
+}
+
+pub fn Style.parse(name: str) -> Option<Style> {
+    match name {
+        "no_empty_lines" => .Some(.NoEmptyLines)
+        "empty_lines" => .Some(.EmptyLines)
+        "empty_lines_except_namespace" => .Some(.EmptyLinesExceptNamespace)
+        "empty_lines_special" => .Some(.EmptyLinesSpecial)
+        "beginning_only" => .Some(.BeginningOnly)
+        "ending_only" => .Some(.EndingOnly)
+        _ => .None
+    }
+}
+
+/// `ConfigurableEnforcedStyle#style`: `EnforcedStyle`, which must be in
+/// `SupportedStyles` (upstream raises otherwise) and in `native` (the
+/// styles the calling cop handles natively). `Err` sends the cop to the
+/// bridge, which reproduces upstream's behaviour.
+pub fn Style.from_config(cop_config: rn.config.config.CopConfig, native: [Style]) -> Result<Style, str> {
+    let .Some(name) = cop_config.str("EnforcedStyle") else { return .Err("EnforcedStyle is not a string") }
+    let found: Option<Style> = .None
+    if Style.parse(name.to_owned()) is .Some(style) {
+        for s in native {
+            if s == style { found = .Some(style) }
+        }
+    }
+    let .Some(style) = found else { return .Err("unsupported EnforcedStyle ${name}") }
+    for s in cop_config.strings("SupportedStyles") {
+        if s == name { return .Ok(style) }
+    }
+    .Err("EnforcedStyle ${name} not in SupportedStyles")
+}
+
+/// The node whose body is checked, as `check` reads it.
+@derive(Copy, Eq, Show)
+pub struct Target {
+    /// `node.source_range.first_line`.
+    pub first_line: u64
+    /// `node.source_range.last_line`.
+    pub last_line: u64
+    /// `node.single_line?`. A Parser block's is `loc.begin.same_line?(loc.end)`,
+    /// any other node's is `first_line == last_line`.
+    pub single_line: bool
+}
+
+/// Parser's (non-`nil`) body node as the mixin reads it.
+pub struct Body {
+    /// `body.first_line`.
+    pub first_line: u64
+    /// `body.last_line`.
+    pub last_line: u64
+    shape: Shape
+}
+
+enum Shape {
+    /// `begin_type?`, with its children.
+    Begin(Vec<Child>)
+    /// A single statement.
+    Node(Child)
+    /// A `rescue`/`ensure` node: never a constant definition, never a
+    /// statement that requires an empty line.
+    Handler
+}
+
+/// A child statement, as `empty_lines_special` reads it.
+@derive(Copy)
+struct Child {
+    first_line: u64
+    last_line: u64
+    constant_definition: bool
+    /// `node.type` when `empty_line_required?(node)`.
+    empty_line_required: Option<view str>
+}
+
+fn line_at(src: rn.source.SourceFile, offset: u64) -> u64 { src.line_index().line_of(offset) + 1 }
+
+fn child(src: rn.source.SourceFile, n: prism.Node) -> Child {
+    let loc = n.location()
+    Child {
+        first_line: line_at(src, loc.start()),
+        last_line: line_at(src, loc.end()),
+        constant_definition: constant_definition(n),
+        empty_line_required: empty_line_required(n),
+    }
+}
+
+/// Parser's body node for a Prism body (`BlockNode#body`,
+/// `ClassNode#body`, ...): `None` for an empty body, a `StatementsNode`
+/// (one statement, or Parser's implicit `begin` for several), or an
+/// implicit `BeginNode` (Parser's `rescue`/`ensure`).
+pub fn Body.from_prism(src: rn.source.SourceFile, body: Option<prism.Node>) -> Option<Body> {
+    let .Some(node) = body else { return .None }
+    if node.as_statements_node() is .Some(stmts) {
+        let list = stmts.body()
+        if list.len() == 0 { return .None }
+        let first_line = line_at(src, list.at(0).location().start())
+        let last_line = line_at(src, list.at(list.len() - 1).location().end())
+        let shape: Shape = if list.len() == 1 {
+            single_statement(src, list.at(0))
+        } else {
+            .Begin(children_of(src, list))
+        }
+        return .Some(Body { first_line, last_line, shape: move shape })
+    }
+    if node.as_begin_node() is .Some(begin) && begin.begin_keyword_loc().is_none() {
+        let .Some((first, last)) = handler_range(begin) else { return .None }
+        return .Some(Body { first_line: line_at(src, first), last_line: line_at(src, last), shape: .Handler })
+    }
+    let loc = node.location()
+    .Some(Body { first_line: line_at(src, loc.start()), last_line: line_at(src, loc.end()), shape: single_statement(src, node) })
+}
+
+fn children_of(src: rn.source.SourceFile, list: prism.NodeList) -> Vec<Child> {
+    let out: Vec<Child> = []
+    for i in 0..list.len() { out.push(child(src, list.at(i))) }
+    move out
+}
+
+/// A single statement; `(...)` is Parser's `begin` with the statements
+/// inside.
+fn single_statement(src: rn.source.SourceFile, n: prism.Node) -> Shape {
+    if n.as_parentheses_node() is .Some(parens) {
+        let children: Vec<Child> = []
+        if parens.body() is .Some(b) {
+            match b.as_statements_node() {
+                .Some(s) => {
+                    let list = s.body()
+                    for i in 0..list.len() { children.push(child(src, list.at(i))) }
+                }
+                .None => children.push(child(src, b))
+            }
+        }
+        return .Begin(move children)
+    }
+    .Node(child(src, n))
+}
+
+/// The start of the first statement and end of the last one.
+fn statements_range(s: Option<prism.StatementsNode>) -> Option<(u64, u64)> {
+    let .Some(stmts) = s else { return .None }
+    let list = stmts.body()
+    if list.len() == 0 { return .None }
+    .Some((list.at(0).location().start(), list.at(list.len() - 1).location().end()))
+}
+
+/// Where a `rescue` clause ends (`rescue_body_map`): the body, else
+/// `then`, else the variable, else the exception list, else the keyword.
+fn rescue_end(r: prism.RescueNode) -> u64 {
+    if statements_range(r.statements()) is .Some((_, e)) { return e }
+    if r.then_keyword_loc() is .Some(l) { return l.end() }
+    if r.reference() is .Some(n) { return n.location().end() }
+    let exceptions = r.exceptions()
+    if exceptions.len() > 0 { return exceptions.at(exceptions.len() - 1).location().end() }
+    r.keyword_loc().end()
+}
+
+/// Parser's `rescue`/`ensure` expression (`eh_keyword_map`) for an implicit
+/// Prism `BeginNode`: from the statements (or the first `rescue`, or the
+/// `ensure` keyword) to the `ensure` body (or keyword), else the `else` body
+/// (or keyword), else the last `rescue` clause.
+fn handler_range(begin: prism.BeginNode) -> Option<(u64, u64)> {
+    let body = statements_range(begin.statements())
+    let first_rescue: Option<u64> = .None
+    let last_rescue: Option<u64> = .None
+    let next = begin.rescue_clause()
+    while next is .Some(r) {
+        if first_rescue.is_none() { first_rescue = .Some(r.keyword_loc().start()) }
+        last_rescue = .Some(rescue_end(r))
+        next = r.subsequent()
+    }
+    let first: u64 = if body is .Some((b, _)) {
+        b
+    } else if first_rescue is .Some(at) {
+        at
+    } else if begin.ensure_clause() is .Some(e) {
+        e.ensure_keyword_loc().start()
+    } else {
+        return .None
+    }
+    let last: u64 = if begin.ensure_clause() is .Some(e) {
+        if statements_range(e.statements()) is .Some((_, at)) { at } else { e.ensure_keyword_loc().end() }
+    } else if begin.else_clause() is .Some(e) {
+        if statements_range(e.statements()) is .Some((_, at)) { at } else { e.else_keyword_loc().end() }
+    } else if last_rescue is .Some(at) {
+        at
+    } else {
+        let .Some((_, at)) = body else { return .None }
+        at
+    }
+    .Some((first, last))
+}
+
+/// `constant_definition?`: `{class module}`.
+fn constant_definition(n: prism.Node) -> bool { n.kind() == .ClassNode || n.kind() == .ModuleNode }
+
+/// `access_modifier_send?`: `(send nil? {:private :protected :public})`,
+/// with no arguments (a `&blk` is one in Parser) and no block literal
+/// (Parser's `block` wraps the `send`).
+fn access_modifier_send(n: prism.Node) -> bool {
+    let .Some(c) = n.as_call_node() else { return false }
+    if c.receiver().is_some() || c.arguments().is_some() || c.block().is_some() { return false }
+    let name = c.name().as_slice()
+    name == b"private" || name == b"protected" || name == b"public"
+}
+
+/// Whether the statements are one access modifier.
+fn single_modifier(s: Option<prism.StatementsNode>) -> bool {
+    let .Some(stmts) = s else { return false }
+    let list = stmts.body()
+    list.len() == 1 && access_modifier_send(list.at(0))
+}
+
+/// `empty_line_required?`: `{any_def class module #access_modifier_send?
+/// [{(if _ #access_modifier_send? nil?) (if _ nil? #access_modifier_send?)}
+/// modifier_form?]}`, as the matched node's Parser type.
+fn empty_line_required(n: prism.Node) -> Option<view str> {
+    if n.as_def_node() is .Some(d) {
+        return if d.receiver().is_some() { .Some("defs") } else { .Some("def") }
+    }
+    if n.kind() == .ClassNode { return .Some("class") }
+    if n.kind() == .ModuleNode { return .Some("module") }
+    if access_modifier_send(n) { return .Some("send") }
+    if n.as_if_node() is .Some(i) {
+        let modifier = match i.if_keyword_loc() {
+            .Some(k) => k.as_slice() == b"if"
+            .None => false
+        }
+        if modifier && i.end_keyword_loc().is_none() && i.subsequent().is_none() && single_modifier(i.statements()) { return .Some("if") }
+    }
+    if n.as_unless_node() is .Some(u) {
+        if u.end_keyword_loc().is_none() && u.else_clause().is_none() && single_modifier(u.statements()) { return .Some("if") }
+    }
+    .None
+}
+
+/// `namespace?(body, with_one_child:)`.
+fn namespace_of(body: Body, with_one_child: bool) -> bool {
+    match body.shape {
+        .Begin(children) => {
+            if with_one_child { return false }
+            for i in 0..children.len() {
+                if !children[i].constant_definition { return false }
+            }
+            true
+        }
+        .Node(n) => n.constant_definition
+        .Handler => false
+    }
+}
+
+/// `first_child_requires_empty_line?(body)`.
+fn first_child_requires_empty_line(body: Body) -> bool {
+    match body.shape {
+        // `empty_line_required?(nil)` for `()` is false.
+        .Begin(children) => children.len() > 0 && children[0].empty_line_required.is_some()
+        .Node(n) => n.empty_line_required.is_some()
+        .Handler => false
+    }
+}
+
+/// `first_empty_line_required_child(body)` with its `left_sibling`'s
+/// last line, as `check_deferred_empty_line` reads them.
+fn first_empty_line_required_child(body: Body) -> Option<(Child, Option<u64>)> {
+    match body.shape {
+        .Begin(children) => {
+            for i in 0..children.len() {
+                if children[i].empty_line_required.is_some() {
+                    let prev: Option<u64> = if i == 0 { .None } else { .Some(children[i - 1].last_line) }
+                    return .Some((children[i], prev))
+                }
+            }
+            .None
+        }
+        // Unreachable upstream (`first_child_requires_empty_line?` was
+        // true), where `left_sibling` would be the parent's child.
+        .Node(n) => if n.empty_line_required.is_some() { .Some((n, .None)) } else { .None }
+        .Handler => .None
+    }
+}
+
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    cop_name: view str
+    /// `self.class::KIND`.
+    kind: view str
+}
+
+/// The mixin's state for one cop over one file.
+pub struct Checker {
+    /// The cop's `style` (what `valid_body_style?` reads).
+    style: Style
+    offenses: Vec<rn.offense.Offense>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    /// `processed_source.lines.size` when the cop opted in with
+    /// [`Checker.with_lines_len`]; `None` reads every buffer line.
+    lines_len: Option<u64>
+    /// The current [`Checker.check`] read a line past `lines_len`, where
+    /// upstream raises `NoMethodError` (`nil.empty?`) and stops.
+    raised: bool
+}
+
+pub fn Checker.new(file: rn.cops.FileContext, cop_name: str, kind: str, style: Style) -> (Checker, CheckerCx) {
+    (Checker { style, offenses: [], seen: Set.new(), lines_len: .None, raised: false }, CheckerCx { file, cop_name, kind })
+}
+
+/// Opts in to upstream's `NoMethodError` on a line past
+/// `processed_source.lines` (see [`lines_len`]): [`Checker.check`] then
+/// stops at that read, and [`Checker.take_raised`] reports it.
+pub fn Checker.with_lines_len(move self_: Checker, self__cx: CheckerCx, lines_len: u64) -> Checker {
+    self_.lines_len = .Some(lines_len)
+    move self_
+}
+
+/// Whether the last [`Checker.check`] raised (clears the flag).
+pub fn Checker.take_raised(mut self_: Checker, self__cx: CheckerCx) -> bool {
+    let raised = self_.raised
+    self_.raised = false
+    raised
+}
+
+/// A read of the 0-based `line` in `processed_source.lines` returns
+/// `nil` (only with [`Checker.with_lines_len`]).
+fn past_lines(self_: Checker, line: u64) -> bool {
+    match self_.lines_len {
+        .Some(n) => line >= n
+        .None => false
+    }
+}
+
+pub fn Checker.into_offenses(move self_: Checker, self__cx: CheckerCx) -> Vec<rn.offense.Offense> { self_.offenses }
+
+/// `check(node, body, adjusted_first_line:)`.
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, node: Target, body: Option<view Body>, adjusted_first_line: Option<u64>) {
+    self_.raised = false
+    // `valid_body_style?(body)`.
+    if body.is_none() && self_.style != .NoEmptyLines { return }
+    if node.single_line { return }
+    let first_line = adjusted_first_line ?? node.first_line
+    let last_line = node.last_line
+    if first_line >= last_line { return }
+    match self_.style {
+        .EmptyLinesExceptNamespace => {
+            // `namespace?(nil)` raises upstream; `valid_body_style?` already
+            // returned for a nil body under this style.
+            let .Some(b) = body else { return }
+            let style: Style = if namespace_of(b, true) { .NoEmptyLines } else { .EmptyLines }
+            check_both(mut self_, self__cx, style, body, first_line, last_line)
+        }
+        .EmptyLinesSpecial => check_empty_lines_special(mut self_, self__cx, body, first_line, last_line)
+        _ => check_both(mut self_, self__cx, self_.style, body, first_line, last_line)
+    }
+}
+
+fn check_empty_lines_special(mut self_: Checker, self__cx: CheckerCx, body: Option<view Body>, first_line: u64, last_line: u64) {
+    let .Some(b) = body else { return }
+    if namespace_of(b, true) {
+        check_both(mut self_, self__cx, .NoEmptyLines, body, first_line, last_line)
+    } else {
+        if first_child_requires_empty_line(b) {
+            check_beginning(mut self_, self__cx, .EmptyLines, body, first_line)
+        } else {
+            check_beginning(mut self_, self__cx, .NoEmptyLines, body, first_line)
+            check_deferred_empty_line(mut self_, self__cx, b)
+        }
+        check_ending(mut self_, self__cx, .EmptyLines, body, last_line)
+    }
+}
+
+fn check_both(mut self_: Checker, self__cx: CheckerCx, style: Style, body: Option<view Body>, first_line: u64, last_line: u64) {
+    match style {
+        .BeginningOnly => {
+            check_beginning(mut self_, self__cx, .EmptyLines, body, first_line)
+            check_ending(mut self_, self__cx, .NoEmptyLines, body, last_line)
+        }
+        .EndingOnly => {
+            check_beginning(mut self_, self__cx, .NoEmptyLines, body, first_line)
+            check_ending(mut self_, self__cx, .EmptyLines, body, last_line)
+        }
+        _ => {
+            check_beginning(mut self_, self__cx, style, body, first_line)
+            check_ending(mut self_, self__cx, style, body, last_line)
+        }
+    }
+}
+
+fn check_beginning(mut self_: Checker, self__cx: CheckerCx, style: Style, body: Option<view Body>, first_line: u64) {
+    if style == .EmptyLines && body is .Some(b) && b.first_line == first_line { return }
+    check_source(mut self_, self__cx, style, first_line, "beginning")
+}
+
+fn check_ending(mut self_: Checker, self__cx: CheckerCx, style: Style, body: Option<view Body>, last_line: u64) {
+    if style == .EmptyLines && body is .Some(b) && b.last_line == last_line { return }
+    check_source(mut self_, self__cx, style, last_line - 2, "end")
+}
+
+fn check_source(mut self_: Checker, self__cx: CheckerCx, style: Style, line_no: u64, desc: str) {
+    if self_.raised { return }
+    match style {
+        .NoEmptyLines => {
+            let msg = self_.message(self__cx, MSG_EXTRA, desc)
+            self_.check_line(self__cx, style, line_no, msg, { l => l.len() == 0 })
+        }
+        .EmptyLines => {
+            let msg = self_.message(self__cx, MSG_MISSING, desc)
+            self_.check_line(self__cx, style, line_no, msg, { l => l.len() != 0 })
+        }
+        _ => {}
+    }
+}
+
+/// `check_line(style, line, msg) { |line| ... }`: `line` is a 0-based
+/// index into `processed_source.lines` (non-negative here; upstream's
+/// negative index would read from the end); `pred` gets that line.
+pub fn Checker.check_line(mut self_: Checker, self__cx: CheckerCx, style: Style, line: u64, msg: str, pred: [u8] -> bool) {
+    let src = self__cx.file.source
+    if past_lines(self_, line) {
+        self_.raised = true
+        return
+    }
+    if line >= src.line_count() { return }
+    let text = src.line_bytes(line)
+    if !pred(text.view_of()) { return }
+    let offset: u64 = if style == .EmptyLines && msg.contains("end.") { 2u64 } else { 1u64 }
+    if style == .EmptyLines && leading_dot_line(self__cx, line + offset) { return }
+    let (begin, end) = line_char(src, line + offset)
+    let edits: Vec<rn.offense.Edit> = []
+    if empty_line_correction(src, style, begin, end) is .Some(e) { edits.push(move e) }
+    let _ = self_.add_offense(self__cx, begin, end, msg.clone(), move edits)
+}
+
+/// `leading_dot_line?(line)`: the first token on the 1-based `line` is
+/// `.` or `&.`.
+fn leading_dot_line(cx: CheckerCx, line: u64) -> bool {
+    let src = cx.file.source
+    if line == 0 || line > src.line_index().line_count() { return false }
+    let tokens = cx.file.tokens()
+    let start = src.line_index().line_start(line - 1)
+    let .Some(i) = tokens.first_index_of(start) else { return false }
+    let t = tokens.sorted_at(i)
+    tokens.line(t) == line && (t.kind == .tDOT || t.kind == .tANDDOT)
+}
+
+/// `check_deferred_empty_line(body)`.
+fn check_deferred_empty_line(mut self_: Checker, self__cx: CheckerCx, body: Body) {
+    if self_.raised { return }
+    let src = self__cx.file.source
+    let .Some((node, left_last_line)) = first_empty_line_required_child(body) else { return }
+    // `same_line_as_previous_statement?`
+    if left_last_line is .Some(l) && l == node.first_line { return }
+    let line = previous_line_ignoring_comments(src, node.first_line, self_.lines_len)
+    if past_lines(self_, line) {
+        self_.raised = true
+        return
+    }
+    if src.line_bytes(line).len() == 0 { return }
+    let (begin, end) = line_char(src, line + 2)
+    let edits: Vec<rn.offense.Edit> = []
+    if empty_line_correction(src, .EmptyLines, begin, end) is .Some(e) { edits.push(move e) }
+    let type_ = node.empty_line_required ?? ""
+    let _ = self_.add_offense(self__cx, begin, end, "Empty line missing before first ${type_} definition", move edits)
+}
+
+/// `message(type, desc)`: `MSG_EXTRA` or `MSG_MISSING` with the cop's
+/// `KIND`.
+pub fn Checker.message(self_: Checker, self__cx: CheckerCx, template: str, desc: str) -> str {
+    let kind = self__cx.kind.to_owned()
+    rs.text.replace(rs.text.replace(template, "%<kind>s", kind), "%<location>s", desc)
+}
+
+/// `add_offense(range, message:)` with a corrector's edits: drops a
+/// range already reported. Returns whether it was added.
+pub fn Checker.add_offense(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move message: str, move edits: Vec<rn.offense.Edit>) -> bool {
+    if self_.seen.contains((begin, end)) { return false }
+    let _ = self_.seen.insert((begin, end))
+    self_.offenses.push(rn.offense.Offense {
+        cop_name: self__cx.cop_name.to_owned(),
+        message: move message,
+        begin,
+        end,
+        correctable: true,
+        edits: move edits,
+        ..rn.offense.Offense.default()
+    })
+    true
+}
+
+/// `previous_line_ignoring_comments(send_line)`: the 0-based index of the
+/// last line before the 1-based `send_line` that is not a comment line (a
+/// line past `lines_len` reads `nil`, which `comment_line?` rejects).
+fn previous_line_ignoring_comments(src: rn.source.SourceFile, send_line: u64, lines_len: Option<u64>) -> u64 {
+    if send_line < 2 { return 0 }
+    let l = send_line - 1
+    while l > 0 {
+        l -= 1
+        if lines_len is .Some(n) && l >= n { return l }
+        let text = src.line_bytes(l)
+        if !comment_line(text.view_of()) { return l }
+    }
+    0
+}
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+pub fn lines_len(file: rn.cops.FileContext) -> u64 {
+    let src = file.source
+    let all = src.line_count()
+    if !contains_data_marker(src.raw) { return all }
+    let any = false
+    for ix in 0..all {
+        if data_marker(src, ix) {
+            any = true
+            break
+        }
+    }
+    if !any { return all }
+    let tokens = file.tokens()
+    let list = tokens.as_slice()
+    let last_token_line = if list.len() == 0 { all } else { tokens.line(list[list.len() - 1]) }
+    for ix in last_token_line..all {
+        if data_marker(src, ix) { return ix }
+    }
+    all
+}
+
+fn contains_data_marker(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        if raw[i] == '_' && raw[i..].starts_with(b"__END__") { return true }
+    }
+    false
+}
+
+fn data_marker(src: rn.source.SourceFile, ix: u64) -> bool {
+    let text = src.line_bytes(ix)
+    text.view_of() == b"__END__"
+}
+
+/// `comment_line?(line)`: `/^\s*#/` (the line holds no line break).
+fn comment_line(line: [u8]) -> bool {
+    for b in line {
+        if !(b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0b || b == 0x0c) { return b == '#' }
+    }
+    false
+}
+
+/// `source_range(buffer, line, 0)`: the first character of the 1-based
+/// `line` (a CRLF is one character), as raw byte offsets.
+fn line_char(src: rn.source.SourceFile, line: u64) -> (u64, u64) {
+    let begin: u64 = if line == 0 { 0u64 } else { src.line_index().line_start(line - 1) }
+    (begin, char_end(src, begin))
+}
+
+/// The byte after the buffer character at `b`.
+fn char_end(src: rn.source.SourceFile, b: u64) -> u64 {
+    if b >= src.raw.len() { return b }
+    if src.raw[b] == '\n' { return b + 1 }
+    if src.raw[b] == '\r' && b + 1 < src.raw.len() && src.raw[b + 1] == '\n' { return b + 2 }
+    let line0 = src.line_index().line_of(b)
+    let (_, col) = src.line_index().line_col(b)
+    std.num.max(src.byte_at(line0, col + 1), b + 1)
+}
+
+/// `EmptyLineCorrector.correct(corrector, [style, range])`.
+fn empty_line_correction(src: rn.source.SourceFile, style: Style, begin: u64, end: u64) -> Option<rn.offense.Edit> {
+    match style {
+        .NoEmptyLines => .Some(rn.offense.Edit { begin, end, replacement: [] })
+        .EmptyLines => {
+            // `range.begin.adjust(begin_pos: -1)`: the character before.
+            let prev: u64 = if begin >= 2 && src.raw[begin - 1] == '\n' && src.raw[begin - 2] == '\r' {
+                begin - 2
+            } else if begin > 0 {
+                begin - 1
+            } else {
+                0u64
+            }
+            let replacement: Vec<u8> = []
+            replacement.push('\n')
+            replacement.push('\n')
+            .Some(rn.offense.Edit { begin: prev, end: begin, replacement: move replacement })
+        }
+        _ => .None
+    }
+}
+
+/// The 1-based line of a Prism location's start.
+pub fn first_line(src: rn.source.SourceFile, loc: prism.Location) -> u64 { line_at(src, loc.start()) }
+
+/// The 1-based line of a Prism location's end (`Range#last_line`: the
+/// line of `end_pos`).
+pub fn last_line(src: rn.source.SourceFile, loc: prism.Location) -> u64 { line_at(src, loc.end()) }

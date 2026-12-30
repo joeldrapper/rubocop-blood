@@ -1,0 +1,125 @@
+namespace rn.cops.style_map_join
+
+pub const COP_NAME: str = "Style/MapJoin"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMapJoin), notes: "Verified against 1.92.3: 0 diffs (offenses, -a, -A) on spec corpus and full corpus (src+default); native without the bridge. Earlier: ~100 adversarial inputs at Ruby 2.6/3.3/3.4/4.0 and both parser engines (numblock by target Ruby; itblock only on parser_prism >= 3.4; `|x,|`; op-assign `join`; multiline receivers). Quirk kept: a receiver ending on an earlier line is cut from its end, so a comment between it and `.map` is removed too" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MapJoin {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Ruby >= 2.7: `_1` makes a `numblock`.
+    numblock: bool
+    /// Ruby >= 3.4 with `parser_prism`: `it` makes an `itblock`
+    /// (`parser_whitequark` never emits one).
+    itblock: bool
+}
+
+pub fn MapJoin.name(self_: MapJoin) -> str from {} { COP_NAME }
+
+pub fn MapJoin.configure(self_: MapJoin, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let v = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleMapJoinCfg(Box.new(Cfg { numblock: v >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn MapJoin.native_autocorrect(self_: MapJoin) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (c, c_cx) = (Checker { offenses: [] }, CheckerCx { source: file.source, cfg: self_ })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
+        let node = nodes.node(id)
+        let (name, recv, op) = if node.as_call_node() is .Some(n) { (n.name(), n.receiver(), n.call_operator_loc()) } else if node.as_call_operator_write_node() is .Some(n) { (n.read_name(), n.receiver(), n.call_operator_loc()) } else if node.as_call_or_write_node() is .Some(n) { (n.read_name(), n.receiver(), n.call_operator_loc()) } else if node.as_call_and_write_node() is .Some(n) { (n.read_name(), n.receiver(), n.call_operator_loc()) } else { continue }
+        if name.as_slice() == b"join" && recv is .Some(recv) { c.on_join(c_cx, recv, op) }
+    }
+    c.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    cfg: view Cfg
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `(send (lvar name) :to_s)` as a block's whole body; `it` reads an
+/// `ItLocalVariableReadNode` in Prism (`(lvar :it)` in Parser).
+pub fn body_is_to_s(body: Option<prism.Node>, name: Option<[u8]>) -> bool {
+    let .Some(stmts) = (match body { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) else { return false }
+    let stmts = stmts.body()
+    if stmts.len() != 1 { return false }
+    let .Some(call) = (match stmts.first() { .Some(s) => s.as_call_node(), .None => Option<prism.CallNode>.None }) else { return false }
+    if call.name().as_slice() != b"to_s" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    match name {
+        .Some(name) => (match recv.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
+        .None => recv.as_it_local_variable_read_node().is_some()
+    }
+}
+
+/// The four patterns on a `join` call's receiver; `join_dot` is the
+/// `join` call's `loc.dot`.
+pub fn Checker.on_join(mut self_: Checker, self__cx: CheckerCx, recv: prism.Node, join_dot: Option<prism.Location>) {
+    let .Some(map) = recv.as_call_node() else { return }
+    let method = map.name().as_slice()
+    if method != b"map" && method != b"collect" { return }
+    if map.arguments().is_some() { return }
+    let matched = match map.block() {
+        .Some(b) => {
+            if b.as_block_argument_node() is .Some(arg) {
+                (match (match arg.expression() { .Some(e) => e.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) { .Some(s) => s.unescaped() == b"to_s", .None => false })
+            } else if b.as_block_node() is .Some(block) { self_.block_matches(self__cx, block) } else { false }
+        }
+        .None => false
+    }
+    if !matched { return }
+    let .Some(selector) = map.message_loc() else { return }
+    let map_loc = map.location()
+    let (map_begin, map_end) = (map_loc.start(), map_loc.end())
+    let range = match map.receiver() {
+        .Some(receiver) => {
+            let .Some(dot) = map.call_operator_loc() else { return }
+            let recv_end = receiver.location().end()
+            let dot_begin = dot.start()
+            // `receiver.last_line < map_send.loc.dot.line`.
+            // (Parser's `last_line` is the line of `end_pos`.)
+            let start = if rn.cops.util.line0(self__cx.source, recv_end) < rn.cops.util.line0(self__cx.source, dot_begin) { recv_end } else { dot_begin }
+            (start, map_end)
+        }
+        .None => {
+            let .Some(dot) = join_dot else { return }
+            (map_begin, dot.end())
+        }
+    }
+    let message = "Remove redundant `${std.text.from_utf8_lossy(method)}(&:to_s)` before `join`."
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: selector.start(), end: selector.end(), correctable: true, edits: [(rn.offense.Edit { begin: range.0, end: range.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.block_matches(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> bool {
+    match block.parameters() {
+        .None => false
+        .Some(p) => {
+            if p.as_numbered_parameters_node() is .Some(num) {
+                self__cx.cfg.numblock && num.maximum() == 1 && body_is_to_s(block.body(), Option.Some(b"_1"))
+            } else if p.as_it_parameters_node().is_some() {
+                self__cx.cfg.itblock && body_is_to_s(block.body(), Option<[u8]>.None)
+            } else if p.as_block_parameters_node() is .Some(bp) {
+                if bp.locals().first().is_some() { return false }
+                let .Some(params) = bp.parameters() else { return false }
+                let reqs = params.requireds()
+                if reqs.len() != 1 || params.optionals().first().is_some() || (match params.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) || params.posts().first().is_some() || params.keywords().first().is_some() || params.keyword_rest().is_some() || params.block().is_some() { return false }
+                let .Some(arg) = (match reqs.first() { .Some(r) => r.as_required_parameter_node(), .None => Option<prism.RequiredParameterNode>.None }) else { return false }
+                body_is_to_s(block.body(), Option.Some(arg.name().as_slice()))
+            } else { false }
+        }
+    }
+}

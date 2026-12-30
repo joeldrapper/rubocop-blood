@@ -1,0 +1,55 @@
+namespace rn.bridge
+
+test "quantiles_and_medians" {
+    let none: Vec<u64> = []
+    assert pct(none, 0.5) == 0
+    assert pct([1, 2, 3, 4], 0.5) == 3
+    assert pct([1, 2, 3, 4], 0.99) == 4
+    assert median(mut none) == 0
+    let v: Vec<u64> = [9, 1, 5, 3]
+    assert median(mut v) == 5
+    assert v == [1, 3, 5, 9]
+}
+
+/// RuboCop itself, through the pool: a config from `ruby/dump_config.rb`, one
+/// cop, and a corrector for its offense.
+test "rubocop_inspects_a_file_through_the_pool" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = match move (try std.test.TempDir.new()) {
+            .Ok(d) => d
+            .Err(_) => rs.panic("no temporary directory")
+        }
+        let _ = try std.sys.write_text(rs.text.join(dir.path(), ".rubocop.yml"), "AllCops:\n  SuggestExtensions: false\n  NewCops: disable\n")
+        let cmd = std.sys.command(rn.bridge.worker.ruby_bin())
+        std.sys.arg(mut cmd, dump_config_script())
+        std.sys.arg(mut cmd, dir.path())
+        let bytes = match capture(cmd) {
+            .Ok(got) => got.0.clone()
+            .Err(e) => rs.panic(rn.bridge.worker.io_message(e))
+        }
+        let config = rn.bridge.pool.ConfigDoc { id: 1, bytes }
+        let pool = rn.bridge.pool.Pool.new(rn.bridge.pool.PoolOptions { max_workers: 1, cwd: .None, timeout: .Some(std.time.Duration { ns: 60_000_000_000 }) })
+        let path = rs.text.join(dir.path(), "a.rb")
+        let plain = rn.bridge.pool.CopSet { id: 1, names: ["Style/StringLiterals"], autocorrect: .None, stdin: false }
+        let fixing = rn.bridge.pool.CopSet { id: 2, names: ["Style/StringLiterals"], autocorrect: (try std.json.Value.parse(r#"{"safe":false}"#)).ok(), stdin: false }
+        let a = pool.inspect(path, "x = \"é\"\n", config, plain, .None, false)
+        let b = pool.inspect(path, "x = \"é\"\n", config, fixing, .None, false)
+        let c = pool.inspect(path, "x = (\n", config, plain, .None, false)
+        let stats = rn.bridge.pool.Pool.shutdown(move pool)
+        std.test.TempDir.close_quiet(move dir)
+        assert a.failure == .None
+        assert a.valid == .Some(true)
+        assert a.offenses.len() == 1
+        let o = a.offenses[0].offense.clone()
+        assert o.cop_name == "Style/StringLiterals"
+        assert (o.begin, o.end) == (4, 8)
+        assert o.severity == rn.offense.Severity.Convention
+        assert o.edits.len() == 1
+        assert b.failure == .None
+        assert b.correctors.len() == 1
+        assert b.correctors[0].cop == "Style/StringLiterals"
+        assert c.valid == .Some(false)
+        assert stats.workers_started == 1
+        assert stats.requests == 3
+    }
+}

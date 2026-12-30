@@ -1,0 +1,513 @@
+namespace rn.cops.layout_heredoc_argument_closing_parenthesis
+
+pub const COP_NAME: str = "Layout/HeredocArgumentClosingParenthesis"
+
+pub const MSG: str = "Put the closing parenthesis for a method call with a HEREDOC parameter on the same line as the HEREDOC opening."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutHeredocArgumentClosingParenthesis), notes: "0 diffs incl. -a/-A corrections: spec corpus (108 files, 52 offenses), 13 edge files (CRLF, BOM, tabs, multibyte, index forms, heredoc receivers, chains, &., numbered/it blocks, trailing commas, nested calls; 95 offenses, also under Prism/3.4) and the 5 default repos (0 offenses)" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct HeredocArgumentClosingParenthesis {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+
+}
+
+pub fn HeredocArgumentClosingParenthesis.name(self_: HeredocArgumentClosingParenthesis) -> str from {} { COP_NAME }
+
+pub fn HeredocArgumentClosingParenthesis.configure(self_: HeredocArgumentClosingParenthesis, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.LayoutHeredocArgumentClosingParenthesisSettings(Box.new(Settings {})))
+}
+
+pub fn HeredocArgumentClosingParenthesis.native_autocorrect(self_: HeredocArgumentClosingParenthesis) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { src: file.source, raw: file.source.raw })
+    let nodes = file.nodes()
+    // The branch nodes from the root down to the call being checked, as the
+    // old walk's stack held them.
+    let stack: Vec<prism.Node> = []
+    for (id, call) in nodes.calls() {
+        // The old walk's stack: the branch nodes it entered through the
+        // hook, plus those pushed by hand.
+        let .Some(top) = ({
+            let o1_: Option<u32> = .None
+            for x0_ in ({
+                let o2_: Vec<u32> = []
+                for x3_ in [id] { o2_.push(x3_) }
+                for x3_ in nodes.ancestors(id) { o2_.push(x3_) }
+                o2_
+            }) {
+                let n = x0_
+                if (investigate_pushed(nodes, n)) {
+                    o1_ = .Some(x0_)
+                    break
+                }
+            }
+            o1_
+        }) else { continue }
+        let top_node = nodes.node(top)
+        if parser_call(top_node).is_none() || range(top_node) != range(call.as_node()) { continue }
+        // `on_send` returns without a heredoc argument: skip building
+        // the stack.
+        if !rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).any({ a => v.extract_heredoc(v_cx, a) }) { continue }
+        stack.clear()
+        for n in nodes.ancestors(top) {
+            if investigate_pushed(nodes, n) { stack.push(nodes.node(n)) }
+        }
+        stack.reverse()
+        stack.push(top_node)
+        v.on_send(v_cx, call, stack)
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: view rn.source.SourceFile
+    raw: [u8]
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+    /// `Cop::Base#add_offense` drops a second offense at a reported range.
+    seen: Set<(u64, u64)>
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// An index form (`a[1]`, `a[1] = 2`). RuboCop's builder leaves
+/// `emit_index` off, so Parser makes it a `send` of `[]`/`[]=` whose
+/// `loc.begin` and `loc.end` are nil (Prism gives it `[`/`]`).
+pub fn index_form(call: prism.CallNode) -> bool {
+    call.call_operator_loc().is_none() && match (call.name().as_slice()) {
+        k9_ if (k9_ == b"[]" || k9_ == b"[]=") => true
+        _ => false
+    } && (match call.opening_loc() { .Some(o) => o.as_slice() == b"[", .None => false })
+}
+
+/// A Parser `send`/`csend` with parentheses-capable `loc.begin`/`loc.end`:
+/// a call that is not an index form. An index form never reports (its
+/// `exist_argument_between_heredoc_end_and_closing_parentheses?` is true
+/// without `loc.end`) nor stops the climb (no `loc.begin`).
+pub fn parser_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = (match node.as_call_node() { .Some(t10_) => t10_, .None => return .None })
+    (if (!index_form(call)) { Option.Some(call) } else { Option<prism.CallNode>.None })
+}
+
+/// `StrNode#heredoc?` (`str`, `dstr`, `xstr` with a heredoc map).
+pub fn heredoc_node(node: prism.Node) -> bool {
+    let opening = if node.as_string_node() is .Some(n) { n.opening_loc() } else if node.as_interpolated_string_node() is .Some(n) { n.opening_loc() } else if node.as_x_string_node() is .Some(n) { Option.Some(n.opening_loc()) } else {
+        (match node.as_interpolated_x_string_node() { .Some(n) => Option.Some(n.opening_loc()), .None => Option<prism.Location>.None })
+    }
+    (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+}
+
+/// A heredoc node's `loc.heredoc_end.end_pos`: Prism's `closing_loc` without
+/// its line break.
+pub fn heredoc_end(raw: [u8], node: prism.Node) -> Option<u64> {
+    let closing = (match if node.as_string_node() is .Some(n) { n.closing_loc() } else if node.as_interpolated_string_node() is .Some(n) { n.closing_loc() } else if node.as_x_string_node() is .Some(n) { Option.Some(n.closing_loc()) } else {
+        (match node.as_interpolated_x_string_node() { .Some(n) => Option.Some(n.closing_loc()), .None => Option<prism.Location>.None })
+    } { .Some(t11_) => t11_, .None => return .None })
+    let (b, e) = (closing.start(), closing.end())
+    if e > b && raw[e - 1] == '\n' {
+        e -= 1
+        if e > b && raw[e - 1] == '\r' { e -= 1 }
+    }
+    .Some(e)
+}
+
+/// The values of a `hash` (`HashNode#values`: pairs only, no `**kw`).
+pub fn hash_values(node: prism.Node) -> Option<Vec<prism.Node>> {
+    let elements = match node.as_keyword_hash_node() {
+        .Some(h) => h.elements()
+        .None => (match node.as_hash_node() { .Some(t12_) => t12_, .None => return .None }).elements()
+    }
+    .Some(({
+        let o14_: Vec<prism.Node> = []
+        for e in elements.iter() {
+            let .Some(x13_) = (match e.as_assoc_node() { .Some(a) => Option.Some(a.value()), .None => Option<prism.Node>.None }) else { continue }
+            o14_.push(x13_)
+        }
+        o14_
+    }))
+}
+
+/// The begin offset of a Parser node's `loc.end`, for the nodes whose `end`
+/// is a one-character closing (`)`, `]`, `}`, a quote or a `%` delimiter).
+/// Nodes whose `end` is the `end` keyword are left out: the only caller
+/// compares it with a `)` one column to its right, which can't be inside
+/// a keyword.
+pub fn parser_end_begin(node: prism.Node) -> Option<u64> {
+    let loc = if node.as_call_node() is .Some(c) {
+        match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+            .Some(b) => Option.Some(b.closing_loc())
+            .None if index_form(c) => Option<prism.Location>.None
+            .None => c.closing_loc()
+        }
+    } else if node.as_super_node() is .Some(n) {
+        match (match n.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+            .Some(b) => Option.Some(b.closing_loc())
+            .None => n.rparen_loc()
+        }
+    } else if node.as_forwarding_super_node() is .Some(n) {
+        (match n.block() { .Some(b) => Option.Some(b.closing_loc()), .None => Option<prism.Location>.None })
+    } else if node.as_yield_node() is .Some(n) { n.rparen_loc() } else if node.as_defined_node() is .Some(n) { n.rparen_loc() } else if node.as_lambda_node() is .Some(n) { Option.Some(n.closing_loc()) } else if heredoc_node(node) { Option<prism.Location>.None } else if node.as_string_node() is .Some(n) { n.closing_loc() } else if node.as_interpolated_string_node() is .Some(n) { n.closing_loc() } else if node.as_x_string_node() is .Some(n) { Option.Some(n.closing_loc()) } else if node.as_interpolated_x_string_node() is .Some(n) { Option.Some(n.closing_loc()) } else if node.as_symbol_node() is .Some(n) { n.closing_loc() } else if node.as_interpolated_symbol_node() is .Some(n) { n.closing_loc() } else if node.as_regular_expression_node() is .Some(n) { Option.Some(n.closing_loc()) } else if node.as_interpolated_regular_expression_node() is .Some(n) { Option.Some(n.closing_loc()) } else if node.as_array_node() is .Some(n) { n.closing_loc() } else if node.as_hash_node() is .Some(n) { Option.Some(n.closing_loc()) } else {
+        (match node.as_parentheses_node() { .Some(n) => Option.Some(n.closing_loc()), .None => Option<prism.Location>.None })
+    }
+    (match loc { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None })
+}
+
+/// What [HeredocEnds] reads but never changes.
+@derive(Copy)
+pub struct HeredocEndsCx {
+    raw: [u8]
+}
+
+/// Collects `loc.heredoc_end.end_pos` of every heredoc in a subtree
+/// (`each_node(:any_str)` filtered on `loc?(:heredoc_end)`).
+pub struct HeredocEnds {
+    max: Option<u64>
+}
+
+pub fn HeredocEnds.note(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) {
+    if heredoc_node(node) && heredoc_end(self__cx.raw, node) is .Some(e) {
+        self_.max = Option.Some((match self_.max { .Some(m) => std.num.max(m, e), .None => e }))
+    }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocEnds.visit(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn HeredocEnds.visit_direct(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) {
+    self_.visit_below(self__cx, node)
+}
+
+pub fn HeredocEnds.visit_below(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocEnds.visit_branch_node_enter(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) { self_.note(self__cx, node) }
+
+pub fn HeredocEnds.visit_leaf_node_enter(mut self_: HeredocEnds, self__cx: HeredocEndsCx, node: prism.Node) { self_.note(self__cx, node) }
+
+/// `on_send` (also `on_csend`); the call is the last node of `stack`.
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode, stack: [prism.Node]) {
+    let idx = stack.len() - 1
+    let args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block())
+    // extract_heredoc_argument
+    let .Some(heredoc_arg) = ({
+        let o16_: Option<prism.Node> = .None
+        for x15_ in args {
+            let a = x15_
+            if (self_.extract_heredoc(self__cx, a)) {
+                o16_ = .Some(x15_)
+                break
+            }
+        }
+        o16_
+    }) else { return }
+    let .Some(outermost) = self_.outermost_send_on_same_line(self__cx, heredoc_arg, stack) else { return }
+    if end_keyword_before_closing_parenthesis(stack, idx) || self_.code_after_closing_parenthesis_cannot_start_a_line(self__cx, outermost) || self_.subsequent_closing_parentheses_in_same_line(self__cx, outermost) || self_.exist_argument_between_heredoc_end_and_closing_parentheses(self__cx, node) || self_.exist_argument_between_heredoc_end_and_closing_parentheses(self__cx, outermost) { return }
+    let .Some(close) = outermost.closing_loc() else { return }
+    let (begin, end) = (close.start(), close.end())
+    if !self_.seen.insert((begin, end)) { return }
+    let .Some(corrector) = self_.autocorrect(self__cx, outermost) else { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+}
+
+/// `extract_heredoc` (truthiness only).
+pub fn Checker.extract_heredoc(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    if heredoc_node(node) || self_.single_line_send_with_heredoc_receiver(self__cx, node) { return true }
+    (match hash_values(node) { .Some(vs) => vs.any({ v => self_.extract_heredoc(self__cx, v) }), .None => false })
+}
+
+/// `single_line_send_with_heredoc_receiver?`: a `send` (index forms
+/// included; not `csend`, not a call with a literal block, which is a
+/// Parser `block`) on a heredoc whose body ends after the send.
+pub fn Checker.single_line_send_with_heredoc_receiver(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    heredoc_node(recv) && (match heredoc_end(self__cx.raw, recv) { .Some(e) => e > rn.cops.util.shapes.send_range(call).1, .None => false })
+}
+
+/// `outermost_send_on_same_line`: climbs from the heredoc argument of the
+/// call ending `stack`.
+pub fn Checker.outermost_send_on_same_line(self_: Checker, self__cx: CheckerCx, heredoc: prism.Node, stack: [prism.Node]) -> Option<prism.CallNode> {
+    let heredoc_last_line = rn.cops.util.line0(self__cx.src, range(heredoc).1)
+    let previous = range(heredoc).0
+    let i = stack.len() - 1
+    loop {
+        let current = stack[i]
+        // send_missing_closing_parens?
+        if parser_call(current) is .Some(call) && Checker.argument_of(call, previous) && call.opening_loc().is_some() && (match call.closing_loc() { .Some(c) => rn.cops.util.line0(self__cx.src, c.start()) != heredoc_last_line, .None => false }) { return .Some(call) }
+        // body_boundary?: a heredoc, or a block entered from its body
+        // (in Prism a block is below its call, so it is never entered from
+        // its send node).
+        if heredoc_node(current) || current.as_block_node().is_some() || current.as_lambda_node().is_some() { return .None }
+        previous = range(current).0
+        i = (match rs.num.checked_sub(i, 1) { .Some(t19_) => t19_, .None => return .None })
+    }
+}
+
+/// `parent.arguments.include?(child)` for the child of `call` starting at
+/// `child`: an argument or the `&blk`, not the receiver.
+pub fn Checker.argument_of(call: prism.CallNode, child: u64) -> bool {
+    (match call.arguments() { .Some(a) => argument_of_within(child, a.location()), .None => false }) || (match call.block() { .Some(b) => b.as_block_argument_node().is_some() && argument_of_within(child, b.location()), .None => false })
+}
+
+/// `end_keyword_before_closing_parenthesis?`: an ancestor of the call at
+/// `stack[idx]` whose `loc.end` is `end`. Parser's `block` of a call with
+/// a literal block is an ancestor of everything in the call, the send
+/// itself included.
+pub fn end_keyword_before_closing_parenthesis(stack: [prism.Node], idx: u64) -> bool {
+    for i in 0..=idx {
+        if (i < idx && end_keyword(stack[i])) || block_with_end(stack[i]) { return true }
+    }
+    false
+}
+
+/// `code_after_closing_parenthesis_cannot_start_a_line?`: the rest of the
+/// `)` line must match `CODE_THAT_CAN_START_A_LINE`
+/// (`/\A\s*(?:\z|[,;)\]}#]|&?\.(?!\.))/`).
+pub fn Checker.code_after_closing_parenthesis_cannot_start_a_line(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> bool {
+    let .Some(close) = node.closing_loc() else { return false }
+    let after = close.end()
+    let rest = self__cx.raw[after..std.num.max(rn.cops.util.line_end_of(self__cx.raw, after), after)]
+    let rest = rest[({
+        let o25_: u64 = 0
+        for q26_ in rest {
+            let b = q26_
+            if !(rn.cops.util.is_space(b)) { break }
+            let x24_ = q26_
+            o25_ += 1
+        }
+        o25_
+    })..]
+    let can_start = match rest {
+        s27_ if s27_.len() == 0 => true
+        s28_ if s28_.len() >= 1 && (s28_[0] == ',' || s28_[0] == ';' || s28_[0] == ')' || s28_[0] == ']' || s28_[0] == '}' || s28_[0] == '#') => true
+        s29_ if s29_.len() >= 1 && s29_[0] == '.' => {
+            let next = s29_[1..s29_.len() - 0]
+            rs.seq.first(next) != Option.Some('.')
+        }
+        s30_ if s30_.len() >= 2 && s30_[0] == '&' && s30_[1] == '.' => {
+            let next = s30_[2..s30_.len() - 0]
+            rs.seq.first(next) != Option.Some('.')
+        }
+        _ => false
+    }
+    !can_start
+}
+
+/// `subsequent_closing_parentheses_in_same_line?`: the last argument's
+/// `loc.end` right before the `)`.
+pub fn Checker.subsequent_closing_parentheses_in_same_line(self_: Checker, self__cx: CheckerCx, outermost: prism.CallNode) -> bool {
+    let args = rn.cops.util.parser_eq.parser_args(outermost.arguments(), outermost.block())
+    let .Some(last_end) = (match rs.seq.last(args) { .Some(x31_) => parser_end_begin(x31_), .None => Option<u64>.None }) else { return false }
+    let .Some(close) = outermost.closing_loc() else { return false }
+    let close = close.start()
+    rn.cops.util.line0(self__cx.src, close) == rn.cops.util.line0(self__cx.src, last_end) && rn.cops.util.column(self__cx.src, close) == rn.cops.util.column(self__cx.src, last_end) + 1
+}
+
+/// `exist_argument_between_heredoc_end_and_closing_parentheses?`.
+pub fn Checker.exist_argument_between_heredoc_end_and_closing_parentheses(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> bool {
+    let .Some(close) = node.closing_loc() else { return true }
+    // find_most_bottom_of_heredoc_end
+    let (ends, ends_cx) = (HeredocEnds { max: Option<u64>.None }, HeredocEndsCx { raw: self__cx.raw })
+    for arg in rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()) { ends.visit(ends_cx, arg) }
+    let .Some(heredoc_end) = ends.max else { return false }
+    let close = close.start()
+    // `range_between(...).source.strip != ''` (`strip` also drops NULs).
+    heredoc_end < close && ({
+        let o33_ = false
+        for x32_ in self__cx.raw[heredoc_end..close] {
+            let b = x32_
+            if (!match b {
+                0 | ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+                _ => false
+            }) {
+                o33_ = true
+                break
+            }
+        }
+        o33_
+    })
+}
+
+/// `autocorrect`: the corrector upstream's block builds, or `None` where
+/// it would raise.
+pub fn Checker.autocorrect(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> Option<rn.corrector.Corrector> {
+    let c = rn.corrector.Corrector.new(self__cx.raw.len())
+    let args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block())
+    let (last_b, last_e) = range((match rs.seq.last(args) { .Some(t34_) => t34_, .None => return .None }))
+    let close_begin = (match node.closing_loc() { .Some(t35_) => t35_, .None => return .None }).start()
+    let end_pos = rn.cops.util.shapes.send_range(node).1
+    // fix_closing_parenthesis: remove_incorrect_closing_paren, then
+    // add_correct_closing_paren.
+    let begin = self_.incorrect_parenthesis_removal_begin(self__cx, close_begin, end_pos)
+    let end = if rs.seq.get(self__cx.raw, end_pos) == Option.Some(',') { end_pos + 1 } else { end_pos }
+    (match rs.res.ok(c.remove(begin, end)) { .Some(t36_) => t36_, .None => return .None })
+    (match rs.res.ok(c.insert_after(last_b, last_e, ")")) { .Some(t37_) => t37_, .None => return .None })
+    // remove_internal_trailing_comma
+    if self_.internal_trailing_comma_offset_from_last_arg(self__cx, last_e, close_begin) is .Some(offset) {
+        (match rs.res.ok(c.remove(last_e, last_e + offset)) { .Some(t38_) => t38_, .None => return .None })
+    }
+    // fix_external_trailing_comma: remove_incorrect_external_trailing_comma,
+    // then add_correct_external_trailing_comma.
+    if self_.external_trailing_comma_offset_from_loc_end(self__cx, end_pos) is .Some(offset) {
+        (match rs.res.ok(c.remove(end_pos, end_pos + offset)) { .Some(t39_) => t39_, .None => return .None })
+        (match rs.res.ok(c.insert_after(last_b, last_e, ",")) { .Some(t40_) => t40_, .None => return .None })
+    }
+    .Some(move c)
+}
+
+/// `incorrect_parenthesis_removal_begin`: the line break before the `)`
+/// line when `safe_to_remove_line_containing_closing_paren?` (the line is
+/// `/^ *\) {0,20},{0,1} *$/`), else the `)`. The send's last source line
+/// starts at the `)` line's start; a CRLF break is removed whole, as
+/// Parser's buffer holds it as one `\n`.
+pub fn Checker.incorrect_parenthesis_removal_begin(self_: Checker, self__cx: CheckerCx, close_begin: u64, end_pos: u64) -> u64 {
+    let start = rn.cops.util.line_start_of(self__cx.src, close_begin)
+    let line = self__cx.raw[start..std.num.max(rn.cops.util.line_end_of(self__cx.raw, close_begin), start)]
+    if safe_paren_line(line) && start > 0 {
+        let b = start - 1
+        if b > 0 && self__cx.raw[b] == '\n' && self__cx.raw[b - 1] == '\r' { b -= 1 }
+        b
+    } else { end_pos - 1 }
+}
+
+/// `internal_trailing_comma_offset_from_last_arg`: a comma after the last
+/// argument before the first line break.
+pub fn Checker.internal_trailing_comma_offset_from_last_arg(self_: Checker, self__cx: CheckerCx, last_arg_end: u64, close_begin: u64) -> Option<u64> {
+    let after = (match rs.bytes.slice(self__cx.raw, last_arg_end, close_begin) { .Some(t41_) => t41_, .None => return .None })
+    let comma = (match ({
+        let o44_: Option<u64> = .None
+        let i45_: u64 = 0
+        for x43_ in after {
+            let b = x43_
+            if (b == ',') {
+                o44_ = .Some(i45_)
+                break
+            }
+            i45_ += 1
+        }
+        o44_
+    }) { .Some(t42_) => t42_, .None => return .None })
+    let newline = (match ({
+        let o48_: Option<u64> = .None
+        let i49_: u64 = 0
+        for x47_ in after {
+            let b = x47_
+            if (b == '\n') {
+                o48_ = .Some(i49_)
+                break
+            }
+            i49_ += 1
+        }
+        o48_
+    }) { .Some(t46_) => t46_, .None => return .None })
+    (if (comma <= newline) { Option.Some(comma + 1) } else { Option<u64>.None })
+}
+
+/// `external_trailing_comma_offset_from_loc_end`: up to 20 spaces, then a
+/// comma.
+pub fn Checker.external_trailing_comma_offset_from_loc_end(self_: Checker, self__cx: CheckerCx, end_pos: u64) -> Option<u64> {
+    let offset: u64 = 0
+    while offset < 20 && rs.seq.get(self__cx.raw, end_pos + offset) == Option.Some(' ') { offset += 1 }
+    (if (rs.seq.get(self__cx.raw, end_pos + offset) == Option.Some(',')) { Option.Some(offset + 1) } else { Option<u64>.None })
+}
+
+/// `/^ *\) {0,20},{0,1} *$/` on one line.
+pub fn safe_paren_line(line: [u8]) -> bool {
+    let i = ({
+        let o51_: u64 = 0
+        for q52_ in line {
+            let b = q52_
+            if !(b == ' ') { break }
+            let x50_ = q52_
+            o51_ += 1
+        }
+        o51_
+    })
+    if rs.seq.get(line, i) != Option.Some(')') { return false }
+    i += 1
+    let spaces = ({
+        let o54_: u64 = 0
+        for q55_ in line[i..] {
+            let b = q55_
+            if !(b == ' ') { break }
+            let x53_ = q55_
+            o54_ += 1
+        }
+        o54_
+    })
+    i += spaces
+    if rs.seq.get(line, i) == Option.Some(',') {
+        // A comma is only reachable after at most 20 spaces.
+        if spaces > 20 { return false }
+        i += 1
+    }
+    ({
+        let o57_ = true
+        for x56_ in line[i..] {
+            let b = x56_
+            if !(b == ' ') {
+                o57_ = false
+                break
+            }
+        }
+        o57_
+    })
+}
+
+/// A node whose Parser `loc.end` is the `end` keyword.
+pub fn end_keyword(node: prism.Node) -> bool {
+    if node.as_def_node() is .Some(n) { end_keyword_is_end(n.end_keyword_loc()) } else if node.as_class_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_module_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_singleton_class_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_if_node() is .Some(n) { end_keyword_is_end(n.end_keyword_loc()) } else if node.as_unless_node() is .Some(n) { end_keyword_is_end(n.end_keyword_loc()) } else if node.as_while_node() is .Some(n) { end_keyword_is_end(n.end_keyword_loc()) } else if node.as_until_node() is .Some(n) { end_keyword_is_end(n.end_keyword_loc()) } else if node.as_case_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_case_match_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_begin_node() is .Some(n) {
+        n.begin_keyword_loc().is_some() && end_keyword_is_end(n.end_keyword_loc())
+    } else if node.as_for_node() is .Some(n) { end_keyword_is_end(Option.Some(n.end_keyword_loc())) } else if node.as_block_node() is .Some(n) { end_keyword_is_end(Option.Some(n.closing_loc())) } else if node.as_lambda_node() is .Some(n) { end_keyword_is_end(Option.Some(n.closing_loc())) } else { false }
+}
+
+/// A call (or `super`) with a `do ... end` block: its Parser `block`, an
+/// ancestor of the call, ends with `end`.
+pub fn block_with_end(node: prism.Node) -> bool {
+    let block = if node.as_call_node() is .Some(c) {
+        (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_super_node() is .Some(s) {
+        (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_forwarding_super_node() is .Some(s) { s.block() } else { Option<prism.BlockNode>.None }
+    (match block { .Some(b) => b.closing_loc().as_slice() == b"end", .None => false })
+}
+
+pub fn investigate_pushed(nodes: rn.cops.nodes.NodeIndex, n: u32) -> bool {
+    nodes.entered(n) || (match nodes.parent(n) { .Some(p) => ({
+        match (nodes.kind(p)) {
+            prism.Kind.ForwardingSuperNode | prism.Kind.MatchWriteNode => true
+            _ => false
+        }
+    }), .None => false })
+}
+
+pub fn argument_of_within(child: u64, l: prism.Location) -> bool { (l.start()) <= child && child < l.end() }
+
+pub fn end_keyword_is_end(l: Option<prism.Location>) -> bool { (match l { .Some(l) => l.as_slice() == b"end", .None => false }) }

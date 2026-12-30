@@ -1,0 +1,1495 @@
+/// The `MethodComplexity` mixin shared by `Metrics/AbcSize`,
+/// `Metrics/CyclomaticComplexity` and `Metrics/PerceivedComplexity`
+/// (`lib/rubocop/cop/mixin/method_complexity.rb` and
+/// `lib/rubocop/cop/metrics/utils/*.rb` in rubocop 1.92.3).
+///
+/// Upstream scores a method's body on the Parser gem's AST: the cyclomatic
+/// cops count nodes in a pre-order `each_node`, `AbcSizeCalculator` in a
+/// post-order walk. Counts only depend on which Parser nodes exist, but
+/// two pieces of state depend on the order nodes are seen in: the
+/// repeated-`&.` discount (reset by a local variable assignment) and
+/// AbcSize's repeated-attribute discount. So [Walker] walks Prism's AST
+/// in Parser's child order and reports each Parser node it reconstructs to
+/// a [Sink] on entry (pre-order) and exit (post-order). Where the two
+/// trees differ:
+///
+/// * `foo(a) { |x| b }` is `(block (send nil :foo a) (args (arg :x)) b)`:
+///   the send is complete before the block's parameters and body. A block
+///   whose parameters are numbered is a `numblock`, an `it` block an
+///   `itblock` (from Ruby 3.4; before that `it` is `(send nil :it)` and its
+///   block a plain `block`). Only `block` nodes count. A lambda (`->`) is a
+///   `block` around `(send nil :lambda)`.
+/// * `unless c then a else b end` is `(if c b a)`: the else branch first.
+/// * `a.b += 1` is `(op_asgn (send (send nil :a) :b) :+ (int 1))` and
+///   `x ||= 1` is `(or_asgn (lvasgn :x) (int 1))`: the target is a node of
+///   its own, visited before the value.
+/// * `a.b, c = 1, 2` has `(send (send nil :a) :b=)` and `(lvasgn :c)`
+///   targets; masgn target sends have no operator, so they are not setters.
+/// * A pattern guard (`in x if y`) is `(in_pattern x (if_guard y) body)`,
+///   not an `if`. Variables bound by patterns (`match_var`) and by
+///   `/(?<x>.)/ =~ s` (`match_with_lvasgn`) are not `lvasgn` nodes, and
+///   the latter's `=~` is not a send.
+/// * `/re/ =~ s` is `match_with_lvasgn` for any regexp literal without
+///   interpolation, named captures or not (Prism only has a
+///   `MatchWriteNode` with captures). Under the Parser gem (target Ruby
+///   below 3.3) interpolations of string literals still count as static,
+///   and a unary sign joins a numeric literal across whitespace:
+///   `- 1.second` is `(send (int -1) :second)`, not a `-@` send.
+/// * A `def`'s name is its token: `def ~@` is named `~@` (Prism: `~`).
+/// * `begin ... end while c` is `while_post`, which does not count.
+/// * A `rescue` (one per `begin`/body, however many clauses) and a rescue
+///   modifier are `rescue` nodes.
+namespace rn.cops.mixins.method_complexity
+
+/// `Utils::IteratingBlock::KNOWN_ITERATING_METHODS`.
+pub fn iterating(name: [u8]) -> bool {
+    if name.len() < 3 { return false }
+    match name[0] {
+        'a' => name == b"all?" || name == b"any?"
+        'b' => name == b"bsearch" || name == b"bsearch_index"
+        'c' => name == b"chain" || name == b"chunk" || name == b"chunk_while" || name == b"collect" || name == b"collect_concat" || name == b"count" || name == b"cycle" || name == b"collect!" || name == b"combination"
+        'd' => name == b"detect" || name == b"drop" || name == b"drop_while" || name == b"d_permutation" || name == b"delete_if"
+        'e' => name == b"each" || name == b"each_cons" || name == b"each_entry" || name == b"each_slice" || name == b"each_with_index" || name == b"each_with_object" || name == b"entries" || name == b"each_index" || name == b"each_key" || name == b"each_pair" || name == b"each_value"
+        'f' => name == b"filter" || name == b"filter_map" || name == b"find" || name == b"find_all" || name == b"find_index" || name == b"flat_map" || name == b"fetch" || name == b"fetch_values"
+        'g' => name == b"grep" || name == b"grep_v" || name == b"group_by"
+        'h' => name == b"has_key?"
+        'i' => name == b"inject"
+        'k' => name == b"keep_if"
+        'l' => name == b"lazy"
+        'm' => name == b"map" || name == b"max" || name == b"max_by" || name == b"min" || name == b"min_by" || name == b"minmax" || name == b"minmax_by" || name == b"map!" || name == b"merge" || name == b"merge!"
+        'n' => name == b"none?"
+        'o' => name == b"one?"
+        'p' => name == b"partition" || name == b"permutation" || name == b"product"
+        'r' => name == b"reduce" || name == b"reject" || name == b"reverse_each" || name == b"reject!" || name == b"repeat" || name == b"repeated_combination"
+        's' => name == b"select" || name == b"slice_after" || name == b"slice_before" || name == b"slice_when" || name == b"sort" || name == b"sort_by" || name == b"sum" || name == b"select!" || name == b"sort!"
+        't' => name == b"take" || name == b"take_while" || name == b"tally" || name == b"to_h" || name == b"transform_keys" || name == b"transform_keys!" || name == b"transform_values" || name == b"transform_values!"
+        'u' => name == b"uniq"
+        'w' => name == b"with_index" || name == b"with_object"
+        'z' => name == b"zip"
+        _ => false
+    }
+}
+
+/// `Node::COMPARISON_OPERATORS`.
+pub fn comparison(name: [u8]) -> bool {
+    name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">=" || name == b">" || name == b"<"
+}
+
+/// A name that `capturing_variable?` accepts.
+pub fn capturing(name: [u8]) -> bool { !name.is_empty() && name[0] != '_' }
+
+/// What the scorers need to know about the file.
+@derive(Copy)
+pub struct Ctx {
+    pub src: view Vec<u8>
+    /// `Config#it_block` (target Ruby 3.4+ under a Prism engine): `it` is a
+    /// local variable of an `itblock`.
+    pub ruby34: bool
+    /// Parsed with `parser_prism` (Prism's Parser translation) rather than
+    /// the Parser gem.
+    pub prism: bool
+    pub legacy_static_regexp: bool
+    /// The file's path: Parser's `__FILE__` is a `str` holding it.
+    pub path: view str
+}
+
+/// A Parser `send`/`csend`.
+@derive(Copy)
+pub struct SendEv {
+    pub csend: bool
+    pub name: [u8]
+    /// `None` for an absent receiver.
+    pub recv: Option<prism.Node>
+    /// Any argument, a `block_pass` included.
+    pub has_args: bool
+    /// `setter_method?`: the send has an `=` operator (`a.b = 1`, `a[i] = 1`).
+    pub setter: bool
+}
+
+/// A Parser node the scorers look at.
+pub enum Ev {
+    /// `if` (also `elsif`, `unless`, ternaries and modifiers).
+    /// `perceived`: PerceivedComplexity's score, 2 with an `else`/`elsif`
+    /// branch. `else_kw`: `loc.else` is the `else` keyword (AbcSize counts it).
+    If { perceived: u32, else_kw: bool }
+    /// `while` / `until` (not their `begin ... end` forms).
+    Loop
+    For
+    /// A Parser `block` (not `numblock`/`itblock`).
+    Block { iterating: bool }
+    BlockPass { iterating: bool }
+    Rescue
+    When
+    InPattern
+    AndOr
+    /// `case` with PerceivedComplexity's score.
+    Case { score: u32 }
+    CaseMatch { score: u32 }
+    Lvasgn { name: [u8] }
+    /// `ivasgn`/`cvasgn`/`gvasgn`, with the root key of the variable.
+    VarAsgn { key: Vec<u8> }
+    Casgn
+    Send(SendEv)
+    Yield
+    Arg { capturing: bool }
+    /// `masgn`, with the targets AbcSize counts as assignments.
+    Masgn { miscount: u32 }
+    /// `op_asgn` / `or_asgn` / `and_asgn`. `cond`: `or_asgn` / `and_asgn`
+    /// (conditions), not `op_asgn`. `update`: the repeated-attribute update,
+    /// the receiver (`None` for an absent one) and the attribute deleted
+    /// under it.
+    Shorthand { cond: bool, miscount: u32, update: Option<(Option<prism.Node>, [u8])> }
+}
+
+pub trait Sink {
+    fn enter(mut self_: Self, ev: Ev)
+    fn leave(mut self_: Self, ev: Ev)
+}
+
+/// Walks a method body in Parser's order, reporting [Ev]s.
+pub struct Walker<S> {
+    pub sink: S
+    pub ruby34: bool
+    pub prism: bool
+    legacy_static_regexp: bool
+    /// Inside a pattern, where local variable targets are `match_var`.
+    pattern: u32
+}
+
+pub fn Walker.new<S: Sink>(move sink: S, ctx: Ctx) -> Walker<S> {
+    Walker { sink: move sink, ruby34: ctx.ruby34, prism: ctx.prism, legacy_static_regexp: ctx.legacy_static_regexp, pattern: 0 }
+}
+
+/// Whether the value of a shorthand assignment is a node that responds to
+/// `setter_method?` without being a setter (`MethodDispatchNode`: send,
+/// csend, super, zsuper, yield, defined?), which AbcSize counts as an
+/// assignment.
+priv fn rhs_dispatch(value: prism.Node, ruby34: bool, parser_prism: bool, legacy: bool) -> bool {
+    if value.as_call_node() is .Some(c) {
+        let name = c.name().as_slice()
+        let block = c.block()
+        if c.is_attribute_write() || is_block_node(block) { return false }
+        let plain = c.call_operator_loc().is_none() && block.is_none()
+        // `/re/ =~ s` is `match_with_lvasgn`, not a send.
+        if name == b"=~" && plain && c.receiver() is .Some(r) && rn.cops.util.shapes.static_regexp(r, legacy) { return false }
+        // The Parser gem folds `- 1` into `(int -1)`.
+        if !parser_prism && (name == b"-@" || name == b"+@") && plain && c.arguments().is_none() && c.receiver() is .Some(r) && is_numeric_literal(r) { return false }
+        return true
+    }
+    if value.as_super_node() is .Some(s) { return !is_block_node(s.block()) }
+    if value.as_forwarding_super_node() is .Some(s) { return s.block().is_none() }
+    match value.kind() {
+        .YieldNode | .DefinedNode => true
+        .ItLocalVariableReadNode => !ruby34
+        _ => false
+    }
+}
+
+priv fn is_block_node(b: Option<prism.Node>) -> bool {
+    if b is .Some(n) { n.as_block_node().is_some() } else { false }
+}
+
+priv fn is_numeric_literal(n: prism.Node) -> bool {
+    match n.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        _ => false
+    }
+}
+
+pub fn Walker.leaf<S: Sink>(mut self_: Walker<S>, ev: Ev) {
+    self_.sink.enter(ev)
+    self_.sink.leave(ev)
+}
+
+/// Whether a block with these parameters is a Parser `block`.
+pub fn Walker.plain_block<S: Sink>(self_: Walker<S>, params: Option<prism.Node>) -> bool {
+    if params is .Some(p) {
+        match p.kind() {
+            .NumberedParametersNode => false
+            .ItParametersNode => !self_.ruby34
+            _ => true
+        }
+    } else { true }
+}
+
+priv fn Walker.opt<S: Sink>(mut self_: Walker<S>, node: Option<prism.Node>) {
+    if node is .Some(n) { self_.visit(n) }
+}
+
+pub fn Walker.visit_args<S: Sink>(mut self_: Walker<S>, args: Option<prism.ArgumentsNode>) {
+    if args is .Some(a) { self_.visit(a.as_node()) }
+}
+
+priv fn Walker.stmts<S: Sink>(mut self_: Walker<S>, s: Option<prism.StatementsNode>) {
+    if s is .Some(n) { self_.visit(n.as_node()) }
+}
+
+/// Visits a node's children, in order.
+priv fn Walker.visit_below<S: Sink>(mut self_: Walker<S>, node: prism.Node) {
+    let x = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let id = node.index()
+    let at = id + 1
+    let end = x.end(id)
+    while at < end {
+        self_.visit(x.node(at))
+        at = x.end(at)
+    }
+}
+
+priv fn Walker.block_pass<S: Sink>(mut self_: Walker<S>, ba: prism.BlockArgumentNode, iterating: bool) {
+    let ev = Ev.BlockPass { iterating }
+    self_.sink.enter(ev)
+    self_.opt(ba.expression())
+    self_.sink.leave(ev)
+}
+
+/// A shorthand assignment to a variable: the target, then the value.
+priv fn Walker.var_shorthand<S: Sink>(mut self_: Walker<S>, cond: bool, target: Ev, value: prism.Node) {
+    let ev = Ev.Shorthand { cond, miscount: self_.miscount(value), update: .None }
+    self_.sink.enter(ev)
+    self_.leaf(target)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+priv fn Walker.miscount<S: Sink>(self_: Walker<S>, value: prism.Node) -> u32 {
+    if rhs_dispatch(value, self_.ruby34, self_.prism, self_.legacy_static_regexp) { 1 } else { 0 }
+}
+
+/// `a.b op= v` (Call*WriteNode).
+priv fn Walker.call_shorthand<S: Sink>(mut self_: Walker<S>, cond: bool, recv: Option<prism.Node>, csend: bool, name: [u8], value: prism.Node) {
+    let ev = Ev.Shorthand { cond, miscount: 1 + self_.miscount(value), update: .Some((recv, name)) }
+    self_.sink.enter(ev)
+    let send = Ev.Send(SendEv { csend, name, recv, has_args: false, setter: false })
+    self_.sink.enter(send)
+    self_.opt(recv)
+    self_.sink.leave(send)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+/// `a[i] op= v` (Index*WriteNode).
+priv fn Walker.index_shorthand<S: Sink>(mut self_: Walker<S>, cond: bool, recv: Option<prism.Node>, csend: bool, args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, value: prism.Node) {
+    let ev = Ev.Shorthand { cond, miscount: 1 + self_.miscount(value), update: .Some((recv, b"[]")) }
+    self_.sink.enter(ev)
+    let has_args = (if args is .Some(a) { !a.arguments().is_empty() } else { false }) || block.is_some()
+    let send = Ev.Send(SendEv { csend, name: b"[]", recv, has_args, setter: false })
+    self_.sink.enter(send)
+    self_.opt(recv)
+    self_.visit_args(args)
+    if block is .Some(b) { self_.block_pass(b, false) }
+    self_.sink.leave(send)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+/// `X op= v`.
+priv fn Walker.const_shorthand<S: Sink>(mut self_: Walker<S>, cond: bool, name: [u8], value: prism.Node) {
+    let ev = Ev.Shorthand { cond, miscount: self_.miscount(value), update: .Some((.None, name)) }
+    self_.sink.enter(ev)
+    self_.leaf(Ev.Casgn)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+/// `A::X op= v`.
+priv fn Walker.const_path_shorthand<S: Sink>(mut self_: Walker<S>, cond: bool, target: prism.ConstantPathNode, value: prism.Node) {
+    let parent = target.parent()
+    let name: [u8] = if target.name() is .Some(n) { n.as_slice() } else { b"" }
+    // `::X ||= v`: a `cbase` receiver is not a root, so no update.
+    let update: Option<(Option<prism.Node>, [u8])> = if parent is .Some(p) { .Some((.Some(p), name)) } else { .None }
+    let ev = Ev.Shorthand { cond, miscount: self_.miscount(value), update }
+    self_.sink.enter(ev)
+    self_.sink.enter(Ev.Casgn)
+    self_.opt(parent)
+    self_.sink.leave(Ev.Casgn)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+priv fn Walker.param<S: Sink>(mut self_: Walker<S>, name: Option<prism.ConstantId>) {
+    let named = if name is .Some(n) { capturing(n.as_slice()) } else { false }
+    self_.leaf(Ev.Arg { capturing: named })
+}
+
+/// Visits a pattern (`match_var`s are not assignments).
+priv fn Walker.visit_pattern<S: Sink>(mut self_: Walker<S>, node: prism.Node) {
+    self_.pattern += 1
+    self_.visit(node)
+    self_.pattern -= 1
+}
+
+/// Visits the children of code nested in a pattern (a pin, a lambda).
+priv fn Walker.outside_pattern<S: Sink>(mut self_: Walker<S>, node: prism.Node) {
+    let saved = self_.pattern
+    self_.pattern = 0
+    self_.visit_below(node)
+    self_.pattern = saved
+}
+
+/// Whether an expression starts with a numeric literal that a unary sign
+/// before it joins (through method calls on it, not through operators:
+/// `- 2 ** 2` stays `-@`).
+pub fn leading_numeric(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(c) {
+        return c.call_operator_loc().is_some() && c.receiver() is .Some(r) && leading_numeric(r)
+    }
+    is_numeric_literal(node)
+}
+
+/// `MasgnNode#assignments` that respond to `setter_method?` (the target
+/// sends, which are not setters).
+priv fn masgn_miscount(lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) -> u32 {
+    let n: u32 = 0
+    for i in 0..lefts.len() { n += target_miscount(lefts.at(i)) }
+    if rest is .Some(r) { n += target_miscount(r) }
+    for i in 0..rights.len() { n += target_miscount(rights.at(i)) }
+    n
+}
+
+priv fn is_target_send(n: prism.Node) -> bool {
+    match n.kind() {
+        .CallTargetNode | .IndexTargetNode => true
+        _ => false
+    }
+}
+
+priv fn target_miscount(n: prism.Node) -> u32 {
+    if is_target_send(n) { return 1 }
+    if n.as_multi_target_node() is .Some(m) { return masgn_miscount(m.lefts(), m.rest(), m.rights()) }
+    if n.as_splat_node() is .Some(s) && s.expression() is .Some(e) && is_target_send(e) { return 1 }
+    0
+}
+
+priv fn var_asgn(kind: u8, name: [u8]) -> Ev { Ev.VarAsgn { key: keyed(kind, name) } }
+
+priv fn Walker.var_write<S: Sink>(mut self_: Walker<S>, ev: Ev, value: prism.Node) {
+    self_.sink.enter(ev)
+    self_.visit(value)
+    self_.sink.leave(ev)
+}
+
+priv fn Walker.around<S: Sink>(mut self_: Walker<S>, ev: Ev, node: prism.Node) {
+    self_.sink.enter(ev)
+    self_.visit_below(node)
+    self_.sink.leave(ev)
+}
+
+pub fn Walker.visit<S: Sink>(mut self_: Walker<S>, node: prism.Node) {
+    match node.kind() {
+        .CallNode => { if node.as_call_node() is .Some(n) { self_.visit_call_node(n) } }
+        .LambdaNode => { if node.as_lambda_node() is .Some(n) { self_.visit_lambda_node(n) } }
+        .SuperNode => { if node.as_super_node() is .Some(n) { self_.visit_super_node(n) } }
+        .ForwardingSuperNode => {
+            if node.as_forwarding_super_node() is .Some(n) && n.block() is .Some(b) {
+                let plain = self_.plain_block(b.parameters())
+                let bev = Ev.Block { iterating: false }
+                if plain { self_.sink.enter(bev) }
+                self_.visit_below(b.as_node())
+                if plain { self_.sink.leave(bev) }
+            }
+        }
+        .YieldNode => self_.around(Ev.Yield, node)
+        .ItLocalVariableReadNode => {
+            if !self_.ruby34 {
+                self_.leaf(Ev.Send(SendEv { csend: false, name: b"it", recv: .None, has_args: false, setter: false }))
+            }
+        }
+        // (match_with_lvasgn (regexp ...) value): no send, no lvasgn.
+        .MatchWriteNode => {
+            if node.as_match_write_node() is .Some(n) {
+                let call = n.call()
+                self_.opt(call.receiver())
+                self_.visit_args(call.arguments())
+            }
+        }
+        .IfNode => { if node.as_if_node() is .Some(n) { self_.visit_if_node(n) } }
+        .UnlessNode => {
+            if node.as_unless_node() is .Some(n) {
+                let els = n.else_clause()
+                let ev = Ev.If { perceived: if els.is_some() { 2 } else { 1 }, else_kw: els.is_some() }
+                self_.sink.enter(ev)
+                self_.visit(n.predicate())
+                if els is .Some(e) { self_.visit(e.as_node()) }
+                self_.stmts(n.statements())
+                self_.sink.leave(ev)
+            }
+        }
+        .WhileNode => {
+            if node.as_while_node() is .Some(n) && !n.is_begin_modifier() { self_.around(Ev.Loop, node) } else { self_.visit_below(node) }
+        }
+        .UntilNode => {
+            if node.as_until_node() is .Some(n) && !n.is_begin_modifier() { self_.around(Ev.Loop, node) } else { self_.visit_below(node) }
+        }
+        .ForNode => self_.around(Ev.For, node)
+        .BeginNode => { if node.as_begin_node() is .Some(n) { self_.visit_begin_node(n) } }
+        .RescueModifierNode => self_.around(Ev.Rescue, node)
+        .AndNode | .OrNode => self_.around(Ev.AndOr, node)
+        .CaseNode => {
+            if node.as_case_node() is .Some(n) {
+                let has_else = if n.else_clause() is .Some(e) { e.statements().is_some() } else { false }
+                let branches: u32 = n.conditions().len().to_u32() + (if has_else { 1u32 } else { 0u32 })
+                let score = if n.predicate().is_none() { branches } else { ((branches.to_f64() * 0.2) + 0.8).round().to_u32() }
+                self_.around(Ev.Case { score }, node)
+            }
+        }
+        .WhenNode => self_.around(Ev.When, node)
+        .CaseMatchNode => {
+            if node.as_case_match_node() is .Some(n) {
+                // In tenths: 2 for a simple `in`, 10 for another, 2 for any
+                // `else` (an empty one is an `empty_else` node, which counts).
+                // The total is even, so it never rounds from a tie.
+                let tenths: u32 = 0
+                let conditions = n.conditions()
+                for i in 0..conditions.len() {
+                    tenths += if conditions.at(i).as_in_node() is .Some(c) && simple_in_pattern(c.pattern()) { 2u32 } else { 10u32 }
+                }
+                if n.else_clause().is_some() { tenths += 2 }
+                self_.around(Ev.CaseMatch { score: (tenths + 5) / 10 }, node)
+            }
+        }
+        .InNode => { if node.as_in_node() is .Some(n) { self_.visit_in_node(n) } }
+        .MatchPredicateNode => {
+            if node.as_match_predicate_node() is .Some(n) {
+                self_.visit(n.value())
+                self_.visit_pattern(n.pattern())
+            }
+        }
+        .MatchRequiredNode => {
+            if node.as_match_required_node() is .Some(n) {
+                self_.visit(n.value())
+                self_.visit_pattern(n.pattern())
+            }
+        }
+        .PinnedExpressionNode | .PinnedVariableNode => self_.outside_pattern(node)
+
+        // Assignments.
+        .LocalVariableWriteNode => {
+            if node.as_local_variable_write_node() is .Some(n) { self_.var_write(Ev.Lvasgn { name: n.name().as_slice() }, n.value()) }
+        }
+        .LocalVariableTargetNode => {
+            if self_.pattern == 0 && node.as_local_variable_target_node() is .Some(n) { self_.leaf(Ev.Lvasgn { name: n.name().as_slice() }) }
+        }
+        .LocalVariableOperatorWriteNode => {
+            if node.as_local_variable_operator_write_node() is .Some(n) { self_.var_shorthand(false, Ev.Lvasgn { name: n.name().as_slice() }, n.value()) }
+        }
+        .LocalVariableOrWriteNode => {
+            if node.as_local_variable_or_write_node() is .Some(n) { self_.var_shorthand(true, Ev.Lvasgn { name: n.name().as_slice() }, n.value()) }
+        }
+        .LocalVariableAndWriteNode => {
+            if node.as_local_variable_and_write_node() is .Some(n) { self_.var_shorthand(true, Ev.Lvasgn { name: n.name().as_slice() }, n.value()) }
+        }
+        .InstanceVariableWriteNode => { if node.as_instance_variable_write_node() is .Some(n) { self_.var_write(var_asgn('i', n.name().as_slice()), n.value()) } }
+        .InstanceVariableTargetNode => { if node.as_instance_variable_target_node() is .Some(n) { self_.leaf(var_asgn('i', n.name().as_slice())) } }
+        .InstanceVariableOperatorWriteNode => { if node.as_instance_variable_operator_write_node() is .Some(n) { self_.var_shorthand(false, var_asgn('i', n.name().as_slice()), n.value()) } }
+        .InstanceVariableOrWriteNode => { if node.as_instance_variable_or_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('i', n.name().as_slice()), n.value()) } }
+        .InstanceVariableAndWriteNode => { if node.as_instance_variable_and_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('i', n.name().as_slice()), n.value()) } }
+        .ClassVariableWriteNode => { if node.as_class_variable_write_node() is .Some(n) { self_.var_write(var_asgn('c', n.name().as_slice()), n.value()) } }
+        .ClassVariableTargetNode => { if node.as_class_variable_target_node() is .Some(n) { self_.leaf(var_asgn('c', n.name().as_slice())) } }
+        .ClassVariableOperatorWriteNode => { if node.as_class_variable_operator_write_node() is .Some(n) { self_.var_shorthand(false, var_asgn('c', n.name().as_slice()), n.value()) } }
+        .ClassVariableOrWriteNode => { if node.as_class_variable_or_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('c', n.name().as_slice()), n.value()) } }
+        .ClassVariableAndWriteNode => { if node.as_class_variable_and_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('c', n.name().as_slice()), n.value()) } }
+        .GlobalVariableWriteNode => { if node.as_global_variable_write_node() is .Some(n) { self_.var_write(var_asgn('g', n.name().as_slice()), n.value()) } }
+        .GlobalVariableTargetNode => { if node.as_global_variable_target_node() is .Some(n) { self_.leaf(var_asgn('g', n.name().as_slice())) } }
+        .GlobalVariableOperatorWriteNode => { if node.as_global_variable_operator_write_node() is .Some(n) { self_.var_shorthand(false, var_asgn('g', n.name().as_slice()), n.value()) } }
+        .GlobalVariableOrWriteNode => { if node.as_global_variable_or_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('g', n.name().as_slice()), n.value()) } }
+        .GlobalVariableAndWriteNode => { if node.as_global_variable_and_write_node() is .Some(n) { self_.var_shorthand(true, var_asgn('g', n.name().as_slice()), n.value()) } }
+        .ConstantWriteNode => { if node.as_constant_write_node() is .Some(n) { self_.var_write(Ev.Casgn, n.value()) } }
+        .ConstantTargetNode => self_.leaf(Ev.Casgn)
+        .ConstantPathWriteNode => {
+            if node.as_constant_path_write_node() is .Some(n) {
+                self_.sink.enter(Ev.Casgn)
+                self_.opt(n.target().parent())
+                self_.visit(n.value())
+                self_.sink.leave(Ev.Casgn)
+            }
+        }
+        .ConstantPathTargetNode => {
+            if node.as_constant_path_target_node() is .Some(n) {
+                self_.sink.enter(Ev.Casgn)
+                self_.opt(n.parent())
+                self_.sink.leave(Ev.Casgn)
+            }
+        }
+        .ConstantOperatorWriteNode => { if node.as_constant_operator_write_node() is .Some(n) { self_.const_shorthand(false, n.name().as_slice(), n.value()) } }
+        .ConstantPathOperatorWriteNode => { if node.as_constant_path_operator_write_node() is .Some(n) { self_.const_path_shorthand(false, n.target(), n.value()) } }
+        .CallOperatorWriteNode => { if node.as_call_operator_write_node() is .Some(n) { self_.call_shorthand(false, n.receiver(), n.is_safe_navigation(), n.read_name().as_slice(), n.value()) } }
+        .IndexOperatorWriteNode => { if node.as_index_operator_write_node() is .Some(n) { self_.index_shorthand(false, n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.value()) } }
+        .ConstantOrWriteNode => { if node.as_constant_or_write_node() is .Some(n) { self_.const_shorthand(true, n.name().as_slice(), n.value()) } }
+        .ConstantPathOrWriteNode => { if node.as_constant_path_or_write_node() is .Some(n) { self_.const_path_shorthand(true, n.target(), n.value()) } }
+        .CallOrWriteNode => { if node.as_call_or_write_node() is .Some(n) { self_.call_shorthand(true, n.receiver(), n.is_safe_navigation(), n.read_name().as_slice(), n.value()) } }
+        .IndexOrWriteNode => { if node.as_index_or_write_node() is .Some(n) { self_.index_shorthand(true, n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.value()) } }
+        .ConstantAndWriteNode => { if node.as_constant_and_write_node() is .Some(n) { self_.const_shorthand(true, n.name().as_slice(), n.value()) } }
+        .ConstantPathAndWriteNode => { if node.as_constant_path_and_write_node() is .Some(n) { self_.const_path_shorthand(true, n.target(), n.value()) } }
+        .CallAndWriteNode => { if node.as_call_and_write_node() is .Some(n) { self_.call_shorthand(true, n.receiver(), n.is_safe_navigation(), n.read_name().as_slice(), n.value()) } }
+        .IndexAndWriteNode => { if node.as_index_and_write_node() is .Some(n) { self_.index_shorthand(true, n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.value()) } }
+        .MultiWriteNode => {
+            if node.as_multi_write_node() is .Some(n) { self_.around(Ev.Masgn { miscount: masgn_miscount(n.lefts(), n.rest(), n.rights()) }, node) }
+        }
+        .CallTargetNode => {
+            if node.as_call_target_node() is .Some(n) {
+                let recv = n.receiver()
+                let send = Ev.Send(SendEv { csend: n.is_safe_navigation(), name: n.name().as_slice(), recv: .Some(recv), has_args: false, setter: false })
+                self_.sink.enter(send)
+                self_.visit(recv)
+                self_.sink.leave(send)
+            }
+        }
+        .IndexTargetNode => {
+            if node.as_index_target_node() is .Some(n) {
+                let recv = n.receiver()
+                let args = n.arguments()
+                let block = n.block()
+                let has_args = (if args is .Some(a) { !a.arguments().is_empty() } else { false }) || block.is_some()
+                let send = Ev.Send(SendEv { csend: n.is_safe_navigation(), name: b"[]=", recv: .Some(recv), has_args, setter: false })
+                self_.sink.enter(send)
+                self_.visit(recv)
+                self_.visit_args(args)
+                if block is .Some(b) { self_.block_pass(b, false) }
+                self_.sink.leave(send)
+            }
+        }
+
+        // Parameters.
+        .RestParameterNode => { if node.as_rest_parameter_node() is .Some(n) { self_.param(n.name()) } }
+        .RequiredParameterNode => { if node.as_required_parameter_node() is .Some(n) { self_.param(.Some(n.name())) } }
+        .RequiredKeywordParameterNode => { if node.as_required_keyword_parameter_node() is .Some(n) { self_.param(.Some(n.name())) } }
+        .KeywordRestParameterNode => { if node.as_keyword_rest_parameter_node() is .Some(n) { self_.param(n.name()) } }
+        .BlockParameterNode => { if node.as_block_parameter_node() is .Some(n) { self_.param(n.name()) } }
+        .BlockLocalVariableNode => { if node.as_block_local_variable_node() is .Some(n) { self_.param(.Some(n.name())) } }
+        .OptionalParameterNode => {
+            if node.as_optional_parameter_node() is .Some(n) {
+                self_.visit(n.value())
+                self_.param(.Some(n.name()))
+            }
+        }
+        .OptionalKeywordParameterNode => {
+            if node.as_optional_keyword_parameter_node() is .Some(n) {
+                self_.visit(n.value())
+                self_.param(.Some(n.name()))
+            }
+        }
+        _ => self_.visit_below(node)
+    }
+}
+
+priv fn Walker.visit_call_node<S: Sink>(mut self_: Walker<S>, node: prism.CallNode) {
+    let name = node.name().as_slice()
+    let recv = node.receiver()
+    let args = node.arguments()
+    let block = node.block()
+    // `/re/ =~ s` is (match_with_lvasgn (regexp ...) s), not a send,
+    // whether or not the regexp has named captures.
+    if name == b"=~" && node.call_operator_loc().is_none() && block.is_none() && recv is .Some(r) && rn.cops.util.shapes.static_regexp(r, self_.legacy_static_regexp) {
+        self_.visit(r)
+        self_.visit_args(args)
+        return
+    }
+    // The Parser gem folds a unary sign into a numeric literal even
+    // across whitespace: `- 1.second` is (send (int -1) :second),
+    // where Prism has `-@` applied to `1.second`.
+    if !self_.prism && (name == b"-@" || name == b"+@") && node.call_operator_loc().is_none() && args.is_none() && block.is_none() && recv is .Some(r) && leading_numeric(r) {
+        self_.visit(r)
+        return
+    }
+    let pass: Option<prism.BlockArgumentNode> = if block is .Some(b) { b.as_block_argument_node() } else { .None }
+    let has_args = (if args is .Some(a) { !a.arguments().is_empty() } else { false }) || pass.is_some()
+    let send = Ev.Send(SendEv { csend: node.is_safe_navigation(), name, recv, has_args, setter: node.is_attribute_write() })
+    if block is .Some(bn) && bn.as_block_node() is .Some(b) {
+        let plain = self_.plain_block(b.parameters())
+        let bev = Ev.Block { iterating: iterating(name) }
+        if plain { self_.sink.enter(bev) }
+        self_.sink.enter(send)
+        self_.opt(recv)
+        self_.visit_args(args)
+        self_.sink.leave(send)
+        self_.visit_below(b.as_node())
+        if plain { self_.sink.leave(bev) }
+    } else {
+        self_.sink.enter(send)
+        self_.opt(recv)
+        self_.visit_args(args)
+        if pass is .Some(ba) { self_.block_pass(ba, iterating(name)) }
+        self_.sink.leave(send)
+    }
+}
+
+priv fn Walker.visit_lambda_node<S: Sink>(mut self_: Walker<S>, node: prism.LambdaNode) {
+    let plain = self_.plain_block(node.parameters())
+    let bev = Ev.Block { iterating: false }
+    if plain { self_.sink.enter(bev) }
+    self_.leaf(Ev.Send(SendEv { csend: false, name: b"lambda", recv: .None, has_args: false, setter: false }))
+    self_.outside_pattern(node.as_node())
+    if plain { self_.sink.leave(bev) }
+}
+
+priv fn Walker.visit_super_node<S: Sink>(mut self_: Walker<S>, node: prism.SuperNode) {
+    let block = node.block()
+    let blk: Option<prism.BlockNode> = if block is .Some(b) { b.as_block_node() } else { .None }
+    let plain = if blk is .Some(b) { self_.plain_block(b.parameters()) } else { false }
+    let bev = Ev.Block { iterating: false }
+    if plain { self_.sink.enter(bev) }
+    self_.visit_args(node.arguments())
+    if block is .Some(b) && b.as_block_argument_node() is .Some(ba) { self_.block_pass(ba, false) }
+    if blk is .Some(b) { self_.visit_below(b.as_node()) }
+    if plain { self_.sink.leave(bev) }
+}
+
+priv fn Walker.visit_if_node<S: Sink>(mut self_: Walker<S>, node: prism.IfNode) {
+    let kw = node.if_keyword_loc()
+    let ternary = kw.is_none()
+    let elsif = if kw is .Some(k) { k.as_slice() == b"elsif" } else { false }
+    let sub = node.subsequent()
+    let else_kw = if sub is .Some(s) && s.as_else_node() is .Some(e) { e.else_keyword_loc().as_slice() == b"else" } else { false }
+    let ev = Ev.If { perceived: if !ternary && !elsif && sub.is_some() { 2 } else { 1 }, else_kw }
+    self_.around(ev, node.as_node())
+}
+
+priv fn Walker.visit_begin_node<S: Sink>(mut self_: Walker<S>, node: prism.BeginNode) {
+    if node.rescue_clause().is_none() {
+        self_.visit_below(node.as_node())
+        return
+    }
+    // (ensure (rescue body resbody... else) ensure_body)
+    self_.sink.enter(Ev.Rescue)
+    self_.stmts(node.statements())
+    if node.rescue_clause() is .Some(r) { self_.visit(r.as_node()) }
+    if node.else_clause() is .Some(e) { self_.visit(e.as_node()) }
+    self_.sink.leave(Ev.Rescue)
+    if node.ensure_clause() is .Some(e) { self_.visit(e.as_node()) }
+}
+
+priv fn Walker.visit_in_node<S: Sink>(mut self_: Walker<S>, node: prism.InNode) {
+    self_.sink.enter(Ev.InPattern)
+    let pattern = node.pattern()
+    if pattern.as_if_node() is .Some(g) {
+        if g.statements() is .Some(s) { self_.visit_pattern(s.as_node()) }
+        self_.visit(g.predicate())
+    } else if pattern.as_unless_node() is .Some(g) {
+        if g.statements() is .Some(s) { self_.visit_pattern(s.as_node()) }
+        self_.visit(g.predicate())
+    } else {
+        self_.visit_pattern(pattern)
+    }
+    self_.stmts(node.statements())
+    self_.sink.leave(Ev.InPattern)
+}
+
+/// `PerceivedComplexity#simple_in_pattern?`: no guard, and the pattern is
+/// a literal or a constant.
+priv fn simple_in_pattern(pattern: prism.Node) -> bool {
+    match pattern.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .IntegerNode | .FloatNode | .SymbolNode | .InterpolatedSymbolNode | .ArrayNode | .HashNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .TrueNode | .FalseNode | .NilNode | .RangeNode | .ImaginaryNode | .RationalNode | .SourceFileNode | .SourceLineNode => true
+        // Parser has `__ENCODING__` as (const (const nil :Encoding) :UTF_8).
+        .SourceEncodingNode | .ConstantReadNode | .ConstantPathNode => true
+        _ => false
+    }
+}
+
+/// `RepeatedCsendDiscount`: the first `&.` on a local variable counts, later
+/// ones on the same variable do not until it is assigned again.
+pub struct CsendMemo {
+    seen: Set<Vec<u8>>
+}
+
+pub fn CsendMemo.default() -> CsendMemo { CsendMemo { seen: Set.new() } }
+
+/// `discount_for_repeated_csend?` for a csend with this receiver.
+pub fn CsendMemo.repeated(mut self_: CsendMemo, recv: Option<prism.Node>, ruby34: bool) -> bool {
+    let .Some(r) = recv else { return false }
+    let name: [u8] = if r.as_local_variable_read_node() is .Some(l) {
+        l.name().as_slice()
+    } else if ruby34 && r.kind() == prism.Kind.ItLocalVariableReadNode {
+        b"it"
+    } else {
+        return false
+    }
+    !self_.seen.insert(name.to_vec())
+}
+
+/// `reset_on_lvasgn`.
+pub fn CsendMemo.reset(mut self_: CsendMemo, name: [u8]) {
+    if self_.seen.len() == 0 { return }
+    let _ = self_.seen.remove(name.to_vec())
+}
+
+// Scoring.
+
+/// CyclomaticComplexity (`perceived: false`) or PerceivedComplexity.
+pub struct CyclomaticScore {
+    pub perceived: bool
+    pub ruby34: bool
+    pub score: u32
+    csend: CsendMemo
+}
+
+pub fn CyclomaticScore.new(perceived: bool, ruby34: bool) -> CyclomaticScore {
+    CyclomaticScore { perceived, ruby34, score: 1, csend: CsendMemo.default() }
+}
+
+impl Sink for CyclomaticScore {
+    fn enter(mut self_: CyclomaticScore, ev: Ev) {
+        let p = self_.perceived
+        let add: u32 = match ev {
+            Ev.Lvasgn { name } => {
+                self_.csend.reset(name)
+                0u32
+            }
+            Ev.If { perceived, .. } => if p { perceived } else { 1u32 }
+            Ev.Loop | Ev.For | Ev.Rescue | Ev.AndOr => 1u32
+            Ev.Block { iterating } => if iterating { 1u32 } else { 0u32 }
+            Ev.BlockPass { iterating } => if iterating { 1u32 } else { 0u32 }
+            Ev.When | Ev.InPattern => if p { 0u32 } else { 1u32 }
+            Ev.Case { score } => if p { score } else { 0u32 }
+            Ev.CaseMatch { score } => if p { score } else { 0u32 }
+            Ev.Shorthand { cond, .. } => if cond { 1u32 } else { 0u32 }
+            Ev.Send(s) => if s.csend && !self_.csend.repeated(s.recv, self_.ruby34) { 1u32 } else { 0u32 }
+            _ => 0u32
+        }
+        self_.score += add
+    }
+
+    fn leave(mut self_: CyclomaticScore, ev: Ev) {}
+}
+
+/// `AbcSizeCalculator` (with `RepeatedAttributeDiscount` when `discount`).
+pub struct AbcScore {
+    ctx: Ctx
+    discount: bool
+    /// The attributes `RepeatedAttributeDiscount` has seen: a tree of method
+    /// names under root keys (`self`, which an absent receiver shares, a
+    /// variable, or a constant). Node 0 is the top; each maps a name to the
+    /// node under it.
+    known: Vec<Map<Vec<u8>, u64>>
+    csend: CsendMemo
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+pub fn AbcScore.new(ctx: Ctx, discount: bool) -> AbcScore {
+    let known: Vec<Map<Vec<u8>, u64>> = []
+    if discount {
+        let top: Map<Vec<u8>, u64> = Map.new()
+        top.insert(std.bytes.of_str("self"), 1)
+        known.push(move top)
+        known.push(Map.new())
+    }
+    AbcScore { ctx, discount, known: move known, csend: CsendMemo.default(), a: 0, b: 0, c: 0 }
+}
+
+priv fn keyed(kind: u8, name: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity(name.len() + 2)
+    k.push(kind)
+    k.push(':')
+    k.push_bytes(name)
+    move k
+}
+
+priv fn one_key(move k: Vec<u8>) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    out.push(move k)
+    .Some(move out)
+}
+
+/// `find_attributes` for an expression: its root key and the
+/// attribute names from the root outwards, or `None` when it does not
+/// end in a root.
+priv fn AbcScore.path(self_: AbcScore, node: Option<prism.Node>) -> Option<Vec<Vec<u8>>> {
+    let .Some(node) = node else { return one_key(std.bytes.of_str("self")) }
+    if node.as_call_node() is .Some(c) {
+        // A call with arguments is not an attribute; one with a
+        // block is a `block` node.
+        if c.block().is_some() { return .None }
+        if c.arguments() is .Some(a) && !a.arguments().is_empty() { return .None }
+        let found = self_.path(c.receiver())
+        let .Some(p) = move found else { return .None }
+        let out = move p
+        out.push(c.name().as_slice().to_vec())
+        return .Some(move out)
+    }
+    match node.kind() {
+        .SelfNode => one_key(std.bytes.of_str("self"))
+        .ItLocalVariableReadNode => {
+            if self_.ctx.ruby34 {
+                one_key(keyed('l', b"it"))
+            } else {
+                let out: Vec<Vec<u8>> = []
+                out.push(std.bytes.of_str("self"))
+                out.push(std.bytes.of_str("it"))
+                .Some(move out)
+            }
+        }
+        .LocalVariableReadNode => if node.as_local_variable_read_node() is .Some(n) { one_key(keyed('l', n.name().as_slice())) } else { .None }
+        .InstanceVariableReadNode => if node.as_instance_variable_read_node() is .Some(n) { one_key(keyed('i', n.name().as_slice())) } else { .None }
+        .ClassVariableReadNode => if node.as_class_variable_read_node() is .Some(n) { one_key(keyed('c', n.name().as_slice())) } else { .None }
+        .GlobalVariableReadNode => if node.as_global_variable_read_node() is .Some(n) { one_key(keyed('g', n.name().as_slice())) } else { .None }
+        .ConstantReadNode | .ConstantPathNode => {
+            let k = std.bytes.of_str("k:")
+            self_.const_key(node, mut k)
+            one_key(move k)
+        }
+        _ => .None
+    }
+}
+
+/// A structural key for a `const` node (constants are compared with
+/// `eql?`, i.e. by structure); a scope that is not a constant is keyed
+/// by its source.
+priv fn AbcScore.const_key(self_: AbcScore, node: prism.Node, mut out: Vec<u8>) {
+    if node.as_constant_read_node() is .Some(c) {
+        out.push_bytes(b"(nil)::")
+        out.push_bytes(c.name().as_slice())
+    } else if node.as_constant_path_node() is .Some(c) {
+        out.push('(')
+        if c.parent() is .Some(p) { self_.const_key(p, mut out) } else { out.push_bytes(b"cbase") }
+        out.push_bytes(b")::")
+        if c.name() is .Some(n) { out.push_bytes(n.as_slice()) }
+    } else {
+        let loc = node.location()
+        out.push_bytes(b"expr:")
+        out.push_bytes(self_.ctx.src[loc.start()..loc.end()])
+    }
+}
+
+/// The node of the attribute tree at `path`.
+priv fn AbcScore.lookup(self_: AbcScore, path: Vec<Vec<u8>>) -> Option<u64> {
+    let cur: u64 = 0
+    for k in path {
+        let .Some(next) = self_.known[cur].get_cloned(k) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+/// `discount_repeated_attribute?` for an attribute call at `path`.
+priv fn AbcScore.repeated_attribute(mut self_: AbcScore, path: Vec<Vec<u8>>) -> bool {
+    let cur: u64 = 0
+    let repeated = true
+    for k in path {
+        if self_.known[cur].get_cloned(k) is .Some(next) {
+            cur = next
+        } else {
+            repeated = false
+            let next = self_.known.len()
+            self_.known.push(Map.new())
+            self_.known[cur].insert(k.clone(), next)
+            cur = next
+        }
+    }
+    repeated
+}
+
+/// Deletes `name` under the receiver's attributes, if they are known.
+priv fn AbcScore.forget(mut self_: AbcScore, recv: Option<prism.Node>, name: [u8]) {
+    let found = self_.path(recv)
+    let .Some(p) = move found else { return }
+    if self_.lookup(p) is .Some(t) {
+        let _ = self_.known[t].remove(name.to_vec())
+    }
+}
+
+/// Forgets everything under the variable with this root key.
+priv fn AbcScore.clear_root(mut self_: AbcScore, key: Vec<u8>) {
+    if self_.known[0].get_cloned(key) is .Some(t) { self_.known[t] = Map.new() }
+}
+
+priv fn AbcScore.send(mut self_: AbcScore, s: SendEv) {
+    if self_.discount && s.setter {
+        // `a.b = v` / `a[i] = v`: forget `b` / `[]` under `a`.
+        let n = s.name.len()
+        self_.forget(s.recv, s.name[..if n == 0 { 0 } else { n - 1 }])
+    }
+    if s.setter { self_.a += 1 }
+    if self_.discount && !s.has_args {
+        let found = self_.path(s.recv)
+        if move found is .Some(p) {
+            let full = move p
+            full.push(s.name.to_vec())
+            if self_.repeated_attribute(full) { return }
+        }
+    }
+    if comparison(s.name) {
+        self_.c += 1
+    } else {
+        self_.b += 1
+        if s.csend && !self_.csend.repeated(s.recv, self_.ctx.ruby34) { self_.c += 1 }
+    }
+}
+
+impl Sink for AbcScore {
+    fn enter(mut self_: AbcScore, ev: Ev) {}
+
+    fn leave(mut self_: AbcScore, ev: Ev) {
+        match ev {
+            Ev.Send(s) => self_.send(s)
+            Ev.Yield => { self_.b += 1 }
+            Ev.Lvasgn { name } => {
+                if self_.discount { self_.clear_root(keyed('l', name)) }
+                self_.csend.reset(name)
+                if capturing(name) { self_.a += 1 }
+            }
+            Ev.VarAsgn { key } => {
+                if self_.discount { self_.clear_root(key) }
+                self_.a += 1
+            }
+            Ev.Casgn => { self_.a += 1 }
+            Ev.Arg { capturing } => { if capturing { self_.a += 1 } }
+            Ev.Masgn { miscount } => { self_.a += miscount.to_u64() }
+            Ev.Shorthand { cond, miscount, update } => {
+                if self_.discount && update is .Some(u) { self_.forget(u.0, u.1) }
+                self_.a += miscount.to_u64()
+                if cond { self_.c += 1 }
+            }
+            Ev.For => {
+                self_.a += 1
+                self_.c += 1
+            }
+            Ev.If { else_kw, .. } => { self_.c += if else_kw { 2u64 } else { 1u64 } }
+            Ev.Loop | Ev.Rescue | Ev.When | Ev.InPattern | Ev.AndOr => { self_.c += 1 }
+            Ev.Block { iterating } => { if iterating { self_.c += 1 } }
+            Ev.BlockPass { iterating } => { if iterating { self_.c += 1 } }
+            Ev.Case { .. } | Ev.CaseMatch { .. } => {}
+        }
+    }
+}
+
+// The cops.
+
+/// Which of the three cops.
+@derive(Copy, Eq)
+pub enum Kind {
+    AbcSize
+    Cyclomatic
+    Perceived
+}
+
+/// The `Max` of a cop: an Integer or a Float, or a value `complexity >
+/// max` raises on (`ArgumentError`, named as its message names it).
+@derive(Copy)
+pub enum Max {
+    Int(i64)
+    Float(f64)
+    Bad(view str)
+}
+
+pub fn Max.as_f64(self_: Max) -> f64 {
+    match self_ {
+        Max.Int(i) => i.to_f64()
+        Max.Float(f) => f
+        Max.Bad(_) => 0.0
+    }
+}
+
+pub struct Configured {
+    kind: Kind
+    name: str
+    max: Max
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// AbcSize: `!cop_config['CountRepeatedAttributes']`.
+    discount: bool
+}
+
+pub fn Configured.new(kind: Kind, name: str, cop_config: rn.config.config.CopConfig) -> Result<Configured, str> needs { rx.Cache } {
+    let max: Max = if cop_config.get("Max") is .Some(v) {
+        match v {
+            .Int(i) => Max.Int(i)
+            // The cyclomatic cops print a Float `Max` with `%d` (truncated).
+            .Float(f) => {
+                if !f.is_finite() || (kind != Kind.AbcSize && f.abs() >= 1e15) { return .Err("unsupported Max ${v.inspect()}") }
+                Max.Float(f)
+            }
+            .Nil => Max.Bad("nil")
+            .Bool(b) => if b { Max.Bad("true") } else { Max.Bad("false") }
+            .Str(_) => Max.Bad("String")
+            .Array(_) => Max.Bad("Array")
+            .Hash(_) => Max.Bad("Hash")
+            _ => return .Err("unsupported Max ${v.inspect()}")
+        }
+    } else {
+        Max.Bad("nil")
+    }
+    let allowed = match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e.clone())
+    }
+    let discount = if cop_config.get("CountRepeatedAttributes") is .Some(v) { !v.truthy() } else { true }
+    .Ok(Configured { kind, name: name.clone(), max, allowed: move allowed, discount })
+}
+
+pub fn configure(kind: Kind, name: str, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    match move Configured.new(kind, name, cop_config) {
+        .Ok(c) => .Ok(rn.cops.ConfiguredCop.MethodComplexity(Box.new(move c)))
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Upstream's exception from `on_def`/`on_block`: the node's offset, the
+/// exception class and message.
+pub struct Raised {
+    pub at: u64
+    pub class: str
+    pub message: str
+}
+
+/// What one file gives: the offenses, and the cop errors.
+pub struct Found {
+    pub offenses: Vec<rn.offense.Offense>
+    pub errors: Vec<Raised>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+    let parser_engine = file.config.parser_engine()
+    let ctx = Ctx {
+        src: file.source.raw,
+        ruby34: file.config.it_block(),
+        prism: parser_engine == "parser_prism",
+        legacy_static_regexp: parser_engine == "parser_whitequark" && file.config.target_ruby_version() < 3.3,
+        path: file.path,
+    }
+    let found = self_.scan(ctx, file.source, file.parse)
+    if found.errors.len() > 0 {
+        let idx = file.source.line_index()
+        for e in found.errors {
+            let (line, column) = idx.line_col(e.at)
+            file.cop_error(rn.cops.CopError { cop: self_.name.clone(), line: .Some(line), column: .Some(column), class: e.class.clone(), message: e.message.clone() })
+        }
+    }
+    std.mem.take(mut found.offenses)
+}
+
+/// Finds the methods (`def`, `defs`, `define_method` blocks) of a parsed
+/// file and scores them.
+pub fn Configured.scan(self_: Configured, ctx: Ctx, source: rn.source.SourceFile, tree: prism.Tree) -> Found needs { prism.C, rx.Cache } {
+    let found = Found { offenses: [], errors: [], seen: Set.new() }
+    let x = rn.cops.nodes.NodeIndex.of_tree(tree)
+    let kinds: [prism.Kind; 2] = [prism.Kind.DefNode, prism.Kind.CallNode]
+    let ids = x.ids_of_any(kinds)
+    for id in ids {
+        let node = x.node(id)
+        if node.as_def_node() is .Some(d) {
+            let loc = d.location()
+            // Parser's name is the token (`def ~@` is `:~@`, not `:~`), in
+            // its UTF-8 buffer; a binary source's bytes stay as they are.
+            let token = d.name_loc().as_slice()
+            let binary = source.encoding().is_binary()
+            let bytes: Vec<u8> = if binary { token.to_vec() } else {
+                let text = source.decode_bytes(token)
+                std.bytes.of_str(text)
+            }
+            self_.check(mut found, ctx, Name { bytes: move bytes, binary }, d.body(), loc.start(), loc.end())
+        } else if node.as_call_node() is .Some(c) {
+            if c.name().as_slice() != b"define_method" { continue }
+            let named = define_method_name(c, source, ctx)
+            if move named is .Some(name) && c.block() is .Some(b) && b.as_block_node() is .Some(block) {
+                let loc = c.location()
+                self_.check(mut found, ctx, name, block.body(), loc.start(), loc.end())
+            }
+        }
+    }
+    move found
+}
+
+/// A method name as upstream's Ruby string: Parser's value, and whether it
+/// is `ASCII-8BIT` (else UTF-8, possibly broken: an escape such as
+/// `"\xE9"` keeps its byte in a transcoded or UTF-8 file).
+pub struct Name {
+    pub bytes: Vec<u8>
+    pub binary: bool
+}
+
+/// What `allowed_method?(name) || matches_allowed_pattern?(name)` gives.
+pub enum Allowed {
+    Yes
+    No
+    Raises(view str, view str)
+}
+
+priv fn yes(b: bool) -> Allowed { if b { Allowed.Yes } else { Allowed.No } }
+
+/// `allowed_method?(name) || matches_allowed_pattern?(name)` with
+/// Ruby's string semantics: a binary or broken name with non-ASCII bytes
+/// equals no (UTF-8) entry; matching a broken UTF-8 name raises, and so
+/// does matching a binary one against a fixed-encoding (non-ASCII)
+/// pattern, while an ASCII pattern matches a binary name byte by byte.
+pub fn Name.allowed(self_: Name, allowed: rn.cops.mixins.allowed_methods.AllowedMethods) -> Allowed needs { rx.Cache } {
+    let ascii = rs.bytes.is_ascii(self_.bytes)
+    if ascii || !self_.binary {
+        return match rs.bytes.utf8(self_.bytes) {
+            .Some(text) => yes(allowed.allowed(text))
+            .None => if allowed.has_patterns() { Allowed.Raises("ArgumentError", "invalid byte sequence in UTF-8") } else { Allowed.No }
+        }
+    }
+    // Each non-ASCII byte is its own character (a distinct private-use
+    // code point, U+F700 + byte) that no ASCII pattern names, so `.`
+    // and backreferences see one character per byte, as Ruby does on
+    // an ASCII-8BIT string.
+    let text = ""
+    for b in self_.bytes {
+        let c: u32 = if b < 0x80u8 { b.to_u32() } else { 0xF700u32 + b.to_u32() }
+        text.push_scalar(c)
+    }
+    for re in allowed.patterns() {
+        // A UTF-8 fixed-encoding regexp; a `/n` one is binary itself.
+        let utf8_fixed = re.options & rn.config.value.Regexp.NOENCODING == 0 && (re.options & rn.config.value.Regexp.FIXEDENCODING != 0 || rn.config.value.Regexp.fixed_encoding(re.source, re.options))
+        if utf8_fixed {
+            return Allowed.Raises("Encoding::CompatibilityError", "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)")
+        }
+        if re.is_match(text) { return Allowed.Yes }
+    }
+    Allowed.No
+}
+
+/// The name as the message quotes it, with the message's state.
+pub fn Name.quote(self_: Name) -> (str, Option<rn.rstring.State>) {
+    if self_.binary && !rs.bytes.is_ascii(self_.bytes) {
+        return (rn.rstring.spell(self_.bytes), .Some(rn.rstring.State.FORMATTED_BINARY))
+    }
+    match rs.bytes.utf8(self_.bytes) {
+        .Some(text) => (text.clone(), .None)
+        .None => (rn.rstring.spell(self_.bytes), .Some(rn.rstring.State { enc: rn.rstring.Enc.Utf8, cr: .None }))
+    }
+}
+
+/// `on_def` / `on_block`: the allowed check comes first (it can raise,
+/// for an empty method too), then `check_complexity`.
+priv fn Configured.check(self_: Configured, mut found: Found, ctx: Ctx, name: Name, body: Option<prism.Node>, begin: u64, end: u64) needs { rx.Cache } {
+    match name.allowed(self_.allowed) {
+        Allowed.Yes => return
+        Allowed.No => {}
+        Allowed.Raises(class, message) => {
+            found.errors.push(Raised { at: begin, class: class.to_owned(), message: message.to_owned() })
+            return
+        }
+    }
+    let .Some(body) = body else { return }
+    if self_.max is Max.Bad(other) {
+        // AbcSize's score is a Float, the cyclomatic cops' an Integer.
+        let class = if self_.kind == Kind.AbcSize { "Float" } else { "Integer" }
+        found.errors.push(Raised { at: begin, class: "ArgumentError", message: "comparison of ${class} with ${other} failed" })
+        return
+    }
+    let message = ""
+    let message_state: Option<rn.rstring.State> = .None
+    match self_.kind {
+        Kind.AbcSize => {
+            let walker: Walker<AbcScore> = Walker.new(AbcScore.new(ctx, self_.discount), ctx)
+            walker.visit(body)
+            let a = walker.sink.a
+            let b = walker.sink.b
+            let c = walker.sink.c
+            let complexity = round2(std.f64.sqrt((a * a + b * b + c * c).to_f64()))
+            let max = self_.max.as_f64()
+            if complexity <= max { return }
+            let (quoted, state) = name.quote()
+            message_state = state
+            message = "Assignment Branch Condition size for `${quoted}` is too high. [<${a}, ${b}, ${c}> ${format_g4(complexity)}/${format_g4(max)}]"
+        }
+        Kind.Cyclomatic | Kind.Perceived => {
+            let perceived = self_.kind == Kind.Perceived
+            let walker: Walker<CyclomaticScore> = Walker.new(CyclomaticScore.new(perceived, ctx.ruby34), ctx)
+            walker.visit(body)
+            let score = walker.sink.score
+            let max: i64 = 0
+            match self_.max {
+                Max.Int(m) => {
+                    if score.to_i64() <= m { return }
+                    max = m
+                }
+                Max.Float(m) => {
+                    if score.to_f64() <= m { return }
+                    max = std.f64.trunc(m).to_i64()
+                }
+                Max.Bad(_) => {}
+            }
+            let label = if perceived { "Perceived" } else { "Cyclomatic" }
+            let (quoted, state) = name.quote()
+            message_state = state
+            message = "${label} complexity for `${quoted}` is too high. [${score}/${max}]"
+        }
+    }
+    if !found.seen.insert((begin, end)) { return }
+    found.offenses.push(rn.offense.Offense {
+        cop_name: self_.name.clone(),
+        severity: rn.offense.Severity.Refactor,
+        message: move message,
+        message_state,
+        begin,
+        end,
+        ..rn.offense.Offense.default()
+    })
+}
+
+/// `(any_block (send nil? :define_method ({sym str} $_)) _ _)`: the name
+/// of a `define_method` call with a block and one plain symbol or
+/// single-line string argument (`__FILE__` included: Parser has it as a
+/// `str` of the file's path), as Parser has it: see [literal_value].
+/// In a binary source the value is `ASCII-8BIT`, except that the Parser
+/// gem makes a literal with a unicode escape UTF-8 (Prism's translation
+/// does not).
+priv fn define_method_name(node: prism.CallNode, source: rn.source.SourceFile, ctx: Ctx) -> Option<Name> needs { prism.C } {
+    if node.receiver().is_some() || node.name().as_slice() != b"define_method" || !is_block_node(node.block()) { return .None }
+    let .Some(a) = node.arguments() else { return .None }
+    let args = a.arguments()
+    if args.len() != 1 { return .None }
+    let arg = args.at(0)
+    let source_binary = source.encoding().is_binary()
+    if arg.as_symbol_node() is .Some(s) {
+        let v = s.content_loc()
+        if splits_lines(ctx.src[0..ctx.src.len()], v.start(), v.end(), opening_interpolates(s.opening_loc())) { return .None }
+        return .Some(Name { bytes: literal_value(source, ctx.src[0..ctx.src.len()], arg, s.unescaped()), binary: source_binary && (ctx.prism || !s.is_forced_utf8_encoding()) })
+    }
+    if arg.as_string_node() is .Some(s) {
+        let c = s.content_loc()
+        if splits_lines(ctx.src[0..ctx.src.len()], c.start(), c.end(), opening_interpolates(s.opening_loc())) { return .None }
+        return .Some(Name { bytes: literal_value(source, ctx.src[0..ctx.src.len()], arg, s.unescaped()), binary: source_binary && (ctx.prism || !s.is_forced_utf8_encoding()) })
+    }
+    if arg.kind() == prism.Kind.SourceFileNode { return .Some(Name { bytes: std.bytes.of_str(ctx.path), binary: false }) }
+    .None
+}
+
+/// A `sym`/`str` literal's value as Parser has it. In a transcoded file
+/// (Latin-1, Shift_JIS, ...) Parser lexes the source transcoded to UTF-8,
+/// so a source character is UTF-8 in the value while an escape keeps its
+/// bytes (a unicode escape of é is é either way). Prism's value keeps the
+/// source encoding and cannot tell the two apart, so the literal's source
+/// is transcoded and parsed again on its own (as Naming/MethodName does).
+priv fn literal_value(source: rn.source.SourceFile, src: [u8], node: prism.Node, unescaped: [u8]) -> Vec<u8> needs { prism.C } {
+    if !source.encoding().transcodes() { return unescaped.to_vec() }
+    let snippet: Vec<u8> = []
+    let heredoc = false
+    if node.as_string_node() is .Some(s) && s.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") {
+        heredoc = true
+        snippet.push_bytes(opening.as_slice())
+        snippet.push('\n')
+        let content = s.content_loc()
+        snippet.push_bytes(src[content.start()..content.end()])
+        if s.closing_loc() is .Some(closing) { snippet.push_bytes(closing.as_slice()) }
+        snippet.push('\n')
+    }
+    if !heredoc {
+        let loc = node.location()
+        snippet.push_bytes(src[loc.start()..loc.end()])
+    }
+    if rs.bytes.is_ascii(snippet) { return unescaped.to_vec() }
+    let text = source.decode_bytes(snippet)
+    let result = prism.parse_with_options(text, prism.Options.default().build())
+    if result.node().as_program_node() is .Some(p) {
+        let body = p.statements().body()
+        if body.len() > 0 {
+            let first = body.at(0)
+            if first.as_string_node() is .Some(s) { return s.unescaped().to_vec() }
+            if first.as_symbol_node() is .Some(s) { return s.unescaped().to_vec() }
+        }
+    }
+    let decoded = source.decode_bytes(unescaped)
+    std.bytes.of_str(decoded)
+}
+
+pub fn opening_interpolates(opening: Option<prism.Location>) -> bool {
+    let .Some(loc) = opening else { return false }
+    let o = loc.as_slice()
+    let heredoc_raw = false
+    if o.starts_with(b"<<") {
+        for b in o { if b == '\'' { heredoc_raw = true } }
+    }
+    !(o.starts_with(b"'") || o.starts_with(b":'") || o.starts_with(b"%q") || o.starts_with(b"%s") || heredoc_raw)
+}
+
+/// Whether Parser splits a literal with this content into one `str` per
+/// line (making it a `dstr`/`dsym`): a newline before the last byte, other
+/// than an escaped one in an interpolating literal.
+pub fn splits_lines(src: [u8], begin: u64, end: u64, interpolating: bool) -> bool {
+    let content = src[begin..end]
+    let last = if content.len() == 0 { 0 } else { content.len() - 1 }
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i] == '\\' && interpolating {
+            i += 2
+        } else if content[i] == '\n' && i < last {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Ruby's `Float#round(2)` (`round_half_up` with the correction for
+/// representation error).
+pub fn round2(x: f64) -> f64 {
+    let s: f64 = 100.0
+    let f = std.f64.round(x * s)
+    if x > 0.0 && (f + 0.5) / s <= x { f += 1.0 }
+    f / s
+}
+
+/// The shortest decimal digits that read back as the positive `v`, without
+/// leading or trailing zeros, and the decimal exponent of the first.
+priv fn shortest(v: f64) -> (Vec<u8>, i64) {
+    let text = "${v}"
+    let t: [u8] = text
+    let digits: Vec<u8> = []
+    let point: i64 = -1
+    let before: i64 = 0
+    let i: u64 = 0
+    while i < t.len() && t[i] != 'e' {
+        if t[i] == '.' {
+            point = before
+        } else {
+            digits.push(t[i])
+            before += 1
+        }
+        i += 1
+    }
+    if point < 0 { point = before }
+    let e: i64 = 0
+    if i < t.len() {
+        i += 1
+        let negative = i < t.len() && t[i] == '-'
+        if negative || (i < t.len() && t[i] == '+') { i += 1 }
+        while i < t.len() {
+            e = e * 10 + (t[i] - '0').to_i64()
+            i += 1
+        }
+        if negative { e = -e }
+    }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits[lead] == '0' { lead += 1 }
+    let exp = point - 1 - lead.to_i64() + e
+    let end = digits.len()
+    while end > lead + 1 && digits[end - 1] == '0' { end -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(end - lead)
+    for k in lead..end { out.push(digits[k]) }
+    (move out, exp)
+}
+
+/// Every significant decimal digit of the positive `v`, exactly.
+priv fn exact_digits(v: f64) -> Vec<u8> {
+    let bits = v.to_bits()
+    let biased = (bits >> 52) & 0x7ffu64
+    let mantissa = bits & 0xfffffffffffffu64
+    let e: i64 = -1074
+    if biased != 0 {
+        mantissa = mantissa | 0x10000000000000u64
+        e = biased.to_i64() - 1075
+    }
+    // Least significant digit first.
+    let d: Vec<u8> = []
+    while mantissa > 0 {
+        d.push((mantissa % 10).to_u8())
+        mantissa = mantissa / 10
+    }
+    // m * 2^e, or m * 5^-e shifted -e places when e < 0.
+    let factor: u8 = if e >= 0 { 2u8 } else { 5u8 }
+    let times = if e >= 0 { e } else { -e }
+    for _ in 0..times {
+        let carry: u8 = 0
+        for i in 0..d.len() {
+            let x = d[i] * factor + carry
+            d[i] = x % 10
+            carry = x / 10
+        }
+        if carry > 0 { d.push(carry) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i = d.len()
+    while i > 0 {
+        i -= 1
+        out.push(d[i] + '0')
+    }
+    move out
+}
+
+/// Ruby's `format('%.4g', v)` for a finite value.
+///
+/// Ruby's `BSD__dtoa` (missing/dtoa.c) first generates digits in floating
+/// point. When what is left is within its error estimate of one half, it
+/// sets `half` and rounds the last digit half-to-even: an odd digit is
+/// bumped up there, an even one is redone exactly, where `half` keeps it
+/// from being bumped up even when the exact value is above the tie, and
+/// that branch does not trim trailing zeros. So `156.35` (156.3499...)
+/// prints as `156.4`, `156.65` (156.6500...) as `156.6` and `260.05`
+/// (260.0500...) as `260.0`. The values here have short representations,
+/// so "within the error estimate of one half" is "the shortest
+/// representation is exactly the tie". An integer at the tie takes the
+/// small-integer path, which does not trim either (`10005.0` prints as
+/// `1.000e+04`).
+pub fn format_g4(v: f64) -> str {
+    // A negative `Max` (`-1` prints as `-1`, `-0.0` as `-0`).
+    if rs.num.is_sign_negative(v) { return "-${format_g4(-v)}" }
+    if v == 0.0 { return "0" }
+    let (digits, exp) = shortest(v)
+    let trim = true
+    if digits.len() > 4 {
+        let half = digits.len() == 5 && digits[4] == '5'
+        let odd = (digits[3] - '0') % 2 == 1
+        let up = false
+        if half {
+            if !odd {
+                // Redone exactly: above the tie, the digits stay as they
+                // are, untrimmed.
+                let exact = exact_digits(v)
+                let tail_zero = true
+                for i in 5..exact.len() { if exact[i] != '0' { tail_zero = false } }
+                if exact.len() > 4 && exact[4] == '5' && (!tail_zero || std.f64.fract(v) == 0.0) {
+                    // Above the tie (the bignum path's `roundoff` branch),
+                    // or an integer at the tie (the small-integer path):
+                    // neither trims.
+                    trim = false
+                }
+            }
+            up = odd
+        } else {
+            let more = false
+            for i in 5..digits.len() { if digits[i] != '0' { more = true } }
+            up = digits[4] > '5' || (digits[4] == '5' && more)
+        }
+        digits.truncate(4)
+        if up {
+            let i: u64 = 3
+            loop {
+                if digits[i] == '9' {
+                    digits[i] = '0'
+                    if i == 0 {
+                        // 9999 rounded up: 1000 at the next exponent.
+                        digits[0] = '1'
+                        exp += 1
+                        break
+                    }
+                    i -= 1
+                } else {
+                    digits[i] += 1
+                    break
+                }
+            }
+        }
+    }
+    while trim && digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let n = digits.len()
+    let out = ""
+    if exp < -4 || exp >= 4 {
+        out.push_scalar(digits[0].to_u32())
+        if n > 1 {
+            out.push(".")
+            for i in 1..n { out.push_scalar(digits[i].to_u32()) }
+        }
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let a = if exp < 0 { -exp } else { exp }
+        if a < 10 { out.push("0") }
+        out.push("${a}")
+    } else if exp >= 0 {
+        let int_len = exp.to_u64() + 1
+        for i in 0..n {
+            if i == int_len { out.push(".") }
+            out.push_scalar(digits[i].to_u32())
+        }
+        for _ in n..int_len { out.push("0") }
+    } else {
+        out.push("0.")
+        for _ in 0..(-exp - 1) { out.push("0") }
+        for i in 0..n { out.push_scalar(digits[i].to_u32()) }
+    }
+    move out
+}

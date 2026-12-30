@@ -1,0 +1,180 @@
+/// Ruby's `String#inspect` and `Symbol#inspect`, for corrections that write
+/// a literal's value back as code (`value.inspect`). Results depend on
+/// `Encoding.default_external` ([`utf8_external`]): with a non-UTF-8 one
+/// every non-ASCII character is escaped.
+///
+/// `String#inspect` itself is `Style/StringConcatenation`'s `ruby_inspect`
+/// (Ruby 3.3.6's printable table); this module adds the quotes, the choice
+/// by value encoding and `Symbol#inspect`.
+namespace rn.cops.util.ruby_inspect
+
+/// Whether `Encoding.default_external` is UTF-8.
+pub fn utf8_external() -> bool needs { std.sys.Env } {
+    match rn.source.encodings.Encoding.find("external") {
+        .Ok(.Some(e)) => e.name == "UTF-8"
+        _ => false
+    }
+}
+
+/// `value.inspect` for a `str` value: [`binary_inspect`] in a binary
+/// source, [`utf8_inspect`] otherwise.
+pub fn str_inspect(value: [u8], enc: rn.cops.style_string_literals.ValueEncoding) -> Vec<u8> needs { std.sys.Env } {
+    let out: Vec<u8> = Vec.with_capacity(value.len() + 2)
+    out.push('"')
+    match enc {
+        .Binary => rn.cops.style_string_concatenation.ruby_inspect.binary(value, mut out)
+        _ => rn.cops.style_string_concatenation.ruby_inspect.utf8(value, utf8_external(), mut out)
+    }
+    out.push('"')
+    move out
+}
+
+/// `value.inspect` for a `sym` value (`:name` or `:"..."`).
+pub fn sym_inspect(name: [u8], enc: rn.cops.style_string_literals.ValueEncoding) -> Vec<u8> needs { std.sys.Env } {
+    let s: Vec<u8> = [':']
+    if symname(name, enc) {
+        s.push_bytes(name)
+    } else {
+        s.push_bytes(str_inspect(name, enc))
+    }
+    move s
+}
+
+/// `sym_printable` for [`symname`]: `[[:print:]]`, and only ASCII when the
+/// external encoding is not UTF-8 (a non-ASCII symbol in another encoding
+/// is always quoted).
+fn printable(c: u32, utf8_external: bool) -> bool {
+    (utf8_external || c < 0x80) && rn.unicode.is_print(c)
+}
+
+/// Ruby's `String#inspect` for a UTF-8 string, invalid bytes as `\xNN`
+/// (`Style/StringConcatenation`'s `ruby_inspect::utf8`, quoted).
+pub fn utf8_inspect(s: [u8], utf8_external: bool) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 2)
+    out.push('"')
+    rn.cops.style_string_concatenation.ruby_inspect.utf8(s, utf8_external, mut out)
+    out.push('"')
+    rs.opt.unwrap(rs.bytes.utf8(out))
+}
+
+/// Ruby's `String#inspect` for an ASCII-8BIT string
+/// (`Style/StringConcatenation`'s `ruby_inspect::binary`, quoted).
+pub fn binary_inspect(s: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 2)
+    out.push('"')
+    rn.cops.style_string_concatenation.ruby_inspect.binary(s, mut out)
+    out.push('"')
+    rs.opt.unwrap(rs.bytes.utf8(out))
+}
+
+/// `rb_str_symname_p`: whether `Symbol#inspect` prints the name bare.
+pub fn symname(name: [u8], enc: rn.cops.style_string_literals.ValueEncoding) -> bool needs { std.sys.Env } {
+    let utf8 = utf8_external()
+    if std.slice.any(name, { b => b == 0 }) { return false }
+    match enc {
+        .Binary => {
+            for b in name {
+                if b < 0x20 || b > 0x7e { return false }
+            }
+        }
+        _ => {
+            let .Some(s) = rs.bytes.utf8(name) else { return false }
+            for c in s.chars() {
+                if !printable(c + 0u32, utf8) { return false }
+            }
+        }
+    }
+    symname_type(name)
+}
+
+@derive(Copy, Eq)
+enum Id {
+    Local
+    Global
+    Instance
+    Class
+}
+
+fn byte_at(name: [u8], i: u64) -> u8 { if i < name.len() { name[i] } else { 0 } }
+
+fn ident_start(b: u8) -> bool { b == '_' || rs.byte.is_ascii_alphabetic(b) || b >= 0x80 }
+
+fn ident(b: u8) -> bool { b == '_' || rs.byte.is_ascii_alphanumeric(b) || b >= 0x80 }
+
+/// `rb_enc_symname_type(..., IDSET_ATTRSET_FOR_SYNTAX) != -1`.
+fn symname_type(name: [u8]) -> bool {
+    let n = name.len()
+    if n == 0 { return false }
+    // A name never holds a NUL ([`symname`] rejects it), so 0 stands for
+    // "past the end".
+    let second = byte_at(name, 1)
+    let third = byte_at(name, 2)
+    let ty: Id = .Local
+    let start: u64 = 0
+    match name[0] {
+        '$' => {
+            if special_global_name(name[1..]) { return true }
+            ty = .Global
+            start = 1
+        }
+        '@' => {
+            if second == '@' {
+                ty = .Class
+                start = 2
+            } else {
+                ty = .Instance
+                start = 1
+            }
+        }
+        '<' => {
+            let m: u64 = if second == '<' { 2 } else if second == '=' && third == '>' { 3 } else if second == '=' { 2 } else { 1 }
+            return m == n
+        }
+        '>' => {
+            let m: u64 = if second == '>' || second == '=' { 2 } else { 1 }
+            return m == n
+        }
+        '=' => {
+            if second == '~' { return n == 2 }
+            if second == '=' { return n == if third == '=' { 3u64 } else { 2u64 } }
+            return false
+        }
+        '*' => return n == if second == '*' { 2u64 } else { 1u64 }
+        '+' | '-' => return n == if second == '@' { 2u64 } else { 1u64 }
+        '|' | '^' | '&' | '/' | '%' | '~' | '`' => return n == 1
+        '[' if second == ']' => return n == if third == '=' { 3u64 } else { 2u64 }
+        '!' => return n == 1 || ((second == '=' || second == '~') && n == 2)
+        _ => {}
+    }
+    let m = start
+    if m >= n || !ident_start(name[m]) { return false }
+    while m < n && ident(name[m]) { m += 1 }
+    if m == n { return true }
+    match name[m] {
+        '?' | '!' | '=' => ty == .Local && m + 1 == n
+        _ => false
+    }
+}
+
+/// `is_special_global_name` on the name after `$$`.
+fn special_global_name(rest: [u8]) -> bool {
+    let n = rest.len()
+    if n == 0 { return false }
+    let first = rest[0]
+    let punct: [u8] = b"~*$?!@/\\;,.=:<>\"&`'+0"
+    if std.slice.any(punct, { b => b == first }) { return n == 1 }
+    if first == '-' {
+        if n < 2 { return false }
+        let next = rest[1]
+        if next == '_' || rs.byte.is_ascii_alphanumeric(next) { return n == 2 }
+        if next >= 0x80 {
+            let len: u64 = match rs.bytes.utf8(rest[1..]) {
+                .Some(s) => s.decode_char(0).len
+                .None => 1
+            }
+            return n == 1 + len
+        }
+        return n == 1
+    }
+    rs.byte.is_ascii_digit(first) && std.slice.all(rest, { b => b >= '0' && b <= '9' })
+}

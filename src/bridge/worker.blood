@@ -1,0 +1,479 @@
+/// One Ruby worker process (`ruby ruby/worker.rb`) and its pipe.
+///
+/// The thread that wants an answer writes the request and reads the response
+/// itself. Both pipes are non-blocking and one deadline covers both, so a
+/// worker that stops reading can't block the caller past the timeout.
+namespace rn.bridge.worker
+
+/// Why a call to a worker failed.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// The worker's input is closed.
+    BrokenPipe
+    /// The worker is gone.
+    UnexpectedEof
+    /// The worker answered with something that is not its answer.
+    InvalidData
+    TimedOut
+    /// The caller gave up waiting for the handshake.
+    Stopped
+    Other
+}
+
+@derive(Eq)
+pub struct WorkerError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+priv fn error(kind: ErrorKind, message: str) -> WorkerError { WorkerError { kind, message: message.clone() } }
+
+/// An I/O failure as the operating system describes it.
+pub fn io_message(e: std.sys.IoError) -> str {
+    let (text, code): (str, i32) = match e.kind {
+        .NotFound => ("No such file or directory", 2i32)
+        .NotPermitted => ("Operation not permitted", 1i32)
+        .Denied => ("Permission denied", 13i32)
+        .Exists => ("File exists", 17i32)
+        .NotDir => ("Not a directory", 20i32)
+        .IsDir => ("Is a directory", 21i32)
+        .Invalid => ("Invalid argument", 22i32)
+        .BrokenPipe => ("Broken pipe", 32i32)
+        .Other { code } => (e.kind.message(), code)
+        _ => return e.kind.message()
+    }
+    "${text} (os error ${code})"
+}
+
+/// rubocop-native's own cache directory (the extracted worker script, the
+/// worker's compile cache).
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    let base = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) {
+        dir
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        rs.text.join(home, ".cache")
+    } else {
+        std.sys.Env.var("TMPDIR") ?? "/tmp"
+    }
+    rs.text.join(base, "rubocop-native")
+}
+
+/// The `ruby` that runs workers: `RUBOCOP_NATIVE_RUBY`, as for the config
+/// helper (`/bin/false` makes any run that needs the bridge fail).
+pub fn ruby_bin() -> str needs { std.sys.Env } { std.sys.Env.var("RUBOCOP_NATIVE_RUBY") ?? "ruby" }
+
+/// Extra `ruby` flags, e.g. `RUBOCOP_NATIVE_RUBY_FLAGS="--yjit"`.
+pub fn ruby_flags() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("RUBOCOP_NATIVE_RUBY_FLAGS") is .Some(s) {
+        for w in rs.text.split_whitespace(s) { out.push(w.to_owned()) }
+    }
+    out
+}
+
+/// What the environment says about starting workers, read once: worker
+/// threads can't reach `std.sys.Env`.
+pub struct Launch {
+    priv ruby: str
+    priv flags: Vec<str>
+    /// `RUBOCOP_NATIVE_WORKER`.
+    priv script: Option<str>
+    priv cache_dir: str
+    /// `RUBOCOP_NATIVE_ISEQ_CACHE=...` when the environment doesn't have it.
+    priv iseq_cache: Option<str>
+    /// The environment, `iseq_cache` included, when that is needed and all
+    /// of it is text.
+    priv env: Option<Vec<str>>
+}
+
+pub fn Launch.new() -> Launch needs { std.sys.Env } {
+    let cache = cache_dir()
+    // The worker's compile cache (ruby/worker.rb); set it empty to turn it off.
+    let iseq_cache: Option<str> = if std.sys.Env.var_bytes("RUBOCOP_NATIVE_ISEQ_CACHE").is_some() {
+        .None
+    } else {
+        .Some("RUBOCOP_NATIVE_ISEQ_CACHE=${rs.text.join(cache, "iseq")}")
+    }
+    let env: Option<Vec<str>> = .None
+    if iseq_cache is .Some(entry) {
+        let vars = std.sys.Env.vars()
+        if vars.len() == std.sys.Env.vars_bytes().len() {
+            let list: Vec<str> = Vec.with_capacity(vars.len() + 1)
+            for (k, v) in vars { list.push("${k}=${v}") }
+            list.push(entry.clone())
+            env = .Some(move list)
+        }
+    }
+    Launch {
+        ruby: ruby_bin(),
+        flags: ruby_flags(),
+        script: std.sys.Env.var("RUBOCOP_NATIVE_WORKER"),
+        cache_dir: cache,
+        iseq_cache,
+        env,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+}
+
+/// Path of the worker script on disk. `RUBOCOP_NATIVE_WORKER` overrides it
+/// (development); otherwise the embedded copy is written once to the user's
+/// cache directory, under a name that changes with its content.
+priv fn Launch.worker_script(self_: Launch) -> str needs { std.sys.Fs, std.sys.Process } {
+    if self_.script is .Some(p) { return p.clone() }
+    let bytes: [u8] = WORKER_RB
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    let name = "worker-${rs.fmt(h, "016x")}"
+    let path = rs.text.join(self_.cache_dir, "${name}.rb")
+    if !is_file(path) {
+        let _ = try std.sys.Fs.make_dir_all(self_.cache_dir)
+        // Another process may be writing it too: each renames its own copy.
+        let tmp = rs.text.join(self_.cache_dir, "${name}.${std.sys.Process.pid()}.${std.sync.next_unique_id()}.tmp")
+        if (try std.sys.Fs.write(tmp, bytes.to_vec())).is_ok() { let _ = try std.sys.Fs.rename(tmp, path) }
+    }
+    path
+}
+
+priv fn Launch.command(self_: Launch, cwd: Option<str>) -> std.sys.Command needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(self_.ruby)
+    if self_.env is .Some(env) {
+        cmd.env = .Some(env.clone())
+    } else if self_.iseq_cache is .Some(entry) {
+        // An environment that is not all text can only be inherited.
+        cmd = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut cmd, entry)
+        std.sys.arg(mut cmd, self_.ruby)
+    }
+    for f in self_.flags { std.sys.arg(mut cmd, f) }
+    std.sys.arg(mut cmd, self_.worker_script())
+    // A directory that is not UTF-8 can only be the current one, inherited.
+    if cwd is .Some(dir) && !rn.rstring.path_is_raw(dir) { std.sys.in_dir(mut cmd, dir) }
+    cmd
+}
+
+/// How to start a worker.
+pub struct SpawnOptions {
+    pub framing: rn.bridge.protocol.SourceFraming
+    /// Working directory of the worker (upstream's cwd, for cops that
+    /// resolve paths against it).
+    pub cwd: Option<str>
+    /// Longest wait for any one response; `None` waits forever.
+    pub timeout: Option<std.time.Duration>
+}
+
+/// How a wait for the worker's handshake is sliced to look at `stop`.
+const STOP_CHECK_NS: u64 = 10_000_000
+
+/// How long a full pipe is retried without sleeping.
+const SPIN_NS: u64 = 50_000
+
+/// A running worker: use it up with `Worker.shutdown` or `Worker.kill`.
+pub struct Worker {
+    priv child: std.sys.IoChild
+    /// What the worker wrote that no response has used yet.
+    priv input: std.bytes.Bytes
+    /// No line ends in `input` before this.
+    priv scanned: u64
+    /// Killed, or its output has ended.
+    priv gone: bool
+    priv timeout: Option<std.time.Duration>
+    priv seq: u64
+    pub framing: rn.bridge.protocol.SourceFraming
+    /// The worker's own boot time, from its `hello` message (µs).
+    pub boot_us: u64
+    /// Spawn until `hello` was read.
+    pub boot: std.time.Duration
+}
+
+/// Spawns a worker and waits for its handshake.
+pub fn Worker.spawn(framing: rn.bridge.protocol.SourceFraming) -> Result<Worker, WorkerError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    Worker.spawn_with(SpawnOptions { framing, cwd: .None, timeout: .None })
+}
+
+/// Spawns a worker and waits for its handshake (bounded by the timeout).
+pub fn Worker.spawn_with(opts: SpawnOptions) -> Result<Worker, WorkerError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new(false)
+    Worker.launch(Launch.new(), opts, never)
+}
+
+/// `Worker.spawn_with`, giving up (`ErrorKind.Stopped`) soon after `stop` is
+/// set. The worker given up on finds its pipes closed and exits.
+pub fn Worker.launch(launch: Launch, opts: SpawnOptions, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let io = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = match move (try std.sys.spawn_io(launch.command(opts.cwd), io)) {
+        .Ok(c) => c
+        .Err(e) => return .Err(error(.Other, io_message(e)))
+    }
+    let w = Worker {
+        child,
+        input: std.bytes.Bytes.with_capacity(1 << 16),
+        scanned: 0,
+        gone: false,
+        timeout: opts.timeout,
+        seq: 0,
+        framing: opts.framing,
+        boot_us: 0,
+        boot: std.time.Duration { ns: 0 },
+    }
+    let hello = std.json.Doc.new()
+    if w.read(w.deadline(), stop, mut hello) is .Err(e) {
+        if e.kind == ErrorKind.Stopped { w.abandon() } else { w.kill() }
+        return .Err(e)
+    }
+    w.boot = std.time.Duration { ns: (std.sys.Clock.now() - t0).to_i64() }
+    let root = hello.root()
+    if rn.bridge.protocol.str_of(root, "op") != .Some("hello") || rn.bridge.protocol.u64_of(root, "protocol") != .Some(rn.bridge.protocol.PROTOCOL_VERSION) {
+        w.kill()
+        let spoken = rn.bridge.protocol.show(root.get("protocol"))
+        let all_ = rn.bridge.protocol.show(.Some(root))
+        return .Err(error(.Other, "worker speaks protocol ${spoken} (client: ${rn.bridge.protocol.PROTOCOL_VERSION}); hello: ${all_}"))
+    }
+    w.boot_us = rn.bridge.protocol.u64_of(root, "boot_us") ?? 0
+    .Ok(move w)
+}
+
+priv fn Worker.deadline(self_: Worker) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(t) = self_.timeout else { return .None }
+    .Some(std.sys.Clock.now().saturating_add(t.ns.to_u64()))
+}
+
+/// Kills the worker at its deadline.
+priv fn Worker.timed_out(mut self_: Worker) -> WorkerError needs { std.sys.Process } {
+    self_.gone = true
+    let _ = try std.sys.Process.kill(self_.child.pid().to_u64(), 9)
+    let t = self_.timeout ?? std.time.Duration { ns: 0 }
+    error(.TimedOut, "worker did not answer within ${std.text.fmt_f64_fixed_ties_even(t.ns.to_f64() / 1e9, 0)} s")
+}
+
+/// The worker's output ended: how did it exit?
+priv fn Worker.exited(mut self_: Worker) -> WorkerError {
+    self_.gone = true
+    let status = loop {
+        // Its output can end before it does.
+        match try self_.child.wait_within(1_000_000_000) {
+            .Ok(.Some(exit)) => break exit_text(exit)
+            .Ok(.None) => continue
+            .Err(_) => break ""
+        }
+    }
+    error(.UnexpectedEof, "worker exited (${status})")
+}
+
+/// Reads one response. `stop` is only looked at while there is none.
+priv fn Worker.read(mut self_: Worker, deadline: Option<u64>, stop: Atomic<bool>, mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    if self_.gone { return .Err(error(.UnexpectedEof, "worker exited")) }
+    loop {
+        let end = std.bytes.find_byte(self_.input, self_.scanned, self_.input.len(), '\n')
+        if end < self_.input.len() { return self_.take_message(end + 1, mut resp) }
+        self_.scanned = end
+        let wait = STOP_CHECK_NS
+        if deadline is .Some(at) {
+            let left = at.saturating_sub(std.sys.Clock.now())
+            if left == 0 { return .Err(self_.timed_out()) }
+            wait = std.num.min(wait, left)
+        }
+        match try self_.child.read_stdout_within(mut self_.input, wait) {
+            .Ok(0) => {
+                // A last line without its end still counts.
+                if self_.input.len() > 0 { return self_.take_message(self_.input.len(), mut resp) }
+                return .Err(self_.exited())
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.TimedOut { return .Err(error(.Other, io_message(e))) }
+                if stop.load(.Acquire) { return .Err(error(.Stopped, "stopped")) }
+            }
+        }
+    }
+}
+
+/// Decodes the first `len` bytes of the input and drops them.
+priv fn Worker.take_message(mut self_: Worker, len: u64, mut resp: std.json.Doc) -> Result<(), WorkerError> {
+    let got = rn.bridge.protocol.read_message(self_.input.view_of()[..len], mut resp)
+    self_.input.consume(len)
+    self_.scanned = 0
+    match move got {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(error(.InvalidData, e))
+    }
+}
+
+/// Writes a request. A worker that died is left for the read to report.
+priv fn Worker.write(mut self_: Worker, msg: [u8], deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    if self_.gone { return .Err(error(.BrokenPipe, "worker input closed")) }
+    let at: u64 = 0
+    // When the pipe was first found full, and how long to sleep then.
+    let full: Option<u64> = .None
+    let pause: i64 = 20_000
+    while at < msg.len() {
+        match try self_.child.write_some(msg[at..]) {
+            .Ok(n) => {
+                at += n
+                full = .None
+                pause = 20_000
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock { return .Ok(()) }
+                let now = std.sys.Clock.now()
+                if deadline is .Some(end) && now >= end { return .Err(self_.timed_out()) }
+                // The pipe is full: a worker that is reading empties it in
+                // microseconds, so only sleep when it takes longer.
+                let since_full = full ?? now
+                full = .Some(since_full)
+                if now - since_full < SPIN_NS { continue }
+                std.sys.Clock.sleep(std.time.Duration { ns: pause })
+                pause = std.num.min(pause * 2, 1_000_000)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Writes a request without waiting for its response.
+priv fn Worker.send(mut self_: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, framing: rn.bridge.protocol.SourceFraming, deadline: Option<u64>) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    self_.seq += 1
+    header.put_str("op", op)
+    header.put_u64("seq", self_.seq)
+    let size: u64 = if payload is .Some(p) { p.len() } else { 0 }
+    let msg = std.bytes.Bytes.with_capacity(256 + size)
+    rn.bridge.protocol.write_message(mut msg, move header, payload, framing)
+    self_.write(msg, deadline)
+}
+
+priv fn Worker.request_as(mut self_: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, framing: rn.bridge.protocol.SourceFraming, mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    let deadline = self_.deadline()
+    self_.send(op, move header, payload, framing, deadline)?
+    let never = std.sync.Atomic.new(false)
+    self_.read(deadline, never, mut resp)?
+    if rn.bridge.protocol.u64_of(resp.root(), "seq") != .Some(self_.seq) {
+        return .Err(error(.InvalidData, "response out of sequence: ${rn.bridge.protocol.show(.Some(resp.root()))}"))
+    }
+    .Ok(())
+}
+
+/// Sends one request and waits for its response, which replaces `resp`.
+/// `Err` means the worker is unusable (died or desynchronised); a failed
+/// request is `Ok` with `"ok": false`.
+pub fn Worker.request(mut self_: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    self_.request_as(op, move header, payload, self_.framing, mut resp)
+}
+
+priv fn check_ok(op: str, resp: std.json.Doc) -> Result<(), WorkerError> {
+    if rn.bridge.protocol.is_true(resp.root(), "ok") { return .Ok(()) }
+    .Err(error(.Other, "${op} failed: ${rn.bridge.protocol.show(resp.root().get("error"))}"))
+}
+
+/// Like `request`, but a `"ok": false` response is an error too.
+pub fn Worker.request_ok(mut self_: Worker, op: str, move header: rn.bridge.protocol.Header, payload: Option<[u8]>, mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    self_.request(op, move header, payload, mut resp)?
+    check_ok(op, resp)
+}
+
+/// Registers a config, first dropping the `evict`ed ones (and their cop
+/// sets).
+pub fn Worker.register_config(mut self_: Worker, id: u64, config_json: [u8], evict: [u64], mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    let header = rn.bridge.protocol.Header.new()
+    header.put_u64("config", id)
+    if evict.len() > 0 { header.put_u64s("evict", evict) }
+    // The config travels as a binary payload whatever the source framing.
+    self_.request_as("config", move header, .Some(config_json), .Binary, mut resp)?
+    check_ok("config", resp)
+}
+
+pub fn Worker.register_cops(mut self_: Worker, config: u64, set: u64, names: [str], autocorrect: Option<std.json.Value>, stdin: bool, mut resp: std.json.Doc) -> Result<(), WorkerError> needs { std.sys.Process, std.sys.Clock } {
+    let header = rn.bridge.protocol.Header.new()
+    header.put_u64("config", config)
+    header.put_u64("set", set)
+    header.put_strs("names", names)
+    if autocorrect is .Some(a) { header.put_value("autocorrect", a) }
+    if stdin { header.put_value("stdin", std.json.Value.Bool(true)) }
+    // An `"ok": false` response may be a crash, which the caller
+    // reports as upstream's `CLI#run` does.
+    self_.request("cops", move header, .None, mut resp)
+}
+
+/// Asks the worker to exit, without waiting: `Worker.shutdown` does.
+pub fn Worker.begin_shutdown(mut self_: Worker) needs { std.sys.Process, std.sys.Clock } {
+    let _ = self_.send("shutdown", rn.bridge.protocol.Header.new(), .None, self_.framing, self_.deadline())
+}
+
+/// Waits for a worker told to exit (`Worker.begin_shutdown`) to answer and
+/// do so.
+pub fn Worker.end_shutdown(move self_: Worker) needs { std.sys.Process, std.sys.Clock } {
+    let never = std.sync.Atomic.new(false)
+    let resp = std.json.Doc.new()
+    let _ = self_.read(self_.deadline(), never, mut resp)
+    let _ = try std.sys.IoChild.close_exit(move self_.child)
+}
+
+pub fn Worker.shutdown(move self_: Worker) needs { std.sys.Process, std.sys.Clock } {
+    self_.begin_shutdown()
+    Worker.end_shutdown(move self_)
+}
+
+pub fn Worker.kill(move self_: Worker) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(self_.child.pid().to_u64(), 9)
+    let _ = try std.sys.IoChild.close_exit(move self_.child)
+}
+
+/// Closes the pipes and lets the worker find out.
+priv fn Worker.abandon(move self_: Worker) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move self_.child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error: _ } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+/// How a process ended, as Rust's `ExitStatus` says it.
+pub fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code(code) => "exit status: ${code}"
+        .Signal(number) => {
+            let name = signal_name(number)
+            if name == "" { "signal: ${number}" } else { "signal: ${number} (${name})" }
+        }
+        .Unknown => ""
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    let linux = std.os.target() is .Linux
+    match n {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        4 => "SIGILL"
+        5 => "SIGTRAP"
+        6 => "SIGABRT"
+        7 => if linux { "SIGBUS" } else { "SIGEMT" }
+        8 => "SIGFPE"
+        9 => "SIGKILL"
+        10 => if linux { "SIGUSR1" } else { "SIGBUS" }
+        11 => "SIGSEGV"
+        12 => if linux { "SIGUSR2" } else { "SIGSYS" }
+        13 => "SIGPIPE"
+        14 => "SIGALRM"
+        15 => "SIGTERM"
+        24 => "SIGXCPU"
+        25 => "SIGXFSZ"
+        30 => if linux { "SIGPWR" } else { "SIGUSR1" }
+        31 => if linux { "SIGSYS" } else { "SIGUSR2" }
+        _ => ""
+    }
+}

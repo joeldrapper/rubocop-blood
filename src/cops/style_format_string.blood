@@ -1,0 +1,277 @@
+namespace rn.cops.style_format_string
+
+pub const COP_NAME: str = "Style/FormatString"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFormatString), notes: "verified 0 diffs: copdiff on spec corpus, 5 src + 5 default repos (default config), and EnforcedStyle format/sprintf/percent on default repos + spec corpus + edge dir under Ruby 2.7, 3.4 and 3.3 with parser_prism (and Preview: true); -a/-A trees identical per style on the edge dir (CRLF, iso-8859-1, multibyte, heredocs, multiline/parenthesized args, splats, anonymous forwarding, blocks, csend, Kernel.format, disable comments, nested calls), spec corpus and corpus files; reproduces the `'%s'.%()` NoMethodError and the broken percent correction of calls with a block or block-pass" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct FormatString {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Format
+    Sprintf
+    Percent
+}
+
+/// `method_name(style)`, as the message prints it.
+pub fn Style.method_name(move self_: Style) -> str from {} {
+    match self_ {
+        Style.Format => "format"
+        Style.Sprintf => "sprintf"
+        Style.Percent => "String#%"
+    }
+}
+
+/// `style.to_s`, as corrections spell it.
+pub fn Style.as_str(move self_: Style) -> str from {} {
+    match self_ {
+        Style.Format => "format"
+        Style.Sprintf => "sprintf"
+        Style.Percent => "percent"
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    fold_signed: bool
+}
+
+pub fn FormatString.name(self_: FormatString) -> str from {} { COP_NAME }
+
+pub fn FormatString.native_autocorrect(self_: FormatString) -> bool { true }
+
+pub fn FormatString.configure(self_: FormatString, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.str("EnforcedStyle") {
+        .Some("format") => Style.Format
+        .Some("sprintf") => Style.Sprintf
+        .Some("percent") => Style.Percent
+        other => return .Err("EnforcedStyle: ${rs.debug_any(other)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleFormatString(Box.new(Configured { style, fold_signed: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (v, v_cx) = (Checker { style: self_.style, fold_signed: self_.fold_signed, corrected_ranges: [], offenses: [] }, CheckerCx { file })
+    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    style: Style
+    fold_signed: bool
+    corrected_ranges: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A Parser `str` or `dstr`.
+pub fn is_str_or_dstr(node: prism.Node) -> bool {
+    node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() || node.as_source_file_node().is_some()
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+/// rubocop-ast's `assignment?`: `EQUALS_ASSIGNMENTS` and
+/// `SHORTHAND_ASSIGNMENTS`, and on a `send`/`csend` `setter_method?` (it
+/// has an `=` operator: `a.b = 1`, `a&.b = 1`, `a[1] = 2`).
+pub fn is_assignment(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(c) { return c.equal_loc().is_some() }
+    match node {
+        k0_ if (k0_.kind() == prism.Kind.LocalVariableWriteNode || k0_.kind() == prism.Kind.InstanceVariableWriteNode || k0_.kind() == prism.Kind.ClassVariableWriteNode || k0_.kind() == prism.Kind.GlobalVariableWriteNode || k0_.kind() == prism.Kind.ConstantWriteNode || k0_.kind() == prism.Kind.ConstantPathWriteNode || k0_.kind() == prism.Kind.MultiWriteNode || k0_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k0_.kind() == prism.Kind.LocalVariableOrWriteNode || k0_.kind() == prism.Kind.LocalVariableAndWriteNode || k0_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k0_.kind() == prism.Kind.InstanceVariableOrWriteNode || k0_.kind() == prism.Kind.InstanceVariableAndWriteNode || k0_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k0_.kind() == prism.Kind.ClassVariableOrWriteNode || k0_.kind() == prism.Kind.ClassVariableAndWriteNode || k0_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k0_.kind() == prism.Kind.GlobalVariableOrWriteNode || k0_.kind() == prism.Kind.GlobalVariableAndWriteNode || k0_.kind() == prism.Kind.ConstantOperatorWriteNode || k0_.kind() == prism.Kind.ConstantOrWriteNode || k0_.kind() == prism.Kind.ConstantAndWriteNode || k0_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k0_.kind() == prism.Kind.ConstantPathOrWriteNode || k0_.kind() == prism.Kind.ConstantPathAndWriteNode || k0_.kind() == prism.Kind.CallOperatorWriteNode || k0_.kind() == prism.Kind.CallOrWriteNode || k0_.kind() == prism.Kind.CallAndWriteNode || k0_.kind() == prism.Kind.IndexOperatorWriteNode || k0_.kind() == prism.Kind.IndexOrWriteNode || k0_.kind() == prism.Kind.IndexAndWriteNode) => true
+        _ => false
+    }
+}
+
+/// A Prism call that is a Parser `send` (not `&.`, no literal block).
+pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    (match node.as_call_node() { .Some(x1_) if (match x1_ { c => ({
+        !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    }) }) => Option.Some(x1_), _ => Option<prism.CallNode>.None })
+}
+
+/// A Prism call that is a Parser `send` or `csend` (no literal block).
+pub fn as_call_type(node: prism.Node) -> Option<prism.CallNode> {
+    (match node.as_call_node() { .Some(x2_) if (match x2_ { c => !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) }) => Option.Some(x2_), _ => Option<prism.CallNode>.None })
+}
+
+pub const AUTOCORRECTABLE_METHODS: [[u8]; 7] = [b"to_d", b"to_f", b"to_h", b"to_i", b"to_r", b"to_s", b"to_sym"]
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, a3_: (u64, u64)) -> str {
+    let (b, e) = a3_
+    self__cx.file.source.text(b, e).clone()
+}
+
+/// `- 1` folded into an `int` literal (parser_whitequark).
+pub fn Checker.signed_literal(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    self_.fold_signed && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false })
+}
+
+/// rubocop-ast's `literal?`.
+pub fn Checker.is_literal(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    match node {
+        k4_ if (k4_.kind() == prism.Kind.StringNode || k4_.kind() == prism.Kind.InterpolatedStringNode || k4_.kind() == prism.Kind.SourceFileNode || k4_.kind() == prism.Kind.XStringNode || k4_.kind() == prism.Kind.InterpolatedXStringNode || k4_.kind() == prism.Kind.IntegerNode || k4_.kind() == prism.Kind.SourceLineNode || k4_.kind() == prism.Kind.FloatNode || k4_.kind() == prism.Kind.SymbolNode || k4_.kind() == prism.Kind.InterpolatedSymbolNode || k4_.kind() == prism.Kind.ArrayNode || k4_.kind() == prism.Kind.HashNode || k4_.kind() == prism.Kind.KeywordHashNode || k4_.kind() == prism.Kind.RegularExpressionNode || k4_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k4_.kind() == prism.Kind.TrueNode || k4_.kind() == prism.Kind.FalseNode || k4_.kind() == prism.Kind.NilNode || k4_.kind() == prism.Kind.RangeNode || k4_.kind() == prism.Kind.ImaginaryNode || k4_.kind() == prism.Kind.RationalNode) => true
+        _ => false
+    } || self_.signed_literal(self__cx, node)
+}
+
+/// `autocorrectable?`: a literal, or a known conversion call.
+pub fn Checker.autocorrectable(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    if self_.is_literal(self__cx, node) { return true }
+    (match as_call_type(node) { .Some(c) => rs.seq.contains(AUTOCORRECTABLE_METHODS, c.name().as_slice()), .None => false })
+}
+
+/// `formatter(node)`: the detected style.
+pub fn Checker.formatter(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, args: [prism.Node]) -> Option<Style> {
+    if call.is_safe_navigation() { return .None }
+    match (call.receiver(), call.name().as_slice()) {
+        (.None, k5_) if k5_ == b"format" && args.len() >= 2 => .Some(Style.Format)
+        (.None, k6_) if k6_ == b"sprintf" && args.len() >= 2 => .Some(Style.Sprintf)
+        (.Some(recv), k7_) if k7_ == b"%" => {
+            let hit = is_str_or_dstr(recv) || (args.len() == 1 && match (args[0]) {
+                k8_ if (k8_.kind() == prism.Kind.ArrayNode || k8_.kind() == prism.Kind.HashNode || k8_.kind() == prism.Kind.KeywordHashNode) => true
+                _ => false
+            })
+            (if hit { Option.Some(Style.Percent) } else { Option<Style>.None })
+        }
+        _ => .None
+    }
+}
+
+/// `on_send`.
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { rn.cops.Report } {
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let .Some(detected) = self_.formatter(self__cx, call, args) else { return }
+    if detected == self_.style { return }
+    let .Some(sel) = call.message_loc() else { return }
+    let (begin, end) = (sel.start(), sel.end())
+    let message = "Favor `${self_.style.method_name()}` over `${detected.method_name()}`."
+    let edits = if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+        match self_.autocorrect(self__cx, call, args) {
+            .Ok(edits) => edits
+            .Err(()) => return
+        }
+    } else { Option<Vec<rn.offense.Edit>>.None }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: edits.is_some(), edits: (edits ?? []), ..rn.offense.Offense.default() })
+}
+
+/// `autocorrect`: `Ok(None)` when the corrector stays empty, `Err` when
+/// upstream raised (the error is recorded).
+pub fn Checker.autocorrect(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, args: [prism.Node]) -> Result<Option<Vec<rn.offense.Edit>>, ()> needs { rn.cops.Report } {
+    let name = call.name().as_slice()
+    let recv = call.receiver()
+    // `variable_argument?`
+    if name == b"%" && (match recv { .Some(x9_) => is_str_or_dstr(x9_), .None => false }) && args.len() == 1 && !self_.autocorrectable(self__cx, args[0]) { return .Ok(Option<Vec<rn.offense.Edit>>.None) }
+    let node = rn.cops.util.shapes.send_range(call)
+    if self_.corrected_ranges.any({ p12_ =>
+        let (b, e) = p12_
+        b <= node.0 && node.1 <= e
+    }) { return .Ok(Option<Vec<rn.offense.Edit>>.None) }
+    self_.corrected_ranges.push(node)
+    if name == b"%" {
+        return (match self_.autocorrect_from_percent(self__cx, call, node, args) { .Ok(x13_) => Result<Option<Vec<rn.offense.Edit>>, ()>.Ok(Option.Some(x13_)), .Err(v14_) => Result<Option<Vec<rn.offense.Edit>>, ()>.Err(v14_) })
+    }
+    .Ok((match Option.Some(match self_.style {
+        Style.Percent => self_.autocorrect_to_percent(self__cx, node, args)
+        Style.Format | Style.Sprintf => {
+            let sel = rs.opt.unwrap(call.message_loc())
+            rn.offense.Edit { begin: sel.start(), end: sel.end(), replacement: std.bytes.of_str(self_.style.as_str()), replacement_json: Option<rn.offense.ReplacementJson>.None }
+        }
+    }) { .Some(e) => Option<Vec<rn.offense.Edit>>.Some([e]), .None => Option<Vec<rn.offense.Edit>>.None }))
+}
+
+pub fn Checker.autocorrect_from_percent(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, node: (u64, u64), args: [prism.Node]) -> Result<Vec<rn.offense.Edit>, ()> needs { rn.cops.Report } {
+    let .Some(rhs) = rs.seq.first(args) else {
+        // `percent_rhs.type` on nil.
+        let src = self__cx.file.source
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, node.0) + 1), column: Option.Some(rn.cops.util.column(src, node.0)), class: "NoMethodError", message: "undefined method `type' for nil" })
+        return .Err(())
+    }
+    let children: Option<Vec<prism.Node>> = if rhs.as_array_node() is .Some(a) {
+        Option<Vec<prism.Node>>.Some(({
+            let o16_: Vec<prism.Node> = []
+            for x15_ in a.elements().iter() { o16_.push(x15_) }
+            o16_
+        }))
+    } else if rhs.as_hash_node() is .Some(h) {
+        Option<Vec<prism.Node>>.Some(({
+            let o18_: Vec<prism.Node> = []
+            for x17_ in h.elements().iter() { o18_.push(x17_) }
+            o18_
+        }))
+    } else {
+        (match rhs.as_keyword_hash_node() { .Some(h) => Option<Vec<prism.Node>>.Some(({
+            let o20_: Vec<prism.Node> = []
+            for x19_ in h.elements().iter() { o20_.push(x19_) }
+            o20_
+        })), .None => Option<Vec<prism.Node>>.None })
+    }
+    let rhs_src = match children {
+        .Some(children) => rs.seq.join(({
+            let o22_: Vec<str> = []
+            for c in children {
+                let x21_ = self_.text(self__cx, range(c))
+                o22_.push(x21_)
+            }
+            o22_
+        }), ", ")
+        .None => self_.text(self__cx, range(rhs))
+    }
+    let recv = rs.opt.unwrap(call.receiver())
+    let corrected = "${self_.style.as_str()}(${self_.text(self__cx, range(recv))}, ${rhs_src})"
+    .Ok([(rn.offense.Edit { begin: node.0, end: node.1, replacement: std.bytes.of_str(corrected), replacement_json: Option<rn.offense.ReplacementJson>.None })])
+}
+
+pub fn Checker.autocorrect_to_percent(self_: Checker, self__cx: CheckerCx, node: (u64, u64), args: [prism.Node]) -> rn.offense.Edit {
+    let format = self_.text(self__cx, range(args[0]))
+    let params = args[1..]
+    let rhs = if params.len() == 1 { self_.format_single_parameter(self__cx, params[0]) } else {
+        "[${rs.seq.join(({
+            let o24_: Vec<str> = []
+            for p in params {
+                let x23_ = self_.text(self__cx, range(p))
+                o24_.push(x23_)
+            }
+            o24_
+        }), ", ")}]"
+    }
+    rn.offense.Edit { begin: node.0, end: node.1, replacement: std.bytes.of_str("${format} % ${rhs}"), replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+pub fn Checker.format_single_parameter(self_: Checker, self__cx: CheckerCx, arg: prism.Node) -> str {
+    // An anonymous `*` is Parser's `forwarded_restarg`, not a `splat`.
+    if arg.as_splat_node() is .Some(splat) && splat.expression() is .Some(inner) { return self_.format_splatted_parameter(self__cx, inner) }
+    let source = self_.text(self__cx, range(arg))
+    if arg.as_keyword_hash_node().is_some() { return "{ ${source} }" }
+    if self_.requires_parentheses(self__cx, arg) { "(${source})" } else { source }
+}
+
+pub fn Checker.format_splatted_parameter(self_: Checker, self__cx: CheckerCx, arg: prism.Node) -> str {
+    if arg.as_hash_node().is_some() || arg.as_keyword_hash_node().is_some() { return "${self_.text(self__cx, range(arg))}.to_a" }
+    self_.format_single_parameter(self__cx, arg)
+}
+
+/// `requires_parentheses?`.
+pub fn Checker.requires_parentheses(self_: Checker, self__cx: CheckerCx, arg: prism.Node) -> bool {
+    if is_assignment(arg) || match arg {
+        k25_ if (k25_.kind() == prism.Kind.IfNode || k25_.kind() == prism.Kind.UnlessNode || k25_.kind() == prism.Kind.AndNode || k25_.kind() == prism.Kind.OrNode || k25_.kind() == prism.Kind.RangeNode) => true
+        _ => false
+    } { return true }
+    if self_.signed_literal(self__cx, arg) { return false }
+    (match as_send(arg) { .Some(c) => ({
+        rn.cops.util.nil_methods.operator_method(c.name().as_slice()) && !(match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false })
+    }), .None => false })
+}

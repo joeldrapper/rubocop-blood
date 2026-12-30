@@ -1,0 +1,146 @@
+namespace rn.cops.style_redundant_interpolation_unfreeze
+
+pub const COP_NAME: str = "Style/RedundantInterpolationUnfreeze"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantInterpolationUnfreeze), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff 304 offenses (spec dirs + default/src repos), difftest 10 repo configs and the 31k-file spec suite (14), autocorrect -a/-A on repos and minicorpus (28); edge file (heredocs, CRLF, multibyte, &., numblock/itblock, op-asgn dup, comments) at TRV 2.7/3.0/3.3/3.4 with parser_whitequark and parser_prism, plus enabled-without---only; `#$$&` counts only under whitequark." }
+
+pub const MSG: str = "Don't unfreeze interpolated strings as they are already unfrozen."
+
+@derive(Copy)
+pub struct RedundantInterpolationUnfreeze {
+
+}
+
+pub fn RedundantInterpolationUnfreeze.name(self_: RedundantInterpolationUnfreeze) -> str from {} { COP_NAME }
+
+pub fn RedundantInterpolationUnfreeze.configure(self_: RedundantInterpolationUnfreeze, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantInterpolationUnfreezeCfg(Box.new(Cfg { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn RedundantInterpolationUnfreeze.native_autocorrect(self_: RedundantInterpolationUnfreeze) -> bool { true }
+
+@derive(Copy)
+pub struct Cfg {
+    /// The AST comes from the Parser gem rather than Prism's translation.
+    whitequark: bool
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let comments: Vec<(u64, u64)> = ({
+        let o1_: Vec<(u64, u64)> = []
+        for c in file.parse.comments() {
+            let x0_ = ({
+                let l = c.location()
+                (l.start(), l.end())
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    let w = Walker { whitequark: self_.whitequark, len: file.source.raw.len(), comments, offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) { w.on_node(nodes.node(id)) }
+    w.offenses
+}
+
+pub struct Walker {
+    whitequark: bool
+    len: u64
+    comments: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The byte range of a node.
+pub fn span(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// A Parser `dstr` that `uninterpolated_string?` and
+/// `uninterpolated_heredoc?` reject.
+pub fn Walker.interpolated_dstr(self_: Walker, node: prism.Node) -> bool {
+    (match node.as_interpolated_string_node() { .Some(d) => self_.has_interpolation(d.parts()), .None => false })
+}
+
+/// Whether a `dstr`'s parts have a `begin`, `ivar`, `cvar` or `gvar`
+/// descendant.
+pub fn Walker.has_interpolation(self_: Walker, parts: prism.NodeList) -> bool {
+    ({
+        let o3_ = false
+        for x2_ in parts.iter() {
+            let part = x2_
+            if (rs.run({ () -> bool =>
+                if part.as_embedded_statements_node().is_some() { return true }
+                if part.as_embedded_variable_node() is .Some(v) {
+                    let v = v.variable()
+                    return v.as_instance_variable_read_node().is_some() || v.as_class_variable_read_node().is_some() || v.as_global_variable_read_node().is_some() || (self_.whitequark && v.as_back_reference_read_node().is_some())
+                }
+                if part.as_interpolated_string_node() is .Some(d) { return self_.has_interpolation(d.parts()) }
+                false
+            })) {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    })
+}
+
+pub fn Walker.check_call(mut self_: Walker, call: prism.CallNode) {
+    if call.is_safe_navigation() { return }
+    let name = call.name()
+    match name.as_slice() {
+        k4_ if (k4_ == b"+@" || k4_ == b"dup") => {
+            let .Some(recv) = call.receiver() else { return }
+            if rn.cops.util.shapes.has_parser_args(call) || !self_.interpolated_dstr(recv) { return }
+            let .Some(sel) = call.message_loc() else { return }
+            self_.report(rn.cops.util.shapes.send_range(call), span(recv), (sel.start(), sel.end()))
+        }
+        k5_ if k5_ == b"new" => {
+            let .Some(recv) = call.receiver() else { return }
+            if !(match recv.as_constant_read_node() { .Some(c) => c.name().as_slice() == b"String", .None => false }) { return }
+            if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
+            let .Some(args) = call.arguments() else { return }
+            let args = args.arguments()
+            if args.len() != 1 { return }
+            let .Some(arg) = args.first() else { return }
+            if !self_.interpolated_dstr(arg) { return }
+            let .Some(sel) = call.message_loc() else { return }
+            let range = rn.cops.util.shapes.send_range(call)
+            self_.report(range, span(arg), (range.0, sel.end()))
+        }
+        _ => {}
+    }
+}
+
+/// The `send` of `dup` inside an `op_asgn`/`or_asgn`/`and_asgn`: from
+/// the receiver through the selector.
+pub fn Walker.check_write(mut self_: Walker, safe_nav: bool, read_name: [u8], receiver: Option<prism.Node>, selector: Option<prism.Location>) {
+    if safe_nav || read_name != b"dup" { return }
+    let (.Some(recv), .Some(sel)) = (receiver, selector) else { return }
+    if !self_.interpolated_dstr(recv) { return }
+    let (sb, se) = (sel.start(), sel.end())
+    let string = span(recv)
+    self_.report((string.0, se), string, (sb, se))
+}
+
+/// `comment_outside_string?`, then the offense with its correction.
+pub fn Walker.report(mut self_: Walker, call: (u64, u64), string: (u64, u64), range: (u64, u64)) {
+    if self_.comments.any({ c => report_contains(call, c) && !report_contains(string, c) }) { return }
+    let corrector = rn.corrector.Corrector.new(self_.len)
+    if corrector.remove(call.0, string.0).is_err() || corrector.remove(string.1, call.1).is_err() { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: range.0, end: range.1, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Walker.on_node(mut self_: Walker, n: prism.Node) {
+    if n.as_call_node() is .Some(node) { self_.check_call(node) } else if n.as_call_operator_write_node() is .Some(node) {
+        self_.check_write(node.is_safe_navigation(), node.read_name().as_slice(), node.receiver(), node.message_loc())
+    } else if n.as_call_or_write_node() is .Some(node) {
+        self_.check_write(node.is_safe_navigation(), node.read_name().as_slice(), node.receiver(), node.message_loc())
+    } else if n.as_call_and_write_node() is .Some(node) {
+        self_.check_write(node.is_safe_navigation(), node.read_name().as_slice(), node.receiver(), node.message_loc())
+    }
+}
+
+pub fn report_contains(outer: (u64, u64), inner: (u64, u64)) -> bool { inner.0 >= outer.0 && inner.1 <= outer.1 }

@@ -1,0 +1,98 @@
+namespace rn.cops.mixins.multiline_expression_indentation
+
+fn tag(k: K) -> str {
+    match k {
+        .Send => "send"
+        .Csend => "csend"
+        .Block => "block"
+        .Numblock => "numblock"
+        .Itblock => "itblock"
+        .Begin => "begin"
+        .Kwbegin => "kwbegin"
+        .Pair => "pair"
+        .Hash => "hash"
+        .Array => "array"
+        .If => "if"
+        .While => "while"
+        .Until => "until"
+        .For => "for"
+        .Return => "return"
+        .Splat => "splat"
+        .Kwsplat => "kwsplat"
+        .Asgn => "asgn"
+        .And => "and"
+        .Or => "or"
+        .Def => "def"
+        .Other => "other"
+    }
+}
+
+/// Every node as `kind@parent:source`, the root left out.
+fn shape(code: str) -> str needs { prism.C } {
+    let src: [u8] = code
+    let parse = prism.parse(src, .Latest)
+    let tree = build(parse.source(), parse.node(), true, true)
+    let out = ""
+    for i in 0..tree.nodes.len() {
+        if !out.is_empty() { out.push(" | ") }
+        let kind = tag(tree.nodes[i].kind)
+        let parent = if tree.nodes[i].parent == NONE { "-" } else { "${tree.nodes[i].parent}" }
+        let text = std.text.from_utf8_lossy(parse.source()[tree.nodes[i].start..tree.nodes[i].end])
+        out.push("$kind@$parent:$text")
+    }
+    move out
+}
+
+fn check(got: str, want: str) needs { std.sys.Stdio } { if got != want { std.sys.Stdio.eprintln("want [$want]\ngot  [$got]") }
+    assert(got == want) }
+
+test "a block is around its send" {
+    provide { std.sys.Host, prism.C } {
+        check(shape("a.b { 1 }"), "block@-:a.b { 1 } | send@0:a.b | send@1:a | other@0:1")
+    }
+}
+
+test "operator writes send to the receiver" {
+    provide { std.sys.Host, prism.C } {
+        check(shape("a.b ||= c"), "asgn@-:a.b ||= c | send@0:a.b | send@1:a | send@0:c")
+        check(shape("a[1] += 2"), "asgn@-:a[1] += 2 | send@0:a[1] | send@1:a | other@1:1 | other@0:2")
+    }
+}
+
+test "lambdas, super and guards" {
+    provide { std.sys.Host, prism.C } {
+        check(shape("-> { }"), "block@-:-> { } | send@0:->")
+        check(shape("super { }"), "block@-:super { } | other@0:super")
+        check(shape("case x\nin y if z then 1\nend"), "other@-:case x\nin y if z then 1\nend | send@0:x | other@0:in y if z then 1 | other@2:y if z | send@3:z | other@3:y | other@2:1")
+    }
+}
+
+test "heredoc and string taboo ranges" {
+    provide { std.sys.Host, prism.C } {
+        let src: [u8] = "x = <<~A\n  b\nA\ny = \"c\"\n"
+        let parse = prism.parse(src, .Latest)
+        let tree = build(parse.source(), parse.node(), true, true)
+        assert(tree.strings.len() == 2)
+        assert(tree.strings[0].0 == 9)
+        assert(tree.strings[0].1 == 14)
+        assert(tree.strings[1].0 == 20)
+        assert(tree.strings[1].1 == 21)
+    }
+}
+
+test "the mixin's questions" {
+    provide { std.sys.Host, prism.C } {
+        let src: [u8] = "if a\n  .b\n  x = c.d(e +\n    f)\nend"
+        let parse = prism.parse(src, .Latest)
+        let tree = build(parse.source(), parse.node(), true, true)
+        let idx = rn.source.LineIndex.new(parse.source())
+        let x = Expr { t: tree.nodes[..], src: parse.source(), idx, width: 2, base_width: 2 }
+        let b: u64 = 1
+        check(tag(x.kind(b)), "send")
+        assert(x.correct_indentation(b) == 4)
+        check(x.operation_description(b, x.range(b)), "a condition in an `if` statement")
+        assert(x.receiver(b) is .Some(2))
+        assert(x.indentation(b) == 0)
+        assert(!x.begins_its_line(x.range(b)))
+    }
+}

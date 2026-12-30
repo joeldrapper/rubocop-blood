@@ -1,0 +1,140 @@
+/// `SpaceAfterPunctuation` (rubocop 1.92.3), shared by `Layout/SpaceAfterComma`
+/// and `Layout/SpaceAfterSemicolon`.
+///
+/// A cop implements [`SpaceAfterPunctuation`] the way upstream's including
+/// classes define methods for the module to call:
+///
+/// - [`SpaceAfterPunctuation::kind`] is `kind(token, next_token)`: the word
+///   for the message (`"comma"`, `"semicolon"`) when `token` is the cop's
+///   punctuation, `None` (upstream's `nil`) otherwise;
+/// - [`SpaceAfterPunctuation::space_style_before_rcurly`] is the cop's
+///   `space_style_before_rcurly`: the `EnforcedStyle` of another cop
+///   (`Layout/SpaceInsideHashLiteralBraces`, `Layout/SpaceInsideBlockBraces`),
+///   read from the whole configuration with [`style_before_rcurly`] when the
+///   cop is configured (upstream's `config.for_cop(...)['EnforcedStyle'] ||
+///   'space'`);
+/// - [`SpaceAfterPunctuation::space_missing`] (`space_missing?`) and
+///   [`SpaceAfterPunctuation::offset`] (`offset`) have upstream's default
+///   behaviour; a cop that overrides `space_missing?` with `super && ...`
+///   calls [`space_missing`] for the `super` part.
+///
+/// [`SpaceAfterPunctuation::on_new_investigation`] then gives the offenses
+/// upstream's `on_new_investigation` adds, each corrected as
+/// `PunctuationCorrector.add_space` does (one `replace` of the token).
+namespace rn.cops.mixins.space_after_punctuation
+
+/// `MSG`, with `%<token>s` filled in by [`message`].
+pub const MSG: str = "Space missing after %<token>s."
+
+/// `format(MSG, token: kind)`.
+pub fn message(kind: str) -> str { "Space missing after ${kind}." }
+
+/// `ALLOWED_TYPES` of `allowed_type?`: tokens a space is never required
+/// before.
+pub const ALLOWED_TYPES: [rn.tokens.Kind; 4] = [.tRPAREN, .tRBRACK, .tPIPE, .tSTRING_DEND]
+
+/// The hooks upstream's `SpaceAfterPunctuation` calls on the including cop,
+/// and the module's own methods as provided ones.
+pub trait SpaceAfterPunctuation {
+    /// The qualified cop name, for the offenses.
+    fn cop_name(self_: Self) -> str
+    /// `kind(token, next_token)`: the message's word for `token`, or `None`
+    /// when the pair is not checked.
+    fn kind(self_: Self, tokens: rn.tokens.Tokens, token: rn.tokens.Token, next_token: rn.tokens.Token) -> Option<str>
+    /// `space_style_before_rcurly`: the configured style of the space
+    /// inside the braces the punctuation may precede (see
+    /// [`style_before_rcurly`]).
+    fn space_style_before_rcurly(self_: Self) -> str
+    /// `space_missing?(token1, token2)`.
+    fn space_missing(self_: Self, tokens: rn.tokens.Tokens, token1: rn.tokens.Token, token2: rn.tokens.Token) -> bool {
+        rn.cops.mixins.space_after_punctuation.space_missing(tokens, token1, token2, self_.offset())
+    }
+    /// `offset`: the distance from the punctuation token where a space
+    /// should be (1).
+    fn offset(self_: Self) -> u64 { 1 }
+    /// `space_required_before?(token)`.
+    fn space_required_before(self_: Self, token: rn.tokens.Token) -> bool {
+        !(allowed_type(token) || (token.right_curly_brace() && self_.space_forbidden_before_rcurly()))
+    }
+    /// `space_forbidden_before_rcurly?`.
+    fn space_forbidden_before_rcurly(self_: Self) -> bool { self_.space_style_before_rcurly() == "no_space" }
+}
+
+/// `each_missing_space(tokens)`: every token (index into
+/// `tokens.as_slice()`) with its kind, in token order.
+pub fn each_missing_space<T: SpaceAfterPunctuation>(cop: T, tokens: rn.tokens.Tokens) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let list = tokens.as_slice()
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        let token1 = list[i]
+        let token2 = list[i + 1]
+        if cop.kind(tokens, token1, token2) is .Some(kind) {
+            if cop.space_missing(tokens, token1, token2) && cop.space_required_before(token2) {
+                out.push((i, move kind))
+            }
+        }
+        i += 1
+    }
+    move out
+}
+
+/// `on_new_investigation`: one offense per token missing its space,
+/// at the token, corrected with `PunctuationCorrector.add_space`
+/// (`corrector.replace(token.pos, "#{token.pos.source} ")`).
+pub fn on_new_investigation<T: SpaceAfterPunctuation>(cop: T, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let tokens = file.tokens()
+    let found = each_missing_space(cop, tokens)
+    let out: Vec<rn.offense.Offense> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        let (at, _) = found[i]
+        let token = tokens.as_slice()[at]
+        let replacement: Vec<u8> = file.source.raw[token.begin..token.end].to_vec()
+        replacement.push(' ')
+        let edits: Vec<rn.offense.Edit> = [rn.offense.Edit { begin: token.begin, end: token.end, replacement: move replacement }]
+        out.push(rn.offense.Offense {
+            cop_name: cop.cop_name(),
+            message: message(rs.opt.unwrap(cop.kind(tokens, token, tokens.as_slice()[at + 1]))),
+            begin: token.begin,
+            end: token.end,
+            correctable: true,
+            edits: move edits,
+            ..rn.offense.Offense.default()
+        })
+    }
+    move out
+}
+
+/// The module's `space_missing?(token1, token2)`: `token2` begins on
+/// `token1`'s line (`same_line?`, start lines), `offset` characters after
+/// `token1`'s column.
+pub fn space_missing(tokens: rn.tokens.Tokens, token1: rn.tokens.Token, token2: rn.tokens.Token, offset: u64) -> bool {
+    let (line1, col1) = tokens.line_col(token1.begin)
+    let (line2, col2) = tokens.line_col(token2.begin)
+    line1 == line2 && col2 == col1 + offset
+}
+
+/// `allowed_type?(token)`.
+pub fn allowed_type(token: rn.tokens.Token) -> bool {
+    for k in ALLOWED_TYPES {
+        if k == token.kind { return true }
+    }
+    false
+}
+
+/// `config.for_cop(cop)['EnforcedStyle'] || 'space'`, the body of the
+/// including cops' `space_style_before_rcurly`. Only a string can equal
+/// `'no_space'`, so any other truthy value (a symbol, a number) comes back
+/// as a text that never does.
+pub fn style_before_rcurly(config: rn.config.config.Config, cop: str) -> str {
+    let section = config.for_cop_owned(cop)
+    if section.get("EnforcedStyle") is .Some(v) {
+        match v {
+            .Str(s) => return s.clone()
+            _ => {
+                if v.truthy() { return v.inspect() }
+            }
+        }
+    }
+    "space"
+}

@@ -1,0 +1,1281 @@
+/// The `CodeLength` mixin and `Metrics::Utils::CodeLengthCalculator`
+/// shared by `Metrics/MethodLength`, `Metrics/BlockLength`,
+/// `Metrics/ClassLength` and `Metrics/ModuleLength`
+/// (`lib/rubocop/cop/mixin/code_length.rb` and
+/// `lib/rubocop/cop/metrics/utils/code_length_calculator.rb` in rubocop
+/// 1.92.3).
+///
+/// Upstream counts lines of source text, but which text depends on the
+/// Parser gem's AST: the range of a node's `body`, the descendants a
+/// heredoc search and `CountAsOne` folding visit, and the last line of
+/// those descendants. [PN] is a view of Prism's tree as the Parser nodes
+/// those computations look at. Quirks reproduced:
+///
+/// * A body's lines are `body.source.lines`: from the body's first column,
+///   so a heredoc body after the body's last line is not counted. When the
+///   body has a heredoc descendant they are whole lines from the body's
+///   first line to the last line of any descendant (a heredoc's
+///   terminator): the body's own last line is not one of them, so the `end`
+///   of a body that is a single `if`, or the `]` of an array, drop out.
+/// * `class`/`module` bodies are counted by line number, reading
+///   `processed_source[line]` with 1-based numbers: every line read is the
+///   one after the line meant (the class's `end` line included, its first
+///   body line never), while inner classes and modules are excluded by
+///   their real line numbers. A module whose body is a single class or
+///   module counts 0.
+/// * Folding (`CountAsOne`) starts at the node's own children, so arrays,
+///   hashes and calls in a method's parameters, a block's send and a
+///   class's superclass are folded too (subtracting lines never counted).
+///   Any `str`/`dstr` stops the search when heredocs fold, any send when
+///   calls fold, and `rescue A, B` has an exception `array`.
+/// * `ClassLength` checks `sclass` only outside every `class`, but also any
+///   `Class.new`/`Struct.new` block, `class` or `sclass` assigned to a
+///   constant (`A = ...`, `A ||= ...`, `A, B = ...`); `ModuleLength` only
+///   `A = Module.new do ... end` (no scope, no arguments), reported at the
+///   constant's name.
+/// * An `xstr` heredoc is `heredoc?`: in a body with a `str` heredoc it
+///   reaches its terminator's line even when empty.
+/// * `MethodLength` on `define_method(nil)` (or `true`, `false`) raises
+///   `NoMethodError` (`value`), and on a number when there are
+///   `AllowedPatterns` raises `TypeError` (`Regexp#match?`): reproduced as
+///   cop errors, with no offense.
+namespace rn.cops.mixins.code_length
+
+/// Which of the four cops.
+@derive(Copy, Eq)
+pub enum Kind {
+    Method
+    Block
+    Class
+    Module
+}
+
+priv fn Kind.label(self_: Kind) -> str {
+    match self_ {
+        Kind.Method => "Method"
+        Kind.Block => "Block"
+        Kind.Class => "Class"
+        Kind.Module => "Module"
+    }
+}
+
+/// `CountAsOne`, normalized.
+@derive(Copy)
+struct Fold {
+    array: bool
+    hash: bool
+    heredoc: bool
+    call: bool
+}
+
+priv fn Fold.any(self_: Fold) -> bool { self_.array || self_.hash || self_.heredoc || self_.call }
+
+pub struct Configured {
+    kind: Kind
+    name: str
+    max: i64
+    count_comments: bool
+    fold: Fold
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn configure(kind: Kind, name: str, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let max: i64 = 0
+    if cop_config.get("Max") is .Some(v) {
+        match v {
+            .Int(i) => { max = i }
+            _ => return .Err("unsupported Max ${v.inspect()}")
+        }
+    } else {
+        return .Err("unsupported Max nil")
+    }
+    let count_comments = if cop_config.get("CountComments") is .Some(v) { v.truthy() } else { false }
+    let fold = Fold { array: false, hash: false, heredoc: false, call: false }
+    let entries = if cop_config.get("CountAsOne") is .Some(v) { v.to_array() } else { [] }
+    for v in entries {
+        // `Array(cop_config['CountAsOne']).map(&:to_sym)`; anything else
+        // makes the calculator raise, which the bridge reproduces.
+        let s = match v {
+            .Str(s) => s.clone()
+            .Sym(s) => s.clone()
+            _ => return .Err("unsupported CountAsOne entry ${v.inspect()}")
+        }
+        if s == "array" {
+            fold.array = true
+        } else if s == "hash" {
+            fold.hash = true
+        } else if s == "heredoc" {
+            fold.heredoc = true
+        } else if s == "method_call" {
+            fold.call = true
+        } else {
+            return .Err("unknown foldable type ${s}")
+        }
+    }
+    let allowed = match kind {
+        Kind.Method | Kind.Block => match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e.clone())
+        }
+        Kind.Class | Kind.Module => rn.cops.mixins.allowed_methods.AllowedMethods.default()
+    }
+    // `define_method(1)` compares `1.to_s` with `AllowedMethods`; an entry
+    // that could be a number's `to_s` is left to the bridge.
+    if kind == Kind.Method {
+        for m in allowed.methods() {
+            let b: [u8] = m
+            if b.len() > 0 && ((b[0] >= '0' && b[0] <= '9') || b[0] == '-') { return .Err("AllowedMethods entry that looks like a number") }
+        }
+    }
+    let cop = Configured { kind, name: name.clone(), max, count_comments, fold, allowed: move allowed }
+    .Ok(rn.cops.ConfiguredCop.CodeLength(Box.new(move cop)))
+}
+
+/// What one file has given so far.
+struct Found {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let x = rn.cops.nodes.NodeIndex.of_tree(file.parse)
+    let kinds: Vec<prism.Kind> = []
+    match self_.kind {
+        Kind.Method => {
+            kinds.push(prism.Kind.DefNode)
+            kinds.push(prism.Kind.CallNode)
+        }
+        Kind.Block => {
+            kinds.push(prism.Kind.CallNode)
+            kinds.push(prism.Kind.SuperNode)
+            kinds.push(prism.Kind.ForwardingSuperNode)
+            kinds.push(prism.Kind.LambdaNode)
+        }
+        Kind.Class => {
+            kinds.push(prism.Kind.ClassNode)
+            kinds.push(prism.Kind.SingletonClassNode)
+            kinds.push(prism.Kind.ConstantWriteNode)
+            kinds.push(prism.Kind.ConstantPathWriteNode)
+            kinds.push(prism.Kind.ConstantOrWriteNode)
+            kinds.push(prism.Kind.ConstantAndWriteNode)
+            kinds.push(prism.Kind.ConstantOperatorWriteNode)
+            kinds.push(prism.Kind.ConstantPathOrWriteNode)
+            kinds.push(prism.Kind.ConstantPathAndWriteNode)
+            kinds.push(prism.Kind.ConstantPathOperatorWriteNode)
+            kinds.push(prism.Kind.MultiWriteNode)
+        }
+        Kind.Module => {
+            kinds.push(prism.Kind.ModuleNode)
+            kinds.push(prism.Kind.ConstantWriteNode)
+        }
+    }
+    let ids = x.ids_of_any(kinds)
+    let found = Found { offenses: [], seen: Set.new() }
+    if ids.len() == 0 { return std.mem.take(mut found.offenses) }
+    let engine = file.config.parser_engine()
+    let calc = Calc {
+        src: file.source.raw,
+        idx: file.source.line_index(),
+        count_comments: self_.count_comments,
+        fold: self_.fold,
+        prism: engine == "parser_prism",
+        legacy_static_regexp: engine == "parser_whitequark" && file.config.target_ruby_version() < 3.3,
+    }
+    // The end of the outermost `class` around the node (`on_sclass` skips
+    // one inside any).
+    let class_end: u32 = 0
+    for id in ids {
+        let node = x.node(id)
+        match node.kind() {
+            .DefNode => {
+                if node.as_def_node() is .Some(d) {
+                    let name = std.text.from_utf8_lossy(d.name_loc().as_slice())
+                    if !self_.allowed.allowed(name) { self_.check(mut found, calc, Top.Def(d)) }
+                }
+            }
+            .CallNode => {
+                if node.as_call_node() is .Some(c) && c.block() is .Some(b) && b.as_block_node().is_some() {
+                    if self_.kind == Kind.Block {
+                        let name = std.text.from_utf8_lossy(c.name().as_slice())
+                        self_.block(mut found, calc, file, Top.Block(c), name, .Some(c))
+                    } else if c.name().as_slice() == b"define_method" {
+                        self_.define_method(mut found, calc, file, c)
+                    }
+                }
+            }
+            .SuperNode => {
+                if node.as_super_node() is .Some(s) && s.block() is .Some(b) && b.as_block_node().is_some() {
+                    self_.block(mut found, calc, file, Top.Super(node), "super", .None)
+                }
+            }
+            .ForwardingSuperNode => {
+                if node.as_forwarding_super_node() is .Some(s) && s.block().is_some() {
+                    self_.block(mut found, calc, file, Top.Super(node), "super", .None)
+                }
+            }
+            .LambdaNode => {
+                if node.as_lambda_node() is .Some(l) { self_.block(mut found, calc, file, Top.Lambda(l), "lambda", .None) }
+            }
+            .ClassNode => {
+                if node.as_class_node() is .Some(c) { self_.check(mut found, calc, Top.Class(c)) }
+                class_end = std.num.max(class_end, x.end(id))
+            }
+            .SingletonClassNode => {
+                if id >= class_end && node.as_singleton_class_node() is .Some(s) { self_.check(mut found, calc, Top.Sclass(s)) }
+            }
+            .ModuleNode => {
+                if node.as_module_node() is .Some(m) { self_.check(mut found, calc, Top.Module(m)) }
+            }
+            .ConstantWriteNode => {
+                if node.as_constant_write_node() is .Some(w) {
+                    if self_.kind == Kind.Class {
+                        self_.class_casgn(mut found, calc, w.value())
+                    } else if w.value().as_call_node() is .Some(c) && is_module_new(c) {
+                        // (casgn nil? _ (any_block (send (const {nil? cbase} :Module) :new) ...))
+                        self_.check(mut found, calc, Top.ModuleCasgn(w, c))
+                    }
+                }
+            }
+            .ConstantPathWriteNode => { if node.as_constant_path_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantOrWriteNode => { if node.as_constant_or_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantAndWriteNode => { if node.as_constant_and_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantOperatorWriteNode => { if node.as_constant_operator_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantPathOrWriteNode => { if node.as_constant_path_or_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantPathAndWriteNode => { if node.as_constant_path_and_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .ConstantPathOperatorWriteNode => { if node.as_constant_path_operator_write_node() is .Some(w) { self_.class_casgn(mut found, calc, w.value()) } }
+            .MultiWriteNode => {
+                if node.as_multi_write_node() is .Some(w) && (any_constant_target(w.lefts()) || any_constant_target(w.rights())) {
+                    self_.class_casgn(mut found, calc, w.value())
+                }
+            }
+            _ => {}
+        }
+    }
+    std.mem.take(mut found.offenses)
+}
+
+priv fn any_constant_target(list: prism.NodeList) -> bool {
+    for i in 0..list.len() {
+        match list.at(i).kind() {
+            .ConstantTargetNode | .ConstantPathTargetNode => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_module_new(c: prism.CallNode) -> bool {
+    let .Some(b) = c.block() else { return false }
+    if b.as_block_node().is_none() || c.is_safe_navigation() || c.name().as_slice() != b"new" || c.arguments().is_some() { return false }
+    let .Some(r) = c.receiver() else { return false }
+    let names: [[u8]; 1] = [b"Module"]
+    rn.cops.util.shapes.is_global_const(r, names)
+}
+
+/// `check_code_length`.
+priv fn Configured.check(self_: Configured, mut found: Found, calc: Calc, top: Top) {
+    let (begin, end) = top.range()
+    let max = self_.max
+    let line_count = (calc.line_of(end) - calc.line_of(begin) + 1).to_i64()
+    if line_count <= max { return }
+    let length = calc.calculate(top)
+    if length <= max { return }
+    let (b, e) = if top is Top.ModuleCasgn(c, _) { (c.name_loc().start(), c.name_loc().end()) } else { (begin, end) }
+    if !found.seen.insert((b, e)) { return }
+    found.offenses.push(rn.offense.Offense {
+        cop_name: self_.name.clone(),
+        severity: rn.offense.Severity.Refactor,
+        message: "${self_.kind.label()} has too many lines. [${length}/${max}]",
+        begin: b,
+        end: e,
+        ..rn.offense.Offense.default()
+    })
+}
+
+/// MethodLength's `define_method` block.
+priv fn Configured.define_method(self_: Configured, mut found: Found, calc: Calc, file: rn.cops.FileContext, call: prism.CallNode) needs { rn.cops.Report, rx.Cache } {
+    if call.arguments() is .Some(a) && a.arguments().len() > 0 {
+        let path = file.path.to_owned()
+        let arg = a.arguments().at(0)
+        let literal = basic_literal_value(arg, calc.src, path)
+        match literal {
+            Literal.Name(name) => { if self_.allowed.allowed(name) { return } }
+            // `nil`, `true` and `false` are basic literals without a
+            // `value` method.
+            Literal.NoValue => {
+                self_.error(file, call, "NoMethodError", "undefined method `value' for an instance of RuboCop::AST::Node")
+                return
+            }
+            // A number is compared with `AllowedMethods` by `to_s`
+            // (`configure` rejects entries that could equal one), then
+            // `Regexp#match?` raises on it.
+            Literal.Number(class) => {
+                if self_.allowed.has_patterns() {
+                    self_.error(file, call, "TypeError", "no implicit conversion of ${class} into String")
+                    return
+                }
+            }
+            Literal.Other => {}
+        }
+    }
+    self_.check(mut found, calc, Top.Block(call))
+}
+
+/// Records the exception upstream's callback raises for the block of
+/// `call` (which then adds no offense).
+priv fn Configured.error(self_: Configured, file: rn.cops.FileContext, call: prism.CallNode, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(call.location().start())
+    file.cop_error(rn.cops.CopError { cop: self_.name.clone(), line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
+}
+
+/// `source` without its whitespace.
+priv fn squeezed(source: str) -> str {
+    let out: Vec<u8> = []
+    let bytes: [u8] = source
+    for c in bytes {
+        if !is_space(c) { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `method_receiver_excluded?` for one `AllowedMethods` entry (`a.b` is the
+/// method `b` on the receiver `a`).
+priv fn excludes(entry: [u8], name: [u8], receiver: Option<str>) -> bool {
+    // Ruby's `split` drops trailing empty fields.
+    let n = entry.len()
+    while n > 0 && entry[n - 1] == '.' { n -= 1 }
+    if n == 0 { return false }
+    let dot = std.bytes.find_byte(entry, 0, n, '.')
+    if dot == n { return entry[..n] == name }
+    let next = std.bytes.find_byte(entry, dot + 1, n, '.')
+    if entry[dot + 1..next] != name { return false }
+    if receiver is .Some(r) {
+        let bytes: [u8] = r
+        bytes == entry[..dot]
+    } else {
+        false
+    }
+}
+
+/// BlockLength's `on_block`.
+priv fn Configured.block(self_: Configured, mut found: Found, calc: Calc, file: rn.cops.FileContext, top: Top, name: str, call: Option<prism.CallNode>) needs { rx.Cache } {
+    if self_.allowed.allowed(name) { return }
+    // `method_receiver_excluded?`.
+    let methods = self_.allowed.methods()
+    if methods.len() > 0 {
+        let receiver: Option<str> = .None
+        if call is .Some(c) && c.receiver() is .Some(r) {
+            let loc = r.location()
+            receiver = .Some(squeezed(file.source.text(loc.start(), loc.end())))
+        }
+        for config in methods {
+            if excludes(config, name, receiver) { return }
+        }
+    }
+    if call is .Some(c) && rn.cops.util.shapes.is_class_constructor_send(c) { return }
+    self_.check(mut found, calc, top)
+}
+
+/// ClassLength's `on_casgn` with the assigned expression.
+priv fn Configured.class_casgn(self_: Configured, mut found: Found, calc: Calc, value: prism.Node) {
+    if value.as_class_node() is .Some(c) {
+        self_.check(mut found, calc, Top.Class(c))
+    } else if value.as_singleton_class_node() is .Some(s) {
+        self_.check(mut found, calc, Top.Sclass(s))
+    } else if value.as_call_node() is .Some(c) {
+        if c.block() is .Some(b) && b.as_block_node().is_some() && !c.is_safe_navigation() && c.name().as_slice() == b"new" && c.receiver() is .Some(r) {
+            let names: [[u8]; 2] = [b"Struct", b"Class"]
+            if rn.cops.util.shapes.is_global_const(r, names) { self_.check(mut found, calc, Top.Block(c)) }
+        }
+    }
+}
+
+/// What `allowed?` gets from a `define_method` name argument.
+enum Literal {
+    /// Not a basic literal: never allowed.
+    Other
+    /// A symbol or a single-line string: its value.
+    Name(str)
+    /// `nil`, `true`, `false`: `value` raises.
+    NoValue
+    /// A number, with its Ruby class.
+    Number(str)
+}
+
+/// `basic_literal?` and `value`, as `allowed?` sees it.
+priv fn basic_literal_value(arg: prism.Node, src: [u8], path: str) -> Literal {
+    if arg.as_symbol_node() is .Some(s) {
+        return literal_name(src, s.content_loc(), s.opening_loc(), s.unescaped())
+    }
+    if arg.as_string_node() is .Some(s) {
+        return literal_name(src, s.content_loc(), s.opening_loc(), s.unescaped())
+    }
+    match arg.kind() {
+        .NilNode | .TrueNode | .FalseNode => Literal.NoValue
+        .IntegerNode | .SourceLineNode => Literal.Number("Integer")
+        .FloatNode => Literal.Number("Float")
+        // `__FILE__` is a `str` of the buffer name: the absolute path.
+        .SourceFileNode => Literal.Name(path.clone())
+        .RationalNode => Literal.Number("Rational")
+        .ImaginaryNode => Literal.Number("Complex")
+        _ => Literal.Other
+    }
+}
+
+priv fn literal_name(src: [u8], content: prism.Location, opening: Option<prism.Location>, unescaped: [u8]) -> Literal {
+    // A string or symbol over several lines is a `dstr`/`dsym`.
+    if rn.cops.mixins.method_complexity.splits_lines(src, content.start(), content.end(), rn.cops.mixins.method_complexity.opening_interpolates(opening)) {
+        return Literal.Other
+    }
+    Literal.Name(std.text.from_utf8_lossy(unescaped))
+}
+
+// The Parser view.
+
+/// A Parser node, as a view of the Prism nodes it is made of.
+@derive(Copy)
+enum PN {
+    /// A Prism node with the same range and (flattening statements,
+    /// arguments and `else` clauses) the same children.
+    Node(prism.Node)
+    /// Two or more statements: an implicit `begin`.
+    Stmts(prism.StatementsNode)
+    /// The `rescue` node of a `begin` (clauses and `else`, no `ensure`).
+    Rescue(prism.BeginNode)
+    /// The `ensure` node of a `begin`.
+    Ensure(prism.BeginNode)
+    /// One `rescue` clause.
+    Resbody(prism.RescueNode)
+    /// The exception list of a `rescue` clause: an `array`.
+    ExcList(prism.RescueNode)
+    /// The `send` of a call with a literal block.
+    SendPart(prism.CallNode)
+    /// The `super`/`zsuper` of a `super` with a literal block.
+    SuperPart(prism.Node)
+    /// The `lambda` of `-> {}`.
+    LambdaOp(prism.LambdaNode)
+    /// The `send` target of a shorthand or multiple assignment to an
+    /// attribute or index (`a.b += 1`, `a[i] ||= 1`, `a.b, c = ...`).
+    VSend(prism.Node)
+    /// An `elsif` branch: an `if` without an `end`.
+    Elsif(prism.IfNode)
+    When(prism.WhenNode)
+    In(prism.InNode)
+}
+
+priv fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+priv fn push_node(mut out: Vec<PN>, node: Option<PN>) {
+    if node is .Some(n) { out.push(n) }
+}
+
+/// `None`, a statement, or an implicit `begin`.
+priv fn stmts_pn(s: Option<prism.StatementsNode>) -> Option<PN> {
+    let .Some(s) = s else { return .None }
+    let body = s.body()
+    if body.len() == 0 { .None } else if body.len() == 1 { .Some(PN.Node(body.at(0))) } else { .Some(PN.Stmts(s)) }
+}
+
+/// The Parser body of a `def`, block, `class`, `module` or `sclass`.
+priv fn body_pn(body: Option<prism.Node>) -> Option<PN> {
+    let .Some(body) = body else { return .None }
+    if body.as_statements_node() is .Some(s) { return stmts_pn(.Some(s)) }
+    if body.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() {
+        if b.ensure_clause().is_some() { return .Some(PN.Ensure(b)) }
+        if b.rescue_clause().is_some() { return .Some(PN.Rescue(b)) }
+        return stmts_pn(b.statements())
+    }
+    .Some(PN.Node(body))
+}
+
+/// Maps a Prism child to the Parser node it stands for.
+priv fn map_child(move c: prism.Node) -> Option<PN> {
+    match c.kind() {
+        .BeginNode => {
+            if c.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() { return body_pn(.Some(c)) }
+        }
+        .IfNode => { if c.as_if_node() is .Some(i) && is_elsif(i) { return .Some(PN.Elsif(i)) } }
+        .WhenNode => { if c.as_when_node() is .Some(w) { return .Some(PN.When(w)) } }
+        .InNode => { if c.as_in_node() is .Some(i) { return .Some(PN.In(i)) } }
+        .RescueNode => { if c.as_rescue_node() is .Some(r) { return .Some(PN.Resbody(r)) } }
+        .CallTargetNode | .IndexTargetNode => return .Some(PN.VSend(c))
+        _ => {}
+    }
+    .Some(PN.Node(c))
+}
+
+priv fn is_elsif(n: prism.IfNode) -> bool {
+    if n.if_keyword_loc() is .Some(k) { k.as_slice() == b"elsif" } else { false }
+}
+
+priv fn stmts_end(s: Option<prism.StatementsNode>) -> Option<u64> {
+    let .Some(s) = s else { return .None }
+    let body = s.body()
+    if body.len() == 0 { .None } else { .Some(body.at(body.len() - 1).location().end()) }
+}
+
+priv fn stmts_start(s: Option<prism.StatementsNode>) -> Option<u64> {
+    let .Some(s) = s else { return .None }
+    let body = s.body()
+    if body.len() == 0 { .None } else { .Some(body.at(0).location().start()) }
+}
+
+/// The rescue clauses of a `begin`, in order.
+priv fn resbodies(b: prism.BeginNode) -> Vec<prism.RescueNode> {
+    let out: Vec<prism.RescueNode> = []
+    let r = b.rescue_clause()
+    while r is .Some(x) {
+        r = x.subsequent()
+        out.push(x)
+    }
+    move out
+}
+
+/// `rescue_body_map`'s end.
+priv fn resbody_end(r: prism.RescueNode) -> u64 {
+    if stmts_end(r.statements()) is .Some(e) { return e }
+    if r.then_keyword_loc() is .Some(t) { return t.end() }
+    if r.reference() is .Some(v) { return v.location().end() }
+    let exceptions = r.exceptions()
+    if exceptions.len() > 0 { return exceptions.at(exceptions.len() - 1).location().end() }
+    r.keyword_loc().end()
+}
+
+/// `condition_map`'s end for an `elsif` (which has no `end` token).
+priv fn elsif_end(n: prism.IfNode) -> u64 {
+    if n.subsequent() is .Some(s) {
+        if s.as_else_node() is .Some(e) {
+            return stmts_end(e.statements()) ?? e.else_keyword_loc().end()
+        }
+        if s.as_if_node() is .Some(i) { return elsif_end(i) }
+        return s.location().end()
+    }
+    if stmts_end(n.statements()) is .Some(e) { return e }
+    if n.then_keyword_loc() is .Some(t) { return t.end() }
+    n.predicate().location().end()
+}
+
+priv fn loc_end_or(l: Option<prism.Location>, fallback: u64) -> u64 {
+    if l is .Some(m) { m.end() } else { fallback }
+}
+
+/// `(start, end)` of the receiver/message part of a `VSend`.
+priv fn vsend_range(n: prism.Node) -> (u64, u64) {
+    let start = n.location().start()
+    let end = n.location().end()
+    if n.as_call_operator_write_node() is .Some(w) {
+        end = loc_end_or(w.message_loc(), start)
+    } else if n.as_call_or_write_node() is .Some(w) {
+        end = loc_end_or(w.message_loc(), start)
+    } else if n.as_call_and_write_node() is .Some(w) {
+        end = loc_end_or(w.message_loc(), start)
+    } else if n.as_index_operator_write_node() is .Some(w) {
+        end = w.closing_loc().end()
+    } else if n.as_index_or_write_node() is .Some(w) {
+        end = w.closing_loc().end()
+    } else if n.as_index_and_write_node() is .Some(w) {
+        end = w.closing_loc().end()
+    } else if n.as_call_target_node() is .Some(w) {
+        end = w.message_loc().end()
+    } else if n.as_index_target_node() is .Some(w) {
+        end = w.closing_loc().end()
+    }
+    (start, end)
+}
+
+priv fn push_opt(mut out: Vec<prism.Node>, node: Option<prism.Node>) {
+    if node is .Some(n) { out.push(n) }
+}
+
+priv fn push_list(mut out: Vec<prism.Node>, list: prism.NodeList) {
+    for i in 0..list.len() { out.push(list.at(i)) }
+}
+
+priv fn push_arguments(mut out: Vec<prism.Node>, args: Option<prism.ArgumentsNode>) {
+    if args is .Some(a) { push_list(mut out, a.arguments()) }
+}
+
+priv fn push_block_pass(mut out: Vec<prism.Node>, block: Option<prism.BlockArgumentNode>) {
+    if block is .Some(b) { out.push(b.as_node()) }
+}
+
+/// The receiver, arguments and block argument of a `VSend`.
+priv fn vsend_parts(n: prism.Node, mut out: Vec<prism.Node>) {
+    if n.as_call_operator_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+    } else if n.as_call_or_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+    } else if n.as_call_and_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+    } else if n.as_index_operator_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+        push_arguments(mut out, w.arguments())
+        push_block_pass(mut out, w.block())
+    } else if n.as_index_or_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+        push_arguments(mut out, w.arguments())
+        push_block_pass(mut out, w.block())
+    } else if n.as_index_and_write_node() is .Some(w) {
+        push_opt(mut out, w.receiver())
+        push_arguments(mut out, w.arguments())
+        push_block_pass(mut out, w.block())
+    } else if n.as_call_target_node() is .Some(w) {
+        out.push(w.receiver())
+    } else if n.as_index_target_node() is .Some(w) {
+        out.push(w.receiver())
+        push_arguments(mut out, w.arguments())
+        push_block_pass(mut out, w.block())
+    }
+}
+
+/// The receiver, arguments and block argument of a call (its `send`).
+priv fn send_parts(c: prism.CallNode, mut out: Vec<prism.Node>) {
+    push_opt(mut out, c.receiver())
+    push_arguments(mut out, c.arguments())
+    if c.block() is .Some(b) && b.as_block_argument_node().is_some() { out.push(b) }
+}
+
+priv fn super_block(n: prism.Node) -> Option<prism.BlockNode> {
+    if n.as_super_node() is .Some(s) {
+        return if s.block() is .Some(b) { b.as_block_node() } else { .None }
+    }
+    if n.as_forwarding_super_node() is .Some(s) { return s.block() }
+    .None
+}
+
+/// The Parser node's source range.
+priv fn PN.range(self_: PN) -> (u64, u64) {
+    match self_ {
+        PN.Node(n) => loc_range(n.location())
+        PN.Stmts(s) => loc_range(s.location())
+        PN.Rescue(b) => rescue_range(b)
+        PN.Ensure(b) => {
+            let .Some(e) = b.ensure_clause() else { return loc_range(b.location()) }
+            let start = if b.rescue_clause().is_some() {
+                let (from, _) = rescue_range(b)
+                from
+            } else {
+                stmts_start(b.statements()) ?? e.ensure_keyword_loc().start()
+            }
+            (start, stmts_end(e.statements()) ?? e.ensure_keyword_loc().end())
+        }
+        PN.Resbody(r) => (r.keyword_loc().start(), resbody_end(r))
+        PN.ExcList(r) => {
+            let ex = r.exceptions()
+            (ex.at(0).location().start(), ex.at(ex.len() - 1).location().end())
+        }
+        PN.SendPart(c) => rn.cops.util.shapes.send_range(c)
+        PN.SuperPart(n) => {
+            if n.as_super_node() is .Some(s) {
+                let end = s.keyword_loc().end()
+                if s.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+                if s.rparen_loc() is .Some(r) { end = std.num.max(end, r.end()) }
+                (s.keyword_loc().start(), end)
+            } else if n.as_forwarding_super_node() is .Some(s) {
+                loc_range(s.keyword_loc())
+            } else {
+                loc_range(n.location())
+            }
+        }
+        PN.LambdaOp(l) => loc_range(l.operator_loc())
+        PN.VSend(n) => vsend_range(n)
+        PN.Elsif(i) => (i.location().start(), elsif_end(i))
+        PN.When(w) => {
+            let conditions = w.conditions()
+            let end = stmts_end(w.statements()) ?? (if conditions.len() > 0 { conditions.at(conditions.len() - 1).location().end() } else { w.when_keyword_loc().end() })
+            (w.when_keyword_loc().start(), end)
+        }
+        PN.In(i) => (i.in_keyword_loc().start(), stmts_end(i.statements()) ?? i.pattern().location().end())
+    }
+}
+
+priv fn rescue_range(b: prism.BeginNode) -> (u64, u64) {
+    let clauses = resbodies(b)
+    let start = stmts_start(b.statements()) ?? clauses[0].keyword_loc().start()
+    let end = if b.else_clause() is .Some(e) {
+        stmts_end(e.statements()) ?? e.else_keyword_loc().end()
+    } else {
+        resbody_end(clauses[clauses.len() - 1])
+    }
+    (start, end)
+}
+
+priv fn wrap_nodes(mut out: Vec<PN>, nodes: Vec<prism.Node>) {
+    for n in nodes { out.push(PN.Node(n)) }
+}
+
+priv fn wrap_list(mut out: Vec<PN>, list: prism.NodeList) {
+    for i in 0..list.len() { out.push(PN.Node(list.at(i))) }
+}
+
+/// The Parser node's children (only their ranges are used).
+priv fn PN.children(self_: PN, mut out: Vec<PN>) {
+    match self_ {
+        PN.Node(n) => node_children(n, mut out)
+        PN.Stmts(s) => wrap_list(mut out, s.body())
+        PN.Rescue(b) => {
+            push_node(mut out, stmts_pn(b.statements()))
+            for r in resbodies(b) { out.push(PN.Resbody(r)) }
+            if b.else_clause() is .Some(e) { push_node(mut out, stmts_pn(e.statements())) }
+        }
+        PN.Ensure(b) => {
+            if b.rescue_clause().is_some() {
+                out.push(PN.Rescue(b))
+            } else {
+                push_node(mut out, stmts_pn(b.statements()))
+            }
+            if b.ensure_clause() is .Some(e) { push_node(mut out, stmts_pn(e.statements())) }
+        }
+        PN.Resbody(r) => {
+            if r.exceptions().len() > 0 { out.push(PN.ExcList(r)) }
+            if r.reference() is .Some(v) { out.push(PN.Node(v)) }
+            push_node(mut out, stmts_pn(r.statements()))
+        }
+        PN.ExcList(r) => wrap_list(mut out, r.exceptions())
+        PN.SendPart(c) => {
+            let v: Vec<prism.Node> = []
+            send_parts(c, mut v)
+            wrap_nodes(mut out, v)
+        }
+        PN.SuperPart(n) => {
+            if n.as_super_node() is .Some(s) && s.arguments() is .Some(a) { wrap_list(mut out, a.arguments()) }
+        }
+        PN.LambdaOp(_) => {}
+        PN.VSend(n) => {
+            let v: Vec<prism.Node> = []
+            vsend_parts(n, mut v)
+            wrap_nodes(mut out, v)
+        }
+        PN.Elsif(i) => {
+            out.push(PN.Node(i.predicate()))
+            push_node(mut out, stmts_pn(i.statements()))
+            if i.subsequent() is .Some(s) {
+                if s.as_else_node() is .Some(e) {
+                    push_node(mut out, stmts_pn(e.statements()))
+                } else {
+                    push_node(mut out, map_child(s))
+                }
+            }
+        }
+        PN.When(w) => {
+            wrap_list(mut out, w.conditions())
+            push_node(mut out, stmts_pn(w.statements()))
+        }
+        PN.In(i) => {
+            out.push(PN.Node(i.pattern()))
+            push_node(mut out, stmts_pn(i.statements()))
+        }
+    }
+}
+
+/// The Prism nodes whose subtrees hold this node's descendants (for a
+/// [PN.Node], the node itself).
+priv fn PN.parts(self_: PN, mut out: Vec<prism.Node>) {
+    match self_ {
+        PN.Node(n) => out.push(n)
+        PN.Stmts(s) => push_list(mut out, s.body())
+        PN.Rescue(b) => {
+            if b.statements() is .Some(s) { push_list(mut out, s.body()) }
+            if b.rescue_clause() is .Some(r) { out.push(r.as_node()) }
+            if b.else_clause() is .Some(e) { out.push(e.as_node()) }
+        }
+        PN.Ensure(b) => out.push(b.as_node())
+        PN.Resbody(r) => out.push(r.as_node())
+        PN.ExcList(r) => push_list(mut out, r.exceptions())
+        PN.SendPart(c) => send_parts(c, mut out)
+        PN.SuperPart(n) => {
+            if n.as_super_node() is .Some(s) { push_arguments(mut out, s.arguments()) }
+        }
+        PN.LambdaOp(_) => {}
+        PN.VSend(n) => vsend_parts(n, mut out)
+        PN.Elsif(i) => out.push(i.as_node())
+        PN.When(w) => out.push(w.as_node())
+        PN.In(i) => out.push(i.as_node())
+    }
+}
+
+/// The heredoc node this is, if any.
+priv fn PN.heredoc(self_: PN) -> Option<prism.Node> {
+    if self_ is PN.Node(n) && heredoc_kind(n) is .Some(k) && k == HeredocKind.Str { .Some(n) } else { .None }
+}
+
+/// The Parser children of a Prism node that maps 1:1.
+priv fn node_children(move n: prism.Node, mut out: Vec<PN>) {
+    if n.as_call_node() is .Some(c) && c.block() is .Some(block) && block.as_block_node() is .Some(b) {
+        out.push(PN.SendPart(c))
+        generic_children(b.as_node(), mut out)
+        return
+    }
+    if super_block(n) is .Some(b) {
+        out.push(PN.SuperPart(n))
+        generic_children(b.as_node(), mut out)
+        return
+    }
+    if n.as_lambda_node() is .Some(l) {
+        out.push(PN.LambdaOp(l))
+        if l.parameters() is .Some(p) && p.as_block_parameters_node().is_some() { out.push(PN.Node(p)) }
+        push_node(mut out, body_pn(l.body()))
+        return
+    }
+    if n.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_some() {
+        if b.ensure_clause().is_some() {
+            out.push(PN.Ensure(b))
+        } else if b.rescue_clause().is_some() {
+            out.push(PN.Rescue(b))
+        } else if b.statements() is .Some(s) {
+            wrap_list(mut out, s.body())
+        }
+        return
+    }
+    generic_children(n, mut out)
+}
+
+/// Prism's children of `n`, statements, arguments, `else`, `ensure` and
+/// block nodes flattened, numbered and `it` parameters dropped (and so are
+/// the nodes Prism's visitor does not enter: their children stand in).
+priv fn generic_children(n: prism.Node, mut out: Vec<PN>) {
+    let x = rn.cops.nodes.NodeIndex.of_tree(n.t)
+    let id = n.index()
+    let at = id + 1
+    let end = x.end(id)
+    while at < end {
+        let kind = x.kind(at)
+        let flattened = !x.entered(at) || match kind {
+            .StatementsNode | .ArgumentsNode | .ElseNode | .EnsureNode | .BlockNode => true
+            _ => false
+        }
+        if flattened {
+            at += 1
+            continue
+        }
+        if kind != .NumberedParametersNode && kind != .ItParametersNode { push_node(mut out, map_child(prism.Node { t: n.t, id: n.t.records[at.to_u64()] })) }
+        at = x.end(at)
+    }
+}
+
+@derive(Copy, Eq)
+enum HeredocKind {
+    /// `str`/`dstr` (`heredoc?`).
+    Str
+    /// `xstr`: `heredoc?`, but not looked for as one.
+    Xstr
+}
+
+priv fn opens(o: Option<prism.Location>) -> bool {
+    if o is .Some(l) { l.as_slice().starts_with(b"<<") } else { false }
+}
+
+priv fn heredoc_kind(n: prism.Node) -> Option<HeredocKind> {
+    match n.kind() {
+        .StringNode => if n.as_string_node() is .Some(s) && opens(s.opening_loc()) { .Some(HeredocKind.Str) } else { .None }
+        .InterpolatedStringNode => if n.as_interpolated_string_node() is .Some(s) && opens(s.opening_loc()) { .Some(HeredocKind.Str) } else { .None }
+        .XStringNode => if n.as_x_string_node() is .Some(s) && opens(.Some(s.opening_loc())) { .Some(HeredocKind.Xstr) } else { .None }
+        .InterpolatedXStringNode => if n.as_interpolated_x_string_node() is .Some(s) && opens(.Some(s.opening_loc())) { .Some(HeredocKind.Xstr) } else { .None }
+        _ => .None
+    }
+}
+
+/// The terminator of a heredoc node.
+priv fn heredoc_closing(n: prism.Node) -> u64 {
+    if n.as_string_node() is .Some(s) && s.closing_loc() is .Some(c) { return c.start() }
+    if n.as_interpolated_string_node() is .Some(s) && s.closing_loc() is .Some(c) { return c.start() }
+    if n.as_x_string_node() is .Some(s) { return s.closing_loc().start() }
+    if n.as_interpolated_x_string_node() is .Some(s) { return s.closing_loc().start() }
+    n.location().end()
+}
+
+priv fn first_start(list: prism.NodeList) -> Option<u64> {
+    if list.len() == 0 { .None } else { .Some(list.at(0).location().start()) }
+}
+
+/// Where a heredoc's body starts (`None` when it is empty).
+priv fn heredoc_body_start(n: prism.Node) -> Option<u64> {
+    let found: Option<u64> = .None
+    if n.as_string_node() is .Some(s) {
+        found = .Some(s.content_loc().start())
+    } else if n.as_x_string_node() is .Some(s) {
+        found = .Some(s.content_loc().start())
+    } else if n.as_interpolated_string_node() is .Some(s) {
+        found = first_start(s.parts())
+    } else if n.as_interpolated_x_string_node() is .Some(s) {
+        found = first_start(s.parts())
+    }
+    let .Some(start) = found else { return .None }
+    if start < heredoc_closing(n) { .Some(start) } else { .None }
+}
+
+/// What a search of subtrees for heredocs finds: whether there is a
+/// `str`/`dstr` one (other than `skip`) and the last line any of them (or
+/// their parts) reach.
+struct HeredocScan {
+    found: bool
+    last_line: Option<u64>
+}
+
+priv fn HeredocScan.note(mut self_: HeredocScan, calc: Calc, skip: Option<u64>, n: prism.Node) {
+    let .Some(kind) = heredoc_kind(n) else { return }
+    let start = n.location().start()
+    let is_skip = if skip is .Some(s) { s == start } else { false }
+    let line: Option<u64> = .None
+    if kind == HeredocKind.Xstr {
+        // An `xstr` heredoc is `heredoc?` (`StrNode`), though neither
+        // `node_with_heredoc?` nor folding looks for one: it ends on
+        // its terminator's line, empty or not.
+        line = .Some(calc.line_of(heredoc_closing(n)))
+    } else if !is_skip {
+        self_.found = true
+        line = .Some(calc.line_of(heredoc_closing(n)))
+    } else if calc.prism {
+        // The node itself: its parts. The Parser gem's last part ends on
+        // the terminator's line; Prism's translation ends each part where
+        // Prism's does (before the body of a heredoc nested in it).
+        if n.as_interpolated_string_node() is .Some(d) {
+            let parts = d.parts()
+            if parts.len() > 0 { line = .Some(calc.line_of(parts.at(parts.len() - 1).location().end())) }
+        }
+    } else if heredoc_body_start(n).is_some() {
+        // The Parser gem's last part ends on the terminator's line.
+        line = .Some(calc.line_of(heredoc_closing(n)))
+    }
+    if line is .Some(l) { self_.last_line = .Some(std.num.max(self_.last_line ?? l, l)) }
+}
+
+// The calculator.
+
+struct Calc {
+    src: [u8]
+    idx: view rn.source.LineIndex
+    count_comments: bool
+    fold: Fold
+    prism: bool
+    legacy_static_regexp: bool
+}
+
+/// What the cops measure (`@node`).
+@derive(Copy)
+enum Top {
+    Def(prism.DefNode)
+    /// A call with a literal block.
+    Block(prism.CallNode)
+    /// `super`/`zsuper` with a literal block.
+    Super(prism.Node)
+    Lambda(prism.LambdaNode)
+    Class(prism.ClassNode)
+    Module(prism.ModuleNode)
+    Sclass(prism.SingletonClassNode)
+    /// `A = Module.new do ... end` (the `casgn`).
+    ModuleCasgn(prism.ConstantWriteNode, prism.CallNode)
+}
+
+priv fn Top.range(self_: Top) -> (u64, u64) {
+    loc_range(match self_ {
+        Top.Def(n) => n.location()
+        Top.Block(n) => n.location()
+        Top.Super(n) => n.location()
+        Top.Lambda(n) => n.location()
+        Top.Class(n) => n.location()
+        Top.Module(n) => n.location()
+        Top.Sclass(n) => n.location()
+        Top.ModuleCasgn(n, _) => n.location()
+    })
+}
+
+priv fn call_block_body(c: prism.CallNode) -> Option<PN> {
+    if c.block() is .Some(block) && block.as_block_node() is .Some(b) { body_pn(b.body()) } else { .None }
+}
+
+priv fn Top.body(self_: Top) -> Option<PN> {
+    match self_ {
+        Top.Def(n) => body_pn(n.body())
+        Top.Block(c) => call_block_body(c)
+        Top.ModuleCasgn(_, c) => call_block_body(c)
+        Top.Super(n) => if super_block(n) is .Some(b) { body_pn(b.body()) } else { .None }
+        Top.Lambda(n) => body_pn(n.body())
+        Top.Sclass(n) => body_pn(n.body())
+        Top.Class(_) => .None
+        Top.Module(_) => .None
+    }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+
+priv fn Calc.irrelevant(self_: Calc, begin: u64, end: u64) -> bool {
+    let i = begin
+    while i < end && is_space(self_.src[i]) { i += 1 }
+    // `comment_line?`: `/^\s*#/`.
+    if !self_.count_comments && i < end && self_.src[i] == '#' { return true }
+    // `blank?` (`lstrip` also strips NUL).
+    while i < end && (is_space(self_.src[i]) || self_.src[i] == 0u8) { i += 1 }
+    i == end
+}
+
+priv fn Calc.line_of(self_: Calc, byte: u64) -> u64 { self_.idx.line_of(byte) }
+
+/// Whether the 0-based line `l` (with its line break, which counts as
+/// blank) is irrelevant.
+priv fn Calc.irrelevant_line(self_: Calc, l: u64) -> bool {
+    let start = self_.idx.line_start(l)
+    let end = if l + 1 < self_.idx.line_count() { self_.idx.line_start(l + 1) } else { self_.src.len() }
+    self_.irrelevant(start, end)
+}
+
+/// `src[begin...end].lines.count { |l| !irrelevant_line?(l) }`.
+priv fn Calc.count_text(self_: Calc, begin: u64, end: u64) -> i64 {
+    let n: i64 = 0
+    let at = begin
+    while at < end {
+        let newline = std.bytes.find_byte(self_.src, at, end, '\n')
+        let cut = if newline < end { newline + 1 } else { end }
+        if !self_.irrelevant(at, cut) { n += 1 }
+        at = cut
+    }
+    n
+}
+
+/// Relevant lines among the 0-based lines `first..=last`.
+priv fn Calc.count_lines(self_: Calc, first: u64, last: u64) -> i64 {
+    let n: i64 = 0
+    let l = first
+    while l <= last && l < self_.idx.line_count() {
+        if !self_.irrelevant_line(l) { n += 1 }
+        l += 1
+    }
+    n
+}
+
+/// `code_length` of a folded node.
+priv fn Calc.code_length(self_: Calc, pn: PN) -> i64 {
+    if pn.heredoc() is .Some(h) { self_.heredoc_length(h) } else { self_.body_length(pn) }
+}
+
+/// `code_length` past the classlike and heredoc checks: the lines of
+/// `extract_body(node)`.
+priv fn Calc.body_length(self_: Calc, pn: PN) -> i64 {
+    let (begin, end) = pn.range()
+    let skip: Option<u64> = if pn.heredoc().is_some() { .Some(begin) } else { .None }
+    let scan = HeredocScan { found: false, last_line: .None }
+    let parts: Vec<prism.Node> = []
+    pn.parts(mut parts)
+    for p in parts {
+        let x = rn.cops.nodes.NodeIndex.of_tree(p.t)
+        let root = p.index()
+        let stop = x.end(root)
+        for id in root..stop {
+            if id == root || x.entered(id) { scan.note(self_, skip, x.node(id)) }
+        }
+    }
+    if !scan.found { return self_.count_text(begin, end) }
+    // `source_from_node_with_heredoc`: the last line of any
+    // descendant, a heredoc's terminator for heredocs.
+    let last = scan.last_line
+    let kids: Vec<PN> = []
+    pn.children(mut kids)
+    for k in kids {
+        let (_, kid_end) = k.range()
+        let l = self_.line_of(kid_end)
+        last = .Some(std.num.max(last ?? l, l))
+    }
+    let first = self_.line_of(begin)
+    if last is .Some(l) && l >= first { self_.count_lines(first, l) } else { 0 }
+}
+
+/// `heredoc_length`: the body's relevant lines plus two.
+priv fn Calc.heredoc_length(self_: Calc, n: prism.Node) -> i64 {
+    // `heredoc_body` joins the first and last parts. Prism's translation
+    // ends the last part where Prism does: before the body of a heredoc
+    // nested in an interpolation, which the Parser gem's parts include.
+    if self_.prism && n.as_interpolated_string_node() is .Some(d) {
+        let parts = d.parts()
+        if parts.len() == 0 { return 2 }
+        let start = self_.idx.line_start(self_.line_of(parts.at(0).location().start()))
+        let end = parts.at(parts.len() - 1).location().end()
+        return self_.count_text(start, std.num.max(end, start)) + 2
+    }
+    let closing = self_.line_of(heredoc_closing(n))
+    let lines: i64 = 0
+    if heredoc_body_start(n) is .Some(s) {
+        let first = self_.line_of(s)
+        if first < closing { lines = self_.count_lines(first, closing - 1) }
+    }
+    lines + 2
+}
+
+/// `classlike_code_length` of a `class`/`module`.
+priv fn Calc.classlike_length(self_: Calc, node: prism.Node, body: Option<prism.Node>) -> i64 {
+    // `namespace_module?`: the body is a single class or module.
+    if body is .Some(b) && b.as_statements_node() is .Some(s) && s.body().len() == 1 {
+        match s.body().at(0).kind() {
+            .ClassNode | .ModuleNode => return 0
+            _ => {}
+        }
+    }
+    // 1-based line numbers, as upstream has them.
+    let loc = node.location()
+    let first = self_.line_of(loc.start()) + 1
+    let last = self_.line_of(loc.end()) + 1
+    // Line ranges of the classes and modules inside the node, in order of
+    // their first lines.
+    let ranges: Vec<(u64, u64)> = []
+    let x = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let root = node.index()
+    for id in root..x.end(root) {
+        match x.kind(id) {
+            .ClassNode | .ModuleNode => {
+                let inner = x.node(id).location()
+                if inner.start() != loc.start() { ranges.push((self_.line_of(inner.start()) + 1, self_.line_of(inner.end()) + 1)) }
+            }
+            _ => {}
+        }
+    }
+    let n: i64 = 0
+    let next: u64 = 0
+    // The last line an earlier range covers.
+    let covered: u64 = 0
+    for line in (first + 1)..last {
+        while next < ranges.len() && ranges[next].0 <= line {
+            covered = std.num.max(covered, ranges[next].1)
+            next += 1
+        }
+        if line <= covered { continue }
+        // `@processed_source[line_number]`: 0-based, so the next line.
+        if line < self_.idx.line_count() && !self_.irrelevant_line(line) { n += 1 }
+    }
+    n
+}
+
+/// `CodeLengthCalculator#calculate`.
+priv fn Calc.calculate(self_: Calc, top: Top) -> i64 {
+    let length: i64 = 0
+    match top {
+        Top.Class(c) => { length = self_.classlike_length(c.as_node(), c.body()) }
+        Top.Module(m) => { length = self_.classlike_length(m.as_node(), m.body()) }
+        _ => { if top.body() is .Some(b) { length = self_.body_length(b) } }
+    }
+    if !self_.fold.any() { return length }
+    let delta = match top {
+        Top.Def(n) => self_.fold_below(n.as_node())
+        Top.Block(c) => self_.fold_call(c)
+        Top.Super(n) => self_.fold_below(n)
+        Top.Lambda(n) => self_.fold_below(n.as_node())
+        Top.Class(n) => self_.fold_below(n.as_node())
+        Top.Module(n) => self_.fold_below(n.as_node())
+        Top.Sclass(n) => self_.fold_below(n.as_node())
+        Top.ModuleCasgn(_, c) => self_.fold_call(c)
+    }
+    length + delta
+}
+
+// `each_top_level_descendant` with the foldable checks: each of these gives
+// the sum of `1 - code_length(node)` (and `- omit_length` for a hash
+// without braces) over the folded nodes.
+
+priv fn Calc.folded(self_: Calc, pn: PN) -> i64 { 1 - self_.code_length(pn) }
+
+/// A hash without braces, with the call it is an argument of.
+priv fn Calc.fold_kwhash(self_: Calc, hash: prism.Node, parent: Option<prism.CallNode>) -> i64 {
+    let loc = hash.location()
+    let omit: i64 = 0
+    if parent is .Some(c) {
+        let args: u64 = if c.arguments() is .Some(a) { a.arguments().len() } else { 0 }
+        if c.block() is .Some(b) && b.as_block_argument_node().is_some() { args += 1 }
+        if c.opening_loc() is .Some(o) && c.closing_loc() is .Some(cl) && args <= 1 && cl.as_slice() == b")" {
+            if o.end() != loc.start() { omit += 1 }
+            if cl.start() != loc.end() { omit += 1 }
+        }
+    }
+    self_.folded(PN.Node(hash)) - omit
+}
+
+/// The folds among a node's children.
+priv fn Calc.fold_below(self_: Calc, node: prism.Node) -> i64 {
+    let x = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let id = node.index()
+    let at = id + 1
+    let end = x.end(id)
+    let delta: i64 = 0
+    while at < end {
+        delta += self_.fold_visit(x.node(at))
+        at = x.end(at)
+    }
+    delta
+}
+
+/// A send's receiver, arguments and block argument.
+priv fn Calc.fold_send_children(self_: Calc, c: prism.CallNode) -> i64 {
+    let delta: i64 = 0
+    if c.receiver() is .Some(r) { delta += self_.fold_visit(r) }
+    if c.arguments() is .Some(a) {
+        let args = a.arguments()
+        for i in 0..args.len() {
+            let arg = args.at(i)
+            if self_.fold.hash && arg.kind() == .KeywordHashNode {
+                delta += self_.fold_kwhash(arg, .Some(c))
+            } else {
+                delta += self_.fold_visit(arg)
+            }
+        }
+    }
+    if c.block() is .Some(b) && b.as_block_argument_node().is_some() { delta += self_.fold_visit(b) }
+    delta
+}
+
+priv fn Calc.fold_vsend(self_: Calc, n: prism.Node) -> i64 {
+    if self_.fold.call { return self_.folded(PN.VSend(n)) }
+    let parts: Vec<prism.Node> = []
+    vsend_parts(n, mut parts)
+    let delta: i64 = 0
+    for p in parts { delta += self_.fold_visit(p) }
+    delta
+}
+
+priv fn Calc.fold_call(self_: Calc, node: prism.CallNode) -> i64 {
+    let block = node.block()
+    if node.name().as_slice() == b"=~" && node.call_operator_loc().is_none() && block.is_none() && node.receiver() is .Some(r) && rn.cops.util.shapes.static_regexp(r, self_.legacy_static_regexp) {
+        // (match_with_lvasgn (regexp ...) value): not a send.
+        return self_.fold_below(node.as_node())
+    }
+    if block is .Some(bn) && bn.as_block_node() is .Some(b) {
+        let send = if self_.fold.call { self_.folded(PN.SendPart(node)) } else { self_.fold_send_children(node) }
+        return send + self_.fold_below(b.as_node())
+    }
+    if self_.fold.call { self_.folded(PN.Node(node.as_node())) } else { self_.fold_send_children(node) }
+}
+
+priv fn Calc.fold_rescue(self_: Calc, node: prism.RescueNode) -> i64 {
+    let delta: i64 = 0
+    let ex = node.exceptions()
+    if self_.fold.array && ex.len() > 0 {
+        delta += self_.folded(PN.ExcList(node))
+    } else {
+        for i in 0..ex.len() { delta += self_.fold_visit(ex.at(i)) }
+    }
+    if node.reference() is .Some(r) { delta += self_.fold_visit(r) }
+    if node.statements() is .Some(s) { delta += self_.fold_below(s.as_node()) }
+    if node.subsequent() is .Some(s) { delta += self_.fold_rescue(s) }
+    delta
+}
+
+priv fn Calc.fold_visit(self_: Calc, node: prism.Node) -> i64 {
+    match node.kind() {
+        .ClassNode | .ModuleNode => 0
+        .ArrayNode => if self_.fold.array { self_.folded(PN.Node(node)) } else { self_.fold_below(node) }
+        .HashNode => if self_.fold.hash { self_.folded(PN.Node(node)) } else { self_.fold_below(node) }
+        .KeywordHashNode => if self_.fold.hash { self_.fold_kwhash(node, .None) } else { self_.fold_below(node) }
+        .StringNode => if self_.fold.heredoc && heredoc_kind(node).is_some() { self_.folded(PN.Node(node)) } else { 0 }
+        .InterpolatedStringNode => {
+            if !self_.fold.heredoc { self_.fold_below(node) } else if heredoc_kind(node).is_some() { self_.folded(PN.Node(node)) } else { 0 }
+        }
+        .CallNode => if node.as_call_node() is .Some(c) { self_.fold_call(c) } else { 0 }
+        // (match_with_lvasgn (regexp ...) value): the `=~` is not a send.
+        .MatchWriteNode => if node.as_match_write_node() is .Some(m) { self_.fold_below(m.call().as_node()) } else { 0 }
+        .CallOperatorWriteNode => if node.as_call_operator_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .CallOrWriteNode => if node.as_call_or_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .CallAndWriteNode => if node.as_call_and_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .IndexOperatorWriteNode => if node.as_index_operator_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .IndexOrWriteNode => if node.as_index_or_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .IndexAndWriteNode => if node.as_index_and_write_node() is .Some(w) { self_.fold_vsend(node) + self_.fold_visit(w.value()) } else { 0 }
+        .CallTargetNode | .IndexTargetNode => self_.fold_vsend(node)
+        .RescueNode => if node.as_rescue_node() is .Some(r) { self_.fold_rescue(r) } else { 0 }
+        _ => self_.fold_below(node)
+    }
+}

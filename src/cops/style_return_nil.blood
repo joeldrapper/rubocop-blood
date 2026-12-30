@@ -1,0 +1,220 @@
+namespace rn.cops.style_return_nil
+
+pub const COP_NAME: str = "Style/ReturnNil"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleReturnNil), notes: "0 diffs: copdiff/difftest repos+full rubocop spec suite, -a/-A on repos+minicorpus, EnforcedStyle return+return_nil on repos and an edge file (&., numblock/itblock, lambda/define_method, ternary/&&/or, heredoc, CRLF, multibyte) at Ruby 2.6/2.7/3.3/3.4 x parser_whitequark/parser_prism, enabled without --only; itblock only under parser_prism" }
+
+pub const RETURN_MSG: str = "Use `return` instead of `return nil`."
+
+pub const RETURN_NIL_MSG: str = "Use `return nil` instead of `return`."
+
+@derive(Copy)
+pub struct ReturnNil {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Return
+    ReturnNil
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+    ruby27: bool
+    ruby34: bool
+}
+
+pub fn ReturnNil.name(self_: ReturnNil) -> str from {} { COP_NAME }
+
+pub fn ReturnNil.configure(self_: ReturnNil, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) => s
+        v => return .Err("unsupported EnforcedStyle ${rs.debug_any(v)}")
+    }
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(items)) => items
+        v => return .Err("unsupported SupportedStyles ${rs.debug_any(v)}")
+    }
+    if !supported.all({ i => match i {
+        rn.config.value.Value.Str(_) => true
+        _ => false
+    } }) || !supported.any({ i => i.as_str() == Option.Some(style) }) { return .Err("Unknown style ${style} selected!") }
+    let style = match style {
+        "return" => Style.Return
+        "return_nil" => Style.ReturnNil
+        _ => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    let v = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleReturnNilCfg(Box.new(Cfg { style, ruby27: v >= 2.7, ruby34: config.it_block() })))
+}
+
+pub fn ReturnNil.native_autocorrect(self_: ReturnNil) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { frames: [], parens: Set.new(), offenses: [] }, WalkerCx { cfg: self_ })
+    w.run(w_cx, file.nodes())
+    w.offenses
+}
+
+/// What a `block`/`any_def` ancestor does to the walk.
+@derive(Copy, Eq)
+pub enum Frame {
+    /// A `def`/`defs`, a lambda block, or a `define_method` block: stop.
+    Stop
+    /// A block without arguments, a block whose send is not a receiver
+    /// `send`, or a numblock/itblock (not visited by the walk): go on.
+    Skip
+    /// A block with arguments on a `send` with a receiver: no offense.
+    Suppress
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+}
+
+pub struct Walker {
+    frames: Vec<Frame>
+    /// Start offsets of returns whose parent is `&&`/`||` or a ternary.
+    parens: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The old walk in preorder: `&&`/`||`/ternary parents mark their
+/// returns before the returns are checked.
+pub fn Walker.run(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.AndNode, prism.Kind.OrNode, prism.Kind.IfNode, prism.Kind.ReturnNode]) {
+        let n = nodes.node(id)
+        if n.as_and_node() is .Some(node) {
+            if node.operator_loc().as_slice() == b"&&" {
+                self_.mark_paren(self__cx, node.left())
+                self_.mark_paren(self__cx, node.right())
+            }
+        } else if n.as_or_node() is .Some(node) {
+            if node.operator_loc().as_slice() == b"||" {
+                self_.mark_paren(self__cx, node.left())
+                self_.mark_paren(self__cx, node.right())
+            }
+        } else if n.as_if_node() is .Some(node) {
+            if node.if_keyword_loc().is_none() {
+                self_.mark_paren(self__cx, node.predicate())
+                self_.mark_paren_stmts(self__cx, node.statements())
+                if (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) is .Some(e) { self_.mark_paren_stmts(self__cx, e.statements()) }
+            }
+        } else {
+            self_.frames = self_.frames_of(self__cx, nodes, id)
+            self_.check(self__cx, rs.opt.unwrap(n.as_return_node()))
+        }
+    }
+}
+
+/// The old walk's frame stack at `id`, outermost first: one per
+/// ancestor call or `super` with a literal block, lambda and def.
+pub fn Walker.frames_of(self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<Frame> {
+    let out: Vec<Frame> = ({
+        let o5_: Vec<Frame> = []
+        for a in nodes.ancestors(id) {
+            let .Some(x4_) = rs.run({ () -> Option<Frame> =>
+                let n = nodes.node(a)
+                if n.as_call_node() is .Some(c) {
+                    let block = (match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(t6_) => t6_, .None => return .None })
+                    Option.Some(self_.block_frame(self__cx, c, block))
+                } else if n.as_super_node() is .Some(s) {
+                    (if (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { Option.Some(Frame.Skip) } else { Option<Frame>.None })
+                } else if n.as_forwarding_super_node() is .Some(s) {
+                    (if s.block().is_some() { Option.Some(Frame.Skip) } else { Option<Frame>.None })
+                } else if n.as_lambda_node() is .Some(l) {
+                    Option.Some(if self_.special_block(self__cx, l.parameters()) { Frame.Skip } else { Frame.Stop })
+                } else if n.as_def_node().is_some() { Option.Some(Frame.Stop) } else { Option<Frame>.None }
+            }) else { continue }
+            o5_.push(x4_)
+        }
+        o5_
+    })
+    out.reverse()
+    out
+}
+
+/// Whether Parser makes this block a `numblock`/`itblock`.
+pub fn Walker.special_block(self_: Walker, self__cx: WalkerCx, params: Option<prism.Node>) -> bool {
+    match params {
+        .Some(k7_) if k7_.kind() == prism.Kind.NumberedParametersNode => self__cx.cfg.ruby27
+        .Some(k8_) if k8_.kind() == prism.Kind.ItParametersNode => self__cx.cfg.ruby34
+        _ => false
+    }
+}
+
+pub fn Walker.block_frame(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode) -> Frame {
+    if self_.special_block(self__cx, block.parameters()) { return Frame.Skip }
+    let name = call.name()
+    let name = name.as_slice()
+    if name == b"lambda" { return Frame.Stop }
+    let args = (match call.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
+    if !call.is_safe_navigation() && (name == b"define_method" || name == b"define_singleton_method") && args == 1 { return Frame.Stop }
+    if !has_arguments(block.parameters()) { return Frame.Skip }
+    if call.receiver().is_some() && !call.is_safe_navigation() { Frame.Suppress } else { Frame.Skip }
+}
+
+pub fn Walker.mark_paren(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    if node.as_return_node().is_some() { let _ = self_.parens.insert(node.location().start()) }
+}
+
+pub fn Walker.mark_paren_stmts(mut self_: Walker, self__cx: WalkerCx, stmts: Option<prism.StatementsNode>) {
+    if stmts is .Some(s) {
+        let body = s.body()
+        if body.len() == 1 { self_.mark_paren(self__cx, rs.opt.unwrap(body.first())) }
+    }
+}
+
+/// Whether Parser's `args` node of a plain block has children.
+pub fn has_arguments(params: Option<prism.Node>) -> bool {
+    match params {
+        .None => false
+        .Some(k9_) if k9_.kind() == prism.Kind.NumberedParametersNode => false
+        .Some(k10_) if k10_.kind() == prism.Kind.ItParametersNode => false
+        .Some(params) => {
+            let .Some(bp) = params.as_block_parameters_node() else { return true }
+            if !bp.locals().is_empty() { return true }
+            match bp.parameters() {
+                .None => false
+                .Some(p) => {
+                    !p.requireds().is_empty() || !p.optionals().is_empty() || p.rest().is_some() || !p.posts().is_empty() || !p.keywords().is_empty() || p.keyword_rest().is_some() || p.block().is_some()
+                }
+            }
+        }
+    }
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.ReturnNode) {
+    let v12_ = self_.frames
+    for i11_ in 0..v12_.len() {
+        let frame = v12_[v12_.len() - 1 - i11_]
+        match frame {
+            Frame.Stop => break
+            Frame.Skip => continue
+            Frame.Suppress => return
+        }
+    }
+    let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o14_: Vec<prism.Node> = []
+        for x13_ in a.arguments().iter() { o14_.push(x13_) }
+        o14_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    let loc = node.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let (msg, replacement) = match self__cx.cfg.style {
+        Style.Return => {
+            if !(args.len() == 1 && args[0].as_nil_node().is_some()) { return }
+            (RETURN_MSG, "return")
+        }
+        Style.ReturnNil => {
+            if node.arguments().is_some() || self_.frames.is_empty() { return }
+            let r = if self_.parens.contains(begin) { "(return nil)" } else { "return nil" }
+            (RETURN_NIL_MSG, r)
+        }
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, msg.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}

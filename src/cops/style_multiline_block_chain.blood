@@ -1,0 +1,185 @@
+namespace rn.cops.style_multiline_block_chain
+
+pub const COP_NAME: str = "Style/MultilineBlockChain"
+
+pub const MSG: str = "Avoid multi-line chains of blocks."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineBlockChain), notes: "no options; zero diffs: spec corpus and full real-world corpus (default and own configs); reproduces the walk into the send's arguments" }
+
+@derive(Copy)
+pub struct MultilineBlockChain {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn MultilineBlockChain.name(self_: MultilineBlockChain) -> str from {} { COP_NAME }
+
+pub fn MultilineBlockChain.configure(self_: MultilineBlockChain, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleMultilineBlockChain(Box.new(Configured {})))
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { seen: Set.new(), offenses: [] }, CheckerCx { src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode]) {
+        let node = nodes.node(id)
+        match node.as_call_node() {
+            .Some(call) => v.at_call(v_cx, call)
+            .None => v.at_super(v_cx, rs.opt.unwrap(node.as_super_node()))
+        }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `on_block` for a block whose send node ends at `send_end`; `walk`
+/// runs the `each_node(:call)` search over the send node.
+pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, send_end: u64, walk: (mut Finder, FinderCx) -> ()) {
+    let (finder, finder_cx) = (Finder { found: Option<u64>.None }, FinderCx { src: self__cx.src })
+    walk(mut finder, finder_cx)
+    let .Some(begin) = finder.found else { return }
+    if !self_.seen.insert((begin, send_end)) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end: send_end, ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.at_call(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) {
+        self_.on_block(self__cx, rn.cops.util.shapes.send_range(node).1, { f, f_cx => ({
+            // The send itself, then its receiver and arguments (a call
+            // with a literal block has no block-pass).
+            if !f.check(f_cx, node.receiver()) {
+                if node.receiver() is .Some(r) { f.visit(f_cx, r) }
+                if node.arguments() is .Some(a) { f.visit_direct(f_cx, a.as_node()) }
+            }
+        }) })
+    }
+}
+
+pub fn Checker.at_super(mut self_: Checker, self__cx: CheckerCx, node: prism.SuperNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) {
+        let end = node.keyword_loc().end()
+        if node.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+        if node.rparen_loc() is .Some(r) { end = std.num.max(end, r.end()) }
+        self_.on_block(self__cx, end, { f, f_cx => ({
+            if node.arguments() is .Some(a) { f.visit_direct(f_cx, a.as_node()) }
+        }) })
+    }
+}
+
+/// What [Finder] reads but never changes.
+@derive(Copy)
+pub struct FinderCx {
+    src: [u8]
+}
+
+/// `send_node.each_node(:call)` looking for a multi-line block receiver.
+pub struct Finder {
+    /// The receiver's `loc.end.begin_pos` once found.
+    found: Option<u64>
+}
+
+/// Checks one `send`/`csend` by its receiver; true once found.
+pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, receiver: Option<prism.Node>) -> bool {
+    if self_.found.is_some() { return true }
+    let .Some(recv) = receiver else { return false }
+    // `BlockNode#multiline?`: `loc.begin` and `loc.end` on different lines.
+    let .Some((opening, closing)) = block_delimiters(recv) else { return false }
+    if !rs.seq.contains(self__cx.src[opening..closing], '\n') { return false }
+    self_.found = Option.Some(closing)
+    true
+}
+
+/// The start offsets of `loc.begin` and `loc.end` of a Parser `block`/
+/// `numblock`/`itblock` node.
+pub fn block_delimiters(node: prism.Node) -> Option<(u64, u64)> {
+    let block = if node.as_call_node() is .Some(c) {
+        (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_super_node() is .Some(s) {
+        (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_forwarding_super_node() is .Some(s) { s.block() } else {
+        let l = (match node.as_lambda_node() { .Some(t0_) => t0_, .None => return .None })
+        return .Some((l.opening_loc().start(), l.closing_loc().start()))
+    }
+    (match block { .Some(b) => Option.Some(({ (b.opening_loc().start(), b.closing_loc().start()) })), .None => Option<(u64, u64)>.None })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Finder.visit(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Finder.visit_direct(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
+        .CallTargetNode => self_.visit_call_target_node(self__cx, rs.opt.unwrap(node.as_call_target_node()))
+        .IndexTargetNode => self_.visit_index_target_node(self__cx, rs.opt.unwrap(node.as_index_target_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Finder.visit_below(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Finder.visit_call_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_call_operator_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallOperatorWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_call_and_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallAndWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_call_or_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallOrWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_index_operator_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexOperatorWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_index_and_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexAndWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_index_or_write_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexOrWriteNode) {
+    if !self_.check(self__cx, node.receiver()) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_call_target_node(mut self_: Finder, self__cx: FinderCx, node: prism.CallTargetNode) {
+    if !self_.check(self__cx, Option.Some(node.receiver())) { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Finder.visit_index_target_node(mut self_: Finder, self__cx: FinderCx, node: prism.IndexTargetNode) {
+    if !self_.check(self__cx, Option.Some(node.receiver())) { self_.visit_below(self__cx, node.as_node()) }
+}

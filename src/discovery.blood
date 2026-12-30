@@ -1,0 +1,652 @@
+/// Target file discovery: a port of RuboCop 1.92.3's `TargetFinder`
+/// (`Runner#find_target_files`), with the same results in the same order
+/// as `rubocop -L`.
+///
+/// Paths are held as `rn.rstring.os_text` spellings, so names that are not
+/// valid UTF-8 are found and kept exactly (upstream inspects them); they go
+/// back to the filesystem through `rn.rstring.fs_path`.
+namespace rn.discovery
+
+/// The `TargetFinder` options (`@options` upstream).
+@derive(Copy, Eq)
+pub struct DiscoveryOptions {
+    pub force_exclusion: bool = false
+    pub ignore_parent_exclusion: bool = false
+    /// `--only-recognized-file-types`: explicit paths must be Ruby files.
+    pub only_recognized_file_types: bool = false
+    /// `--stdin`: every explicit path counts as a Ruby file.
+    pub stdin: bool = false
+    /// `--fail-fast`: most recently modified files first.
+    pub fail_fast: bool = false
+    pub debug: bool = false
+}
+
+pub fn DiscoveryOptions.default() -> DiscoveryOptions { DiscoveryOptions {} }
+
+/// What [`find_targets`] found.
+pub struct Targets {
+    pub files: Vec<str>
+    /// Those of `files` that are not valid UTF-8 and that upstream holds as
+    /// binary strings (named on the command line, or found below a binary
+    /// base directory, outside a UTF-8 locale): the `worst` formatter's
+    /// `Pathname#relative_path_from` takes those, and raises on the others.
+    pub binary: Set<str>
+}
+
+/// `TargetFinder#find(args, mode)`: the files a run inspects, as absolute
+/// paths. No arguments means the working directory.
+pub fn find_target_files(mut store: rn.config.loader.ConfigStore, args: [str], opts: DiscoveryOptions) -> Result<Vec<str>, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    match move find_targets(mut store, args, opts) {
+        .Ok(found) => .Ok(found.files.clone())
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// [`find_target_files`], with the set of binary paths.
+pub fn find_targets(mut store: rn.config.loader.ConfigStore, args: [str], opts: DiscoveryOptions) -> Result<Targets, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let finder = Finder.new(store)
+    let found = finder.find(mut store, opts, args)?
+    let files: Vec<str> = []
+    let binary: Set<str> = []
+    for f in found {
+        if f.binary && rn.rstring.path_is_raw(f.path) { binary.insert(f.path.clone()) }
+        files.push(f.path.clone())
+    }
+    .Ok(Targets { files: move files, binary: move binary })
+}
+
+/// A file, with whether upstream holds its path as a binary string.
+priv struct Found {
+    path: str
+    binary: bool
+}
+
+priv struct Finder {
+    env: rn.config.pathutil.Env
+    all_cops_include: Option<Vec<str>>
+    /// `TargetFinder` methods loaded plugins redefined, by the number of
+    /// loaded plugins and features it was asked at.
+    patched_count: Option<u64>
+    patched_names: Set<str>
+    /// What a plugin's `ruby_file?` said about a file.
+    plugin_ruby: Map<str, bool>
+}
+
+const DIR_FLAGS: u32 = rn.config.fnmatch.FNM_DOTMATCH | rn.config.fnmatch.FNM_PATHNAME | rn.config.fnmatch.FNM_EXTGLOB
+
+priv fn Finder.new(store: rn.config.loader.ConfigStore) -> Finder {
+    let o = store.options()
+    let home: Option<str> = match o.home {
+        .Some(h) => .Some(h.clone())
+        .None => .None
+    }
+    Finder {
+        env: rn.config.pathutil.Env { cwd: o.cwd.clone(), home: move home },
+        all_cops_include: .None,
+        patched_count: .None,
+        patched_names: [],
+        plugin_ruby: Map.new(),
+    }
+}
+
+priv fn Finder.real(self_: Finder, path: str) -> std.path.OsPath needs { std.sys.Fs } {
+    if rn.config.pathutil.is_absolute(path) {
+        rn.rstring.fs_path(path)
+    } else {
+        let joined = std.path.join(self_.env.cwd, path)
+        rn.rstring.fs_path(joined)
+    }
+}
+
+priv fn kind_of(path: std.path.OsPath) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(path) {
+        .Ok(meta) => .Some(meta.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn is_dir(path: std.path.OsPath) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+priv fn Finder.find(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, args: [str]) -> Result<Vec<Found>, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let locale_utf8 = locale_is_utf8()
+    if args.len() == 0 {
+        let cwd = self_.env.cwd.clone()
+        // `PathUtil.pwd` (`Dir.pwd`) is binary outside a UTF-8 locale.
+        let files = self_.target_files_in_dir(mut store, opts, cwd, locale_utf8)?
+        let out: Vec<Found> = []
+        for f in files { out.push(Found { path: f.clone(), binary: !locale_utf8 }) }
+        return .Ok(move out)
+    }
+    let seen_args: Set<str> = []
+    let files: Vec<Found> = []
+    for arg in args {
+        if seen_args.contains(arg) { continue }
+        seen_args.insert(arg.clone())
+        if is_dir(self_.real(arg)) {
+            // `arg.chomp('/')` drops one trailing slash, so `/` becomes
+            // `""`, which expands to the working directory (upstream quirk).
+            let chomped: str = if arg.ends_with("/") { arg[..arg.len() - 1].clone() } else { arg.clone() }
+            let base = self_.env.expand(chomped)
+            // `ARGV` is binary outside a UTF-8 locale when not ASCII.
+            let utf8 = locale_utf8 || is_ascii_bytes(rn.rstring.path_bytes(base))
+            let found = self_.target_files_in_dir(mut store, opts, base, utf8)?
+            for f in found { files.push(Found { path: f.clone(), binary: !utf8 }) }
+        } else {
+            let found = self_.process_explicit_path(mut store, opts, arg)?
+            for f in found { files.push(Found { path: f.clone(), binary: !locale_utf8 }) }
+        }
+    }
+    let out: Vec<Found> = []
+    let seen: Set<str> = []
+    for f in files {
+        let path = self_.env.expand(f.path)
+        if seen.insert(path.clone()) { out.push(Found { path: move path, binary: f.binary }) }
+    }
+    .Ok(move out)
+}
+
+priv fn is_ascii_bytes(b: [u8]) -> bool {
+    for c in b {
+        if c >= 0x80 { return false }
+    }
+    true
+}
+
+priv struct Timed {
+    path: str
+    mtime: i64
+}
+
+/// `TargetFinder#target_files_in_dir`. `utf8`: whether upstream holds
+/// `base_dir` as a UTF-8 string (else binary), which decides whether a
+/// directory below it that is not valid UTF-8 makes it raise.
+priv fn Finder.target_files_in_dir(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, base_dir: str, utf8: bool) -> Result<Vec<str>, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let all_files = self_.find_files(mut store, base_dir, utf8)?
+    let config = store.for_path(base_dir)?
+    let _ = self_.prefetch_plugin_ruby_files(mut store, all_files)?
+    let target: Vec<str> = []
+    if is_hidden_dir(base_dir) {
+        for f in all_files {
+            if self_.ruby_file(mut store, opts, f)? { target.push(f.clone()) }
+        }
+    } else {
+        for f in all_files {
+            if self_.inspectable(mut store, opts, f, base_dir, config)? { target.push(f.clone()) }
+        }
+    }
+    target.sort_by { a, b => rn.rstring.cmp_unspelled(a, b) }
+    if opts.fail_fast {
+        // Upstream sorts by -mtime with an unstable sort; ties keep
+        // bytewise order here.
+        let timed: Vec<Timed> = []
+        for p in target {
+            let path = rn.rstring.fs_path(p)
+            timed.push(Timed { path: p.clone(), mtime: mtime(path) })
+        }
+        timed.sort_by { a, b => b.mtime.cmp(a.mtime) }
+        let newest: Vec<str> = []
+        for t in timed { newest.push(t.path.clone()) }
+        return .Ok(move newest)
+    }
+    .Ok(move target)
+}
+
+/// Whole seconds since the epoch; 0 when unknown.
+priv fn mtime(path: std.path.OsPath) -> i64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(path) {
+        .Ok(meta) => if meta.modified.ns < 0 { 0 } else { meta.modified.ns / 1_000_000_000 }
+        .Err(_) => 0
+    }
+}
+
+/// `TargetFinder#find_files`: every file under the wanted directories
+/// (the result is sorted by the caller, so the order here is free).
+priv fn Finder.find_files(self_: Finder, mut store: rn.config.loader.ConfigStore, base_dir: str, utf8: bool) -> Result<Vec<str>, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let exclude = self_.combined_exclude_glob_patterns(mut store, base_dir)?
+    let dirs: Vec<str> = []
+    // What `Dir.glob` finds is binary below a binary base directory,
+    // else UTF-8.
+    let _ = wanted_dirs(base_dir, true, utf8, exclude, mut dirs)?
+    let files: Vec<str> = []
+    for dir in dirs {
+        for name in entries(dir) {
+            let path = rn.config.pathutil.join(dir, name)
+            let real = rn.rstring.fs_path(path)
+            if kind_of(real) is .Some(.File) { files.push(move path) }
+        }
+    }
+    .Ok(move files)
+}
+
+/// `TargetFinder#combined_exclude_glob_patterns`.
+priv fn Finder.combined_exclude_glob_patterns(self_: Finder, mut store: rn.config.loader.ConfigStore, base_dir: str) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let id = store.for_path(base_dir)?
+    let config = store.config(id)
+    let prefix = "${base_dir}/"
+    let patterns: Vec<str> = []
+    if config.all_cops("Exclude") is .Some(value) {
+        for p in value.to_array() {
+            if p is .Str(s) && s.ends_with("/**/*") {
+                if rs.text.find(s, prefix) is .Some(at) {
+                    let head: str = s[..at].clone()
+                    let tail: str = s[at + prefix.len()..].clone()
+                    patterns.push("${head}${tail}")
+                } else {
+                    patterns.push(s.clone())
+                }
+            }
+        }
+    }
+    let joined = rs.seq.join(patterns, ",")
+    .Ok("${base_dir}/{${joined}}")
+}
+
+/// `TargetFinder#to_inspect?`.
+priv fn Finder.inspectable(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, file: str, base_dir: str, config: rn.config.loader.ConfigId) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    if store.config(config).file_to_exclude(file) { return .Ok(false) }
+    if !hidden_file_in_dir(file, base_dir) && self_.ruby_file(mut store, opts, file)? { return .Ok(true) }
+    .Ok(store.config(config).file_to_include(file))
+}
+
+/// `TargetFinder#process_explicit_path`.
+priv fn Finder.process_explicit_path(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, path: str) -> Result<Vec<str>, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let files: Vec<str> = []
+    if path.contains("*") {
+        files = rn.config.fnmatch.glob_from(self_.env.cwd, path, 0)
+    } else {
+        files.push(path.clone())
+    }
+    if opts.only_recognized_file_types || opts.force_exclusion {
+        let _ = self_.prefetch_plugin_ruby_files(mut store, files)?
+        let kept: Vec<str> = []
+        for f in files {
+            if self_.included_file(mut store, opts, f)? { kept.push(f.clone()) }
+        }
+        files = move kept
+    }
+    let plain: Vec<str> = []
+    for f in files {
+        if !is_dir(self_.real(f)) { plain.push(f.clone()) }
+    }
+    if !opts.force_exclusion { return .Ok(move plain) }
+    // `without_excluded`: the working directory's configuration, or each
+    // file's own with --ignore-parent-exclusion.
+    let kept: Vec<str> = []
+    for f in plain {
+        let config = if opts.ignore_parent_exclusion { store.for_path(f)? } else { store.for_path(".")? }
+        let expanded = self_.env.expand(f)
+        if !store.config(config).file_to_exclude(expanded) { kept.push(f.clone()) }
+    }
+    .Ok(move kept)
+}
+
+priv fn Finder.included_file(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, file: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    if self_.ruby_file(mut store, opts, file)? { return .Ok(true) }
+    let config = store.for_pwd()?
+    let expanded = self_.env.expand(file)
+    .Ok(store.config(config).file_to_include(expanded))
+}
+
+/// `TargetFinder#ruby_file?`.
+priv fn Finder.ruby_file(mut self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, file: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    if opts.stdin { return .Ok(true) }
+    let ext = rn.config.pathutil.extname(file)
+    let base = rn.config.pathutil.basename(file)
+    let _ = self_.load_all_cops_include(mut store)?
+    if self_.all_cops_include is .Some(include) {
+        // `ruby_extensions`: `**/*.ext` patterns, minus the `**/*`.
+        for p in include {
+            if p.starts_with("**/*.") {
+                let tail: str = p[4..].clone()
+                if tail == ext { return .Ok(true) }
+            }
+        }
+        // `ruby_filenames`: the other patterns, minus their first `**/`.
+        for p in include {
+            if !p.starts_with("**/*.") {
+                let name = rs.text.replacen(p, "**/", "", 1)
+                if name == base { return .Ok(true) }
+            }
+        }
+    }
+    if self_.ruby_executable(mut store, opts, file, ext)? { return .Ok(true) }
+    self_.plugin_ruby_file(mut store, file)
+}
+
+/// Whether a loaded plugin redefined `TargetFinder#name` (only possible
+/// once Ruby runs).
+priv fn Finder.patched(mut self_: Finder, mut store: rn.config.loader.ConfigStore, name: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.helper.Ruby, rn.config.context.Output } {
+    if !store.started_ruby() { return .Ok(false) }
+    let count = store.loaded_extension_count()
+    let stale = true
+    if self_.patched_count is .Some(n) { stale = n != count }
+    if stale {
+        let request = rn.config.helper.object([("op", rn.config.helper.string("target_finder"))])
+        let value = store.ruby_request(request)?
+        let names: Set<str> = []
+        if value.get_view("patched") is .Some(.List(items)) {
+            for i in 0..items.len() {
+                if items[i] is .Str(s) { names.insert(s.clone()) }
+            }
+        }
+        self_.patched_count = .Some(count)
+        self_.patched_names = move names
+    }
+    .Ok(self_.patched_names.contains(name))
+}
+
+/// Asks a plugin's `ruby_file?` (e.g. rubocop-md's Markdown files)
+/// about many files in one request.
+priv fn Finder.prefetch_plugin_ruby_files(mut self_: Finder, mut store: rn.config.loader.ConfigStore, files: [str]) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby } {
+    if !self_.patched(mut store, "ruby_file?")? { return .Ok(false) }
+    let todo: Vec<str> = []
+    for f in files {
+        if !self_.plugin_ruby.contains(f) { todo.push(f.clone()) }
+    }
+    if todo.len() == 0 { return .Ok(true) }
+    let names = std.buf.new<std.json.Value>()
+    for f in todo { names.push(rn.config.helper.string(f)) }
+    let request = rn.config.helper.object([("op", rn.config.helper.string("plugin_ruby_files")), ("files", .List(move names))])
+    let value = store.ruby_request(request)?
+    if value.get_view("ruby") is .Some(.List(answers)) {
+        for i in 0..todo.len() {
+            if i >= answers.len() { break }
+            let yes = false
+            if answers[i] is .Bool(b) { yes = b }
+            self_.plugin_ruby.insert(todo[i].clone(), yes)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn Finder.plugin_ruby_file(mut self_: Finder, mut store: rn.config.loader.ConfigStore, file: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby } {
+    if !self_.patched(mut store, "ruby_file?")? { return .Ok(false) }
+    if !self_.plugin_ruby.contains(file) {
+        let one: Vec<str> = [file.clone()]
+        let _ = self_.prefetch_plugin_ruby_files(mut store, one)?
+    }
+    match self_.plugin_ruby.get_view(file) {
+        .Some(yes) => .Ok(yes)
+        .None => .Ok(false)
+    }
+}
+
+priv fn no_method(message: str) -> rn.config.error.ConfigError {
+    rn.config.error.ConfigError.other("NoMethodError", message)
+}
+
+priv fn Finder.load_all_cops_include(mut self_: Finder, mut store: rn.config.loader.ConfigStore) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    if self_.all_cops_include.is_some() { return .Ok(true) }
+    let id = store.for_pwd()?
+    let config = store.config(id)
+    let list: Vec<str> = []
+    match config.all_cops("Include") {
+        .Some(value) => {
+            if value is .Array(items) {
+                for item in items { list.push(item.to_s()) }
+            } else {
+                let shown = value.inspect()
+                return .Err(no_method("undefined method `map' for ${shown}"))
+            }
+        }
+        .None => return .Err(no_method("undefined method `map' for nil"))
+    }
+    self_.all_cops_include = .Some(move list)
+    .Ok(true)
+}
+
+/// `TargetFinder#ruby_executable?`: no extension and a first line
+/// matching `#!.*(interpreters)`.
+priv fn Finder.ruby_executable(self_: Finder, mut store: rn.config.loader.ConfigStore, opts: DiscoveryOptions, file: str, ext: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    if !ext.is_empty() { return .Ok(false) }
+    let real = self_.real(file)
+    let .Ok(meta) = try std.sys.Fs.stat_follow_os(real) else { return .Ok(false) }
+    if meta.len == 0 { return .Ok(false) }
+    let again = self_.real(file)
+    let bytes: Vec<u8> = []
+    match move try read_first_line(again) {
+        .Ok(found) => { bytes = found.clone() }
+        .Err(e) => return .Err(io_error(e.kind, file))
+    }
+    let .Some(line) = decode_line(bytes) else {
+        if opts.debug {
+            let encoding = default_external().name()
+            store.ctx().warn(.None, "Unprocessable file ${file}: ArgumentError, invalid byte sequence in ${encoding}")
+        }
+        return .Ok(false)
+    }
+    let source = interpreter_pattern(mut store, file)?
+    match move rx.compile(source, 0) {
+        .Ok(re) => .Ok(re.find(line).is_some())
+        .Err(e) => .Err(rn.config.error.ConfigError.other("RegexpError", "${e}: /${source}/"))
+    }
+}
+
+priv fn interpreter_pattern(mut store: rn.config.loader.ConfigStore, file: str) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Fs, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let id = store.for_path(file)?
+    let config = store.config(id)
+    let interpreters: Vec<str> = []
+    if config.all_cops("RubyInterpreters") is .Some(value) {
+        for item in value.to_array() { interpreters.push(item.to_s()) }
+    }
+    let joined = rs.seq.join(interpreters, "|")
+    .Ok("#!.*(${joined})")
+}
+
+/// `TargetFinder#wanted_dir_patterns`, as the directories it yields: the
+/// base, then each subdirectory (hidden ones too) not excluded by the
+/// combined `dir/**/*` patterns and not a symlink into an excluded place or
+/// back into its parent, depth first.
+priv fn wanted_dirs(base_dir: str, top: bool, utf8: bool, exclude: str, mut out: Vec<str>) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs } {
+    // Upstream escapes glob characters in each directory with `gsub`,
+    // which raises on a path that is not valid UTF-8.
+    if utf8 && rn.rstring.path_is_raw(base_dir) {
+        return .Err(rn.config.error.ConfigError.other("ArgumentError", "invalid byte sequence in UTF-8"))
+    }
+    out.push(base_dir.clone())
+    let subdirs: Vec<str> = []
+    for name in entries(base_dir) {
+        let dir = rn.config.pathutil.join(base_dir, name)
+        let real = rn.rstring.fs_path(dir)
+        if !is_dir(real) { continue }
+        let slashed = "${dir}/"
+        if rn.config.fnmatch.fnmatch(exclude, slashed, DIR_FLAGS) { continue }
+        if symlink_excluded_or_infinite_loop(base_dir, top, dir, exclude)? { continue }
+        subdirs.push(move dir)
+    }
+    for dir in subdirs {
+        let _ = wanted_dirs(dir, false, utf8, exclude, mut out)?
+    }
+    .Ok(true)
+}
+
+/// `File.realpath`. A path that is not valid UTF-8 is taken as it is.
+priv fn realpath(path: str) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Fs } {
+    let bytes = rn.rstring.fs_bytes(path)
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .Ok(path.clone()) }
+    match move try std.sys.Fs.resolve(text) {
+        .Ok(found) => {
+            let found_bytes: [u8] = found
+            .Ok(rn.rstring.os_text(found_bytes))
+        }
+        .Err(e) => .Err(io_error(e.kind, path))
+    }
+}
+
+priv fn symlink_excluded_or_infinite_loop(base_dir: str, top: bool, dir: str, exclude: str) -> Result<bool, rn.config.error.ConfigError> needs { std.sys.Fs } {
+    let dir_real = realpath(dir)?
+    let path = rn.rstring.fs_path(dir)
+    let symlink = false
+    if (try std.sys.Fs.stat_os(path)) is .Ok(meta) { symlink = meta.kind is .Symlink }
+    if !symlink { return .Ok(false) }
+    let slashed = "${dir_real}/"
+    if rn.config.fnmatch.fnmatch(exclude, slashed, DIR_FLAGS) { return .Ok(true) }
+    // Upstream takes the realpath of the glob-escaped base directory (with
+    // the trailing slash glob gave it below the top), which does not exist
+    // when escaping changed it.
+    let escaped = escape_glob(base_dir)
+    if escaped != base_dir {
+        let slash = if top { "" } else { "/" }
+        return .Err(rn.config.error.ConfigError.other("Errno::ENOENT", "No such file or directory @ rb_check_realpath_internal - ${escaped}${slash}"))
+    }
+    let base_real = realpath(base_dir)?
+    // A plain string prefix test, as upstream does.
+    .Ok(base_real.starts_with(dir_real))
+}
+
+priv fn escape_glob(s: str) -> str {
+    let out = ""
+    for c in rs.text.chars(s) {
+        if c == '\\' || c == '{' || c == '}' || c == '[' || c == ']' || c == '*' || c == '?' { out.push("\\") }
+        out.push_scalar(c)
+    }
+    move out
+}
+
+/// A directory's entries (`os_text` spellings), sorted bytewise, without
+/// `.` and `..`; nothing for a directory that cannot be read (as `Dir.glob`
+/// skips it).
+priv fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let none: Vec<str> = []
+    let bytes = rn.rstring.fs_bytes(dir)
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return move none }
+    let .Ok(listing) = try std.sys.Fs.list_lossless(text) else { return move none }
+    let names: Vec<Vec<u8>> = []
+    for e in listing.entries {
+        let name: Vec<u8> = []
+        name.push_str(e.name)
+        names.push(move name)
+    }
+    for n in listing.invalid { names.push(n.clone()) }
+    rn.rstring.sorted_names(move names)
+}
+
+/// `TargetFinder#hidden_dir?`.
+priv fn is_hidden_dir(dir: str) -> bool {
+    let base = rn.config.pathutil.basename(dir)
+    base.starts_with(".") && base != "." && base != ".."
+}
+
+/// `TargetFinder#hidden_file_in_dir?`.
+priv fn hidden_file_in_dir(file: str, base_dir: str) -> bool {
+    let base = base_dir.clone()
+    if !base.ends_with("/") { base.push("/") }
+    let relative: str = if file.starts_with(base) { file[base.len()..].clone() } else { file.clone() }
+    relative.starts_with(".") || relative.contains("/.")
+}
+
+/// `File.open(file, &:readline)`: up to and including the first newline.
+priv fn read_first_line(path: std.path.OsPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.with_capacity(4096)
+    let line: Vec<u8> = []
+    loop {
+        buffer.clear()
+        let n = std.sys.Fs.read_some(fd, mut buffer)?
+        if n == 0 { break }
+        let chunk = buffer.view_of()
+        let ended = false
+        for c in chunk {
+            line.push(c)
+            if c == '\n' {
+                ended = true
+                break
+            }
+        }
+        if ended { break }
+    }
+    move line
+}
+
+/// Ruby's `Encoding.default_external`, from the locale.
+@derive(Copy, Eq)
+priv enum External {
+    Utf8
+    Ascii
+    /// Some other (single-byte, assumed) charset: every byte sequence valid.
+    Other
+}
+
+priv fn External.name(self_: External) -> str {
+    match self_ {
+        .Utf8 => "UTF-8"
+        .Ascii => "US-ASCII"
+        .Other => "ASCII-8BIT"
+    }
+}
+
+/// Whether Ruby's `Encoding.default_external` is UTF-8 (a UTF-8 locale).
+pub fn locale_is_utf8() -> bool needs { std.sys.Env } {
+    default_external() == .Utf8
+}
+
+priv fn default_external() -> External needs { std.sys.Env } {
+    let locale = ""
+    let variables: Vec<str> = ["LC_ALL", "LC_CTYPE", "LANG"]
+    for k in variables {
+        let .Some(bytes) = std.sys.Env.var_bytes(k) else { continue }
+        // A value that is not UTF-8 counts as unset.
+        let .Ok(value) = try std.text.from_utf8_slice(bytes.view_of()) else { continue }
+        if !value.is_empty() {
+            locale = value.clone()
+            break
+        }
+    }
+    external_of(locale)
+}
+
+priv fn external_of(locale: str) -> External {
+    if locale.is_empty() || locale == "C" || locale == "POSIX" { return .Ascii }
+    let lower = rs.text.to_ascii_lowercase(locale)
+    if lower.contains("utf-8") || lower.contains("utf8") { .Utf8 } else { .Other }
+}
+
+/// The line as a string, or `None` where matching it would raise
+/// "invalid byte sequence" in Ruby.
+priv fn decode_line(line: [u8]) -> Option<str> needs { std.sys.Env } {
+    match default_external() {
+        .Ascii => if is_ascii_bytes(line) { .Some(std.text.from_utf8_lossy(line)) } else { .None }
+        .Utf8 => {
+            match move try std.text.from_utf8_slice(line) {
+                .Ok(text) => .Some(text.clone())
+                .Err(_) => .None
+            }
+        }
+        .Other => .Some(std.text.from_utf8_lossy(line))
+    }
+}
+
+/// A Ruby `SystemCallError` for an I/O failure upstream does not rescue.
+priv fn io_error(kind: std.sys.IoKind, path: str) -> rn.config.error.ConfigError {
+    let class = "SystemCallError"
+    let text = "I/O error"
+    match kind {
+        .NotFound => {
+            class = "Errno::ENOENT"
+            text = "No such file or directory"
+        }
+        .Denied => {
+            class = "Errno::EACCES"
+            text = "Permission denied"
+        }
+        .NotPermitted => {
+            class = "Errno::EPERM"
+            text = "Operation not permitted"
+        }
+        .IsDir => {
+            class = "Errno::EISDIR"
+            text = "Is a directory"
+        }
+        .NotDir => text = "Not a directory"
+        .Other(code) => {
+            // ELOOP is 40 on Linux and 62 on macOS.
+            if code == 40 && std.os.linux() || code == 62 && !std.os.linux() {
+                class = "Errno::ELOOP"
+                text = "Too many levels of symbolic links"
+            }
+        }
+        _ => {}
+    }
+    rn.config.error.ConfigError.other(class, "${text} - ${path}")
+}

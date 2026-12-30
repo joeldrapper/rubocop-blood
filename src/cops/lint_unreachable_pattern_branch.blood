@@ -1,0 +1,101 @@
+namespace rn.cops.lint_unreachable_pattern_branch
+
+pub const COP_NAME: str = "Lint/UnreachablePatternBranch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnreachablePatternBranch), notes: "zero diffs: spec corpus, 5 repos default/src (0 offenses there), edge cases (parenthesized/alias/alternation catch-alls, guards, `then` without body, empty/nested else) at TargetRubyVersion 2.6/2.7/3.4; no options, no autocorrect" }
+
+pub const MSG: str = "Unreachable `in` pattern branch detected."
+
+pub const MSG_ELSE: str = "Unreachable `else` branch detected."
+
+@derive(Copy)
+pub struct UnreachablePatternBranch {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn UnreachablePatternBranch.name(self_: UnreachablePatternBranch) -> str from {} { COP_NAME }
+
+pub fn UnreachablePatternBranch.configure(self_: UnreachablePatternBranch, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUnreachablePatternBranchCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let w = Walker { offenses: [] }
+    for (_, n) in file.nodes().of(prism.Kind.CaseMatchNode) { w.on_case_match(rs.opt.unwrap(n.as_case_match_node())) }
+    w.offenses
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Splits an `in` branch's Prism pattern into Parser's pattern and guard
+/// condition.
+pub fn pattern_and_guard(pattern: prism.Node) -> (prism.Node, Option<prism.Node>) {
+    let guarded = match pattern {
+        k0_ if k0_.kind() == prism.Kind.IfNode => {
+            let i = rs.opt.unwrap(pattern.as_if_node())
+            (match i.if_keyword_loc() { .Some(_) => rs.run({ () -> Option<(prism.StatementsNode, prism.Node)> =>
+                Option.Some(((match i.statements() { .Some(t1_) => t1_, .None => return .None }), i.predicate()))
+            }), .None => Option<(prism.StatementsNode, prism.Node)>.None })
+        }
+        k2_ if k2_.kind() == prism.Kind.UnlessNode => {
+            let u = rs.opt.unwrap(pattern.as_unless_node())
+            (match u.statements() { .Some(s) => Option.Some((s, u.predicate())), .None => Option<(prism.StatementsNode, prism.Node)>.None })
+        }
+        _ => Option<(prism.StatementsNode, prism.Node)>.None
+    }
+    match (match guarded { .Some((s, g)) => (match s.body().first() { .Some(p) => Option.Some((p, g)), .None => Option<(prism.Node, prism.Node)>.None }), .None => Option<(prism.Node, prism.Node)>.None }) {
+        .Some((p, g)) => (p, Option.Some(g))
+        .None => (pattern, Option<prism.Node>.None)
+    }
+}
+
+pub fn catch_all_pattern(pattern: prism.Node) -> bool {
+    match pattern {
+        k3_ if k3_.kind() == prism.Kind.LocalVariableTargetNode => true
+        k4_ if k4_.kind() == prism.Kind.CapturePatternNode => {
+            catch_all_pattern(rs.opt.unwrap(pattern.as_capture_pattern_node()).value())
+        }
+        k5_ if k5_.kind() == prism.Kind.ParenthesesNode => (match rs.opt.unwrap(pattern.as_parentheses_node()).body() { .Some(b) => catch_all_pattern(b), .None => false })
+        k6_ if k6_.kind() == prism.Kind.AlternationPatternNode => {
+            let alt = rs.opt.unwrap(pattern.as_alternation_pattern_node())
+            catch_all_pattern(alt.left()) || catch_all_pattern(alt.right())
+        }
+        _ => false
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, begin: u64, end: u64, msg: str) {
+    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, msg.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+pub fn Walker.on_case_match(mut self_: Walker, node: prism.CaseMatchNode) {
+    let catch_all_found: bool = false
+    for cond in node.conditions().iter() {
+        let .Some(in_node) = cond.as_in_node() else { continue }
+        let (pattern, guard) = pattern_and_guard(in_node.pattern())
+        if catch_all_found {
+            let end = match (in_node.statements(), guard) {
+                (.Some(s), _) => s.location().end().to_u32()
+                (.None, .Some(g)) => g.location().end().to_u32()
+                (.None, .None) => pattern.location().end().to_u32()
+            }
+            self_.add(in_node.in_keyword_loc().start(), end.to_u64(), MSG)
+            continue
+        }
+        if guard.is_none() && catch_all_pattern(pattern) { catch_all_found = true }
+    }
+    if !catch_all_found { return }
+    if node.else_clause() is .Some(e) {
+        let kw = e.else_keyword_loc()
+        self_.add(kw.start(), kw.end(), MSG_ELSE)
+    }
+}

@@ -132,6 +132,10 @@ out = +<<~BLOOD
   ]
 BLOOD
 
+leaves = nodes.map { |n| (n['fields'] || []).none? { |f| %w[node node? node[]].include?(f['type']) } }
+out << "\n/// Whether nodes of each kind can have no children.\npub const LEAVES: [bool; #{nodes.size}] = [\n"
+leaves.each_slice(12) { |s| out << "    #{s.join(', ')},\n" }
+out << "]\n"
 out << "\n/// A kind's position in KINDS.\n@inline\npub fn Kind.index(k: Kind) -> u64 {\n    match k {\n"
 nodes.each_with_index { |n, i| out << "        .#{n['name']} => #{i}\n" }
 out << "    }\n}\n"

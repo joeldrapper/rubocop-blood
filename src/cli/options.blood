@@ -1,0 +1,1113 @@
+/// `RuboCop::Options#parse` and `RuboCop::OptionsValidator`, producing the
+/// typed [`Options`].
+///
+/// Upstream keeps options in a Hash whose key order and key presence matter
+/// (`@options.key?(:x)` in the validator, `@options.keys` for the
+/// "Incompatible cli options" list and for `parallel_by_default!`). Parsing
+/// therefore works on an ordered map ([`Raw`]) with upstream's semantics,
+/// and converts to [`Options`] at the end.
+namespace rn.cli.options
+
+pub const E_STDIN_NO_PATH: str = "-s/--stdin requires exactly one path, relative to the root of the project. RuboCop will use this path to determine which cops are enabled (via eg. Include/Exclude), and so that certain cops like Naming/FileName can be checked."
+
+/// `Options::EXITING_OPTIONS`.
+priv fn exiting_option(k: str) -> bool {
+    match k {
+        "version" | "verbose_version" | "show_cops" | "list_enabled_cops_for" | "show_docs_url" | "explain" | "lsp" | "mcp" => true
+        _ => false
+    }
+}
+
+/// `CLI::DEFAULT_PARALLEL_OPTIONS`.
+priv fn default_parallel_option(k: str) -> bool {
+    match k {
+        "color" | "config" | "debug" | "display_cop_names" | "display_style_guide" | "display_time" | "display_only_fail_level_offenses" | "display_only_failed" | "editor_mode" | "except" | "extra_details" | "fail_level" | "fix_layout" | "force_exclusion" | "format" | "formatters" | "ignore_disable_comments" | "lint" | "max_offenses_per_cop" | "only" | "only_guide_cops" | "out" | "preview" | "report_unused_todo_entries" | "require" | "safe" | "autocorrect" | "safe_autocorrect" | "autocorrect_all" => true
+        _ => false
+    }
+}
+
+/// `--fail-level`: a severity, or the `autocorrect` pseudo level.
+@derive(Copy, Eq)
+pub enum FailLevel {
+    Severity(rn.offense.Severity)
+    Autocorrect
+}
+
+/// One `-f`/`--format`, with the `-o`/`--out` paths that followed it.
+@derive(Eq)
+pub struct FormatterSpec {
+    /// As given: a builtin key or abbreviation (`p`, `progress`, `ju`) or a class name.
+    pub key: str
+    /// The first `-o` after this `-f` (upstream ignores any further ones).
+    pub output: Option<str>
+}
+
+/// Every RuboCop 1.92.3 command-line option, typed.
+///
+/// `bool` fields are upstream's truthiness of `@options[:key]`; `Option`
+/// fields are `None` when the key is absent. Each field names its flag.
+/// Paths are spelled as `rn.rstring.os_text` spells them.
+pub struct Options {
+    // Basic Options
+    /// `-l`, `--lint`
+    pub lint: bool = false
+    /// `-x`, `--fix-layout`
+    pub fix_layout: bool = false
+    /// `--safe`
+    pub safe: bool = false
+    /// `--except`: cop or department names as given (not yet qualified).
+    pub except: Option<Vec<str>> = .None
+    /// `--only` (with `Lint/Syntax` prepended, as upstream does), plus
+    /// `Lint` from `-l` and `Layout` from `-x`.
+    pub only: Option<Vec<str>> = .None
+    /// `--only-guide-cops`
+    pub only_guide_cops: bool = false
+    /// `-F`, `--fail-fast`
+    pub fail_fast: bool = false
+    /// `--disable-pending-cops`
+    pub disable_pending_cops: bool = false
+    /// `--enable-pending-cops`
+    pub enable_pending_cops: bool = false
+    /// `--disable-all-cops`
+    pub disable_all_cops: bool = false
+    /// `--enable-all-cops`
+    pub enable_all_cops: bool = false
+    /// `--[no-]preview`
+    pub preview: Option<bool> = .None
+    /// `--ignore-disable-comments`
+    pub ignore_disable_comments: bool = false
+    /// `--force-exclusion`
+    pub force_exclusion: bool = false
+    /// `--only-recognized-file-types`
+    pub only_recognized_file_types: bool = false
+    /// `--ignore-parent-exclusion`
+    pub ignore_parent_exclusion: bool = false
+    /// `--ignore-unrecognized-cops`
+    pub ignore_unrecognized_cops: bool = false
+    /// `--force-default-config`
+    pub force_default_config: bool = false
+    /// `--changed [REVISION]`: the revision (`HEAD` by default). A path given
+    /// as the argument has been moved to `paths`.
+    pub changed: Option<str> = .None
+    /// `-s`, `--stdin FILE`: the path to report. `paths` is `[this]`. The
+    /// runner reads the source from standard input (upstream does so at the
+    /// end of `Options#parse`, `$stdin.binmode.read`).
+    pub stdin: Option<str> = .None
+    /// `--editor-mode`
+    pub editor_mode: bool = false
+    /// `-P`, `--[no-]parallel`. Already dropped (with a warning) when combined
+    /// with `-F`, `--profile`, `--memory` or `--cache false`.
+    pub parallel: Option<bool> = .None
+    /// `--raise-cop-error`
+    pub raise_cop_error: bool = false
+    /// `--fail-level SEVERITY`
+    pub fail_level: Option<FailLevel> = .None
+    // Caching
+    /// `-C`, `--cache FLAG` (validated to be `true` or `false`; `--profile`
+    /// sets it to false when not given).
+    pub cache: Option<bool> = .None
+    /// `--cache-root DIR`
+    pub cache_root: Option<str> = .None
+    // LSP / MCP
+    /// `--lsp`
+    pub lsp: bool = false
+    /// `--mcp`
+    pub mcp: bool = false
+    // Server Options. Exact spellings on the command line are consumed by
+    // the server pre-pass (see `server`); these fields only see
+    // abbreviations and flags that came from `RUBOCOP_OPTS` / `.rubocop`.
+    /// `--[no-]server`
+    pub server_flag: Option<bool> = .None
+    /// `--restart-server`
+    pub restart_server: bool = false
+    /// `--start-server`
+    pub start_server: bool = false
+    /// `--stop-server`
+    pub stop_server: bool = false
+    /// `--server-status`
+    pub server_status: bool = false
+    /// `--no-detach`
+    pub no_detach: bool = false
+    /// What `RuboCop::Server::CLI` decided before option parsing.
+    pub server: rn.cli.server.ServerArgs = rn.cli.server.ServerArgs.default()
+    // Output Options
+    /// `-f`, `--format` with `-o`, `--out`. `None` when no `-f` was given:
+    /// the runner applies the default (`AllCops: DefaultFormatter` or
+    /// `progress`, `autogenconf` under `--auto-gen-config`) with `output_path`.
+    pub formatters: Option<Vec<FormatterSpec>> = .None
+    /// The last `-f` value as given (upstream's `@options[:format]`, which
+    /// `--display-only-failed` and the integration-formatter checks read).
+    pub format: Option<str> = .None
+    /// The last `-o` value.
+    pub out: Option<str> = .None
+    /// `-o` given before any `-f`: the output of the default formatter.
+    pub output_path: Option<str> = .None
+    /// `-D`, `--[no-]display-cop-names`
+    pub display_cop_names: Option<bool> = .None
+    /// `-E`, `--extra-details`
+    pub extra_details: bool = false
+    /// `-S`, `--display-style-guide`
+    pub display_style_guide: bool = false
+    /// `--stderr`
+    pub stderr: bool = false
+    /// `--display-time`
+    pub display_time: bool = false
+    /// `--display-only-failed`
+    pub display_only_failed: bool = false
+    /// `--display-only-fail-level-offenses`
+    pub display_only_fail_level_offenses: bool = false
+    /// `--display-only-correctable`
+    pub display_only_correctable: bool = false
+    /// `--display-only-safe-correctable`
+    pub display_only_safe_correctable: bool = false
+    /// `--display-suppressed`
+    pub display_suppressed: bool = false
+    /// `--max-offenses-per-cop COUNT`, as upstream's `max.to_i` reads it
+    /// (validation only requires *some line* to be a positive integer).
+    pub max_offenses_per_cop: Option<i64> = .None
+    // Autocorrection
+    /// Autocorrection is on (`-a`, `-A`, `-x`, the deprecated spellings, or
+    /// implied by `--diff`).
+    pub autocorrect: bool = false
+    /// `-a`, `--autocorrect` (and deprecated spellings, and `--diff`).
+    pub safe_autocorrect: bool = false
+    /// `-A`, `--autocorrect-all`
+    pub autocorrect_all: bool = false
+    /// `--disable-uncorrectable`
+    pub disable_uncorrectable: bool = false
+    /// `--diff`
+    pub diff: bool = false
+    // Config Generation
+    /// `--auto-gen-config` (also set by `--regenerate-todo`)
+    pub auto_gen_config: bool = false
+    /// `--regenerate-todo`. The options of the command recorded in
+    /// `.rubocop_todo.yml` have been merged in already.
+    pub regenerate_todo: bool = false
+    /// `--report-unused-todo-entries`
+    pub report_unused_todo_entries: bool = false
+    /// `--exclude-limit COUNT` as given (validated: some line is all digits).
+    pub exclude_limit: Option<str> = .None
+    /// `--no-exclude-limit`
+    pub no_exclude_limit: bool = false
+    /// `--[no-]offense-counts`
+    pub offense_counts: Option<bool> = .None
+    /// `--[no-]auto-gen-only-exclude`
+    pub auto_gen_only_exclude: Option<bool> = .None
+    /// `--[no-]auto-gen-timestamp`
+    pub auto_gen_timestamp: Option<bool> = .None
+    /// `--[no-]auto-gen-enforced-style`
+    pub auto_gen_enforced_style: Option<bool> = .None
+    // Additional Modes
+    /// `-L`, `--list-target-files`
+    pub list_target_files: bool = false
+    /// `--list-enabled-cops-for PATH`
+    pub list_enabled_cops_for: Option<str> = .None
+    /// `--show-cops [COP1,COP2,...]` (empty: all cops)
+    pub show_cops: Option<Vec<str>> = .None
+    /// `--show-docs-url [COP1,COP2,...]` (empty: the base URL)
+    pub show_docs_url: Option<Vec<str>> = .None
+    /// `--explain COP1,COP2,...`
+    pub explain: Option<Vec<str>> = .None
+    // General Options
+    /// `--init`
+    pub init: bool = false
+    /// `-c`, `--config FILE`
+    pub config: Option<str> = .None
+    /// `-d`, `--debug`
+    pub debug: bool = false
+    /// Every `--plugin FILE`, in order (upstream loads each as it parses).
+    pub plugins: Vec<str> = []
+    /// Every `-r`, `--require FILE`, in order (upstream requires each as it parses).
+    pub requires_: Vec<str> = []
+    /// `--[no-]color`
+    pub color: Option<bool> = .None
+    /// `-v`, `--version`
+    pub version: bool = false
+    /// `-V`, `--verbose-version`
+    pub verbose_version: bool = false
+    // Profiling Options
+    /// `--profile`
+    pub profile: bool = false
+    /// `--memory`
+    pub memory: bool = false
+    /// The paths to inspect.
+    pub paths: Vec<str> = []
+    /// Text upstream wrote to stderr while parsing (deprecation notices,
+    /// "-P/--parallel is being ignored ..."). The runner prints it first.
+    pub warnings: str = ""
+    /// Upstream's option keys, in order (`@options.keys`).
+    pub keys: Vec<str> = []
+}
+
+pub fn Options.default() -> Options { Options {} }
+
+/// The CLI subcommand an option selects, in `CLI#run`'s order of checks.
+@derive(Copy, Eq)
+pub enum ExitingCommand {
+    Version
+    ShowCops
+    ListEnabledCopsFor
+    ShowDocsUrl
+    Explain
+    Lsp
+    Mcp
+}
+
+/// `handle_exiting_options`: the command to run instead of inspecting.
+/// (At most one: the validator rejects combinations.) Upstream runs it
+/// after loading the configuration for the working directory, so a
+/// broken config still fails `-v`.
+pub fn Options.exiting_command(self_: Options) -> Option<ExitingCommand> {
+    if self_.version || self_.verbose_version {
+        .Some(.Version)
+    } else if self_.show_cops.is_some() {
+        .Some(.ShowCops)
+    } else if self_.list_enabled_cops_for.is_some() {
+        .Some(.ListEnabledCopsFor)
+    } else if self_.show_docs_url.is_some() {
+        .Some(.ShowDocsUrl)
+    } else if self_.explain.is_some() {
+        .Some(.Explain)
+    } else if self_.lsp {
+        .Some(.Lsp)
+    } else if self_.mcp {
+        .Some(.Mcp)
+    } else {
+        .None
+    }
+}
+
+/// `CLI#validate_options_vs_config`: `-P` with `AllCops: UseCache: false`.
+pub fn Options.validate_vs_config(self_: Options, use_cache: bool, color: bool) -> Result<(), rn.cli.CliExit> {
+    if self_.parallel is .Some(on) && on && !use_cache {
+        return .Err(rn.cli.CliExit.option_argument_error("-P/--parallel uses caching to speed up execution, so combining with AllCops: UseCache: false is not allowed.", color))
+    }
+    .Ok(())
+}
+
+/// `CLI#parallel_by_default!`: turns `parallel` on when every given
+/// option is in `DEFAULT_PARALLEL_OPTIONS` and `AllCops: UseCache` is
+/// not `false`. Returns whether it did (upstream then prints
+/// "Use parallel by default." under `--debug`).
+pub fn Options.parallel_by_default(mut self_: Options, use_cache: Option<bool>) -> bool {
+    for k in self_.keys {
+        if !default_parallel_option(k) { return false }
+    }
+    if use_cache is .Some(c) && !c { return false }
+    self_.parallel = .Some(true)
+    let present = false
+    for k in self_.keys {
+        if k == "parallel" { present = true }
+    }
+    if !present { self_.keys.push("parallel") }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Upstream's options Hash.
+
+@derive(Eq)
+priv enum V {
+    Bool(bool)
+    Str(str)
+    List(Vec<str>)
+    Formatters(Vec<Vec<str>>)
+    Sym(str)
+    Nil
+}
+
+priv fn V.truthy(self_: V) -> bool {
+    match self_ {
+        .Nil => false
+        .Bool(b) => b
+        _ => true
+    }
+}
+
+priv fn V.of(value: rn.cli.optparse.Value) -> V {
+    match value {
+        .True => .Bool(true)
+        .False => .Bool(false)
+        .Nil => .Nil
+        .Str(s) => .Str(s.clone())
+        .Sym(s) => .Sym(s.clone())
+    }
+}
+
+/// An insertion-ordered Hash with Symbol keys.
+pub struct Raw {
+    priv entries: Map<str, V>
+}
+
+priv fn Raw.new() -> Raw { Raw { entries: Map.new() } }
+
+priv fn Raw.has(self_: Raw, k: str) -> bool { self_.entries.get_view(k).is_some() }
+
+priv fn Raw.truthy(self_: Raw, k: str) -> bool {
+    match self_.entries.get_view(k) {
+        .Some(v) => v.truthy()
+        .None => false
+    }
+}
+
+priv fn Raw.set(mut self_: Raw, k: str, move v: V) {
+    self_.entries.insert(k.clone(), move v)
+}
+
+priv fn Raw.str(self_: Raw, k: str) -> Option<str> {
+    match self_.entries.get_view(k) {
+        .Some(.Str(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn Raw.path_value(self_: Raw, k: str) -> Option<str> { self_.str(k) }
+
+priv fn Raw.list(self_: Raw, k: str) -> Option<Vec<str>> {
+    match self_.entries.get_view(k) {
+        .Some(.List(l)) => {
+            let out: Vec<str> = []
+            for x in l { out.push(x.clone()) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn Raw.opt_bool(self_: Raw, k: str) -> Option<bool> {
+    match self_.entries.get_view(k) {
+        .Some(.Bool(b)) => .Some(b)
+        .Some(.Nil) => .None
+        .Some(_) => .Some(true)
+        .None => .None
+    }
+}
+
+priv fn Raw.is_false(self_: Raw, k: str) -> bool {
+    match self_.entries.get_view(k) {
+        .Some(.Bool(b)) => !b
+        _ => false
+    }
+}
+
+priv fn Raw.fail_level(self_: Raw) -> Option<FailLevel> {
+    match self_.entries.get_view("fail_level") {
+        .Some(.Sym(name)) => {
+            if name == "autocorrect" { return .Some(.Autocorrect) }
+            match rn.offense.Severity.parse(name) {
+                .Some(s) => .Some(.Severity(s))
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn Raw.cache_flag(self_: Raw) -> Option<bool> {
+    match self_.str("cache") {
+        .Some(c) => .Some(c == "true")
+        .None => .None
+    }
+}
+
+priv fn Raw.max_offenses(self_: Raw) -> Option<i64> {
+    match self_.str("max_offenses_per_cop") {
+        .Some(s) => .Some(ruby_to_i(s))
+        .None => .None
+    }
+}
+
+priv fn Raw.formatters(self_: Raw) -> Option<Vec<FormatterSpec>> {
+    match self_.entries.get_view("formatters") {
+        .Some(.Formatters(f)) => {
+            let out: Vec<FormatterSpec> = []
+            for v in f {
+                let output: Option<str> = if v.len() > 1 { .Some(v[1].clone()) } else { .None }
+                out.push(FormatterSpec { key: v[0].clone(), output: move output })
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// `self.merge(other)`.
+priv fn Raw.merge(mut self_: Raw, other: Raw) {
+    let keys: [str] = other.entries.keys_view()
+    for k in keys {
+        if other.entries.get_view(k) is .Some(v) { self_.entries.insert(k.clone(), v.to_owned()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+
+@derive(Copy, Eq)
+pub enum Act {
+    Help
+    CompletionBash
+    CompletionZsh
+    OfficiousVersion
+    Terminate
+    Opt(u64)
+}
+
+/// What stops parsing from inside an option's block.
+priv enum Stop {
+    Parse(rn.cli.optparse.ParseError)
+    /// `OptionArgumentError`: printed in red, exit 2.
+    Arg(str)
+    /// Something that ends the process right away (`--help`, completion).
+    Exit(rn.cli.CliExit)
+    Terminate
+}
+
+/// `define_options`. `color` is the Options instance's Rainbow (off when
+/// `ARGV` includes `--no-color`), which colors the banner and headings.
+pub fn build_parser(color: bool) -> rn.cli.optparse.OptionParser<Act> {
+    let banner = rn.cli.rainbow.paint(color, "Usage: rubocop [options] [file1, file2, ...]", .Bright)
+    let p: rn.cli.optparse.OptionParser<Act> = rn.cli.optparse.OptionParser.new(move banner)
+    p.officious("help", .NoArg, Act.Help)
+    p.officious("*-completion-bash", .Required, Act.CompletionBash)
+    p.officious("*-completion-zsh", .Optional, Act.CompletionZsh)
+    p.officious("version", .Optional, Act.OfficiousVersion)
+    p.default_terminator(Act.Terminate)
+    let entries = rn.cli.table.entries()
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Section(h) => {
+                let painted = rn.cli.rainbow.paint(color, h, .Bright)
+                p.separator("\n${painted}:\n")
+            }
+            .Opt(d) => {
+                let kw: Option<Vec<(str, str)>> = if d.kind == .FailLevel { .Some(rn.cli.table.fail_levels()) } else { .None }
+                let short: Option<str> = match d.short {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                let help = rn.cli.table.help_text(d.key)
+                p.on(short, d.long, help, move kw, Act.Opt(i))
+            }
+        }
+    }
+    move p
+}
+
+/// Things that outlive one `Options#parse` (the nested parse behind
+/// `--regenerate-todo` shares them).
+pub struct Side {
+    pub plugins: Vec<str> = []
+    pub requires_: Vec<str> = []
+    pub stderr: str = ""
+}
+
+pub struct Ctx {
+    pub env: rn.cli.ParseEnv
+    /// Rainbow for the Options instance (help, deprecation warnings).
+    pub opts_color: bool
+    pub side: Side
+}
+
+priv fn parse_error_exit(e: rn.cli.optparse.ParseError) -> rn.cli.CliExit {
+    let message = e.message()
+    rn.cli.CliExit { stderr: "${message}\nFor usage information, use --help\n", status: 2 }
+}
+
+/// `rescue StandardError => e; warn e.message; warn e.backtrace` in
+/// CLI#run. The backtrace is not reproduced.
+priv fn crash(msg: str) -> rn.cli.CliExit {
+    rn.cli.CliExit { stderr: rn.cli.rainbow.warn_line(msg), status: 2 }
+}
+
+/// What `Options#parse` leaves: the options Hash and the remaining arguments.
+pub struct RawOptions {
+    pub raw: Raw
+    pub args: Vec<str>
+}
+
+/// `Options#parse(command_line_args)`, minus reading stdin.
+pub fn parse_raw(mut ctx: Ctx, command_line: [str], depth: u64) -> Result<RawOptions, rn.cli.CliExit> needs { std.sys.Fs, std.sys.Process } {
+    let all: Vec<str> = []
+    match move rn.cli.default_args.from_file(ctx.env) {
+        .Ok(words) => { for w in words { all.push(w.clone()) } }
+        .Err(msg) => return .Err(crash(msg))
+    }
+    match move rn.cli.default_args.from_env(ctx.env) {
+        .Ok(words) => { for w in words { all.push(w.clone()) } }
+        .Err(msg) => return .Err(crash(msg))
+    }
+    for w in command_line { all.push(w.clone()) }
+
+    let parser = build_parser(ctx.opts_color)
+    let raw = Raw.new()
+    let path_given_to_changed: Option<str> = .None
+    let scan = rn.cli.optparse.Scan.new(all, ctx.env.posixly_correct)
+    loop {
+        match move parser.next(mut scan) {
+            .Err(e) => return .Err(parse_error_exit(e))
+            .Ok(found) => {
+                let .Some(hit) = found else { break }
+                match move run_action(mut ctx, parser, hit.action, hit.value, mut raw, mut path_given_to_changed, depth) {
+                    .None => {}
+                    .Some(stop) => {
+                        match move stop {
+                            .Parse(e) => {
+                                let named = e.clone().set_option(hit.arg, hit.eq)
+                                return .Err(parse_error_exit(named))
+                            }
+                            .Arg(msg) => return .Err(rn.cli.CliExit.option_argument_error(msg, ctx.env.color))
+                            .Exit(x) => return .Err(x.clone())
+                            .Terminate => break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let args = scan.finish()
+
+    if path_given_to_changed is .Some(p) {
+        let with_path: Vec<str> = [p.clone()]
+        for a in args { with_path.push(a.clone()) }
+        args = move with_path
+    }
+    // imply_autocorrect_for_diff
+    if raw.truthy("diff") && !raw.truthy("autocorrect") {
+        raw.set("safe_autocorrect", .Bool(true))
+        raw.set("autocorrect", .Bool(true))
+    }
+    if validate_compatibility(mut raw, mut ctx.side, ctx.env.color) is .Some(exit) {
+        return .Err(exit.clone())
+    }
+    if raw.truthy("stdin") {
+        if args.len() > 0 {
+            return .Err(rn.cli.CliExit.option_argument_error(E_STDIN_NO_PATH, ctx.env.color))
+        }
+        let path = raw.str("stdin") ?? ""
+        let only: Vec<str> = [move path]
+        args = move only
+    }
+    .Ok(RawOptions { raw: move raw, args: move args })
+}
+
+priv fn exit_with(move stdout: str, move stderr: str, status: i32) -> Option<Stop> {
+    .Some(.Exit(rn.cli.CliExit { stdout, stderr, status }))
+}
+
+priv fn value_str(val: rn.cli.optparse.Value) -> Option<str> {
+    match val {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// The value of an option whose argument is required.
+priv fn required_str(val: rn.cli.optparse.Value) -> str {
+    match val {
+        .Str(s) => s.clone()
+        _ => rs.panic<str>("a required argument")
+    }
+}
+
+priv fn run_action(mut ctx: Ctx, parser: rn.cli.optparse.OptionParser<Act>, act: Act, val: rn.cli.optparse.Value, mut raw: Raw, mut path_given_to_changed: Option<str>, depth: u64) -> Option<Stop> needs { std.sys.Fs, std.sys.Process } {
+    let i: u64 = 0
+    match act {
+        .Help => return exit_with(parser.help(), "", 0)
+        .CompletionBash => {
+            let word = value_str(val) ?? ""
+            // `puts list` (an empty Array prints nothing).
+            let out = ""
+            for l in parser.candidate(word) {
+                out.push(l)
+                out.push("\n")
+            }
+            return exit_with(move out, "", 0)
+        }
+        .CompletionZsh => {
+            // `parser.compsys(STDOUT, arg)` passes nil explicitly, so the
+            // program name default does not apply.
+            let name = value_str(val) ?? ""
+            return exit_with(parser.compsys(name), "", 0)
+        }
+        .OfficiousVersion => return exit_with("", "rubocop: version unknown\n", 1)
+        .Terminate => return .Some(.Terminate)
+        .Opt(n) => { i = n }
+    }
+    let entries = rn.cli.table.entries()
+    let key = ""
+    let kind = rn.cli.table.Kind.Plain
+    if entries[i] is .Opt(def) {
+        key = def.key.clone()
+        kind = def.kind
+    } else {
+        rs.panic<()>("an option")
+    }
+    // `@options[long_opt_symbol] = arg`
+    raw.set(key, V.of(val))
+    match kind {
+        .Plain | .FailLevel => {}
+        .Lint | .FixLayout => {
+            let dept = if kind == .Lint { "Lint" } else { "Layout" }
+            let only: Vec<str> = raw.list("only") ?? []
+            only.push(dept)
+            raw.set("only", .List(move only))
+            if kind == .FixLayout { raw.set("autocorrect", .Bool(true)) }
+        }
+        .CopList => {
+            let .Some(list) = value_str(val) else {
+                return .Some(.Arg("--${key} argument should be [COP1,COP2,...]."))
+            }
+            let names: Vec<str> = if list.is_empty() { [""] } else { ruby_split_comma(list) }
+            if key == "only" {
+                let syntax = false
+                for n in names {
+                    if n == "Lint/Syntax" { syntax = true }
+                }
+                if !syntax {
+                    let with_syntax: Vec<str> = ["Lint/Syntax"]
+                    for n in names { with_syntax.push(n.clone()) }
+                    names = move with_syntax
+                }
+            }
+            raw.set(key, .List(move names))
+        }
+        .Changed => {
+            let revision = value_str(val)
+            let is_path = false
+            if revision is .Some(r) {
+                match move path_given_to_changed_p(ctx.env, r) {
+                    .Ok(yes) => { is_path = yes }
+                    .Err(m) => return .Some(.Arg(m.clone()))
+                }
+            }
+            if is_path { path_given_to_changed = revision.take() }
+            let given = revision.take() ?? "HEAD"
+            raw.set("changed", .Str(move given))
+        }
+        .CacheRoot => {
+            if raw.str("cache") is .Some(c) && c == "false" {
+                return .Some(.Arg("--cache-root cannot be used with --cache false"))
+            }
+        }
+        .Format => {
+            let spec: Vec<str> = [required_str(val)]
+            let all: Vec<Vec<str>> = formatter_words(raw)
+            all.push(move spec)
+            raw.set("formatters", .Formatters(move all))
+        }
+        .Out => {
+            let path = required_str(val)
+            let all: Vec<Vec<str>> = formatter_words(raw)
+            if all.len() > 0 {
+                let last = all.len() - 1
+                all[last].push(move path)
+                raw.set("formatters", .Formatters(move all))
+            } else {
+                raw.set("output_path", .Str(move path))
+            }
+        }
+        .MaxOffenses => {
+            let s = raw.str(key) ?? ""
+            if !any_positive_line(s) {
+                let args: Vec<str> = ["--max-offenses-per-cop must be a positive integer"]
+                return .Some(.Parse(rn.cli.optparse.ParseError.new(.InvalidArgument, move args)))
+            }
+        }
+        .SafeAutocorrect => raw.set("safe_autocorrect", .Bool(true))
+        .DeprecatedSafe | .DeprecatedAll => {
+            let old = "--auto-correct-all"
+            let new = "--autocorrect-all"
+            let new_key = "autocorrect_all"
+            if key == "auto_correct" || key == "safe_auto_correct" {
+                old = if key == "auto_correct" { "--auto-correct" } else { "--safe-auto-correct" }
+                new = "--autocorrect"
+                new_key = "autocorrect"
+            }
+            let msg = "${old} is deprecated; use ${new} instead."
+            let painted = rn.cli.rainbow.paint(ctx.opts_color, msg, .Yellow)
+            ctx.side.stderr.push(rn.cli.rainbow.warn_line(painted))
+            let v: V = match raw.entries.shift_remove(key) {
+                .Some(found) => found.clone()
+                .None => .Nil
+            }
+            raw.set(new_key, move v)
+            if kind == .DeprecatedSafe {
+                raw.set("safe_autocorrect", .Bool(true))
+            } else {
+                raw.set("autocorrect", .Bool(true))
+            }
+        }
+        .AutocorrectAll => raw.set("autocorrect", .Bool(true))
+        .RegenerateTodo => {
+            match move config_regeneration(mut ctx, depth) {
+                .Ok(regen) => {
+                    let merged = regen.clone()
+                    merged.merge(raw)
+                    raw = move merged
+                }
+                .Err(x) => return .Some(.Exit(x.clone()))
+            }
+        }
+        .ExcludeLimit => {
+            let s = raw.str(key) ?? ""
+            if !any_digit_line(s) {
+                let none: Vec<str> = []
+                return .Some(.Parse(rn.cli.optparse.ParseError.new(.MissingArgument, move none)))
+            }
+        }
+        .ShowList => {
+            let list: Vec<str> = []
+            if value_str(val) is .Some(s) { list = ruby_split_comma(s) }
+            raw.set(key, .List(move list))
+        }
+        .Explain => {
+            let s = required_str(val)
+            raw.set(key, .List(ruby_split_comma(s)))
+        }
+        .Plugin | .Require => {
+            // TODO(bridge): upstream loads the plugin / requires the file
+            // right here, so a LoadError surfaces before later options are
+            // parsed, and `-r` of a plugin-capable gem warns
+            // "<gem> gem supports plugin, use `--plugin` instead of `--require`."
+            let f = required_str(val)
+            if kind == .Plugin { ctx.side.plugins.push(move f) } else { ctx.side.requires_.push(move f) }
+        }
+        .Profile => {
+            raw.set("profile", .Bool(true))
+            if !raw.has("cache") { raw.set("cache", .Str("false")) }
+        }
+    }
+    .None
+}
+
+priv fn formatter_words(raw: Raw) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if raw.entries.get_view("formatters") is .Some(.Formatters(f)) {
+        for v in f { out.push(v.clone()) }
+    }
+    move out
+}
+
+/// Ruby's `/^[1-9]\d*$/.match?(s)`: some line of `s` is a positive integer.
+priv fn any_positive_line(s: str) -> bool {
+    for l in s.split("\n") {
+        if !l.is_empty() && l.byte(0) >= '1' && l.byte(0) <= '9' && all_digits(l) { return true }
+    }
+    false
+}
+
+/// Some line of `s` is all digits.
+priv fn any_digit_line(s: str) -> bool {
+    for l in s.split("\n") {
+        if !l.is_empty() && all_digits(l) { return true }
+    }
+    false
+}
+
+priv fn all_digits(l: str) -> bool {
+    let b: [u8] = l
+    for c in b {
+        if !rs.byte.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+/// Ruby's `str.split(',')` (trailing empty fields dropped).
+priv fn ruby_split_comma(s: str) -> Vec<str> {
+    let parts = s.split(",")
+    while parts.len() > 0 && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    move parts
+}
+
+/// `OptionsValidator#path_given_to_changed?`.
+priv fn path_given_to_changed_p(env: rn.cli.ParseEnv, revision: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    if revision.is_empty() { return .Ok(false) }
+    let path = rn.rstring.fs_path(std.path.join(env.cwd, revision))
+    if !(try std.sys.Fs.stat_follow_os(path)).is_ok() { return .Ok(false) }
+    // ChangedFiles.revision?: git rev-parse --verify --quiet REV^{commit}
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "${revision}^{commit}")
+    std.sys.in_dir(mut cmd, env.cwd)
+    let is_revision = match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            match out.status {
+                .Code(code) => code == 0
+                _ => false
+            }
+        }
+        .Err(_) => false
+    }
+    if !is_revision { return .Ok(true) }
+    .Err("--changed got `${revision}`, which is both a path and a git revision. Write `./${revision}` for the path, or `--changed=${revision}^0` for the revision.")
+}
+
+priv fn default_regeneration() -> Raw {
+    let r = Raw.new()
+    r.set("auto_gen_config", .Bool(true))
+    move r
+}
+
+/// `ConfigRegeneration#options`: the options of the command recorded in the
+/// second line of `.rubocop_todo.yml`, parsed like a command line.
+priv fn config_regeneration(mut ctx: Ctx, depth: u64) -> Result<Raw, rn.cli.CliExit> needs { std.sys.Fs, std.sys.Process } {
+    let path = rn.rstring.fs_path(std.path.join(ctx.env.cwd, ".rubocop_todo.yml"))
+    let .Ok(bytes) = try std.sys.Fs.read_os(path) else { return .Ok(default_regeneration()) }
+    if bytes.len() == 0 { return .Ok(default_regeneration()) }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = rs.text.split_inclusive(text, '\n')
+    let line: str = if lines.len() > 1 { lines[1].to_owned() } else { lines[0].to_owned() }
+    // /(?<=`rubocop )(.*?)(?=`)/
+    let marker = "`rubocop "
+    let .Some(start) = rs.text.find(line, marker) else { return .Ok(default_regeneration()) }
+    let after: str = line[start + marker.len()..].clone()
+    let b: [u8] = after
+    let end: u64 = 0
+    while end < b.len() && b[end] != '`' && b[end] != '\n' { end += 1 }
+    if end >= b.len() || b[end] != '`' { return .Ok(default_regeneration()) }
+    let command: str = after[..end].clone()
+    let words: Vec<str> = []
+    for w in rs.text.split_whitespace(command) { words.push(w.to_owned()) }
+    if depth > 16 {
+        // Upstream recurses until the stack overflows.
+        return .Err(rn.cli.CliExit { stderr: "stack level too deep\n", status: 2 })
+    }
+    match move parse_raw(mut ctx, words, depth + 1) {
+        .Ok(parsed) => .Ok(parsed.raw.clone())
+        .Err(x) => .Err(x.clone())
+    }
+}
+
+/// `OptionsValidator#validate_compatibility`.
+priv fn validate_compatibility(mut raw: Raw, mut side: Side, color: bool) -> Option<rn.cli.CliExit> {
+    let .Some(found) = validate_inner(mut raw, mut side) else { return .None }
+    let (msg, double_red) = (found.0.clone(), found.1)
+    if double_red {
+        // Rainbow(<<~MESSAGE).red, which CLI#run wraps in red once more.
+        let red = rn.cli.rainbow.paint(color, msg, .Red)
+        .Some(rn.cli.CliExit.option_argument_error(red, color))
+    } else {
+        .Some(rn.cli.CliExit.option_argument_error(msg, color))
+    }
+}
+
+priv fn list_has(raw: Raw, k: str, a: str, b: str) -> bool {
+    if raw.entries.get_view(k) is .Some(.List(l)) {
+        for n in l {
+            if n == a || n == b { return true }
+        }
+    }
+    false
+}
+
+priv fn refuse(msg: str) -> Option<(str, bool)> { .Some((msg.clone(), false)) }
+
+/// The checks, in upstream's order. `Some` is an `OptionArgumentError`
+/// message and whether it was already red.
+priv fn validate_inner(mut raw: Raw, mut side: Side) -> Option<(str, bool)> {
+    if list_has(raw, "only", "Lint/RedundantCopDisableDirective", "RedundantCopDisableDirective") {
+        return refuse("Lint/RedundantCopDisableDirective cannot be used with --only.")
+    }
+    if list_has(raw, "except", "Lint/Syntax", "Syntax") {
+        return refuse("Syntax checking cannot be turned off.")
+    }
+    if raw.has("cache") {
+        let flag = raw.str("cache") ?? ""
+        if flag != "true" && flag != "false" { return refuse("-C/--cache argument must be true or false") }
+    }
+    // validate_auto_gen_config
+    if !raw.has("auto_gen_config") {
+        let generation: Vec<str> = ["exclude_limit", "offense_counts", "auto_gen_timestamp", "auto_gen_only_exclude"]
+        for k in generation {
+            if raw.has(k) {
+                let flag = k.replace("_", "-")
+                return refuse("--${flag} can only be used together with --auto-gen-config.")
+            }
+        }
+    }
+    // validate_autocorrect
+    if raw.has("safe_autocorrect") && raw.has("autocorrect_all") {
+        return .Some(("Error: Both safe and unsafe autocorrect options are specified, use only one.\n", true))
+    }
+    if !raw.has("autocorrect") && raw.has("disable_uncorrectable") {
+        return refuse("--disable-uncorrectable can only be used together with --autocorrect.")
+    }
+    // validate_display_only_failed
+    if raw.has("display_only_failed") {
+        let format = raw.str("format") ?? ""
+        if format != "junit" { return refuse("--display-only-failed can only be used together with --format junit.") }
+    }
+    let display_only_correctable = raw.has("display_only_correctable") || raw.has("display_only_safe_correctable")
+    if raw.has("display_only_failed") && display_only_correctable {
+        return refuse("--display-only-failed cannot be used together with other display options.")
+    }
+    if raw.has("autocorrect") && display_only_correctable {
+        return refuse("--autocorrect cannot be used with --display-only-[safe-]correctable.")
+    }
+    if raw.has("lsp") && raw.has("editor_mode") {
+        return refuse("Do not specify `--editor-mode` as it is redundant in `--lsp`.")
+    }
+    if raw.has("diff") && raw.has("auto_gen_config") {
+        return refuse("--diff cannot be used with --auto-gen-config.")
+    }
+    if raw.has("changed") && raw.has("stdin") {
+        return refuse("--changed cannot be used with --stdin.")
+    }
+    if raw.has("enable_all_cops") && raw.has("disable_all_cops") {
+        return refuse("--enable-all-cops cannot be used together with --disable-all-cops.")
+    }
+    // disable_parallel_when_invalid_option_combo
+    if raw.truthy("parallel") {
+        let invalid: Vec<str> = []
+        if raw.has("fail_fast") { invalid.push("-F/--fail-fast") }
+        if raw.truthy("profile") { invalid.push("--profile") }
+        if raw.truthy("memory") { invalid.push("--memory") }
+        // `@options > { cache: 'false' }`: a proper superset.
+        if raw.str("cache") is .Some(c) && c == "false" && raw.entries.len() > 1 { invalid.push("--cache false") }
+        if invalid.len() > 0 {
+            let _ = raw.entries.shift_remove("parallel")
+            let joined = rs.seq.join(invalid, ", ")
+            side.stderr.push("-P/--parallel is being ignored because it is not compatible with ${joined}.\n")
+        }
+    }
+    let incompatible: Vec<str> = []
+    let keys: [str] = raw.entries.keys_view()
+    for k in keys {
+        if exiting_option(k) { incompatible.push(":${k}") }
+    }
+    if incompatible.len() > 1 {
+        let list = rs.seq.join(incompatible, ", ")
+        return .Some(("Incompatible cli options: [${list}]", false))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Typed conversion.
+
+/// Ruby's `String#to_i`.
+priv fn ruby_to_i(s: str) -> i64 {
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() && (b[at] == ' ' || (b[at] >= 9 && b[at] <= 13)) { at += 1 }
+    let negative = false
+    if at < b.len() && (b[at] == '-' || b[at] == '+') {
+        negative = b[at] == '-'
+        at += 1
+    }
+    let n: i64 = 0
+    let prev_digit = false
+    while at < b.len() {
+        let c = b[at]
+        if rs.byte.is_ascii_digit(c) {
+            n = n.saturating_mul(10).saturating_add((c - '0').to_i64())
+            prev_digit = true
+        } else if c == '_' && prev_digit {
+            prev_digit = false
+        } else {
+            break
+        }
+        at += 1
+    }
+    if negative { -n } else { n }
+}
+
+pub fn to_options(move parsed: RawOptions, move side: Side, move server: rn.cli.server.ServerArgs) -> Options {
+    let keys: Vec<str> = []
+    let names: [str] = parsed.raw.entries.keys_view()
+    for k in names { keys.push(k.clone()) }
+    let plugins: Vec<str> = []
+    for x in side.plugins { plugins.push(x.clone()) }
+    let required: Vec<str> = []
+    for x in side.requires_ { required.push(x.clone()) }
+    let warnings = side.stderr.clone()
+    let args: Vec<str> = []
+    for a in parsed.args { args.push(a.clone()) }
+    let raw = parsed.raw.clone()
+    Options {
+        lint: raw.truthy("lint")
+        fix_layout: raw.truthy("fix_layout")
+        safe: raw.truthy("safe")
+        except: raw.list("except")
+        only: raw.list("only")
+        only_guide_cops: raw.truthy("only_guide_cops")
+        fail_fast: raw.truthy("fail_fast")
+        disable_pending_cops: raw.truthy("disable_pending_cops")
+        enable_pending_cops: raw.truthy("enable_pending_cops")
+        disable_all_cops: raw.truthy("disable_all_cops")
+        enable_all_cops: raw.truthy("enable_all_cops")
+        preview: raw.opt_bool("preview")
+        ignore_disable_comments: raw.truthy("ignore_disable_comments")
+        force_exclusion: raw.truthy("force_exclusion")
+        only_recognized_file_types: raw.truthy("only_recognized_file_types")
+        ignore_parent_exclusion: raw.truthy("ignore_parent_exclusion")
+        ignore_unrecognized_cops: raw.truthy("ignore_unrecognized_cops")
+        force_default_config: raw.truthy("force_default_config")
+        changed: raw.path_value("changed")
+        stdin: raw.path_value("stdin")
+        editor_mode: raw.truthy("editor_mode")
+        parallel: raw.opt_bool("parallel")
+        raise_cop_error: raw.truthy("raise_cop_error")
+        fail_level: raw.fail_level()
+        cache: raw.cache_flag()
+        cache_root: raw.path_value("cache_root")
+        lsp: raw.truthy("lsp")
+        mcp: raw.truthy("mcp")
+        server_flag: raw.opt_bool("server")
+        restart_server: raw.truthy("restart_server")
+        start_server: raw.truthy("start_server")
+        stop_server: raw.truthy("stop_server")
+        server_status: raw.truthy("server_status")
+        no_detach: raw.has("no_detach")
+        server
+        formatters: raw.formatters()
+        format: raw.path_value("format")
+        out: raw.path_value("out")
+        output_path: raw.path_value("output_path")
+        display_cop_names: raw.opt_bool("display_cop_names")
+        extra_details: raw.truthy("extra_details")
+        display_style_guide: raw.truthy("display_style_guide")
+        stderr: raw.truthy("stderr")
+        display_time: raw.truthy("display_time")
+        display_only_failed: raw.truthy("display_only_failed")
+        display_only_fail_level_offenses: raw.truthy("display_only_fail_level_offenses")
+        display_only_correctable: raw.truthy("display_only_correctable")
+        display_only_safe_correctable: raw.truthy("display_only_safe_correctable")
+        display_suppressed: raw.truthy("display_suppressed")
+        max_offenses_per_cop: raw.max_offenses()
+        autocorrect: raw.truthy("autocorrect")
+        safe_autocorrect: raw.truthy("safe_autocorrect")
+        autocorrect_all: raw.truthy("autocorrect_all")
+        disable_uncorrectable: raw.truthy("disable_uncorrectable")
+        diff: raw.truthy("diff")
+        auto_gen_config: raw.truthy("auto_gen_config")
+        regenerate_todo: raw.truthy("regenerate_todo")
+        report_unused_todo_entries: raw.truthy("report_unused_todo_entries")
+        exclude_limit: raw.path_value("exclude_limit")
+        no_exclude_limit: raw.is_false("no_exclude_limit")
+        offense_counts: raw.opt_bool("offense_counts")
+        auto_gen_only_exclude: raw.opt_bool("auto_gen_only_exclude")
+        auto_gen_timestamp: raw.opt_bool("auto_gen_timestamp")
+        auto_gen_enforced_style: raw.opt_bool("auto_gen_enforced_style")
+        list_target_files: raw.truthy("list_target_files")
+        list_enabled_cops_for: raw.path_value("list_enabled_cops_for")
+        show_cops: raw.list("show_cops")
+        show_docs_url: raw.list("show_docs_url")
+        explain: raw.list("explain")
+        init: raw.truthy("init")
+        config: raw.path_value("config")
+        debug: raw.truthy("debug")
+        plugins: move plugins
+        requires_: move required
+        color: raw.opt_bool("color")
+        version: raw.truthy("version")
+        verbose_version: raw.truthy("verbose_version")
+        profile: raw.truthy("profile")
+        memory: raw.truthy("memory")
+        paths: move args
+        warnings: move warnings
+        keys: move keys
+    }
+}

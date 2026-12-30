@@ -1,0 +1,2789 @@
+namespace rn.cops.mixins.variable_force
+
+/// The Parser node types the force (and its users) tell apart.
+@derive(Copy, Eq)
+pub enum Type {
+    Lvasgn
+    Lvar
+    MatchWithLvasgn
+    MatchVar
+    Masgn
+    Mlhs
+    Splat
+    Rescue
+    Resbody
+    Ensure
+    Zsuper
+    Super
+    Yield
+    Send
+    Csend
+    BlockPass
+    Arg
+    Optarg
+    Restarg
+    Kwarg
+    Kwoptarg
+    Kwrestarg
+    Kwnilarg
+    ForwardArg
+    Blockarg
+    Shadowarg
+    Args
+    OpAsgn
+    OrAsgn
+    AndAsgn
+    Ivasgn
+    Cvasgn
+    Gvasgn
+    Casgn
+    While
+    Until
+    WhilePost
+    UntilPost
+    For
+    Block
+    Numblock
+    Itblock
+    Class
+    Sclass
+    Defs
+    Module
+    Def
+    If
+    Case
+    When
+    CaseMatch
+    InPattern
+    IfGuard
+    UnlessGuard
+    EmptyElse
+    MatchPattern
+    MatchPatternP
+    And
+    Or
+    Begin
+    Kwbegin
+    Retry
+    Array
+    Hash
+    /// Any other Parser node: look at [`PNode.prism`] for what it is.
+    Other
+}
+
+/// `ARGUMENT_DECLARATION_TYPES`.
+pub fn Type.is_argument_declaration(self_: Type) -> bool {
+    match self_ {
+        .Arg | .Optarg | .Restarg | .Kwarg | .Kwoptarg | .Kwrestarg | .Blockarg | .Shadowarg => true
+        _ => false
+    }
+}
+
+/// `any_block_type?`.
+pub fn Type.is_any_block(self_: Type) -> bool {
+    match self_ {
+        .Block | .Numblock | .Itblock => true
+        _ => false
+    }
+}
+
+/// `any_def_type?`.
+pub fn Type.is_any_def(self_: Type) -> bool { self_ is .Def | .Defs }
+
+/// `SCOPE_TYPES`.
+pub fn Type.is_scope(self_: Type) -> bool {
+    match self_ {
+        .Block | .Numblock | .Itblock | .Class | .Sclass | .Defs | .Module | .Def => true
+        _ => false
+    }
+}
+
+/// `OPERATOR_ASSIGNMENT_TYPES`.
+pub fn Type.is_operator_assignment(self_: Type) -> bool {
+    match self_ {
+        .OpAsgn | .OrAsgn | .AndAsgn => true
+        _ => false
+    }
+}
+
+/// `LOOP_TYPES`.
+pub fn Type.is_loop(self_: Type) -> bool {
+    match self_ {
+        .While | .Until | .WhilePost | .UntilPost | .For => true
+        _ => false
+    }
+}
+
+/// A positional Parser child: a node, `nil`, or a non-node value (a name
+/// symbol, an operator, a numbered-parameter count).
+@derive(Copy)
+pub enum Child {
+    Node(u64)
+    Nil
+    Value([u8])
+}
+
+/// One Parser node.
+pub struct PNode {
+    pub ty: Type
+    /// `source_range` (`loc.expression`), byte offsets.
+    pub begin: u64
+    pub end: u64
+    pub parent: Option<u64>
+    /// Parser's `children`, positionally (with `nil` slots and values).
+    pub children: Vec<Child>
+    /// The name of a variable, argument, `match_var` or method, or the
+    /// operator of an `op_asgn` (without `=`).
+    pub name: [u8]
+    /// `loc.name` (variables, arguments) or `loc.selector` (sends).
+    pub name_loc: Option<(u64, u64)>
+    /// `loc.operator` (`=`, `+=`, `||=`, `=>` ...) or, for `resbody`,
+    /// `loc.keyword`.
+    pub op_loc: Option<(u64, u64)>
+    /// `modifier_form?` for `if`/`while`/`until`.
+    pub modifier: bool
+    /// `assignment?` (`ASSIGNMENTS`).
+    pub assignment: bool
+    /// The preorder number of the Prism node this one was built from, read
+    /// with [`Tree.prism`] (`None` for nodes Parser has and Prism does not,
+    /// like `begin` bodies, `args`, `mlhs`).
+    pub prism_id: Option<u32>
+}
+
+/// The Parser-shaped tree of one file (see the module docs).
+pub struct Tree {
+    pub nodes: Vec<PNode>
+    /// `processed_source.ast` (`None` for an empty file).
+    pub root: Option<u64>
+    pub src: [u8]
+    /// Named captures of each `match_with_lvasgn`, filtered as upstream's
+    /// `regexp_captured_names`.
+    pub captures: Map<u64, Vec<[u8]>>
+    priv index: Option<rn.cops.nodes.NodeIndex>
+    priv ruby34: bool
+    priv in_pattern: u32
+    /// How literal leaves compare in [`Tree.parser_eq`] (see there).
+    priv fold_signed_numeric: bool
+    priv transcoded: bool
+    priv file_path: Option<str>
+}
+
+priv fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+priv fn node_range(n: prism.Node) -> (u64, u64) { loc_range(n.location()) }
+
+priv fn opt_range(l: Option<prism.Location>) -> Option<(u64, u64)> {
+    match l {
+        .Some(l) => .Some(loc_range(l))
+        .None => .None
+    }
+}
+
+/// The node types Prism's visitor reaches through typed fields but which
+/// count as children all the same.
+priv fn stops_walk(k: prism.Kind) -> bool {
+    match k {
+        .ArgumentsNode | .BlockArgumentNode | .BlockNode | .CallNode | .ConstantPathNode | .ElseNode | .EnsureNode | .LocalVariableTargetNode | .ParametersNode | .RescueNode | .SplatNode | .StatementsNode | .IfNode | .UnlessNode | .BeginNode | .ParenthesesNode | .DefNode | .ClassNode | .ModuleNode | .LambdaNode | .WhileNode | .UntilNode | .CaseNode | .CaseMatchNode | .MultiWriteNode | .LocalVariableWriteNode => true
+        _ => false
+    }
+}
+
+/// A Prism node's direct children, for nodes the tree mirrors generically.
+priv fn prism_children(nodes: rn.cops.nodes.NodeIndex, id: u32, mut out: Vec<u32>) {
+    let end = nodes.end(id)
+    let at = id + 1
+    while at < end {
+        let child = nodes.node(at)
+        if nodes.entered(at) || stops_walk(child.kind()) { out.push(at) } else { prism_children(nodes, at, mut out) }
+        at = nodes.end(at)
+    }
+}
+
+/// The tree of a file no `VariableForce` cop reads.
+pub fn Tree.empty() -> Tree {
+    Tree { nodes: [], root: .None, src: b"", captures: Map.new(), index: .None, ruby34: false, in_pattern: 0, fold_signed_numeric: false, transcoded: false, file_path: .None }
+}
+
+/// The Parser-shaped tree of the file: `itblock`s per `Config#it_block`,
+/// literal values compared as Parser's for the file's `ParserEngine`
+/// (parser_whitequark folds `- 1` into `(int -1)`) and encoding.
+pub fn Tree.for_file(file: rn.cops.FileContext) -> Tree from { file } {
+    let enc = file.source.encoding()
+    let t = Tree.new(file.parse, file.source.raw, file.config.it_block())
+    t.fold_signed_numeric = file.config.parser_engine() == "parser_whitequark"
+    t.transcoded = !enc.is_binary() && enc.name != "UTF-8"
+    t.file_path = .Some(file.path.to_owned())
+    move t
+}
+
+/// Builds the Parser-shaped tree of `parse` (`ruby34`: `Config#it_block`,
+/// target Ruby 3.4+ under a Prism engine, where `it` blocks are
+/// `itblock`s). Literals compare as under parser_prism, in a UTF-8 file, with
+/// `__FILE__` by its source text; [`Tree.for_file`] sets those from the file.
+pub fn Tree.new(parse: view prism.Tree, src: [u8], ruby34: bool) -> Tree {
+    let index = rn.cops.nodes.NodeIndex.of_tree(parse)
+    let t = Tree { nodes: Vec.with_capacity(index.len() + 8), root: .None, src, captures: Map.new(), index: .Some(index), ruby34, in_pattern: 0, fold_signed_numeric: false, transcoded: false, file_path: .None }
+    let program = parse.node()
+    let .Some(program) = program.as_program_node() else { return move t }
+    // A holder for the root, which is not a Parser node.
+    let holder = t.new_node(.Other, .None, (0, 0), .None)
+    t.stmts_slot(holder, .Some(program.statements()))
+    if t.child_node(holder, 0) is .Some(r) {
+        t.nodes[r].parent = .None
+        t.root = .Some(r)
+    }
+    move t
+}
+
+// ---- building ----------------------------------------------------
+
+priv fn Tree.new_node(mut self_: Tree, ty: Type, parent: Option<u64>, range: (u64, u64), node: Option<prism.Node>) -> u64 {
+    let id = self_.nodes.len()
+    let assignment = match ty {
+        .Lvasgn | .Ivasgn | .Cvasgn | .Gvasgn | .Casgn | .Masgn | .OpAsgn | .OrAsgn | .AndAsgn => true
+        _ => false
+    }
+    self_.nodes.push(PNode { ty, begin: range.0, end: range.1, parent, children: [], name: b"", name_loc: .None, op_loc: .None, modifier: false, assignment, prism_id: preorder(node) })
+    if parent is .Some(p) { self_.nodes[p].children.push(.Node(id)) }
+    id
+}
+
+priv fn preorder(node: Option<prism.Node>) -> Option<u32> {
+    match node {
+        .Some(n) => .Some(n.index())
+        .None => .None
+    }
+}
+
+priv fn Tree.push(mut self_: Tree, p: u64, c: Child) { self_.nodes[p].children.push(c) }
+
+/// Exactly one positional child for `node` (`nil` when absent).
+priv fn Tree.slot(mut self_: Tree, p: u64, node: Option<prism.Node>) {
+    let .Some(node) = node else {
+        self_.push(p, .Nil)
+        return
+    }
+    if node.as_statements_node() is .Some(s) {
+        self_.stmts_slot(p, .Some(s))
+        return
+    }
+    if node.as_else_node() is .Some(e) {
+        self_.stmts_slot(p, e.statements())
+        return
+    }
+    let before = self_.nodes[p].children.len()
+    self_.add(p, node)
+    if self_.nodes[p].children.len() == before { self_.push(p, .Nil) }
+}
+
+/// A body: its statement, a `begin` of several, or `nil`.
+priv fn Tree.stmts_slot(mut self_: Tree, p: u64, s: Option<prism.StatementsNode>) {
+    let .Some(s) = s else {
+        self_.push(p, .Nil)
+        return
+    }
+    let body = s.body()
+    match body.len() {
+        0 => self_.push(p, .Nil)
+        1 => self_.slot(p, .Some(body.at(0)))
+        _ => {
+            let b = self_.new_node(.Begin, .Some(p), loc_range(s.location()), .None)
+            self_.add_all(b, body)
+        }
+    }
+}
+
+priv fn Tree.add_all(mut self_: Tree, p: u64, list: prism.NodeList) {
+    for i in 0..list.len() { self_.add(p, list.at(i)) }
+}
+
+/// Statements as direct children of `p` (`kwbegin`, parentheses).
+priv fn Tree.stmts_spread(mut self_: Tree, p: u64, s: Option<prism.StatementsNode>) {
+    if s is .Some(s) { self_.add_all(p, s.body()) }
+}
+
+/// `node` with its name and `loc.name`, whose only child is the name.
+priv fn Tree.named(mut self_: Tree, ty: Type, p: u64, range: (u64, u64), node: prism.Node, name: [u8], name_loc: (u64, u64)) -> u64 {
+    let id = self_.new_node(ty, .Some(p), range, .Some(node))
+    self_.nodes[id].name = name
+    self_.nodes[id].name_loc = .Some(name_loc)
+    if ty == .Casgn { self_.push(id, .Nil) }
+    self_.push(id, .Value(name))
+    id
+}
+
+/// A write of a local or other variable: `(xvasgn :name value)`.
+priv fn Tree.write_node(mut self_: Tree, ty: Type, p: u64, node: prism.Node, name: [u8], name_loc: prism.Location, operator_loc: prism.Location, value: prism.Node) {
+    let id = self_.named(ty, p, node_range(node), node, name, loc_range(name_loc))
+    self_.nodes[id].op_loc = .Some(loc_range(operator_loc))
+    self_.add(id, value)
+}
+
+/// Adds the Parser node(s) for `node` as children of `p`.
+priv fn Tree.add(mut self_: Tree, p: u64, node: prism.Node) {
+    let range = node_range(node)
+    match node.kind() {
+        .StatementsNode => {
+            if node.as_statements_node() is .Some(s) {
+                let body = s.body()
+                if body.len() == 1 {
+                    self_.add(p, body.at(0))
+                } else if body.len() > 1 {
+                    let b = self_.new_node(.Begin, .Some(p), range, .None)
+                    self_.add_all(b, body)
+                }
+            }
+        }
+        .ParenthesesNode => {
+            let body = rs.opt.unwrap(node.as_parentheses_node()).body()
+            let b = self_.new_node(.Begin, .Some(p), range, .Some(node))
+            if body is .Some(body) {
+                match body.as_statements_node() {
+                    .Some(s) => self_.stmts_spread(b, .Some(s))
+                    .None => self_.add(b, body)
+                }
+            }
+        }
+        .EmbeddedStatementsNode => {
+            let s = rs.opt.unwrap(node.as_embedded_statements_node()).statements()
+            let b = self_.new_node(.Begin, .Some(p), range, .Some(node))
+            self_.stmts_spread(b, s)
+        }
+        .BeginNode => self_.begin_node(p, node)
+        .IfNode => self_.if_node(p, node)
+        .UnlessNode => self_.unless_node(p, node)
+        .ElseNode => {
+            let s = rs.opt.unwrap(node.as_else_node()).statements()
+            if s is .Some(s) { self_.add(p, s.as_node()) }
+        }
+        .WhileNode => {
+            let w = rs.opt.unwrap(node.as_while_node())
+            let post = w.is_begin_modifier()
+            let ty: Type = if post { .WhilePost } else { .While }
+            let id = self_.new_node(ty, .Some(p), range, .Some(node))
+            self_.nodes[id].modifier = !post && w.end_keyword_loc().is_none()
+            self_.add(id, w.predicate())
+            self_.stmts_slot(id, w.statements())
+        }
+        .UntilNode => {
+            let w = rs.opt.unwrap(node.as_until_node())
+            let post = w.is_begin_modifier()
+            let ty: Type = if post { .UntilPost } else { .Until }
+            let id = self_.new_node(ty, .Some(p), range, .Some(node))
+            self_.nodes[id].modifier = !post && w.end_keyword_loc().is_none()
+            self_.add(id, w.predicate())
+            self_.stmts_slot(id, w.statements())
+        }
+        .ForNode => {
+            let f = rs.opt.unwrap(node.as_for_node())
+            let id = self_.new_node(.For, .Some(p), range, .Some(node))
+            self_.target(id, f.index())
+            self_.add(id, f.collection())
+            self_.stmts_slot(id, f.statements())
+        }
+        .CaseNode => {
+            let c = rs.opt.unwrap(node.as_case_node())
+            let id = self_.new_node(.Case, .Some(p), range, .Some(node))
+            self_.slot(id, c.predicate())
+            self_.add_all(id, c.conditions())
+            match c.else_clause() {
+                .Some(e) => self_.stmts_slot(id, e.statements())
+                .None => self_.push(id, .Nil)
+            }
+        }
+        .WhenNode => {
+            let w = rs.opt.unwrap(node.as_when_node())
+            let conds = w.conditions()
+            let stmts = w.statements()
+            // `keyword_map(when_t, then_t, patterns, body)`: through the
+            // body, else the last pattern (never `then`).
+            let end = match nonempty_statements_end(stmts) {
+                .Some(e) => e
+                .None => match conds.last() {
+                    .Some(c) => node_range(c).1
+                    .None => range.1
+                }
+            }
+            let id = self_.new_node(.When, .Some(p), (range.0, end), .Some(node))
+            self_.add_all(id, conds)
+            self_.stmts_slot(id, stmts)
+        }
+        .CaseMatchNode => {
+            let c = rs.opt.unwrap(node.as_case_match_node())
+            let id = self_.new_node(.CaseMatch, .Some(p), range, .Some(node))
+            self_.slot(id, c.predicate())
+            self_.add_all(id, c.conditions())
+            match c.else_clause() {
+                .Some(e) => match nonempty_statements_end(e.statements()) {
+                    .Some(_) => self_.stmts_slot(id, e.statements())
+                    .None => { let _ = self_.new_node(.EmptyElse, .Some(id), loc_range(e.else_keyword_loc()), .Some(e.as_node())) }
+                }
+                .None => self_.push(id, .Nil)
+            }
+        }
+        .InNode => self_.in_node(p, node)
+        .MatchPredicateNode => {
+            let m = rs.opt.unwrap(node.as_match_predicate_node())
+            self_.match_pattern(.MatchPatternP, p, node, m.value(), m.pattern())
+        }
+        .MatchRequiredNode => {
+            let m = rs.opt.unwrap(node.as_match_required_node())
+            self_.match_pattern(.MatchPattern, p, node, m.value(), m.pattern())
+        }
+        .AndNode => {
+            let a = rs.opt.unwrap(node.as_and_node())
+            let id = self_.new_node(.And, .Some(p), range, .Some(node))
+            self_.add(id, a.left())
+            self_.add(id, a.right())
+        }
+        .OrNode => {
+            let a = rs.opt.unwrap(node.as_or_node())
+            let id = self_.new_node(.Or, .Some(p), range, .Some(node))
+            self_.add(id, a.left())
+            self_.add(id, a.right())
+        }
+        .LocalVariableReadNode => {
+            let name = rs.opt.unwrap(node.as_local_variable_read_node()).name().as_slice()
+            let id = self_.new_node(.Lvar, .Some(p), range, .Some(node))
+            self_.nodes[id].name = name
+            self_.push(id, .Value(name))
+        }
+        .ItLocalVariableReadNode => {
+            if self_.ruby34 {
+                let id = self_.new_node(.Lvar, .Some(p), range, .Some(node))
+                self_.nodes[id].name = b"it"
+                self_.push(id, .Value(b"it"))
+            } else {
+                let id = self_.new_node(.Send, .Some(p), range, .Some(node))
+                self_.nodes[id].name = b"it"
+                self_.nodes[id].name_loc = .Some(range)
+                self_.push(id, .Nil)
+                self_.push(id, .Value(b"it"))
+            }
+        }
+        .LocalVariableWriteNode => {
+            let w = rs.opt.unwrap(node.as_local_variable_write_node())
+            self_.write_node(.Lvasgn, p, node, w.name().as_slice(), w.name_loc(), w.operator_loc(), w.value())
+        }
+        .LocalVariableTargetNode => {
+            let name = rs.opt.unwrap(node.as_local_variable_target_node()).name().as_slice()
+            let ty: Type = if self_.in_pattern > 0 { .MatchVar } else { .Lvasgn }
+            let _ = self_.named(ty, p, range, node, name, range)
+        }
+        .LocalVariableOperatorWriteNode => {
+            let w = rs.opt.unwrap(node.as_local_variable_operator_write_node())
+            let op = w.binary_operator().as_slice()
+            let id = self_.op_node(.OpAsgn, p, node, loc_range(w.binary_operator_loc()))
+            self_.nodes[id].name = op
+            self_.lvasgn_lhs(id, w.name().as_slice(), loc_range(w.name_loc()))
+            self_.push(id, .Value(op))
+            self_.add(id, w.value())
+        }
+        .LocalVariableOrWriteNode => {
+            let w = rs.opt.unwrap(node.as_local_variable_or_write_node())
+            let id = self_.op_node(.OrAsgn, p, node, loc_range(w.operator_loc()))
+            self_.lvasgn_lhs(id, w.name().as_slice(), loc_range(w.name_loc()))
+            self_.add(id, w.value())
+        }
+        .LocalVariableAndWriteNode => {
+            let w = rs.opt.unwrap(node.as_local_variable_and_write_node())
+            let id = self_.op_node(.AndAsgn, p, node, loc_range(w.operator_loc()))
+            self_.lvasgn_lhs(id, w.name().as_slice(), loc_range(w.name_loc()))
+            self_.add(id, w.value())
+        }
+        .InstanceVariableOperatorWriteNode | .InstanceVariableOrWriteNode | .InstanceVariableAndWriteNode | .ClassVariableOperatorWriteNode | .ClassVariableOrWriteNode | .ClassVariableAndWriteNode | .GlobalVariableOperatorWriteNode | .GlobalVariableOrWriteNode | .GlobalVariableAndWriteNode | .ConstantOperatorWriteNode | .ConstantOrWriteNode | .ConstantAndWriteNode => self_.named_op_write(p, node)
+        .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode => self_.const_path_op_write(p, node)
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => self_.call_op_write(p, node)
+        .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => self_.index_op_write(p, node)
+        .MultiWriteNode => {
+            let m = rs.opt.unwrap(node.as_multi_write_node())
+            let mr = mlhs_range(m.lparen_loc(), m.rparen_loc(), m.lefts(), m.rest(), m.rights())
+            let id = self_.new_node(.Masgn, .Some(p), range, .Some(node))
+            self_.nodes[id].op_loc = .Some(loc_range(m.operator_loc()))
+            let ml = self_.new_node(.Mlhs, .Some(id), mr, .None)
+            self_.mlhs_targets(ml, m.lefts(), m.rest(), m.rights(), true)
+            self_.add(id, m.value())
+        }
+        .MultiTargetNode => self_.target(p, node)
+        .SplatNode => {
+            let e = rs.opt.unwrap(node.as_splat_node()).expression()
+            let id = self_.new_node(.Splat, .Some(p), range, .Some(node))
+            if e is .Some(e) { self_.target(id, e) }
+        }
+        .ImplicitRestNode => {}
+        .ArgumentsNode => self_.add_all(p, rs.opt.unwrap(node.as_arguments_node()).arguments())
+        .BlockArgumentNode => {
+            let e = rs.opt.unwrap(node.as_block_argument_node()).expression()
+            let id = self_.new_node(.BlockPass, .Some(p), range, .Some(node))
+            self_.slot(id, e)
+        }
+        .CallNode => self_.call_node(p, node)
+        .LambdaNode => {
+            let l = rs.opt.unwrap(node.as_lambda_node())
+            let params = l.parameters()
+            let op = loc_range(l.operator_loc())
+            let ty = block_type(params, self_.ruby34)
+            let id = self_.new_node(ty, .Some(p), range, .None)
+            // RuboCop's builder does not `emit_lambda`: `->` is `(send nil :lambda)`.
+            let send = self_.new_node(.Send, .Some(id), op, .Some(node))
+            self_.nodes[send].name = b"lambda"
+            self_.nodes[send].name_loc = .Some(op)
+            self_.push(send, .Nil)
+            self_.push(send, .Value(b"lambda"))
+            self_.block_tail(id, params, l.body())
+        }
+        .SuperNode => self_.super_node(p, node)
+        .ForwardingSuperNode => {
+            let s = rs.opt.unwrap(node.as_forwarding_super_node())
+            let kw = loc_range(s.keyword_loc())
+            match s.block() {
+                .Some(b) => {
+                    let ty = block_type(b.parameters(), self_.ruby34)
+                    let o = self_.new_node(ty, .Some(p), range, .None)
+                    let _ = self_.new_node(.Zsuper, .Some(o), kw, .Some(node))
+                    self_.block_tail(o, b.parameters(), b.body())
+                }
+                .None => { let _ = self_.new_node(.Zsuper, .Some(p), range, .Some(node)) }
+            }
+        }
+        .YieldNode => {
+            let a = rs.opt.unwrap(node.as_yield_node()).arguments()
+            let id = self_.new_node(.Yield, .Some(p), range, .Some(node))
+            if a is .Some(a) { self_.add(id, a.as_node()) }
+        }
+        .DefNode => self_.def_node(p, node)
+        .ParametersNode => {
+            let args = self_.new_node(.Args, .Some(p), range, .None)
+            self_.parameters(args, rs.opt.unwrap(node.as_parameters_node()))
+        }
+        .ClassNode => {
+            let c = rs.opt.unwrap(node.as_class_node())
+            let id = self_.new_node(.Class, .Some(p), range, .Some(node))
+            self_.add(id, c.constant_path())
+            self_.slot(id, c.superclass())
+            self_.slot(id, c.body())
+        }
+        .ModuleNode => {
+            let c = rs.opt.unwrap(node.as_module_node())
+            let id = self_.new_node(.Module, .Some(p), range, .Some(node))
+            self_.add(id, c.constant_path())
+            self_.slot(id, c.body())
+        }
+        .SingletonClassNode => {
+            let c = rs.opt.unwrap(node.as_singleton_class_node())
+            let id = self_.new_node(.Sclass, .Some(p), range, .Some(node))
+            self_.add(id, c.expression())
+            self_.slot(id, c.body())
+        }
+        .RescueModifierNode => {
+            let r = rs.opt.unwrap(node.as_rescue_modifier_node())
+            let kw = loc_range(r.keyword_loc())
+            let id = self_.new_node(.Rescue, .Some(p), range, .Some(node))
+            self_.add(id, r.expression())
+            let rb = self_.new_node(.Resbody, .Some(id), (kw.0, range.1), .None)
+            self_.nodes[rb].op_loc = .Some(kw)
+            self_.push(rb, .Nil)
+            self_.push(rb, .Nil)
+            self_.add(rb, r.rescue_expression())
+            self_.push(id, .Nil)
+        }
+        // Only reached through `BeginNode`; kept for completeness.
+        .RescueNode => self_.resbody(p, rs.opt.unwrap(node.as_rescue_node()), range.1)
+        .EnsureNode => self_.stmts_spread(p, rs.opt.unwrap(node.as_ensure_node()).statements())
+        .MatchWriteNode => {
+            let m = rs.opt.unwrap(node.as_match_write_node())
+            let targets = m.targets()
+            let names: Vec<[u8]> = []
+            for i in 0..targets.len() {
+                if targets.at(i).as_local_variable_target_node() is .Some(t) { names.push(t.name().as_slice()) }
+            }
+            let call = m.call()
+            let id = self_.new_node(.MatchWithLvasgn, .Some(p), range, .Some(node))
+            if call.receiver() is .Some(r) { self_.add(id, r) }
+            if call.arguments() is .Some(a) { self_.add(id, a.as_node()) }
+            self_.captures.insert(id, move names)
+        }
+        // `foo(x:)` / `in {x:}`: Parser has no node for the implicit value.
+        // The value's range excludes the colon, except for a pattern's
+        // `match_var` (`match_hash_var`), whose expression includes it.
+        .ImplicitNode => self_.implicit_node(p, node)
+        // `# shareable_constant_value:` wraps constant writes; Parser has no
+        // node for it.
+        .ShareableConstantNode => self_.add(p, rs.opt.unwrap(node.as_shareable_constant_node()).write())
+        .ConstantPathNode => {
+            let parent = rs.opt.unwrap(node.as_constant_path_node()).parent()
+            let id = self_.new_node(.Other, .Some(p), range, .Some(node))
+            self_.nodes[id].name = node.location().as_slice()
+            match parent {
+                .Some(par) => self_.add(id, par)
+                .None => self_.push(id, .Nil)
+            }
+        }
+        .ArrayNode => self_.generic(p, node, .Array)
+        .HashNode | .KeywordHashNode => self_.generic(p, node, .Hash)
+        .RetryNode => self_.generic(p, node, .Retry)
+        .InstanceVariableWriteNode => {
+            let w = rs.opt.unwrap(node.as_instance_variable_write_node())
+            self_.write_node(.Ivasgn, p, node, w.name().as_slice(), w.name_loc(), w.operator_loc(), w.value())
+        }
+        .ClassVariableWriteNode => {
+            let w = rs.opt.unwrap(node.as_class_variable_write_node())
+            self_.write_node(.Cvasgn, p, node, w.name().as_slice(), w.name_loc(), w.operator_loc(), w.value())
+        }
+        .GlobalVariableWriteNode => {
+            let w = rs.opt.unwrap(node.as_global_variable_write_node())
+            self_.write_node(.Gvasgn, p, node, w.name().as_slice(), w.name_loc(), w.operator_loc(), w.value())
+        }
+        .ConstantWriteNode => {
+            let w = rs.opt.unwrap(node.as_constant_write_node())
+            self_.write_node(.Casgn, p, node, w.name().as_slice(), w.name_loc(), w.operator_loc(), w.value())
+        }
+        .InstanceVariableTargetNode => {
+            let name = rs.opt.unwrap(node.as_instance_variable_target_node()).name().as_slice()
+            let _ = self_.named(.Ivasgn, p, range, node, name, range)
+        }
+        .ClassVariableTargetNode => {
+            let name = rs.opt.unwrap(node.as_class_variable_target_node()).name().as_slice()
+            let _ = self_.named(.Cvasgn, p, range, node, name, range)
+        }
+        .GlobalVariableTargetNode => {
+            let name = rs.opt.unwrap(node.as_global_variable_target_node()).name().as_slice()
+            let _ = self_.named(.Gvasgn, p, range, node, name, range)
+        }
+        .ConstantTargetNode => {
+            let name = rs.opt.unwrap(node.as_constant_target_node()).name().as_slice()
+            let _ = self_.named(.Casgn, p, range, node, name, range)
+        }
+        .ConstantPathWriteNode => {
+            let w = rs.opt.unwrap(node.as_constant_path_write_node())
+            self_.const_path_write(p, node, w.target(), .Some(w.value()), .Some(loc_range(w.operator_loc())))
+        }
+        .ConstantPathTargetNode => {
+            // The target has the fields of a `ConstantPathNode`.
+            let t = rs.opt.unwrap(node.as_constant_path_target_node())
+            self_.const_path_casgn(p, node, t.parent(), t.name(), loc_range(t.delimiter_loc()), .None, .None)
+        }
+        .CallTargetNode => {
+            let c = rs.opt.unwrap(node.as_call_target_node())
+            let ty: Type = if c.is_safe_navigation() { .Csend } else { .Send }
+            let name = c.name().as_slice()
+            let id = self_.new_node(ty, .Some(p), range, .Some(node))
+            self_.nodes[id].name = name
+            self_.nodes[id].name_loc = .Some(loc_range(c.message_loc()))
+            self_.add(id, c.receiver())
+            self_.push(id, .Value(name))
+        }
+        .IndexTargetNode => {
+            let c = rs.opt.unwrap(node.as_index_target_node())
+            let id = self_.new_node(.Send, .Some(p), range, .Some(node))
+            self_.nodes[id].name = b"[]="
+            self_.add(id, c.receiver())
+            self_.push(id, .Value(b"[]="))
+            if c.arguments() is .Some(a) { self_.add(id, a.as_node()) }
+            if c.block() is .Some(b) { self_.add(id, b.as_node()) }
+        }
+        _ => self_.generic(p, node, .Other)
+    }
+}
+
+priv fn nonempty_statements_end(s: Option<prism.StatementsNode>) -> Option<u64> {
+    match s {
+        .Some(s) => if s.body().is_empty() { .None } else { .Some(s.location().end()) }
+        .None => .None
+    }
+}
+
+priv fn Tree.const_path_write(mut self_: Tree, p: u64, node: prism.Node, target: prism.ConstantPathNode, value: Option<prism.Node>, op_loc: Option<(u64, u64)>) {
+    self_.const_path_casgn(p, node, target.parent(), target.name(), loc_range(target.delimiter_loc()), value, op_loc)
+}
+
+priv fn Tree.const_path_casgn(mut self_: Tree, p: u64, node: prism.Node, parent: Option<prism.Node>, constant: Option<prism.ConstantId>, delimiter: (u64, u64), value: Option<prism.Node>, op_loc: Option<(u64, u64)>) {
+    let name = constant_name(constant)
+    let id = self_.new_node(.Casgn, .Some(p), node_range(node), .Some(node))
+    self_.nodes[id].name = name
+    self_.nodes[id].op_loc = op_loc
+    match parent {
+        .Some(par) => self_.add(id, par)
+        // `::Foo` is `(casgn (cbase) :Foo)`.
+        .None => { let _ = self_.new_node(.Other, .Some(id), delimiter, .None) }
+    }
+    self_.push(id, .Value(name))
+    if value is .Some(v) { self_.add(id, v) }
+}
+
+priv fn constant_name(c: Option<prism.ConstantId>) -> [u8] {
+    match c {
+        .Some(c) => c.as_slice()
+        .None => b""
+    }
+}
+
+priv fn Tree.match_pattern(mut self_: Tree, ty: Type, p: u64, node: prism.Node, value: prism.Node, pattern: prism.Node) {
+    let id = self_.new_node(ty, .Some(p), node_range(node), .Some(node))
+    self_.add(id, value)
+    self_.in_pattern += 1
+    self_.add(id, pattern)
+    self_.in_pattern -= 1
+}
+
+priv fn Tree.in_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let i = rs.opt.unwrap(node.as_in_node())
+    let pattern = i.pattern()
+    let id = self_.new_node(.InPattern, .Some(p), node_range(node), .Some(node))
+    if pattern.as_if_node() is .Some(g) {
+        let keyword = opt_range(g.if_keyword_loc())
+        self_.guard(id, .IfGuard, g.predicate(), first_statement(g.statements()), keyword)
+    } else if pattern.as_unless_node() is .Some(g) {
+        self_.guard(id, .UnlessGuard, g.predicate(), first_statement(g.statements()), .Some(loc_range(g.unless_keyword_loc())))
+    } else {
+        self_.in_pattern += 1
+        self_.add(id, pattern)
+        self_.in_pattern -= 1
+        self_.push(id, .Nil)
+    }
+    self_.stmts_slot(id, i.statements())
+}
+
+priv fn first_statement(s: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    match s {
+        .Some(s) => s.body().first()
+        .None => .None
+    }
+}
+
+priv fn Tree.guard(mut self_: Tree, id: u64, ty: Type, predicate: prism.Node, pattern: Option<prism.Node>, keyword: Option<(u64, u64)>) {
+    self_.in_pattern += 1
+    self_.slot(id, pattern)
+    self_.in_pattern -= 1
+    let pred = node_range(predicate)
+    let start = match keyword {
+        .Some(k) => k.0
+        .None => pred.0
+    }
+    let g = self_.new_node(ty, .Some(id), (start, pred.1), .None)
+    self_.add(g, predicate)
+}
+
+priv fn Tree.implicit_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let v = rs.opt.unwrap(node.as_implicit_node()).value()
+    let vr = node_range(v)
+    if self_.in_pattern > 0 && v.as_local_variable_target_node() is .Some(t) {
+        let name = t.name().as_slice()
+        let end = if vr.1 < self_.src.len() && self_.src[vr.1] == ':' { vr.1 + 1 } else { vr.1 }
+        let id = self_.new_node(.MatchVar, .Some(p), (vr.0, end), .Some(v))
+        self_.nodes[id].name = name
+        self_.nodes[id].name_loc = .Some(vr)
+        self_.push(id, .Value(name))
+        return
+    }
+    let before = self_.nodes.len()
+    self_.add(p, v)
+    if self_.nodes.len() > before && vr.1 > vr.0 && self_.src[vr.1 - 1] == ':' {
+        if self_.nodes[before].end == vr.1 {
+            self_.nodes[before].end -= 1
+            if self_.nodes[before].name_loc is .Some(nl) && nl.1 == vr.1 {
+                self_.nodes[before].name_loc = .Some((nl.0, nl.1 - 1))
+            }
+        }
+    }
+}
+
+/// A node mirrored with Prism's children.
+priv fn Tree.generic(mut self_: Tree, p: u64, node: prism.Node, ty: Type) {
+    let range = node_range(node)
+    let kind = node.kind()
+    let index = rn.cops.nodes.NodeIndex.build(node)
+    let kids: Vec<u32> = []
+    if !node.is_leaf() { prism_children(index, node.index(), mut kids) }
+    kids.retain({ k => !(index.kind(k) == kind && node_range(index.node(k)).0 == range.0 && node_range(index.node(k)).1 == range.1) })
+    let id = self_.new_node(ty, .Some(p), range, .Some(node))
+    // Stands in for Parser's value children in structural `==`.
+    if kids.is_empty() { self_.nodes[id].name = node.location().as_slice() }
+    for k in kids { self_.add(id, index.node(k)) }
+}
+
+priv fn Tree.op_node(mut self_: Tree, ty: Type, p: u64, node: prism.Node, op: (u64, u64)) -> u64 {
+    let id = self_.new_node(ty, .Some(p), node_range(node), .Some(node))
+    self_.nodes[id].op_loc = .Some(op)
+    id
+}
+
+priv fn Tree.lvasgn_lhs(mut self_: Tree, p: u64, name: [u8], name_loc: (u64, u64)) {
+    let l = self_.new_node(.Lvasgn, .Some(p), name_loc, .None)
+    self_.nodes[l].name = name
+    self_.nodes[l].name_loc = .Some(name_loc)
+    self_.push(l, .Value(name))
+}
+
+priv fn Tree.named_op_write(mut self_: Tree, p: u64, node: prism.Node) {
+    if node.as_instance_variable_operator_write_node() is .Some(w) {
+        self_.op_write(.OpAsgn, .Ivasgn, p, node, w.name().as_slice(), w.name_loc(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_instance_variable_or_write_node() is .Some(w) {
+        self_.op_write(.OrAsgn, .Ivasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_instance_variable_and_write_node() is .Some(w) {
+        self_.op_write(.AndAsgn, .Ivasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_class_variable_operator_write_node() is .Some(w) {
+        self_.op_write(.OpAsgn, .Cvasgn, p, node, w.name().as_slice(), w.name_loc(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_class_variable_or_write_node() is .Some(w) {
+        self_.op_write(.OrAsgn, .Cvasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_class_variable_and_write_node() is .Some(w) {
+        self_.op_write(.AndAsgn, .Cvasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_global_variable_operator_write_node() is .Some(w) {
+        self_.op_write(.OpAsgn, .Gvasgn, p, node, w.name().as_slice(), w.name_loc(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_global_variable_or_write_node() is .Some(w) {
+        self_.op_write(.OrAsgn, .Gvasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_global_variable_and_write_node() is .Some(w) {
+        self_.op_write(.AndAsgn, .Gvasgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else if node.as_constant_operator_write_node() is .Some(w) {
+        self_.op_write(.OpAsgn, .Casgn, p, node, w.name().as_slice(), w.name_loc(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_constant_or_write_node() is .Some(w) {
+        self_.op_write(.OrAsgn, .Casgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    } else {
+        let w = rs.opt.unwrap(node.as_constant_and_write_node())
+        self_.op_write(.AndAsgn, .Casgn, p, node, w.name().as_slice(), w.name_loc(), .None, w.operator_loc(), w.value())
+    }
+}
+
+priv fn Tree.op_write(mut self_: Tree, ty: Type, lhs: Type, p: u64, node: prism.Node, name: [u8], name_loc: prism.Location, op: Option<[u8]>, op_loc: prism.Location, value: prism.Node) {
+    let nl = loc_range(name_loc)
+    let id = self_.op_node(ty, p, node, loc_range(op_loc))
+    let l = self_.new_node(lhs, .Some(id), nl, .None)
+    self_.nodes[l].name = name
+    self_.nodes[l].name_loc = .Some(nl)
+    if lhs == .Casgn { self_.push(l, .Nil) }
+    self_.push(l, .Value(name))
+    if op is .Some(op) {
+        self_.nodes[id].name = op
+        self_.push(id, .Value(op))
+    }
+    self_.add(id, value)
+}
+
+priv fn Tree.const_path_op_write(mut self_: Tree, p: u64, node: prism.Node) {
+    if node.as_constant_path_operator_write_node() is .Some(w) {
+        self_.const_path_op(.OpAsgn, p, node, w.target(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_constant_path_or_write_node() is .Some(w) {
+        self_.const_path_op(.OrAsgn, p, node, w.target(), .None, w.operator_loc(), w.value())
+    } else {
+        let w = rs.opt.unwrap(node.as_constant_path_and_write_node())
+        self_.const_path_op(.AndAsgn, p, node, w.target(), .None, w.operator_loc(), w.value())
+    }
+}
+
+priv fn Tree.const_path_op(mut self_: Tree, ty: Type, p: u64, node: prism.Node, target: prism.ConstantPathNode, op: Option<[u8]>, op_loc: prism.Location, value: prism.Node) {
+    let id = self_.op_node(ty, p, node, loc_range(op_loc))
+    let name = constant_name(target.name())
+    let l = self_.new_node(.Casgn, .Some(id), loc_range(target.location()), .Some(target.as_node()))
+    self_.nodes[l].name = name
+    match target.parent() {
+        .Some(par) => self_.add(l, par)
+        // `::Foo` is `(casgn (cbase) :Foo)`.
+        .None => { let _ = self_.new_node(.Other, .Some(l), loc_range(target.delimiter_loc()), .None) }
+    }
+    self_.push(l, .Value(name))
+    if op is .Some(op) {
+        self_.nodes[id].name = op
+        self_.push(id, .Value(op))
+    }
+    self_.add(id, value)
+}
+
+priv fn Tree.call_op_write(mut self_: Tree, p: u64, node: prism.Node) {
+    if node.as_call_operator_write_node() is .Some(w) {
+        self_.call_op(.OpAsgn, p, node, w.is_safe_navigation(), w.receiver(), w.read_name().as_slice(), opt_range(w.message_loc()), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_call_or_write_node() is .Some(w) {
+        self_.call_op(.OrAsgn, p, node, w.is_safe_navigation(), w.receiver(), w.read_name().as_slice(), opt_range(w.message_loc()), .None, w.operator_loc(), w.value())
+    } else {
+        let w = rs.opt.unwrap(node.as_call_and_write_node())
+        self_.call_op(.AndAsgn, p, node, w.is_safe_navigation(), w.receiver(), w.read_name().as_slice(), opt_range(w.message_loc()), .None, w.operator_loc(), w.value())
+    }
+}
+
+priv fn Tree.call_op(mut self_: Tree, ty: Type, p: u64, node: prism.Node, safe: bool, receiver: Option<prism.Node>, name: [u8], message: Option<(u64, u64)>, op: Option<[u8]>, op_loc: prism.Location, value: prism.Node) {
+    let start = node_range(node).0
+    let id = self_.op_node(ty, p, node, loc_range(op_loc))
+    let end = match message {
+        .Some(m) => m.1
+        .None => start
+    }
+    let send: Type = if safe { .Csend } else { .Send }
+    let l = self_.new_node(send, .Some(id), (start, end), .None)
+    self_.nodes[l].name = name
+    self_.nodes[l].name_loc = message
+    self_.slot(l, receiver)
+    self_.push(l, .Value(name))
+    if op is .Some(op) {
+        self_.nodes[id].name = op
+        self_.push(id, .Value(op))
+    }
+    self_.add(id, value)
+}
+
+priv fn Tree.index_op_write(mut self_: Tree, p: u64, node: prism.Node) {
+    if node.as_index_operator_write_node() is .Some(w) {
+        self_.index_op(.OpAsgn, p, node, w.receiver(), w.arguments(), w.block(), w.closing_loc(), .Some(w.binary_operator().as_slice()), w.binary_operator_loc(), w.value())
+    } else if node.as_index_or_write_node() is .Some(w) {
+        self_.index_op(.OrAsgn, p, node, w.receiver(), w.arguments(), w.block(), w.closing_loc(), .None, w.operator_loc(), w.value())
+    } else {
+        let w = rs.opt.unwrap(node.as_index_and_write_node())
+        self_.index_op(.AndAsgn, p, node, w.receiver(), w.arguments(), w.block(), w.closing_loc(), .None, w.operator_loc(), w.value())
+    }
+}
+
+priv fn Tree.index_op(mut self_: Tree, ty: Type, p: u64, node: prism.Node, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, closing: prism.Location, op: Option<[u8]>, op_loc: prism.Location, value: prism.Node) {
+    let id = self_.op_node(ty, p, node, loc_range(op_loc))
+    let l = self_.new_node(.Send, .Some(id), (node_range(node).0, closing.end()), .None)
+    self_.nodes[l].name = b"[]"
+    self_.slot(l, receiver)
+    self_.push(l, .Value(b"[]"))
+    if arguments is .Some(a) { self_.add(l, a.as_node()) }
+    if block is .Some(b) { self_.add(l, b.as_node()) }
+    if op is .Some(op) {
+        self_.nodes[id].name = op
+        self_.push(id, .Value(op))
+    }
+    self_.add(id, value)
+}
+
+/// An assignment target (`for` index, `mlhs` element).
+priv fn Tree.target(mut self_: Tree, p: u64, node: prism.Node) {
+    if node.as_multi_target_node() is .Some(m) {
+        let mr = mlhs_range(m.lparen_loc(), m.rparen_loc(), m.lefts(), m.rest(), m.rights())
+        let ml = self_.new_node(.Mlhs, .Some(p), mr, .Some(node))
+        self_.mlhs_targets(ml, m.lefts(), m.rest(), m.rights(), false)
+    } else {
+        self_.add(p, node)
+    }
+}
+
+priv fn Tree.mlhs_targets(mut self_: Tree, ml: u64, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList, top: bool) {
+    // `((a, b)) = c`: Parser's `multi_lhs` splats a parenthesized
+    // `mlhs_inner` into the outer `mlhs`. The translation parser (3.4+)
+    // only does so for the outermost one.
+    if lefts.len() == 1 && rest.is_none() && rights.is_empty() && (top || !self_.ruby34) && lefts.at(0).as_multi_target_node() is .Some(inner) {
+        self_.mlhs_targets(ml, inner.lefts(), inner.rest(), inner.rights(), top)
+        return
+    }
+    for i in 0..lefts.len() { self_.target(ml, lefts.at(i)) }
+    if rest is .Some(r) { self_.target(ml, r) }
+    for i in 0..rights.len() { self_.target(ml, rights.at(i)) }
+}
+
+priv fn Tree.call_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let range = node_range(node)
+    let c = rs.opt.unwrap(node.as_call_node())
+    let name = c.name().as_slice()
+    let block = c.block()
+    let lit: Option<prism.BlockNode> = match block {
+        .Some(b) => b.as_block_node()
+        .None => .None
+    }
+    let recv = c.receiver()
+    let args: Option<prism.NodeList> = match c.arguments() {
+        .Some(a) => .Some(a.arguments())
+        .None => .None
+    }
+    // `/re/ =~ x` with a static regexp literal (Parser's `match_op`).
+    if name == b"=~" && c.call_operator_loc().is_none() && block.is_none() && args is .Some(a) && a.len() == 1 && recv is .Some(r) && r.as_regular_expression_node().is_some() {
+        let id = self_.new_node(.MatchWithLvasgn, .Some(p), range, .Some(node))
+        self_.add(id, r)
+        self_.add(id, a.at(0))
+        self_.captures.insert(id, [])
+        return
+    }
+    let ty: Type = if c.is_safe_navigation() { .Csend } else { .Send }
+    let outer: Option<u64> = match lit {
+        .Some(b) => {
+            let bt = block_type(b.parameters(), self_.ruby34)
+            .Some(self_.new_node(bt, .Some(p), range, .None))
+        }
+        .None => .None
+    }
+    let sr = if lit.is_some() { rn.cops.util.shapes.send_range(c) } else { range }
+    let parent = match outer {
+        .Some(o) => o
+        .None => p
+    }
+    let id = self_.new_node(ty, .Some(parent), sr, .Some(node))
+    self_.nodes[id].name = name
+    self_.nodes[id].name_loc = opt_range(c.message_loc())
+    self_.slot(id, recv)
+    self_.push(id, .Value(name))
+    if args is .Some(a) { self_.add_all(id, a) }
+    if block is .Some(b) && b.as_block_argument_node().is_some() { self_.add(id, b) }
+    if outer is .Some(o) && lit is .Some(b) { self_.block_tail(o, b.parameters(), b.body()) }
+}
+
+priv fn Tree.super_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let range = node_range(node)
+    let s = rs.opt.unwrap(node.as_super_node())
+    let blk = s.block()
+    let lit: Option<prism.BlockNode> = match blk {
+        .Some(b) => b.as_block_node()
+        .None => .None
+    }
+    let block_pass: Option<prism.Node> = match blk {
+        .Some(b) => if b.as_block_argument_node().is_some() { .Some(b) } else { .None }
+        .None => .None
+    }
+    let send_end = if s.rparen_loc() is .Some(r) {
+        r.end()
+    } else if block_pass is .Some(b) {
+        node_range(b).1
+    } else if s.arguments() is .Some(a) {
+        a.location().end()
+    } else {
+        s.keyword_loc().end()
+    }
+    let outer: Option<u64> = match lit {
+        .Some(b) => {
+            let ty = block_type(b.parameters(), self_.ruby34)
+            .Some(self_.new_node(ty, .Some(p), range, .None))
+        }
+        .None => .None
+    }
+    let sr = (range.0, if lit.is_some() { send_end } else { range.1 })
+    let parent = match outer {
+        .Some(o) => o
+        .None => p
+    }
+    let id = self_.new_node(.Super, .Some(parent), sr, .Some(node))
+    if s.arguments() is .Some(a) { self_.add(id, a.as_node()) }
+    if block_pass is .Some(b) { self_.add(id, b) }
+    if outer is .Some(o) && lit is .Some(b) { self_.block_tail(o, b.parameters(), b.body()) }
+}
+
+priv fn Tree.def_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let d = rs.opt.unwrap(node.as_def_node())
+    let name = d.name().as_slice()
+    let nl = loc_range(d.name_loc())
+    let recv = d.receiver()
+    let params = d.parameters()
+    let ty: Type = if recv.is_some() { .Defs } else { .Def }
+    let ar: (u64, u64) = if d.lparen_loc() is .Some(l) && d.rparen_loc() is .Some(r) {
+        (l.start(), r.end())
+    } else if params is .Some(ps) {
+        loc_range(ps.location())
+    } else {
+        (nl.1, nl.1)
+    }
+    let id = self_.new_node(ty, .Some(p), node_range(node), .Some(node))
+    self_.nodes[id].name = name
+    self_.nodes[id].name_loc = .Some(nl)
+    if recv is .Some(r) { self_.add(id, r) }
+    self_.push(id, .Value(name))
+    let args = self_.new_node(.Args, .Some(id), ar, .None)
+    if params is .Some(ps) { self_.parameters(args, ps) }
+    self_.slot(id, d.body())
+}
+
+/// The `args` (or numbered/`it` value) and body of a block.
+priv fn Tree.block_tail(mut self_: Tree, blk: u64, params: Option<prism.Node>, body: Option<prism.Node>) {
+    match params {
+        .Some(ps) => {
+            let r = node_range(ps)
+            if ps.as_numbered_parameters_node() is .Some(np) {
+                let n = std.num.min(np.maximum().to_u64(), 9)
+                let digits = "0123456789"
+                let bytes: [u8] = digits
+                self_.push(blk, .Value(number_name(n)))
+            } else if ps.as_it_parameters_node().is_some() {
+                if self_.ruby34 {
+                    self_.push(blk, .Value(b"it"))
+                } else {
+                    let _ = self_.new_node(.Args, .Some(blk), r, .None)
+                }
+            } else {
+                let args = self_.new_node(.Args, .Some(blk), r, .None)
+                if ps.as_block_parameters_node() is .Some(bp) {
+                    if bp.parameters() is .Some(inner) { self_.parameters(args, inner) }
+                    let locals = bp.locals()
+                    for i in 0..locals.len() {
+                        let l = locals.at(i)
+                        let lr = node_range(l)
+                        let name: [u8] = match l.as_block_local_variable_node() {
+                            .Some(b) => b.name().as_slice()
+                            .None => b""
+                        }
+                        let _ = self_.named(.Shadowarg, args, lr, l, name, lr)
+                    }
+                }
+            }
+        }
+        .None => {
+            let r = self_.nodes[blk].end
+            let _ = self_.new_node(.Args, .Some(blk), (r, r), .None)
+        }
+    }
+    self_.slot(blk, body)
+}
+
+priv fn number_name(n: u64) -> [u8] {
+    match n {
+        0 => b"0"
+        1 => b"1"
+        2 => b"2"
+        3 => b"3"
+        4 => b"4"
+        5 => b"5"
+        6 => b"6"
+        7 => b"7"
+        8 => b"8"
+        _ => b"9"
+    }
+}
+
+priv fn Tree.parameters(mut self_: Tree, args: u64, ps: prism.ParametersNode) {
+    self_.params(args, ps.requireds())
+    self_.params(args, ps.optionals())
+    if ps.rest() is .Some(r) { self_.param(args, r) }
+    self_.params(args, ps.posts())
+    self_.params(args, ps.keywords())
+    if ps.keyword_rest() is .Some(r) { self_.param(args, r) }
+    if ps.block() is .Some(b) { self_.param(args, b) }
+}
+
+priv fn Tree.params(mut self_: Tree, p: u64, list: prism.NodeList) {
+    for i in 0..list.len() { self_.param(p, list.at(i)) }
+}
+
+priv fn Tree.arg_node(mut self_: Tree, p: u64, ty: Type, node: prism.Node, name: Option<[u8]>, name_loc: Option<(u64, u64)>) -> u64 {
+    let range = node_range(node)
+    let id = self_.new_node(ty, .Some(p), range, .Some(node))
+    if name is .Some(name) {
+        self_.nodes[id].name = name
+        self_.push(id, .Value(name))
+    }
+    self_.nodes[id].name_loc = match name_loc {
+        .Some(l) => .Some(l)
+        .None => .Some(range)
+    }
+    id
+}
+
+priv fn opt_name(c: Option<prism.ConstantId>) -> Option<[u8]> {
+    match c {
+        .Some(c) => .Some(c.as_slice())
+        .None => .None
+    }
+}
+
+priv fn Tree.param(mut self_: Tree, p: u64, node: prism.Node) {
+    match node.kind() {
+        .RequiredParameterNode => {
+            let name = rs.opt.unwrap(node.as_required_parameter_node()).name().as_slice()
+            let _ = self_.arg_node(p, .Arg, node, .Some(name), .None)
+        }
+        .OptionalParameterNode => {
+            let o = rs.opt.unwrap(node.as_optional_parameter_node())
+            let id = self_.arg_node(p, .Optarg, node, .Some(o.name().as_slice()), .Some(loc_range(o.name_loc())))
+            self_.add(id, o.value())
+        }
+        .RestParameterNode => {
+            let r = rs.opt.unwrap(node.as_rest_parameter_node())
+            let _ = self_.arg_node(p, .Restarg, node, opt_name(r.name()), opt_range(r.name_loc()))
+        }
+        .RequiredKeywordParameterNode => {
+            let k = rs.opt.unwrap(node.as_required_keyword_parameter_node())
+            let nl = loc_range(k.name_loc())
+            // `loc.name` excludes the colon.
+            let _ = self_.arg_node(p, .Kwarg, node, .Some(k.name().as_slice()), .Some((nl.0, nl.1 - 1)))
+        }
+        .OptionalKeywordParameterNode => {
+            let k = rs.opt.unwrap(node.as_optional_keyword_parameter_node())
+            let nl = loc_range(k.name_loc())
+            let id = self_.arg_node(p, .Kwoptarg, node, .Some(k.name().as_slice()), .Some((nl.0, nl.1 - 1)))
+            self_.add(id, k.value())
+        }
+        .KeywordRestParameterNode => {
+            let r = rs.opt.unwrap(node.as_keyword_rest_parameter_node())
+            let _ = self_.arg_node(p, .Kwrestarg, node, opt_name(r.name()), opt_range(r.name_loc()))
+        }
+        .NoKeywordsParameterNode => { let _ = self_.arg_node(p, .Kwnilarg, node, .None, .None) }
+        .ForwardingParameterNode => { let _ = self_.arg_node(p, .ForwardArg, node, .None, .None) }
+        .BlockParameterNode => {
+            let b = rs.opt.unwrap(node.as_block_parameter_node())
+            let _ = self_.arg_node(p, .Blockarg, node, opt_name(b.name()), opt_range(b.name_loc()))
+        }
+        .MultiTargetNode => {
+            let m = rs.opt.unwrap(node.as_multi_target_node())
+            let mr = mlhs_range(m.lparen_loc(), m.rparen_loc(), m.lefts(), m.rest(), m.rights())
+            let ml = self_.new_node(.Mlhs, .Some(p), mr, .Some(node))
+            self_.params(ml, m.lefts())
+            if m.rest() is .Some(r) { self_.param(ml, r) }
+            self_.params(ml, m.rights())
+        }
+        .SplatNode => {
+            // `*b` inside a destructuring parameter: `(restarg :b)`.
+            let inner = rs.opt.unwrap(node.as_splat_node()).expression()
+            let name: Option<[u8]> = match inner {
+                .Some(e) => match e.as_required_parameter_node() {
+                    .Some(r) => .Some(r.name().as_slice())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let nl: Option<(u64, u64)> = match inner {
+                .Some(e) => .Some(node_range(e))
+                .None => .None
+            }
+            let _ = self_.arg_node(p, .Restarg, node, name, nl)
+        }
+        .ImplicitRestNode => {}
+        _ => self_.add(p, node)
+    }
+}
+
+priv fn Tree.begin_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let range = node_range(node)
+    let b = rs.opt.unwrap(node.as_begin_node())
+    let kw = b.begin_keyword_loc().is_some()
+    let stmts = b.statements()
+    let rescued = b.rescue_clause()
+    let els = b.else_clause()
+    let ensured = b.ensure_clause()
+    let target = if kw { self_.new_node(.Kwbegin, .Some(p), range, .Some(node)) } else { p }
+    if rescued.is_none() && ensured.is_none() {
+        if kw {
+            self_.stmts_spread(target, stmts)
+            if els is .Some(e) { self_.stmts_spread(target, e.statements()) }
+        } else {
+            if stmts is .Some(s) { self_.add(target, s.as_node()) }
+            if els is .Some(e) && e.statements() is .Some(s) { self_.add(target, s.as_node()) }
+        }
+        return
+    }
+    let body_range: Option<(u64, u64)> = match stmts {
+        .Some(s) => if s.body().is_empty() { .None } else { .Some(loc_range(s.location())) }
+        .None => .None
+    }
+    // Where the translation parser (target Ruby 3.4+) stops looking for a
+    // `;` after a rescue clause's exceptions.
+    let tail = if els is .Some(e) {
+        e.location().start()
+    } else if ensured is .Some(e) {
+        e.location().start()
+    } else if b.end_keyword_loc() is .Some(e) {
+        e.start()
+    } else {
+        std.u64.MAX
+    }
+    // `rescue` node range (`eh_keyword_map(compound_stmt, nil, rescue_bodies, else_t, else_)`).
+    let rescue_range: Option<(u64, u64)> = .None
+    if rescued is .Some(r) {
+        let first: Option<u64> = .None
+        let last_end: u64 = 0
+        let cur: Option<prism.RescueNode> = .Some(r)
+        while cur is .Some(clause) {
+            let rr = resbody_range(clause, self_.src, self_.ruby34, rescue_limit(clause, tail))
+            if first.is_none() { first = .Some(rr.0) }
+            last_end = rr.1
+            cur = clause.subsequent()
+        }
+        let begin = match body_range {
+            .Some(br) => br.0
+            .None => rs.opt.unwrap(first)
+        }
+        let end = match els {
+            .Some(e) => match nonempty_statements_end(e.statements()) {
+                .Some(at) => at
+                .None => e.else_keyword_loc().end()
+            }
+            .None => last_end
+        }
+        rescue_range = .Some((begin, end))
+    }
+    let ens_id: Option<u64> = .None
+    if ensured is .Some(e) {
+        let kwr = loc_range(e.ensure_keyword_loc())
+        let begin = if rescue_range is .Some(rr) { rr.0 } else if body_range is .Some(br) { br.0 } else { kwr.0 }
+        let end = match nonempty_statements_end(e.statements()) {
+            .Some(at) => at
+            .None => kwr.1
+        }
+        ens_id = .Some(self_.new_node(.Ensure, .Some(target), (begin, end), .None))
+    }
+    let outer = match ens_id {
+        .Some(id) => id
+        .None => target
+    }
+    match rescued {
+        .Some(r) => {
+            let rid = self_.new_node(.Rescue, .Some(outer), rs.opt.unwrap(rescue_range), .None)
+            self_.stmts_slot(rid, stmts)
+            let cur: Option<prism.RescueNode> = .Some(r)
+            while cur is .Some(clause) {
+                let next = clause.subsequent()
+                self_.resbody(rid, clause, rescue_limit(clause, tail))
+                cur = next
+            }
+            match els {
+                .Some(e) => self_.stmts_slot(rid, e.statements())
+                .None => self_.push(rid, .Nil)
+            }
+        }
+        .None => self_.stmts_slot(outer, stmts)
+    }
+    if ens_id is .Some(eid) && ensured is .Some(e) { self_.stmts_slot(eid, e.statements()) }
+}
+
+priv fn rescue_limit(clause: prism.RescueNode, tail: u64) -> u64 {
+    match clause.subsequent() {
+        .Some(s) => s.location().start()
+        .None => tail
+    }
+}
+
+priv fn Tree.resbody(mut self_: Tree, p: u64, clause: prism.RescueNode, limit: u64) {
+    let rr = resbody_range(clause, self_.src, self_.ruby34, limit)
+    let id = self_.new_node(.Resbody, .Some(p), rr, .Some(clause.as_node()))
+    self_.nodes[id].op_loc = .Some(loc_range(clause.keyword_loc()))
+    let excs = clause.exceptions()
+    if excs.is_empty() {
+        self_.push(id, .Nil)
+    } else {
+        let r = (node_range(excs.at(0)).0, node_range(excs.at(excs.len() - 1)).1)
+        let a = self_.new_node(.Array, .Some(id), r, .None)
+        self_.add_all(a, excs)
+    }
+    match clause.reference() {
+        .Some(r) => self_.add(id, r)
+        .None => self_.push(id, .Nil)
+    }
+    self_.stmts_slot(id, clause.statements())
+}
+
+priv fn Tree.if_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let range = node_range(node)
+    let i = rs.opt.unwrap(node.as_if_node())
+    let keyword: [u8] = match i.if_keyword_loc() {
+        .Some(k) => k.as_slice()
+        .None => b""
+    }
+    let modifier = keyword == b"if" && i.end_keyword_loc().is_none()
+    let sub = i.subsequent()
+    // Parser's `condition_map` without `end`: the else part, the `else`
+    // keyword, the body, `then`, or the condition.
+    if keyword == b"elsif" { range.1 = elsif_end(node) }
+    let id = self_.new_node(.If, .Some(p), range, .Some(node))
+    self_.nodes[id].modifier = modifier
+    self_.add(id, i.predicate())
+    self_.stmts_slot(id, i.statements())
+    self_.slot(id, sub)
+}
+
+/// The end of an `elsif` node's Parser range.
+priv fn elsif_end(node: prism.Node) -> u64 {
+    let .Some(i) = node.as_if_node() else { return node_range(node).1 }
+    if i.subsequent() is .Some(sub) {
+        match sub.as_else_node() {
+            .Some(e) => return match nonempty_statements_end(e.statements()) {
+                .Some(at) => at
+                .None => e.else_keyword_loc().end()
+            }
+            .None => return elsif_end(sub)
+        }
+    }
+    if nonempty_statements_end(i.statements()) is .Some(at) { return at }
+    if i.then_keyword_loc() is .Some(t) { return t.end() }
+    node_range(i.predicate()).1
+}
+
+priv fn Tree.unless_node(mut self_: Tree, p: u64, node: prism.Node) {
+    let u = rs.opt.unwrap(node.as_unless_node())
+    let id = self_.new_node(.If, .Some(p), node_range(node), .Some(node))
+    self_.nodes[id].modifier = u.end_keyword_loc().is_none()
+    self_.add(id, u.predicate())
+    match u.else_clause() {
+        .Some(e) => self_.stmts_slot(id, e.statements())
+        .None => self_.push(id, .Nil)
+    }
+    self_.stmts_slot(id, u.statements())
+}
+
+priv fn block_type(params: Option<prism.Node>, ruby34: bool) -> Type {
+    let .Some(p) = params else { return .Block }
+    if p.as_numbered_parameters_node().is_some() {
+        .Numblock
+    } else if ruby34 && p.as_it_parameters_node().is_some() {
+        .Itblock
+    } else {
+        .Block
+    }
+}
+
+priv fn mlhs_range(lparen: Option<prism.Location>, rparen: Option<prism.Location>, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) -> (u64, u64) {
+    if lparen is .Some(l) && rparen is .Some(r) { return (l.start(), r.end()) }
+    let ranges: Vec<(u64, u64)> = []
+    for i in 0..lefts.len() { ranges.push(node_range(lefts.at(i))) }
+    if rest is .Some(r) && r.as_implicit_rest_node().is_none() { ranges.push(node_range(r)) }
+    for i in 0..rights.len() { ranges.push(node_range(rights.at(i))) }
+    if ranges.is_empty() { return (0, 0) }
+    (ranges[0].0, ranges[ranges.len() - 1].1)
+}
+
+/// Parser's `rescue_body_map` expression: the keyword through the body, or
+/// else `then`, the variable, the exception list or the keyword. The
+/// `then` token is the `then` keyword or a `;` right after (Parser gem), or
+/// only a `;` after any whitespace before `limit` (Prism's translation
+/// parser, `srange_semicolon`).
+priv fn resbody_range(clause: prism.RescueNode, src: [u8], ruby34: bool, limit: u64) -> (u64, u64) {
+    let kw = loc_range(clause.keyword_loc())
+    if nonempty_statements_end(clause.statements()) is .Some(end) { return (kw.0, end) }
+    let excs = clause.exceptions()
+    let head = if clause.reference() is .Some(r) {
+        node_range(r).1
+    } else if excs.last() is .Some(e) {
+        node_range(e).1
+    } else {
+        kw.1
+    }
+    if ruby34 {
+        let i = head
+        let stop = std.num.min(src.len(), limit)
+        while i < stop && rn.cops.util.is_space(src[i]) { i += 1 }
+        return (kw.0, if i < limit && i < src.len() && src[i] == ';' { i + 1 } else { head })
+    }
+    if clause.then_keyword_loc() is .Some(t) { return (kw.0, t.end()) }
+    // A `;` right after is Parser's `then` token.
+    let i = head
+    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    (kw.0, if i < src.len() && src[i] == ';' { i + 1 } else { head })
+}
+
+// ---- queries -----------------------------------------------------
+
+/// The Prism node `n` was built from, if Parser's node has one.
+pub fn Tree.prism(self_: Tree, n: u64) -> Option<prism.Node> {
+    let .Some(id) = self_.nodes[n].prism_id else { return .None }
+    let .Some(index) = self_.index else { return .None }
+    .Some(index.node(id))
+}
+
+pub fn Tree.ty(self_: Tree, n: u64) -> Type { self_.nodes[n].ty }
+
+pub fn Tree.parent(self_: Tree, n: u64) -> Option<u64> { self_.nodes[n].parent }
+
+pub fn Tree.range(self_: Tree, n: u64) -> (u64, u64) { (self_.nodes[n].begin, self_.nodes[n].end) }
+
+/// `children[i]` (negative counts from the end), `None` past the end.
+pub fn Tree.child(self_: Tree, n: u64, i: i64) -> Option<Child> {
+    let len = self_.nodes[n].children.len().to_i64()
+    let at = if i < 0 { len + i } else { i }
+    if at < 0 || at >= len { return .None }
+    .Some(self_.nodes[n].children[at.to_u64()])
+}
+
+/// The node at `children[i]`, if it is a node.
+pub fn Tree.child_node(self_: Tree, n: u64, i: i64) -> Option<u64> {
+    match self_.child(n, i) {
+        .Some(.Node(c)) => .Some(c)
+        _ => .None
+    }
+}
+
+/// `each_child_node`.
+pub fn Tree.child_nodes(self_: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(self_.nodes[n].children.len())
+    for c in self_.nodes[n].children {
+        if c is .Node(id) { out.push(id) }
+    }
+    move out
+}
+
+/// `sibling_index`.
+pub fn Tree.sibling_index(self_: Tree, n: u64) -> Option<u64> {
+    let .Some(p) = self_.parent(n) else { return .None }
+    let at: u64 = 0
+    for c in self_.nodes[p].children {
+        if c is .Node(id) && id == n { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// `each_ancestor`: parents up to the root.
+pub fn Tree.ancestors(self_: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur = self_.nodes[n].parent
+    while cur is .Some(p) {
+        out.push(p)
+        cur = self_.nodes[p].parent
+    }
+    move out
+}
+
+/// `each_descendant`, depth-first, preorder.
+pub fn Tree.descendants(self_: Tree, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    self_.collect_descendants(n, mut out)
+    move out
+}
+
+priv fn Tree.collect_descendants(self_: Tree, n: u64, mut out: Vec<u64>) {
+    for c in self_.nodes[n].children {
+        if c is .Node(id) {
+            out.push(id)
+            self_.collect_descendants(id, mut out)
+        }
+    }
+}
+
+/// `Range#contains?` of the two nodes' source ranges, or identity
+/// (upstream's `Variable#covers?`).
+pub fn Tree.covers(self_: Tree, container: u64, node: u64) -> bool {
+    container == node || self_.nodes[node].begin >= self_.nodes[container].begin && self_.nodes[node].end <= self_.nodes[container].end
+}
+
+/// The value of an assignment (`AsgnNode#expression`, `OpAsgnNode#expression`).
+pub fn Tree.expression(self_: Tree, n: u64) -> Option<u64> {
+    match self_.ty(n) {
+        .Lvasgn | .Ivasgn | .Cvasgn | .Gvasgn => self_.child_node(n, 1)
+        .Casgn => self_.child_node(n, 2)
+        .OpAsgn => self_.child_node(n, 2)
+        .OrAsgn | .AndAsgn | .Masgn => self_.child_node(n, 1)
+        _ => .None
+    }
+}
+
+/// Parser's structural `==` (`AST::Node#==`): same type and equal
+/// children. Literal leaves (and `- 1`, a literal under
+/// parser_whitequark) compare by `util::parser_eq`'s Parser
+/// serialization, so `'a' == "a"`, `0x10 == 16`, `%w[a] == ['a']`.
+pub fn Tree.parser_eq(self_: Tree, a: u64, b: u64) -> bool needs { std.sys.Env } {
+    if a == b { return true }
+    if self_.literal_key(a) is .Some(ka) && self_.literal_key(b) is .Some(kb) { return ka.view_of() == kb.view_of() }
+    let ty = self_.nodes[a].ty
+    let count = self_.nodes[a].children.len()
+    if ty != self_.nodes[b].ty || count != self_.nodes[b].children.len() { return false }
+    let same_name = self_.nodes[a].name == self_.nodes[b].name
+    if ty == .Other {
+        let same_kind = match self_.prism(a) {
+            .Some(x) => match self_.prism(b) {
+                .Some(y) => x.kind() == y.kind()
+                .None => false
+            }
+            .None => self_.nodes[b].prism_id.is_none()
+        }
+        if !same_kind || !same_name { return false }
+    }
+    if count == 0 && !same_name { return false }
+    for i in 0..count {
+        let same = match self_.nodes[a].children[i] {
+            .Node(x) => match self_.nodes[b].children[i] {
+                .Node(y) => self_.parser_eq(x, y)
+                _ => false
+            }
+            .Nil => self_.nodes[b].children[i] is .Nil
+            .Value(x) => match self_.nodes[b].children[i] {
+                .Value(y) => x == y
+                _ => false
+            }
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// The Parser serialization of a literal leaf: a node mirrored generically
+/// without children, or a sign folded into a numeric literal. `None` for
+/// every other node.
+priv fn Tree.literal_key(self_: Tree, n: u64) -> Option<Vec<u8>> needs { std.sys.Env } {
+    let .Some(p) = self_.prism(n) else { return .None }
+    let ty = self_.nodes[n].ty
+    let signed: Option<prism.CallNode> = match p.as_call_node() {
+        .Some(c) => if ty == .Send && self_.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(c).is_some() { .Some(c) } else { .None }
+        .None => .None
+    }
+    // `1i`, or `- 1i` folded: Parser's `(complex (0+1i))`, whose value
+    // compares with `==` (`1i == 1.0i == 1ri`), not as `eql?`.
+    let imaginary: Option<prism.ImaginaryNode> = .None
+    let neg = false
+    if signed is .Some(c) {
+        if rn.cops.util.parser_eq.signed_numeric(c) is .Some(r) && r.as_imaginary_node() is .Some(i) {
+            imaginary = .Some(i)
+            neg = c.name().as_slice() == b"-@"
+        }
+    } else {
+        imaginary = p.as_imaginary_node()
+    }
+    if imaginary is .Some(i) && exact_value(i.numeric(), neg) is .Some(v) {
+        let key = "complex ${v.negative} ${v.num_hi}:${v.num_lo}/${v.den_hi}:${v.den_lo}"
+        let bytes: [u8] = key
+        return .Some(bytes.to_vec())
+    }
+    let literal = match ty {
+        .Other => self_.nodes[n].children.is_empty() || p.as_imaginary_node().is_some()
+        .Send => signed.is_some()
+        _ => false
+    }
+    if !literal { return .None }
+    let file_path: Option<[u8]> = .None
+    if self_.file_path is .Some(path) {
+        let bytes: [u8] = path
+        file_path = .Some(bytes)
+    }
+    let eq = rn.cops.util.parser_eq.ParserEq { src: self_.src, file_path, fold_signed_numeric: self_.fold_signed_numeric, legacy_static_regexp: false, it_blocks: false, stale_heredoc_hash: false, transcoded: self_.transcoded, numblock: true }
+    .Some(eq.sexp(p))
+}
+
+/// An S-expression of the tree, for debugging.
+pub fn Tree.sexp(self_: Tree, n: u64) -> str {
+    let s = "("
+    s.push(type_name(self_.nodes[n].ty))
+    for c in self_.nodes[n].children {
+        match c {
+            .Node(id) => {
+                s.push(" ")
+                s.push(self_.sexp(id))
+            }
+            .Nil => s.push(" nil")
+            .Value(v) => {
+                s.push(" :")
+                s.push(std.text.from_utf8_lossy(v))
+            }
+        }
+    }
+    s.push(")")
+    move s
+}
+
+priv fn type_name(ty: Type) -> str {
+    match ty {
+        .Lvasgn => "Lvasgn"
+        .Lvar => "Lvar"
+        .MatchWithLvasgn => "MatchWithLvasgn"
+        .MatchVar => "MatchVar"
+        .Masgn => "Masgn"
+        .Mlhs => "Mlhs"
+        .Splat => "Splat"
+        .Rescue => "Rescue"
+        .Resbody => "Resbody"
+        .Ensure => "Ensure"
+        .Zsuper => "Zsuper"
+        .Super => "Super"
+        .Yield => "Yield"
+        .Send => "Send"
+        .Csend => "Csend"
+        .BlockPass => "BlockPass"
+        .Arg => "Arg"
+        .Optarg => "Optarg"
+        .Restarg => "Restarg"
+        .Kwarg => "Kwarg"
+        .Kwoptarg => "Kwoptarg"
+        .Kwrestarg => "Kwrestarg"
+        .Kwnilarg => "Kwnilarg"
+        .ForwardArg => "ForwardArg"
+        .Blockarg => "Blockarg"
+        .Shadowarg => "Shadowarg"
+        .Args => "Args"
+        .OpAsgn => "OpAsgn"
+        .OrAsgn => "OrAsgn"
+        .AndAsgn => "AndAsgn"
+        .Ivasgn => "Ivasgn"
+        .Cvasgn => "Cvasgn"
+        .Gvasgn => "Gvasgn"
+        .Casgn => "Casgn"
+        .While => "While"
+        .Until => "Until"
+        .WhilePost => "WhilePost"
+        .UntilPost => "UntilPost"
+        .For => "For"
+        .Block => "Block"
+        .Numblock => "Numblock"
+        .Itblock => "Itblock"
+        .Class => "Class"
+        .Sclass => "Sclass"
+        .Defs => "Defs"
+        .Module => "Module"
+        .Def => "Def"
+        .If => "If"
+        .Case => "Case"
+        .When => "When"
+        .CaseMatch => "CaseMatch"
+        .InPattern => "InPattern"
+        .IfGuard => "IfGuard"
+        .UnlessGuard => "UnlessGuard"
+        .EmptyElse => "EmptyElse"
+        .MatchPattern => "MatchPattern"
+        .MatchPatternP => "MatchPatternP"
+        .And => "And"
+        .Or => "Or"
+        .Begin => "Begin"
+        .Kwbegin => "Kwbegin"
+        .Retry => "Retry"
+        .Array => "Array"
+        .Hash => "Hash"
+        .Other => "Other"
+    }
+}
+
+// ---------------------------------------------------------------------
+// The force.
+// ---------------------------------------------------------------------
+
+/// `VariableForce::Scope`: a context of local variable visibility.
+pub struct Scope {
+    pub node: u64
+    /// The scope's variables in declaration order (`variables.each_value`).
+    pub variables: Vec<u64>
+    /// The name of each of `variables`.
+    priv names: Vec<[u8]>
+    /// The root of a file that is not itself a scope node.
+    pub naked_top_level: bool
+    /// The scope node's ancestors (for `belong_to_outer_scope?`).
+    priv ancestors: Vec<u64>
+}
+
+/// `scope.variables[name]`.
+pub fn Scope.variable(self_: Scope, name: [u8]) -> Option<u64> {
+    for i in 0..self_.names.len() {
+        if self_.names[i] == name { return .Some(self_.variables[i]) }
+    }
+    .None
+}
+
+/// `VariableForce::Variable`.
+pub struct Variable {
+    pub name: [u8]
+    pub declaration_node: u64
+    pub scope_: u64
+    pub assignments: Vec<u64>
+    pub references: Vec<Reference>
+    pub captured_by_block: bool
+}
+
+/// `VariableForce::Reference`. Its node is an `lvar`, an operator
+/// assignment, a `zsuper` or a `binding` send.
+@derive(Copy)
+pub struct Reference {
+    pub node: u64
+    pub scope_: u64
+    pub branch: Option<Branch>
+}
+
+/// `VariableForce::Assignment`. Its node is an `lvasgn` or a
+/// `match_with_lvasgn`.
+pub struct Assignment {
+    pub node: u64
+    pub variable: u64
+    pub referenced: bool
+    pub references: Vec<u64>
+    pub reassigned: bool
+    pub branch: Option<Branch>
+}
+
+/// The control structures of `VariableForce::Branch`.
+@derive(Copy, Eq)
+pub enum BranchType {
+    If
+    While
+    Until
+    WhilePost
+    UntilPost
+    Case
+    CaseMatch
+    For
+    And
+    AndAsgn
+    Or
+    OrAsgn
+    OpAsgn
+    Rescue
+    Ensure
+}
+
+priv fn BranchType.of(ty: Type) -> Option<BranchType> {
+    .Some(match ty {
+        .If => .If
+        .While => .While
+        .Until => .Until
+        .WhilePost => .WhilePost
+        .UntilPost => .UntilPost
+        .Case => .Case
+        .CaseMatch => .CaseMatch
+        .For => .For
+        .And => .And
+        .AndAsgn => .AndAsgn
+        .Or => .Or
+        .OrAsgn => .OrAsgn
+        .OpAsgn => .OpAsgn
+        .Rescue => .Rescue
+        .Ensure => .Ensure
+        _ => return .None
+    })
+}
+
+/// `VariableForce::Branch::Base`: `child_node` of `control_node`, seen from
+/// `scope`. Equality is upstream's: same control and child node.
+@derive(Copy)
+pub struct Branch {
+    pub child: u64
+    pub control: u64
+    pub ty: BranchType
+    pub scope_: u64
+}
+
+pub fn Branch.eq(self_: Branch, other: Branch) -> bool { self_.control == other.control && self_.child == other.child }
+
+priv fn same_branch(a: Option<Branch>, b: Option<Branch>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.eq(y)
+            .None => false
+        }
+        .None => b.is_none()
+    }
+}
+
+/// The hooks upstream's cops override (`VariableTable#invoke_hook`). Each
+/// gets the force's current state.
+pub trait Hooks {
+    fn before_entering_scope(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
+    fn after_entering_scope(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
+    fn before_leaving_scope(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
+    fn after_leaving_scope(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
+    /// The variable is built but not yet in its scope's table.
+    fn before_declaring_variable(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, var: u64) {}
+    fn after_declaring_variable(mut self_: Self, vf: VariableForce, vf_cx: VariableForceCx, var: u64) {}
+}
+
+/// What [VariableForce] reads but never changes.
+@derive(Copy)
+pub struct VariableForceCx {
+    pub tree: view Tree
+}
+
+/// The force's state: the variable table and everything it has recorded.
+pub struct VariableForce {
+    pub scopes: Vec<Scope>
+    pub variables: Vec<Variable>
+    pub assignments: Vec<Assignment>
+    /// `VariableTable#scope_stack`.
+    pub scope_stack: Vec<u64>
+    /// Each scope's `variables` position by name.
+    priv tables: Vec<Map<[u8], u64>>
+    priv scanned: Vec<bool>
+    /// `after_leaving_scope` calls so far (1-based ordinal of the last).
+    priv leaves: u64
+    /// Where the shared force stops ([`VariableForce.run_joined`]).
+    priv stop: Option<Stop>
+    /// The force stopped: no more hooks, no more walking, and no more records:
+    /// upstream's walk ended there, so a cop that reads the tables after the
+    /// run (`Style/InfiniteLoop`, `Style/MapIntoArray`) must not see what the
+    /// unwinding would record.
+    priv stopped: bool
+}
+
+/// The cops that join upstream's `VariableForce`, in registry order.
+/// Upstream runs one force for all of them that are in a team (per
+/// `Commissioner`: under `-a`/`-A` the correcting cops and the others each
+/// get their own), so an exception in one cop's hook stops the force for all
+/// of them. The runner keeps them together: all native or all in the bridge
+/// (`ConfigPlan::new`), and tells each native one which of them share its
+/// force on the file ([`rn.cops.FileContext.force_cops`]).
+pub const JOINING_COPS: [str; 8] = [
+    "Lint/ShadowedArgument",
+    "Lint/ShadowingOuterLocalVariable",
+    "Lint/UnderscorePrefixedVariableName",
+    "Lint/UnusedBlockArgument",
+    "Lint/UnusedMethodArgument",
+    "Lint/UselessAssignment",
+    "Style/InfiniteLoop",
+    "Style/MapIntoArray",
+]
+
+priv const USELESS_ASSIGNMENT: str = "Lint/UselessAssignment"
+
+/// Where the shared force stops for one cop: at the `event`-th
+/// `after_leaving_scope` call, which the cop gets (`deliver`) when it comes
+/// before the raising cop in the team, and does not when it comes after.
+@derive(Copy, Eq)
+pub struct Stop {
+    pub event: u64
+    pub deliver: bool
+}
+
+priv fn VariableForce.empty(scanned: u64, stop: Option<Stop>) -> VariableForce {
+    VariableForce { scopes: [], variables: [], assignments: [], scope_stack: [], tables: [], scanned: Vec.filled(scanned, false), leaves: 0, stop, stopped: false }
+}
+
+/// Whether `Lint/UselessAssignment`'s correction of some assignment could
+/// raise (`correction_raises` there): an `lvasgn` without a value that is
+/// not an exception, multiple, rest, `for` or operator assignment
+/// (`for (a, b), c in x`). A cheap superset, so that the force runs that
+/// cop's checker for the abort point only on such files.
+priv fn useless_assignment_may_raise(tree: Tree) -> bool {
+    let probe = VariableForce.empty(0, .None)
+    let probe_cx = VariableForceCx { tree }
+    for n in 0..tree.nodes.len() {
+        if tree.ty(n) != .Lvasgn || tree.expression(n).is_some() { continue }
+        if tree.parent(n) is .Some(p) && tree.ty(p) == .Resbody { continue }
+        let excused = match probe.meta_node(probe_cx, n) {
+            .Some(m) => tree.ty(m).is_operator_assignment() || tree.ty(m) is .Masgn | .Splat | .For
+            .None => false
+        }
+        if !excused { return true }
+    }
+    false
+}
+
+/// `VariableForce#investigate`: walks the file, calling `hooks`.
+pub fn VariableForce.run<H: Hooks>(tree: view Tree, mut hooks: H) -> (VariableForce, VariableForceCx) needs { std.sys.Env } {
+    VariableForce.run_until(tree, mut hooks, .None)
+}
+
+/// [`VariableForce.run`] for `cop` as one of the cops sharing upstream's force
+/// on `file`: when `Lint/UselessAssignment` shares it
+/// ([`rn.cops.FileContext.force_cops`]) and raises its `NoMethodError` (a
+/// `Force::HookError`, see `lint_useless_assignment`), the walk stops where
+/// upstream's `Force#run_hook` re-raised: cops before it in the team still
+/// get that `after_leaving_scope`, cops after it do not, and nobody gets any
+/// hook after it. A cop not in `force_cops` (unit tests) runs the whole walk.
+pub fn VariableForce.run_joined<H: Hooks>(tree: view Tree, mut hooks: H, cop: str, file: rn.cops.FileContext) -> (VariableForce, VariableForceCx) needs { rn.cops.Report, std.sys.Env } {
+    let stop = VariableForce.stop_for(tree, cop, file)
+    VariableForce.run_until(tree, mut hooks, stop)
+}
+
+priv fn position_of(group: [str], name: str) -> Option<u64> {
+    for i in 0..group.len() {
+        if group[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the shared force stops for `cop` on `file`, if it does.
+pub fn VariableForce.stop_for(tree: Tree, cop: str, file: rn.cops.FileContext) -> Option<Stop> needs { rn.cops.Report, std.sys.Env } {
+    let .Some(me) = position_of(file.force_cops, cop) else { return .None }
+    let .Some(raiser) = position_of(file.force_cops, USELESS_ASSIGNMENT) else { return .None }
+    let at: Option<u64> = .None
+    match rn.cops.Report.force_abort() {
+        .Some(known) => { at = known }
+        .None => {
+            if useless_assignment_may_raise(tree) { at = rn.cops.lint_useless_assignment.abort_event(tree, file) }
+            rn.cops.Report.set_force_abort(at)
+        }
+    }
+    let .Some(event) = at else { return .None }
+    .Some(Stop { event, deliver: me <= raiser })
+}
+
+fn VariableForce.run_until<H: Hooks>(tree: view Tree, mut hooks: H, stop: Option<Stop>) -> (VariableForce, VariableForceCx) needs { std.sys.Env } {
+    let vf = VariableForce.empty(tree.nodes.len(), stop)
+    let vf_cx = VariableForceCx { tree }
+    if tree.root is .Some(root) {
+        let top = vf.push_scope(vf_cx, root, mut hooks)
+        vf.process_node(vf_cx, root, mut hooks)
+        vf.pop_scope(vf_cx, top, mut hooks)
+    }
+    (move vf, vf_cx)
+}
+
+// ---- VariableTable ------------------------------------------------
+
+priv fn VariableForce.push_scope<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> u64 {
+    let id = self_.scopes.len()
+    if self_.stopped {
+        self_.scope_stack.push(id)
+        return id
+    }
+    let naked_top_level = !self__cx.tree.ty(node).is_scope()
+    self_.tables.push(Map.new())
+    self_.scopes.push(Scope { node, variables: [], names: [], naked_top_level, ancestors: self__cx.tree.ancestors(node) })
+    hooks.before_entering_scope(self_, self__cx, id)
+    self_.scope_stack.push(id)
+    if !self_.stopped { hooks.after_entering_scope(self_, self__cx, id) }
+    id
+}
+
+priv fn VariableForce.pop_scope<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, id: u64, mut hooks: H) {
+    if !self_.stopped { hooks.before_leaving_scope(self_, self__cx, id) }
+    let _ = (try self_.scope_stack.pop()).ok()
+    if self_.stopped { return }
+    self_.leaves += 1
+    let deliver = true
+    if self_.stop is .Some(s) && s.event == self_.leaves {
+        deliver = s.deliver
+        self_.stopped = true
+    }
+    if deliver { hooks.after_leaving_scope(self_, self__cx, id) }
+}
+
+/// `VariableTable#current_scope`.
+pub fn VariableForce.current_scope(self_: VariableForce, _self__cx: VariableForceCx) -> u64 { self_.scope_stack[self_.scope_stack.len() - 1] }
+
+priv fn VariableForce.declare_variable<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, name: [u8], node: u64, mut hooks: H) {
+    if self_.stopped { return }
+    let scope_ = self_.current_scope(self__cx)
+    let id = self_.variables.len()
+    self_.variables.push(Variable { name, declaration_node: node, scope_, assignments: [], references: [], captured_by_block: false })
+    if !self_.stopped { hooks.before_declaring_variable(self_, self__cx, id) }
+    match self_.tables[scope_].lookup(name) {
+        .Some(i) => { self_.scopes[scope_].variables[i] = id }
+        .None => {
+            let at = self_.scopes[scope_].variables.len()
+            self_.tables[scope_].insert(name, at)
+            self_.scopes[scope_].names.push(name)
+            self_.scopes[scope_].variables.push(id)
+        }
+    }
+    if !self_.stopped { hooks.after_declaring_variable(self_, self__cx, id) }
+}
+
+priv fn VariableForce.assign_to_variable(mut self_: VariableForce, self__cx: VariableForceCx, name: [u8], node: u64) {
+    let .Some(var) = self_.find_variable(self__cx, name) else { return }
+    self_.mark_variable_as_captured_by_block_if_so(self__cx, var)
+    self_.variable_assign(self__cx, var, node)
+}
+
+priv fn VariableForce.reference_variable(mut self_: VariableForce, self__cx: VariableForceCx, name: [u8], node: u64) {
+    let .Some(var) = self_.find_variable(self__cx, name) else { return }
+    self_.mark_variable_as_captured_by_block_if_so(self__cx, var)
+    self_.variable_reference(self__cx, var, node)
+}
+
+/// `VariableTable#find_variable`.
+pub fn VariableForce.find_variable(self_: VariableForce, self__cx: VariableForceCx, name: [u8]) -> Option<u64> {
+    let i = self_.scope_stack.len()
+    while i > 0 {
+        i -= 1
+        let s = self_.scope_stack[i]
+        if self_.tables[s].lookup(name) is .Some(at) { return .Some(self_.scopes[s].variables[at]) }
+        if !self__cx.tree.ty(self_.scopes[s].node).is_any_block() { return .None }
+    }
+    .None
+}
+
+/// `VariableTable#variable_exist?`.
+pub fn VariableForce.variable_exist(self_: VariableForce, self__cx: VariableForceCx, name: [u8]) -> bool { self_.find_variable(self__cx, name).is_some() }
+
+/// `VariableTable#accessible_variables`.
+pub fn VariableForce.accessible_variables(self_: VariableForce, self__cx: VariableForceCx) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = self_.scope_stack.len()
+    while i > 0 {
+        i -= 1
+        let s = self_.scope_stack[i]
+        for v in self_.scopes[s].variables { out.push(v) }
+        if !self__cx.tree.ty(self_.scopes[s].node).is_any_block() { break }
+    }
+    move out
+}
+
+priv fn VariableForce.mark_variable_as_captured_by_block_if_so(mut self_: VariableForce, self__cx: VariableForceCx, var: u64) {
+    if self_.stopped { return }
+    let cur = self_.current_scope(self__cx)
+    let node = self_.scopes[cur].node
+    if !self__cx.tree.ty(node).is_any_block() { return }
+    // `Scope#==` compares nodes.
+    if self_.scopes[self_.variables[var].scope_].node == node { return }
+    self_.variables[var].captured_by_block = true
+}
+
+// ---- Variable -----------------------------------------------------
+
+priv fn VariableForce.variable_assign(mut self_: VariableForce, self__cx: VariableForceCx, var: u64, node: u64) {
+    if self_.stopped { return }
+    let scope_ = self_.variables[var].scope_
+    let branch = self_.branch_of(self__cx, node, scope_)
+    let id = self_.assignments.len()
+    self_.assignments.push(Assignment { node, variable: var, referenced: false, references: [], reassigned: false, branch })
+    // `mark_last_as_reassigned!`
+    let count = self_.variables[var].assignments.len()
+    if !self_.variables[var].captured_by_block && count > 0 {
+        let last = self_.variables[var].assignments[count - 1]
+        if same_branch(branch, self_.assignments[last].branch) { self_.assignment_reassigned(last) }
+    }
+    self_.variables[var].assignments.push(id)
+}
+
+/// `Variable#reference!`.
+priv fn VariableForce.variable_reference(mut self_: VariableForce, self__cx: VariableForceCx, var: u64, node: u64) {
+    if self_.stopped { return }
+    let scope_ = self_.variables[var].scope_
+    let rbranch = self_.branch_of(self__cx, node, scope_)
+    self_.variables[var].references.push(Reference { node, scope_, branch: rbranch })
+    let consumed: Vec<Branch> = []
+    let i = self_.variables[var].assignments.len()
+    while i > 0 {
+        i -= 1
+        let a = self_.variables[var].assignments[i]
+        let ab = self_.assignments[a].branch
+        if ab is .Some(b) && holds_branch(consumed, b) { continue }
+        if !self_.run_exclusively(self__cx, ab, rbranch) { self_.assignment_reference(a, node) }
+        if self_.in_modifier_conditional(self__cx, a, node) { continue }
+        let .Some(b) = ab else { break }
+        if same_branch(.Some(b), rbranch) { break }
+        if !(self_.may_run_incompletely(self__cx, b) || self_.exception_may_reach(self__cx, b, node)) { consumed.push(b) }
+    }
+}
+
+priv fn holds_branch(list: Vec<Branch>, b: Branch) -> bool {
+    for x in list {
+        if x.eq(b) { return true }
+    }
+    false
+}
+
+priv fn VariableForce.in_modifier_conditional(self_: VariableForce, self__cx: VariableForceCx, a: u64, reference_node: u64) -> bool {
+    let .Some(conditional) = self_.modifier_conditional_of(self__cx, self_.assignments[a].node) else { return false }
+    let cond = rs.opt.unwrap(self__cx.tree.child_node(conditional, 0))
+    self__cx.tree.covers(conditional, reference_node) && !self__cx.tree.covers(cond, reference_node)
+}
+
+priv fn VariableForce.modifier_conditional_of(_self: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    let cur = self__cx.tree.parent(node)
+    while cur is .Some(c) {
+        if self__cx.tree.ty(c) is .If | .While | .Until && self__cx.tree.nodes[c].modifier && self__cx.tree.child_node(c, 0) is .Some(cond) && self__cx.tree.covers(cond, node) {
+            return .Some(c)
+        }
+        cur = self__cx.tree.parent(c)
+    }
+    .None
+}
+
+priv fn VariableForce.exception_may_reach(self_: VariableForce, self__cx: VariableForceCx, branch: Branch, reference_node: u64) -> bool {
+    let cur = self_.branch_parent(self__cx, branch)
+    while cur is .Some(anc) {
+        if self_.may_run_incompletely(self__cx, anc) && !self__cx.tree.covers(anc.child, reference_node) && (self__cx.tree.ty(anc.control) == .Rescue || self__cx.tree.covers(anc.control, reference_node)) {
+            return true
+        }
+        cur = self_.branch_parent(self__cx, anc)
+    }
+    false
+}
+
+// ---- Assignment ---------------------------------------------------
+
+priv fn VariableForce.assignment_reference(mut self_: VariableForce, a: u64, node: u64) {
+    if self_.stopped { return }
+    self_.assignments[a].references.push(node)
+    self_.assignments[a].referenced = true
+}
+
+priv fn VariableForce.assignment_reassigned(mut self_: VariableForce, a: u64) {
+    if !self_.assignments[a].referenced { self_.assignments[a].reassigned = true }
+}
+
+/// `Assignment#used?`.
+pub fn VariableForce.assignment_used(self_: VariableForce, _self__cx: VariableForceCx, a: u64) -> bool {
+    let var = self_.assignments[a].variable
+    !self_.assignments[a].reassigned && self_.variables[var].captured_by_block && !self_.variables[var].references.is_empty() || self_.assignments[a].referenced
+}
+
+/// `Assignment#regexp_named_capture?`.
+pub fn VariableForce.regexp_named_capture(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool {
+    self__cx.tree.ty(self_.assignments[a].node) == .MatchWithLvasgn
+}
+
+/// `Assignment#exception_assignment?`.
+pub fn VariableForce.exception_assignment(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool needs { std.sys.Env } {
+    let node = self_.assignments[a].node
+    let .Some(p) = self__cx.tree.parent(node) else { return false }
+    if self__cx.tree.ty(p) != .Resbody { return false }
+    let .Some(v) = self__cx.tree.child_node(p, 1) else { return false }
+    self__cx.tree.parser_eq(v, node)
+}
+
+/// `Assignment#meta_assignment_node`.
+pub fn VariableForce.meta_assignment_node(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> Option<u64> {
+    self_.meta_node(self__cx, self_.assignments[a].node)
+}
+
+priv fn VariableForce.meta_node(self_: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    if self_.operator_assignment_node(self__cx, node) is .Some(n) { return .Some(n) }
+    if self_.multiple_assignment_node(self__cx, node) is .Some(n) { return .Some(n) }
+    if self_.rest_assignment_node(self__cx, node) is .Some(n) { return .Some(n) }
+    self_.for_assignment_node(self__cx, node)
+}
+
+/// The type of the meta assignment node of `a`.
+priv fn VariableForce.meta_type(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> Option<Type> {
+    match self_.meta_assignment_node(self__cx, a) {
+        .Some(m) => .Some(self__cx.tree.ty(m))
+        .None => .None
+    }
+}
+
+/// `Assignment#operator_assignment?`.
+pub fn VariableForce.operator_assignment(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool {
+    self_.meta_type(self__cx, a) is .Some(t) && t.is_operator_assignment()
+}
+
+/// `Assignment#multiple_assignment?`.
+pub fn VariableForce.multiple_assignment(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool {
+    self_.meta_type(self__cx, a) is .Some(t) && t == .Masgn
+}
+
+/// `Assignment#rest_assignment?`.
+pub fn VariableForce.rest_assignment(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool {
+    self_.meta_type(self__cx, a) is .Some(t) && t == .Splat
+}
+
+/// `Assignment#for_assignment?`.
+pub fn VariableForce.for_assignment(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> bool {
+    self_.meta_type(self__cx, a) is .Some(t) && t == .For
+}
+
+/// `Assignment#operator`: the source of `loc.operator` of the meta
+/// assignment node (or of the assignment itself).
+pub fn VariableForce.operator(self_: VariableForce, self__cx: VariableForceCx, a: u64) -> [u8] {
+    let n = match self_.meta_assignment_node(self__cx, a) {
+        .Some(m) => m
+        .None => self_.assignments[a].node
+    }
+    match self__cx.tree.nodes[n].op_loc {
+        .Some(l) => self__cx.tree.src[l.0..l.1]
+        .None => b""
+    }
+}
+
+priv fn VariableForce.operator_assignment_node(_self: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    let .Some(p) = self__cx.tree.parent(node) else { return .None }
+    if !self__cx.tree.ty(p).is_operator_assignment() { return .None }
+    if self__cx.tree.sibling_index(node) is .Some(i) && i == 0 { return .Some(p) }
+    .None
+}
+
+priv fn VariableForce.multiple_assignment_node(self_: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    let .Some(parent) = self__cx.tree.parent(node) else { return .None }
+    let candidate = parent
+    if self__cx.tree.ty(candidate) == .Splat {
+        let .Some(p) = self__cx.tree.parent(candidate) else { return .None }
+        candidate = p
+    }
+    if self__cx.tree.ty(candidate) != .Mlhs { return .None }
+    let .Some(grandparent) = self__cx.tree.parent(parent) else { return .None }
+    if self_.find_multiple_assignment_node(self__cx, grandparent) is .Some(n) { return .Some(n) }
+    if self__cx.tree.ty(grandparent) != .Masgn { return .None }
+    .Some(grandparent)
+}
+
+priv fn VariableForce.find_multiple_assignment_node(self_: VariableForce, self__cx: VariableForceCx, grandparent: u64) -> Option<u64> {
+    if self__cx.tree.ty(grandparent) != .Mlhs { return .None }
+    let .Some(parent) = self__cx.tree.parent(grandparent) else { return .None }
+    if self__cx.tree.ty(parent) == .Masgn { return .Some(parent) }
+    self_.find_multiple_assignment_node(self__cx, parent)
+}
+
+priv fn VariableForce.rest_assignment_node(_self: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    let .Some(p) = self__cx.tree.parent(node) else { return .None }
+    if self__cx.tree.ty(p) == .Splat { .Some(p) } else { .None }
+}
+
+priv fn VariableForce.for_assignment_node(_self: VariableForce, self__cx: VariableForceCx, node: u64) -> Option<u64> {
+    let .Some(p) = self__cx.tree.parent(node) else { return .None }
+    if self__cx.tree.ty(p) == .For { return .Some(p) }
+    if self__cx.tree.ty(p) == .Mlhs && self__cx.tree.parent(p) is .Some(g) && self__cx.tree.ty(g) == .For { return .Some(g) }
+    .None
+}
+
+// ---- Variable predicates ------------------------------------------
+
+/// `Variable#referenced?`.
+pub fn VariableForce.variable_referenced(self_: VariableForce, _self__cx: VariableForceCx, v: u64) -> bool { !self_.variables[v].references.is_empty() }
+
+/// `Variable#used?`.
+pub fn VariableForce.variable_used(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self_.variables[v].captured_by_block || self_.variable_referenced(self__cx, v)
+}
+
+/// `Variable#should_be_unused?`.
+pub fn VariableForce.should_be_unused(self_: VariableForce, _self__cx: VariableForceCx, v: u64) -> bool { self_.variables[v].name.starts_with(b"_") }
+
+/// `Variable#argument?`.
+pub fn VariableForce.argument(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self__cx.tree.ty(self_.variables[v].declaration_node).is_argument_declaration()
+}
+
+/// The type of the node of `v`'s scope.
+priv fn VariableForce.scope_type(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> Type {
+    self__cx.tree.ty(self_.scopes[self_.variables[v].scope_].node)
+}
+
+/// `Variable#method_argument?`.
+pub fn VariableForce.method_argument(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self_.argument(self__cx, v) && self_.scope_type(self__cx, v).is_any_def()
+}
+
+/// `Variable#block_argument?` (`block_type?`: not `numblock`/`itblock`).
+pub fn VariableForce.block_argument(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self_.argument(self__cx, v) && self_.scope_type(self__cx, v) == .Block
+}
+
+/// `Variable#keyword_argument?`.
+pub fn VariableForce.keyword_argument(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self__cx.tree.ty(self_.variables[v].declaration_node) is .Kwarg | .Kwoptarg
+}
+
+/// `Variable#explicit_block_local_variable?`.
+pub fn VariableForce.explicit_block_local_variable(self_: VariableForce, self__cx: VariableForceCx, v: u64) -> bool {
+    self__cx.tree.ty(self_.variables[v].declaration_node) == .Shadowarg
+}
+
+/// `Reference#explicit?`: not an implicit `zsuper`/`binding` reference.
+pub fn VariableForce.reference_explicit(_self: VariableForce, self__cx: VariableForceCx, r: Reference) -> bool {
+    !(self__cx.tree.ty(r.node) is .Zsuper | .Send)
+}
+
+// ---- Scope --------------------------------------------------------
+
+/// `Scope#body_node`.
+pub fn VariableForce.scope_body_node(self_: VariableForce, self__cx: VariableForceCx, s: u64) -> Option<u64> {
+    let node = self_.scopes[s].node
+    if self_.scopes[s].naked_top_level { return .Some(node) }
+    let i: i64 = match self__cx.tree.ty(node) {
+        .Module | .Sclass => 1
+        .Def | .Class | .Block | .Numblock | .Itblock => 2
+        .Defs => 3
+        _ => return .None
+    }
+    self__cx.tree.child_node(node, i)
+}
+
+/// `Scope#include?`.
+pub fn VariableForce.scope_include(self_: VariableForce, self__cx: VariableForceCx, s: u64, target: u64) -> bool {
+    !self_.belong_to_outer_scope(self__cx, s, target) && !self_.belong_to_inner_scope(self__cx, s, target)
+}
+
+/// `Scope#each_node`: the nodes of the scope, preorder.
+pub fn VariableForce.scope_each_node(self_: VariableForce, self__cx: VariableForceCx, s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if self_.scopes[s].naked_top_level { out.push(self_.scopes[s].node) }
+    self_.scan_node(self__cx, s, self_.scopes[s].node, mut out)
+    move out
+}
+
+priv fn VariableForce.scan_node(self_: VariableForce, self__cx: VariableForceCx, s: u64, node: u64, mut out: Vec<u64>) {
+    for c in self__cx.tree.nodes[node].children {
+        if c is .Node(id) && self_.scope_include(self__cx, s, id) {
+            out.push(id)
+            self_.scan_node(self__cx, s, id, mut out)
+        }
+    }
+}
+
+priv fn VariableForce.belong_to_outer_scope(self_: VariableForce, self__cx: VariableForceCx, s: u64, target: u64) -> bool {
+    let node = self_.scopes[s].node
+    if !self_.scopes[s].naked_top_level && target == node { return true }
+    if self_.scopes[s].ancestors.contains(target) { return true }
+    let .Some(p) = self__cx.tree.parent(target) else { return false }
+    if p != node { return false }
+    match outer_scope_child_count(self__cx.tree.ty(p)) {
+        .Some(n) => self__cx.tree.sibling_index(target) is .Some(i) && i < n
+        .None => false
+    }
+}
+
+priv fn VariableForce.belong_to_inner_scope(self_: VariableForce, self__cx: VariableForceCx, s: u64, target: u64) -> bool {
+    let .Some(p) = self__cx.tree.parent(target) else { return false }
+    if p == self_.scopes[s].node || !self__cx.tree.ty(p).is_scope() { return false }
+    match outer_scope_child_count(self__cx.tree.ty(p)) {
+        .Some(n) => !(self__cx.tree.sibling_index(target) is .Some(i) && i < n)
+        .None => true
+    }
+}
+
+/// `Scope::OUTER_SCOPE_CHILD_INDICES`, as how many leading children.
+priv fn outer_scope_child_count(ty: Type) -> Option<u64> {
+    match ty {
+        .Defs | .Module | .Sclass | .Block => .Some(1)
+        .Class => .Some(2)
+        _ => .None
+    }
+}
+
+// ---- Branch -------------------------------------------------------
+
+/// `Branch.of(target_node, scope:)`.
+pub fn VariableForce.branch_of(self_: VariableForce, self__cx: VariableForceCx, target: u64, scope_: u64) -> Option<Branch> {
+    let node = target
+    while true {
+        let .Some(parent) = self__cx.tree.parent(node) else { return .None }
+        if !self_.scope_include(self__cx, scope_, node) { return .None }
+        if BranchType.of(self__cx.tree.ty(parent)) is .Some(ty) {
+            let b = Branch { child: node, control: parent, ty, scope_ }
+            if !self_.always_run(self__cx, b) { return .Some(b) }
+        }
+        node = parent
+    }
+    .None
+}
+
+priv fn VariableForce.child_is(_self: VariableForce, self__cx: VariableForceCx, b: Branch, i: i64) -> bool {
+    self__cx.tree.child_node(b.control, i) is .Some(c) && c == b.child
+}
+
+priv fn VariableForce.always_run(self_: VariableForce, self__cx: VariableForceCx, b: Branch) -> bool {
+    match b.ty {
+        .If | .While | .Until | .WhilePost | .UntilPost | .Case | .CaseMatch | .And | .AndAsgn | .Or | .OrAsgn | .OpAsgn => self_.child_is(self__cx, b, 0)
+        .For => self_.child_is(self__cx, b, 0) || self_.child_is(self__cx, b, 1)
+        .Rescue => false
+        .Ensure => self_.child_is(self__cx, b, -1)
+    }
+}
+
+/// `Branch#may_jump_to_other_branch?`.
+pub fn VariableForce.may_jump_to_other_branch(self_: VariableForce, self__cx: VariableForceCx, b: Branch) -> bool {
+    b.ty is .Rescue | .Ensure && self_.child_is(self__cx, b, 0)
+}
+
+/// `Branch#may_run_incompletely?`.
+pub fn VariableForce.may_run_incompletely(self_: VariableForce, self__cx: VariableForceCx, b: Branch) -> bool {
+    self_.may_jump_to_other_branch(self__cx, b)
+}
+
+/// `Branch#parent`.
+pub fn VariableForce.branch_parent(self_: VariableForce, self__cx: VariableForceCx, b: Branch) -> Option<Branch> {
+    self_.branch_of(self__cx, b.control, b.scope_)
+}
+
+/// `Branch#exclusive_with?`.
+pub fn VariableForce.exclusive_with(self_: VariableForce, self__cx: VariableForceCx, b: Branch, other: Option<Branch>) -> bool {
+    if other.is_none() { return false }
+    if self_.may_jump_to_other_branch(self__cx, b) { return false }
+    let o = other
+    while o is .Some(ob) {
+        if b.control == ob.control { return b.child != ob.child }
+        o = self_.branch_parent(self__cx, ob)
+    }
+    match self_.branch_parent(self__cx, b) {
+        .Some(p) => self_.exclusive_with(self__cx, p, other)
+        .None => false
+    }
+}
+
+/// `Branchable#run_exclusively_with?`.
+pub fn VariableForce.run_exclusively(self_: VariableForce, self__cx: VariableForceCx, a: Option<Branch>, b: Option<Branch>) -> bool {
+    let .Some(x) = a else { return false }
+    b.is_some() && self_.exclusive_with(self__cx, x, b)
+}
+
+// ---- the walk -----------------------------------------------------
+
+priv fn VariableForce.process_node<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) needs { std.sys.Env } {
+    if self_.stopped { return }
+    let ty = self__cx.tree.ty(node)
+    let skip = match ty {
+        .Lvasgn => self_.process_variable_assignment(self__cx, node, mut hooks)
+        .MatchWithLvasgn => self_.process_regexp_named_captures(self__cx, node, mut hooks)
+        .MatchVar => self_.process_pattern_match_variable(self__cx, node, mut hooks)
+        .Masgn => self_.process_variable_multiple_assignment(self__cx, node, mut hooks)
+        .Lvar => {
+            self_.reference_variable(self__cx, self__cx.tree.nodes[node].name, node)
+            false
+        }
+        .Rescue => self_.process_rescue(self__cx, node, mut hooks)
+        .Zsuper => {
+            for v in self_.accessible_variables(self__cx) {
+                if self_.method_argument(self__cx, v) { self_.variable_reference(self__cx, v, node) }
+            }
+            false
+        }
+        .Send => {
+            self_.process_send(self__cx, node)
+            false
+        }
+        .Arg | .Optarg | .Restarg | .Kwarg | .Kwoptarg | .Kwrestarg | .Blockarg | .Shadowarg => {
+            let name = self__cx.tree.nodes[node].name
+            if !name.is_empty() { self_.declare_variable(self__cx, name, node, mut hooks) }
+            false
+        }
+        .OpAsgn | .OrAsgn | .AndAsgn => self_.process_variable_operator_assignment(self__cx, node, mut hooks)
+        .While | .Until | .WhilePost | .UntilPost | .For => self_.process_loop(self__cx, node, mut hooks)
+        .Block | .Numblock | .Itblock | .Class | .Sclass | .Defs | .Module | .Def => self_.process_scope(self__cx, node, mut hooks)
+        _ => false
+    }
+    if !skip { self_.process_children(self__cx, node, mut hooks) }
+}
+
+priv fn VariableForce.process_children<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) needs { std.sys.Env } {
+    for c in self__cx.tree.nodes[node].children {
+        if c is .Node(id) && !self_.scanned[id] { self_.process_node(self__cx, id, mut hooks) }
+    }
+}
+
+priv fn VariableForce.process_child<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, i: i64, mut hooks: H) needs { std.sys.Env } {
+    if self__cx.tree.child_node(node, i) is .Some(c) { self_.process_node(self__cx, c, mut hooks) }
+}
+
+priv fn VariableForce.process_variable_assignment<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    let name = self__cx.tree.nodes[node].name
+    if !self_.variable_exist(self__cx, name) { self_.declare_variable(self__cx, name, node, mut hooks) }
+    self_.process_children(self__cx, node, mut hooks)
+    self_.assign_to_variable(self__cx, name, node)
+    true
+}
+
+priv fn VariableForce.process_regexp_named_captures<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    if self__cx.tree.captures.get_view(node) is .Some(names) {
+        for name in names {
+            if self_.variable_exist(self__cx, name) { continue }
+            self_.declare_variable(self__cx, name, node, mut hooks)
+        }
+    }
+    self_.process_child(self__cx, node, 1, mut hooks)
+    self_.process_child(self__cx, node, 0, mut hooks)
+    if self__cx.tree.captures.get_view(node) is .Some(names) {
+        for name in names { self_.assign_to_variable(self__cx, name, node) }
+    }
+    true
+}
+
+priv fn VariableForce.process_pattern_match_variable<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool {
+    let name = self__cx.tree.nodes[node].name
+    if !self_.variable_exist(self__cx, name) { self_.declare_variable(self__cx, name, node, mut hooks) }
+    true
+}
+
+priv fn VariableForce.process_variable_operator_assignment<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    let .Some(asgn) = self__cx.tree.child_node(node, 0) else { return false }
+    if self__cx.tree.ty(asgn) != .Lvasgn { return false }
+    let name = self__cx.tree.nodes[asgn].name
+    if !self_.variable_exist(self__cx, name) { self_.declare_variable(self__cx, name, asgn, mut hooks) }
+    self_.reference_variable(self__cx, name, node)
+    let rhs: i64 = if self__cx.tree.ty(node) == .OpAsgn { 2 } else { 1 }
+    self_.process_child(self__cx, node, rhs, mut hooks)
+    self_.assign_to_variable(self__cx, name, asgn)
+    true
+}
+
+priv fn VariableForce.process_variable_multiple_assignment<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    self_.process_child(self__cx, node, 1, mut hooks)
+    self_.process_child(self__cx, node, 0, mut hooks)
+    true
+}
+
+priv fn VariableForce.process_loop<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    match self__cx.tree.ty(node) {
+        .WhilePost | .UntilPost => {
+            self_.process_child(self__cx, node, 1, mut hooks)
+            self_.process_child(self__cx, node, 0, mut hooks)
+        }
+        .For => {
+            self_.process_child(self__cx, node, 1, mut hooks)
+            self_.process_child(self__cx, node, 0, mut hooks)
+            self_.process_child(self__cx, node, 2, mut hooks)
+        }
+        _ => self_.process_children(self__cx, node, mut hooks)
+    }
+    self_.mark_assignments_as_referenced_in_loop(self__cx, node)
+    true
+}
+
+priv fn VariableForce.process_rescue<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    for c in self__cx.tree.nodes[node].children {
+        if c is .Node(rb) && self__cx.tree.ty(rb) == .Resbody && holds_retry(self__cx.tree, rb) {
+            return self_.process_loop(self__cx, node, mut hooks)
+        }
+    }
+    false
+}
+
+priv fn holds_retry(tree: Tree, n: u64) -> bool {
+    for c in tree.nodes[n].children {
+        if c is .Node(id) && (tree.ty(id) == .Retry || holds_retry(tree, id)) { return true }
+    }
+    false
+}
+
+priv fn VariableForce.process_scope<H: Hooks>(mut self_: VariableForce, self__cx: VariableForceCx, node: u64, mut hooks: H) -> bool needs { std.sys.Env } {
+    let ty = self__cx.tree.ty(node)
+    if ty != .Def {
+        let twisted: i64 = if ty == .Class { 2 } else { 1 }
+        for i: i64 in 0..twisted {
+            if self__cx.tree.child_node(node, i) is .Some(tw) {
+                self_.process_node(self__cx, tw, mut hooks)
+                self_.scanned[tw] = true
+            }
+        }
+    }
+    let id = self_.push_scope(self__cx, node, mut hooks)
+    self_.process_children(self__cx, node, mut hooks)
+    self_.pop_scope(self__cx, id, mut hooks)
+    true
+}
+
+priv fn VariableForce.process_send(mut self_: VariableForce, self__cx: VariableForceCx, node: u64) {
+    if !(self__cx.tree.nodes[node].name == b"binding") { return }
+    if self__cx.tree.child_node(node, 2) is .Some(args) && !parser_childless(self__cx.tree, args) { return }
+    for v in self_.accessible_variables(self__cx) { self_.variable_reference(self__cx, v, node) }
+}
+
+priv fn VariableForce.mark_assignments_as_referenced_in_loop(mut self_: VariableForce, self__cx: VariableForceCx, node: u64) needs { std.sys.Env } {
+    let names: Vec<[u8]> = []
+    let asgn_nodes: Vec<u64> = []
+    for d in self__cx.tree.descendants(node) {
+        match self__cx.tree.ty(d) {
+            .Lvar => names.push(self__cx.tree.nodes[d].name)
+            .Lvasgn => asgn_nodes.push(d)
+            .OpAsgn | .OrAsgn | .AndAsgn => {
+                if self__cx.tree.child_node(d, 0) is .Some(l) && self__cx.tree.ty(l) == .Lvasgn { names.push(self__cx.tree.nodes[l].name) }
+            }
+            _ => {}
+        }
+    }
+    for name in names {
+        let .Some(var) = self_.find_variable(self__cx, name) else { continue }
+        // `Array#include?` compares nodes structurally.
+        let loop_assignments: Vec<u64> = []
+        for a in self_.variables[var].assignments {
+            let an = self_.assignments[a].node
+            for n in asgn_nodes {
+                if self__cx.tree.parser_eq(n, an) {
+                    loop_assignments.push(a)
+                    break
+                }
+            }
+        }
+        if loop_assignments.is_empty() { continue }
+        for a in loop_assignments {
+            if conditional_ancestor(self__cx.tree, self_.assignments[a].node) { self_.assignment_reference(a, node) }
+        }
+        self_.assignment_reference(loop_assignments[loop_assignments.len() - 1], node)
+    }
+}
+
+priv fn conditional_ancestor(tree: Tree, n: u64) -> bool {
+    let cur = tree.parent(n)
+    while cur is .Some(x) {
+        if tree.ty(x) is .If | .Case | .CaseMatch | .Rescue { return true }
+        cur = tree.parent(x)
+    }
+    false
+}
+
+/// A numeric literal's value as a reduced fraction of two 128-bit integers.
+struct Exact {
+    negative: bool
+    num_hi: u64
+    num_lo: u64
+    den_hi: u64
+    den_lo: u64
+}
+
+/// A numeric literal's value as a reduced fraction (sign, numerator,
+/// denominator), negated if `neg`, so that `1 == 1.0 == 1r` and
+/// `0.5 == 1/2r` as Ruby's `==` has them. `None` when it does not fit (huge,
+/// infinite or NaN), and the caller falls back to `eql?`.
+priv fn exact_value(node: prism.Node, neg: bool) -> Option<Exact> {
+    let out = Exact { negative: false, num_hi: 0, num_lo: 0, den_hi: 0, den_lo: 1 }
+    if node.as_integer_node() is .Some(n) {
+        let v = n.value()
+        let .Some(x) = integer_value(v) else { return .None }
+        out.negative = v.negative
+        out.num_hi = x.0
+        out.num_lo = x.1
+    } else if node.as_rational_node() is .Some(n) {
+        let top = n.numerator()
+        let .Some(x) = integer_value(top) else { return .None }
+        let .Some(y) = integer_value(n.denominator()) else { return .None }
+        if y.0 == 0 && y.1 == 0 { return .None }
+        out.negative = top.negative
+        out.num_hi = x.0
+        out.num_lo = x.1
+        out.den_hi = y.0
+        out.den_lo = y.1
+        // Prism reduces a literal's fraction.
+        if x.0 == 0 && y.0 == 0 {
+            let a = x.1
+            let b = y.1
+            while b != 0 {
+                let r = a % b
+                a = b
+                b = r
+            }
+            if a > 1 {
+                out.num_lo = x.1 / a
+                out.den_lo = y.1 / a
+            }
+        }
+    } else {
+        let .Some(float) = node.as_float_node() else { return .None }
+        let bits = float.value().to_bits()
+        let exp = (bits >> 52u32) & 0x7ff
+        let frac = bits & 0xfffffffffffff
+        // Infinities and NaN.
+        if exp == 0x7ff { return .None }
+        if exp == 0 && frac == 0 { return .Some(move out) }
+        out.negative = bits >> 63u32 == 1
+        let mant: u64 = if exp == 0 { frac } else { frac | 0x10000000000000 }
+        let e: i64 = if exp == 0 { -1074 } else { exp.to_i64() - 1075 }
+        while mant & 1 == 0 {
+            mant = mant >> 1u32
+            e += 1
+        }
+        if e >= 0 {
+            // A mantissa has at most 53 bits.
+            let width: i64 = 0
+            while width < 64 && mant >> width.to_u32() != 0 { width += 1 }
+            if width + e > 128 { return .None }
+            if e >= 64 {
+                out.num_hi = mant << (e - 64).to_u32()
+            } else {
+                out.num_lo = mant << e.to_u32()
+                if e > 0 { out.num_hi = mant >> (64 - e).to_u32() }
+            }
+        } else {
+            let k = -e
+            if k >= 127 { return .None }
+            out.num_lo = mant
+            out.den_lo = 0
+            if k >= 64 { out.den_hi = 1u64 << (k - 64).to_u32() } else { out.den_lo = 1u64 << k.to_u32() }
+        }
+    }
+    out.negative = (out.num_hi != 0 || out.num_lo != 0) && out.negative != neg
+    .Some(move out)
+}
+
+/// The integer as (high, low) 64-bit halves.
+priv fn integer_value(v: prism.Integer) -> Option<(u64, u64)> {
+    let digits = v.digits()
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..digits.len() {
+        let d = digits[i].to_u64()
+        match i {
+            0 => { lo = d }
+            1 => { lo = lo | d << 32u32 }
+            2 => { hi = d }
+            3 => { hi = hi | d << 32u32 }
+            _ => if d != 0 { return .None }
+        }
+    }
+    .Some((hi, lo))
+}
+
+/// Whether the Parser node has no children at all (`args.children.empty?`
+/// in `process_send`): `nil`, `true`, `false`, `self`, `[]`, `{}`, `()`,
+/// `zsuper`, `retry`, `redo`, anonymous `*`/`**`/`...` forwarding.
+priv fn parser_childless(t: Tree, n: u64) -> bool {
+    for c in t.nodes[n].children {
+        if !(c is .Value(_)) { return false }
+    }
+    let ty = t.nodes[n].ty
+    if ty is .Zsuper | .Splat | .Retry { return true }
+    // `(yield)`, `(super)` (`super()`), `(kwbegin)` (`begin; end`), `[]`,
+    // `{}`, `()`.
+    if ty is .Array | .Hash | .Begin | .Kwbegin | .Yield | .Super { return t.nodes[n].children.is_empty() }
+    let .Some(p) = t.prism(n) else { return false }
+    match p.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .RedoNode | .ForwardingArgumentsNode => true
+        .AssocSplatNode => rs.opt.unwrap(p.as_assoc_splat_node()).value().is_none()
+        // Parser builds an empty string or symbol with a non-quote opening
+        // as a childless `(dstr)` / `(dsym)`: `%()`, `%q()`, `%Q[]`, an empty
+        // heredoc, `:""`, `:''`, `%s()`. `''` and `""` are `(str "")`.
+        .StringNode => {
+            let s = rs.opt.unwrap(p.as_string_node())
+            s.content_loc().as_slice().is_empty() && s.opening_loc() is .Some(o) && !(o.as_slice() == b"\"" || o.as_slice() == b"'")
+        }
+        .InterpolatedStringNode => rs.opt.unwrap(p.as_interpolated_string_node()).parts().is_empty()
+        .SymbolNode => {
+            let s = rs.opt.unwrap(p.as_symbol_node())
+            s.unescaped().is_empty() && s.opening_loc() is .Some(o) && !(o.as_slice() == b":")
+        }
+        // `(xstr)`: empty backticks and `%x()`.
+        .XStringNode => rs.opt.unwrap(p.as_x_string_node()).content_loc().as_slice().is_empty()
+        _ => false
+    }
+}

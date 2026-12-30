@@ -1,0 +1,150 @@
+namespace rn.cops.mixins.method_complexity
+
+fn check_g4(v: f64, want: str) {
+    let got = format_g4(v)
+    assert got == want
+}
+
+test "g4 like c" {
+    check_g4(17.0, "17")
+    check_g4(17.35, "17.35")
+    check_g4(123.25, "123.2")
+    check_g4(123.35, "123.4")
+    check_g4(1234.5, "1234")
+    check_g4(12345.0, "1.234e+04")
+    check_g4(0.5, "0.5")
+    check_g4(2.24, "2.24")
+    check_g4(9999.6, "1e+04")
+    check_g4(156.35, "156.4")
+    check_g4(156.65, "156.6")
+    check_g4(173.35, "173.4")
+    check_g4(0.45, "0.45")
+    check_g4(0.00012345, "0.0001234")
+    check_g4(0.00001, "1e-05")
+    check_g4(100.0, "100")
+    check_g4(17.5, "17.5")
+    check_g4(260.05, "260.0")
+    check_g4(260.45, "260.4")
+    check_g4(1000.5, "1000")
+    check_g4(123.75, "123.8")
+    check_g4(0.15, "0.15")
+    check_g4(10005.0, "1.000e+04")
+    check_g4(10004.0, "1e+04")
+}
+
+test "g4 keeps the sign" {
+    check_g4(-1.0, "-1")
+    check_g4(-0.5, "-0.5")
+    check_g4(-0.0, "-0")
+    check_g4(0.0, "0")
+}
+
+/// A configuration's part in [messages]: the target version, whether the
+/// engine is `parser_prism`, `Max` and `AllowedMethods`.
+struct Setup {
+    version: f64
+    prism_engine: bool
+    max: rn.config.value.Value
+    allowed: Vec<str>
+}
+
+/// Ruby 2.7 under the Parser gem, the defaults without a `.rubocop.yml`.
+fn setup(move max: rn.config.value.Value) -> Setup {
+    Setup { version: 2.7, prism_engine: false, max: move max, allowed: [] }
+}
+
+/// The messages of `kind` for `src`.
+fn messages(kind: Kind, name: str, c: Setup, src: [u8]) -> Vec<str> needs { prism.C, rx.Cache, std.sys.Env } {
+    let params: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    params.insert(rn.config.value.Value.Str("Max"), c.max.clone())
+    if c.allowed.len() > 0 {
+        let list: Vec<rn.config.value.Value> = []
+        for a in c.allowed { list.push(rn.config.value.Value.Str(a.clone())) }
+        params.insert(rn.config.value.Value.Str("AllowedMethods"), rn.config.value.Value.Array(move list))
+    }
+    let cop_config = rn.config.config.CopConfig { name: name.clone(), params: move params }
+    let out: Vec<str> = []
+    match move Configured.new(kind, name, cop_config) {
+        .Ok(cop) => {
+            let source = rn.source.SourceFile.from_bytes("/t.rb", src.to_vec())
+            let tree = prism.parse(source.raw, prism.Version.Latest)
+            let ctx = Ctx {
+                src: source.raw,
+                ruby34: c.prism_engine && c.version >= 3.4,
+                prism: c.prism_engine,
+                legacy_static_regexp: !c.prism_engine && c.version < 3.3,
+                path: "/t.rb",
+            }
+            let found = cop.scan(ctx, source, tree)
+            for o in found.offenses { out.push(o.message.clone()) }
+        }
+        .Err(_) => assert false
+    }
+    move out
+}
+
+fn check_one(got: Vec<str>, want: str) {
+    assert got.len() == 1
+    assert got[0] == want
+}
+
+test "static regexp matches in abc size" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let src = b"def f(s); /#{\"a\"}/ =~ s; x ||= /#{(\"b\")}/ =~ s; end"
+        let versions: [f64; 3] = [3.2, 3.3, 3.3]
+        let engines: [bool; 3] = [false, false, true]
+        let expected: [str; 3] = ["<1, 0, 1> 1.41", "<2, 2, 1> 3", "<2, 2, 1> 3"]
+        for i in 0..3 {
+            let c = setup(rn.config.value.Value.Int(0))
+            c.version = versions[i]
+            c.prism_engine = engines[i]
+            let got = messages(Kind.AbcSize, "Metrics/AbcSize", c, src)
+            check_one(got, "Assignment Branch Condition size for `f` is too high. [${expected[i]}/0]")
+        }
+    }
+}
+
+/// Parser's buffer is UTF-8 whatever the source encoding: `def lat\xE9`
+/// in a Latin-1 file is named `laté` (upstream 1.92.3's messages).
+test "latin1 method names" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let src = b"# encoding: iso-8859-1\ndef lat\xe9\n  a if b\nend\n"
+        let abc = "Metrics/AbcSize"
+        check_one(messages(Kind.AbcSize, abc, setup(rn.config.value.Value.Int(0)), src), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/0]")
+        check_one(messages(Kind.AbcSize, abc, setup(rn.config.value.Value.Int(-1)), src), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-1]")
+        check_one(messages(Kind.AbcSize, abc, setup(rn.config.value.Value.Float(-0.0)), src), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-0]")
+        let cyc = "Metrics/CyclomaticComplexity"
+        check_one(messages(Kind.Cyclomatic, cyc, setup(rn.config.value.Value.Int(0)), src), "Cyclomatic complexity for `laté` is too high. [2/0]")
+        check_one(messages(Kind.Cyclomatic, cyc, setup(rn.config.value.Value.Int(-1)), src), "Cyclomatic complexity for `laté` is too high. [2/-1]")
+        let per = "Metrics/PerceivedComplexity"
+        check_one(messages(Kind.Perceived, per, setup(rn.config.value.Value.Int(0)), src), "Perceived complexity for `laté` is too high. [2/0]")
+        check_one(messages(Kind.Perceived, per, setup(rn.config.value.Value.Int(-1)), src), "Perceived complexity for `laté` is too high. [2/-1]")
+    }
+}
+
+/// A `define_method` name is a literal's value: its source characters are
+/// transcoded, its escapes are not decoded again (a unicode escape of é is
+/// é, not mojibake), and `AllowedMethods` sees the same name.
+test "latin1 define_method names" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let src = b"# encoding: iso-8859-1\ndefine_method(\"\x5cu00e9\") { a if b }\ndefine_method(:\xe9x) { a if b }\ndefine_method(\"\x5cu00e9y\") { a if b }\ndefine_method('\xe9z') { a if b }\n"
+        let name = "Metrics/CyclomaticComplexity"
+        let got = messages(Kind.Cyclomatic, name, setup(rn.config.value.Value.Int(0)), src)
+        assert got.len() == 4
+        assert got[0] == "Cyclomatic complexity for `é` is too high. [2/0]"
+        assert got[1] == "Cyclomatic complexity for `éx` is too high. [2/0]"
+        assert got[2] == "Cyclomatic complexity for `éy` is too high. [2/0]"
+        assert got[3] == "Cyclomatic complexity for `éz` is too high. [2/0]"
+        let c = setup(rn.config.value.Value.Int(0))
+        c.allowed = ["é", "éx"]
+        let got = messages(Kind.Cyclomatic, name, c, src)
+        assert got.len() == 2
+        assert got[0] == "Cyclomatic complexity for `éy` is too high. [2/0]"
+        assert got[1] == "Cyclomatic complexity for `éz` is too high. [2/0]"
+    }
+}
+
+test "round2 like ruby" {
+    assert round2(std.f64.sqrt(5.0)) == 2.24
+    assert round2(std.f64.sqrt(153.0)) == 12.37
+}

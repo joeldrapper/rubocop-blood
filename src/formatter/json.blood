@@ -1,0 +1,453 @@
+// `JSONFormatter`, written as it goes instead of building a hash.
+//
+// Upstream writes the whole document in `finished`; this formatter streams
+// it when it is the only writer of its output, and otherwise collects it in
+// memory and writes it in `finished`, so that output shared with other
+// formatters interleaves as upstream's does.
+namespace rn.formatter.json
+
+/// The `metadata` object: the Ruby and RuboCop the run claims to be.
+@derive(Eq)
+pub struct JsonMetadata {
+    pub rubocop_version: str
+    pub ruby_engine: str
+    pub ruby_version: str
+    /// `RUBY_PATCHLEVEL.to_s`.
+    pub ruby_patchlevel: str
+    pub ruby_platform: str
+}
+
+/// RuboCop 1.92.3 on the Ruby the project pins (3.3.6p108, x86_64-linux).
+pub fn JsonMetadata.default() -> JsonMetadata {
+    JsonMetadata {
+        rubocop_version: "1.92.3"
+        ruby_engine: "ruby"
+        ruby_version: "3.3.6"
+        ruby_patchlevel: "108"
+        ruby_platform: "x86_64-linux"
+    }
+}
+
+/// `file_problems` waiting for their `file_finished`: the entry's
+/// `errors`/`warnings` members and how many of each.
+priv struct Problems {
+    members: std.bytes.Bytes
+    errors: u64
+    warnings: u64
+}
+
+pub struct JsonFormatter {
+    /// The document so far, as much of it as is held back.
+    priv buf: std.bytes.Bytes
+    priv pwd: str
+    priv metadata: JsonMetadata
+    priv offense_count: u64
+    priv target_file_count: Option<u64>
+    priv files_written: u64
+    priv started_: bool
+    priv problems: Map<str, Problems>
+    priv error_count: u64
+    priv warning_count: u64
+    /// What generating the document raises (a message or replacement that is
+    /// not UTF-8), found on the way.
+    priv error: Option<rn.rstring.RubyError>
+}
+
+/// How much of the document a formatter that has its output to itself holds
+/// back before it writes as it goes. Upstream writes nothing when generating
+/// the document raises; past this size rubocop-native has already written the
+/// start of it.
+const STREAM_AFTER: u64 = 64 << 20
+
+pub fn JsonFormatter.new(opts: rn.formatter.FormatterOptions) -> JsonFormatter {
+    JsonFormatter {
+        buf: std.bytes.Bytes.new()
+        pwd: opts.pwd.clone()
+        metadata: opts.metadata.clone()
+        offense_count: 0
+        target_file_count: .None
+        files_written: 0
+        started_: false
+        problems: Map.new()
+        error_count: 0
+        warning_count: 0
+        error: .None
+    }
+}
+
+/// The document is held back, as upstream writes it all in `finished` (where
+/// generating it can raise and write nothing); only a formatter with its
+/// output to itself writes a large document as it goes (`STREAM_AFTER`).
+priv fn JsonFormatter.emit(mut self_: JsonFormatter, mut out: rn.formatter.Output) {
+    if out.exclusive && self_.buf.len() >= STREAM_AFTER {
+        out.buf.push_bytes(self_.buf.view_of())
+        self_.buf.clear()
+    }
+}
+
+/// Generating the document raises `e` (in upstream's `finished`).
+priv fn JsonFormatter.give_up(mut self_: JsonFormatter, e: rn.rstring.RubyError) {
+    self_.error = .Some(e.clone())
+    self_.buf.clear()
+}
+
+/// Makes sure the document has begun (upstream builds the metadata in the
+/// constructor, so it is there even without `started`).
+priv fn JsonFormatter.begin_(mut self_: JsonFormatter, mut out: rn.formatter.Output) {
+    if self_.started_ { return }
+    self_.started_ = true
+    self_.buf.push_str("{\"metadata\":{\"rubocop_version\":")
+    string(mut self_.buf, self_.metadata.rubocop_version)
+    self_.buf.push_str(",\"ruby_engine\":")
+    string(mut self_.buf, self_.metadata.ruby_engine)
+    self_.buf.push_str(",\"ruby_version\":")
+    string(mut self_.buf, self_.metadata.ruby_version)
+    self_.buf.push_str(",\"ruby_patchlevel\":")
+    string(mut self_.buf, self_.metadata.ruby_patchlevel)
+    self_.buf.push_str(",\"ruby_platform\":")
+    string(mut self_.buf, self_.metadata.ruby_platform)
+    self_.buf.push_str("},\"files\":[")
+    self_.emit(mut out)
+}
+
+/// A JSON string as Ruby's json 2.7 generator writes it: `"` `\` and control
+/// characters escaped (`\b \f \n \r \t`, else `\u00XX`), nothing else (no
+/// `/`, no non-ASCII escaping).
+pub fn string(mut w: std.bytes.Bytes, s: str) {
+    bytes_string(mut w, s)
+}
+
+/// A Ruby string as json 2.7.2's generator writes it, or the
+/// `JSON::GeneratorError` it raises. A binary string is exported to UTF-8
+/// first, which only works when Ruby takes it for ASCII; a string Ruby takes
+/// for ASCII (rightly or not: `format` of a binary string) is copied as is,
+/// any other is checked as UTF-8 character by character
+/// (`convert_UTF8_to_JSON`), the first bad character deciding the message.
+priv fn ruby_string(mut w: std.bytes.Bytes, s: rn.rstring.RStr) fails { rn.rstring.RubyError } {
+    if s.cr() != .SevenBit { check_utf8(s.bytes)? }
+    bytes_string(mut w, s.bytes)
+}
+
+priv fn generator_error(message: str) -> rn.rstring.RubyError {
+    rn.rstring.RubyError { class: "JSON::GeneratorError", message: message.clone() }
+}
+
+/// The bytes of a string json 2.7.2's generator does not take for ASCII:
+/// `trailingBytesForUTF8` and `isLegalUTF8` of the ConvertUTF code it uses.
+priv fn check_utf8(s: [u8]) fails { rn.rstring.RubyError } {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c < 0x80 {
+            i += 1
+            continue
+        }
+        let len: u64 = if c >= 0xFC {
+            6
+        } else if c >= 0xF8 {
+            5
+        } else if c >= 0xF0 {
+            4
+        } else if c >= 0xE0 {
+            3
+        } else if c >= 0xC0 {
+            2
+        } else {
+            1
+        }
+        if i + len > s.len() { fail generator_error("partial character in source, but hit end") }
+        if !legal_utf8(s[i..i + len]) { fail generator_error("source sequence is illegal/malformed utf-8") }
+        i += len
+    }
+}
+
+/// ConvertUTF's `isLegalUTF8`.
+priv fn legal_utf8(src: [u8]) -> bool {
+    let first = src[0]
+    let len = src.len()
+    if len > 4 { return false }
+    if len >= 2 {
+        for i in 2..len {
+            if src[i] < 0x80 || src[i] > 0xBF { return false }
+        }
+        let a = src[1]
+        if a > 0xBF { return false }
+        let ok = if first == 0xE0 {
+            a >= 0xA0
+        } else if first == 0xED {
+            a <= 0x9F
+        } else if first == 0xF0 {
+            a >= 0x90
+        } else if first == 0xF4 {
+            a <= 0x8F
+        } else {
+            a >= 0x80
+        }
+        if !ok { return false }
+    }
+    if first >= 0x80 && first < 0xC2 { return false }
+    first <= 0xF4
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }
+
+priv fn bytes_string(mut w: std.bytes.Bytes, s: [u8]) {
+    w.push_byte('"')
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        w.push_bytes(s[start..i])
+        start = i + 1
+        w.push_byte('\\')
+        if b == '"' || b == '\\' {
+            w.push_byte(b)
+        } else if b == '\n' {
+            w.push_byte('n')
+        } else if b == '\r' {
+            w.push_byte('r')
+        } else if b == '\t' {
+            w.push_byte('t')
+        } else if b == 8 {
+            w.push_byte('b')
+        } else if b == 12 {
+            w.push_byte('f')
+        } else {
+            w.push_str("u00")
+            w.push_byte(hex_digit(b >> 4))
+            w.push_byte(hex_digit(b & 15))
+        }
+    }
+    w.push_bytes(s[start..])
+    w.push_byte('"')
+}
+
+priv fn boolean(mut w: std.bytes.Bytes, b: bool) {
+    w.push_str(if b { "true" } else { "false" })
+}
+
+priv fn member(mut w: std.bytes.Bytes, key: str, n: u64) {
+    w.push_str(key)
+    w.push_u64(n)
+}
+
+/// `hash_for_offense`, or what generating it raises.
+priv fn offense(mut w: std.bytes.Bytes, o: rn.offense.Offense, source: rn.source.SourceFile) fails { rn.rstring.RubyError } {
+    if o.source is .Some(own) {
+        offense_in(mut w, o, own)?
+    } else {
+        offense_in(mut w, o, source)?
+    }
+}
+
+priv fn offense_in(mut w: std.bytes.Bytes, o: rn.offense.Offense, source: rn.source.SourceFile) fails { rn.rstring.RubyError } {
+    w.push_str("{\"severity\":")
+    string(mut w, o.severity.name())
+    w.push_str(",\"message\":")
+    if o.message_state is .Some(_) {
+        ruby_string(mut w, o.message_rstr())?
+    } else {
+        string(mut w, o.message)
+    }
+    w.push_str(",\"cop_name\":")
+    string(mut w, o.cop_name)
+    w.push_str(",\"corrected\":")
+    boolean(mut w, o.is_corrected())
+    w.push_str(",\"correctable\":")
+    boolean(mut w, o.is_correctable())
+    // hash_for_location; a global offense is at NO_LOCATION (1:0, size 0).
+    let line: u64 = 1
+    let col: u64 = 0
+    let last_line: u64 = 1
+    let last_col: u64 = 0
+    let length: u64 = 0
+    if !o.global {
+        let start = source.line_index().line_col(o.begin)
+        let stop = source.line_index().line_col(o.end)
+        line = start.0
+        col = start.1
+        last_line = stop.0
+        last_col = stop.1
+        length = source.line_index().char_len(o.begin, o.end)
+    }
+    member(mut w, ",\"location\":{\"start_line\":", line)
+    member(mut w, ",\"start_column\":", col + 1)
+    member(mut w, ",\"last_line\":", last_line)
+    member(mut w, ",\"last_column\":", if last_col == 0 { 1 } else { last_col })
+    member(mut w, ",\"length\":", length)
+    member(mut w, ",\"line\":", line)
+    member(mut w, ",\"column\":", col + 1)
+    w.push_byte('}')
+    if o.disabled {
+        w.push_str(",\"suppressed\":true,\"justification\":")
+        if o.justification is .Some(j) {
+            string(mut w, j)
+        } else {
+            w.push_str("null")
+        }
+    }
+    if o.edits.len() > 0 {
+        w.push_str(",\"correction\":{\"safe\":")
+        boolean(mut w, o.correction_safe)
+        w.push_str(",\"edits\":[")
+        for i in 0..o.edits.len() {
+            if i > 0 { w.push_byte(',') }
+            let begin = o.edits[i].begin
+            let end = o.edits[i].end
+            let start = source.line_index().line_col(begin)
+            let stop = source.line_index().line_col(end)
+            member(mut w, "{\"start_line\":", start.0)
+            member(mut w, ",\"start_column\":", start.1 + 1)
+            member(mut w, ",\"last_line\":", stop.0)
+            member(mut w, ",\"last_column\":", if stop.1 == 0 { 1 } else { stop.1 })
+            member(mut w, ",\"begin_pos\":", source.line_index().char_offset(begin))
+            member(mut w, ",\"end_pos\":", source.line_index().char_offset(end))
+            w.push_str(",\"replacement\":")
+            match o.edits[i].replacement_json {
+                .Some(json) => {
+                    match json {
+                        .Object(text) => w.push_str(text)
+                        .String(state) => ruby_string(mut w, rn.rstring.RStr.new(o.edits[i].replacement.clone(), state))?
+                    }
+                }
+                // The replacement's bytes; not valid UTF-8 only from a binary
+                // source, where Ruby's string is binary too.
+                .None => ruby_string(mut w, rn.rstring.RStr.new(o.edits[i].replacement.clone(), rn.rstring.State.BINARY))?
+            }
+            w.push_byte('}')
+        }
+        w.push_str("]}")
+    }
+    w.push_byte('}')
+}
+
+/// How far the `((?::\d+)*)` after a path reaches from `at`.
+priv fn suffix_end(m: [u8], at: u64) -> u64 {
+    let end = at
+    while end < m.len() && m[end] == ':' {
+        let digits = end + 1
+        while digits < m.len() && m[digits] >= '0' && m[digits] <= '9' {
+            digits += 1
+        }
+        if digits == end + 1 { break }
+        end = digits
+    }
+    end
+}
+
+/// `m` with every `/#{Regexp.escape(abs)}((?::\d+)*)/` replaced by `shown` and
+/// the suffix, or removed when `keep` is false.
+priv fn replace_path(m: str, abs: str, shown: str, keep: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try m.find_from(abs, at)) is .Ok(i) {
+        out.push(m[at..i])
+        let after = i + abs.len()
+        let end = suffix_end(m, after)
+        if keep {
+            out.push(shown)
+            out.push(m[after..end])
+        }
+        at = end
+    }
+    out.push(m[at..])
+    out
+}
+
+/// `hash_for_problems` for one list: messages that only differ in the file's
+/// location suffix (`/abs/path:12:3`) are reported once, and the absolute
+/// path is shown as the smart path.
+priv fn problem_list(messages: [str], abs: str, shown: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for m in messages {
+        if !seen.insert(replace_path(m, abs, shown, false)) { continue }
+        out.push(replace_path(m, abs, shown, true))
+    }
+    out
+}
+
+pub fn JsonFormatter.started(mut self_: JsonFormatter, mut out: rn.formatter.Output, target_files: [str]) {
+    self_.target_file_count = .Some(target_files.len())
+    self_.begin_(mut out)
+}
+
+priv fn problem_member(mut w: std.bytes.Bytes, key: str, list: [str], abs: str, shown: str) -> u64 {
+    if list.len() == 0 { return 0 }
+    let messages = problem_list(list, abs, shown)
+    w.push_str(",\"")
+    w.push_str(key)
+    w.push_str("\":[")
+    for i in 0..messages.len() {
+        if i > 0 { w.push_byte(',') }
+        string(mut w, messages[i])
+    }
+    w.push_byte(']')
+    messages.len()
+}
+
+pub fn JsonFormatter.file_problems(mut self_: JsonFormatter, path: str, errors: [str], warnings: [str]) needs { std.sys.Fs } {
+    let members = std.bytes.Bytes.new()
+    let error_count: u64 = 0
+    let warning_count: u64 = 0
+    if errors.len() > 0 || warnings.len() > 0 {
+        let abs = std.text.from_utf8_lossy(rn.formatter.path.bytes(path))
+        let shown = std.text.from_utf8_lossy(rn.formatter.path.smart_path(path, self_.pwd))
+        error_count = problem_member(mut members, "errors", errors, abs, shown)
+        warning_count = problem_member(mut members, "warnings", warnings, abs, shown)
+    }
+    self_.problems.insert(path.clone(), Problems { members: move members, errors: error_count, warnings: warning_count })
+}
+
+pub fn JsonFormatter.file_finished(mut self_: JsonFormatter, mut out: rn.formatter.Output, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Fs } {
+    self_.begin_(mut out)
+    if self_.error.is_some() { return }
+    if self_.files_written > 0 { self_.buf.push_byte(',') }
+    self_.files_written += 1
+    self_.buf.push_str("{\"path\":")
+    let shown = rn.formatter.path.smart_path(path, self_.pwd)
+    if (try ruby_string(mut self_.buf, rn.rstring.RStr.utf8(shown))) is .Err(e) {
+        self_.give_up(e)
+        return
+    }
+    self_.buf.push_str(",\"offenses\":[")
+    for i in 0..offenses.len() {
+        if i > 0 { self_.buf.push_byte(',') }
+        if (try offense(mut self_.buf, offenses[i], source)) is .Err(e) {
+            self_.give_up(e)
+            return
+        }
+    }
+    self_.buf.push_byte(']')
+    if self_.problems.remove(path) is .Some(p) {
+        self_.error_count += p.errors
+        self_.warning_count += p.warnings
+        self_.buf.push_bytes(p.members.view_of())
+    }
+    self_.buf.push_byte('}')
+    self_.offense_count += offenses.len()
+    self_.emit(mut out)
+}
+
+pub fn JsonFormatter.finished(mut self_: JsonFormatter, mut out: rn.formatter.Output, inspected_files: [str]) fails { rn.rstring.RubyError } {
+    self_.begin_(mut out)
+    if std.mem.replace(mut self_.error, .None) is .Some(e) {
+        // Upstream generates the document here and raises: it writes nothing.
+        self_.buf.clear()
+        fail e.clone()
+    }
+    member(mut self_.buf, "],\"summary\":{\"offense_count\":", self_.offense_count)
+    if self_.target_file_count is .Some(t) {
+        member(mut self_.buf, ",\"target_file_count\":", t)
+    }
+    member(mut self_.buf, ",\"inspected_file_count\":", inspected_files.len())
+    if self_.error_count > 0 {
+        member(mut self_.buf, ",\"error_count\":", self_.error_count)
+    }
+    if self_.warning_count > 0 {
+        member(mut self_.buf, ",\"warning_count\":", self_.warning_count)
+    }
+    self_.buf.push_str("}}")
+    out.buf.push_bytes(self_.buf.view_of())
+    self_.buf.clear()
+}

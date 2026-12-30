@@ -1,0 +1,166 @@
+/// Upstream's `FirstElementLineBreak` mixin
+/// (`lib/rubocop/cop/mixin/first_element_line_break.rb`), shared by
+/// `Layout/FirstArrayElementLineBreak`, `Layout/FirstHashElementLineBreak`,
+/// `Layout/FirstMethodArgumentLineBreak` and
+/// `Layout/FirstMethodParameterLineBreak`.
+///
+/// # API
+///
+/// A cop builds one [`FirstElementLineBreak`] per file with its name and
+/// message, calls one of the two checks for every node its upstream
+/// callback checks, and returns [`FirstElementLineBreak::into_offenses`]:
+///
+/// - [`FirstElementLineBreak::check_children_line_break`]`(start, children,
+///   ignore_last)` is `check_children_line_break(node, children, start =
+///   node, ignore_last:)`. `start` is the byte offset of the node whose
+///   first line counts (upstream's `start`, which every caller leaves as
+///   `node`): `on_array` and `on_hash` pass the collection's start.
+/// - [`FirstElementLineBreak::check_method_line_break`]`(node, children,
+///   ignore_last)` is `check_method_line_break(node, children,
+///   ignore_last:)`: the same check, only when the call or definition
+///   starting at byte `node` uses parentheses ([`method_uses_parens`]).
+///   `on_send`/`on_csend`/`on_super` and `on_def`/`on_defs` use it.
+///
+/// `ignore_last` is the cop's `AllowMultilineFinalElement`
+/// (`!!cop_config['AllowMultilineFinalElement']`). Cop-specific guards
+/// (`AllowImplicitArrayLiterals`, `AllowedMethods`, a hash's `loc.begin`)
+/// stay in the cops; [`line_prefix_ends_with`] is the regexp test both
+/// `method_uses_parens?` and `FirstArrayElementLineBreak#assignment_on_same_line?`
+/// make.
+///
+/// `children` are the byte ranges (`(begin, end)` into `SourceFile::raw`)
+/// of the Parser children upstream passes, in upstream's order; [`spans`]
+/// makes them from Prism nodes. The cop must reproduce Parser's list, which
+/// is not always one Prism field: a method call's arguments end with its
+/// `&block` (a Parser `block_pass`, which Prism keeps apart as
+/// `CallNode#block`), and when the last one is a brace-less hash it is
+/// replaced by its pairs (`args.concat(args.pop.children)`); a `def`'s
+/// parameters are Prism's `ParametersNode` groups merged back into source
+/// order.
+///
+/// The offense is the first element by line (`first_by_line`), with
+/// upstream's correction `EmptyLineCorrector.insert_before(corrector, min)`:
+/// a `"\n"` inserted before the element (a [`Corrector`] `insert_before`,
+/// so it combines with other cops' insertions at the same position). A
+/// second offense at a range already reported is dropped, as
+/// `Cop::Base#add_offense` does.
+///
+/// # Lines
+///
+/// `first_line`/`last_line` are the lines of a range's start and end
+/// offsets (Parser's `Range#last_line` is the line of `end_pos`); a
+/// heredoc's range is its opener (`<<~X`) in both Parser and Prism, so its
+/// body never counts.
+namespace rn.cops.mixins.first_element_line_break
+
+/// The byte ranges of `nodes`, as the `children` of the checks.
+pub fn spans(nodes: [prism.Node]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        let l = n.location()
+        out.push((l.start(), l.end()))
+    }
+    move out
+}
+
+/// `node.source_range.source_line[0...limit.loc.column]` matches
+/// `/\s*<ch>\s*$/`: the text of the line holding byte `node`, cut at the
+/// character column of byte `limit` (which may be on another, longer or
+/// shorter, line), ends with `ch` followed only by whitespace (Ruby's `\s`).
+pub fn line_prefix_ends_with(src: rn.source.SourceFile, node: u64, limit: u64, ch: u32) -> bool {
+    let line = src.line_text(rn.cops.util.line0(src, node))
+    let column = rn.cops.util.column(src, limit)
+    let taken: u64 = 0
+    let last: u32 = 0
+    let found = false
+    for c in line.chars() {
+        if taken >= column { break }
+        taken += 1
+        let n = c + 0u32
+        if n < 128 && rn.cops.util.is_space(n.to_u8()) { continue }
+        last = n
+        found = true
+    }
+    found && last == ch
+}
+
+/// `method_uses_parens?(node, limit)`: the call or definition starting at
+/// byte `node` has an opening parenthesis right before the column of its
+/// first child (starting at byte `limit`).
+pub fn method_uses_parens(src: rn.source.SourceFile, node: u64, limit: u64) -> bool { line_prefix_ends_with(src, node, limit, '(') }
+
+@derive(Copy)
+pub struct FirstElementLineBreakCx {
+    cop_name: view str
+    message: view str
+    src: view rn.source.SourceFile
+}
+
+/// The mixin's state for one cop and one file.
+pub struct FirstElementLineBreak {
+    offenses: Vec<rn.offense.Offense>
+    /// `Cop::Base#add_offense` drops a second offense at a reported range.
+    seen: Set<(u64, u64)>
+}
+
+pub fn FirstElementLineBreak.new(cop_name: str, message: str, src: rn.source.SourceFile) -> (FirstElementLineBreak, FirstElementLineBreakCx) {
+    (FirstElementLineBreak { offenses: [], seen: Set.new() }, FirstElementLineBreakCx { cop_name, message, src })
+}
+
+/// The offenses added so far.
+pub fn FirstElementLineBreak.into_offenses(move self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx) -> Vec<rn.offense.Offense> { self_.offenses }
+
+/// `check_method_line_break(node, children, ignore_last:)`, for the call
+/// or definition starting at byte `node`.
+pub fn FirstElementLineBreak.check_method_line_break(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, node: u64, children: [(u64, u64)], ignore_last: bool) {
+    if children.is_empty() { return }
+    let (first, _) = children[0]
+    if !method_uses_parens(self__cx.src, node, first) { return }
+    self_.check_children_line_break(self__cx, node, children, ignore_last)
+}
+
+/// `check_children_line_break(node, children, start = node,
+/// ignore_last:)`; `start` is the byte offset of upstream's `start`.
+pub fn FirstElementLineBreak.check_children_line_break(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, start: u64, children: [(u64, u64)], ignore_last: bool) {
+    if children.is_empty() { return }
+    // first_by_line(children): `min_by` keeps the first of equal lines.
+    // last_line(nodes, ignore_last:): the last line of any child, or the
+    // last first line with `ignore_last` (so a multi-line final element
+    // does not count).
+    let min_at: u64 = 0
+    let min_line: u64 = 0
+    let last_line: u64 = 0
+    for i in 0..children.len() {
+        let (b, e) = children[i]
+        let first = rn.cops.util.line0(self__cx.src, b)
+        if i == 0 || first < min_line {
+            min_at = i
+            min_line = first
+        }
+        let last = if ignore_last { first } else { rn.cops.util.line0(self__cx.src, e) }
+        if last > last_line { last_line = last }
+    }
+    let line = rn.cops.util.line0(self__cx.src, start)
+    if line != min_line { return }
+    if line == last_line { return }
+    let (begin, end) = children[min_at]
+    add_offense(mut self_, self__cx, begin, end)
+}
+
+/// `add_offense(min) { |corrector| EmptyLineCorrector.insert_before(corrector, min) }`.
+fn add_offense(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, begin: u64, end: u64) {
+    if self_.seen.contains((begin, end)) { return }
+    let _ = self_.seen.insert((begin, end))
+    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
+    // A node's range is always within the source.
+    let _ = corrector.insert_before(begin, end, b"\n")
+    self_.offenses.push(rn.offense.Offense {
+        cop_name: self__cx.cop_name.to_owned(),
+        message: self__cx.message.to_owned(),
+        begin,
+        end,
+        correctable: true,
+        corrector: .Some(move corrector),
+        ..rn.offense.Offense.default()
+    })
+}

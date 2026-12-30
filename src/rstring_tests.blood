@@ -1,0 +1,171 @@
+namespace rn.rstring
+
+priv fn joined(a: str, raw: [u8], b: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(a)
+    out.push_bytes(raw)
+    out.push_str(b)
+    out
+}
+
+priv fn owned(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}
+
+test "spelling round trips" {
+    let e9: [u8; 1] = [0xE9]
+    let fffe: [u8; 2] = [0xFF, 0xFE]
+    let cases: Vec<Vec<u8>> = [
+        owned("plain"),
+        joined("a", e9, "b"),
+        joined("", fffe, ""),
+        owned("icon \u{F729} here"),
+        joined("\u{F729}", e9, ""),
+        owned("caf\u{e9}"),
+    ]
+    for bytes in cases { assert unspell(spell(bytes)) == bytes }
+    assert spell("plain") == "plain"
+    assert spell("caf\u{e9}") == "caf\u{e9}"
+    // A genuine U+F729 and the raw byte 0x29 spell differently.
+    assert spell("\u{F729}") != spell(")")
+    assert spell("\u{F729}") != "\u{F729}"
+}
+
+/// Writes an empty file at `path`; false where the filesystem refuses the
+/// name (APFS takes only UTF-8).
+priv fn touch(path: [u8]) -> bool needs { std.sys.Fs } {
+    let empty: Vec<u8> = []
+    (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(path), empty)).is_ok()
+}
+
+priv fn mkdir(path: [u8]) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(path))).is_ok()
+}
+
+priv fn is_path(found: std.path.OsPath, want: [u8]) -> bool { found.view_of() == want }
+
+test "os paths round trip" {
+    provide { std.sys.Host } {
+        let ff: [u8; 1] = [0xFF]
+        let cases: Vec<Vec<u8>> = [
+            owned("/a/plain.rb"),
+            joined("/a/bad", ff, ".rb"),
+            owned("/a/icon\u{F729}.rb"),
+            owned("/a/caf\u{e9}.rb"),
+        ]
+        for bytes in cases {
+            let text = os_text(bytes)
+            assert is_path(os_path(text), bytes)
+            assert is_path(fs_path(text), bytes)
+        }
+        assert os_text("/a/b.rb") == "/a/b.rb"
+        // Valid private-use names are their own text, as configs spell them.
+        assert os_text("/a/icon\u{F729}\u{F7FF}.rb") == "/a/icon\u{F729}\u{F7FF}.rb"
+        assert !path_is_raw("/a/icon\u{F729}.rb")
+        assert path_is_raw(os_text(joined("/a/", ff, "")))
+        assert !path_is_raw("/a/\u{F7EF}\u{F79F}\u{F7BF}")
+        // Bytewise, as Ruby sorts: 0xFF after any UTF-8 lead byte.
+        let raw = os_text(joined("a", ff, ""))
+        let emoji = "a\u{1F600}"
+        assert std.bytes.cmp(raw, emoji) == Ordering.Less
+        assert cmp_unspelled(raw, emoji) == Ordering.Greater
+    }
+}
+
+test "a valid name with a raw byte character is found" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("rstring-f7ff")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let name = "$dir/x\u{F7FF}.rb"
+        assert touch(name)
+        let text = os_text(name)
+        assert is_path(fs_path(text), name)
+        assert is_path(os_path(text), name)
+        assert !path_is_raw(text)
+        assert raw_path_bytes(text).is_none()
+        assert raw_path_bytes("not \u{F7FF} a path").is_none()
+        // A raw-byte name inside a valid private-use directory.
+        let sub = "$dir/w\u{F7FF}"
+        assert mkdir(sub)
+        let fe: [u8; 1] = [0xFE]
+        let bad = joined("$sub/bad", fe, ".rb")
+        if touch(bad) {
+            assert is_path(fs_path(os_text(bad)), bad)
+            let rdir = joined("$dir/r", fe, "")
+            assert mkdir(rdir)
+            let glob = "${os_text(rdir)}/**/*.rb"
+            let want = joined("$dir/r", fe, "/**/*.rb")
+            assert raw_path_bytes(glob) == .Some(want)
+            // Both in one name.
+            let mixed = joined("$sub/icon\u{F7FF}", fe, ".rb")
+            assert touch(mixed)
+            assert is_path(fs_path(os_text(mixed)), mixed)
+        }
+        // Valid U+F780 (EF 9E 80) sorts after `é` (C3 A9), as its bytes do.
+        let names = sorted_names([owned("a\u{F780}.yml"), owned("a\u{e9}.yml")])
+        assert names == ["a\u{e9}.yml", "a\u{F780}.yml"]
+        let f780 = "$sub/a\u{F780}.yml"
+        let e9 = "$sub/a\u{e9}.yml"
+        assert touch(f780)
+        assert touch(e9)
+        assert cmp_unspelled(os_text(e9), os_text(f780)) == Ordering.Less
+    }
+}
+
+priv fn bin(b: [u8]) -> RStr { RStr.new(b, State.BINARY) }
+
+priv fn flagged(b: [u8]) -> RStr { RStr.new(b, State.FORMATTED_BINARY) }
+
+priv fn interp(a: RStr, b: RStr, c: RStr) -> RStr {
+    match RStr.interp([a.clone(), b.clone(), c.clone()]) {
+        .Ok(r) => r.clone()
+        .Err(e) => rs.panic(e.message)
+    }
+}
+
+// The outcomes below were measured on Ruby 3.3.6.
+
+test "interpolating a formatted binary string gives broken utf8" {
+    // MessageAnnotator: "#{cop_name}: #{message}".
+    let e9: [u8; 1] = [0xE9]
+    let m = flagged(joined("Redundant escape of ", e9, "."))
+    let r = interp(RStr.utf8("Style/X"), RStr.utf8(": "), m)
+    assert r.enc == Enc.Utf8
+    assert r.check_regexp().is_err()
+}
+
+test "interpolating an honest binary string gives binary" {
+    let e9: [u8; 1] = [0xE9]
+    let m = bin(joined("Redundant ", e9, ""))
+    let r = interp(RStr.utf8("Style/X"), RStr.utf8(": "), m)
+    assert r.enc == Enc.Binary
+    assert r.check_regexp().is_ok()
+    // `"#{message} (#{links})"` with a flagged message is honest binary.
+    let s = interp(flagged(joined("x ", e9, "")), RStr.utf8(" (http://a)"), RStr.utf8(""))
+    assert s.enc == Enc.Binary && s.cr() == Cr.Valid
+}
+
+test "printf checks" {
+    let e9: [u8; 1] = [0xE9]
+    let ascii = RStr.utf8("a.rb")
+    let accented = RStr.utf8("d\u{e9}/a.rb")
+    assert RStr.check_printf([ascii.clone(), bin(e9)]).is_ok()
+    match RStr.check_printf([accented.clone(), bin(e9)]) {
+        .Ok(_) => fail NotFound {}
+        .Err(error) => { assert error == RubyError.incompatible(Enc.Utf8, Enc.Binary) }
+    }
+    assert RStr.check_printf([accented.clone(), flagged(e9)]).is_ok()
+    assert RStr.check_printf([bin(e9), accented.clone()]).is_ok()
+}
+
+test "plus keeps the flag" {
+    let e9: [u8; 1] = [0xE9]
+    match flagged(e9).plus(RStr.utf8(" details")) {
+        .Ok(r) => { assert r.enc == Enc.Binary && r.cr() == Cr.SevenBit }
+        .Err(_) => fail NotFound {}
+    }
+    assert bin(e9).plus(RStr.utf8("d\u{e9}tails")).is_err()
+}

@@ -1,0 +1,792 @@
+/// A port of the parts of Ruby's OptionParser (optparse 0.4.0, Ruby 3.3)
+/// that RuboCop's option definitions exercise: switch styles, abbreviated
+/// long options, `--no-` forms, attached short values, `--opt=value`,
+/// combined short flags, `--`, `POSIXLY_CORRECT`, error messages with
+/// "Did you mean?", `--help` summaries and the officious completion
+/// switches (`--*-completion-bash`, `--*-completion-zsh`).
+///
+/// Upstream quirks kept on purpose:
+/// - A short option that is not defined is completed against the *long*
+///   options, case-sensitively: `-h` is `--help`, `-e` is ambiguous.
+/// - `-f=j` gives the formatter `=j` (the `=` is only special for long
+///   options).
+/// - A required argument takes the next word even when it looks like an
+///   option (`-f -v` is the formatter `-v`).
+namespace rn.cli.optparse
+
+@derive(Copy, Eq)
+pub enum Style {
+    NoArg
+    Required
+    Optional
+    Placed
+}
+
+/// What an argument is matched against and converted to.
+pub enum Pattern {
+    /// No pattern (officious switches): the argument as is.
+    None
+    /// `Object` for a plain switch: converts to `true`.
+    Object
+    /// `FalseClass` for `--no-` switches: converts to `false`.
+    False
+    /// `NilClass`, i.e. `/.*/m`: any string.
+    Any
+    /// A CompletingHash of keyword → value, in insertion order.
+    Keywords(Vec<(str, str)>)
+}
+
+@derive(Eq)
+pub enum Value {
+    True
+    False
+    Nil
+    Str(str)
+    Sym(str)
+}
+
+pub struct Switch<A> {
+    /// Short forms as written, e.g. `-l` (`sdesc`).
+    pub sdesc: Vec<str>
+    /// Long forms as written, e.g. `--[no-]color` (`ldesc`).
+    pub ldesc: Vec<str>
+    /// Argument placeholder, e.g. ` FILE` or ` [COP1,COP2,...]`.
+    pub arg: Option<str>
+    pub desc: Vec<str>
+    pub style: Style
+    pub pattern: Pattern
+    pub action: A
+}
+
+priv struct List {
+    long: Map<str, u64>
+    short: Map<str, u64>
+}
+
+priv fn List.new() -> List { List { long: Map.new(), short: Map.new() } }
+
+priv fn lookup(m: Map<str, u64>, k: str) -> Option<u64> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// Summary items: switches and separator text.
+priv enum Item {
+    Switch(u64)
+    Text(str)
+}
+
+@derive(Copy, Eq)
+pub enum ErrKind {
+    AmbiguousOption
+    NeedlessArgument
+    MissingArgument
+    InvalidOption
+    InvalidArgument
+    AmbiguousArgument
+}
+
+/// `OptionParser::ParseError`.
+@derive(Eq)
+pub struct ParseError {
+    pub kind: ErrKind
+    pub args: Vec<str>
+    /// The "Did you mean?" suffix, already rendered.
+    pub additional: str
+}
+
+pub fn ParseError.new(kind: ErrKind, move args: Vec<str>) -> ParseError {
+    ParseError { kind, args, additional: "" }
+}
+
+pub fn ParseError.set_option(move self_: ParseError, opt: str, eq: bool) -> ParseError {
+    if eq && self_.args.len() > 0 {
+        self_.args[0] = opt.clone()
+    } else {
+        let args: Vec<str> = [opt.clone()]
+        for a in self_.args { args.push(a.clone()) }
+        self_.args = move args
+    }
+    move self_
+}
+
+pub fn ParseError.reason(self_: ParseError) -> str {
+    match self_.kind {
+        .AmbiguousOption => "ambiguous option"
+        .NeedlessArgument => "needless argument"
+        .MissingArgument => "missing argument"
+        .InvalidOption => "invalid option"
+        .InvalidArgument => "invalid argument"
+        .AmbiguousArgument => "ambiguous argument"
+    }
+}
+
+pub fn ParseError.message(self_: ParseError) -> str {
+    let joined = rs.seq.join(self_.args, " ")
+    let reason = self_.reason()
+    "${reason}: ${joined}${self_.additional}"
+}
+
+/// An OptionParser with RuboCop's three lists: the user's (top), the
+/// officious one (base) and `DefaultList` (just `--`).
+pub struct OptionParser<A> {
+    priv switches: Vec<Switch<A>>
+    priv lists: Vec<List>
+    priv items: Vec<Item>
+    pub banner: str
+    pub summary_width: u64
+    pub summary_indent: str
+}
+
+const TOP: u64 = 0
+const BASE: u64 = 1
+const DEFAULT: u64 = 2
+
+/// A command line being parsed.
+pub struct Scan {
+    /// The words still to read, the next one last.
+    priv stack: Vec<str>
+    priv nonopts: Vec<str>
+    posixly_correct: bool
+}
+
+pub fn Scan.new(argv: [str], posixly_correct: bool) -> Scan {
+    let stack: Vec<str> = []
+    for i in 0..argv.len() { stack.push(argv[argv.len() - 1 - i].clone()) }
+    Scan { stack, nonopts: [], posixly_correct }
+}
+
+/// The non-option arguments, once the switches have been read (or a switch
+/// ended parsing).
+pub fn Scan.finish(move self_: Scan) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in self_.nonopts { out.push(a.clone()) }
+    for i in 0..self_.stack.len() { out.push(self_.stack[self_.stack.len() - 1 - i].clone()) }
+    move out
+}
+
+/// A switch reached on the command line: its action and value. An error its
+/// action raises names it with `e.set_option(arg, eq)`.
+pub struct Hit<A> {
+    pub action: A
+    pub value: Value
+    pub arg: str
+    pub eq: bool
+}
+
+priv fn is_word(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn same(a: u32, b: u32, icase: bool) -> bool {
+    if icase { lower(a) == lower(b) } else { a == b }
+}
+
+/// `Completion.regexp(key, icase) === candidate`: each run of word
+/// characters in `key` may be extended by more word characters; the
+/// match is anchored at the start only.
+pub fn completion_match(key: str, cand: str, icase: bool) -> bool {
+    let k = rs.text.chars(key)
+    let c = rs.text.chars(cand)
+    let i: u64 = 0
+    let p: u64 = 0
+    while i < k.len() {
+        if is_word(k[i]) {
+            while i < k.len() && is_word(k[i]) {
+                if p >= c.len() || !same(k[i], c[p], icase) { return false }
+                i += 1
+                p += 1
+            }
+            while p < c.len() && is_word(c[p]) { p += 1 }
+        } else {
+            if p >= c.len() || !same(k[i], c[p], icase) { return false }
+            i += 1
+            p += 1
+        }
+    }
+    true
+}
+
+priv fn char_len(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b {
+        if c & 0xc0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+priv enum Completed {
+    Found(u64)
+    Ambiguous
+    None
+}
+
+priv struct Candidate {
+    name: str
+    value: u64
+    chars: u64
+}
+
+/// `Completion#complete` over `(name, value)` pairs in insertion order: `values`
+/// identifies what each name stands for.
+priv fn complete_in(names: [str], values: [u64], key: str, icase: bool) -> Completed {
+    let cands: Vec<Candidate> = []
+    for i in 0..names.len() {
+        if completion_match(key, names[i], icase) {
+            cands.push(Candidate { name: names[i].clone(), value: values[i], chars: char_len(names[i]) })
+        }
+    }
+    cands.sort_by { a, b => a.chars.cmp(b.chars) }
+    if cands.len() == 0 { return .None }
+    let cn = cands[0].name.clone()
+    let sw = cands[0].value
+    for i in 1..cands.len() {
+        let kn = cands[i].name.clone()
+        let v = cands[i].value
+        if v == sw { continue }
+        if cn.starts_with(kn) {
+            cn = move kn
+            sw = v
+            continue
+        } else if kn.starts_with(cn) {
+            continue
+        }
+        return .Ambiguous
+    }
+    .Found(sw)
+}
+
+/// What a switch's `parse` gives back: the unconsumed part of an attached
+/// argument (for combined short flags) and the converted value.
+priv struct Parsed {
+    rest: Option<str>
+    value: Value
+}
+
+pub fn OptionParser.new<A>(move banner: str) -> OptionParser<A> {
+    let lists: Vec<List> = [List.new(), List.new(), List.new()]
+    OptionParser { switches: [], lists: move lists, items: [], banner, summary_width: 32, summary_indent: "    " }
+}
+
+priv fn OptionParser.add<A>(mut self_: OptionParser<A>, move sw: Switch<A>) -> u64 {
+    self_.switches.push(move sw)
+    self_.switches.len() - 1
+}
+
+/// `opts.separator(text)`.
+pub fn OptionParser.separator<A>(mut self_: OptionParser<A>, text: str) {
+    self_.items.push(.Text(text.clone()))
+}
+
+priv fn bare_switch<A>(style: Style, move action: A) -> Switch<A> {
+    Switch { sdesc: [], ldesc: [], arg: .None, desc: [], style, pattern: .None, action }
+}
+
+/// The officious `--help`-style switches, registered in the base list
+/// under `name` (not shown in the summary).
+pub fn OptionParser.officious<A>(mut self_: OptionParser<A>, name: str, style: Style, move action: A) {
+    let id = self_.add(bare_switch(style, move action))
+    self_.lists[BASE].long.insert(name.clone(), id)
+}
+
+/// `DefaultList.long[''] = Switch::NoArgument.new { throw :terminate }`.
+pub fn OptionParser.default_terminator<A>(mut self_: OptionParser<A>, move action: A) {
+    let id = self_.add(bare_switch(.NoArg, move action))
+    self_.lists[DEFAULT].long.insert("", id)
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The name of a long option and the argument placeholder after it.
+priv fn split_arg(s: str) -> (str, Option<str>) {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '[' || b[i] == ']' || b[i] == '=' || is_space(b[i]) {
+            return (s[..i].clone(), .Some(s[i..].clone()))
+        }
+    }
+    (s.clone(), .None)
+}
+
+priv fn guess(a: str) -> Style {
+    if a.is_empty() {
+        .NoArg
+    } else if a.starts_with("[") || a.starts_with("=[") {
+        .Optional
+    } else if rs.text.trim_start(a).starts_with("[") && is_space(a.byte(0)) {
+        .Placed
+    } else {
+        .Required
+    }
+}
+
+priv fn option_name(q: str) -> str {
+    let l = rs.text.to_lowercase(q)
+    l.replace("_", "-")
+}
+
+/// `opts.on(short, long, *desc)` for the forms RuboCop uses: `-x`,
+/// `--name`, `--name ARG`, `--name [ARG]`, `--[no-]name`, `--no-name`.
+/// `keywords` makes the argument a CompletingHash.
+pub fn OptionParser.on<A: std.Copy>(mut self_: OptionParser<A>, short: Option<str>, long: str, desc: [str], move keywords: Option<Vec<(str, str)>>, action: A) {
+    let longs: Vec<str> = []
+    let nolongs: Vec<str> = []
+    let ldesc = ""
+    let style = Style.NoArg
+    let pattern = Pattern.Object
+    let arg: Option<str> = .None
+    if long.starts_with("--[no-]") {
+        let rest: str = long[7..].clone()
+        let (q, a) = split_arg(rest)
+        if a.is_some() { rs.panic<()>("unsupported: --[no-] with an argument") }
+        ldesc = "--[no-]${q}"
+        let o = option_name(q)
+        nolongs.push("no-${o}")
+        longs.push(move o)
+    } else if long.starts_with("--no-") {
+        let rest: str = long[5..].clone()
+        let (q, a) = split_arg(rest)
+        if a.is_some() { rs.panic<()>("unsupported: --no- with an argument") }
+        ldesc = "--no-${q}"
+        let o = option_name(q)
+        longs.push("no-${o}")
+        pattern = .False
+    } else {
+        if !long.starts_with("--") { rs.panic<()>("long option") }
+        let rest: str = long[2..].clone()
+        let (q, a) = split_arg(rest)
+        ldesc = "--${q}"
+        longs.push(option_name(q))
+        if a is .Some(text) {
+            style = guess(text)
+            pattern = .Any
+            arg = .Some(text.clone())
+        }
+    }
+    if move keywords is .Some(kw) { pattern = .Keywords(move kw) }
+    let sdesc: Vec<str> = []
+    if short is .Some(s) { sdesc.push(s.clone()) }
+    let described: Vec<str> = []
+    for d in desc { described.push(d.clone()) }
+    let ld: Vec<str> = [ldesc.clone()]
+    let id = self_.add(Switch { sdesc: sdesc.clone(), ldesc: move ld, arg: move arg, desc: described.clone(), style, pattern: move pattern, action })
+    let nid = id
+    if nolongs.len() > 0 {
+        let nld: Vec<str> = [ldesc.clone()]
+        nid = self_.add(Switch { sdesc: sdesc.clone(), ldesc: move nld, arg: .None, desc: move described, style: .NoArg, pattern: .False, action })
+    }
+    for s in sdesc { self_.lists[TOP].short.insert(s[1..].clone(), id) }
+    for l in longs { self_.lists[TOP].long.insert(l.clone(), id) }
+    for l in nolongs { self_.lists[TOP].long.insert(l.clone(), nid) }
+    self_.items.push(.Switch(id))
+}
+
+/// `OptionParser#complete(:long, opt, icase)`.
+priv fn OptionParser.complete_long<A>(self_: OptionParser<A>, opt: str, icase: bool) -> Result<u64, ParseError> {
+    for l in self_.lists {
+        if lookup(l.long, opt) is .Some(id) { return .Ok(id) }
+    }
+    let ambiguous = false
+    let dict: Vec<str> = []
+    for l in self_.lists {
+        let names: [str] = l.long.keys_view()
+        for n in names { dict.push(n.clone()) }
+    }
+    for l in self_.lists {
+        let names: [str] = l.long.keys_view()
+        let values: [u64] = l.long.values_view()
+        match complete_in(names, values, opt, icase) {
+            .Found(id) => return .Ok(id)
+            .Ambiguous => {
+                ambiguous = true
+                break
+            }
+            .None => {}
+        }
+    }
+    let kind: ErrKind = if ambiguous { .AmbiguousOption } else { .InvalidOption }
+    let all = rn.cli.spell.correct(dict, opt)
+    // `all_candidates & corrections`: dictionary order, no duplicates.
+    let picked: Vec<str> = []
+    for c in dict {
+        if contains(all, c) && !contains(picked, c) { picked.push(c.clone()) }
+    }
+    let args: Vec<str> = [opt.clone()]
+    .Err(ParseError { kind, args: move args, additional: rn.cli.spell.message_for(picked) })
+}
+
+priv fn contains(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+priv fn OptionParser.search_short<A>(self_: OptionParser<A>, c: str) -> Option<u64> {
+    for l in self_.lists {
+        if lookup(l.short, c) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn one_word(a: str) -> Vec<str> {
+    let v: Vec<str> = [a.clone()]
+    move v
+}
+
+/// `Switch#parse_arg` + `conv_arg`; `Err` is what the error block gets.
+priv fn OptionParser.match_arg<A>(self_: OptionParser<A>, sw: u64, arg: str) -> Result<Value, ParseError> {
+    match self_.switches[sw].pattern {
+        .None | .Any => .Ok(.Str(arg.clone()))
+        .Object => .Ok(.True)
+        .False => .Ok(.False)
+        .Keywords(kw) => {
+            // CompletingHash#match: keys are Symbols, so `fetch` with a
+            // String never hits and every lookup goes through completion.
+            let names: Vec<str> = []
+            let values: Vec<u64> = []
+            // Equal values are one candidate.
+            for i in 0..kw.len() {
+                names.push(kw[i].0.clone())
+                let first = i
+                for j in 0..i {
+                    if kw[j].1 == kw[i].1 {
+                        first = j
+                        break
+                    }
+                }
+                values.push(first)
+            }
+            match complete_in(names, values, arg, false) {
+                .Found(v) => .Ok(.Sym(kw[v].1.clone()))
+                .None => .Err(ParseError.new(.InvalidArgument, one_word(arg)))
+                .Ambiguous => .Err(ParseError.new(.AmbiguousArgument, one_word(arg)))
+            }
+        }
+    }
+}
+
+/// The value a switch converts to when it gets no argument.
+priv fn OptionParser.no_arg_value<A>(self_: OptionParser<A>, sw: u64) -> Value {
+    match self_.switches[sw].pattern {
+        .Object => .True
+        .False => .False
+        _ => .Nil
+    }
+}
+
+priv fn looks_like_option(s: str) -> bool {
+    let b: [u8] = s
+    b.len() >= 2 && b[0] == '-' && b[1] != '\n'
+}
+
+/// `Switch#parse(arg, argv, &error)`. `raise_soft` says whether the
+/// error block raises (always for long options; only with `=` for short).
+priv fn OptionParser.parse_switch<A>(self_: OptionParser<A>, sw: u64, move arg: Option<str>, mut scan: Scan, raise_soft: bool) -> Result<Parsed, ParseError> {
+    match self_.switches[sw].style {
+        .NoArg => {
+            if arg is .Some(a) && raise_soft {
+                return .Err(ParseError.new(.NeedlessArgument, one_word(a)))
+            }
+            .Ok(Parsed { rest: move arg, value: self_.no_arg_value(sw) })
+        }
+        .Required => {
+            let a = ""
+            if move arg is .Some(given) {
+                a = move given
+            } else {
+                if scan.stack.len() == 0 {
+                    let none: Vec<str> = []
+                    return .Err(ParseError.new(.MissingArgument, move none))
+                }
+                a = scan.stack[scan.stack.len() - 1].clone()
+                scan.stack.truncate(scan.stack.len() - 1)
+            }
+            self_.parse_arg_soft(sw, a, raise_soft, true)
+        }
+        .Optional => {
+            if arg is .Some(a) {
+                self_.parse_arg_soft(sw, a, raise_soft, false)
+            } else {
+                .Ok(Parsed { rest: .None, value: .Nil })
+            }
+        }
+        .Placed => {
+            let attached = arg.is_some()
+            let val = ""
+            if move arg is .Some(a) {
+                val = move a
+            } else {
+                if scan.stack.len() == 0 || looks_like_option(scan.stack[scan.stack.len() - 1]) {
+                    return .Ok(Parsed { rest: .None, value: .Nil })
+                }
+                val = scan.stack[scan.stack.len() - 1].clone()
+            }
+            let p = self_.parse_arg_soft(sw, val, raise_soft, false)?
+            if !attached { scan.stack.truncate(scan.stack.len() - 1) }
+            .Ok(Parsed { rest: .None, value: p.value.clone() })
+        }
+    }
+}
+
+/// `parse_arg` with the error block: a soft error is raised when
+/// `raise_soft` (or always for a required argument, whose block is
+/// `method(:raise)`); otherwise the value converts as if absent.
+priv fn OptionParser.parse_arg_soft<A>(self_: OptionParser<A>, sw: u64, a: str, raise_soft: bool, required: bool) -> Result<Parsed, ParseError> {
+    match move self_.match_arg(sw, a) {
+        .Ok(value) => .Ok(Parsed { rest: .None, value: move value })
+        .Err(e) => {
+            if e.kind == .AmbiguousArgument || raise_soft || required {
+                .Err(move e)
+            } else {
+                .Ok(Parsed { rest: .Some(a.clone()), value: .Nil })
+            }
+        }
+    }
+}
+
+/// `parse!` (permute mode, or order mode under `POSIXLY_CORRECT`), up to the
+/// next switch: the caller runs its action. `None` at the end.
+pub fn OptionParser.next<A: std.Copy>(self_: OptionParser<A>, mut scan: Scan) -> Result<Option<Hit<A>>, ParseError> {
+    while scan.stack.len() > 0 {
+        let arg = scan.stack[scan.stack.len() - 1].clone()
+        scan.stack.truncate(scan.stack.len() - 1)
+        let b: [u8] = arg
+        if b.len() >= 2 && b[0] == '-' && b[1] == '-' {
+            // /\A--([^=]*)(?:=(.*))?/m
+            let end: u64 = 2
+            while end < b.len() && b[end] != '=' { end += 1 }
+            let rest: Option<str> = if end < b.len() { .Some(arg[end + 1..].clone()) } else { .None }
+            let body = arg[2..end].clone()
+            let opt = body.replace("_", "-")
+            let found = self_.complete_long(opt, true)
+            let id: u64 = 0
+            match move found {
+                .Ok(i) => { id = i }
+                .Err(e) => return .Err(e.set_option(arg, true))
+            }
+            let eq = rest.is_some()
+            match move self_.parse_switch(id, move rest, mut scan, true) {
+                .Ok(parsed) => return .Ok(.Some(Hit { action: self_.switches[id].action, value: parsed.value.clone(), arg: move arg, eq }))
+                .Err(e) => return .Err(e.set_option(arg, eq))
+            }
+        } else if b.len() >= 2 && b[0] == '-' {
+            // /\A-(.)((=).*|.+)?/m
+            let after: u64 = 2
+            while after < b.len() && b[after] & 0xc0 == 0x80 { after += 1 }
+            let c = arg[1..after].clone()
+            let rest: Option<str> = if after < b.len() { .Some(arg[after..].clone()) } else { .None }
+            let had_rest = rest.is_some()
+            let eq = after < b.len() && b[after] == '='
+            let long_err = had_rest
+            let id: u64 = 0
+            if self_.search_short(c) is .Some(i) {
+                id = i
+            } else {
+                // complete(:short) can only succeed on an exact key,
+                // which search already ruled out; fall back to long.
+                match move self_.complete_long(c, false) {
+                    .Ok(i) => { id = i }
+                    .Err(e) => return .Err(e.set_option(arg, true))
+                }
+                eq = eq || !had_rest
+            }
+            match move self_.parse_switch(id, move rest, mut scan, eq) {
+                .Ok(parsed) => {
+                    if parsed.rest is .Some(opt) && had_rest {
+                        let tail = rs.text.trim_start_matches(opt, "-")
+                        if !tail.is_empty() { scan.stack.push("-${tail}") }
+                    }
+                    return .Ok(.Some(Hit { action: self_.switches[id].action, value: parsed.value.clone(), arg: move arg, eq: long_err }))
+                }
+                .Err(e) => return .Err(e.set_option(arg, long_err))
+            }
+        } else if scan.posixly_correct {
+            scan.stack.push(move arg)
+            break
+        } else {
+            scan.nonopts.push(move arg)
+        }
+    }
+    .Ok(.None)
+}
+
+/// `OptionParser#help`.
+pub fn OptionParser.help<A>(self_: OptionParser<A>) -> str {
+    let out = self_.banner.clone()
+    // `sub(/\n?\z/, "\n")` leaves a single trailing newline.
+    if !out.ends_with("\n") { out.push("\n") }
+    let width = self_.summary_width
+    let max = width - 1
+    for item in self_.items {
+        match item {
+            .Text(t) => {
+                if t.is_empty() { out.push("\n") }
+                out.push(t)
+                if !t.is_empty() && !t.ends_with("\n") { out.push("\n") }
+            }
+            .Switch(id) => {
+                for line in self_.summarize(id, width, max) {
+                    out.push(line)
+                    out.push("\n")
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// `OptionParser#candidate(word)`, behind `--*-completion-bash=WORD`.
+pub fn OptionParser.candidate<A>(self_: OptionParser<A>, word: str) -> Vec<str> {
+    let text = word.clone()
+    let long = false
+    let short = false
+    if word == "-" {
+        long = true
+        short = true
+    } else if word.starts_with("--") {
+        if rs.text.find(word, "=") is .Some(i) { text = word[..i].clone() }
+        long = true
+    } else if word.starts_with("-") {
+        short = true
+    }
+    let list: Vec<str> = []
+    for item in self_.items {
+        if item is .Switch(id) {
+            if long {
+                for o in self_.switches[id].ldesc {
+                    if completion_match(text, o, long) { list.push(o.clone()) }
+                }
+            }
+            if short {
+                for o in self_.switches[id].sdesc {
+                    if completion_match(text, o, long) { list.push(o.clone()) }
+                }
+            }
+        }
+    }
+    move list
+}
+
+priv fn escape_zsh(d: str) -> str {
+    let s = ""
+    for c in rs.text.chars(d) {
+        if c == '"' || c == '[' || c == ']' { s.push("\\") }
+        s.push_scalar(c)
+    }
+    move s
+}
+
+priv fn zsh_line(mut to: str, opt: str, d: str) {
+    if opt.starts_with("--[no-]") {
+        let o = opt[7..].clone()
+        to.push("  \"--${o}[${d}]\" \\\n")
+        to.push("  \"--no-${o}[${d}]\" \\\n")
+    } else {
+        to.push("  \"${opt}[${d}]\" \\\n")
+    }
+}
+
+/// `OptionParser#compsys(to, name)`, behind `--*-completion-zsh`.
+pub fn OptionParser.compsys<A>(self_: OptionParser<A>, name: str) -> str {
+    let to = "#compdef ${name}\n"
+    to.push("\ntypeset -A opt_args\nlocal context state line\n\n_arguments -s -S \\\n")
+    for item in self_.items {
+        if item is .Switch(id) {
+            let all = rs.seq.join(self_.switches[id].desc, "")
+            let d = escape_zsh(all)
+            for opt in self_.switches[id].sdesc { zsh_line(mut to, opt, d) }
+            for opt in self_.switches[id].ldesc { zsh_line(mut to, opt, d) }
+        }
+    }
+    to.push("  '*:file:_files' && return 0\n")
+    move to
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = char_len(s)
+    for _ in n..width { out.push(" ") }
+    move out
+}
+
+priv fn widest(xs: [str]) -> u64 {
+    let m: u64 = 0
+    for x in xs {
+        let n = char_len(x)
+        if n > m { m = n }
+    }
+    m
+}
+
+/// `Switch#summarize`.
+priv fn OptionParser.summarize<A>(self_: OptionParser<A>, id: u64, width: u64, max: u64) -> Vec<str> {
+    let has_short = self_.switches[id].sdesc.len() > 0
+    let left: Vec<str> = [rs.seq.join(self_.switches[id].sdesc, ", ")]
+    for s in self_.switches[id].ldesc {
+        let l = char_len(left[left.len() - 1]) + char_len(s)
+        if left.len() == 1 && self_.switches[id].arg is .Some(a) { l += char_len(a) }
+        if !(l < max || !has_short) { left.push("") }
+        let last = left.len() - 1
+        if left[last].is_empty() { left[last].push("    ") } else { left[last].push(", ") }
+        left[last].push(s)
+    }
+    if self_.switches[id].arg is .Some(a) {
+        if left.len() > 1 {
+            let tail = ""
+            if a.starts_with("[=") {
+                let r = a[2..].clone()
+                tail = "[${r},"
+            } else if a.starts_with("=") {
+                let r = a[1..].clone()
+                tail = "${r},"
+            } else {
+                tail = "${a},"
+            }
+            left[0].push(tail)
+        } else {
+            left[0].push(a)
+        }
+    }
+    let indent = self_.summary_indent.clone()
+    let out: Vec<str> = []
+    let mlen = widest(left)
+    // Lines of `left` and `desc` already used.
+    let li: u64 = 0
+    let ri: u64 = 0
+    let rn_ = self_.switches[id].desc.len()
+    while mlen > width && li < left.len() {
+        let l = left[li].clone()
+        li += 1
+        if char_len(l) == mlen { mlen = widest(left[li..]) }
+        if char_len(l) < width && ri < rn_ && !self_.switches[id].desc[ri].is_empty() {
+            let padded = pad(l, width)
+            l = "${padded} ${self_.switches[id].desc[ri]}"
+            ri += 1
+        }
+        out.push("${indent}${l}")
+    }
+    while li < left.len() || ri < rn_ {
+        let line = ""
+        if li < left.len() {
+            line = left[li].clone()
+            li += 1
+        }
+        if ri < rn_ {
+            if !self_.switches[id].desc[ri].is_empty() {
+                let padded = pad(line, width)
+                line = "${padded} ${self_.switches[id].desc[ri]}"
+            }
+            ri += 1
+        }
+        out.push("${indent}${line}")
+    }
+    move out
+}

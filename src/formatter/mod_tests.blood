@@ -1,0 +1,704 @@
+namespace rn.formatter
+
+priv fn opts(pwd: str) -> FormatterOptions {
+    FormatterOptions {
+        color: .None
+        global_color: false
+        pwd: pwd.clone()
+        metadata: rn.formatter.json.JsonMetadata.default()
+        minimum_severity_to_fail: .Refactor
+        cop_autocorrect: Map.new()
+        binary_paths: Set.new()
+        emoji_mode: .None
+        columns: .None
+    }
+}
+
+priv fn src(raw: [u8]) -> rn.source.SourceFile needs { std.sys.Env } {
+    rn.source.SourceFile.from_bytes("/p/a.rb", raw.to_vec())
+}
+
+priv fn src_text(raw: str) -> rn.source.SourceFile needs { std.sys.Env } {
+    rn.source.SourceFile.from_bytes("/p/a.rb", std.bytes.of_str(raw))
+}
+
+priv fn offense(cop: str, sev: rn.offense.Severity, msg: str, begin: u64, end: u64) -> rn.offense.Offense {
+    let o = rn.offense.Offense.default()
+    o.cop_name = cop.clone()
+    o.severity = sev
+    o.message = msg.clone()
+    o.begin = begin
+    o.end = end
+    o.correctable = true
+    o
+}
+
+priv struct Target {
+    path: str
+    source: rn.source.SourceFile
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn target(path: str, source: rn.source.SourceFile, offenses: Vec<rn.offense.Offense>) -> Target {
+    Target { path: path.clone(), source: source.clone(), offenses: offenses.clone() }
+}
+
+priv fn paths_of(files: [Target]) -> Vec<str> {
+    let paths: Vec<str> = []
+    for f in files {
+        paths.push(f.path.clone())
+    }
+    paths
+}
+
+priv fn make(key: str, move output: Output, o: FormatterOptions) -> Formatter {
+    match create(key, move output, o) {
+        .Ok(f) => f.clone()
+        .Err(e) => rs.panic(e.to_string())
+    }
+}
+
+priv fn text_of(bytes: Vec<u8>) -> str {
+    match try bytes.view_of().to_str() {
+        .Ok(s) => s.clone()
+        .Err(_) => rs.panic("output is not UTF-8")
+    }
+}
+
+/// Runs one formatter over `files` and returns its output.
+priv fn run(key: str, o: FormatterOptions, files: [Target]) -> str needs { std.sys.Fs } {
+    let f = make(key, Output.buffer(), o)
+    let paths = paths_of(files)
+    f.started(paths)
+    for t in files {
+        f.file_started(t.path)
+        assert f.file_finished(t.path, t.source, t.offenses).is_ok()
+    }
+    assert f.finished(paths).is_ok()
+    text_of(f.out.take())
+}
+
+priv fn suggestion_of(key: str) -> str {
+    match resolve_name(key) {
+        .Ok(name) => "resolved to ${name}"
+        .Err(e) => {
+            match e {
+                .NotFound { suggestion, .. } => {
+                    if suggestion is .Some(s) { s.clone() } else { "" }
+                }
+                _ => "another error"
+            }
+        }
+    }
+}
+
+priv fn resolved(key: str) -> str {
+    match resolve_name(key) {
+        .Ok(name) => name.clone()
+        .Err(e) => e.to_string()
+    }
+}
+
+test "resolve_name takes short keys and names, and suggests like DidYouMean" {
+    assert resolved("p") == "progress"
+    assert resolved("progress") == "progress"
+    assert resolved("pa") == "pacman"
+    assert resolved("j") == "json"
+    assert resolved("ju") == "junit"
+    assert resolved("fi") == "files"
+    assert resolved("jsno") == "Formatter \"jsno\" not found. Did you mean? \"json\""
+    // Upstream's NameSimilarity.find_similar_name answers.
+    let cases = [("prog", ""), ("progres", "progress"), ("simpel", "simple"), ("jason", "json"), ("emac", "emacs"), ("fils", "files"), ("clan", "clang"), ("git", ""), ("offense", "offenses"), ("worse", "worst"), ("tapp", "tap"), ("f", "")]
+    for c in cases {
+        assert suggestion_of(c.0) == c.1
+    }
+    assert resolved("x") == "Formatter \"x\" not found."
+    assert resolve_name("MyFormatter") is .Err(.NotImplemented(_))
+    assert create("html", Output.buffer(), opts("/p")) is .Err(.NotImplemented(_))
+}
+
+test "progress with no files" {
+    provide { std.sys.SystemFs } {
+        let none: Vec<Target> = []
+        assert run("progress", opts("/p"), none) == "Inspecting 0 files\n\n\n0 files inspected, no offenses detected\n"
+    }
+}
+
+test "progress lists offenses with their source lines at the end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("x = \"日本\"\t; y\ndef m\n  1\nend\n")
+        let o: Vec<rn.offense.Offense> = []
+        o.push(offense("Style/StringLiterals", .Convention, "Prefer `'`.", 4, 12))
+        o.push(offense("Lint/Foo", .Warning, "Multi.", 17, 30))
+        let clean = src_text("x\n")
+        let none: Vec<rn.offense.Offense> = []
+        let files: Vec<Target> = []
+        files.push(target("/p/a.rb", s, o))
+        files.push(target("/p/b.rb", clean, none))
+        let out = run("progress", opts("/p"), files)
+        assert out == "Inspecting 2 files\nW.\n\nOffenses:\n\na.rb:1:5: C: [Correctable] Prefer '.\nx = \"日本\"\t; y\n    ^^^^^^\na.rb:2:1: W: [Correctable] Multi.\ndef m ...\n^^^^^\n\n2 files inspected, 2 offenses detected, 2 offenses autocorrectable\n"
+    }
+}
+
+priv fn one(path: str, source: rn.source.SourceFile, o: rn.offense.Offense) -> Vec<Target> {
+    let offenses: Vec<rn.offense.Offense> = []
+    offenses.push(o.clone())
+    let files: Vec<Target> = []
+    files.push(target(path, source, offenses))
+    files
+}
+
+test "clang keeps tabs before the carets and colors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("\t\tx = 'é'\n")
+        let o = offense("Style/X", .Convention, "Use `y`.", 6, 10)
+        o.corrected = true
+        let opt = opts("/p")
+        opt.color = .Some(true)
+        let out = run("clang", opt, one("/p/a.rb", s, o))
+        assert out == "\x1b[36ma.rb\x1b[0m:1:7: \x1b[33mC\x1b[0m: \x1b[32m[Corrected] \x1b[0mUse \x1b[33my\x1b[0m.\n\t\tx = 'é'\n\t\t    ^^^\n\n1 file inspected, \x1b[31m1 offense\x1b[0m detected, \x1b[32m1 offense\x1b[0m corrected\n"
+    }
+}
+
+test "simple and quiet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("x = 1\n")
+        let o = offense("Lint/X", .Warning, "Bad.", 0, 1)
+        let out = run("simple", opts("/p"), one("/p/a.rb", s, o))
+        assert out == "== a.rb ==\nW:  1:  1: [Correctable] Bad.\n\n1 file inspected, 1 offense detected, 1 offense autocorrectable\n"
+        let none: Vec<rn.offense.Offense> = []
+        let clean: Vec<Target> = []
+        clean.push(target("/p/a.rb", s, none))
+        assert run("quiet", opts("/p"), clean) == ""
+        let opt = opts("/p")
+        opt.safe_autocorrect = true
+        let quiet = run("quiet", opt, one("/p/a.rb", s, o))
+        assert quiet.ends_with("1 more offense can be corrected with `rubocop -A`\n")
+    }
+}
+
+test "a global offense has no source line" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src(b"x = \"\xff\"\n")
+        let o = offense("Lint/Syntax", .Fatal, "Invalid byte sequence in utf-8.", 0, 0)
+        o.global = true
+        o.correctable = false
+        let out = run("clang", opts("/p"), one("/p/a.rb", s, o))
+        assert out == "a.rb:1:1: F: Invalid byte sequence in utf-8.\n\n1 file inspected, 1 offense detected\n"
+        let json = run("json", opts("/p"), one("/p/a.rb", s, o))
+        assert json.contains("\"location\":{\"start_line\":1,\"start_column\":1,\"last_line\":1,\"last_column\":1,\"length\":0,\"line\":1,\"column\":1}")
+    }
+}
+
+test "the json document" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("é = \"x\\\"\"\n")
+        let o = offense("Style/X", .Convention, "Say \"hi\"\t\u{1}", 5, 10)
+        o.edits.push(rn.offense.Edit { begin: 5, end: 10, replacement: std.bytes.of_str("'x\"'"), replacement_json: .None })
+        o.correction_safe = false
+        let out = run("json", opts("/p"), one("/p/a.rb", s, o))
+        let want = r#"{"metadata":{"rubocop_version":"1.92.3","ruby_engine":"ruby","ruby_version":"3.3.6","ruby_patchlevel":"108","ruby_platform":"x86_64-linux"},"files":[{"path":"a.rb","offenses":[{"severity":"convention","message":"Say \"hi\"\t@CONTROL@","cop_name":"Style/X","corrected":false,"correctable":true,"location":{"start_line":1,"start_column":5,"last_line":1,"last_column":9,"length":5,"line":1,"column":5},"correction":{"safe":false,"edits":[{"start_line":1,"start_column":5,"last_line":1,"last_column":9,"begin_pos":4,"end_pos":9,"replacement":"'x\"'"}]}}]}],"summary":{"offense_count":1,"target_file_count":1,"inspected_file_count":1}}"#
+        assert out == want.replace("@CONTROL@", r"\u0001")
+    }
+}
+
+test "json reports a file's problems once per message" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("x\n")
+        let f = make("json", Output.buffer(), opts("/p"))
+        let paths: Vec<str> = []
+        paths.push("/p/a.rb")
+        f.started(paths)
+        let errors: Vec<str> = []
+        errors.push("An error occurred while X cop was inspecting /p/a.rb:1:2.")
+        errors.push("An error occurred while X cop was inspecting /p/a.rb:3:4.")
+        let warnings: Vec<str> = []
+        f.file_problems("/p/a.rb", errors, warnings)
+        let none: Vec<rn.offense.Offense> = []
+        assert f.file_finished("/p/a.rb", s, none).is_ok()
+        assert f.finished(paths).is_ok()
+        let out = text_of(f.out.take())
+        assert out.contains(r#"{"path":"a.rb","offenses":[],"errors":["An error occurred while X cop was inspecting a.rb:1:2."]}"#)
+        assert out.ends_with(r#""inspected_file_count":1,"error_count":1}}"#)
+    }
+}
+
+test "emacs, files, github, worst and offenses" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = src_text("x = 1\ny = 2\n")
+        let o: Vec<rn.offense.Offense> = []
+        o.push(offense("Lint/X", .Warning, "Bad\nthing.", 0, 1))
+        o.push(offense("Style/Y", .Convention, "100% `y`.", 6, 7))
+        let none: Vec<rn.offense.Offense> = []
+        let first: Vec<rn.offense.Offense> = []
+        first.push(o[0].clone())
+        let files: Vec<Target> = []
+        files.push(target("/p/a.rb", s, o))
+        files.push(target("/p/b.rb", s, none))
+        files.push(target("/p/c.rb", s, first))
+        assert run("emacs", opts("/p"), files) == "/p/a.rb:1:1: W: [Correctable] Bad thing.\n/p/a.rb:2:1: C: [Correctable] 100% `y`.\n/p/c.rb:1:1: W: [Correctable] Bad thing.\n"
+        assert run("files", opts("/p"), files) == "/p/a.rb\n/p/c.rb\n"
+        let opt = opts("/p")
+        opt.minimum_severity_to_fail = .Warning
+        assert run("github", opt, files) == "\n::error file=a.rb,line=1,col=1::Bad%0Athing.\n::warning file=a.rb,line=2,col=1::100%25 `y`.\n::error file=c.rb,line=1,col=1::Bad%0Athing.\n"
+        assert run("worst", opts("/p"), files) == "\n2  a.rb\n1  c.rb\n--\n3  Total in 2 files\n\n"
+        let opt2 = opts("/p")
+        opt2.cop_autocorrect.insert("Lint/X", false)
+        assert run("offenses", opt2, files) == "\n2  Lint/X [Unsafe Correctable]\n1  Style/Y\n--\n3  Total in 2 files\n\n"
+    }
+}
+
+test "formatters sharing a stream keep their order" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let o = opts("/p")
+        let set = FormatterSet.new(StdStream.stdout())
+        set.add(make("json", Output.new(.Stream, false, false), o))
+        set.add(make("files", Output.new(.Stream, false, false), o))
+        let s = src_text("x\n")
+        let paths: Vec<str> = []
+        paths.push("/p/a.rb")
+        let offenses: Vec<rn.offense.Offense> = []
+        offenses.push(offense("A/B", .Warning, "m", 0, 1))
+        assert set.started(paths).is_ok()
+        assert set.file_finished("/p/a.rb", s, offenses).is_ok()
+        assert set.finished(paths).is_ok()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("/p/a.rb\n{\"metadata\"")
+    }
+}
+
+test "from_specs writes files" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let specs: Vec<(str, Option<str>)> = []
+        specs.push(("files", .Some("/t/nested/dir/out.txt")))
+        specs.push(("q", .Some("/t/q.txt")))
+        match FormatterSet.from_specs(specs, opts("/p"), StdStream.stdout()) {
+            .Ok(made) => {
+                let set = made.clone()
+                let s = src_text("x\n")
+                let paths: Vec<str> = []
+                paths.push("/p/a.rb")
+                let offenses: Vec<rn.offense.Offense> = []
+                offenses.push(offense("A/B", .Warning, "m", 0, 1))
+                assert set.started(paths).is_ok()
+                assert set.file_started("/p/a.rb").is_ok()
+                assert set.file_finished("/p/a.rb", s, offenses).is_ok()
+                assert set.finished(paths).is_ok()
+                assert set.close().is_ok()
+                assert std.sys.Fs.read_text("/t/nested/dir/out.txt")? == "/p/a.rb\n"
+                assert std.sys.Fs.read_text("/t/q.txt")?.starts_with("== a.rb ==\n")
+            }
+            .Err(e) => rs.panic<()>(e.to_string())
+        }
+        let bad: Vec<(str, Option<str>)> = []
+        bad.push(("nope", .Some("/t/x")))
+        assert FormatterSet.from_specs(bad, opts("/p"), StdStream.stdout()) is .Err(.NotFound { .. })
+        assert !std.sys.Fs.exists("/t/x")?
+    }
+}
+
+/// What a formatter wrote, and the message it raised, if any.
+priv struct Raised {
+    out: Vec<u8>
+    error: Option<str>
+}
+
+/// Runs one formatter as the runner does after a formatter raises: no more
+/// files, then `finished`.
+priv fn run_raising(key: str, o: FormatterOptions, files: [Target]) -> Raised needs { std.sys.Fs } {
+    let f = make(key, Output.buffer(), o)
+    let paths = paths_of(files)
+    f.started(paths)
+    let error: Option<str> = .None
+    for t in files {
+        f.file_started(t.path)
+        if f.file_finished(t.path, t.source, t.offenses) is .Err(e) {
+            error = .Some(e.message.clone())
+            break
+        }
+    }
+    if f.finished(paths) is .Err(e) { error = .Some(e.message.clone()) }
+    Raised { out: f.out.take(), error }
+}
+
+/// An offense of `Style/RedundantStringEscape` in a binary source, whose
+/// message `format` built from the byte 0xE9, annotated or not.
+priv fn binary_offense(annotated: bool) -> rn.offense.Offense {
+    let o = offense("Style/RedundantStringEscape", .Convention, "", 25, 27)
+    let m = rn.rstring.RStr.new(b"Redundant escape of \xE9 inside string literal.", rn.rstring.State.FORMATTED_BINARY)
+    if annotated {
+        let parts: Vec<rn.rstring.RStr> = []
+        parts.push(rn.rstring.RStr.utf8("Style/RedundantStringEscape"))
+        parts.push(rn.rstring.RStr.utf8(": "))
+        parts.push(move m)
+        match rn.rstring.RStr.interp(parts) {
+            .Ok(full) => o.set_message_rstr(full.clone())
+            .Err(e) => rs.panic<()>(e.message)
+        }
+    } else {
+        o.set_message_rstr(move m)
+    }
+    o
+}
+
+priv fn raised(r: Raised) -> str {
+    if r.error is .Some(e) { e.clone() } else { "" }
+}
+
+priv fn bytes_are(got: Vec<u8>, want: [u8]) -> bool { got.view_of().eq(want) }
+
+priv fn contains_bytes(hay: Vec<u8>, needle: [u8]) -> bool {
+    let h: [u8] = hay.view_of()
+    let n = needle.len()
+    if h.len() < n { return false }
+    for i in 0..=h.len() - n {
+        if h[i..i + n].eq(needle) { return true }
+    }
+    false
+}
+
+// The outputs and exceptions below are upstream's (1.92.3, Ruby 3.3.6).
+test "messages with raw bytes are written or raise as upstream does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let o = opts("/p")
+        let s = src(b"# encoding: binary\nx = \"\xE9\\\xE9\"\n")
+        let utf8 = "invalid byte sequence in UTF-8"
+        let illegal = "source sequence is illegal/malformed utf-8"
+
+        // Annotated: a broken UTF-8 string, which `gsub` and `tr` raise on.
+        for key in ["progress", "clang", "simple", "emacs", "github"] {
+            assert raised(run_raising(key, o, one("/p/a.rb", s, binary_offense(true)))) == utf8
+        }
+        let clang = run_raising("clang", o, one("/p/a.rb", s, binary_offense(true)))
+        assert raised(clang) == utf8
+        assert bytes_are(clang.out, "\n1 file inspected, 1 offense detected, 1 offense autocorrectable\n")
+        let progress = run_raising("progress", o, one("/p/a.rb", s, binary_offense(true)))
+        assert bytes_are(progress.out, "Inspecting 1 file\nC\n\nOffenses:\n\n")
+        assert raised(run_raising("json", o, one("/p/a.rb", s, binary_offense(true)))) == illegal
+
+        // Bare (`-f json`, `DisplayCopNames: false`): the byte is written.
+        let json = run_raising("json", o, one("/p/a.rb", s, binary_offense(false)))
+        assert json.error.is_none()
+        let needle: [u8] = b"\"Redundant escape of \xE9 insi"
+        assert contains_bytes(json.out, needle)
+        let bare = run_raising("clang", o, one("/p/a.rb", s, binary_offense(false)))
+        assert bare.error.is_none()
+        assert bytes_are(bare.out, b"a.rb:2:7: C: [Correctable] Redundant escape of \xE9 inside string literal.\nx = \"\xE9\\\xE9\"\n      ^^\n\n1 file inspected, 1 offense detected, 1 offense autocorrectable\n")
+        // `emacs` interpolates the status into a UTF-8 literal first.
+        assert raised(run_raising("emacs", o, one("/p/a.rb", s, binary_offense(false)))) == utf8
+
+        // After a `Marshal` round trip (a parallel run) the coderange is
+        // right: `json` raises, `emacs` writes the byte.
+        let m = binary_offense(false)
+        m.forget_message_coderange()
+        assert raised(run_raising("json", o, one("/p/a.rb", s, m))) == illegal
+        let emacs = run_raising("emacs", o, one("/p/a.rb", s, m))
+        assert emacs.error.is_none()
+        assert bytes_are(emacs.out, b"/p/a.rb:2:7: C: [Correctable] Redundant escape of \xE9 inside string literal.\n")
+    }
+}
+
+/// Throughput of the json and progress formatters on 100k offenses. Runs when
+/// `FORMATTER_THROUGHPUT` is set.
+test "formatter throughput" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        if std.sys.Env.var("FORMATTER_THROUGHPUT").is_some() {
+            let line = "  x = \"héllo wörld\" + y # a comment\n"
+            let s = src_text(line.repeat(100))
+            let offenses: Vec<rn.offense.Offense> = []
+            for i in 0..100 {
+                let b = i * line.len() + 6
+                let o = offense("Style/StringLiterals", .Convention, "Prefer `'`.", b, b + 15)
+                o.edits.push(rn.offense.Edit { begin: b, end: b + 15, replacement: std.bytes.of_str("'héllo wörld'"), replacement_json: .None })
+                offenses.push(move o)
+            }
+            let paths: Vec<str> = []
+            for i in 0..1000 {
+                paths.push("/p/f${i}.rb")
+            }
+            for key in ["json", "progress"] {
+                let t = std.sys.Clock.now()
+                let f = make(key, Output.buffer(), opts("/p"))
+                f.started(paths)
+                for p in paths {
+                    assert f.file_finished(p, s, offenses).is_ok()
+                    f.out.buf.clear()
+                }
+                assert f.finished(paths).is_ok()
+                std.sys.Stdio.eprintln("${key}: 100k offenses in ${(std.sys.Clock.now() - t) / 1000000} ms")
+            }
+        }
+    }
+}
+
+/// Runs a shell command, stopping the test with what it said when it fails.
+priv fn shell(script: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let ran = std.sys.Process.run_status(cmd)?
+    if !(ran.status is .Code(0u8)) {
+        std.sys.Stdio.eprintln("${script}\n${ran.stderr}")
+        rs.panic<()>("command failed")
+    }
+}
+
+/// One offense's `[line, column]` in the dump as a byte offset into `source`.
+priv fn byte_of(source: rn.source.SourceFile, position: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let line = position.index(0)?.as_u64()?
+    let column = position.index(1)?.as_u64()?
+    source.byte_at(line - 1, column)
+}
+
+priv fn severity_named(name: str) -> rn.offense.Severity {
+    match rn.offense.Severity.parse(name) {
+        .Some(s) => s
+        .None => rs.panic("unknown severity")
+    }
+}
+
+/// The offenses `ruby/dump_offenses_formatter.rb` dumped for one file.
+/// Offenses located in another source than the pristine file (later
+/// autocorrect iterations) carry that source.
+priv fn offenses_from_dump(f: std.json.Cursor, original: rn.source.SourceFile) -> Vec<rn.offense.Offense> fails { std.json.Bad } {
+    let buffers: Vec<Option<rn.source.SourceFile>> = []
+    let buffer_list = f.field("buffers")?
+    while buffer_list.next_elem()? is .Some(b) {
+        if b.field("original")?.as_bool()? {
+            buffers.push(.None)
+            continue
+        }
+        let bytes: Vec<u8> = []
+        let byte_list = b.field("source")?
+        while byte_list.next_elem()? is .Some(x) {
+            bytes.push(x.as_u64()?.to_u8())
+        }
+        buffers.push(.Some(rn.source.SourceFile.from_decoded(original.path, move bytes, b.field("binary")?.as_bool()?)))
+    }
+    let out: Vec<rn.offense.Offense> = []
+    let list = f.field("offenses")?
+    while list.next_elem()? is .Some(o) {
+        let made = rn.offense.Offense.default()
+        made.global = o.field("global")?.as_bool()?
+        if !made.global {
+            made.source = buffers[o.field("buffer")?.as_u64()?].clone()
+        }
+        let src = if made.source is .Some(own) { own.clone() } else { original.clone() }
+        if !made.global {
+            made.begin = byte_of(src, o.field("begin")?)?
+            made.end = byte_of(src, o.field("end")?)?
+        }
+        let edit_list = o.field("edits")?
+        while edit_list.next_elem()? is .Some(e) {
+            made.edits.push(rn.offense.Edit {
+                begin: byte_of(src, e.index(0)?)?
+                end: byte_of(src, e.index(1)?)?
+                replacement: std.bytes.of_str(e.index(2)?.as_str()?)
+                replacement_json: .None
+            })
+        }
+        made.cop_name = o.field("cop")?.as_str()?
+        made.severity = severity_named(o.field("severity")?.as_str()?)
+        made.message = o.field("message")?.as_str()?
+        made.correctable = o.field("correctable")?.as_bool()?
+        made.corrected = o.field("corrected")?.as_bool()?
+        made.corrected_with_todo = o.field("corrected_with_todo")?.as_bool()?
+        made.disabled = o.field("disabled")?.as_bool()?
+        made.correction_safe = o.field("safe")?.as_bool()?
+        let justification = o.field("justification")?
+        if !(justification.kind()? is .Null) {
+            made.justification = .Some(justification.as_str()?)
+        }
+        out.push(move made)
+    }
+    out
+}
+
+priv struct Scenario {
+    flags: str
+    keys: Vec<str>
+    safe_autocorrect: bool
+    display_style_guide: bool
+}
+
+priv struct Upstream {
+    repo: str
+    fixture_dir: str
+    /// Every upstream run gets a fresh copy here (autocorrect changes files).
+    dir: str
+    out: str
+}
+
+/// What `rubocop` writes to stdout when run with `args` on a fresh copy of
+/// the fixture.
+priv fn Upstream.rubocop(self_: Upstream, args: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    shell("rm -rf '${self_.dir}' && cp -R '${self_.fixture_dir}' '${self_.dir}' && cd '${self_.dir}' && { env -u CI PRISTINE_DIR='${self_.fixture_dir}' rubocop _1.92.3_ ${args} > '${self_.out}'; test $? -le 1; }")?
+    std.sys.Fs.read(self_.out)?
+}
+
+priv fn strip_names(offenses: [rn.offense.Offense]) -> Vec<rn.offense.Offense> {
+    let out: Vec<rn.offense.Offense> = []
+    for x in offenses {
+        let o = x.clone()
+        let prefix = "${o.cop_name}: "
+        if o.message.starts_with(prefix) {
+            let rest = ""
+            rest.push(o.message[prefix.len()..])
+            o.message = move rest
+        }
+        out.push(move o)
+    }
+    out
+}
+
+priv fn ours(key: str, o: FormatterOptions, files: [Target], strip: bool) -> Vec<u8> needs { std.sys.Fs } {
+    let f = make(key, Output.new(.Buffer, false, true), o)
+    let paths = paths_of(files)
+    f.started(paths)
+    for t in files {
+        f.file_started(t.path)
+        let offenses = if strip { strip_names(t.offenses) } else { t.offenses.clone() }
+        assert f.file_finished(t.path, t.source, offenses).is_ok()
+    }
+    assert f.finished(paths).is_ok()
+    f.out.take()
+}
+
+/// The `metadata` object of upstream's JSON.
+priv fn metadata_of(document: [u8]) -> rn.formatter.json.JsonMetadata fails { std.json.Bad } {
+    let m = std.json.Cursor.new(document).field("metadata")?
+    rn.formatter.json.JsonMetadata {
+        rubocop_version: m.field("rubocop_version")?.as_str()?
+        ruby_engine: m.field("ruby_engine")?.as_str()?
+        ruby_version: m.field("ruby_version")?.as_str()?
+        ruby_patchlevel: m.field("ruby_patchlevel")?.as_str()?
+        ruby_platform: m.field("ruby_platform")?.as_str()?
+    }
+}
+
+/// The first differing line of two outputs.
+priv fn difference(name: str, got: [u8], want: [u8]) -> str {
+    let n = std.num.min(got.len(), want.len())
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < n && got[at] == want[at] {
+        if got[at] == '\n' { line += 1 }
+        at += 1
+    }
+    let from = at.saturating_sub(80)
+    let ours = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 80)])
+    let theirs = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 80)])
+    "${name}: line ${line} differs\n--- ours\n${ours}\n--- upstream\n${theirs}"
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") {
+        let owned = ""
+        owned.push(w)
+        out.push(move owned)
+    }
+    out
+}
+
+priv fn scenario(flags: str, keys: str, safe_autocorrect: bool, display_style_guide: bool) -> Scenario {
+    Scenario { flags: flags.clone(), keys: words(keys), safe_autocorrect, display_style_guide }
+}
+
+/// Differential check against `rubocop _1.92.3_` on the project
+/// `ruby/formatter_fixture.rb` writes: offenses come from upstream's JSON,
+/// every formatter's output must equal upstream's byte for byte, plain, with
+/// `--color`, with style guide links and details, and after `-a` / `-A`.
+/// Needs Ruby with RuboCop 1.92.3; runs when `UPSTREAM_FORMATTERS` names the
+/// repository root.
+test "output matches upstream rubocop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if std.sys.Env.var("UPSTREAM_FORMATTERS") is .Some(repo) {
+            let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let made = "${tmp}/rubocop-native-fmt-${std.sys.Process.pid()}"
+            std.sys.Fs.make_dir_all("${made}/fixture")?
+            let base = std.path.resolve(made)?
+            let up = Upstream { repo: repo.clone(), fixture_dir: "${base}/fixture", dir: "${base}/run", out: "${base}/out" }
+            shell("ruby '${up.repo}/ruby/formatter_fixture.rb' '${up.fixture_dir}' > '${up.out}'")?
+            let autocorrect: Map<str, bool> = []
+            let cops_text = std.sys.Fs.read(up.out)?
+            let cops = std.json.Cursor.new(cops_text)
+            while cops.next_field()? is .Some(field) {
+                if !(field.value.kind()? is .Null) {
+                    autocorrect.insert(field.key_str()?, field.value.as_bool()?)
+                }
+            }
+
+            let scenarios: Vec<Scenario> = []
+            scenarios.push(scenario("--display-suppressed", "progress emacs", false, false))
+            scenarios.push(scenario("", "progress simple clang emacs files quiet offenses worst github pacman", false, false))
+            scenarios.push(scenario("-S -E", "clang offenses", false, true))
+            scenarios.push(scenario("-a", "progress simple emacs quiet", true, false))
+            scenarios.push(scenario("-A", "progress clang", false, false))
+
+            let failures: Vec<str> = []
+            let compared: u64 = 0
+            for s in scenarios {
+                // What upstream's formatters are given, with cop names (-D) as
+                // every formatter but json shows them.
+                let dump_text = up.rubocop("-D -r '${up.repo}/ruby/dump_offenses_formatter.rb' --format RuboCopNative::DumpFormatter ${s.flags}")?
+                let dump = std.json.Cursor.new(dump_text)
+                let files: Vec<Target> = []
+                while dump.next_elem()? is .Some(f) {
+                    let path = f.field("path")?.as_str()?
+                    let rel = ""
+                    rel.push(path[up.dir.len() + 1..])
+                    let raw = std.sys.Fs.read("${up.fixture_dir}/${rel}")?
+                    let source = rn.source.SourceFile.from_bytes(path, move raw)
+                    let offenses = offenses_from_dump(f, source)?
+                    files.push(Target { path: move path, source: move source, offenses: move offenses })
+                }
+
+                let o = opts(up.dir)
+                o.emoji_mode = rn.formatter.display_width.emoji_mode()
+                o.safe_autocorrect = s.safe_autocorrect
+                o.display_style_guide = s.display_style_guide
+                o.cop_autocorrect = autocorrect.clone()
+
+                let want = up.rubocop("${s.flags} -D --format json")?
+                // The document names the Ruby that wrote it.
+                o.metadata = metadata_of(want)?
+                let got = ours("json", o, files, false)
+                compared += 1
+                if !got.view_of().eq(want.view_of()) { failures.push(difference("json -D ${s.flags}", got, want)) }
+                if s.flags == "" {
+                    let bare = ours("json", o, files, true)
+                    let bare_want = up.rubocop("--format json")?
+                    compared += 1
+                    if !bare.view_of().eq(bare_want.view_of()) { failures.push(difference("json", bare, bare_want)) }
+                }
+                for key in s.keys {
+                    // In parallel mode upstream calls file_started for files
+                    // ahead of their file_finished as workers pick them up;
+                    // pacman shows it.
+                    let serial = if key == "pacman" { "--no-parallel" } else { "" }
+                    o.color = .Some(false)
+                    o.global_color = false
+                    let plain = ours(key, o, files, false)
+                    let plain_want = up.rubocop("${s.flags} -D --no-color --format ${key} ${serial}")?
+                    compared += 1
+                    if !plain.view_of().eq(plain_want.view_of()) { failures.push(difference("${key} ${s.flags}", plain, plain_want)) }
+                    if key == "progress" || key == "simple" || key == "offenses" || key == "pacman" {
+                        o.color = .Some(true)
+                        o.global_color = true
+                        let colored = ours(key, o, files, false)
+                        let colored_want = up.rubocop("${s.flags} -D --color --format ${key} ${serial}")?
+                        compared += 1
+                        if !colored.view_of().eq(colored_want.view_of()) { failures.push(difference("${key} --color ${s.flags}", colored, colored_want)) }
+                    }
+                }
+            }
+            shell("rm -rf '${base}'")?
+            for f in failures {
+                std.sys.Stdio.eprintln(f)
+            }
+            std.sys.Stdio.eprintln("${compared} outputs compared, ${failures.len()} differ")
+            assert failures.len() == 0
+        }
+    }
+}

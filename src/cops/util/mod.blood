@@ -1,0 +1,299 @@
+/// Helpers shared by native cops: positions as upstream's `Util`,
+/// `RangeHelp` and `Alignment` see them, upstream's `AlignmentCorrector`,
+/// Parser-AST shapes (`shapes`), Parser node equality (`parser_eq`),
+/// `RuboCop::MagicComment` (`magic_comment`) and
+/// the nil-methods list (`nil_methods`).
+namespace rn.cops.util
+
+/// `Unicode::DisplayWidth.of(text)` (unicode-display_width 3.3.0), with
+/// emoji sequences folded as `EmojiSupport.recommended` picks for the
+/// environment; shared with the formatters.
+pub fn display_width(text: str) -> u64 needs { std.sys.Env } {
+    // The emoji mode, read from the environment, only matters outside ASCII.
+    if text.is_ascii() { return rn.formatter.display_width.of(text, .None) }
+    rn.formatter.display_width.of(text, rn.formatter.display_width.emoji_mode())
+}
+
+/// `Alignment#display_column`: the display width of the line's text before
+/// `byte`.
+pub fn display_column(src: rn.source.SourceFile, byte: u64) -> u64 needs { std.sys.Env } {
+    let idx = src.line_index()
+    let start = idx.line_start(idx.line_of(byte))
+    display_width(src.text(start, byte))
+}
+
+/// 0-based character column of `byte` (`Range#column`).
+pub fn column(src: rn.source.SourceFile, byte: u64) -> u64 {
+    let (_, col) = src.line_index().line_col(byte)
+    col
+}
+
+/// 0-based line of `byte`.
+pub fn line0(src: rn.source.SourceFile, byte: u64) -> u64 { src.line_index().line_of(byte) }
+
+/// Start of the line holding `byte`.
+pub fn line_start_of(src: rn.source.SourceFile, byte: u64) -> u64 {
+    let idx = src.line_index()
+    idx.line_start(idx.line_of(byte))
+}
+
+/// `Util#begins_its_line?`: only whitespace (`\s`) precedes `byte` on its
+/// line.
+pub fn begins_its_line(src: rn.source.SourceFile, byte: u64) -> bool {
+    let i = line_start_of(src, byte)
+    while i < byte {
+        if !is_space(src.raw[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+///
+/// The last token is in Parser's order, where a heredoc's body comes before
+/// the rest of its opening line, so a heredoc opened on the last line of
+/// code whose body holds a line `__END__` cuts `lines` there (and
+/// `Alignment#display_column` raises below it; see
+/// [`rn.cops.mixins.alignment.checked_display_column`]).
+pub fn processed_lines_len(file: rn.cops.FileContext) -> u64 {
+    let src = file.source
+    let all_ = src.line_count()
+    if !has_data_marker_text(src.raw) { return all_ }
+    let any = false
+    for ix in 0..all_ {
+        if is_data_marker(src, ix) {
+            any = true
+            break
+        }
+    }
+    if !any { return all_ }
+    let tokens = file.tokens()
+    let n = tokens.len()
+    let last_token_line = if n == 0 { all_ } else { tokens.line(tokens.as_slice()[n - 1]) }
+    for ix in last_token_line..all_ {
+        if is_data_marker(src, ix) { return ix }
+    }
+    all_
+}
+
+fn has_data_marker_text(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 7 <= raw.len() {
+        if raw[i] == '_' && raw[i..i + 7] == b"__END__" { return true }
+        i += 1
+    }
+    false
+}
+
+fn is_data_marker(src: rn.source.SourceFile, ix: u64) -> bool { src.line_bytes(ix).view_of() == b"__END__" }
+
+/// Ruby's `\s`: space, `\t`, `\n`, `\v`, `\f`, `\r`.
+pub fn is_space(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+
+/// End of the line holding `byte`, before its line break (and before the
+/// CR of a CRLF), as Parser's `Buffer#line_range` ends it.
+pub fn line_end_of(src: [u8], byte: u64) -> u64 {
+    let n = src.len()
+    let e = std.num.min(byte, n)
+    while e < n && src[e] != '\n' { e += 1 }
+    if e > byte && src[e - 1] == '\r' && e < n { e -= 1 }
+    e
+}
+
+/// The byte where the character at offset `chars` begins (the inverse of
+/// `LineIndex::char_offset`, including its past-the-end convention). Never
+/// a trail byte of a multi-byte character; for a CRLF it is the CR.
+pub fn byte_at_char(src: rn.source.SourceFile, chars: u64) -> u64 {
+    let idx = src.line_index()
+    let len = src.raw.len()
+    let total = idx.char_offset(len)
+    if chars >= total { return len + (chars - total) }
+    // Smallest byte whose character offset is `chars`.
+    let lo: u64 = 0
+    let hi = len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if idx.char_offset(mid) < chars { lo = mid + 1 } else { hi = mid }
+    }
+    // A trail byte already counts the character it belongs to, so the
+    // smallest byte at `chars` can be the previous character's trail byte:
+    // step over trail bytes (but not over the CR of a CRLF, which is the
+    // line break's first byte).
+    while lo < len && src.raw[lo] != '\r' && idx.char_offset(lo + 1) == idx.char_offset(lo) { lo += 1 }
+    lo
+}
+
+/// `AllowedPattern#allowed_pattern_regexps`: `AllowedPatterns` and
+/// `IgnoredPatterns` (strings become `Regexp.new(string)`), plus
+/// `IgnoredMethods`/`ExcludedMethods` when any of those is a regexp. `Err`
+/// for values upstream would reject or that do not compile.
+pub fn allowed_patterns(cop_config: rn.config.config.CopConfig) -> Result<Vec<rn.config.value.Regexp>, str> needs { rx.Cache } {
+    let all_ = config_values(cop_config, "AllowedPatterns")
+    rs.seq.extend(mut all_, config_values(cop_config, "IgnoredPatterns"))
+    let deprecated = config_values(cop_config, "IgnoredMethods")
+    rs.seq.extend(mut deprecated, config_values(cop_config, "ExcludedMethods"))
+    let regexps = false
+    for v in deprecated {
+        if v is .Regexp(_) { regexps = true }
+    }
+    if regexps { rs.seq.extend(mut all_, move deprecated) }
+    let out: Vec<rn.config.value.Regexp> = []
+    for v in all_ {
+        match v {
+            .Regexp(r) => {
+                // A binary (`/n`) regexp raises on non-ASCII text upstream.
+                if r.compiled().is_none() { return .Err("pattern ${r.source} can't match natively") }
+                out.push(rn.config.value.Regexp.new(r.source.clone(), r.options))
+            }
+            .Str(s) => {
+                let r = rn.config.value.Regexp.new(s.clone(), 0)
+                if r.compiled().is_none() { return .Err("invalid pattern ${rn.config.value.inspect_str(s)}") }
+                out.push(move r)
+            }
+            other => return .Err("unsupported pattern ${other.inspect()}")
+        }
+    }
+    .Ok(move out)
+}
+
+fn config_values(cop_config: rn.config.config.CopConfig, key: str) -> Vec<rn.config.value.Value> {
+    match cop_config.get(key) {
+        .None => []
+        .Some(.Nil) => []
+        .Some(.Array(a)) => a.clone()
+        .Some(v) => [v.to_owned()]
+    }
+}
+
+/// `Regexp.new(source).fixed_encoding?` for a UTF-8 source (`extended`
+/// for the `x` option): whether it holds a non-ASCII character, or, outside
+/// comments (`(?#...)`, and `#` to the end of the line in extended mode), a
+/// `\u` or `\x` escape of a non-ASCII character or a `\p{...}` property.
+pub fn fixed_utf8(source: str, extended: bool) -> bool {
+    if !source.is_ascii() { return true }
+    let b: [u8] = source
+    let n = b.len()
+    // The extended flag of each open group, innermost last.
+    let groups: Vec<bool> = [extended]
+    let class_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let x = groups[groups.len() - 1]
+        let c = b[i]
+        if c == '\\' {
+            if escapes_non_ascii(b, i) { return true }
+            i += 2
+        } else if c == '[' {
+            class_depth += 1
+            i += 1
+        } else if c == ']' && class_depth > 0 {
+            class_depth -= 1
+            i += 1
+        } else if class_depth > 0 {
+            i += 1
+        } else if c == '(' && b[i..].starts_with(b"(?#") {
+            // A comment, to the first unescaped `)`.
+            i += 3
+            while i < n && b[i] != ')' { i += if b[i] == '\\' { 2u64 } else { 1u64 } }
+            i += 1
+        } else if c == '(' {
+            // `(?imx-imx)` sets the flags for the rest of the group,
+            // `(?imx-imx:...)` for a new group; any other group inherits.
+            // Ruby's scan also steps over the `a`, `d` and `u` options
+            // (`(?ux)` turns `x` on), as Onigmo accepts them there.
+            let new_x = x
+            let j = i + 1
+            if j < n && b[j] == '?' {
+                j += 1
+                let on = true
+                while j < n {
+                    let f = b[j]
+                    if f == '-' {
+                        on = false
+                    } else if f == 'x' {
+                        new_x = on
+                    } else if !(f == 'i' || f == 'm' || f == 'a' || f == 'd' || f == 'u') {
+                        break
+                    }
+                    j += 1
+                }
+                if j > i + 2 && j < n && b[j] == ')' {
+                    groups[groups.len() - 1] = new_x
+                    i = j + 1
+                    continue
+                }
+                if !(j < n && b[j] == ':') { new_x = x }
+            }
+            groups.push(new_x)
+            i += 1
+        } else if c == ')' {
+            if groups.len() > 1 { groups.truncate(groups.len() - 1) }
+            i += 1
+        } else if c == '#' && x {
+            while i < n && b[i] != '\n' { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Whether the escape starting at `b[i]` (a backslash) forces UTF-8.
+fn escapes_non_ascii(b: [u8], i: u64) -> bool {
+    let n = b.len()
+    if i + 1 >= n { return false }
+    let kind = b[i + 1]
+    let braced = i + 2 < n && b[i + 2] == '{'
+    if (kind == 'p' || kind == 'P') && braced { return true }
+    if kind == 'u' && braced {
+        let end = i
+        while end < n && b[end] != '}' { end += 1 }
+        if end < i + 3 { return false }
+        let from = i + 3
+        while from < end {
+            if rs.byte.is_ascii_whitespace(b[from]) {
+                from += 1
+                continue
+            }
+            let to = from
+            while to < end && !rs.byte.is_ascii_whitespace(b[to]) { to += 1 }
+            if hex_non_ascii(b[from..to]) { return true }
+            from = to
+        }
+        return false
+    }
+    if kind == 'u' { return i + 6 <= n && hex_non_ascii(b[i + 2..i + 6]) }
+    if kind == 'x' {
+        let digits: u64 = 0
+        while digits < 2 && i + 2 + digits < n && rs.byte.is_ascii_hexdigit(b[i + 2 + digits]) { digits += 1 }
+        return digits > 0 && hex_non_ascii(b[i + 2..i + 2 + digits])
+    }
+    false
+}
+
+/// Whether `text` is a hexadecimal `u32` of 0x80 or more.
+fn hex_non_ascii(text: [u8]) -> bool {
+    let at: u64 = if text.len() > 1 && text[0] == '+' { 1 } else { 0 }
+    if at >= text.len() { return false }
+    let value: u64 = 0
+    while at < text.len() {
+        let .Some(d) = rs.char.to_digit(text[at].to_u32(), 16) else { return false }
+        value = value * 16 + d.to_u64()
+        if value > 0xffff_ffff { return false }
+        at += 1
+    }
+    value >= 0x80
+}
+
+/// A binary source's bytes as text to measure and match: one character
+/// per byte. A non-ASCII byte becomes U+0378, an unassigned code point: like
+/// a high byte in Ruby's binary matching it is in no character class
+/// (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, ...), but matches `.`, negated
+/// classes and `\W`/`\S`. (U+0080 would be a control character.)
+pub fn bytes_as_chars(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_scalar(if b < 0x80 { b.to_u32() } else { 0x378u32 }) }
+    move out
+}

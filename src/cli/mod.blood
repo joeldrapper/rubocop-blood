@@ -1,0 +1,219 @@
+/// The `rubocop` command line: option parsing as RuboCop 1.92.3 does it.
+///
+/// Upstream runs two passes over `ARGV` before inspecting anything:
+///
+/// 1. `RuboCop::Server::CLI` (`rn.cli.server`) removes the exact spellings of the
+///    server flags and may end the process (`--start-server`, errors).
+/// 2. `RuboCop::Options#parse` (`rn.cli.options`) prepends the words of the
+///    `.rubocop` file in the working directory and of `$RUBOCOP_OPTS`, runs
+///    OptionParser (`rn.cli.optparse`) and `OptionsValidator`.
+///
+/// [`parse`] does both and returns either the typed `Options` or a
+/// [`CliExit`]: what upstream prints and its exit status, for `--help`,
+/// parse errors and validator errors. It does not read stdin for `--stdin`
+/// and does not run the exiting commands (`-v`, `-V`, `--show-cops`, ...),
+/// which upstream only reaches after loading the configuration; see
+/// `Options.exiting_command`, `rn.cli.version` and `rn.cli.status`.
+///
+/// Known divergences from upstream:
+/// - Errors upstream only reports with a Ruby backtrace (an unmatched quote
+///   in `RUBOCOP_OPTS`/`.rubocop`) print the message without the backtrace.
+/// - `--plugin`/`--require` are recorded, not loaded, so their load errors
+///   and warnings come later (from the bridge).
+/// - Arguments that are not valid UTF-8 are matched lossily; positional
+///   paths and path values keep their original bytes.
+///
+/// # Flags the runner has to honour, by milestone
+///
+/// Milestone 1 (inspection and output): paths, `--stdin` (read stdin,
+/// report under the path), `-c`, `--force-default-config`,
+/// `--ignore-parent-exclusion`, `--force-exclusion`,
+/// `--only-recognized-file-types`, `--ignore-unrecognized-cops`, `--only`,
+/// `--except`, `-l`, `--safe`, `--only-guide-cops`, `--disable-pending-cops`,
+/// `--enable-pending-cops`, `--disable-all-cops`, `--enable-all-cops`,
+/// `--[no-]preview`, `--ignore-disable-comments`, `--display-suppressed`,
+/// `-f`/`-o` (and `output_path`), `-D`, `-E`, `-S`, `--stderr`,
+/// `--display-time`, `--display-only-failed`,
+/// `--display-only-fail-level-offenses`, `--display-only-correctable`,
+/// `--display-only-safe-correctable`, `--max-offenses-per-cop`,
+/// `--fail-level`, `-F`, `-P`/`--no-parallel` (worker count; also
+/// `parallel_by_default`), `--[no-]color`, `-d`, `-L`, `-v`, `-V`,
+/// `--changed`, `--editor-mode`, `--raise-cop-error`, `--init`,
+/// `--show-cops`, `--show-docs-url`, `--explain`, `--list-enabled-cops-for`,
+/// `--plugin`, `-r` (forwarded to the bridge), `warnings`.
+///
+/// Milestone 2 (autocorrect): `-a`, `-A`, `-x`, the deprecated spellings
+/// (already folded into `autocorrect`/`safe_autocorrect`/`autocorrect_all`),
+/// `--disable-uncorrectable`, `--diff`, `--stdin` with autocorrect (prints
+/// `====================` and the corrected source).
+///
+/// Later: result cache (`-C`, `--cache-root`); server (`server`,
+/// `--[no-]server`, `--start-server`, `--stop-server`, `--restart-server`,
+/// `--server-status`, `--no-detach`); config generation
+/// (`--auto-gen-config`, `--regenerate-todo`, `--exclude-limit`,
+/// `--no-exclude-limit`, `--[no-]offense-counts`,
+/// `--[no-]auto-gen-only-exclude`, `--[no-]auto-gen-timestamp`,
+/// `--[no-]auto-gen-enforced-style`, `--report-unused-todo-entries`);
+/// `--lsp`; `--mcp`; `--profile`, `--memory`.
+namespace rn.cli
+
+/// The process ends here: print `stdout` and `stderr`, exit with `status`.
+@derive(Eq)
+pub struct CliExit {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub status: i32 = 0
+}
+
+/// `rescue OptionArgumentError => e; warn Rainbow(e.message).red; STATUS_ERROR`.
+pub fn CliExit.option_argument_error(msg: str, color: bool) -> CliExit {
+    let red = rn.cli.rainbow.paint(color, msg, .Red)
+    CliExit { stderr: rn.cli.rainbow.warn_line(red), status: 2 }
+}
+
+/// What parsing reads from the process besides the arguments.
+pub struct ParseEnv {
+    /// `$RUBOCOP_OPTS`.
+    pub rubocop_opts: Option<str>
+    /// The working directory (`.rubocop`, `.rubocop_todo.yml` and
+    /// `--changed PATH` are relative to it).
+    pub cwd: str
+    /// `$POSIXLY_CORRECT` is set: options end at the first non-option.
+    pub posixly_correct: bool
+    /// Rainbow's global default: stdout and stderr are terminals and
+    /// `$TERM` is not `dumb`, or `$CLICOLOR_FORCE` is `1`.
+    pub color: bool
+    /// The locale is UTF-8 (`Encoding.default_external`), so `ARGV` holds
+    /// UTF-8 strings.
+    pub utf8_locale: bool
+}
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(bytes) = std.sys.Env.var_bytes(name) else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+pub fn ParseEnv.from_process() -> ParseEnv needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let tty = std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    let dumb = false
+    if env_text("TERM") is .Some(t) { dumb = t == "dumb" }
+    let force = false
+    if env_text("CLICOLOR_FORCE") is .Some(v) { force = v == "1" }
+    ParseEnv {
+        rubocop_opts: env_text("RUBOCOP_OPTS"),
+        cwd: (try std.sys.Fs.resolve(".")).ok() ?? ".",
+        posixly_correct: std.sys.Env.var_bytes("POSIXLY_CORRECT").is_some(),
+        color: (tty && !dumb) || force,
+        utf8_locale: rn.discovery.locale_is_utf8(),
+    }
+}
+
+/// Parses the command line (without the program name) with the process's
+/// environment. The arguments are the raw bytes of `std.os.args_bytes()`, which leaves
+/// out the program name.
+pub fn parse(args: [Vec<u8>]) -> Result<rn.cli.options.Options, CliExit> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let env = ParseEnv.from_process()
+    parse_with(args, env)
+}
+
+priv fn valid_utf8(b: [u8]) -> bool { (try std.bytes.validate_utf8(b)).is_ok() }
+
+/// [`parse`] with an explicit environment.
+pub fn parse_with(args: [Vec<u8>], env: ParseEnv) -> Result<rn.cli.options.Options, CliExit> needs { std.sys.Fs, std.sys.Process } {
+    // Text for matching; the same text stands for the original bytes of a
+    // path. Invalid UTF-8 bytes are spelled as private-use characters (see
+    // `rn.rstring.os_text`), so distinct arguments stay distinct and their
+    // bytes can be recovered.
+    let argv: Vec<str> = []
+    for a in args { argv.push(rn.rstring.os_text(a)) }
+    // In a UTF-8 locale `ARGV` holds UTF-8 strings, and OptionParser's
+    // option regexps raise on one that is not valid (up to `--`).
+    if env.utf8_locale {
+        for i in 0..args.len() {
+            if argv[i] == "--" { break }
+            if !valid_utf8(args[i]) {
+                return .Err(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
+            }
+        }
+    }
+
+    let server = match move rn.cli.server.preprocess(mut argv, env) {
+        .Ok(found) => found.clone()
+        .Err(exit) => return .Err(exit.clone())
+    }
+    if server.command is .Some(c) && c.exits() {
+        return .Ok(rn.cli.options.Options { server: move server })
+    }
+
+    let no_color_in_argv = false
+    for a in argv {
+        if a == "--no-color" { no_color_in_argv = true }
+    }
+    let rubocop_opts: Option<str> = match env.rubocop_opts {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let ctx = rn.cli.options.Ctx {
+        env: ParseEnv { rubocop_opts: move rubocop_opts, cwd: env.cwd.clone(), posixly_correct: env.posixly_correct, color: env.color, utf8_locale: env.utf8_locale },
+        opts_color: env.color && !no_color_in_argv,
+        side: rn.cli.options.Side {},
+    }
+    match move rn.cli.options.parse_raw(mut ctx, argv, 0) {
+        .Ok(parsed) => .Ok(rn.cli.options.to_options(parsed.clone(), ctx.side.clone(), move server))
+        .Err(exit) => .Err(CliExit { stdout: exit.stdout.clone(), stderr: "${ctx.side.stderr}${exit.stderr}", status: exit.status })
+    }
+}
+
+/// `Rainbow(s).red` when `enabled`.
+pub fn paint_red(enabled: bool, s: str) -> str {
+    rn.cli.rainbow.paint(enabled, s, .Red)
+}
+
+/// `Rainbow(s).yellow` when `enabled`.
+pub fn paint_yellow(enabled: bool, s: str) -> str {
+    rn.cli.rainbow.paint(enabled, s, .Yellow)
+}
+
+/// The `--help` text (as `rubocop --help` prints it on stdout).
+pub fn help_text(color: bool) -> str {
+    rn.cli.options.build_parser(color).help()
+}
+
+/// Default arguments: `ArgumentsFile` and `ArgumentsEnv`.
+namespace rn.cli.default_args
+
+/// `ArgumentsEnv.read_as_arguments`.
+pub fn from_env(env: rn.cli.ParseEnv) -> Result<Vec<str>, str> {
+    if env.rubocop_opts is .Some(s) && !s.is_empty() { return rn.cli.shellwords.split(s) }
+    let none: Vec<str> = []
+    .Ok(move none)
+}
+
+/// `ArgumentsFile.read_as_arguments`: `.rubocop` in the working
+/// directory (not the project root, not home), if it is not a directory.
+pub fn from_file(env: rn.cli.ParseEnv) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let path = rn.rstring.fs_path(std.path.join(env.cwd, ".rubocop"))
+    let none: Vec<str> = []
+    let .Ok(meta) = try std.sys.Fs.stat_follow_os(path) else { return .Ok(move none) }
+    if meta.kind is .Dir { return .Ok(move none) }
+    match move try std.sys.Fs.read_os(path) {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes)
+            rn.cli.shellwords.split(text)
+        }
+        .Err(e) => .Err(os_error_text(e.kind))
+    }
+}
+
+/// An I/O failure as Rust's `std::io::Error` prints it.
+priv fn os_error_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .NotPermitted => "Operation not permitted (os error 1)"
+        .Denied => "Permission denied (os error 13)"
+        .IsDir => "Is a directory (os error 21)"
+        .NotDir => "Not a directory (os error 20)"
+        .Other(code) => "I/O error (os error ${code})"
+        _ => "I/O error"
+    }
+}

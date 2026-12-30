@@ -1,0 +1,229 @@
+/// `Gem::Version` and `Gem::Requirement`, as far as RuboCop uses them
+/// (gemspec `required_ruby_version`, `NewCops` versions, lockfile versions).
+namespace rn.config.version
+
+@derive(Eq)
+priv enum Seg {
+    Num(u64)
+    Str(str)
+}
+
+pub struct GemVersion {
+    /// The version string as `Gem::Version#to_s` prints it.
+    string: str
+    priv segments: Vec<Seg>
+}
+
+const VERSION_CORRECT: str = r"\A\s*([0-9]+(?>\.[0-9a-zA-Z]+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)?\s*\z"
+
+/// `Gem::Version.correct?`.
+pub fn GemVersion.correct(s: str) -> bool needs { rx.Cache } {
+    rx.ruby(VERSION_CORRECT, 0).is_match(s)
+}
+
+/// `Gem::Version.new`; `None` for a malformed version.
+pub fn GemVersion.new(s: str) -> Option<GemVersion> needs { rx.Cache } {
+    if !GemVersion.correct(s) { return .None }
+    let stripped: str = s.trim()
+    let string: str = if stripped.is_empty() { "0" } else { stripped.replace("-", ".pre.") }
+    // Runs of digits and runs of letters.
+    let b: [u8] = string
+    let segments: Vec<Seg> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if !rs.byte.is_ascii_alphanumeric(b[i]) {
+            i += 1
+            continue
+        }
+        let digit = rs.byte.is_ascii_digit(b[i])
+        let from = i
+        while i < b.len() && rs.byte.is_ascii_alphanumeric(b[i]) && rs.byte.is_ascii_digit(b[i]) == digit { i += 1 }
+        if digit {
+            segments.push(.Num(rs.num.parse_radix_u64(string[from..i], 10) ?? std.u64.MAX))
+        } else {
+            segments.push(.Str(string[from..i].clone()))
+        }
+    }
+    .Some(GemVersion { string: stripped.clone(), segments: move segments })
+}
+
+priv fn prerelease(v: GemVersion) -> bool {
+    let b: [u8] = v.string
+    for c in b {
+        if rs.byte.is_ascii_alphabetic(c) { return true }
+    }
+    false
+}
+
+priv fn canonical_segments(v: GemVersion) -> Vec<Seg> {
+    // _split_segments: release part up to the first string segment.
+    let idx: u64 = 0
+    while idx < v.segments.len() && v.segments[idx] is .Num(_) { idx += 1 }
+    let release = idx
+    while release > 0 && v.segments[release - 1] is .Num(0) { release -= 1 }
+    let pre = v.segments.len()
+    while pre > idx && v.segments[pre - 1] is .Num(0) { pre -= 1 }
+    let out: Vec<Seg> = Vec.with_capacity(release + pre - idx)
+    for i in 0..release { out.push(v.segments[i].clone()) }
+    for i in idx..pre { out.push(v.segments[i].clone()) }
+    move out
+}
+
+priv fn release_of(v: GemVersion) -> GemVersion {
+    if !prerelease(v) { return v.clone() }
+    let segs: Vec<Seg> = []
+    for s in v.segments {
+        if !(s is .Num(_)) { break }
+        segs.push(s.clone())
+    }
+    GemVersion { string: segs_to_s(segs), segments: move segs }
+}
+
+priv fn bump(v: GemVersion) -> GemVersion {
+    let end = v.segments.len()
+    let strings: u64 = 0
+    for s in v.segments {
+        if s is .Str(_) { strings += 1 }
+    }
+    // Pop from the end until no string segment is left.
+    while strings > 0 {
+        end -= 1
+        if v.segments[end] is .Str(_) { strings -= 1 }
+    }
+    if end > 1 { end -= 1 }
+    let segs: Vec<Seg> = Vec.with_capacity(end)
+    for i in 0..end { segs.push(v.segments[i].clone()) }
+    if end > 0 {
+        if segs[end - 1] is .Num(n) {
+            let next = n.wrapping_add(1)
+            segs[end - 1] = .Num(next)
+        }
+    }
+    GemVersion { string: segs_to_s(segs), segments: move segs }
+}
+
+/// `[major, minor]` segments as `Float("#{major}.#{minor}")`.
+pub fn GemVersion.major_minor_float(self_: GemVersion) -> Option<f64> {
+    let text = ""
+    push_part(self_, 0, mut text)
+    text.push(".")
+    push_part(self_, 1, mut text)
+    match (try std.num.parse_f64(text)) {
+        .Ok(f) => .Some(f)
+        .Err(_) => .None
+    }
+}
+
+priv fn push_part(v: GemVersion, i: u64, mut out: str) {
+    if i < v.segments.len() { push_seg(v.segments[i], mut out) }
+}
+
+priv fn push_seg(s: Seg, mut out: str) {
+    match s {
+        .Num(n) => out.push_u64(n)
+        .Str(t) => out.push(t)
+    }
+}
+
+priv fn segs_to_s(segs: [Seg]) -> str {
+    let out = ""
+    for i in 0..segs.len() {
+        if i > 0 { out.push(".") }
+        push_seg(segs[i], mut out)
+    }
+    out
+}
+
+priv fn compare_segs(a: Seg, b: Seg) -> Ordering {
+    match (a, b) {
+        (.Str(_), .Num(_)) => .Less
+        (.Num(_), .Str(_)) => .Greater
+        (.Num(x), .Num(y)) => x.cmp(y)
+        (.Str(x), .Str(y)) => x.cmp(y)
+    }
+}
+
+priv fn compare(a: GemVersion, b: GemVersion) -> Ordering {
+    let l = canonical_segments(a)
+    let r = canonical_segments(b)
+    let limit = std.num.max(l.len(), r.len())
+    let zero: Seg = .Num(0)
+    for i in 0..limit {
+        let order = if i >= l.len() {
+            compare_segs(zero, r[i])
+        } else if i >= r.len() {
+            compare_segs(l[i], zero)
+        } else {
+            compare_segs(l[i], r[i])
+        }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+impl std.Eq for GemVersion {
+    fn eq(a: GemVersion, b: GemVersion) -> bool { compare(a, b) == .Equal }
+}
+
+impl std.Ord for GemVersion {
+    fn cmp(a: GemVersion, b: GemVersion) -> Ordering { compare(a, b) }
+    fn unordered(v: GemVersion) -> bool { false }
+}
+
+pub struct GemRequirement {
+    priv reqs: Vec<(str, GemVersion)>
+}
+
+const REQUIREMENT: str = r"\A\s*(=|!=|>|<|>=|<=|~>)?\s*([0-9]+(?>\.[0-9a-zA-Z]+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)\s*\z"
+
+/// `Gem::Requirement.new(*strings)`; the error is Ruby's
+/// `BadRequirementError` message.
+pub fn GemRequirement.new(strings: [str]) -> Result<GemRequirement, str> needs { rx.Cache } {
+    let seen: Set<str> = Set.new()
+    let reqs: Vec<(str, GemVersion)> = []
+    let re = rx.ruby(REQUIREMENT, 0)
+    for s in strings {
+        if !seen.insert(s.clone()) { continue }
+        let .Some(caps) = re.captures(s) else { return .Err("Illformed requirement [${rn.config.value.inspect_str(s)}]") }
+        let op = group(caps, s, 1, "=")
+        let v = built_in(group(caps, s, 2, "0"))
+        reqs.push((move op, move v))
+    }
+    if reqs.len() == 0 { reqs.push((">=", built_in("0"))) }
+    .Ok(GemRequirement { reqs: move reqs })
+}
+
+priv fn group(caps: rx.Captures, s: str, n: u64, fallback: str) -> str {
+    match caps.pos(n) {
+        .Some((from, to)) => s[from..to].clone()
+        .None => fallback.clone()
+    }
+}
+
+/// A version string already known to be well formed.
+priv fn built_in(s: str) -> GemVersion needs { rx.Cache } {
+    match GemVersion.new(s) {
+        .Some(v) => v
+        .None => rs.panic("malformed version")
+    }
+}
+
+pub fn GemRequirement.satisfied_by(self_: GemRequirement, v: GemVersion) -> bool {
+    for i in 0..self_.reqs.len() {
+        if !meets(v, self_.reqs[i].0, self_.reqs[i].1) { return false }
+    }
+    true
+}
+
+priv fn meets(v: GemVersion, op: str, r: GemVersion) -> bool {
+    match op {
+        "=" => v == r
+        "!=" => v != r
+        ">" => compare(v, r) == .Greater
+        "<" => compare(v, r) == .Less
+        ">=" => compare(v, r) != .Less
+        "<=" => compare(v, r) != .Greater
+        "~>" => compare(v, r) != .Less && compare(release_of(v), bump(r)) == .Less
+        _ => false
+    }
+}

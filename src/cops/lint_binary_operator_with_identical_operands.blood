@@ -1,0 +1,80 @@
+namespace rn.cops.lint_binary_operator_with_identical_operands
+
+pub const COP_NAME: str = "Lint/BinaryOperatorWithIdenticalOperands"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintBinaryOperatorWithIdenticalOperands), notes: "0 diffs: spec corpus, corpus (own/default config), edge fixtures (Ruby 2.7 parser_whitequark and 3.4 Prism: complex literal ==, static regexp =~, heredocs, &&/and/||/or); no config options, no autocorrect; Parser node == via util::ParserEq::equal" }
+
+pub const OPERATORS: [[u8]; 11] = [b"==", b"!=", b"===", b"<=>", b"=~", b">", b">=", b"<", b"<=", b"|", b"^"]
+
+@derive(Copy)
+pub struct BinaryOperatorWithIdenticalOperands {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn BinaryOperatorWithIdenticalOperands.name(self_: BinaryOperatorWithIdenticalOperands) -> str from {} { COP_NAME }
+
+pub fn BinaryOperatorWithIdenticalOperands.configure(self_: BinaryOperatorWithIdenticalOperands, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintBinaryOperatorWithIdenticalOperandsCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let enc = file.source.encoding()
+    let c = Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.AndNode, prism.Kind.OrNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(n) { c.check_send(n) } else if node.as_and_node() is .Some(n) {
+            let op = n.operator_loc()
+            c.check_logical(n.left(), n.right(), op.as_slice(), node)
+        } else if node.as_or_node() is .Some(n) {
+            let op = n.operator_loc()
+            c.check_logical(n.left(), n.right(), op.as_slice(), node)
+        }
+    }
+    c.offenses
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.same(self_: Checker, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } { self_.eq.equal(a, b) }
+
+pub fn Checker.add(mut self_: Checker, op: [u8], begin: u64, end: u64) {
+    let msg = "Binary operator `${std.text.from_utf8_lossy(op)}` has identical operands."
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, Option<Vec<rn.offense.Edit>>.None))
+}
+
+pub fn Checker.check_send(mut self_: Checker, call: prism.CallNode) needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    if call.is_safe_navigation() || !rs.seq.contains(OPERATORS, name) { return }
+    let .Some(recv) = call.receiver() else { return }
+    // Only the infix form is `match_with_lvasgn`; `/a/.=~(/a/)` stays a send.
+    if name == b"=~" && call.call_operator_loc().is_none() && rn.cops.util.shapes.static_regexp(recv, self_.eq.legacy_static_regexp) { return }
+    let .Some(first) = ({
+        let o1_: Option<prism.Node> = .None
+        for x0_ in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+            o1_ = .Some(x0_)
+            break
+        }
+        o1_
+    }) else { return }
+    if self_.same(recv, first) {
+        let (b, e) = rn.cops.util.shapes.send_range(call)
+        self_.add(name, b, e)
+    }
+}
+
+pub fn Checker.check_logical(mut self_: Checker, lhs: prism.Node, rhs: prism.Node, op: [u8], node: prism.Node) needs { std.sys.Env } {
+    if self_.same(lhs, rhs) {
+        let loc = node.location()
+        self_.add(op, loc.start(), loc.end())
+    }
+}

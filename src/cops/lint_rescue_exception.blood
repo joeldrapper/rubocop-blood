@@ -1,0 +1,110 @@
+namespace rn.cops.lint_rescue_exception
+
+pub const COP_NAME: str = "Lint/RescueException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRescueException), notes: "0 diffs: spec corpus, 10 corpus dirs, default repos at Ruby 3.4 (parser_prism), resbody-range stress (`;`/`then`/empty bodies/CRLF, Ruby 2.7 and 3.4)" }
+
+pub const MSG: str = "Avoid rescuing the `Exception` class. Perhaps you meant to rescue `StandardError`?"
+
+@derive(Copy)
+pub struct RescueException {
+
+}
+
+pub fn RescueException.name(self_: RescueException) -> str from {} { COP_NAME }
+
+pub fn RescueException.configure(self_: RescueException, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintRescueExceptionCfg(Box.new(Cfg {})))
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { prism: file.config.parser_engine() == "parser_prism", offenses: [] }, WalkerCx { src: file.source.raw })
+    for (_, n) in file.nodes().of(prism.Kind.BeginNode) { w.check_begin(w_cx, rs.opt.unwrap(n.as_begin_node())) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: [u8]
+}
+
+pub struct Walker {
+    prism: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `rescue_arg_node.const_name == 'Exception'`.
+pub fn targets_exception(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Exception" }
+    if node.as_constant_path_node() is .Some(p) {
+        return p.parent().is_none() && (match p.name() { .Some(n) => n.as_slice() == b"Exception", .None => false })
+    }
+    // `const_name` also names a `casgn`: `rescue Exception = x`, `::Exception = x`.
+    if node.as_constant_write_node() is .Some(c) { return c.name().as_slice() == b"Exception" }
+    if node.as_constant_path_write_node() is .Some(w) { return targets_exception(w.target().as_node()) }
+    false
+}
+
+/// Where Parser's `resbody` ends. `tail` is where Prism's translation
+/// stops looking for a `;` (what follows the clauses).
+pub fn Walker.resbody_end(self_: Walker, self__cx: WalkerCx, r: prism.RescueNode, tail: Option<u64>) -> u64 {
+    if (match r.statements() { .Some(x0_) if (match x0_ { s => !s.body().is_empty() }) => Option.Some(x0_), _ => Option<prism.StatementsNode>.None }) is .Some(st) { return st.location().end() }
+    let head = ((match (match r.reference() { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None }) { .Some(x3_) => Option.Some(x3_), .None => ({
+        (match ({
+            let o2_: Option<prism.Node> = .None
+            for x1_ in r.exceptions().iter() { o2_ = .Some(x1_) }
+            o2_
+        }) { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None })
+    }) }) ?? r.keyword_loc().end())
+    if self_.prism {
+        let stop = std.num.min(((match (match r.subsequent() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) { .Some(x4_) => Option.Some(x4_), .None => tail }) ?? head + 1), self__cx.src.len())
+        let i = head
+        while i < stop && match (self__cx.src[i]) {
+            ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+            _ => false
+        } { i += 1 }
+        if i < stop && self__cx.src[i] == ';' { return i + 1 }
+    } else {
+        if r.then_keyword_loc() is .Some(t) { return t.end() }
+        let i = head
+        while i < self__cx.src.len() {
+            match self__cx.src[i] {
+                ' ' | '\t' | '\x0b' | '\x0c' => { i += 1 }
+                '\\' if rs.seq.get(self__cx.src, i + 1) == Option.Some('\n') => { i += 2 }
+                '\\' if self__cx.src[i + 1..].starts_with(b"\r\n") => { i += 3 }
+                _ => break
+            }
+        }
+        if rs.seq.get(self__cx.src, i) == Option.Some(';') { return i + 1 }
+    }
+    head
+}
+
+pub fn Walker.check_begin(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
+    let tail = (match (match (match node.else_clause() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None }) { .Some(x6_) => Option.Some(x6_), .None => (match node.ensure_clause() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None }) }) { .Some(x5_) => Option.Some(x5_), .None => (match node.end_keyword_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) })
+    let clause = node.rescue_clause()
+    while clause is .Some(r) {
+        if ({
+            let o8_ = false
+            for x7_ in r.exceptions().iter() {
+                let e = x7_
+                if (targets_exception(e)) {
+                    o8_ = true
+                    break
+                }
+            }
+            o8_
+        }) {
+            let begin = r.keyword_loc().start()
+            let end = self_.resbody_end(self__cx, r, tail)
+            self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+        }
+        clause = r.subsequent()
+    }
+}

@@ -1,0 +1,240 @@
+namespace rn.cops.style_yoda_condition
+
+pub const COP_NAME: str = "Style/YodaCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleYodaCondition), notes: "0 diffs (offenses, -a, -A): spec corpus (all 4 styles), full corpus, default repos under each non-default style, edge file (heredoc, CRLF, multibyte, &., numblock/itblock, block pass) under all styles at 2.7/3.4 and parser_prism" }
+
+/// `RESTRICT_ON_SEND` (`COMPARISON_OPERATORS`) less `===`
+/// (`NONCOMMUTATIVE_OPERATORS`).
+pub const COMPARISONS: [[u8]; 6] = [b"==", b"!=", b"<=", b">=", b">", b"<"]
+
+pub const EQUALITY_OPERATORS: [[u8]; 2] = [b"==", b"!="]
+
+pub const ENFORCE_YODA_STYLES: [str; 2] = ["require_for_all_comparison_operators", "require_for_equality_operators_only"]
+
+pub const EQUALITY_ONLY_STYLES: [str; 2] = ["forbid_for_equality_operators_only", "require_for_equality_operators_only"]
+
+@derive(Copy)
+pub struct YodaCondition {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    enforce_yoda: bool
+    equality_only: bool
+    safe: bool
+}
+
+pub fn YodaCondition.name(self_: YodaCondition) -> str from {} { COP_NAME }
+
+pub fn YodaCondition.configure(self_: YodaCondition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises for a missing style or
+    // one not in `SupportedStyles`; the bridge reproduces that.
+    let .Some(style) = cop_config.str("EnforcedStyle") else { return .Err("EnforcedStyle is not a string") }
+    if !cop_config.strings("SupportedStyles").any({ s => s == style }) {
+        return .Err("EnforcedStyle ${style} not in SupportedStyles")
+    }
+    // `Offense#correction_safe` is `safe_autocorrect?` (`Safe: false` by
+    // default).
+    .Ok(rn.cops.ConfiguredCop.StyleYodaCondition(Box.new(Configured { enforce_yoda: rs.seq.contains(ENFORCE_YODA_STYLES, style), equality_only: rs.seq.contains(EQUALITY_ONLY_STYLES, style), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn YodaCondition.native_autocorrect(self_: YodaCondition) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let (v, v_cx) = (Checker { fold: file.config.parser_engine() == "parser_whitequark", out: [] }, CheckerCx { file, cfg: self_ })
+    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
+    v.out
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    cfg: view Configured
+}
+
+pub struct Checker {
+    fold: bool
+    out: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, a2_: (u64, u64)) -> str {
+    let (b, e) = a2_
+    self__cx.file.source.text(b, e).clone()
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { std.sys.Env } {
+    if call.is_safe_navigation() { return }
+    let method = call.name().as_slice()
+    if !rs.seq.contains(COMPARISONS, method) { return }
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if self__cx.cfg.equality_only && !rs.seq.contains(EQUALITY_OPERATORS, method) { return }
+    let .Some(lhs) = call.receiver() else { return }
+    if file_constant_equal_program_name(lhs, method, args) { return }
+    // `valid_yoda?`.
+    let .Some(rhs) = rs.seq.first(args) else { return }
+    let (cl, cr) = (self_.constant_portion(self__cx, lhs), self_.constant_portion(self__cx, rhs))
+    if cl == cr || self_.interpolation(self__cx, lhs) { return }
+    if self__cx.cfg.enforce_yoda == cl { return }
+    let node = rn.cops.util.shapes.send_range(call)
+    let recv = range(lhs)
+    let arg = range(rhs)
+    let op = reverse_comparison(method)
+    let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
+    if cr {
+        // `move_argument_to_front`.
+        let replacement = "${self_.text(self__cx, arg)} ${op} "
+        let _ = c.insert_before(recv.0, recv.1, replacement)
+        let _ = c.remove(recv.1, node.1)
+    } else {
+        // `move_receiver_to_back`.
+        let _ = c.remove(node.0, arg.0)
+        let _ = c.insert_after(arg.0, arg.1, " ${op} ${self_.text(self__cx, recv)}")
+    }
+    let o = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Reverse the order of the operands `${self_.text(self__cx, node)}`.", begin: node.0, end: node.1, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() }
+    o.correction_safe = self__cx.cfg.safe
+    self_.out.push(move o)
+}
+
+/// `constant_portion?`: `recursive_literal?` or `const_type?`.
+pub fn Checker.constant_portion(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    recursive_literal(node, self_.fold) || node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_source_encoding_node().is_some()
+}
+
+/// `interpolation?`: a `dstr`, or a `regexp` with a `begin` child.
+pub fn Checker.interpolation(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool needs { std.sys.Env } {
+    match node {
+        k3_ if k3_.kind() == prism.Kind.InterpolatedStringNode => true
+        k4_ if k4_.kind() == prism.Kind.StringNode => {
+            rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, node)[..].starts_with(b"(dstr")
+        }
+        k5_ if k5_.kind() == prism.Kind.InterpolatedRegularExpressionNode => (match node.as_interpolated_regular_expression_node() { .Some(r) => ({
+            ({
+                let o7_ = false
+                for x6_ in r.parts().iter() {
+                    let p = x6_
+                    if (p.as_embedded_statements_node().is_some()) {
+                        o7_ = true
+                        break
+                    }
+                }
+                o7_
+            })
+        }), .None => false })
+        _ => false
+    }
+}
+
+/// `(send #source_file_path_constant? {:== :!=} (gvar #program_name?))`.
+pub fn file_constant_equal_program_name(lhs: prism.Node, method: [u8], args: [prism.Node]) -> bool {
+    lhs.location().as_slice() == b"__FILE__" && rs.seq.contains(EQUALITY_OPERATORS, method) && args.len() == 1 && (match args[0].as_global_variable_read_node() { .Some(g) => match (g.name().as_slice()) {
+        k8_ if (k8_ == b"$0" || k8_ == b"$PROGRAM_NAME") => true
+        _ => false
+    }, .None => false })
+}
+
+pub fn reverse_comparison(method: [u8]) -> str from {} {
+    match method {
+        k9_ if k9_ == b"<" => ">"
+        k10_ if k10_ == b"<=" => ">="
+        k11_ if k11_ == b">" => "<"
+        k12_ if k12_ == b">=" => "<="
+        k13_ if k13_ == b"==" => "=="
+        _ => "!="
+    }
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// rubocop-ast's `recursive_literal?` on the Parser node for `node`.
+pub fn recursive_literal(node: prism.Node, fold: bool) -> bool {
+    match node {
+        k18_ if k18_.kind() == prism.Kind.CallNode => {
+            let c = rs.opt.unwrap(node.as_call_node())
+            if fold && rn.cops.util.parser_eq.signed_numeric(c).is_some() { return true }
+            rn.cops.util.shapes.literal_block(c).is_none() && !c.is_safe_navigation() && rs.seq.contains(METHODS_recursive_literal, c.name().as_slice()) && (match c.receiver() { .Some(r) => recursive_literal(r, fold), .None => false }) && rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()).all({ a => recursive_literal(a, fold) })
+        }
+        k21_ if k21_.kind() == prism.Kind.AndNode => {
+            let n = rs.opt.unwrap(node.as_and_node())
+            recursive_literal(n.left(), fold) && recursive_literal(n.right(), fold)
+        }
+        k22_ if k22_.kind() == prism.Kind.OrNode => {
+            let n = rs.opt.unwrap(node.as_or_node())
+            recursive_literal(n.left(), fold) && recursive_literal(n.right(), fold)
+        }
+        k23_ if k23_.kind() == prism.Kind.InterpolatedStringNode => {
+            recursive_literal_parts(fold, rs.opt.unwrap(node.as_interpolated_string_node()).parts())
+        }
+        k24_ if k24_.kind() == prism.Kind.InterpolatedSymbolNode => {
+            recursive_literal_parts(fold, rs.opt.unwrap(node.as_interpolated_symbol_node()).parts())
+        }
+        k25_ if k25_.kind() == prism.Kind.InterpolatedXStringNode => {
+            recursive_literal_parts(fold, rs.opt.unwrap(node.as_interpolated_x_string_node()).parts())
+        }
+        k26_ if k26_.kind() == prism.Kind.InterpolatedRegularExpressionNode => recursive_literal_parts(fold, rs.opt.unwrap(node.as_interpolated_regular_expression_node()).parts())
+        k27_ if k27_.kind() == prism.Kind.ArrayNode => recursive_literal_all(fold, rs.opt.unwrap(node.as_array_node()).elements())
+        k28_ if k28_.kind() == prism.Kind.HashNode => recursive_literal_all(fold, rs.opt.unwrap(node.as_hash_node()).elements())
+        k29_ if k29_.kind() == prism.Kind.KeywordHashNode => recursive_literal_all(fold, rs.opt.unwrap(node.as_keyword_hash_node()).elements())
+        k30_ if k30_.kind() == prism.Kind.AssocNode => {
+            let n = rs.opt.unwrap(node.as_assoc_node())
+            recursive_literal(n.key(), fold) && recursive_literal(n.value(), fold)
+        }
+        k31_ if k31_.kind() == prism.Kind.RangeNode => {
+            let n = rs.opt.unwrap(node.as_range_node())
+            (match n.left() { .Some(l) => recursive_literal(l, fold), .None => true }) && (match n.right() { .Some(r) => recursive_literal(r, fold), .None => true })
+        }
+        k32_ if k32_.kind() == prism.Kind.ParenthesesNode => {
+            let n = rs.opt.unwrap(node.as_parentheses_node())
+            (match n.body() { .Some(b) => match b.as_statements_node() {
+                .Some(s) => recursive_literal_all(fold, s.body())
+                .None => recursive_literal(b, fold)
+            }, .None => true })
+        }
+        k33_ if (k33_.kind() == prism.Kind.StringNode || k33_.kind() == prism.Kind.XStringNode || k33_.kind() == prism.Kind.RegularExpressionNode || k33_.kind() == prism.Kind.SymbolNode || k33_.kind() == prism.Kind.IntegerNode || k33_.kind() == prism.Kind.FloatNode || k33_.kind() == prism.Kind.RationalNode || k33_.kind() == prism.Kind.ImaginaryNode || k33_.kind() == prism.Kind.TrueNode || k33_.kind() == prism.Kind.FalseNode || k33_.kind() == prism.Kind.NilNode || k33_.kind() == prism.Kind.SourceFileNode || k33_.kind() == prism.Kind.SourceLineNode) => true
+        _ => false
+    }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub const METHODS_recursive_literal: [[u8]; 10] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<", b"*", b"!", b"<=>"]
+
+pub fn recursive_literal_all(fold: bool, list: prism.NodeList) -> bool {
+    ({
+        let o15_ = true
+        for x14_ in list.iter() {
+            let n = x14_
+            if !(recursive_literal(n, fold)) {
+                o15_ = false
+                break
+            }
+        }
+        o15_
+    })
+}
+
+pub fn recursive_literal_parts(fold: bool, list: prism.NodeList) -> bool {
+    ({
+        let o17_ = true
+        for x16_ in list.iter() {
+            let p = x16_
+            if !(({
+                if p.as_string_node().is_some() { true } else if p.as_embedded_statements_node() is .Some(e) {
+                    (match e.statements() { .Some(s) => recursive_literal_all(fold, s.body()), .None => true })
+                } else {
+                    // `#@a` is the variable itself.
+                    p.as_embedded_variable_node().is_none() && recursive_literal(p, fold)
+                }
+            })) {
+                o17_ = false
+                break
+            }
+        }
+        o17_
+    })
+}

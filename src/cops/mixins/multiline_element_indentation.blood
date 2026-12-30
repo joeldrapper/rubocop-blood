@@ -1,0 +1,257 @@
+/// `MultilineElementIndentation` (rubocop 1.92.3), shared by
+/// `Layout/FirstHashElementIndentation` and
+/// `Layout/FirstArrayElementIndentation`, with `Alignment`'s
+/// `configured_indentation_width`.
+///
+/// The cop keeps `ignored_nodes`, `current_offense_locations` and the
+/// offenses; this module gives the parts both cops compute the same way:
+/// [`each_argument_node`] (the literals an `on_send` checks against its
+/// parenthesis), [`indent_base`] (with the parent pairs from
+/// [`parent_pairs`]) and [`check_first`]'s column delta.
+namespace rn.cops.mixins.multiline_element_indentation
+
+/// `EnforcedStyle`, with `brace_alignment_style` (`align_braces` for
+/// hashes, `align_brackets` for arrays) as `AlignBrackets`.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    SpecialInsideParentheses
+    Consistent
+    AlignBrackets
+}
+
+/// The literal kind a cop checks (`each_argument_node(node, type)`).
+@derive(Copy, Eq, Show)
+pub enum Literal {
+    Hash
+    Array
+}
+
+pub fn Literal.matches(self_: Literal, node: prism.Node) -> bool {
+    match self_ {
+        .Hash => node.kind() == .HashNode
+        .Array => node.kind() == .ArrayNode
+    }
+}
+
+/// What the expected column is measured from (`indent_base`'s type).
+@derive(Copy, Eq, Show)
+pub enum IndentBase {
+    LeftBraceOrBracket
+    FirstColumnAfterLeftParenthesis
+    ParentHashKey
+    StartOfLine
+}
+
+/// The `pair` a literal is the key or value of, as `indent_base` reads it.
+@derive(Copy)
+pub struct ParentPair {
+    /// `pair.loc.column`.
+    column: i64
+    /// `key_and_value_begin_on_same_line?(pair)`.
+    key_and_value_same_line: bool
+    /// `right_sibling_begins_on_subsequent_line?(pair)`.
+    right_sibling_on_later_line: bool
+}
+
+/// Every literal of `kind` that is a pair's key or value, by its start,
+/// with that pair (Prism `AssocNode`s live only in hash elements).
+pub fn parent_pairs(src: rn.source.SourceFile, parse: prism.Tree, kind: Literal) -> Map<u64, ParentPair> {
+    let map: Map<u64, ParentPair> = Map.new()
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(parse)
+    for id in nodes.ids_of(.HashNode) {
+        let node = rs.opt.unwrap(nodes.node(id).as_hash_node())
+        pairs_of(src, kind, node.elements(), mut map)
+    }
+    for id in nodes.ids_of(.KeywordHashNode) {
+        let node = rs.opt.unwrap(nodes.node(id).as_keyword_hash_node())
+        pairs_of(src, kind, node.elements(), mut map)
+    }
+    move map
+}
+
+fn pairs_of(src: rn.source.SourceFile, kind: Literal, elements: prism.NodeList, mut map: Map<u64, ParentPair>) {
+    for i in 0..elements.len() {
+        let .Some(pair) = elements.at(i).as_assoc_node() else { continue }
+        let key = pair.key()
+        let value = pair.value()
+        let key_matches = kind.matches(key)
+        let value_matches = kind.matches(value)
+        if !key_matches && !value_matches { continue }
+        let loc = pair.as_node().location()
+        let last_line = rn.cops.util.line0(src, loc.end())
+        let right_sibling_on_later_line = i + 1 < elements.len() && last_line < rn.cops.util.line0(src, elements.at(i + 1).location().start())
+        let info = ParentPair {
+            column: rn.cops.util.column(src, loc.start()).to_i64(),
+            key_and_value_same_line: rn.cops.util.line0(src, key.location().start()) == rn.cops.util.line0(src, value.location().start()),
+            right_sibling_on_later_line,
+        }
+        if key_matches { let _ = map.insert(key.location().start(), info) }
+        if value_matches { let _ = map.insert(value.location().start(), info) }
+    }
+}
+
+/// `each_argument_node(node, type)`: the `(` of a call with a Parser
+/// `loc.begin`, and the literals of `kind` among its arguments and their
+/// descendants (`on_node(type, arg, :send)`, in Parser pre-order) whose
+/// opening is on the parenthesis's line. The caller checks each one unless
+/// it is ignored, then ignores it.
+pub fn each_argument_node(src: rn.source.SourceFile, call: prism.CallNode, kind: Literal) -> Option<(u64, Vec<prism.Node>)> {
+    let .Some(open) = call.opening_loc() else { return .None }
+    if open.as_slice() != b"(" { return .None }
+    let paren = open.start()
+    let found: Vec<u32> = []
+    if call.arguments() is .Some(args) {
+        let list = args.arguments()
+        for i in 0..list.len() { walk(kind, list.at(i), mut found) }
+    }
+    if call.block() is .Some(b) {
+        if b.kind() == .BlockArgumentNode { walk(kind, b, mut found) }
+    }
+    let paren_line = rn.cops.util.line0(src, paren)
+    let kept: Vec<prism.Node> = []
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(call.t)
+    for id in found {
+        let n = nodes.node(id)
+        if opening(n) is .Some(o) {
+            if rn.cops.util.line0(src, o) == paren_line { kept.push(n) }
+        }
+    }
+    .Some((paren, move kept))
+}
+
+/// The start of a literal's `loc.begin`, if it has one.
+fn opening(node: prism.Node) -> Option<u64> {
+    if node.as_hash_node() is .Some(h) { return .Some(h.opening_loc().start()) }
+    if node.as_array_node() is .Some(a) {
+        if a.opening_loc() is .Some(l) { return .Some(l.start()) }
+    }
+    .None
+}
+
+/// `on_node(type, sexp, :send)` over Prism: a Parser `send` (a call
+/// without `&.`, and the call inside `a.b += 1` and friends or a multiple
+/// assignment target) is not looked into, but a literal block around it
+/// is; `match_with_lvasgn` is not a `send`.
+fn walk(kind: Literal, node: prism.Node, mut found: Vec<u32>) {
+    match node.kind() {
+        .HashNode => {
+            if kind == .Hash { found.push(node.index()) }
+        }
+        .ArrayNode => {
+            if kind == .Array { found.push(node.index()) }
+        }
+        .CallNode => {
+            let call = rs.opt.unwrap(node.as_call_node())
+            if !call.is_safe_navigation() {
+                // `(block (send ...) args body)`: the block's parameters and body.
+                if call.block() is .Some(b) {
+                    if b.kind() == .BlockNode { walk(kind, b, mut found) }
+                }
+                return
+            }
+        }
+        .CallOperatorWriteNode => {
+            let n = rs.opt.unwrap(node.as_call_operator_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .CallAndWriteNode => {
+            let n = rs.opt.unwrap(node.as_call_and_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .CallOrWriteNode => {
+            let n = rs.opt.unwrap(node.as_call_or_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .IndexOperatorWriteNode => {
+            let n = rs.opt.unwrap(node.as_index_operator_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .IndexAndWriteNode => {
+            let n = rs.opt.unwrap(node.as_index_and_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .IndexOrWriteNode => {
+            let n = rs.opt.unwrap(node.as_index_or_write_node())
+            if !n.is_safe_navigation() {
+                walk(kind, n.value(), mut found)
+                return
+            }
+        }
+        .CallTargetNode => {
+            if !rs.opt.unwrap(node.as_call_target_node()).is_safe_navigation() { return }
+        }
+        .IndexTargetNode => {
+            if !rs.opt.unwrap(node.as_index_target_node()).is_safe_navigation() { return }
+        }
+        .MatchWriteNode => {
+            // `(match_with_lvasgn regexp value)`.
+            let call = rs.opt.unwrap(node.as_match_write_node()).call()
+            if call.receiver() is .Some(r) { walk(kind, r, mut found) }
+            if call.arguments() is .Some(a) {
+                let list = a.arguments()
+                for i in 0..list.len() { walk(kind, list.at(i), mut found) }
+            }
+            return
+        }
+        _ => {}
+    }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let id = node.index()
+    let at = id + 1
+    let end = nodes.end(id)
+    while at < end {
+        walk(kind, nodes.node(at), mut found)
+        at = nodes.end(at)
+    }
+}
+
+/// `left_brace.source_line =~ /\S/`.
+fn start_of_line_column(src: rn.source.SourceFile, byte: u64) -> i64 {
+    rn.cops.mixins.alignment.line_indentation(src, byte).to_i64()
+}
+
+/// `indent_base(left_brace, first, left_parenthesis)`; `has_first` is
+/// `!first.nil?` (the parent check then always finds the literal itself).
+pub fn indent_base(src: rn.source.SourceFile, style: Style, left_brace: u64, has_first: bool, parent: Option<ParentPair>, left_paren: Option<u64>) -> (i64, IndentBase) {
+    if style == .AlignBrackets {
+        return (rn.cops.util.column(src, left_brace).to_i64(), .LeftBraceOrBracket)
+    }
+    if has_first && parent is .Some(pair) && pair.key_and_value_same_line && pair.right_sibling_on_later_line {
+        return (pair.column, .ParentHashKey)
+    }
+    if left_paren is .Some(p) && style == .SpecialInsideParentheses {
+        return (rn.cops.util.column(src, p).to_i64() + 1, .FirstColumnAfterLeftParenthesis)
+    }
+    (start_of_line_column(src, left_brace), .StartOfLine)
+}
+
+/// `check_first`: the column delta for the first element starting at
+/// `first` (no offense when 0) and the base it was measured from.
+pub fn check_first(src: rn.source.SourceFile, style: Style, width: i64, first: u64, left_brace: u64, parent: Option<ParentPair>, left_paren: Option<u64>, offset: i64) -> (i64, IndentBase) {
+    let actual = rn.cops.util.column(src, first).to_i64()
+    let (base, ty) = indent_base(src, style, left_brace, true, parent, left_paren)
+    (base + width + offset - actual, ty)
+}
+
+/// `configured_indentation_width` (`Alignment`):
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+/// Anything but an integer is unsupported (upstream's `format('%d', ...)`
+/// would raise or convert).
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    rn.cops.mixins.alignment.configured_indentation_width(cop_config, config)
+}

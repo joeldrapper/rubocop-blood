@@ -1,0 +1,552 @@
+/// Ruby-like configuration values, as Psych's `safe_load` produces them for
+/// RuboCop's configuration (strings, symbols, integers, floats, booleans,
+/// nil, regexps, arrays and insertion-ordered hashes with arbitrary keys).
+///
+/// Two notions of equality exist, as in Ruby: `==` and `std.Hash` are
+/// `eql?` (used for hash keys and `Array#|`, so `1` and `1.0` differ), and
+/// `Value.ruby_eq` is Ruby's `==` (so `1 == 1.0`).
+namespace rn.config.value
+
+pub enum Value {
+    Nil
+    Bool(bool)
+    Int(i64)
+    /// An integer outside `i64` (a Ruby Bignum), as its decimal digits
+    /// with an optional leading `-`.
+    BigInt(str)
+    Float(f64)
+    Str(str)
+    Sym(str)
+    Regexp(Regexp)
+    Array(Vec<Value>)
+    Hash(Map<Value, Value>)
+}
+
+/// A Ruby `Regexp`: its source and option bits (`Regexp#options`), compiled
+/// on first use (and kept by `rx.Cache`) with Onigmo-compatible semantics.
+pub struct Regexp {
+    source: str
+    options: i64
+}
+
+pub const Regexp.IGNORECASE: i64 = 1
+pub const Regexp.EXTENDED: i64 = 2
+pub const Regexp.MULTILINE: i64 = 4
+pub const Regexp.FIXEDENCODING: i64 = 16
+pub const Regexp.NOENCODING: i64 = 32
+
+/// Whether Ruby would give a regexp with this (UTF-8) source and these
+/// options a fixed encoding (`Regexp::FIXEDENCODING`). Without `/n`:
+/// a non-ASCII character anywhere, or a `\u` escape above U+007F or a
+/// Unicode property (`\p`, `\P`) outside a comment (`(?#...)`, or `#` to
+/// the end of the line in extended mode). With `/n`: an escaped byte above
+/// 0x7F outside a comment, which makes the regexp binary (ASCII-8BIT).
+pub fn Regexp.fixed_encoding(source: str, options: i64) -> bool {
+    let escapes = rn.config.regex.escapes_outside_comments(source, options)
+    if options & Regexp.NOENCODING != 0 {
+        if !source.is_ascii() { return false }
+        for i in escapes {
+            if rn.config.regex.high_byte_escape(source[i + 1..]).is_some() { return true }
+        }
+        return false
+    }
+    if !source.is_ascii() { return true }
+    let b: [u8] = source
+    for i in escapes {
+        let c = b[i + 1]
+        if c == 'p' || c == 'P' { return true }
+        if c == 'u' && unicode_escape_above_ascii(b[i + 2..]) { return true }
+    }
+    false
+}
+
+/// Whether a `\u` escape (the text after `\u`) names a code point above U+007F.
+priv fn unicode_escape_above_ascii(rest: [u8]) -> bool {
+    if rest.len() > 0 && rest[0] == '{' {
+        let from: u64 = 1
+        let i: u64 = 1
+        loop {
+            let end = i >= rest.len() || rest[i] == '}'
+            if end || rs.byte.is_ascii_whitespace(rest[i]) || rest[i] == 0x0b {
+                if i > from && hex_above_ascii(rest[from..i]) { return true }
+                from = i + 1
+            }
+            if end { return false }
+            i += 1
+        }
+    }
+    rest.len() >= 4 && hex_above_ascii(rest[..4])
+}
+
+/// Whether the text is a hexadecimal `u32` of at least 0x80.
+priv fn hex_above_ascii(code: [u8]) -> bool {
+    let at: u64 = if code.len() > 1 && code[0] == '+' { 1 } else { 0 }
+    let v: u64 = 0
+    for c in code[at..] {
+        let .Some(d) = rs.char.to_digit(c.to_u32(), 16) else { return false }
+        v = v * 16 + d.to_u64()
+        if v > 0xffffffff { return false }
+    }
+    v >= 0x80
+}
+
+pub fn Regexp.new(move source: str, options: i64) -> Regexp { Regexp { source, options } }
+
+/// Whether this is a binary (ASCII-8BIT) regexp: `/n` with an escaped
+/// byte above 0x7F.
+pub fn Regexp.binary(self_: Regexp) -> bool {
+    let both = Regexp.NOENCODING | Regexp.FIXEDENCODING
+    self_.options & both == both
+}
+
+/// `Regexp#match?`. A regexp Onigmo would reject (and so would never
+/// have been loaded upstream) matches nothing, and so does a binary one
+/// on non-ASCII text, which raises upstream.
+pub fn Regexp.is_match(self_: Regexp, text: str) -> bool needs { rx.Cache } {
+    if self_.binary() && !text.is_ascii() { return false }
+    match regex_of(self_) {
+        .Some(re) => re.is_match(text)
+        .None => false
+    }
+}
+
+/// The compiled regexp for a cop to match with, or `None` when it can't
+/// match like Ruby's, so the cop runs in the bridge: Onigmo rejects it,
+/// or it is binary (matching it against non-ASCII text raises upstream).
+pub fn Regexp.compiled(self_: Regexp) -> Option<rx.Regex> needs { rx.Cache } {
+    if self_.binary() { return .None }
+    regex_of(self_)
+}
+
+priv fn regex_of(r: Regexp) -> Option<rx.Regex> needs { rx.Cache } {
+    let compiled = if r.binary() {
+        rx.compile(rn.config.regex.binary_source(r.source, r.options), r.options)
+    } else {
+        rx.compile(r.source, r.options)
+    }
+    match compiled {
+        .Ok(re) => .Some(re)
+        .Err(_) => .None
+    }
+}
+
+impl std.Eq for Regexp {
+    fn eq(a: Regexp, b: Regexp) -> bool { a.source == b.source && a.options == b.options }
+}
+
+pub fn Value.str(s: str) -> Value { .Str(s.clone()) }
+
+pub fn Value.as_str(self_: Value) -> Option<view str> {
+    match self_ {
+        .Str(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn Value.as_hash(self_: Value) -> Option<view Map<Value, Value>> {
+    match self_ {
+        .Hash(h) => .Some(h)
+        _ => .None
+    }
+}
+
+/// Moves a hash out of the value, leaving `nil`, so that it can be changed and
+/// put back with `Value.hash`. `None`, changing nothing, for any other value.
+pub fn Value.take_hash(mut self_: Value) -> Option<Map<Value, Value>> {
+    match move std.mem.replace(mut self_, .Nil) {
+        .Hash(h) => .Some(move h)
+        other => {
+            self_ = move other
+            .None
+        }
+    }
+}
+
+/// `Value.take_hash` for an array.
+pub fn Value.take_array(mut self_: Value) -> Option<Vec<Value>> {
+    match move std.mem.replace(mut self_, .Nil) {
+        .Array(a) => .Some(move a)
+        other => {
+            self_ = move other
+            .None
+        }
+    }
+}
+
+/// A hash value.
+pub fn Value.hash(move h: Map<Value, Value>) -> Value { .Hash(move h) }
+
+/// An array value.
+pub fn Value.array(move a: Vec<Value>) -> Value { .Array(move a) }
+
+pub fn Value.as_array(self_: Value) -> Option<view Vec<Value>> {
+    match self_ {
+        .Array(a) => .Some(a)
+        _ => .None
+    }
+}
+
+pub fn Value.as_bool(self_: Value) -> Option<bool> {
+    match self_ {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Value.is_nil(self_: Value) -> bool { self_ is .Nil }
+
+/// Ruby truthiness: everything but `nil` and `false`.
+pub fn Value.truthy(self_: Value) -> bool {
+    match self_ {
+        .Nil => false
+        .Bool(b) => b
+        _ => true
+    }
+}
+
+pub fn Value.is_hash(self_: Value) -> bool { self_ is .Hash(_) }
+
+pub fn Value.is_array(self_: Value) -> bool { self_ is .Array(_) }
+
+/// `Hash#[]` with a string key, on a value that may not be a hash.
+pub fn Value.get(self_: Value, key: str) -> Option<view Value> from { self_ } {
+    match self_.as_hash() {
+        .Some(h) => hget(h, key)
+        .None => .None
+    }
+}
+
+/// Ruby `==`.
+pub fn Value.ruby_eq(self_: Value, other: Value) -> bool {
+    match (self_, other) {
+        (.Int(a), .Float(b)) => a.to_f64() == b
+        (.Float(b), .Int(a)) => a.to_f64() == b
+        (.Float(a), .Float(b)) => a == b
+        (.Array(a), .Array(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !a[i].ruby_eq(b[i]) { return false }
+            }
+            true
+        }
+        (.Hash(a), .Hash(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                let .Some(w) = b.get_view(a.keys_view()[i]) else { return false }
+                if !a.values_view()[i].ruby_eq(w) { return false }
+            }
+            true
+        }
+        _ => self_ == other
+    }
+}
+
+/// `Array(value)`: nil is `[]`, an array is itself, a hash is its pairs,
+/// anything else is wrapped.
+pub fn Value.to_array(self_: Value) -> Vec<Value> {
+    match self_ {
+        .Nil => []
+        .Array(a) => a.clone()
+        .Hash(h) => {
+            let out: Vec<Value> = Vec.with_capacity(h.len())
+            for i in 0..h.len() {
+                let pair: Vec<Value> = [h.keys_view()[i].clone(), h.values_view()[i].clone()]
+                out.push(.Array(move pair))
+            }
+            move out
+        }
+        _ => [self_.clone()]
+    }
+}
+
+/// `to_s`, as Ruby prints the value in string interpolation.
+pub fn Value.to_s(self_: Value) -> str {
+    match self_ {
+        .Nil => ""
+        .Bool(b) => "${b}"
+        .Int(i) => "${i}"
+        .BigInt(s) => s.clone()
+        .Float(f) => ruby_float_to_s(f)
+        .Str(s) => s.clone()
+        .Sym(s) => s.clone()
+        .Regexp(r) => regexp_to_s(r)
+        .Array(_) => self_.inspect()
+        .Hash(_) => self_.inspect()
+    }
+}
+
+/// `inspect`, as Ruby 3.3 prints it.
+pub fn Value.inspect(self_: Value) -> str {
+    let out = ""
+    inspect_into(self_, mut out)
+    out
+}
+
+priv fn inspect_into(v: Value, mut out: str) {
+    match v {
+        .Nil => out.push("nil")
+        .Str(s) => out.push(inspect_str(s))
+        .Sym(s) => {
+            out.push(":")
+            if is_plain_symbol(s) { out.push(s) } else { out.push(inspect_str(s)) }
+        }
+        .Regexp(r) => {
+            out.push("/")
+            out.push(r.source)
+            out.push("/")
+            out.push(regexp_flag_str(r.options))
+            if r.options & Regexp.NOENCODING != 0 { out.push("n") }
+        }
+        .Array(a) => {
+            out.push("[")
+            for i in 0..a.len() {
+                if i > 0 { out.push(", ") }
+                inspect_into(a[i], mut out)
+            }
+            out.push("]")
+        }
+        .Hash(h) => {
+            out.push("{")
+            for i in 0..h.len() {
+                if i > 0 { out.push(", ") }
+                inspect_pair(h.keys_view()[i], h.values_view()[i], mut out)
+            }
+            out.push("}")
+        }
+        _ => out.push(v.to_s())
+    }
+}
+
+priv fn inspect_pair(k: Value, v: Value, mut out: str) {
+    if k is .Sym(s) && is_plain_symbol(s) {
+        out.push(s)
+        out.push(": ")
+    } else {
+        inspect_into(k, mut out)
+        out.push(" => ")
+    }
+    inspect_into(v, mut out)
+}
+
+/// `Regexp#to_s`: `(?on-off:source)`, e.g. `(?i-mx:a)`. (Ruby also
+/// unwraps a source that is itself one `(?...)` group; not reproduced.)
+priv fn regexp_to_s(r: Regexp) -> str {
+    let on = regexp_flag_str(r.options)
+    let off = ""
+    if !on.contains("m") { off.push("m") }
+    if !on.contains("i") { off.push("i") }
+    if !on.contains("x") { off.push("x") }
+    let out = "(?"
+    out.push(on)
+    if !off.is_empty() {
+        out.push("-")
+        out.push(off)
+    }
+    out.push(":")
+    out.push(r.source)
+    out.push(")")
+    out
+}
+
+priv fn regexp_flag_str(options: i64) -> str {
+    let s = ""
+    if options & Regexp.MULTILINE != 0 { s.push("m") }
+    if options & Regexp.IGNORECASE != 0 { s.push("i") }
+    if options & Regexp.EXTENDED != 0 { s.push("x") }
+    s
+}
+
+priv fn is_plain_symbol(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.decode_char(0)
+    let c = first.c + 0u32
+    if !(rs.char.is_alphabetic(c) || c == '_') { return false }
+    let b: [u8] = s
+    let end = s.len()
+    if end > first.len && (b[end - 1] == '?' || b[end - 1] == '!' || b[end - 1] == '=') { end -= 1 }
+    let at = first.len
+    while at < end {
+        let d = s.decode_char(at)
+        let e = d.c + 0u32
+        if !(rs.char.is_alphanumeric(e) || e == '_') { return false }
+        at += d.len
+    }
+    true
+}
+
+/// `String#inspect` for valid UTF-8 text.
+pub fn inspect_str(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 2)
+    out.push('"')
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == 0x0c {
+            out.push_str("\\f")
+        } else if c == 0x0b {
+            out.push_str("\\v")
+        } else if c == 0x07 {
+            out.push_str("\\a")
+        } else if c == 0x08 {
+            out.push_str("\\b")
+        } else if c == 0x1b {
+            out.push_str("\\e")
+        } else if c == '#' {
+            if i + 1 < b.len() && (b[i + 1] == '{' || b[i + 1] == '$' || b[i + 1] == '@') { out.push('\\') }
+            out.push('#')
+        } else if c < 0x20 || c == 0x7f {
+            out.push_str("\\x")
+            out.push_str(rs.fmt(c.to_u64(), "02X"))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// `Hash#[]` with a string key.
+pub fn hget(h: Map<Value, Value>, key: str) -> Option<view Value> from { h } {
+    let k: Value = .Str(key.clone())
+    let values: [Value] = h.values_view()
+    match h.index_of_opt(k) {
+        .Some(i) => rs.seq.get_view(values, i)
+        .None => .None
+    }
+}
+
+pub fn hkey(key: str) -> Value { .Str(key.clone()) }
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match (a, b) {
+            (.Nil, .Nil) => true
+            (.Bool(x), .Bool(y)) => x == y
+            (.Int(x), .Int(y)) => x == y
+            (.BigInt(x), .BigInt(y)) => x == y
+            (.Float(x), .Float(y)) => x.to_bits() == y.to_bits() || x == y
+            (.Str(x), .Str(y)) => x == y
+            (.Sym(x), .Sym(y)) => x == y
+            (.Regexp(x), .Regexp(y)) => x == y
+            (.Array(x), .Array(y)) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x[i] != y[i] { return false }
+                }
+                true
+            }
+            (.Hash(x), .Hash(y)) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    let .Some(w) = y.get_view(x.keys_view()[i]) else { return false }
+                    if x.values_view()[i] != w { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn mix(tag: u64, payload: u64) -> u64 { (payload ^ tag).wrapping_mul(std.hash.FNV_PRIME) }
+
+impl std.Hash for Value {
+    fn hash(v: Value) -> u64 {
+        match v {
+            .Nil => mix(0, 0)
+            .Bool(b) => mix(1, if b { 1 } else { 0 })
+            .Int(i) => mix(2, std.Hash.hash(i))
+            .BigInt(s) => mix(3, std.Hash.hash(s))
+            .Float(f) => {
+                // -0.0 equals 0.0.
+                let z = if f == 0.0 { 0.0 } else { f }
+                mix(4, z.to_bits())
+            }
+            .Str(s) => mix(5, std.Hash.hash(s))
+            .Sym(s) => mix(6, std.Hash.hash(s))
+            .Regexp(r) => mix(7, mix(std.Hash.hash(r.source), std.Hash.hash(r.options)))
+            .Array(a) => {
+                let h = mix(8, a.len())
+                for x in a { h = mix(h, std.Hash.hash(x)) }
+                h
+            }
+            .Hash(m) => mix(9, m.len())
+        }
+    }
+}
+
+/// `Float#to_s`: the shortest round-tripping digits, in fixed notation when
+/// the decimal exponent is in -4..=14, otherwise as `d.ddde+XX`.
+pub fn ruby_float_to_s(f: f64) -> str {
+    if std.f64.is_nan(f) { return "NaN" }
+    if std.f64.is_infinite(f) { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
+    if f == 0.0 { return if f.to_bits() >> 63 == 1 { "-0.0" } else { "0.0" } }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, f)
+    let b: [u8] = shortest
+    // The significant digits and the power of ten of the first one.
+    let digits: Vec<u8> = []
+    let whole: i64 = 0
+    let zeros: i64 = 0
+    let e: i64 = 0
+    let point = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            point = true
+        } else if c == 'e' {
+            let neg = i + 1 < b.len() && b[i + 1] == '-'
+            let j = i + 1
+            while j < b.len() {
+                if rs.byte.is_ascii_digit(b[j]) { e = e * 10 + (b[j] - '0').to_i64() }
+                j += 1
+            }
+            if neg { e = -e }
+            break
+        } else if rs.byte.is_ascii_digit(c) {
+            if !point { whole += 1 }
+            if digits.len() == 0 && c == '0' { zeros += 1 } else { digits.push(c) }
+        }
+        i += 1
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let exp = whole - 1 - zeros + e
+    let all = std.text.from_utf8_lossy(digits)
+    let out = if f < 0.0 { "-" } else { "" }
+    if exp >= -4 && exp <= 14 {
+        // The number of digits before the decimal point.
+        let decpt = exp + 1
+        if decpt <= 0 {
+            out.push("0.")
+            out.push("0".repeat((-decpt).to_u64()))
+            out.push(all)
+        } else if decpt.to_u64() >= all.len() {
+            out.push(all)
+            out.push("0".repeat(decpt.to_u64() - all.len()))
+            out.push(".0")
+        } else {
+            out.push(all[..decpt.to_u64()])
+            out.push(".")
+            out.push(all[decpt.to_u64()..])
+        }
+    } else {
+        out.push(all[..1])
+        out.push(".")
+        if all.len() == 1 { out.push("0") } else { out.push(all[1..]) }
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let magnitude = if exp < 0 { -exp } else { exp }
+        out.push(rs.fmt(magnitude.to_u64(), "02"))
+    }
+    out
+}

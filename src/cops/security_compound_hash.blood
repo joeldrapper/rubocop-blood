@@ -1,0 +1,211 @@
+namespace rn.cops.security_compound_hash
+
+pub const COP_NAME: str = "Security/CompoundHash"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityCompoundHash), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures at TargetRubyVersion 2.6/2.7/3.3/3.4 for def/defs/endless/`def hash()`/parameterized defs, define_method/define_singleton_method blocks (`||`, block-locals, params, `_1`/`it` per version, csend receiver, `&->` arg), every op-assign kind (lvar/ivar/cvar/gvar/const/cbase const/call/index/csend), nested and block-wrapped combinators, `&blk`/splat/multi-arg operator calls, monuple/redundant shapes (splat, kwargs, %w, vcall `hash`, parens, csend, `||=`/`&&=`/`+=` on `[..].hash`), heredocs, disable directives, CRLF, ISO-8859-1 magic encoding; no autocorrect upstream" }
+
+pub const COMBINATOR_IN_HASH_MSG: str = "Use `[...].hash` instead of combining hash values manually."
+
+pub const MONUPLE_HASH_MSG: str = "Delegate hash directly without wrapping in an array when only using a single value."
+
+pub const REDUNDANT_HASH_MSG: str = "Calling .hash on elements of a hashed array is redundant."
+
+pub const OPS: [[u8]; 4] = [b"^", b"+", b"*", b"|"]
+
+@derive(Copy)
+pub struct CompoundHash {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Parser makes `_1` blocks `numblock`s (target Ruby >= 2.7).
+    numblock: bool
+    /// Parser makes `it` blocks `itblock`s (target Ruby >= 3.4).
+    itblock: bool
+}
+
+pub fn CompoundHash.name(self_: CompoundHash) -> str from {} { COP_NAME }
+
+pub fn CompoundHash.configure(self_: CompoundHash, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.SecurityCompoundHashCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let (w, w_cx) = (Walker { redundant: Set.new(), seen: Set.new(), offenses: [] }, WalkerCx { cfg: self_, nodes })
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.LocalVariableOperatorWriteNode, prism.Kind.InstanceVariableOperatorWriteNode, prism.Kind.ClassVariableOperatorWriteNode, prism.Kind.GlobalVariableOperatorWriteNode, prism.Kind.ConstantOperatorWriteNode, prism.Kind.ConstantPathOperatorWriteNode]) { w.on_node(w_cx, id) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    nodes: view rn.cops.nodes.NodeIndex
+}
+
+pub struct Walker {
+    /// Ranges of the elements of arrays hashed with `.hash`.
+    redundant: Set<(u64, u64)>
+    /// Ranges already reported.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// Parser's argument count of the `send`: Prism's plus a `&blk`.
+pub fn parser_arg_count(call: prism.CallNode) -> u64 {
+    (match call.arguments() { .Some(a) => ({
+        let o1_: u64 = 0
+        for x0_ in a.arguments().iter() { o1_ += 1 }
+        o1_
+    }), .None => 0 }) + (if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { 1u64 } else { 0u64 })
+}
+
+/// `(send _ {:^ :+ :* :|} _)`.
+pub fn combinator_send(call: prism.CallNode) -> bool {
+    !call.is_safe_navigation() && rs.seq.contains(OPS, call.name().as_slice()) && parser_arg_count(call) == 1
+}
+
+/// `(send recv :hash)` (no arguments), as a Parser `send`.
+pub fn hash_send(call: prism.CallNode) -> bool {
+    !call.is_safe_navigation() && call.name().as_slice() == b"hash" && parser_arg_count(call) == 0
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, a2_: (u64, u64), msg: str) {
+    let (begin, end) = a2_
+    if self_.seen.insert((begin, end)) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, msg.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// Check 1 for node `id`, a combinator (`is`) at `r`.
+pub fn Walker.combinator(mut self_: Walker, self__cx: WalkerCx, id: u32, is_: bool, r: (u64, u64)) {
+    if is_ && self_.in_hash_def(self__cx, id) && !self_.under_combinator(self__cx, id) { self_.add(self__cx, r, COMBINATOR_IN_HASH_MSG) }
+}
+
+/// Whether an ancestor of `id` is a hash method definition: a `def`
+/// (receiver included) or a `define_method` call (receiver, arguments
+/// and block).
+pub fn Walker.in_hash_def(self_: Walker, self__cx: WalkerCx, id: u32) -> bool {
+    ({
+        let o4_ = false
+        for x3_ in self__cx.nodes.ancestors(id) {
+            let a = x3_
+            if (({
+                let n = self__cx.nodes.node(a)
+                if n.as_def_node() is .Some(d) { d.name().as_slice() == b"hash" && d.parameters().is_none() } else if n.as_call_node() is .Some(c) { self_.dynamic_hash_def(self__cx, c) } else { false }
+            })) {
+                o4_ = true
+                break
+            }
+        }
+        o4_
+    })
+}
+
+/// Whether a combinator is a Parser ancestor of `id`: an op-assign, or a
+/// combinator call from anywhere but its literal block.
+pub fn Walker.under_combinator(self_: Walker, self__cx: WalkerCx, id: u32) -> bool {
+    let nodes = self__cx.nodes
+    let child = id
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a)
+        let is_ = if n.as_call_node() is .Some(c) {
+            combinator_send(c) && nodes.kind(child) != prism.Kind.BlockNode
+        } else {
+            (match op_write_operator(n) { .Some(op) => rs.seq.contains(OPS, op), .None => false })
+        }
+        if is_ { return true }
+        child = a
+    }
+    false
+}
+
+/// Checks 2 and 3 for the Parser `send` of `.hash` on `recv` (range
+/// `r`): a one-element array is reported, and every element of an array
+/// becomes a redundant candidate.
+pub fn Walker.hash_on(mut self_: Walker, self__cx: WalkerCx, recv: Option<prism.Node>, r: (u64, u64)) {
+    let .Some(arr) = (match recv { .Some(n) => n.as_array_node(), .None => Option<prism.ArrayNode>.None }) else { return }
+    let elements: Vec<prism.Node> = ({
+        let o6_: Vec<prism.Node> = []
+        for x5_ in arr.elements().iter() { o6_.push(x5_) }
+        o6_
+    })
+    if elements.len() == 1 { self_.add(self__cx, r, MONUPLE_HASH_MSG) }
+    for e in elements { let _ = self_.redundant.insert(range(e.location())) }
+}
+
+/// Check 3 for a `send`/`csend` of `hash` without arguments or block.
+pub fn Walker.redundant_element(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    if call.name().as_slice() == b"hash" && call.arguments().is_none() && call.block().is_none() {
+        let r = range(call.location())
+        if self_.redundant.contains(r) { self_.add(self__cx, r, REDUNDANT_HASH_MSG) }
+    }
+}
+
+/// `(args)` for a block, with Parser's block flavour.
+pub fn Walker.plain_block_without_args(self_: Walker, self__cx: WalkerCx, block: prism.BlockNode) -> bool {
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Block => match block.parameters() {
+            .None => true
+            .Some(p) => (match p.as_block_parameters_node() { .Some(bp) => ({ bp.parameters().is_none() && bp.locals().first().is_none() }), .None => false })
+        }
+        rn.cops.util.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
+        rn.cops.util.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
+    }
+}
+
+/// `(block (send _ {:define_method :define_singleton_method} (sym :hash)) (args) _)`.
+pub fn Walker.dynamic_hash_def(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || !match (call.name().as_slice()) {
+        k7_ if (k7_ == b"define_method" || k7_ == b"define_singleton_method") => true
+        _ => false
+    } { return false }
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return false }
+    let .Some(args) = call.arguments() else { return false }
+    let args: Vec<prism.Node> = ({
+        let o9_: Vec<prism.Node> = []
+        for x8_ in args.arguments().iter() { o9_.push(x8_) }
+        o9_
+    })
+    args.len() == 1 && (match args[0].as_symbol_node() { .Some(s) => s.unescaped() == b"hash", .None => false }) && self_.plain_block_without_args(self__cx, block)
+}
+
+pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, id: u32) {
+    let node = self__cx.nodes.node(id)
+    if node.as_call_node() is .Some(call) {
+        let r = rn.cops.util.shapes.send_range(call)
+        self_.combinator(self__cx, id, combinator_send(call), r)
+        if hash_send(call) { self_.hash_on(self__cx, call.receiver(), r) }
+        self_.redundant_element(self__cx, call)
+        return
+    }
+    if op_write_operator(node) is .Some(op) {
+        self_.combinator(self__cx, id, rs.seq.contains(OPS, op), range(node.location()))
+    }
+    // `(op_asgn (send recv :hash) ...)` and the `||=`/`&&=` forms.
+    let read = if node.as_call_operator_write_node() is .Some(n) {
+        Option.Some((n.is_safe_navigation(), n.read_name(), n.receiver(), n.message_loc()))
+    } else if node.as_call_or_write_node() is .Some(n) {
+        Option.Some((n.is_safe_navigation(), n.read_name(), n.receiver(), n.message_loc()))
+    } else if node.as_call_and_write_node() is .Some(n) {
+        Option.Some((n.is_safe_navigation(), n.read_name(), n.receiver(), n.message_loc()))
+    } else {
+        Option<(bool, prism.ConstantId, Option<prism.Node>, Option<prism.Location>)>.None
+    }
+    if read is .Some((safe, name, recv, msg)) && !safe && name.as_slice() == b"hash" {
+        let start = node.location().start()
+        let end = (match msg { .Some(m) => m.end(), .None => start })
+        self_.hash_on(self__cx, recv, (start, end))
+    }
+}
+
+/// The operator of an `op_asgn` (a `*OperatorWriteNode`).
+pub fn op_write_operator(node: prism.Node) -> Option<[u8]> {
+    let op = if node.as_call_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_index_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_local_variable_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_instance_variable_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_class_variable_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_global_variable_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_constant_operator_write_node() is .Some(n) { n.binary_operator() } else if node.as_constant_path_operator_write_node() is .Some(n) { n.binary_operator() } else { return .None }
+    .Some(op.as_slice())
+}

@@ -1,0 +1,97 @@
+namespace rn.cops.style_perl_backrefs
+
+pub const COP_NAME: str = "Style/PerlBackrefs"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StylePerlBackrefs), notes: "zero diffs: spec corpus, real-world corpus (own and default config), autocorrect -a/-A (repos and specs); no options" }
+
+@derive(Copy)
+pub struct PerlBackrefs {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn PerlBackrefs.name(self_: PerlBackrefs) -> str from {} { COP_NAME }
+
+pub fn PerlBackrefs.configure(self_: PerlBackrefs, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StylePerlBackrefs(Box.new(Configured {})))
+}
+
+pub fn PerlBackrefs.native_autocorrect(self_: PerlBackrefs) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source.raw, file.nodes()) }
+
+pub fn check(src: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { src })
+    for id in nodes.ids_of_any([prism.Kind.NumberedReferenceReadNode, prism.Kind.BackReferenceReadNode, prism.Kind.GlobalVariableReadNode]) {
+        let parent = (match nodes.parent(id) { .Some(p) => Option.Some(nodes.kind(p)), .None => Option<prism.Kind>.None })
+        // `alias $MATCH $&` names the variables, it does not read them.
+        if parent == Option.Some(prism.Kind.AliasGlobalVariableNode) { continue }
+        // A braceless interpolation's parent is a `dstr`/`regexp`/`xstr`
+        // when the innermost interpolated node is one (upstream's list has
+        // no `dsym`; see the module docs).
+        let braceless = parent == Option.Some(prism.Kind.EmbeddedVariableNode) && (rs.seq.find_map(nodes.ancestors(id), { a => match nodes.kind(a) {
+            prism.Kind.InterpolatedStringNode | prism.Kind.InterpolatedXStringNode | prism.Kind.InterpolatedRegularExpressionNode | prism.Kind.InterpolatedMatchLastLineNode => Option.Some(true)
+            prism.Kind.InterpolatedSymbolNode => Option.Some(false)
+            _ => Option<bool>.None
+        } }) ?? false)
+        let in_class = ({
+            let o1_ = false
+            for x0_ in nodes.ancestors(id) {
+                let a = x0_
+                if (match (nodes.kind(a)) {
+                    prism.Kind.ClassNode | prism.Kind.ModuleNode => true
+                    _ => false
+                }) {
+                    o1_ = true
+                    break
+                }
+            }
+            o1_
+        })
+        let numbered = nodes.kind(id) == prism.Kind.NumberedReferenceReadNode
+        v.on_variable(v_cx, nodes.node(id).location(), numbered, braceless, in_class)
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `preferred_expression_to`: the replacement for a variable named `name`
+/// (`$1`, `$&`, `$MATCH`, ...), `None` for those upstream leaves alone.
+pub fn preferred_expression(name: [u8]) -> Option<str> {
+    .Some(match name {
+        k2_ if (k2_ == b"$&" || k2_ == b"$MATCH") => "Regexp.last_match(0)".clone()
+        k3_ if (k3_ == b"$`" || k3_ == b"$PREMATCH") => "Regexp.last_match.pre_match".clone()
+        k4_ if (k4_ == b"$'" || k4_ == b"$POSTMATCH") => "Regexp.last_match.post_match".clone()
+        _ => return .None
+    })
+}
+
+pub fn Checker.on_variable(mut self_: Checker, self__cx: CheckerCx, loc: prism.Location, numbered: bool, braceless: bool, in_class: bool) {
+    let (begin, end) = (loc.start(), loc.end())
+    let text = self__cx.src[begin..end]
+    let expression = if numbered { "Regexp.last_match(${std.text.from_utf8_lossy(text[1..])})" } else {
+        match preferred_expression(text) {
+            .Some(e) => e
+            .None => return
+        }
+    }
+    let prefix = if in_class { "::" } else { "" }
+    let preferred = "${prefix}${expression}"
+    let message = "Prefer `${preferred}` over `${std.text.from_utf8_lossy(text)}`."
+    let replacement = if braceless { "{${preferred}}" } else { preferred }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}

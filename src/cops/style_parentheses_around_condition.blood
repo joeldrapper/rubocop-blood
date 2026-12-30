@@ -1,0 +1,200 @@
+namespace rn.cops.style_parentheses_around_condition
+
+pub const COP_NAME: str = "Style/ParenthesesAroundCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleParenthesesAroundCondition), notes: "verified 0 diffs (offenses, -a/-A): spec corpus, 5 default repos, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, TargetRubyVersion 2.7/3.4, CRLF/BOM/multibyte/tabs/heredoc/comment/rescue-modifier/elsif/masgn/do-block edge files" }
+
+@derive(Copy)
+pub struct ParenthesesAroundCondition {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+    /// `safe_assignment_kept?`.
+    safe_assignment_kept: bool
+    /// `AllowInMultilineConditions`.
+    allow_multiline: bool
+}
+
+pub fn ParenthesesAroundCondition.name(self_: ParenthesesAroundCondition) -> str from {} { COP_NAME }
+
+pub fn ParenthesesAroundCondition.configure(self_: ParenthesesAroundCondition, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let lint: str = "Lint/AssignmentInCondition"
+    // `config.for_enabled_cop(lint)['AllowSafeAssignment']`.
+    let lint_allows = config.cop_enabled_in_config(lint) && configure_truthy(config.for_cop_owned(lint).get("AllowSafeAssignment"))
+    .Ok(rn.cops.ConfiguredCop.StyleParenthesesAroundConditionSettings(Box.new(Settings { safe_assignment_kept: configure_truthy(cop_config.get("AllowSafeAssignment")) || lint_allows, allow_multiline: configure_truthy(cop_config.get("AllowInMultilineConditions")) })))
+}
+
+pub fn ParenthesesAroundCondition.native_autocorrect(self_: ParenthesesAroundCondition) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { buffer: rs.Once {}, offenses: [] }, WalkerCx { settings: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode]) {
+        // `in pat if cond` / `unless cond`: Parser's `if_guard` /
+        // `unless_guard`, which `on_if` does not see.
+        if (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.InNode, .None => false }) { continue }
+        let node = nodes.node(id)
+        if node.as_if_node() is .Some(node) {
+            if node.if_keyword_loc() is .Some(kw) { w.process(w_cx, kw.as_slice(), false, node.predicate()) }
+        } else if node.as_unless_node() is .Some(node) { w.process(w_cx, b"unless", false, node.predicate()) } else if node.as_while_node() is .Some(node) {
+            if !node.is_begin_modifier() { w.process(w_cx, b"while", true, node.predicate()) }
+        } else if node.as_until_node() is .Some(node) && !node.is_begin_modifier() { w.process(w_cx, b"until", true, node.predicate()) }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    settings: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    buffer: rs.Once
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The children of the Parser `begin` a `ParenthesesNode` is.
+pub fn paren_children(paren: prism.ParenthesesNode) -> Vec<prism.Node> {
+    match paren.body() {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o2_: Vec<prism.Node> = []
+                for x1_ in s.body().iter() { o2_.push(x1_) }
+                o2_
+            })
+            .None => [b]
+        }
+    }
+}
+
+pub fn closed_by_end(loc: Option<prism.Location>) -> bool {
+    (match loc { .Some(l) => l.as_slice() == b"end", .None => false })
+}
+
+/// `condition_body.any_block_type?` and `send_node.block_literal? &&
+/// keywords?`: a `do ... end` block (or lambda).
+pub fn do_end_block(node: prism.Node) -> bool {
+    let block = if node.as_call_node() is .Some(c) { c.block() } else if node.as_super_node() is .Some(s) { s.block() } else if node.as_forwarding_super_node() is .Some(s) {
+        (match s.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })
+    } else if node.as_lambda_node() is .Some(l) { return closed_by_end(Option.Some(l.closing_loc())) } else { Option<prism.Node>.None }
+    (match (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => closed_by_end(Option.Some(b.closing_loc())), .None => false })
+}
+
+/// `modifier_op?`.
+pub fn modifier_op(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(i) {
+        // A ternary is not; `if?`/`unless?` && `loc.end.nil?`.
+        return i.if_keyword_loc().is_some() && i.end_keyword_loc().is_none()
+    }
+    if node.as_rescue_modifier_node().is_some() { return true }
+    if node.as_unless_node() is .Some(u) { return u.end_keyword_loc().is_none() }
+    if node.as_while_node() is .Some(w) {
+        return !w.is_begin_modifier() && w.end_keyword_loc().is_none()
+    }
+    if node.as_until_node() is .Some(u) {
+        return !u.is_begin_modifier() && u.end_keyword_loc().is_none()
+    }
+    false
+}
+
+/// `setter_method?` on a call: `loc.operator`.
+pub fn setter_call(node: prism.Node) -> Option<prism.CallNode> {
+    (match node.as_call_node() { .Some(x3_) if (match x3_ { c => c.is_attribute_write() }) => Option.Some(x3_), _ => Option<prism.CallNode>.None })
+}
+
+/// `equals_asgn?` (lvasgn ivasgn cvasgn gvasgn casgn masgn).
+pub fn equals_asgn(node: prism.Node) -> bool {
+    match node {
+        k4_ if (k4_.kind() == prism.Kind.LocalVariableWriteNode || k4_.kind() == prism.Kind.InstanceVariableWriteNode || k4_.kind() == prism.Kind.ClassVariableWriteNode || k4_.kind() == prism.Kind.GlobalVariableWriteNode || k4_.kind() == prism.Kind.ConstantWriteNode || k4_.kind() == prism.Kind.ConstantPathWriteNode || k4_.kind() == prism.Kind.MultiWriteNode) => true
+        _ => false
+    }
+}
+
+/// The last Parser child of an `assignment?` node (its value), or `None`
+/// when the node is not one.
+pub fn assignment_value(node: prism.Node) -> Option<prism.Node> {
+    if node.as_local_variable_write_node() is .Some(n) { return .Some(n.value()) }
+    let call = (match setter_call(node) { .Some(t5_) => t5_, .None => return .None })
+    ({
+        let o7_: Option<prism.Node> = .None
+        for x6_ in (match call.arguments() { .Some(t8_) => t8_, .None => return .None }).arguments().iter() { o7_ = .Some(x6_) }
+        o7_
+    })
+}
+
+/// `command_call_assignment?`.
+pub fn command_call_assignment(node: prism.Node) -> bool {
+    let .Some(value) = assignment_value(node) else { return false }
+    if value.as_rescue_modifier_node() is .Some(r) { value = r.expression() }
+    command_call_assignment(value) || command_call(value)
+}
+
+/// `command_call?` (a block's `send_node` is the call itself in Prism).
+pub fn command_call(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(c) {
+        let name = c.name()
+        let name = name.as_slice()
+        return rn.cops.util.shapes.has_parser_args(c) && !(match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }) && !rn.cops.util.nil_methods.operator_method(name) && !c.is_attribute_write() && name != b"[]"
+    }
+    if node.as_super_node() is .Some(s) {
+        let args = s.arguments().is_some() || (match s.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+        return args && (match s.rparen_loc() { .Some(l) => l.as_slice() != b")", .None => true })
+    }
+    if node.as_yield_node() is .Some(y) {
+        return y.arguments().is_some() && (match y.rparen_loc() { .Some(l) => l.as_slice() != b")", .None => true })
+    }
+    false
+}
+
+pub fn Walker.buffer(self_: Walker, self__cx: WalkerCx) -> view rn.cops.style_parentheses_around_condition.parentheses_corrector.Buffer {
+    rn.cops.style_parentheses_around_condition.parentheses_corrector.Buffer.new(self__cx.file.source)
+}
+
+/// `process_control_op`.
+pub fn Walker.process(mut self_: Walker, self__cx: WalkerCx, keyword: [u8], is_loop: bool, cond: prism.Node) {
+    let .Some(paren) = cond.as_parentheses_node() else { return }
+    let children = paren_children(paren)
+    let .Some(first) = rs.seq.first(children) else { return }
+    // `require_parentheses?`
+    if is_loop && do_end_block(first) { return }
+    if children.len() > 1 { return }
+    if modifier_op(first) || first.as_multi_write_node().is_some() { return }
+    if command_call_assignment(first) { return }
+    if self_.parens_allowed(self__cx, paren, first) { return }
+    let kw = std.text.from_utf8_lossy(keyword)
+    let article = if kw == "while" { "a" } else { "an" }
+    let message = "Don't use parentheses around the condition of ${article} `${kw}`."
+    let raw = self__cx.file.source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    rn.cops.style_parentheses_around_condition.parentheses_corrector.correct(self_.buffer(self__cx), mut corrector, paren, Option<u64>.None)
+    let loc = paren.location()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: loc.start(), end: loc.end(), correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+}
+
+/// `parens_allowed?`.
+pub fn Walker.parens_allowed(self_: Walker, self__cx: WalkerCx, paren: prism.ParenthesesNode, first: prism.Node) -> bool {
+    let raw = self__cx.file.source.raw
+    let open = paren.opening_loc().start()
+    let close = paren.closing_loc()
+    // `parens_required?`: the characters around the parentheses (a
+    // non-ASCII neighbour is never `[a-z]`, in bytes or characters).
+    let before = if open == 0 { rs.seq.last(raw) } else { rs.seq.get(raw, open - 1) }
+    if parens_allowed_lower(before) || parens_allowed_lower(rs.seq.get(raw, close.end())) { return true }
+    if (equals_asgn(first) || setter_call(first).is_some()) && self__cx.settings.safe_assignment_kept { return true }
+    if self__cx.settings.allow_multiline {
+        let idx = self__cx.file.source.line_index()
+        if idx.line_of(open) != idx.line_of(close.start()) { return true }
+    }
+    false
+}
+
+pub fn configure_truthy(v: Option<view rn.config.value.Value>) -> bool { (match v { .Some(x0_) => x0_.truthy(), .None => false }) }
+
+// rs.todo("item")
+
+pub fn parens_allowed_lower(b: Option<u8>) -> bool { (match b { .Some(x9_) => rs.byte.is_ascii_lowercase(x9_), .None => false }) }

@@ -1,0 +1,52 @@
+namespace rn.bridge.protocol
+
+priv fn header_text(h: Header) -> str {
+    let out = std.bytes.Bytes.new()
+    h.encode_into(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "a_raw_path_also_goes_as_bytes" {
+    provide { std.sys.Host } {
+        let h = Header.new()
+        h.put_u64("config", 1)
+        set_path(mut h, "/a/b.rb")
+        assert header_text(h) == r#"{"config":1,"path":"/a/b.rb"}"#
+        let raw: Vec<u8> = ['/', 'a', '/', 'b', 0xff, '.', 'r', 'b']
+        set_path(mut h, rn.rstring.os_text(raw))
+        assert header_text(h) == "{\"config\":1,\"path\":\"/a/b\u{fffd}.rb\",\"path_bytes\":[47,97,47,98,255,46,114,98]}"
+    }
+}
+
+test "keys_go_out_in_order_at_every_depth" {
+    let h = Header.new()
+    h.put_str("path", "x")
+    h.put_u64("seq", 7)
+    h.put_value("disabled", (try std.json.Value.parse(r#"{"b": {"z": 1, "a": [2.50, null]}, "a": true, "b": {"y": 2, "x": "é"}}"#)).ok() ?? std.json.Value.Null)
+    h.put_strs("names", ["B", "A"])
+    h.put_u64s("evict", [3, 1])
+    assert header_text(h) == r#"{"disabled":{"a":true,"b":{"x":"é","y":2}},"evict":[3,1],"names":["B","A"],"path":"x","seq":7}"#
+}
+
+test "strings_are_escaped_as_the_worker_has_always_seen_them" {
+    let h = Header.new()
+    h.put_str("s", "\"\\/\u{8}\u{c}\n\r\t\u{1}\u{1f}\u{7f}\u{2028}<&>")
+    assert header_text(h) == "{\"s\":\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f\u{7f}\u{2028}<&>\"}"
+}
+
+test "a_payload_follows_its_header_or_travels_in_it" {
+    let out = std.bytes.Bytes.new()
+    let h = Header.new()
+    h.put_str("op", "echo")
+    write_message(mut out, h.clone(), .Some("a\nb"), .Binary)
+    write_message(mut out, h.clone(), .Some("a\nb"), .JsonString)
+    let raw: Vec<u8> = [0xff]
+    write_message(mut out, h.clone(), .Some(raw), .JsonString)
+    write_message(mut out, h.clone(), .Some(""), .Binary)
+    write_message(mut out, h, .None, .Binary)
+    let want = std.bytes.Bytes.new()
+    want.push_str("{\"len\":3,\"op\":\"echo\"}\na\nb{\"op\":\"echo\",\"source\":\"a\\nb\"}\n{\"len\":1,\"op\":\"echo\"}\n")
+    want.push_byte(0xff)
+    want.push_str("{\"len\":0,\"op\":\"echo\"}\n{\"op\":\"echo\"}\n")
+    assert out.view_of() == want.view_of()
+}

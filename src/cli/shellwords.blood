@@ -1,0 +1,154 @@
+/// `Shellwords.split` from Ruby 3.3's standard library, which upstream uses
+/// to read default arguments from `RUBOCOP_OPTS` and the `.rubocop` file.
+namespace rn.cli.shellwords
+
+/// Ruby's `\s`: space, \t, \n, \v, \f, \r.
+priv fn is_space(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+priv fn text_of(chars: [u32]) -> str {
+    let s = ""
+    for c in chars { s.push_scalar(c) }
+    move s
+}
+
+priv fn find_char(chars: [u32], from: u64, c: u32) -> Option<u64> {
+    for i in from..chars.len() {
+        if chars[i] == c { return .Some(i) }
+    }
+    .None
+}
+
+/// Splits `line` the way `Shellwords.shellsplit` does. The error is the
+/// message of the `ArgumentError` Ruby raises (`Unmatched quote: "..."`).
+pub fn split(line: str) -> Result<Vec<str>, str> {
+    let chars = rs.text.chars(line)
+    let words: Vec<str> = []
+    let field = ""
+    let pos: u64 = 0
+    // line.scan(/\G\s*(?>([^\s\\\'\"]+)|'([^\']*)'|"((?:[^\"\\]|\\.)*)"|(\\.?)|(\S))(\s|\z)?/m)
+    loop {
+        let p = pos
+        while p < chars.len() && is_space(chars[p]) { p += 1 }
+        if p >= chars.len() { break }
+        let c = chars[p]
+        if c != '\\' && c != '\'' && c != '"' {
+            let start = p
+            while p < chars.len() && chars[p] != '\\' && chars[p] != '\'' && chars[p] != '"' && !is_space(chars[p]) { p += 1 }
+            let piece = text_of(chars[start..p])
+            field.push(piece)
+        } else if c == '\'' && find_char(chars, p + 1, '\'').is_some() {
+            let end = find_char(chars, p + 1, '\'') ?? p
+            let piece = text_of(chars[p + 1..end])
+            field.push(piece)
+            p = end + 1
+        } else if c == '"' && closing_quote(chars, p).is_some() {
+            let end = closing_quote(chars, p) ?? p
+            let piece = unescape_dq(chars[p + 1..end])
+            field.push(piece)
+            p = end + 1
+        } else if c == '\\' {
+            // (\\.?) then esc.gsub(/\\(.)/, '\1'), where `.` does not match "\n".
+            if p + 1 < chars.len() {
+                let n = chars[p + 1]
+                if n == '\n' { field.push_scalar('\\') }
+                field.push_scalar(n)
+                p += 2
+            } else {
+                field.push_scalar('\\')
+                p += 1
+            }
+        } else {
+            let quoted = ruby_inspect(line)
+            return .Err("Unmatched quote: ${quoted}")
+        }
+        // (\s|\z)?
+        if p >= chars.len() {
+            words.push(std.mem.replace(mut field, ""))
+        } else if is_space(chars[p]) {
+            p += 1
+            words.push(std.mem.replace(mut field, ""))
+        }
+        pos = p
+    }
+    .Ok(move words)
+}
+
+/// `"((?:[^\"\\]|\\.)*)"` starting at the quote at `p`: the index of the
+/// closing quote.
+priv fn closing_quote(chars: [u32], p: u64) -> Option<u64> {
+    let i = p + 1
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '"' { return .Some(i) }
+        if c == '\\' {
+            if i + 1 >= chars.len() { return .None }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// `dq.gsub(/\\([$$`"\\\n])/, '\1')`
+priv fn unescape_dq(chars: [u32]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '\\' && i + 1 < chars.len() {
+            let n = chars[i + 1]
+            if n == '$' || n == '`' || n == '"' || n == '\\' || n == '\n' {
+                out.push_scalar(n)
+                i += 2
+                continue
+            }
+        }
+        out.push_scalar(c)
+        i += 1
+    }
+    move out
+}
+
+/// `String#inspect` for a UTF-8 string.
+pub fn ruby_inspect(s: str) -> str {
+    let out = "\""
+    let chars = rs.text.chars(s)
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == 0x0c {
+            out.push("\\f")
+        } else if c == 0x0b {
+            out.push("\\v")
+        } else if c == 0x07 {
+            out.push("\\a")
+        } else if c == 0x08 {
+            out.push("\\b")
+        } else if c == 0x1b {
+            out.push("\\e")
+        } else if c == '#' && i + 1 < chars.len() && (chars[i + 1] == '{' || chars[i + 1] == '$' || chars[i + 1] == '@') {
+            out.push("\\#")
+        } else if c < 0x20 || c == 0x7f {
+            let digits: [u8] = "0123456789ABCDEF"
+            out.push("\\x")
+            out.push_scalar(digits[(c / 16).to_u64()].to_u32())
+            out.push_scalar(digits[(c % 16).to_u64()].to_u32())
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    move out
+}

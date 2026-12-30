@@ -1,0 +1,226 @@
+namespace rn.cops.style_file_open
+
+pub const COP_NAME: str = "Style/FileOpen"
+
+pub const MSG: str = "`File.open` without a block may leak a file descriptor; use the block form."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFileOpen), notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; adversarial cases (Parser parents for `value_used?`, structural `parent.receiver == node`, `&.`, blocks, CRLF); no autocorrect upstream" }
+
+@derive(Copy)
+pub struct FileOpen {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn FileOpen.name(self_: FileOpen) -> str from {} { COP_NAME }
+
+pub fn FileOpen.configure(self_: FileOpen, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleFileOpenCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let enc = file.source.encoding()
+    let eq = rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }
+    let (w, w_cx) = (Walker { stack: [], out: [] }, WalkerCx { eq })
+    let nodes = file.nodes()
+    for (id, call) in nodes.calls() {
+        // The old walk checked the calls it entered through
+        // `Visit::visit` (not `MatchWriteNode#call`), and only these
+        // names get past `check`'s first test.
+        if !nodes.entered(id) || !(call.name().as_slice() == b"open" && !call.is_safe_navigation()) { continue }
+        // Its stack: every node ruby-prism's visitor entered, plus the
+        // statements, arguments, `else`, block-pass, splat, `rescue`,
+        // `ensure` and block nodes it reaches through typed fields
+        // (unless the top is the same node), outermost first.
+        let chain: Vec<u32> = ({
+            let o1_: Vec<u32> = []
+            for x0_ in nodes.ancestors(id) { o1_.push(x0_) }
+            o1_
+        })
+        chain.reverse()
+        w.stack.clear()
+        for a in chain {
+            let node = nodes.node(a)
+            if nodes.entered(a) { w.stack.push(node) } else if match (nodes.kind(a)) {
+                prism.Kind.StatementsNode | prism.Kind.ArgumentsNode | prism.Kind.ElseNode | prism.Kind.BlockArgumentNode | prism.Kind.SplatNode | prism.Kind.RescueNode | prism.Kind.EnsureNode | prism.Kind.BlockNode => true
+                _ => false
+            } && !(match rs.seq.last(w.stack) { .Some(t) => same(t, node), .None => false }) { w.stack.push(node) }
+        }
+        w.check(w_cx, call, nodes.node(id))
+    }
+    w.out
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    eq: view rn.cops.util.parser_eq.ParserEq
+}
+
+pub struct Walker {
+    stack: Vec<prism.Node>
+    out: Vec<rn.offense.Offense>
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, node: prism.Node) needs { std.sys.Env } {
+    // `(send (const {nil? cbase} :File) :open ...)`
+    if call.name().as_slice() != b"open" || call.is_safe_navigation() { return }
+    if !(match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"File"]), .None => false }) { return }
+    // `block_argument?`
+    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
+    // The parent is the literal block, whose receiver is `File`.
+    if rn.cops.util.shapes.literal_block(call).is_some() { return }
+    let path: Vec<prism.Node> = self_.stack.clone()
+    path.push(node)
+    let i = path.len() - 1
+    let offensive = if !value_used(path, i) { true } else {
+        match parser_parent(path, i, Option.Some(self__cx.eq)) {
+            .Some((_, Parent.Lvasgn)) => true
+            .Some((_, Parent.Call { receiver_eq })) => receiver_eq
+            _ => false
+        }
+    }
+    if offensive {
+        let loc = call.location()
+        self_.out.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// A Parser parent, as `value_used?` and the cop see it.
+@derive(Copy)
+pub enum Parent {
+    /// `begin` or `kwbegin` (`last`: the node is its last child).
+    Begin { last: bool }
+    /// Types whose `value_used?` is the parent's: `array`, `hash`, `pair`,
+    /// `dstr`, `dsym`, `regexp`, `xstr`, `defined?`, ranges, flip-flops,
+    /// `when`.
+    Through
+    For { body: bool }
+    /// `if`/`case` (`cond`: the node is the condition).
+    If { cond: bool }
+    While { cond: bool }
+    Lvasgn
+    /// A `send`/`csend`, or a `block` of one (`receiver_eq`: its receiver
+    /// is `==` to the node; only computed when an equality is given).
+    Call { receiver_eq: bool }
+    Other
+}
+
+pub fn key(n: prism.Node) -> (u64, u64, prism.Kind) {
+    let l = n.location()
+    (l.start(), l.end(), n.kind())
+}
+
+pub fn same(a: prism.Node, b: prism.Node) -> bool { key(a) == key(b) }
+
+pub fn pure_kwbegin(n: prism.Node) -> bool {
+    (match n.as_begin_node() { .Some(b) => ({
+        b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none()
+    }), .None => false })
+}
+
+pub fn is_last(move stmts: Vec<prism.Node>, child: prism.Node) -> bool {
+    (match rs.seq.last(stmts) { .Some(l) => same(l, child), .None => false })
+}
+
+/// Parser `receiver == child`, with `receiver` a Prism node.
+pub fn receiver_eq(eq: Option<view rn.cops.util.parser_eq.ParserEq>, receiver: Option<prism.Node>, child: prism.Node) -> bool needs { std.sys.Env } {
+    match (eq, receiver) {
+        (.Some(eq), .Some(r)) => same(r, child) || eq.sexp(r) == eq.sexp(child)
+        _ => false
+    }
+}
+
+/// The Parser parent of `path[i]`: its index in `path` and kind; `None` at
+/// the root. `path[i]` is never a call with a literal block.
+pub fn parser_parent(path: [prism.Node], i: u64, eq: Option<view rn.cops.util.parser_eq.ParserEq>) -> Option<(u64, Parent)> needs { std.sys.Env } {
+    let child = path[i]
+    let j = i
+    loop {
+        if j == 0 { return .None }
+        j -= 1
+        let p = path[j]
+        let kind = match p {
+            k2_ if k2_.kind() == prism.Kind.StatementsNode => {
+                let s = rs.opt.unwrap(p.as_statements_node())
+                let wrapped = j > 0 && (match (path[j - 1]) {
+                    k3_ if (k3_.kind() == prism.Kind.ParenthesesNode || k3_.kind() == prism.Kind.EmbeddedStatementsNode) => true
+                    _ => false
+                } || pure_kwbegin(path[j - 1]))
+                if wrapped || s.body().len() < 2 { continue }
+                Parent.Begin { last: is_last(s.body().iter(), child) }
+            }
+            k4_ if (k4_.kind() == prism.Kind.ElseNode || k4_.kind() == prism.Kind.ArgumentsNode) => continue
+            k5_ if k5_.kind() == prism.Kind.ProgramNode => return .None
+            k6_ if k6_.kind() == prism.Kind.ParenthesesNode => {
+                let last = match rs.opt.unwrap(p.as_parentheses_node()).body() {
+                    .Some(b) => match b.as_statements_node() {
+                        .Some(s) => is_last(s.body().iter(), child)
+                        .None => same(b, child)
+                    }
+                    .None => false
+                }
+                Parent.Begin { last }
+            }
+            k7_ if k7_.kind() == prism.Kind.EmbeddedStatementsNode => Parent.Begin { last: (match rs.opt.unwrap(p.as_embedded_statements_node()).statements() { .Some(s) => is_last(s.body().iter(), child), .None => false }) }
+            k8_ if k8_.kind() == prism.Kind.BeginNode && pure_kwbegin(p) => Parent.Begin { last: (match rs.opt.unwrap(p.as_begin_node()).statements() { .Some(s) => is_last(s.body().iter(), child), .None => false }) }
+            k9_ if k9_.kind() == prism.Kind.IfNode => Parent.If { cond: same(rs.opt.unwrap(p.as_if_node()).predicate(), child) }
+            k10_ if k10_.kind() == prism.Kind.UnlessNode => Parent.If { cond: same(rs.opt.unwrap(p.as_unless_node()).predicate(), child) }
+            k11_ if k11_.kind() == prism.Kind.WhileNode => Parent.While { cond: same(rs.opt.unwrap(p.as_while_node()).predicate(), child) }
+            k12_ if k12_.kind() == prism.Kind.UntilNode => Parent.While { cond: same(rs.opt.unwrap(p.as_until_node()).predicate(), child) }
+            k13_ if k13_.kind() == prism.Kind.CaseNode => Parent.If { cond: (match rs.opt.unwrap(p.as_case_node()).predicate() { .Some(c) => same(c, child), .None => false }) }
+            k14_ if k14_.kind() == prism.Kind.ForNode => Parent.For { body: (match rs.opt.unwrap(p.as_for_node()).statements() { .Some(s) => same(s.as_node(), path[j + 1]), .None => false }) }
+            k15_ if (k15_.kind() == prism.Kind.WhenNode || k15_.kind() == prism.Kind.ArrayNode || k15_.kind() == prism.Kind.HashNode || k15_.kind() == prism.Kind.KeywordHashNode || k15_.kind() == prism.Kind.AssocNode || k15_.kind() == prism.Kind.DefinedNode || k15_.kind() == prism.Kind.InterpolatedStringNode || k15_.kind() == prism.Kind.InterpolatedSymbolNode || k15_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k15_.kind() == prism.Kind.InterpolatedXStringNode || k15_.kind() == prism.Kind.RangeNode || k15_.kind() == prism.Kind.FlipFlopNode) => Parent.Through
+            k16_ if k16_.kind() == prism.Kind.LocalVariableWriteNode => Parent.Lvasgn
+            k17_ if k17_.kind() == prism.Kind.CallNode => Parent.Call { receiver_eq: receiver_eq(eq, rs.opt.unwrap(p.as_call_node()).receiver(), child) }
+            k18_ if k18_.kind() == prism.Kind.BlockNode => {
+                let recv = (match rs.opt.flatten((if (j > 0) { Option.Some(path[j - 1].as_call_node()) } else { Option<Option<prism.CallNode>>.None })) { .Some(c) => c.receiver(), .None => Option<prism.Node>.None })
+                Parent.Call { receiver_eq: receiver_eq(eq, recv, child) }
+            }
+            k19_ if (k19_.kind() == prism.Kind.CallOperatorWriteNode || k19_.kind() == prism.Kind.CallAndWriteNode || k19_.kind() == prism.Kind.CallOrWriteNode || k19_.kind() == prism.Kind.CallTargetNode || k19_.kind() == prism.Kind.IndexOperatorWriteNode || k19_.kind() == prism.Kind.IndexAndWriteNode || k19_.kind() == prism.Kind.IndexOrWriteNode || k19_.kind() == prism.Kind.IndexTargetNode) => target_send(p, path[j + 1], child, eq)
+            _ => Parent.Other
+        }
+        return .Some((j, kind))
+    }
+}
+
+/// The Parser parent of `child` under an op-assign or masgn target `p`
+/// (`below` is the Prism child of `p` on the path).
+pub fn target_send(p: prism.Node, below: prism.Node, child: prism.Node, eq: Option<view rn.cops.util.parser_eq.ParserEq>) -> Parent needs { std.sys.Env } {
+    let receiver = match p {
+        k20_ if k20_.kind() == prism.Kind.CallOperatorWriteNode => rs.opt.unwrap(p.as_call_operator_write_node()).receiver()
+        k21_ if k21_.kind() == prism.Kind.CallAndWriteNode => rs.opt.unwrap(p.as_call_and_write_node()).receiver()
+        k22_ if k22_.kind() == prism.Kind.CallOrWriteNode => rs.opt.unwrap(p.as_call_or_write_node()).receiver()
+        k23_ if k23_.kind() == prism.Kind.CallTargetNode => Option.Some(rs.opt.unwrap(p.as_call_target_node()).receiver())
+        k24_ if k24_.kind() == prism.Kind.IndexOperatorWriteNode => rs.opt.unwrap(p.as_index_operator_write_node()).receiver()
+        k25_ if k25_.kind() == prism.Kind.IndexAndWriteNode => rs.opt.unwrap(p.as_index_and_write_node()).receiver()
+        k26_ if k26_.kind() == prism.Kind.IndexOrWriteNode => rs.opt.unwrap(p.as_index_or_write_node()).receiver()
+        k27_ if k27_.kind() == prism.Kind.IndexTargetNode => Option.Some(rs.opt.unwrap(p.as_index_target_node()).receiver())
+        _ => Option<prism.Node>.None
+    }
+    let is_receiver = (match receiver { .Some(r) => same(r, child), .None => false })
+    if is_receiver || below.as_arguments_node().is_some() {
+        return Parent.Call { receiver_eq: receiver_eq(eq, receiver, child) }
+    }
+    Parent.Other
+}
+
+/// `Node#value_used?` for `path[i]`.
+pub fn value_used(path: [prism.Node], i: u64) -> bool needs { std.sys.Env } {
+    let .Some((j, kind)) = parser_parent(path, i, Option<view rn.cops.util.parser_eq.ParserEq>.None) else { return false }
+    match kind {
+        Parent.Through => value_used_up(path, j)
+        Parent.Begin { last } => last && value_used_up(path, j)
+        Parent.For { body } => !body || value_used_up(path, j)
+        Parent.If { cond } => cond || value_used_up(path, j)
+        Parent.While { cond } => cond
+        Parent.Lvasgn | Parent.Call { .. } | Parent.Other => true
+    }
+}
+
+pub fn value_used_up(path: [prism.Node], j: u64) -> bool needs { std.sys.Env } { value_used(path, j) }

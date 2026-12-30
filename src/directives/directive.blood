@@ -1,0 +1,511 @@
+//! `RuboCop::DirectiveComment`: one comment parsed as a `# rubocop:` directive.
+//!
+//! Upstream's patterns are matched by hand: Ruby's `\w` and `\s` are
+//! ASCII-only here, while its `\b` is not (a non-ASCII letter right after
+//! `disable` keeps the word going).
+namespace rn.directives.directive
+
+pub const LINT_DEPARTMENT: str = "Lint"
+pub const LINT_REDUNDANT_DIRECTIVE_COP: str = "Lint/RedundantCopDisableDirective"
+pub const LINT_SYNTAX_COP: str = "Lint/Syntax"
+pub const STYLE_DISABLE_COPS_DIRECTIVE_COP: str = "Style/DisableCopsWithinSourceCodeDirective"
+priv const TRAILING_COMMENT_MARKER: str = "--"
+
+/// `MODES_PATTERN`.
+pub const MODES: str = "disable-next|enable-next|todo-next|disable|enable|todo|push|next|pop"
+
+/// A directive's mode (the word after `rubocop:`).
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Disable
+    Enable
+    Todo
+    Push
+    Pop
+    DisableNext
+    TodoNext
+    EnableNext
+    Next
+}
+
+priv fn Mode.parse(s: [u8]) -> Option<Mode> {
+    let m: Mode = match std.text.from_utf8_lossy(s) {
+        "disable" => .Disable
+        "enable" => .Enable
+        "todo" => .Todo
+        "push" => .Push
+        "pop" => .Pop
+        "disable-next" => .DisableNext
+        "todo-next" => .TodoNext
+        "enable-next" => .EnableNext
+        "next" => .Next
+        _ => return .None
+    }
+    .Some(m)
+}
+
+/// One match of `DIRECTIVE_COMMENT_REGEXP`: its byte range, group 1 (the
+/// mode), group 2 (the `COPS_PATTERN` list, or `all`) and the
+/// `PUSH_POP_ARGS_PATTERN` group.
+@derive(Copy)
+pub struct DirectiveMatch {
+    start: u64
+    end: u64
+    mode_start: u64
+    mode_end: u64
+    cops: Option<(u64, u64)>
+    push_pop: Option<(u64, u64)>
+}
+
+/// Ruby's `\s`.
+pub fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 0x0b || b == 0x0c || b == '\r'
+}
+
+/// What `String#strip`/`lstrip` remove: whitespace and NUL.
+priv fn is_strippable(b: u8) -> bool { is_space(b) || b == 0 }
+
+pub fn lstrip(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < s.len() && is_strippable(s[i]) { i += 1 }
+    s[i..]
+}
+
+pub fn strip(s: [u8]) -> [u8] {
+    let from: u64 = 0
+    while from < s.len() && is_strippable(s[from]) { from += 1 }
+    let to = s.len()
+    while to > from && is_strippable(s[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+priv fn skip_space(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    i
+}
+
+priv fn literal(text: [u8], at: u64, word: str) -> Option<u64> {
+    if at + word.len() > text.len() { return .None }
+    for i in 0..word.len() {
+        if text[at + i] != word.byte(i) { return .None }
+    }
+    .Some(at + word.len())
+}
+
+/// `#\s*rubocop\s*:\s*` at `at`.
+priv fn marker(text: [u8], at: u64) -> Option<u64> {
+    if at >= text.len() || text[at] != '#' { return .None }
+    let .Some(word) = literal(text, skip_space(text, at + 1), "rubocop") else { return .None }
+    let colon = skip_space(text, word)
+    if colon >= text.len() || text[colon] != ':' { return .None }
+    .Some(skip_space(text, colon + 1))
+}
+
+priv fn is_word(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' }
+
+/// Ruby's `\b` after a word character.
+priv fn ends_word(text: [u8], at: u64) -> bool {
+    if at >= text.len() { return true }
+    let b = text[at]
+    if b < 0x80 { return !is_word(b) }
+    let size: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+    if at + size > text.len() { return true }
+    let .Some(s) = rs.bytes.utf8(text[at..at + size]) else { return true }
+    let chars = rs.text.chars(s)
+    chars.is_empty() || !rn.unicode.is_boundary_word(chars[0])
+}
+
+/// The end of the mode word at `at`: the first alternative of `MODES` that
+/// ends a word.
+priv fn mode_end(text: [u8], at: u64) -> Option<u64> {
+    let words: [str; 9] = ["disable-next", "enable-next", "todo-next", "disable", "enable", "todo", "push", "next", "pop"]
+    for word in words {
+        if literal(text, at, word) is .Some(end) && ends_word(text, end) { return .Some(end) }
+    }
+    .None
+}
+
+/// `[A-Za-z]\w+`
+priv fn segment(text: [u8], at: u64) -> Option<u64> {
+    if at + 1 >= text.len() || !rs.byte.is_ascii_alphabetic(text[at]) || !is_word(text[at + 1]) { return .None }
+    let i = at + 2
+    while i < text.len() && is_word(text[i]) { i += 1 }
+    .Some(i)
+}
+
+/// `(?:[A-Za-z]\w+/)*[A-Za-z]\w+`
+priv fn cop_name(text: [u8], at: u64) -> Option<u64> {
+    let .Some(first) = segment(text, at) else { return .None }
+    let end = first
+    while end < text.len() && text[end] == '/' {
+        let .Some(next) = segment(text, end + 1) else { break }
+        end = next
+    }
+    .Some(end)
+}
+
+/// `all`, or cop names separated by commas.
+priv fn cop_list(text: [u8], at: u64) -> Option<u64> {
+    if literal(text, at, "all") is .Some(all_end) { return .Some(all_end) }
+    let .Some(first) = cop_name(text, at) else { return .None }
+    let end = first
+    while true {
+        let comma = skip_space(text, end)
+        if comma >= text.len() || text[comma] != ',' { break }
+        let .Some(next) = cop_name(text, skip_space(text, comma + 1)) else { break }
+        end = next
+    }
+    .Some(end)
+}
+
+priv fn signed_name(text: [u8], at: u64) -> Option<u64> {
+    if at >= text.len() || (text[at] != '+' && text[at] != '-') { return .None }
+    cop_name(text, at + 1)
+}
+
+/// `DIRECTIVE_COMMENT_REGEXP` anchored at `at`.
+pub fn directive_match_at(text: [u8], at: u64) -> Option<DirectiveMatch> {
+    let .Some(mode_start) = marker(text, at) else { return .None }
+    let .Some(mode_to) = mode_end(text, mode_start) else { return .None }
+    let out = DirectiveMatch { start: at, end: mode_to, mode_start, mode_end: mode_to, cops: .None, push_pop: .None }
+    let args = skip_space(text, mode_to)
+    if args == mode_to { return .Some(out) }
+    if cop_list(text, args) is .Some(list_end) {
+        out.cops = .Some((args, list_end))
+        out.end = list_end
+    } else if signed_name(text, args) is .Some(first) {
+        let end = first
+        while true {
+            let next = skip_space(text, end)
+            if next == end { break }
+            let .Some(more) = signed_name(text, next) else { break }
+            end = more
+        }
+        out.push_pop = .Some((args, end))
+        out.end = end
+    }
+    .Some(out)
+}
+
+/// The first directive at or after `from`.
+pub fn find_directive(text: [u8], from: u64) -> Option<DirectiveMatch> {
+    for i in from..text.len() {
+        if text[i] == '#' && directive_match_at(text, i) is .Some(m) { return .Some(m) }
+    }
+    .None
+}
+
+/// Every directive in `text`, for `Lint/CopDirectiveSyntax`, which scans
+/// comments with `DIRECTIVE_COMMENT_REGEXP`.
+pub fn directive_matches(text: [u8]) -> Vec<DirectiveMatch> {
+    let out: Vec<DirectiveMatch> = []
+    let at: u64 = 0
+    while find_directive(text, at) is .Some(m) {
+        out.push(m)
+        at = m.end
+    }
+    move out
+}
+
+/// `DirectiveComment.before_comment(line)`: the line up to the directive.
+pub fn before_comment(line: [u8]) -> [u8] {
+    match find_directive(line, 0) {
+        .Some(m) => line[..m.start]
+        .None => line
+    }
+}
+
+/// A parsed comment. Lines are 1-based; the synthetic directive standing for
+/// a cop disabled in the configuration has line `std.i64.MIN` (upstream's
+/// `-Float::INFINITY`) and no comment.
+pub struct DirectiveComment {
+    /// The source comment, `None` for a config-disabled cop.
+    comment: Option<rn.directives.comments.Comment>
+    /// The comment's text (Parser's `Comment#text`).
+    text: Vec<u8>
+    line: i64
+    /// The `DIRECTIVE_COMMENT_REGEXP` match (byte range in `text`), unless
+    /// it is preceded by a lone `#` (a commented-out directive).
+    matched: Option<(u64, u64)>
+    mode: Option<Mode>
+    /// The cops capture (COPS_PATTERN, else PUSH_POP_ARGS_PATTERN).
+    cops: Option<str>
+}
+
+/// Parses `text`, the text of `comment` (`None` for synthetic ones).
+pub fn DirectiveComment.new(comment: Option<rn.directives.comments.Comment>, move text: Vec<u8>, line: i64) -> DirectiveComment {
+    let matched: Option<(u64, u64)> = .None
+    let mode: Option<Mode> = .None
+    let cops: Option<str> = .None
+    if find_directive(text, 0) is .Some(m) {
+        let commented_out = m.start > 0 && text[0] == '#' && skip_space(text, 1) >= m.start
+        if !commented_out {
+            matched = .Some((m.start, m.end))
+            mode = Mode.parse(text.view_of()[m.mode_start..m.mode_end])
+            let group = if m.cops.is_some() { m.cops } else { m.push_pop }
+            if group is .Some(g) { cops = .Some(std.text.from_utf8_lossy(text.view_of()[g.0..g.1])) }
+        }
+    }
+    DirectiveComment { comment, text: move text, line, matched, mode, cops }
+}
+
+/// The directive `ConfigDisabledCopDirectiveComment` stands for.
+pub fn DirectiveComment.config_disabled(cop: str) -> DirectiveComment {
+    let text: Vec<u8> = []
+    text.push_str("# rubocop:disable ")
+    text.push_str(cop)
+    let end = text.len()
+    DirectiveComment {
+        comment: .None, text: move text, line: std.i64.MIN,
+        matched: .Some((0, end)), mode: .Some(.Disable), cops: .Some(cop.clone()),
+    }
+}
+
+pub fn DirectiveComment.is_directive(self_: DirectiveComment) -> bool { self_.mode.is_some() }
+
+/// `start_with_marker?`
+pub fn DirectiveComment.start_with_marker(self_: DirectiveComment) -> bool { marker(self_.text, 0).is_some() }
+
+priv fn DirectiveComment.post_match(self_: DirectiveComment) -> [u8] {
+    let from = match self_.matched {
+        .Some(m) => m.1
+        .None => self_.text.len()
+    }
+    self_.text.view_of()[from..]
+}
+
+/// `malformed?`
+pub fn DirectiveComment.malformed(self_: DirectiveComment) -> bool {
+    if !self_.start_with_marker() || self_.matched.is_none() { return true }
+    if self_.missing_cop_name() || self_.invalid_signed_args() { return true }
+    let tail = lstrip(self_.post_match())
+    !(tail.len() == 0 || tail.starts_with(TRAILING_COMMENT_MARKER))
+}
+
+/// `missing_cop_name?`
+pub fn DirectiveComment.missing_cop_name(self_: DirectiveComment) -> bool {
+    if self_.push() || self_.pop() { return false }
+    let .Some(at) = marker(self_.text, 0) else { return false }
+    let .Some(end) = mode_end(self_.text, at) else { return false }
+    skip_space(self_.text, end) == self_.text.len()
+}
+
+/// `invalid_signed_args?`
+pub fn DirectiveComment.invalid_signed_args(self_: DirectiveComment) -> bool {
+    if self_.pop() {
+        return match self_.cops {
+            .Some(c) => !c.is_empty()
+            .None => false
+        }
+    }
+    if !(self_.push() || self_.next()) { return false }
+    let .Some(cops) = self_.cops else { return false }
+    for spec in split_ws(cops) {
+        if !spec.starts_with("+") && !spec.starts_with("-") { return true }
+    }
+    false
+}
+
+/// `reason`: the text after a `--` following the directive.
+pub fn DirectiveComment.reason(self_: DirectiveComment) -> Option<str> {
+    if self_.matched.is_none() { return .None }
+    let tail = lstrip(self_.post_match())
+    if !tail.starts_with(TRAILING_COMMENT_MARKER) { return .None }
+    let reason = strip(tail[2..])
+    if reason.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(reason)) }
+}
+
+/// `single_line?`: the comment does not start with the directive.
+pub fn DirectiveComment.single_line(self_: DirectiveComment) -> bool {
+    directive_match_at(self_.text, 0).is_none()
+}
+
+/// `range`: byte range of the directive (marker, mode and cop list).
+pub fn DirectiveComment.range(self_: DirectiveComment) -> Option<(u64, u64)> {
+    let .Some(comment) = self_.comment else { return .None }
+    let .Some(m) = find_directive(self_.text, 0) else { return .None }
+    .Some((comment.begin + m.start, comment.begin + m.end))
+}
+
+/// `range_with_reason`: `range`, extended to the comment's end when a
+/// `--` reason follows.
+pub fn DirectiveComment.range_with_reason(self_: DirectiveComment) -> Option<(u64, u64)> {
+    let .Some(r) = self_.range() else { return .None }
+    let .Some(comment) = self_.comment else { return .None }
+    let trailing = self_.text.view_of()[r.1 - comment.begin..]
+    if lstrip(trailing).starts_with(TRAILING_COMMENT_MARKER) { .Some((r.0, comment.end)) } else { .Some(r) }
+}
+
+pub fn DirectiveComment.disabled(self_: DirectiveComment) -> bool {
+    (self_.mode is .Some(.Disable)) || (self_.mode is .Some(.Todo)) || self_.disable_next()
+}
+
+pub fn DirectiveComment.disable_next(self_: DirectiveComment) -> bool {
+    (self_.mode is .Some(.DisableNext)) || (self_.mode is .Some(.TodoNext))
+}
+
+pub fn DirectiveComment.enabled(self_: DirectiveComment) -> bool {
+    (self_.mode is .Some(.Enable)) || self_.enable_next()
+}
+
+pub fn DirectiveComment.enable_next(self_: DirectiveComment) -> bool { self_.mode is .Some(.EnableNext) }
+
+pub fn DirectiveComment.push(self_: DirectiveComment) -> bool { self_.mode is .Some(.Push) }
+
+pub fn DirectiveComment.pop(self_: DirectiveComment) -> bool { self_.mode is .Some(.Pop) }
+
+pub fn DirectiveComment.next(self_: DirectiveComment) -> bool { self_.mode is .Some(.Next) }
+
+/// `signed_args`: the `+`/`-` arguments of `push`/`next`, in the order
+/// each sign first appears.
+pub fn DirectiveComment.signed_args(self_: DirectiveComment) -> Vec<(u32, Vec<str>)> {
+    let args: Vec<(u32, Vec<str>)> = []
+    if !(self_.push() || self_.next()) { return move args }
+    let .Some(cops) = self_.cops else { return move args }
+    for spec in split_ws(cops) {
+        let op: u32 = if spec.starts_with("+") { '+' } else if spec.starts_with("-") { '-' } else { continue }
+        let bytes: [u8] = spec
+        let name = std.text.from_utf8_lossy(bytes[1..])
+        let found = false
+        for i in 0..args.len() {
+            if args[i].0 == op {
+                args[i].1.push(name.clone())
+                found = true
+                break
+            }
+        }
+        if !found { args.push((op, [move name])) }
+    }
+    move args
+}
+
+pub fn DirectiveComment.all_cops(self_: DirectiveComment) -> bool {
+    match self_.cops {
+        .Some(c) => c == "all"
+        .None => false
+    }
+}
+
+pub fn DirectiveComment.enabled_all(self_: DirectiveComment) -> bool { !self_.disabled() && self_.all_cops() }
+
+pub fn DirectiveComment.disabled_all(self_: DirectiveComment) -> bool { self_.disabled() && self_.all_cops() }
+
+/// `cop_names`: the cops named, departments expanded (`all` is every
+/// cop), without `Lint/Syntax`.
+pub fn DirectiveComment.cop_names<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R) -> Vec<str> {
+    if self_.all_cops() { return exclude_lint_department_cops(reg.cop_names()) }
+    let out: Vec<str> = []
+    for name in self_.raw_cop_names() {
+        if reg.department_exists(name) {
+            let names = reg.cops_in_department(name)
+            if name == LINT_DEPARTMENT {
+                for n in exclude_lint_department_cops(names) { out.push(n.clone()) }
+            } else {
+                for n in names { out.push(n.clone()) }
+            }
+        } else {
+            out.push(name.clone())
+        }
+    }
+    out.retain({ n => n != LINT_SYNTAX_COP })
+    move out
+}
+
+/// `raw_cop_names`: the cop list split on commas, unresolved.
+pub fn DirectiveComment.raw_cop_names(self_: DirectiveComment) -> Vec<str> {
+    let parts: Vec<str> = []
+    if self_.cops is .Some(cops) {
+        let s: [u8] = cops
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            if s[i] == ',' {
+                parts.push(std.text.from_utf8_lossy(s[from..i]))
+                i = skip_space(s, i + 1)
+                from = i
+            } else {
+                i += 1
+            }
+        }
+        parts.push(std.text.from_utf8_lossy(s[from..]))
+    }
+    while !parts.is_empty() && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    move parts
+}
+
+/// `department_names`
+pub fn DirectiveComment.department_names<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in self_.raw_cop_names() {
+        if reg.department_exists(n) { out.push(n.clone()) }
+    }
+    move out
+}
+
+/// `in_directive_department?`
+pub fn DirectiveComment.in_directive_department<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R, cop: str) -> bool {
+    for d in self_.department_names(reg) {
+        if cop.starts_with(d) { return true }
+    }
+    false
+}
+
+/// `overridden_by_department?`
+pub fn DirectiveComment.overridden_by_department<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R, cop: str) -> bool {
+    if !self_.in_directive_department(reg, cop) { return false }
+    for n in self_.raw_cop_names() {
+        if n == cop { return true }
+    }
+    false
+}
+
+/// `directive_count`
+pub fn DirectiveComment.directive_count(self_: DirectiveComment) -> u64 {
+    if self_.push() || self_.next() {
+        let count: u64 = 0
+        for arg in self_.signed_args() { count += arg.1.len() }
+        return count
+    }
+    self_.raw_cop_names().len()
+}
+
+/// `match?(cop_names)`: same set of (unexpanded-department) names.
+pub fn DirectiveComment.match_names<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R, cop_names: [str]) -> bool {
+    let mine = self_.parsed_cop_names(reg)
+    mine.sort()
+    mine.dedup()
+    let theirs: Vec<str> = []
+    for n in cop_names { theirs.push(n.clone()) }
+    theirs.sort()
+    theirs.dedup()
+    mine == theirs
+}
+
+priv fn DirectiveComment.parsed_cop_names<R: rn.directives.registry.CopRegistry>(self_: DirectiveComment, reg: R) -> Vec<str> {
+    // `parsed_cop_names` doesn't special-case `all`.
+    if self_.all_cops() { return ["all"] }
+    self_.cop_names(reg)
+}
+
+priv fn exclude_lint_department_cops(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        if n != LINT_REDUNDANT_DIRECTIVE_COP && n != LINT_SYNTAX_COP { out.push(n.clone()) }
+    }
+    move out
+}
+
+/// `String#split` with no argument: on runs of whitespace.
+priv fn split_ws(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=b.len() {
+        if i == b.len() || is_space(b[i]) {
+            if i > from { out.push(std.text.from_utf8_lossy(b[from..i])) }
+            from = i + 1
+        }
+    }
+    move out
+}

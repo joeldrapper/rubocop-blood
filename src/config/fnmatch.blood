@@ -1,0 +1,446 @@
+/// `File.fnmatch?` and `Dir.glob`, ported from Ruby 3.3's `dir.c`
+/// (UTF-8 paths, no case folding: the flags RuboCop uses).
+namespace rn.config.fnmatch
+
+pub const FNM_NOESCAPE: u32 = 0x01
+pub const FNM_PATHNAME: u32 = 0x02
+pub const FNM_DOTMATCH: u32 = 0x04
+pub const FNM_EXTGLOB: u32 = 0x10
+
+priv fn char_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 { return 1 }
+    let n: u64 = if c >> 5 == 0x6 { 2 } else if c >> 4 == 0xe { 3 } else if c >> 3 == 0x1e { 4 } else { 1 }
+    std.num.max(std.num.min(n, b.len() - i), 1)
+}
+
+/// The character at `i`, which starts a valid sequence or is taken as a byte.
+priv fn codepoint(b: [u8], i: u64) -> u32 {
+    match (try std.bytes.decode_utf8_at(b, i)) {
+        .Ok(d) => d.c
+        .Err(_) => b[i].to_u32()
+    }
+}
+
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// Whether the `n` bytes of `p` from `t` are next in `s` at `si`.
+priv fn same(p: [u8], t: u64, s: [u8], si: u64, n: u64) -> bool {
+    if n > s.len() - si || n > p.len() - t { return false }
+    for k in 0..n {
+        if p[t + k] != s[si + k] { return false }
+    }
+    true
+}
+
+/// `bracket()`: returns the index after `]` on a match.
+priv fn bracket(p: [u8], start: u64, s: [u8], si: u64, flags: u32) -> Option<u64> {
+    let escape = flags & FNM_NOESCAPE == 0
+    let pend = p.len()
+    let pi = start
+    let ok = false
+    let negated = false
+    if pi >= pend { return .None }
+    if p[pi] == '!' || p[pi] == '^' {
+        negated = true
+        pi += 1
+    }
+    while at(p, pi) != ']' {
+        let t1 = pi
+        if escape && at(p, t1) == '\\' { t1 += 1 }
+        if at(p, t1) == 0 { return .None }
+        let r = char_len(p, t1)
+        pi = t1 + r
+        if pi >= pend { return .None }
+        if p[pi] == '-' && at(p, pi + 1) != ']' {
+            let t2 = pi + 1
+            if escape && at(p, t2) == '\\' { t2 += 1 }
+            if at(p, t2) == 0 { return .None }
+            let r2 = char_len(p, t2)
+            pi = t2 + r2
+            if ok { continue }
+            if same(p, t1, s, si, r) || same(p, t2, s, si, r2) {
+                ok = true
+                continue
+            }
+            let c1 = codepoint(s, si)
+            if c1 < codepoint(p, t1) { continue }
+            if c1 > codepoint(p, t2) { continue }
+        } else {
+            if ok { continue }
+            if same(p, t1, s, si, r) { ok = true }
+            continue
+        }
+        ok = true
+    }
+    if ok == negated { .None } else { .Some(pi + 1) }
+}
+
+priv fn is_end(b: [u8], i: u64, pathname: bool) -> bool {
+    let c = at(b, i)
+    c == 0 || (pathname && c == '/')
+}
+
+priv fn unescape(p: [u8], i: u64, escape: bool) -> u64 { if escape && at(p, i) == '\\' { i + 1 } else { i } }
+
+/// `fnmatch_helper()`: matches one path segment (or the whole string
+/// without FNM_PATHNAME). Returns (matched, p, s) with the positions reached.
+priv fn helper(p: [u8], p_from: u64, s: [u8], s_from: u64, flags: u32) -> (bool, u64, u64) {
+    let period = flags & FNM_DOTMATCH == 0
+    let pathname = flags & FNM_PATHNAME != 0
+    let escape = flags & FNM_NOESCAPE == 0
+    let pi = p_from
+    let si = s_from
+    let ptmp: Option<u64> = .None
+    let stmp: u64 = 0
+
+    if period && at(s, si) == '.' && at(p, unescape(p, pi, escape)) != '.' { return (false, pi, si) }
+    loop {
+        let failed = false
+        let c = at(p, pi)
+        if c == '*' {
+            while at(p, pi) == '*' { pi += 1 }
+            if is_end(p, unescape(p, pi, escape), pathname) { return (true, unescape(p, pi, escape), si) }
+            if is_end(s, si, pathname) { return (false, pi, si) }
+            ptmp = .Some(pi)
+            stmp = si
+            continue
+        } else if c == '?' {
+            if is_end(s, si, pathname) { return (false, pi, si) }
+            pi += 1
+            si += char_len(s, si)
+            continue
+        } else if c == '[' {
+            if is_end(s, si, pathname) { return (false, pi, si) }
+            if bracket(p, pi + 1, s, si, flags) is .Some(t) {
+                pi = t
+                si += char_len(s, si)
+                continue
+            }
+            failed = true
+        }
+        if !failed {
+            pi = unescape(p, pi, escape)
+            if is_end(s, si, pathname) { return (is_end(p, pi, pathname), pi, si) }
+            if !is_end(p, pi, pathname) {
+                let r = char_len(p, pi)
+                if same(p, pi, s, si, r) {
+                    pi += r
+                    si += r
+                    continue
+                }
+            }
+        }
+        // Failed: take one more character into the last `*`.
+        let .Some(pt) = ptmp else { return (false, pi, si) }
+        pi = pt
+        stmp += char_len(s, stmp)
+        si = stmp
+    }
+}
+
+/// Whether `s` ends with the pattern's literal tail (after its last
+/// wildcard, bracket, escape, brace or slash).
+priv fn has_tail(p: [u8], s: [u8]) -> bool {
+    let tail = p.len()
+    while tail > 0 {
+        let b = p[tail - 1]
+        if b == '*' || b == '?' || b == '[' || b == ']' || b == '\\' || b == '{' || b == '}' || b == '/' { break }
+        tail -= 1
+    }
+    let n = p.len() - tail
+    if n > s.len() { return false }
+    let from = s.len() - n
+    for k in 0..n {
+        if s[from + k] != p[tail + k] { return false }
+    }
+    true
+}
+
+priv fn fnmatch_bytes(p: [u8], s: [u8], flags: u32) -> bool {
+    // A match ends with the pattern's literal tail: most patterns
+    // (`**/*.rb`) fail on that alone, without the walk below.
+    if !has_tail(p, s) { return false }
+    let period = flags & FNM_DOTMATCH == 0
+    let pathname = flags & FNM_PATHNAME != 0
+    if !pathname { return helper(p, 0, s, 0, flags).0 }
+    let pi: u64 = 0
+    let si: u64 = 0
+    let ptmp: Option<u64> = .None
+    let stmp: u64 = 0
+    loop {
+        if at(p, pi) == '*' && at(p, pi + 1) == '*' && at(p, pi + 2) == '/' {
+            while at(p, pi) == '*' && at(p, pi + 1) == '*' && at(p, pi + 2) == '/' { pi += 3 }
+            ptmp = .Some(pi)
+            stmp = si
+        }
+        let (ok, np, ns) = helper(p, pi, s, si, flags)
+        pi = np
+        si = ns
+        if ok {
+            while at(s, si) != 0 && at(s, si) != '/' { si += char_len(s, si) }
+            if at(p, pi) != 0 && at(s, si) != 0 {
+                pi += 1
+                si += 1
+                continue
+            }
+            if at(p, pi) == 0 && at(s, si) == 0 { return true }
+        }
+        // Failed: try the next recursion.
+        let .Some(pt) = ptmp else { return false }
+        if period && at(s, stmp) == '.' { return false }
+        let st = stmp
+        while at(s, st) != 0 && at(s, st) != '/' { st += char_len(s, st) }
+        if at(s, st) == 0 { return false }
+        pi = pt
+        stmp = st + 1
+        si = stmp
+    }
+}
+
+/// `ruby_brace_expand()`: appends every expansion. A pattern with an
+/// unbalanced `{` expands to nothing.
+priv fn expand_into(pattern: str, flags: u32, mut out: Vec<str>) {
+    let escape = flags & FNM_NOESCAPE == 0
+    let b: [u8] = pattern
+    let lbrace: Option<u64> = .None
+    let rbrace: Option<u64> = .None
+    let nest: i32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            if nest == 0 { lbrace = .Some(i) }
+            nest += 1
+        }
+        if b[i] == '}' && lbrace.is_some() {
+            nest -= 1
+            if nest == 0 {
+                rbrace = .Some(i)
+                break
+            }
+        }
+        if b[i] == '\\' && escape {
+            i += 1
+            if i >= b.len() { break }
+        }
+        i += char_len(b, i)
+    }
+    let .Some(l) = lbrace else {
+        out.push(pattern.clone())
+        return
+    }
+    let .Some(r) = rbrace else { return }
+    let p = l
+    while p < r {
+        p += 1
+        let t = p
+        let depth: i32 = 0
+        while p < r && !(b[p] == ',' && depth == 0) {
+            if b[p] == '{' { depth += 1 }
+            if b[p] == '}' { depth -= 1 }
+            if b[p] == '\\' && escape {
+                p += 1
+                if p == r { break }
+            }
+            p += char_len(b, p)
+        }
+        let buf: Vec<u8> = Vec.with_capacity(b.len())
+        buf.push_bytes(b[..l])
+        buf.push_bytes(b[t..std.num.min(p, r)])
+        buf.push_bytes(b[r + 1..])
+        expand_into(std.text.from_utf8_lossy(buf), flags, mut out)
+    }
+}
+
+/// Every expansion of a pattern's braces, in order.
+priv fn expansions(pattern: str, flags: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_into(pattern, flags, mut out)
+    move out
+}
+
+/// `ruby_brace_expand()`: calls `f` on every expansion until it returns
+/// true. A pattern with an unbalanced `{` expands to nothing.
+pub fn brace_expand(pattern: str, flags: u32, f: (str) -> bool) -> bool {
+    for p in expansions(pattern, flags) {
+        if f(p) { return true }
+    }
+    false
+}
+
+/// `File.fnmatch?(pattern, path, flags)`.
+pub fn fnmatch(pattern: str, path: str, flags: u32) -> bool {
+    if flags & FNM_EXTGLOB != 0 && pattern.contains("{") {
+        // Every expansion ends with the pattern's literal tail.
+        if !has_tail(pattern, path) { return false }
+        for p in expansions(pattern, flags) {
+            if fnmatch_bytes(p, path, flags) { return true }
+        }
+        false
+    } else {
+        fnmatch_bytes(pattern, path, flags)
+    }
+}
+
+priv fn has_magic(seg: str, flags: u32) -> bool {
+    let escape = flags & FNM_NOESCAPE == 0
+    let b: [u8] = seg
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '*' || b[i] == '?' || b[i] == '[' { return true }
+        if b[i] == '\\' && escape { i += 1 }
+        i += 1
+    }
+    false
+}
+
+priv fn remove_backslashes(seg: str, flags: u32) -> str {
+    if flags & FNM_NOESCAPE != 0 || !seg.contains("\\") { return seg.clone() }
+    let b: [u8] = seg
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            i += 1
+            if i == b.len() { break }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The names in a directory, sorted bytewise; none when it can't be read.
+/// (A directory whose own name is not UTF-8 cannot be listed.)
+priv fn sorted_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let bytes = rn.rstring.fs_bytes(if dir.is_empty() { "." } else { dir })
+    let text = ""
+    let .Ok(_) = try std.text.push_utf8(mut text, bytes) else { return [] }
+    let .Ok(listing) = try std.sys.Fs.list_lossless(text) else { return [] }
+    if listing.invalid.len() == 0 {
+        let names: Vec<str> = Vec.with_capacity(listing.entries.len())
+        for e in listing.entries { names.push(e.name.clone()) }
+        names.sort()
+        return move names
+    }
+    let raw: Vec<Vec<u8>> = []
+    for e in listing.entries {
+        let name: Vec<u8> = []
+        name.push_str(e.name)
+        raw.push(move name)
+    }
+    for n in listing.invalid { raw.push(n.clone()) }
+    rn.rstring.sorted_names(move raw)
+}
+
+priv fn join(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() } else if base.ends_with("/") { "${base}${name}" } else { "${base}/${name}" }
+}
+
+/// `path` as the process reaches it: relative ones below `cwd`.
+priv fn real(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() {
+        if path.is_empty() { "." } else { path.clone() }
+    } else if path.is_empty() {
+        cwd.clone()
+    } else {
+        "${cwd}/${path}"
+    }
+}
+
+priv fn is_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(real(cwd, path)))) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn is_real_dir(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_os(rn.rstring.fs_path(real(cwd, path)))) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn exists(cwd: str, path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_os(rn.rstring.fs_path(real(cwd, path)))).is_ok()
+}
+
+/// `Dir.glob(pattern, flags)`: results in Ruby's order (depth first, each
+/// directory's entries sorted bytewise), relative patterns relative to the
+/// process's working directory. `**/` neither follows symlinks nor enters
+/// hidden directories without FNM_DOTMATCH.
+pub fn glob(pattern: str, flags: u32) -> Vec<str> needs { std.sys.Fs } {
+    glob_from("", pattern, flags)
+}
+
+/// `Dir.glob` with relative patterns resolved against `cwd` (results stay
+/// relative, as Ruby returns them).
+pub fn glob_from(cwd: str, pattern: str, flags: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in expansions(pattern, flags & ~FNM_EXTGLOB) {
+        glob_one(cwd, p, flags, mut out)
+    }
+    move out
+}
+
+priv fn glob_one(cwd: str, pattern: str, flags: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    let absolute = pattern.starts_with("/")
+    let root: str = if absolute { "/" } else { "" }
+    let rest: str = if absolute { pattern[1..].clone() } else { pattern.clone() }
+    let dir_only = rest.ends_with("/")
+    let segs: Vec<str> = []
+    for s in rest.split("/") {
+        if !s.is_empty() { segs.push(s.clone()) }
+    }
+    if segs.len() == 0 {
+        if absolute { out.push(root.clone()) }
+        return
+    }
+    walk(cwd, root, segs, flags, dir_only, mut out)
+}
+
+priv fn walk(cwd: str, base: str, segs: [str], flags: u32, dir_only: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if segs.len() == 0 { return }
+    let seg: str = segs[0].clone()
+    let last = segs.len() == 1
+    let dotmatch = flags & FNM_DOTMATCH != 0
+    if seg == "**" && !last {
+        // Zero directories, then each subdirectory recursively.
+        walk(cwd, base, segs[1..], flags, dir_only, mut out)
+        for name in sorted_entries(real(cwd, base)) {
+            if !dotmatch && name.starts_with(".") { continue }
+            let path = join(base, name)
+            if is_real_dir(cwd, path) { walk(cwd, path, segs, flags, dir_only, mut out) }
+        }
+        return
+    }
+    if !has_magic(seg, flags) {
+        let path = join(base, remove_backslashes(seg, flags))
+        if last {
+            if dir_only {
+                if is_dir(cwd, path) { out.push("${path}/") }
+            } else if exists(cwd, path) {
+                out.push(move path)
+            }
+        } else if is_dir(cwd, path) {
+            walk(cwd, path, segs[1..], flags, dir_only, mut out)
+        }
+        return
+    }
+    if !is_dir(cwd, base) { return }
+    let seg_flags = (flags & ~FNM_EXTGLOB) | FNM_PATHNAME
+    for name in sorted_entries(real(cwd, base)) {
+        if !fnmatch(seg, name, seg_flags) { continue }
+        let path = join(base, name)
+        if last {
+            if dir_only {
+                if is_dir(cwd, path) { out.push("${path}/") }
+            } else {
+                out.push(move path)
+            }
+        } else if is_dir(cwd, path) {
+            walk(cwd, path, segs[1..], flags, dir_only, mut out)
+        }
+    }
+}

@@ -1,0 +1,1103 @@
+/// `ConfigLoader`, `ConfigLoaderResolver`, `ConfigFinder` and `ConfigStore`.
+///
+/// Upstream mutates shared Ruby objects in a few places; this port works on
+/// values, reproducing the observable effects:
+///
+/// - upstream quirk: `Config#add_excludes_from_higher_level` writes into
+///   `for_all_cops`, which is a throwaway `{}` when the file has no
+///   `AllCops` section, so a parent directory's `AllCops/Exclude` is only
+///   carried into a nested configuration that has its own `AllCops`.
+/// - upstream quirk: `inherit_from` globs are expanded relative to the
+///   working directory, but the files found are then read relative to the
+///   configuration's directory.
+/// - upstream quirk: `override_enabled_for_disabled_departments` moves the
+///   cops it disables to the front of the configuration.
+/// - upstream quirk: `handle_disabled_by_default` puts `Enabled` first in
+///   every section, `AllCops` and `inherit_mode` included.
+/// - upstream quirk: `Enabled: ~` in a user file removes `Enabled`
+///   altogether (`unset_nil`), which enables the cop unless
+///   `DisabledByDefault`.
+///
+/// Unfinished: remote `inherit_from` (`http(s)://`) returns an
+/// `Unsupported` error instead of downloading.
+namespace rn.config.loader
+
+pub const DOTFILE: str = ".rubocop.yml"
+
+/// A `--require` or `--plugin` from the command line, in argument order.
+pub enum CliLoad {
+    Require(str)
+    Plugin(str)
+}
+
+/// A resolved configuration of a store; [ConfigStore.config] reads it.
+@derive(Copy, Eq)
+pub struct ConfigId { index: u64 }
+
+/// `RuboCop::ConfigStore`: finds and caches one configuration per
+/// directory.
+pub struct ConfigStore {
+    ctx: rn.config.context.Ctx
+    options_config: Option<ConfigId>
+    path_cache: Map<str, str>
+    object_cache: Map<str, ConfigId>
+}
+
+/// A store with `ConfigStore#apply_options!` applied (`-c`,
+/// `--force-default-config`).
+pub fn ConfigStore.new(move opts: rn.config.context.ConfigOptions) -> Result<ConfigStore, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    ConfigStore.with_cli_loads(move opts, [])
+}
+
+/// [ConfigStore.new] after the command line's `--require` and
+/// `--plugin` (`cli_loads`) are loaded.
+pub fn ConfigStore.with_cli_loads(move opts: rn.config.context.ConfigOptions, cli_loads: [CliLoad]) -> Result<ConfigStore, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let ctx = rn.config.context.Ctx.new(move opts)
+    for load in cli_loads {
+        let (op, feature) = match load {
+            .Require(f) => ("cli_require", f.clone())
+            .Plugin(f) => ("cli_plugin", f.clone())
+        }
+        if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+        let req = rn.config.helper.object([("op", rn.config.helper.string(op)), ("feature", rn.config.helper.string(feature))])
+        match rn.config.helper.call(ctx, req) {
+            .Ok(resp) => rn.config.helper.apply_state(mut ctx, resp)
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    let options_config: Option<ConfigId> = .None
+    if ctx.opts.config_file is .Some(given) {
+        let file = given.clone()
+        let hash: Map<rn.config.value.Value, rn.config.value.Value> = match move load_file(mut ctx, file, true) {
+            .Ok((h, _)) => h
+            .Err(e) => return .Err(move e)
+        }
+        match merge_with_default(mut ctx, move hash, file, true) {
+            .Ok(id) => { options_config = .Some(id) }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    if ctx.opts.force_default_config {
+        if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+        options_config = .Some(apply_default_overrides(mut ctx))
+    }
+    .Ok(ConfigStore { ctx, options_config, path_cache: Map.new(), object_cache: Map.new() })
+}
+
+/// A configuration, to be read while the store stays as it is.
+pub fn ConfigStore.config(self_: ConfigStore, id: ConfigId) -> rn.config.config.Config from { self_ } {
+    rn.config.config.Config { own: [], lent: .Some(self_.ctx.tables), index: id.index }
+}
+
+pub fn ConfigStore.options(self_: ConfigStore) -> view rn.config.context.ConfigOptions { self_.ctx.opts }
+
+/// `ConfigStore#for_file`.
+pub fn ConfigStore.for_file(mut self_: ConfigStore, path: str) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } { self_.for_dir(rn.config.pathutil.dirname(path)) }
+
+/// `ConfigStore#for_pwd`.
+pub fn ConfigStore.for_pwd(mut self_: ConfigStore) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let cwd = self_.ctx.tables.env.cwd.clone()
+    self_.for_dir(cwd)
+}
+
+/// `ConfigStore#for`: a directory, or a file's directory.
+pub fn ConfigStore.for_path(mut self_: ConfigStore, file_or_dir: str) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let full = if file_or_dir.starts_with("/") { file_or_dir.clone() } else { "${self_.ctx.tables.env.cwd}/${file_or_dir}" }
+    if is_dir(full) { self_.for_dir(file_or_dir) } else { self_.for_file(file_or_dir) }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(path))) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+/// `ConfigStore#for_dir`, for a directory as an [rn.rstring.os_text]
+/// spelling.
+pub fn ConfigStore.for_dir(mut self_: ConfigStore, dir: str) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    if self_.options_config is .Some(id) { return .Ok(id) }
+    let path: str = match self_.path_cache.get_view(dir) {
+        .Some(p) => p.to_owned()
+        .None => ""
+    }
+    if path.is_empty() {
+        path = find_config_path(mut self_.ctx, dir)
+        self_.path_cache.insert(dir.clone(), path.clone())
+    }
+    if self_.object_cache.get_view(path) is .Some(id) { return .Ok(ConfigId { index: id.index }) }
+    if self_.ctx.opts.debug { self_.ctx.out(.Stdout, .None, "For ${dir}: ") }
+    let check = self_.ctx.opts.validate
+    match configuration_from_file(mut self_.ctx, path, check) {
+        .Ok(id) => {
+            self_.object_cache.insert(move path, id)
+            .Ok(id)
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// `ConfigFinder.find_config_path`.
+pub fn ConfigStore.config_path_for(mut self_: ConfigStore, dir: str) -> str needs { std.sys.Fs } { find_config_path(mut self_.ctx, dir) }
+
+/// `ConfigFinder.project_root`.
+pub fn ConfigStore.project_root(mut self_: ConfigStore) -> Option<str> needs { std.sys.Fs } { self_.ctx.project_root() }
+
+/// `ConfigLoader.default_configuration`, as a configuration.
+pub fn ConfigStore.default_config(mut self_: ConfigStore) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let path = self_.ctx.default_file()
+    default_as_config(mut self_.ctx, .Some(path))
+}
+
+/// `Config.new` with no arguments: the default configuration with no
+/// loaded path, so the base directory is the working directory and no
+/// `Gemfile.lock` is consulted for the target Ruby.
+pub fn ConfigStore.bare_default_config(mut self_: ConfigStore) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } { default_as_config(mut self_.ctx, .None) }
+
+priv fn default_as_config(mut ctx: rn.config.context.Ctx, loaded_path: Option<str>) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+    let layout = default_layout(ctx)
+    .Ok(finish(mut ctx, move layout, loaded_path))
+}
+
+/// Whether the Ruby helper was started (for tests and diagnostics).
+pub fn ConfigStore.started_ruby(self_: ConfigStore) -> bool needs { rn.config.helper.Ruby } { rn.config.helper.Ruby.started(self_.ctx.ruby) }
+
+pub fn ConfigStore.ctx(self_: ConfigStore) -> view rn.config.context.Ctx { self_.ctx }
+
+/// A request to the running Ruby helper, for what only Ruby can answer
+/// once plugins are loaded (e.g. a plugin's `TargetFinder` patches).
+pub fn ConfigStore.ruby_request(self_: ConfigStore, req: std.json.Value) -> Result<std.json.Value, rn.config.error.ConfigError> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    rn.config.helper.call(self_.ctx, req)
+}
+
+/// How many plugins and features are loaded (changes when a
+/// configuration loads more).
+pub fn ConfigStore.loaded_extension_count(self_: ConfigStore) -> u64 {
+    self_.ctx.tables.loaded_plugins.len() + self_.ctx.tables.loaded_features.len()
+}
+
+/// The installed gem's directory, as the config loader finds it for an
+/// `inherit_gem`; `None` when the helper can't say.
+pub fn ConfigStore.gem_dir(self_: ConfigStore, gem: str) -> Option<str> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    match gem_path(self_.ctx, gem) {
+        .Ok(p) => if p.is_empty() { .None } else { .Some(p.clone()) }
+        .Err(_) => .None
+    }
+}
+
+/// `ConfigFinder.find_config_path`.
+priv fn find_config_path(mut ctx: rn.config.context.Ctx, target_dir: str) -> str needs { std.sys.Fs } {
+    let root = ctx.project_root()
+    if ctx.find_file_upwards(DOTFILE, target_dir, root) is .Some(f) { return f }
+    let others: Vec<str> = []
+    if root is .Some(r) {
+        others.push(rn.config.pathutil.join(r, ".config/.rubocop.yml"))
+        others.push(rn.config.pathutil.join(r, ".config/rubocop/config.yml"))
+    }
+    let home = ctx.home()
+    if home is .Some(h) { others.push(rn.config.pathutil.join(h, DOTFILE)) }
+    let xdg_home = ctx.opts.xdg_config_home.clone() ?? "~/.config"
+    if !xdg_home.starts_with("~") || home.is_some() { xdg_home = ctx.tables.env.expand(xdg_home) }
+    others.push(rn.config.pathutil.join(xdg_home, "rubocop/config.yml"))
+    for f in others {
+        if rn.config.context.exists(f) { return f.clone() }
+    }
+    ctx.default_file()
+}
+
+/// `ConfigLoader.default_configuration`: loads it into the tables unless it
+/// is there.
+pub fn default_configuration(mut ctx: rn.config.context.Ctx) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    if ctx.tables.default_config.is_some() { return .Ok(()) }
+    if ctx.opts.debug { ctx.out(.Stdout, .None, "Default ") }
+    let file = ctx.default_file()
+    match move load_file(mut ctx, file, true) {
+        .Ok((h, _)) => {
+            if ctx.tables.default_config.is_none() { ctx.tables.set_default(move h) }
+            .Ok(())
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+priv fn default_layout(ctx: rn.config.context.Ctx) -> rn.config.tables.Layout {
+    match ctx.tables.default_config {
+        .Some(l) => l.clone()
+        .None => rn.config.tables.Layout.new()
+    }
+}
+
+/// `ConfigLoader.apply_default_overrides`.
+priv fn apply_default_overrides(mut ctx: rn.config.context.Ctx) -> ConfigId needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let all_enabled: Option<bool> = if ctx.opts.enable_all_cops || ctx.opts.disable_all_cops { .Some(!ctx.opts.disable_all_cops) } else { .None }
+    let preview = ctx.opts.preview is .Some(true)
+    let (_, layout) = ctx.tables.variant(preview, all_enabled)
+    let path = ctx.default_file()
+    finish(mut ctx, move layout, .Some(path))
+}
+
+/// Adds a configuration to the tables, working out what it is asked for
+/// later.
+priv fn finish(mut ctx: rn.config.context.Ctx, move layout: rn.config.tables.Layout, loaded_path: Option<str>) -> ConfigId needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let base_dir = rn.config.config.base_dir_for(ctx, loaded_path)
+    let all_cops: Map<rn.config.value.Value, rn.config.value.Value> = match ctx.tables.section(layout, "AllCops") {
+        .Some(h) => h.to_owned()
+        .None => Map.new()
+    }
+    let r = rn.config.tables.Resolved.empty()
+    r.layout = move layout
+    r.loaded_path = loaded_path.clone()
+    r.target_ruby = rn.config.target_ruby.find(mut ctx, .Some(all_cops), loaded_path, base_dir)
+    r.ruby_version = match r.target_ruby {
+        .Ok(t) => t.version
+        .Err(_) => rn.config.target_ruby.DEFAULT_VERSION
+    }
+    r.parser_engine = match rn.config.value.hget(all_cops, "ParserEngine") {
+        .Some(v) => v.to_s()
+        .None => "default"
+    }
+    if r.parser_engine == "default" { r.parser_engine = if r.ruby_version < 3.3 { "parser_whitequark" } else { "parser_prism" } }
+    r.lock_path = rn.config.config.bundler_lock_file_path(ctx, loaded_path, base_dir)
+    if r.lock_path is .Some(lock) {
+        if ctx.lockfile_specs(lock) is .Some(specs) {
+            r.gem_versions = .Some(rn.config.lockfile.gem_versions(specs))
+            r.path_sourced = .Some(rn.config.lockfile.path_sourced_gem_names(specs))
+        }
+    }
+    let rails = rn.config.tables.truthy_param(all_cops, "TargetRailsVersion")
+    r.rails_version = if rails.is_nil() { locked_rails(r.gem_versions) ?? 5.0 } else { rn.config.config.value_to_f(rails) }
+    r.base_dir = base_dir
+    load_lazy_cops(mut ctx)
+    ctx.tables.derive(mut r)
+    ctx.tables.refresh()
+    ctx.tables.configs.push(move r)
+    ConfigId { index: ctx.tables.configs.len() - 1 }
+}
+
+priv fn locked_rails(gems: Option<Vec<(str, str)>>) -> Option<f64> needs { rx.Cache } {
+    let .Some(vs) = gems else { return .None }
+    for (n, v) in vs {
+        if n != "railties" { continue }
+        let .Some(version) = rn.config.version.GemVersion.new(v) else { return .None }
+        return version.major_minor_float()
+    }
+    .None
+}
+
+/// Asks the helper for the metadata of plugin cops registered for lazy
+/// loading, which loads them.
+priv fn load_lazy_cops(mut ctx: rn.config.context.Ctx) needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let names: Vec<str> = []
+    for m in ctx.tables.registry.cops {
+        if m.lazy && !ctx.tables.lazy_meta.contains(m.name) { names.push(m.name.clone()) }
+    }
+    if names.is_empty() { return }
+    if cop_metas(ctx, names) is .Some(found) {
+        for i in 0..names.len() { ctx.tables.lazy_meta.insert(names[i].clone(), found[i].clone()) }
+    } else {
+        // One of them does not load.
+        for n in names {
+            let one: Option<rn.config.registry.CopMeta> = match cop_metas(ctx, [n.clone()]) {
+                .Some(found) => found[0].clone()
+                .None => .None
+            }
+            ctx.tables.lazy_meta.insert(n.clone(), move one)
+        }
+    }
+    ctx.tables.generation += 1
+}
+
+/// The helper's metadata of each cop; `None` when it raises.
+priv fn cop_metas(ctx: rn.config.context.Ctx, names: [str]) -> Option<Vec<Option<rn.config.registry.CopMeta>>> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    let req = rn.config.helper.object([("op", rn.config.helper.string("cop_meta")), ("names", json_array([rn.config.helper.string(n) for n in names]))])
+    let .Ok(resp) = rn.config.helper.call(ctx, req) else { return .None }
+    let out: Vec<Option<rn.config.registry.CopMeta>> = []
+    for i in 0..names.len() {
+        out.push(match resp.get_view("cops") {
+            .Some(cops) => match cops.at_view(i) {
+                .Some(c) => rn.config.registry.CopMeta.from_json(c)
+                .None => .None
+            }
+            .None => .None
+        })
+    }
+    .Some(out)
+}
+
+priv fn json_array(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in items { out.push(x.clone()) }
+    .List { items: out }
+}
+
+/// `ConfigLoaderResolver#preview?`.
+priv fn preview_of(ctx: rn.config.context.Ctx, hash: Map<rn.config.value.Value, rn.config.value.Value>) -> bool {
+    if ctx.opts.preview is .Some(p) { return p }
+    all_cops_param(hash, "Preview") is .Bool(true)
+}
+
+/// A parameter of `AllCops`, nil without one.
+priv fn all_cops_param(hash: Map<rn.config.value.Value, rn.config.value.Value>, key: str) -> rn.config.value.Value {
+    let .Some(ac) = rn.config.value.hget(hash, "AllCops") else { return .Nil }
+    match ac.get(key) {
+        .Some(v) => v.to_owned()
+        .None => .Nil
+    }
+}
+
+/// `ConfigLoaderResolver#with_preview_exclude_merge`.
+priv fn with_preview_exclude_merge(move mode: Map<rn.config.value.Value, rn.config.value.Value>, preview: bool) -> Map<rn.config.value.Value, rn.config.value.Value> {
+    if !preview { return mode }
+    let exclude = rn.config.value.hkey("Exclude")
+    let merge: Vec<rn.config.value.Value> = []
+    for key in ["override", "merge"] {
+        if rn.config.value.hget(mode, key) is .Some(v) {
+            let list = v.to_array()
+            if list.contains(exclude) { return mode }
+            merge = list
+        } else { merge = [] }
+    }
+    merge.push(move exclude)
+    mode.insert(rn.config.value.hkey("merge"), .Array(move merge))
+    mode
+}
+
+struct MergeOpts {
+    inherit_mode: Map<rn.config.value.Value, rn.config.value.Value>
+    unset_nil: bool
+    debug: Option<DebugInfo>
+}
+
+struct DebugInfo {
+    cop_name: str
+    file: str
+    inherited_file: Option<str>
+}
+
+/// `mode['merge']&.include?(key)` / `mode['override']&.include?(key)`.
+priv fn mode_includes(mode: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, which: str, key: rn.config.value.Value) -> bool {
+    let .Some(m) = mode else { return false }
+    match rn.config.value.hget(m, which) {
+        .Some(.Array(a)) => {
+            for v in a {
+                if v.ruby_eq(key) { return true }
+            }
+            false
+        }
+        .Some(.Str(s)) => match key.as_str() {
+            .Some(k) => s.contains(k)
+            .None => false
+        }
+        _ => false
+    }
+}
+
+/// A hash's `inherit_mode`.
+priv fn mode_of(h: Map<rn.config.value.Value, rn.config.value.Value>) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> {
+    match rn.config.value.hget(h, "inherit_mode") {
+        .Some(m) => m.as_hash()
+        .None => .None
+    }
+}
+
+/// `ConfigLoaderResolver#should_union?` for two values, one an array.
+priv fn should_union(derived_mode: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, base_mode: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, root_mode: Map<rn.config.value.Value, rn.config.value.Value>, key: rn.config.value.Value) -> bool {
+    if mode_includes(derived_mode, "override", key) { return false }
+    if mode_includes(derived_mode, "merge", key) { return true }
+    if mode_includes(base_mode, "override", key) { return false }
+    if mode_includes(base_mode, "merge", key) { return true }
+    mode_includes(.Some(root_mode), "merge", key)
+}
+
+/// `ConfigLoaderResolver#merge`.
+priv fn merge(ctx: rn.config.context.Ctx, base: Map<rn.config.value.Value, rn.config.value.Value>, derived: Map<rn.config.value.Value, rn.config.value.Value>, opts: MergeOpts) -> Map<rn.config.value.Value, rn.config.value.Value> needs { rn.config.context.Output } {
+    let out: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(base.len() + derived.len())
+    for i in 0..base.len() {
+        let key = base.keys_view()[i]
+        let bv = base.values_view()[i]
+        let .Some(dv) = derived.get_view(key) else {
+            out.insert(key.clone(), bv.clone())
+            continue
+        }
+        if opts.unset_nil && dv.is_nil() { continue }
+        if merged_value(ctx, key, bv, dv, mode_of(derived), mode_of(base), opts) is .Some(v) {
+            out.insert(key.clone(), v)
+            continue
+        }
+        if opts.debug is .Some(d) { warn_on_duplicate_setting(ctx, bv, dv, key, d, opts.inherit_mode) }
+        out.insert(key.clone(), dv.to_owned())
+    }
+    for i in 0..derived.len() {
+        let key = derived.keys_view()[i]
+        if !base.contains(key) { out.insert(key.clone(), derived.values_view()[i].clone()) }
+    }
+    out
+}
+
+/// Two hashes merged or arrays united; `None` when the derived value stands.
+priv fn merged_value(ctx: rn.config.context.Ctx, key: rn.config.value.Value, bv: rn.config.value.Value, dv: rn.config.value.Value, derived_mode: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, base_mode: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, opts: MergeOpts) -> Option<rn.config.value.Value> needs { rn.config.context.Output } {
+    if bv is .Hash(bh) && dv is .Hash(dh) { return .Some(.Hash(merge(ctx, bh, dh, opts))) }
+    if (bv.is_array() || dv.is_array()) && should_union(derived_mode, base_mode, opts.inherit_mode, key) {
+        return .Some(.Array(rn.config.config.union(bv.to_array(), dv.to_array())))
+    }
+    .None
+}
+
+/// [merge] onto a configuration in the tables, sharing the sections that
+/// `derived` leaves alone.
+priv fn merge_onto(mut ctx: rn.config.context.Ctx, base: rn.config.tables.Layout, derived: Map<rn.config.value.Value, rn.config.value.Value>, opts: MergeOpts) -> rn.config.tables.Layout needs { rn.config.context.Output } {
+    let out = rn.config.tables.Layout.new()
+    for id in base.entries {
+        let key = ctx.tables.key(id)
+        let .Some(dv) = derived.get_view(key) else {
+            ctx.tables.append(mut out, id)
+            continue
+        }
+        if opts.unset_nil && dv.is_nil() { continue }
+        let value: Option<rn.config.value.Value> = .None
+        if ctx.tables.params(id) is .Some(bh) && dv is .Hash(dh) {
+            value = .Some(.Hash(merge(ctx, bh, dh, opts)))
+        } else {
+            value = merged_value(ctx, key, ctx.tables.value(id), dv, mode_of(derived), ctx.tables.section(base, "inherit_mode"), opts)
+        }
+        let set = value ?? dv.to_owned()
+        let merged = ctx.tables.add(key.clone(), move set)
+        ctx.tables.append(mut out, merged)
+    }
+    for i in 0..derived.len() {
+        let key = derived.keys_view()[i]
+        if ctx.tables.find(base, key) != 0 { continue }
+        let added = ctx.tables.add(key.clone(), derived.values_view()[i].clone())
+        ctx.tables.append(mut out, added)
+    }
+    out
+}
+
+priv fn warn_on_duplicate_setting(ctx: rn.config.context.Ctx, bv: rn.config.value.Value, dv: rn.config.value.Value, key: rn.config.value.Value, d: DebugInfo, mode: Map<rn.config.value.Value, rn.config.value.Value>) needs { rn.config.context.Output } {
+    let .Some(inherited) = d.inherited_file else { return }
+    if inherited.starts_with("..") || bv == dv || rn.config.pathutil.is_remote(inherited) { return }
+    // `Gem.path.none? { |dir| inherited_file.start_with?(dir) }`: files
+    // inherited from gems are absolute paths into the gem directory.
+    if rn.config.pathutil.is_absolute(inherited) && inherited.contains("/gems/") { return }
+    let listed: Option<view rn.config.value.Value> = rn.config.value.hget(mode, "merge")
+    if listed.is_none() { listed = rn.config.value.hget(mode, "override") }
+    if bv.is_array() && listed is .Some(m) && m.to_array().contains(key) { return }
+    ctx.puts("${ctx.tables.env.smart_path(d.file)}: ${d.cop_name}:${key.to_s()} overrides the same parameter in ${inherited}")
+}
+
+/// Whether a value is a section with `Enabled: false`.
+priv fn is_disabled(v: Option<view rn.config.value.Value>) -> bool {
+    let .Some(section) = v else { return false }
+    section.get("Enabled") is .Some(.Bool(false))
+}
+
+/// Sets a parameter of a section.
+priv fn set_param(mut section: rn.config.value.Value, key: str, move value: rn.config.value.Value) {
+    let .Some(h) = section.take_hash() else { return }
+    h.insert(rn.config.value.hkey(key), move value)
+    section = .Hash(move h)
+}
+
+/// Sets a parameter of the section under a key.
+priv fn set_section_param(mut hash: Map<rn.config.value.Value, rn.config.value.Value>, key: rn.config.value.Value, param: str, value: rn.config.value.Value) {
+    let _ = hash.modify(key, { mut v => set_param(mut v, param, value.clone()) })
+}
+
+/// `ConfigLoaderResolver#override_department_setting_for_cops`.
+priv fn override_department_setting_for_cops(base: Map<rn.config.value.Value, rn.config.value.Value>, mut derived: Map<rn.config.value.Value, rn.config.value.Value>) {
+    let changed: Vec<rn.config.value.Value> = []
+    for i in 0..derived.len() {
+        let key = derived.keys_view()[i]
+        let .Some(k) = key.as_str() else { continue }
+        let .Some((department, _)) = rs.text.rsplit_once(k, "/") else { continue }
+        if !is_disabled(rn.config.value.hget(derived, department)) && !is_disabled(rn.config.value.hget(base, department)) { continue }
+        let .Hash(h) = derived.values_view()[i] else { continue }
+        if !rn.config.tables.truthy_param(h, "Enabled").is_nil() { changed.push(key.clone()) }
+    }
+    for key in changed { set_section_param(mut derived, key, "Enabled", rn.config.value.hkey("override_department")) }
+}
+
+/// `ConfigLoaderResolver#override_enabled_for_disabled_departments`.
+/// `enabled` are the base's string keys with `Enabled: true`.
+priv fn override_enabled_for_disabled_departments(ctx: rn.config.context.Ctx, enabled: [str], mut derived: Map<rn.config.value.Value, rn.config.value.Value>) needs { rn.config.context.Output, rx.Cache } {
+    let cops: Vec<str> = []
+    for i in 0..derived.len() {
+        let .Some(k) = derived.keys_view()[i].as_str() else { continue }
+        if !is_disabled(.Some(derived.values_view()[i])) { continue }
+        if is_word_path(k) {
+            let prefix = "${k}/"
+            for name in enabled {
+                if name.starts_with(prefix) { cops.push(name.clone()) }
+            }
+        } else if rx.compile("^${k}/", 0) is .Ok(re) {
+            for name in enabled {
+                if re.is_match(name) { cops.push(name.clone()) }
+            }
+        }
+    }
+    if cops.is_empty() { return }
+    // Each is merged onto a hash of its own, so the last comes first.
+    let disabled: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    disabled.insert(rn.config.value.hkey("Enabled"), .Bool(false))
+    let off: rn.config.value.Value = .Hash(move disabled)
+    let opts = MergeOpts { inherit_mode: Map.new(), unset_nil: false, debug: .None }
+    let moved: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    cops.reverse()
+    for cop in cops {
+        let key = rn.config.value.hkey(cop)
+        if moved.contains(key) { continue }
+        let value: rn.config.value.Value = match derived.get_view(key) {
+            .Some(dv) => merged_value(ctx, key, off, dv, mode_of(derived), .None, opts) ?? dv.to_owned()
+            .None => off.clone()
+        }
+        moved.insert(move key, move value)
+    }
+    for (k, v) in move std.mem.replace(mut derived, Map.new()).into_entries() {
+        if !moved.contains(k) { moved.insert(move k, move v) }
+    }
+    derived = move moved
+}
+
+/// Whether text means itself in a regexp.
+priv fn is_word_path(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if !rs.byte.is_ascii_alphanumeric(c) && c != '/' && c != '_' { return false }
+    }
+    true
+}
+
+/// The string keys of a hash whose sections have `Enabled: true`.
+priv fn enabled_names(h: Map<rn.config.value.Value, rn.config.value.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.len() {
+        if !(h.values_view()[i].get("Enabled") is .Some(.Bool(true))) { continue }
+        if h.keys_view()[i].as_str() is .Some(k) { out.push(k.to_owned()) }
+    }
+    out
+}
+
+/// [enabled_names] of a configuration in the tables.
+priv fn enabled_sections(ctx: rn.config.context.Ctx, l: rn.config.tables.Layout) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in l.entries {
+        let .Some(c) = ctx.tables.cop(id) else { continue }
+        if c.get("Enabled") is .Some(.Bool(true)) { out.push(c.name.clone()) }
+    }
+    out
+}
+
+/// `ConfigLoaderResolver#merge_with_default`.
+priv fn merge_with_default(mut ctx: rn.config.context.Ctx, move config: Map<rn.config.value.Value, rn.config.value.Value>, config_file: str, unset_nil: bool) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+    let preview = preview_of(ctx, config)
+    let disabled = ctx.opts.disable_all_cops
+    let enabled = ctx.opts.enable_all_cops
+    if !disabled && !enabled {
+        disabled = all_cops_param(config, "DisabledByDefault").truthy()
+        enabled = all_cops_param(config, "EnabledByDefault").truthy()
+    }
+    let all_enabled: Option<bool> = if disabled || enabled { .Some(!disabled) } else { .None }
+    let (base_defaults, defaults) = ctx.tables.variant(preview, all_enabled)
+    if disabled {
+        match move handle_disabled_by_default(mut ctx, move config, mut defaults, base_defaults) {
+            .Ok(c) => { config = move c }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    let names = enabled_sections(ctx, defaults)
+    override_enabled_for_disabled_departments(ctx, names, mut config)
+    let mode: Map<rn.config.value.Value, rn.config.value.Value> = match mode_of(config) {
+        .Some(m) => m.to_owned()
+        .None => Map.new()
+    }
+    let opts = MergeOpts { inherit_mode: with_preview_exclude_merge(move mode, preview), unset_nil, debug: .None }
+    let merged = merge_onto(mut ctx, defaults, config, opts)
+    .Ok(finish(mut ctx, move merged, .Some(config_file.clone())))
+}
+
+/// `ConfigLoaderResolver#handle_disabled_by_default`.
+priv fn handle_disabled_by_default(mut ctx: rn.config.context.Ctx, move config: Map<rn.config.value.Value, rn.config.value.Value>, mut new_defaults: rn.config.tables.Layout, base_defaults: rn.config.tables.Layout) -> Result<Map<rn.config.value.Value, rn.config.value.Value>, rn.config.error.ConfigError> {
+    for i in 0..config.len() {
+        let .Some(d) = config.keys_view()[i].as_str() else { continue }
+        if d.contains("/") { continue }
+        let .Hash(params) = config.values_view()[i] else { continue }
+        if rn.config.tables.truthy_param(params, "Enabled").is_nil() { continue }
+        let prefix = "${d}/"
+        let changed = rn.config.tables.Layout.new()
+        for id in new_defaults.entries {
+            let set = id
+            let under: bool = match ctx.tables.key_str(id) {
+                .Some(k) => k.starts_with(prefix)
+                .None => false
+            }
+            if under {
+                let original: rn.config.value.Value = .Nil
+                if ctx.tables.params(ctx.tables.find(base_defaults, ctx.tables.key(id))) is .Some(h) {
+                    if rn.config.value.hget(h, "Enabled") is .Some(v) { original = v.to_owned() }
+                }
+                set = ctx.tables.with_param(id, "Enabled", move original)
+            }
+            ctx.tables.append(mut changed, set)
+        }
+        new_defaults = move changed
+    }
+    let out: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(config.len())
+    for (k, v) in move config.into_entries() {
+        let .Hash(params) = v else {
+            return .Err(rn.config.error.ConfigError.other("TypeError", "no implicit conversion of ${ruby_class(v)} into Hash"))
+        }
+        let h: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(params.len() + 1)
+        h.insert(rn.config.value.hkey("Enabled"), .Bool(true))
+        for i in 0..params.len() { h.insert(params.keys_view()[i].clone(), params.values_view()[i].clone()) }
+        out.insert(move k, .Hash(move h))
+    }
+    .Ok(move out)
+}
+
+priv fn ruby_class(v: rn.config.value.Value) -> str {
+    match v {
+        .Nil => "nil"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(_) => "Integer"
+        .BigInt(_) => "Integer"
+        .Float(_) => "Float"
+        .Str(_) => "String"
+        .Sym(_) => "Symbol"
+        .Regexp(_) => "Regexp"
+        .Array(_) => "Array"
+        .Hash(_) => "Hash"
+    }
+}
+
+priv fn ruby_class_name(v: rn.config.value.Value) -> str {
+    match v {
+        .Nil => "NilClass"
+        .Bool(b) => if b { "TrueClass" } else { "FalseClass" }
+        _ => ruby_class(v)
+    }
+}
+
+/// Plain JSON for values handed to the helper (plugin specs).
+priv fn to_plain_json(v: rn.config.value.Value) -> std.json.Value {
+    match v {
+        .Nil => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => std.json.Value.from_i64(i)
+        .BigInt(s) => .Number(std.json.Number { text: s.clone() })
+        .Float(f) => std.json.Value.from_f64(f)
+        .Str(s) => .Str(s.clone())
+        .Sym(s) => .Str(s.clone())
+        .Regexp(r) => .Str(r.source.clone())
+        .Array(a) => json_array([to_plain_json(x) for x in a])
+        .Hash(h) => {
+            let o = std.json.object()
+            for i in 0..h.len() { o.push(h.keys_view()[i].to_s(), to_plain_json(h.values_view()[i])) }
+            o.finish()
+        }
+    }
+}
+
+/// `ConfigLoader.configuration_from_file`.
+priv fn configuration_from_file(mut ctx: rn.config.context.Ctx, config_file: str, check: bool) -> Result<ConfigId, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    if config_file == ctx.default_file() {
+        if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+        return .Ok(apply_default_overrides(mut ctx))
+    }
+    let (hash, path) = match move load_file(mut ctx, config_file, check) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(move e)
+    }
+    if check {
+        let base = rn.config.config.base_dir_for(ctx, .Some(path.clone()))
+        match rn.config.target_ruby.find(mut ctx, all_cops_of(hash), .Some(path.clone()), base) {
+            .Ok(tr) => if tr.unsupported_message() is .Some(msg) { return .Err(rn.config.error.ConfigError.validation(msg)) }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    if ctx.opts.ignore_parent_exclusion {
+        if ctx.opts.debug { ctx.out(.Stdout, .None, "Ignoring AllCops/Exclude from parent folders") }
+    } else if add_excludes_from_files(mut ctx, mut hash, config_file) is .Err(e) {
+        return .Err(e.clone())
+    }
+    merge_with_default(mut ctx, move hash, config_file, true)
+}
+
+/// A hash's `AllCops` section.
+priv fn all_cops_of(hash: Map<rn.config.value.Value, rn.config.value.Value>) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> {
+    match rn.config.value.hget(hash, "AllCops") {
+        .Some(h) => h.as_hash()
+        .None => .None
+    }
+}
+
+/// `ConfigLoader.add_excludes_from_files` and
+/// `Config#add_excludes_from_higher_level`.
+priv fn add_excludes_from_files(mut ctx: rn.config.context.Ctx, mut hash: Map<rn.config.value.Value, rn.config.value.Value>, config_file: str) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let root = ctx.project_root()
+    let .Some(exclusion_file) = ctx.find_last_file_upwards(DOTFILE, config_file, root) else { return .Ok(()) }
+    if ctx.tables.env.relative_to_pwd(exclusion_file) == ctx.tables.env.relative_to_pwd(config_file) { return .Ok(()) }
+    if ctx.opts.debug { ctx.out(.Stdout, .None, "AllCops/Exclude ") }
+    let (highest, highest_path) = match move load_file(mut ctx, exclusion_file, true) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(move e)
+    }
+    let higher = all_cops_param(highest, "Exclude")
+    if !higher.truthy() { return .Ok(()) }
+    // Upstream quirk: without an `AllCops` section the excludes land in
+    // a temporary hash and are lost.
+    let .Some(all_cops) = all_cops_of(hash) else { return .Ok(()) }
+    let own = rn.config.tables.truthy_param(all_cops, "Exclude")
+    let excludes: Vec<rn.config.value.Value> = if own.is_nil() { [] } else if own is .Array(a) { a.clone() } else { return .Ok(()) }
+    for item in higher.to_array() {
+        let path = item.clone()
+        if item is .Str(s) && !rn.config.pathutil.is_absolute(s) { path = .Str(rn.config.pathutil.join(rn.config.pathutil.dirname(highest_path), s)) }
+        if !excludes.any({ e => e.ruby_eq(path) }) { excludes.push(move path) }
+    }
+    set_section_param(mut hash, rn.config.value.hkey("AllCops"), "Exclude", .Array(move excludes))
+    .Ok(())
+}
+
+/// `ConfigLoader.load_file`: the file's hash with plugins, requires and
+/// inheritance resolved, validated when `check`. Returns the hash and
+/// the expanded path.
+priv fn load_file(mut ctx: rn.config.context.Ctx, file: str, check: bool) -> Result<(Map<rn.config.value.Value, rn.config.value.Value>, str), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let path = ctx.tables.env.expand(file)
+    let hash: Map<rn.config.value.Value, rn.config.value.Value> = match move load_yaml_configuration(ctx, path) {
+        .Ok(h) => h
+        .Err(e) => return .Err(move e)
+    }
+    let plugins = hash.shift_remove(rn.config.value.hkey("plugins")) ?? rn.config.value.Value.Nil
+    if resolve_plugins(mut ctx, hash, path, plugins) is .Err(e) { return .Err(e.clone()) }
+    let features: Vec<rn.config.value.Value> = match move resolve_requires(mut ctx, path, mut hash) {
+        .Ok(f) => f
+        .Err(e) => return .Err(move e)
+    }
+    let config_dir = rn.config.pathutil.dirname(path)
+    for f in features {
+        let s = f.to_s()
+        let target = if s.starts_with(".") { rn.config.pathutil.join(config_dir, s) } else { s.clone() }
+        if !ctx.tables.feature_targets.contains(target) { ctx.tables.feature_targets.push(move target) }
+        if !ctx.tables.loaded_features.contains(s) { ctx.tables.loaded_features.push(move s) }
+    }
+    if resolve_inheritance_from_gems(ctx, mut hash) is .Err(e) { return .Err(e.clone()) }
+    if resolve_inheritance(mut ctx, path, mut hash, file) is .Err(e) { return .Err(e.clone()) }
+    let _ = hash.shift_remove(rn.config.value.hkey("inherit_from"))
+    if add_missing_namespaces(ctx, path, mut hash) is .Err(e) { return .Err(e.clone()) }
+    if check {
+        if check_config(mut ctx, mut hash, path) is .Err(e) { return .Err(e.clone()) }
+    }
+    .Ok((move hash, move path))
+}
+
+/// The target Ruby version of a file's hash, the default when finding it
+/// fails.
+pub fn target_ruby_version_of(mut ctx: rn.config.context.Ctx, hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str) -> f64 needs { prism.C, rx.Cache, std.sys.Fs } {
+    let base = rn.config.config.base_dir_for(ctx, .Some(path.clone()))
+    match rn.config.target_ruby.find(mut ctx, all_cops_of(hash), .Some(path.clone()), base) {
+        .Ok(t) => t.version
+        .Err(_) => rn.config.target_ruby.DEFAULT_VERSION
+    }
+}
+
+/// `Config.create(hash, path, check: true)`: deprecation check,
+/// validation, absolute excludes.
+priv fn check_config(mut ctx: rn.config.context.Ctx, mut hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    for key in ["Exclude", "Include"] {
+        let plural = "${key}s"
+        let v = all_cops_param(hash, plural)
+        if !v.truthy() { continue }
+        set_section_param(mut hash, rn.config.value.hkey("AllCops"), key, v)
+        let _ = hash.modify(rn.config.value.hkey("AllCops"), { mut section => remove_param(mut section, plural) })
+        ctx.warn(.None, "${path} - AllCops/${plural} was renamed to AllCops/${key}")
+    }
+    if rn.config.validator.validate(mut ctx, hash, path) is .Err(e) { return .Err(e.clone()) }
+    make_excludes_absolute(ctx, mut hash, path)
+}
+
+priv fn remove_param(mut section: rn.config.value.Value, key: str) {
+    let .Some(h) = section.take_hash() else { return }
+    let _ = h.shift_remove(rn.config.value.hkey(key))
+    section = .Hash(move h)
+}
+
+/// `ConfigLoader.load_yaml_configuration`.
+priv fn load_yaml_configuration(ctx: rn.config.context.Ctx, path: str) -> Result<Map<rn.config.value.Value, rn.config.value.Value>, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let contents: str = rn.config.vendored.DEFAULT_YML
+    if path != ctx.default_file() {
+        match (try std.sys.Fs.read_os(rn.rstring.fs_path(path))) {
+            .Ok(b) => { contents = std.text.from_utf8_lossy(b) }
+            .Err(e) => {
+                if e.kind == .NotFound { return .Err(rn.config.error.ConfigError.not_found("Configuration file not found: ${path}")) }
+                return .Err(rn.config.error.ConfigError.other("SystemCallError", "${rn.config.helper.reason(e.kind)} @ rb_sysopen - ${path}"))
+            }
+        }
+    }
+    if contents.contains("<%") {
+        match run_erb(ctx, path, contents) {
+            .Ok(text) => { contents = text.clone() }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    let (value, dups) = match move rn.config.yaml.load(contents) {
+        .Ok(loaded) => loaded
+        .Err(e) => return .Err(rn.config.error.ConfigError { kind: .Yaml, message: e.message(path) })
+    }
+    let smart = ctx.tables.env.smart_path(path)
+    for (key, line1, line2) in dups { ctx.warn(.Yellow, "${smart}:${line1}: `${key}` is concealed by line ${line2}") }
+    if ctx.opts.debug { ctx.puts("configuration from ${path}") }
+    let root = value ?? rn.config.value.Value.Nil
+    if !root.truthy() { return .Ok(Map.new()) }
+    match move root.take_hash() {
+        .Some(h) => .Ok(move h)
+        .None => .Err(rn.config.error.ConfigError.validation("Malformed configuration in ${path}"))
+    }
+}
+
+/// A file's text with its ERB run by Ruby.
+priv fn run_erb(ctx: rn.config.context.Ctx, path: str, text: str) -> Result<str, rn.config.error.ConfigError> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    let fields: Vec<(str, std.json.Value)> = [("op", rn.config.helper.string("erb")), ("path", rn.config.helper.string(path)), ("text", rn.config.helper.string(text))]
+    // A spelled path (raw bytes) goes as the bytes of the file found too,
+    // for `Dir.chdir`.
+    let bytes = rn.rstring.fs_bytes(path)
+    if !std.bytes.eq(bytes, path) { fields.push(("path_bytes", json_array([std.json.Value.from_u64(b.to_u64()) for b in bytes]))) }
+    match rn.config.helper.call(ctx, rn.config.helper.object(move fields)) {
+        .Ok(resp) => .Ok(rn.config.helper.text_field(resp, "text") ?? "")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// `ConfigLoaderResolver#resolve_plugins`.
+priv fn resolve_plugins(mut ctx: rn.config.context.Ctx, hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str, given: rn.config.value.Value) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let specs: Vec<std.json.Value> = []
+    for p in given.to_array() {
+        if p.as_str() is .Some(s) && ctx.tables.loaded_plugins.contains(s) { continue }
+        specs.push(to_plain_json(p))
+    }
+    if specs.is_empty() { return .Ok(()) }
+    if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+    let version = target_ruby_version_of(mut ctx, hash, path)
+    let req = rn.config.helper.object([
+        ("op", rn.config.helper.string("plugins")), ("plugins", json_array(specs)),
+        ("target_ruby_version", std.json.Value.from_f64(version)),
+    ])
+    match rn.config.helper.call(ctx, req) {
+        .Ok(resp) => {
+            rn.config.helper.apply_state(mut ctx, resp)
+            .Ok(())
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// `ConfigLoaderResolver#resolve_requires`.
+priv fn resolve_requires(mut ctx: rn.config.context.Ctx, path: str, mut hash: Map<rn.config.value.Value, rn.config.value.Value>) -> Result<Vec<rn.config.value.Value>, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let given = hash.shift_remove(rn.config.value.hkey("require")) ?? rn.config.value.Value.Nil
+    let features = given.to_array()
+    let config_dir = rn.config.pathutil.dirname(path)
+    for feature in features {
+        if default_configuration(mut ctx) is .Err(e) { return .Err(e.clone()) }
+        let version = target_ruby_version_of(mut ctx, hash, path)
+        let req = rn.config.helper.object([
+            ("op", rn.config.helper.string("require")), ("feature", rn.config.helper.string(feature.to_s())),
+            ("config_dir", rn.config.helper.string(config_dir)), ("path", rn.config.helper.string(path)),
+            ("target_ruby_version", std.json.Value.from_f64(version)),
+        ])
+        match rn.config.helper.call(ctx, req) {
+            .Ok(resp) => rn.config.helper.apply_state(mut ctx, resp)
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Ok(features)
+}
+
+/// `ConfigLoaderResolver#resolve_inheritance_from_gems`.
+priv fn resolve_inheritance_from_gems(ctx: rn.config.context.Ctx, mut hash: Map<rn.config.value.Value, rn.config.value.Value>) -> Result<(), rn.config.error.ConfigError> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    let given = hash.shift_remove(rn.config.value.hkey("inherit_gem")) ?? rn.config.value.Value.Nil
+    if given.is_nil() { return .Ok(()) }
+    let .Hash(gems) = given else {
+        return .Err(rn.config.error.ConfigError.other("NoMethodError", "undefined method `each_pair' for ${given.inspect()}"))
+    }
+    for i in 0..gems.len() {
+        let gem = gems.keys_view()[i].to_s()
+        if gem == "rubocop" { return .Err(rn.config.error.ConfigError.other("ArgumentError", "can't inherit configuration from the rubocop gem")) }
+        let paths = gems.values_view()[i].to_array()
+        paths.reverse()
+        // Upstream locates the gem once per path (`gem_config_path`), and
+        // Bundler may print each time, so no caching here.
+        let found: Vec<rn.config.value.Value> = []
+        for p in paths {
+            match gem_path(ctx, gem) {
+                .Ok(dir) => found.push(.Str(rn.config.pathutil.join(dir, p.to_s())))
+                .Err(e) => return .Err(e.clone())
+            }
+        }
+        found.reverse()
+        if rn.config.value.hget(hash, "inherit_from") is .Some(v) { found.append_move(v.to_array()) }
+        hash.insert(rn.config.value.hkey("inherit_from"), .Array(move found))
+    }
+    .Ok(())
+}
+
+priv fn gem_path(ctx: rn.config.context.Ctx, gem: str) -> Result<str, rn.config.error.ConfigError> needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    match rn.config.helper.call(ctx, rn.config.helper.object([("op", rn.config.helper.string("gem_path")), ("gem", rn.config.helper.string(gem))])) {
+        .Ok(resp) => .Ok(rn.config.helper.text_field(resp, "path") ?? "")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// `ConfigLoaderResolver#resolve_inheritance`.
+priv fn resolve_inheritance(mut ctx: rn.config.context.Ctx, path: str, mut hash: Map<rn.config.value.Value, rn.config.value.Value>, file: str) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Fs } {
+    let inherited_files: Vec<rn.config.value.Value> = match rn.config.value.hget(hash, "inherit_from") {
+        .Some(v) => v.to_array()
+        .None => return .Ok(())
+    }
+    // base_configs
+    let froms: Vec<str> = []
+    for f in inherited_files {
+        if f.is_nil() { continue }
+        let s = f.to_s()
+        if rn.config.pathutil.is_glob(s) { froms.append_move(rn.config.fnmatch.glob_from(ctx.tables.env.cwd, s, 0)) } else { froms.push(s) }
+    }
+    let bases: Vec<(Map<rn.config.value.Value, rn.config.value.Value>, str)> = []
+    for f in froms {
+        if rn.config.pathutil.is_remote(f) {
+            return .Err(rn.config.error.ConfigError { kind: .Unsupported, message: "remote inherit_from is not supported yet: ${f}" })
+        }
+        if ctx.opts.debug { ctx.out(.Stdout, .None, "Inheriting ") }
+        let target = if rn.config.pathutil.is_absolute(f) { f.clone() } else { ctx.tables.env.expand_from(f, .Some(rn.config.pathutil.dirname(path))) }
+        match move load_file(mut ctx, target, true) {
+            .Ok(loaded) => bases.push(move loaded)
+            .Err(e) => return .Err(move e)
+        }
+    }
+    let preview = inherited_preview(ctx, hash, bases)
+    let index = bases.len()
+    while index > 0 {
+        index -= 1
+        let inherited_file: Option<str> = if index < inherited_files.len() { .Some(inherited_files[index].to_s()) } else { .None }
+        if inherit(ctx, bases[index].0, bases[index].1, mut hash, path, file, inherited_file, preview) is .Err(e) { return .Err(e.clone()) }
+    }
+    .Ok(())
+}
+
+/// The `Preview` of the first `AllCops` that has one, the file's own first
+/// and then the last file inherited.
+priv fn inherited_preview(ctx: rn.config.context.Ctx, hash: Map<rn.config.value.Value, rn.config.value.Value>, bases: [(Map<rn.config.value.Value, rn.config.value.Value>, str)]) -> bool {
+    if ctx.opts.preview is .Some(p) { return p }
+    if all_cops_of(hash) is .Some(ac) && rn.config.value.hget(ac, "Preview") is .Some(v) { return v is .Bool(true) }
+    let i = bases.len()
+    while i > 0 {
+        i -= 1
+        if all_cops_of(bases[i].0) is .Some(ac) && rn.config.value.hget(ac, "Preview") is .Some(v) { return v is .Bool(true) }
+    }
+    false
+}
+
+/// Merges one inherited file's sections into `hash`.
+priv fn inherit(ctx: rn.config.context.Ctx, base: Map<rn.config.value.Value, rn.config.value.Value>, base_path: str, mut hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str, file: str, inherited_file: Option<str>, preview: bool) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output, rx.Cache } {
+    override_department_setting_for_cops(base, mut hash)
+    override_enabled_for_disabled_departments(ctx, enabled_names(base), mut hash)
+    for i in 0..base.len() {
+        let key = base.keys_view()[i]
+        let .Hash(vh) = base.values_view()[i] else { continue }
+        let only_base_has_include = rn.config.value.hget(vh, "Include").is_some()
+        let v: rn.config.value.Value = .Hash(vh.clone())
+        if hash.get_view(key) is .Some(own) {
+            let .Hash(dh) = own else {
+                // `Hash#merge` with a non-hash argument.
+                return .Err(rn.config.error.ConfigError.other("TypeError", "no implicit conversion of ${ruby_class(own)} into Hash"))
+            }
+            if !rn.config.tables.truthy_param(dh, "Include").is_nil() { only_base_has_include = false }
+            let debug: Option<DebugInfo> = .None
+            if ctx.opts.debug { debug = .Some(DebugInfo { cop_name: key.to_s(), file: file.clone(), inherited_file: inherited_file.clone() }) }
+            let opts = MergeOpts { inherit_mode: determine_inherit_mode(hash, dh, preview), unset_nil: false, debug }
+            v = .Hash(merge(ctx, vh, dh, opts))
+        }
+        let fixed: Option<rn.config.value.Value> = .None
+        if only_base_has_include && rn.config.pathutil.basename(base_path).starts_with(".rubocop") {
+            match fix_include_paths(ctx, base_path, path, v) {
+                .Ok(paths) => { fixed = .Some(paths.clone()) }
+                .Err(e) => return .Err(e.clone())
+            }
+        }
+        if fixed is .Some(paths) { set_param(mut v, "Include", paths.clone()) }
+        hash.insert(key.clone(), move v)
+    }
+    .Ok(())
+}
+
+priv fn determine_inherit_mode(hash: Map<rn.config.value.Value, rn.config.value.Value>, section: Map<rn.config.value.Value, rn.config.value.Value>, preview: bool) -> Map<rn.config.value.Value, rn.config.value.Value> {
+    let mode = rn.config.tables.truthy_param(section, "inherit_mode")
+    if mode.is_nil() { mode = rn.config.tables.truthy_param(hash, "inherit_mode") }
+    with_preview_exclude_merge(mode.take_hash() ?? Map.new(), preview)
+}
+
+/// `ConfigLoader.add_missing_namespaces`.
+priv fn add_missing_namespaces(ctx: rn.config.context.Ctx, path: str, mut hash: Map<rn.config.value.Value, rn.config.value.Value>) -> Result<(), rn.config.error.ConfigError> needs { rn.config.context.Output } {
+    let keys = hash.keys()
+    for key in keys {
+        let k = key.to_s()
+        if ctx.tables.obsoletion.deprecated_cop_name(k) { continue }
+        let warnings: Vec<(str, str)> = []
+        let q: str = match ctx.tables.registry.qualified_cop_name(k, path, mut warnings, true) {
+            .Ok(q) => q.clone()
+            .Err(e) => return .Err(rn.config.error.ConfigError { kind: .AmbiguousCopName, message: e.message.clone() })
+        }
+        for (p, m) in warnings { ctx.warn(.None, "${ctx.tables.env.smart_path(p)}: Warning: ${m}") }
+        if q == k { continue }
+        if hash.shift_remove(key) is .Some(v) {
+            let _ = hash.shift_remove(rn.config.value.hkey(q))
+            hash.insert(rn.config.value.hkey(q), v)
+        }
+    }
+    .Ok(())
+}
+
+/// `ConfigLoaderResolver#fix_include_paths`: a section's Include, relative to
+/// the inheriting file's directory.
+priv fn fix_include_paths(ctx: rn.config.context.Ctx, base_path: str, path: str, section: rn.config.value.Value) -> Result<rn.config.value.Value, rn.config.error.ConfigError> {
+    let base_dir = rn.config.pathutil.dirname(base_path)
+    let derived_dir = rn.config.pathutil.dirname(path)
+    let fixed: Vec<rn.config.value.Value> = []
+    let .Some(list) = section.get("Include") else { return .Ok(.Array(move fixed)) }
+    for include in list.to_array() {
+        let .Str(s) = include else {
+            return .Err(rn.config.error.ConfigError.other("TypeError", "no implicit conversion of ${ruby_class(include)} into String"))
+        }
+        fixed.push(.Str(ctx.tables.env.relative_path(rn.config.pathutil.join(base_dir, s), derived_dir)))
+    }
+    .Ok(.Array(move fixed))
+}
+
+/// `Config#make_excludes_absolute`.
+priv fn make_excludes_absolute(ctx: rn.config.context.Ctx, mut hash: Map<rn.config.value.Value, rn.config.value.Value>, path: str) -> Result<(), rn.config.error.ConfigError> {
+    let base = rn.config.config.base_dir_for(ctx, .Some(path.clone()))
+    let changed: Vec<(u64, Vec<rn.config.value.Value>)> = []
+    for i in 0..hash.len() {
+        let value = hash.values_view()[i]
+        if value.is_nil() { continue }
+        if value.is_array() { return .Err(rn.config.error.ConfigError.other("TypeError", "no implicit conversion of String into Integer")) }
+        let .Hash(section) = value else {
+            return .Err(rn.config.error.ConfigError.other("TypeError", "${ruby_class_name(value)} does not have #dig method"))
+        }
+        let .Some(exclude) = rn.config.value.hget(section, "Exclude") else { continue }
+        if exclude.is_nil() { continue }
+        let .Array(items) = exclude else {
+            return .Err(rn.config.error.ConfigError.other("NoMethodError", "undefined method `map!' for ${exclude.inspect()}"))
+        }
+        let fixed: Vec<rn.config.value.Value> = Vec.with_capacity(items.len())
+        for item in items {
+            let made = item.clone()
+            if item is .Str(s) && !rn.config.pathutil.is_absolute(s) {
+                let full = rn.config.pathutil.join(base, s.clone())
+                made = .Str(ctx.tables.env.expand(full))
+            }
+            fixed.push(move made)
+        }
+        changed.push((i, move fixed))
+    }
+    for (i, fixed) in changed { hash.with_value_mut(i, { mut v => set_param(mut v, "Exclude", .Array(fixed.clone())) }) }
+    .Ok(())
+}

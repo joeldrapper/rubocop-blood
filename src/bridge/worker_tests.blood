@@ -1,0 +1,153 @@
+namespace rn.bridge.worker
+
+/// Writes `body` as a worker script that has said hello, to be started with
+/// `stub`.
+priv fn stub_script(dir: std.test.TempDir, body: str) -> str needs { std.sys.Fs } {
+    let path = rs.text.join(dir.path(), "stub.rb")
+    let text = "$$stdout.sync = true\nputs %({\"op\":\"hello\",\"protocol\":${rn.bridge.protocol.PROTOCOL_VERSION},\"boot_us\":5})\n${body}\n"
+    let _ = try std.sys.write_text(path, text)
+    path
+}
+
+/// Starts a worker script.
+priv fn stub(script: str, timeout_ms: i64) -> Result<Worker, WorkerError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let launch = Launch.new()
+    launch.script = .Some(script.clone())
+    let never = std.sync.Atomic.new(false)
+    Worker.launch(launch, SpawnOptions { framing: .Binary, cwd: .None, timeout: .Some(std.time.Duration { ns: timeout_ms * 1_000_000 }) }, never)
+}
+
+priv fn temp_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } {
+    match move (try std.test.TempDir.new()) {
+        .Ok(d) => d
+        .Err(_) => rs.panic("no temporary directory")
+    }
+}
+
+/// The message of a start that fails.
+priv fn start_error(move got: Result<Worker, WorkerError>) -> str needs { std.sys.Process } {
+    match move got {
+        .Ok(w) => {
+            Worker.kill(move w)
+            ""
+        }
+        .Err(e) => e.message
+    }
+}
+
+/// A worker that says hello, then stops reading: a request bigger than
+/// the pipe buffer must still time out rather than block in the write.
+test "timeout_covers_a_blocked_write" {
+    provide { std.sys.Host } {
+        let big: Vec<u8> = Vec.filled(4 << 20, 'x')
+        let t0 = std.sys.Clock.now()
+        let e = failure_of_request("sleep 30", 1500, big)
+        assert e == error(.TimedOut, "worker did not answer within 2 s")
+        assert std.sys.Clock.now() - t0 >= 1_500_000_000
+        assert std.sys.Clock.now() - t0 < 10_000_000_000
+    }
+}
+
+priv fn failure_of(body: str) -> WorkerError needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } { failure_of_request(body, 20_000, "abc") }
+
+/// What a request to a worker running `body` fails with.
+priv fn failure_of_request(body: str, timeout_ms: i64, payload: [u8]) -> WorkerError needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = temp_dir()
+    let script = stub_script(dir, body)
+    let w = match move stub(script, timeout_ms) {
+        .Ok(w) => w
+        .Err(e) => rs.panic(e.message)
+    }
+    let resp = std.json.Doc.new()
+    let got = w.request("echo", rn.bridge.protocol.Header.new(), .Some(payload), mut resp)
+    Worker.kill(move w)
+    std.test.TempDir.close_quiet(move dir)
+    match move got {
+        .Ok(_) => rs.panic("it answered")
+        .Err(e) => e
+    }
+}
+
+test "a_worker_that_dies_says_how" {
+    provide { std.sys.Host } {
+        assert failure_of("$$stdin.gets; exit! 3") == error(.UnexpectedEof, "worker exited (exit status: 3)")
+        assert failure_of("$$stdin.gets; Process.kill(:KILL, Process.pid); sleep") == error(.UnexpectedEof, "worker exited (signal: 9 (SIGKILL))")
+        // Even when it is gone before the request.
+        assert failure_of("exit! 0") == error(.UnexpectedEof, "worker exited (exit status: 0)")
+    }
+}
+
+test "a_worker_out_of_step_is_an_error" {
+    provide { std.sys.Host } {
+        let e = failure_of("$$stdin.gets; puts '{\"seq\":9,\"ok\":true}'; sleep")
+        assert e == error(.InvalidData, "response out of sequence: {\"ok\":true,\"seq\":9}")
+        let e = failure_of("$$stdin.gets; puts 'oops'; sleep")
+        assert e.kind == ErrorKind.InvalidData
+        assert e.message.starts_with("bad response from worker: ")
+    }
+}
+
+test "a_last_line_without_its_end_counts" {
+    provide { std.sys.Host } {
+        let e = failure_of("$$stdin.gets; print '{\"seq\":2}'; exit! 0")
+        assert e == error(.InvalidData, "response out of sequence: {\"seq\":2}")
+    }
+}
+
+test "a_worker_that_does_not_start_says_why" {
+    provide { std.sys.Host } {
+        let never = std.sync.Atomic.new(false)
+        let opts = SpawnOptions { framing: .Binary, cwd: .None, timeout: .None }
+        let launch = Launch.new()
+        launch.ruby = "/no/such/ruby"
+        assert start_error(Worker.launch(launch, opts, never)) == "No such file or directory (os error 2)"
+        launch.ruby = "/usr/bin/false"
+        assert start_error(Worker.launch(launch, opts, never)) == "worker exited (exit status: 1)"
+    }
+}
+
+test "a_worker_of_another_version_is_refused" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()
+        let path = rs.text.join(dir.path(), "old.rb")
+        let _ = try std.sys.write_text(path, "puts '{\"op\":\"hello\",\"protocol\":7}'; $$stdout.flush; sleep")
+        let message = start_error(stub(path, 20_000))
+        std.test.TempDir.close_quiet(move dir)
+        assert message == "worker speaks protocol 7 (client: 8); hello: {\"op\":\"hello\",\"protocol\":7}"
+    }
+}
+
+test "the_embedded_worker_is_ruby_worker_rb" {
+    provide { std.sys.Host } {
+        let on_disk = (try std.sys.Fs.read("ruby/worker.rb")).ok() ?? []
+        let embedded: [u8] = WORKER_RB
+        assert on_disk[..] == embedded
+    }
+}
+
+/// The embedded worker, extracted and started as in production.
+test "the_real_worker_echoes" {
+    provide { std.sys.Host } {
+        let w = match move Worker.spawn(.Binary) {
+            .Ok(w) => w
+            .Err(e) => rs.panic(e.message)
+        }
+        let boot_us = w.boot_us
+        let big: Vec<u8> = Vec.filled(3 << 20, 'x')
+        let lens: Vec<Option<u64>> = []
+        let resp = std.json.Doc.new()
+        let framings: Vec<rn.bridge.protocol.SourceFraming> = [.Binary, .JsonString]
+        for framing in framings {
+            w.framing = framing
+            if w.request_ok("echo", rn.bridge.protocol.Header.new(), .Some(big), mut resp).is_ok() { lens.push(rn.bridge.protocol.u64_of(resp.root(), "len")) }
+        }
+        let refused = match w.request_ok("nonsense", rn.bridge.protocol.Header.new(), .None, mut resp) {
+            .Ok(_) => ""
+            .Err(e) => e.message
+        }
+        Worker.shutdown(move w)
+        assert boot_us > 0
+        assert lens == [.Some(3 << 20), .Some(3 << 20)]
+        assert refused.starts_with("nonsense failed: {")
+    }
+}

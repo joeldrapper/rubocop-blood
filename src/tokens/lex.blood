@@ -1,0 +1,749 @@
+/// Prism's lexer, and the translation of its tokens into the Parser gem's.
+///
+/// [`prism_lex`] runs Prism 2.1.0's parser with a lex callback
+/// (src/tokens/lex.c; the same token stream `Prism.parse_lex` gives Ruby).
+/// [`translate`] is a port of `RuboCop::AST::PrismLexer#to_a` (rubocop-ast
+/// 1.53.0), the conversion upstream RuboCop uses for target Ruby 3.3 and
+/// later; it keeps the original's quirks, so that a token's type, range and
+/// text are exactly what a cop sees in `processed_source.tokens`.
+namespace rn.tokens.lex
+
+/// A Prism token: its `pm_token_type_t`, byte range and the lexer state
+/// after it.
+@derive(Copy)
+@repr(C)
+pub struct PTok {
+    pub t: u32
+    pub start: u32
+    pub end: u32
+    pub state: u32
+}
+
+/// Prism's lexer, through src/tokens/lex.c.
+shareable extern service Lexer {
+    fn run(src: [u8], encoding_locked: i32) -> std.ffi.MutPtr<u8> = "rn_lex_new"
+    fn count(h: std.ffi.MutPtr<u8>) -> u64 = "rn_lex_count"
+    fn take(h: std.ffi.MutPtr<u8>, @ptr mut out: [PTok]) = "rn_lex_take"
+}
+
+/// Every token Prism's lexer produces for `src`, in lexing order. With
+/// `encoding_locked`, a magic comment does not change the encoding (UTF-8).
+pub fn prism_lex(src: [u8], encoding_locked: bool) -> Vec<PTok> needs { Lexer } {
+    let h = Lexer.run(src, if encoding_locked { 1i32 } else { 0i32 })
+    let out: Vec<PTok> = Vec.filled(Lexer.count(h), PTok { t: 0, start: 0, end: 0, state: 0 })
+    Lexer.take(h, mut out)
+    move out
+}
+
+/// The Parser type of a Prism token type (`TYPES`); `None` for the types
+/// that are never emitted.
+priv fn parser_kind(t: u32) -> Option<rn.tokens.Kind> {
+    match t {
+        rn.tokens.prism_types.AMPERSAND => .Some(.tAMPER2)
+        rn.tokens.prism_types.AMPERSAND_AMPERSAND => .Some(.tANDOP)
+        rn.tokens.prism_types.AMPERSAND_AMPERSAND_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.AMPERSAND_DOT => .Some(.tANDDOT)
+        rn.tokens.prism_types.AMPERSAND_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.BACK_REFERENCE => .Some(.tBACK_REF)
+        rn.tokens.prism_types.BACKTICK => .Some(.tBACK_REF2)
+        rn.tokens.prism_types.BANG => .Some(.tBANG)
+        rn.tokens.prism_types.BANG_EQUAL => .Some(.tNEQ)
+        rn.tokens.prism_types.BANG_TILDE => .Some(.tNMATCH)
+        rn.tokens.prism_types.BRACE_LEFT => .Some(.tLCURLY)
+        rn.tokens.prism_types.BRACE_LEFT_ARGUMENT => .Some(.tLBRACE_ARG)
+        rn.tokens.prism_types.BRACE_LEFT_HASH => .Some(.tLBRACE)
+        rn.tokens.prism_types.BRACE_RIGHT => .Some(.tRCURLY)
+        rn.tokens.prism_types.BRACKET_LEFT => .Some(.tLBRACK2)
+        rn.tokens.prism_types.BRACKET_LEFT_ARRAY => .Some(.tLBRACK)
+        rn.tokens.prism_types.BRACKET_LEFT_RIGHT => .Some(.tAREF)
+        rn.tokens.prism_types.BRACKET_LEFT_RIGHT_EQUAL => .Some(.tASET)
+        rn.tokens.prism_types.BRACKET_RIGHT => .Some(.tRBRACK)
+        rn.tokens.prism_types.CARET => .Some(.tCARET)
+        rn.tokens.prism_types.CARET_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.CHARACTER_LITERAL => .Some(.tCHARACTER)
+        rn.tokens.prism_types.CLASS_VARIABLE => .Some(.tCVAR)
+        rn.tokens.prism_types.COLON => .Some(.tCOLON)
+        rn.tokens.prism_types.COLON_COLON => .Some(.tCOLON2)
+        rn.tokens.prism_types.COMMA => .Some(.tCOMMA)
+        rn.tokens.prism_types.COMMENT => .Some(.tCOMMENT)
+        rn.tokens.prism_types.CONSTANT => .Some(.tCONSTANT)
+        rn.tokens.prism_types.DOT => .Some(.tDOT)
+        rn.tokens.prism_types.DOT_DOT => .Some(.tDOT2)
+        rn.tokens.prism_types.DOT_DOT_DOT => .Some(.tDOT3)
+        rn.tokens.prism_types.EMBDOC_BEGIN => .Some(.tCOMMENT)
+        rn.tokens.prism_types.EMBEXPR_BEGIN => .Some(.tSTRING_DBEG)
+        rn.tokens.prism_types.EMBEXPR_END => .Some(.tSTRING_DEND)
+        rn.tokens.prism_types.EMBVAR => .Some(.tSTRING_DVAR)
+        rn.tokens.prism_types.EQUAL => .Some(.tEQL)
+        rn.tokens.prism_types.EQUAL_EQUAL => .Some(.tEQ)
+        rn.tokens.prism_types.EQUAL_EQUAL_EQUAL => .Some(.tEQQ)
+        rn.tokens.prism_types.EQUAL_GREATER => .Some(.tASSOC)
+        rn.tokens.prism_types.EQUAL_TILDE => .Some(.tMATCH)
+        rn.tokens.prism_types.FLOAT => .Some(.tFLOAT)
+        rn.tokens.prism_types.FLOAT_IMAGINARY => .Some(.tIMAGINARY)
+        rn.tokens.prism_types.FLOAT_RATIONAL => .Some(.tRATIONAL)
+        rn.tokens.prism_types.FLOAT_RATIONAL_IMAGINARY => .Some(.tIMAGINARY)
+        rn.tokens.prism_types.GLOBAL_VARIABLE => .Some(.tGVAR)
+        rn.tokens.prism_types.GREATER => .Some(.tGT)
+        rn.tokens.prism_types.GREATER_EQUAL => .Some(.tGEQ)
+        rn.tokens.prism_types.GREATER_GREATER => .Some(.tRSHFT)
+        rn.tokens.prism_types.GREATER_GREATER_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.HEREDOC_START => .Some(.tSTRING_BEG)
+        rn.tokens.prism_types.HEREDOC_END => .Some(.tSTRING_END)
+        rn.tokens.prism_types.IDENTIFIER => .Some(.tIDENTIFIER)
+        rn.tokens.prism_types.INSTANCE_VARIABLE => .Some(.tIVAR)
+        rn.tokens.prism_types.INTEGER => .Some(.tINTEGER)
+        rn.tokens.prism_types.INTEGER_IMAGINARY => .Some(.tIMAGINARY)
+        rn.tokens.prism_types.INTEGER_RATIONAL => .Some(.tRATIONAL)
+        rn.tokens.prism_types.INTEGER_RATIONAL_IMAGINARY => .Some(.tIMAGINARY)
+        rn.tokens.prism_types.KEYWORD_ALIAS => .Some(.kALIAS)
+        rn.tokens.prism_types.KEYWORD_AND => .Some(.kAND)
+        rn.tokens.prism_types.KEYWORD_BEGIN => .Some(.kBEGIN)
+        rn.tokens.prism_types.KEYWORD_BEGIN_UPCASE => .Some(.klBEGIN)
+        rn.tokens.prism_types.KEYWORD_BREAK => .Some(.kBREAK)
+        rn.tokens.prism_types.KEYWORD_CASE => .Some(.kCASE)
+        rn.tokens.prism_types.KEYWORD_CLASS => .Some(.kCLASS)
+        rn.tokens.prism_types.KEYWORD_DEF => .Some(.kDEF)
+        rn.tokens.prism_types.KEYWORD_DEFINED => .Some(.kDEFINED)
+        rn.tokens.prism_types.KEYWORD_DO => .Some(.kDO)
+        rn.tokens.prism_types.KEYWORD_DO_BLOCK => .Some(.kDO_BLOCK)
+        rn.tokens.prism_types.KEYWORD_DO_LAMBDA => .Some(.kDO_LAMBDA)
+        rn.tokens.prism_types.KEYWORD_DO_LOOP => .Some(.kDO_COND)
+        rn.tokens.prism_types.KEYWORD_END => .Some(.kEND)
+        rn.tokens.prism_types.KEYWORD_END_UPCASE => .Some(.klEND)
+        rn.tokens.prism_types.KEYWORD_ENSURE => .Some(.kENSURE)
+        rn.tokens.prism_types.KEYWORD_ELSE => .Some(.kELSE)
+        rn.tokens.prism_types.KEYWORD_ELSIF => .Some(.kELSIF)
+        rn.tokens.prism_types.KEYWORD_FALSE => .Some(.kFALSE)
+        rn.tokens.prism_types.KEYWORD_FOR => .Some(.kFOR)
+        rn.tokens.prism_types.KEYWORD_IF => .Some(.kIF)
+        rn.tokens.prism_types.KEYWORD_IF_MODIFIER => .Some(.kIF_MOD)
+        rn.tokens.prism_types.KEYWORD_IN => .Some(.kIN)
+        rn.tokens.prism_types.KEYWORD_MODULE => .Some(.kMODULE)
+        rn.tokens.prism_types.KEYWORD_NEXT => .Some(.kNEXT)
+        rn.tokens.prism_types.KEYWORD_NIL => .Some(.kNIL)
+        rn.tokens.prism_types.KEYWORD_NOT => .Some(.kNOT)
+        rn.tokens.prism_types.KEYWORD_OR => .Some(.kOR)
+        rn.tokens.prism_types.KEYWORD_REDO => .Some(.kREDO)
+        rn.tokens.prism_types.KEYWORD_RESCUE => .Some(.kRESCUE)
+        rn.tokens.prism_types.KEYWORD_RESCUE_MODIFIER => .Some(.kRESCUE_MOD)
+        rn.tokens.prism_types.KEYWORD_RETRY => .Some(.kRETRY)
+        rn.tokens.prism_types.KEYWORD_RETURN => .Some(.kRETURN)
+        rn.tokens.prism_types.KEYWORD_SELF => .Some(.kSELF)
+        rn.tokens.prism_types.KEYWORD_SUPER => .Some(.kSUPER)
+        rn.tokens.prism_types.KEYWORD_THEN => .Some(.kTHEN)
+        rn.tokens.prism_types.KEYWORD_TRUE => .Some(.kTRUE)
+        rn.tokens.prism_types.KEYWORD_UNDEF => .Some(.kUNDEF)
+        rn.tokens.prism_types.KEYWORD_UNLESS => .Some(.kUNLESS)
+        rn.tokens.prism_types.KEYWORD_UNLESS_MODIFIER => .Some(.kUNLESS_MOD)
+        rn.tokens.prism_types.KEYWORD_UNTIL => .Some(.kUNTIL)
+        rn.tokens.prism_types.KEYWORD_UNTIL_MODIFIER => .Some(.kUNTIL_MOD)
+        rn.tokens.prism_types.KEYWORD_WHEN => .Some(.kWHEN)
+        rn.tokens.prism_types.KEYWORD_WHILE => .Some(.kWHILE)
+        rn.tokens.prism_types.KEYWORD_WHILE_MODIFIER => .Some(.kWHILE_MOD)
+        rn.tokens.prism_types.KEYWORD_YIELD => .Some(.kYIELD)
+        rn.tokens.prism_types.KEYWORD___ENCODING__ => .Some(.k__ENCODING__)
+        rn.tokens.prism_types.KEYWORD___FILE__ => .Some(.k__FILE__)
+        rn.tokens.prism_types.KEYWORD___LINE__ => .Some(.k__LINE__)
+        rn.tokens.prism_types.LABEL => .Some(.tLABEL)
+        rn.tokens.prism_types.LABEL_END => .Some(.tLABEL_END)
+        rn.tokens.prism_types.LAMBDA_BEGIN => .Some(.tLAMBEG)
+        rn.tokens.prism_types.LESS => .Some(.tLT)
+        rn.tokens.prism_types.LESS_EQUAL => .Some(.tLEQ)
+        rn.tokens.prism_types.LESS_EQUAL_GREATER => .Some(.tCMP)
+        rn.tokens.prism_types.LESS_LESS => .Some(.tLSHFT)
+        rn.tokens.prism_types.LESS_LESS_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.METHOD_NAME => .Some(.tFID)
+        rn.tokens.prism_types.MINUS => .Some(.tMINUS)
+        rn.tokens.prism_types.MINUS_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.MINUS_GREATER => .Some(.tLAMBDA)
+        rn.tokens.prism_types.NEWLINE => .Some(.tNL)
+        rn.tokens.prism_types.NEWLINE_TERMINATOR => .Some(.tNL)
+        rn.tokens.prism_types.NUMBERED_REFERENCE => .Some(.tNTH_REF)
+        rn.tokens.prism_types.PARENTHESIS_LEFT => .Some(.tLPAREN2)
+        rn.tokens.prism_types.PARENTHESIS_LEFT_GROUPING => .Some(.tLPAREN)
+        rn.tokens.prism_types.PARENTHESIS_LEFT_PARENTHESES => .Some(.tLPAREN_ARG)
+        rn.tokens.prism_types.PARENTHESIS_RIGHT => .Some(.tRPAREN)
+        rn.tokens.prism_types.PERCENT => .Some(.tPERCENT)
+        rn.tokens.prism_types.PERCENT_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.PERCENT_LOWER_I => .Some(.tQSYMBOLS_BEG)
+        rn.tokens.prism_types.PERCENT_LOWER_W => .Some(.tQWORDS_BEG)
+        rn.tokens.prism_types.PERCENT_UPPER_I => .Some(.tSYMBOLS_BEG)
+        rn.tokens.prism_types.PERCENT_UPPER_W => .Some(.tWORDS_BEG)
+        rn.tokens.prism_types.PERCENT_LOWER_X => .Some(.tXSTRING_BEG)
+        rn.tokens.prism_types.PLUS => .Some(.tPLUS)
+        rn.tokens.prism_types.PLUS_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.PIPE_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.PIPE => .Some(.tPIPE)
+        rn.tokens.prism_types.PIPE_PIPE => .Some(.tOROP)
+        rn.tokens.prism_types.PIPE_PIPE_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.QUESTION_MARK => .Some(.tEH)
+        rn.tokens.prism_types.REGEXP_BEGIN => .Some(.tREGEXP_BEG)
+        rn.tokens.prism_types.REGEXP_END => .Some(.tSTRING_END)
+        rn.tokens.prism_types.SEMICOLON => .Some(.tSEMI)
+        rn.tokens.prism_types.SLASH => .Some(.tDIVIDE)
+        rn.tokens.prism_types.SLASH_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.STAR => .Some(.tSTAR2)
+        rn.tokens.prism_types.STAR_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.STAR_STAR => .Some(.tPOW)
+        rn.tokens.prism_types.STAR_STAR_EQUAL => .Some(.tOP_ASGN)
+        rn.tokens.prism_types.STRING_BEGIN => .Some(.tSTRING_BEG)
+        rn.tokens.prism_types.STRING_CONTENT => .Some(.tSTRING_CONTENT)
+        rn.tokens.prism_types.STRING_END => .Some(.tSTRING_END)
+        rn.tokens.prism_types.SYMBOL_BEGIN => .Some(.tSYMBEG)
+        rn.tokens.prism_types.TILDE => .Some(.tTILDE)
+        rn.tokens.prism_types.UAMPERSAND => .Some(.tAMPER)
+        rn.tokens.prism_types.UCOLON_COLON => .Some(.tCOLON3)
+        rn.tokens.prism_types.UDOT_DOT => .Some(.tBDOT2)
+        rn.tokens.prism_types.UDOT_DOT_DOT => .Some(.tBDOT3)
+        rn.tokens.prism_types.UMINUS => .Some(.tUMINUS)
+        rn.tokens.prism_types.UMINUS_NUM => .Some(.tUNARY_NUM)
+        rn.tokens.prism_types.UPLUS => .Some(.tUPLUS)
+        rn.tokens.prism_types.USTAR => .Some(.tSTAR)
+        rn.tokens.prism_types.USTAR_STAR => .Some(.tDSTAR)
+        rn.tokens.prism_types.WORDS_SEP => .Some(.tSPACE)
+        rn.tokens.prism_types.WORDS_SEP_IMPLICIT => .Some(.tSPACE)
+        rn.tokens.prism_types.XSTRING_BEGIN => .Some(.tXSTRING_BEG)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+struct Heredoc {
+    /// The identifier's range in the source.
+    from: u32
+    to: u32
+    common_whitespace: u64
+}
+
+/// Whether no line break separates the offsets `a` and `b`.
+priv fn same_line(src: [u8], a: u32, b: u32) -> bool {
+    let lo = if a < b { a } else { b }.to_u64()
+    let i = if a < b { b } else { a }.to_u64()
+    while i > lo {
+        i -= 1
+        if src[i] == '\n' { return false }
+    }
+    true
+}
+
+priv fn at_column_zero(src: [u8], off: u32) -> bool { off == 0 || src[off.to_u64() - 1] == '\n' }
+
+/// The tokens, and the bytes of the texts that are not slices of the source.
+pub struct Translation {
+    pub tokens: Vec<rn.tokens.Token>
+    pub pool: Vec<u8>
+}
+
+@inline
+priv fn push(mut out: Translation, kind: rn.tokens.Kind, text: rn.tokens.Text, from: u32, to: u32) {
+    out.tokens.push(rn.tokens.Token { kind, begin: from.to_u64(), end: to.to_u64(), text })
+}
+
+/// A text holding `bytes`.
+priv fn owned(mut pool: Vec<u8>, bytes: [u8]) -> rn.tokens.Text {
+    let from = pool.len().to_u32()
+    pool.push_bytes(bytes)
+    .Owned(from, pool.len().to_u32())
+}
+
+/// The pool's bytes from `from` on, as a text.
+priv fn pooled(pool: Vec<u8>, from: u64) -> rn.tokens.Text { .Owned(from.to_u32(), pool.len().to_u32()) }
+
+/// `unescape_string` of `src[from..to]`, sharing the source when unchanged.
+priv fn unescaped(mut pool: Vec<u8>, src: [u8], from: u32, to: u32, quote: [u8]) -> rn.tokens.Text {
+    let s = src[from.to_u64()..to.to_u64()]
+    if !rn.tokens.values.needs_unescape(s, quote) { return .Slice(from, to) }
+    let at = pool.len()
+    rn.tokens.values.unescape_into(mut pool, s, quote)
+    pooled(pool, at)
+}
+
+/// The text of an integer literal `src[from..to]` (`parse_integer(value).to_s`).
+priv fn integer(mut pool: Vec<u8>, src: [u8], from: u32, to: u32) -> rn.tokens.Text {
+    let value = src[from.to_u64()..to.to_u64()]
+    // A plain decimal literal is its own text.
+    let skip: u64 = if value.len() > 0 && value[0] == '+' { 1 } else { 0 }
+    let plain = skip < value.len() && (value[skip] != '0' || value.len() == skip + 1)
+    let i = skip
+    while plain && i < value.len() {
+        if value[i] < '0' || value[i] > '9' { plain = false }
+        i += 1
+    }
+    if plain { return .Slice(from + skip.to_u32(), to) }
+    let text = rn.tokens.values.integer_text(value)
+    owned(mut pool, text)
+}
+
+priv fn number_type(t: u32) -> bool {
+    match t {
+        rn.tokens.prism_types.INTEGER | rn.tokens.prism_types.INTEGER_RATIONAL | rn.tokens.prism_types.INTEGER_IMAGINARY | rn.tokens.prism_types.INTEGER_RATIONAL_IMAGINARY => true
+        rn.tokens.prism_types.FLOAT | rn.tokens.prism_types.FLOAT_RATIONAL | rn.tokens.prism_types.FLOAT_IMAGINARY | rn.tokens.prism_types.FLOAT_RATIONAL_IMAGINARY => true
+        _ => false
+    }
+}
+
+priv fn is_quote_mark(b: u8) -> bool { b == '"' || b == '\'' || b == '`' }
+
+/// `PrismLexer#to_a`. Offsets are into `src`, the source Prism lexed.
+///
+/// With `whitequark`, two placements of `tNL` follow the Parser gem's lexer
+/// instead (see `docs/tokens.md`): a newline deferred past comments comes
+/// out at the first empty line between them, and the newline of a line that
+/// opens a heredoc and ends in a method name or constant sits after the
+/// heredoc's body; and the newline after `def m(a, ...)` is not ignored.
+/// `lvar_reads` are the sorted offsets of the local variable reads (after one
+/// the Parser gem's lexer is in `expr_end`, not `expr_arg`).
+pub fn translate(src: [u8], lexed: [PTok], whitequark: bool, lvar_reads: [u32]) -> Translation {
+    let out = Translation { tokens: Vec.with_capacity(lexed.len()), pool: [] }
+    let length = lexed.len()
+    let index: u64 = 0
+    let heredoc_stack: Vec<Heredoc> = []
+    let quote_stack: Vec<[u8]> = []
+    let comment_newline = false
+    let comment_newline_from = 0u32
+    let comment_newline_to = 0u32
+    // End of the last heredoc body lexed (whitequark placement of tNL).
+    let last_heredoc_end = 0u32
+
+    while index < length {
+        let token = lexed[index]
+        index += 1
+        // Prism ignores the newline after `def m(a, ...)`; Parser does not
+        // (it does after `def m(...)`).
+        let forwarding_def_newline = false
+        if whitequark && token.t == rn.tokens.prism_types.IGNORED_NEWLINE {
+            // A trailing comment may sit between `)` and the newline.
+            let k = if index >= 2 && lexed[index - 2].t == rn.tokens.prism_types.COMMENT { index - 1 } else { index }
+            forwarding_def_newline = k >= 4 && lexed[k - 2].t == rn.tokens.prism_types.PARENTHESIS_RIGHT
+                && lexed[k - 3].t == rn.tokens.prism_types.UDOT_DOT_DOT && lexed[k - 4].t == rn.tokens.prism_types.COMMA
+        }
+        if !forwarding_def_newline && (token.t == rn.tokens.prism_types.IGNORED_NEWLINE || token.t == rn.tokens.prism_types.__END__ || token.t == rn.tokens.prism_types.EOF) {
+            continue
+        }
+        let kind: rn.tokens.Kind = .tNL
+        if !forwarding_def_newline {
+            let .Some(k) = parser_kind(token.t) else { continue }
+            kind = k
+        }
+        let start = token.start
+        let stop = token.end
+        let value = src[start.to_u64()..stop.to_u64()]
+        let text: rn.tokens.Text = .Slice(start, stop)
+        let from = start
+        let to = stop
+
+        if comment_newline {
+            // Parser's lexer emits the newline at the first empty line in a
+            // run of comments. Its lookahead also stops at an `=begin` line
+            // and at a comment that ends the file without a newline.
+            let emit = kind != .tCOMMENT
+            if !emit && whitequark {
+                emit = token.t == rn.tokens.prism_types.EMBDOC_BEGIN || stop.to_u64() == src.len()
+                if !emit {
+                    // The lexer resumes after the bodies of the newline's
+                    // heredocs, whose empty lines do not count.
+                    let count = out.tokens.len()
+                    let prev_end: u64 = if count > 0 { out.tokens[count - 1].end } else { 0 }
+                    let resume = if last_heredoc_end.to_u64() > prev_end { last_heredoc_end.to_u64() - 1 } else { prev_end }
+                    let i = if resume < start.to_u64() { resume } else { start.to_u64() }
+                    while i + 1 < start.to_u64() {
+                        if src[i] == '\n' && src[i + 1] == '\n' {
+                            emit = true
+                            break
+                        }
+                        i += 1
+                    }
+                }
+            }
+            if emit {
+                push(mut out, .tNL, .Nil, comment_newline_from, comment_newline_to)
+                comment_newline = false
+            }
+        }
+        if token.t == rn.tokens.prism_types.HEREDOC_END && stop > last_heredoc_end { last_heredoc_end = stop }
+
+        match kind {
+            rn.tokens.Kind.tCHARACTER => {
+                let skip = if value.len() > 0 && value[0] == '?' { 1u32 } else { 0u32 }
+                text = unescaped(mut out.pool, src, start + skip, stop, b"?")
+            }
+            rn.tokens.Kind.tCOMMENT => {
+                if token.t == rn.tokens.prism_types.EMBDOC_BEGIN {
+                    while !(index < length && lexed[index].t == rn.tokens.prism_types.EMBDOC_END) && index + 1 < length { index += 1 }
+                    if index < length {
+                        let next_end = lexed[index].end
+                        text = .Slice(start, next_end)
+                        to = next_end
+                        // Parser's range for an `=end` line that ends the
+                        // file without a newline ends two characters past it.
+                        if whitequark && next_end.to_u64() == src.len() && !src.ends_with(b"\n") { to += 2 }
+                    }
+                    index += 1
+                } else {
+                    // Parser keeps a CR before the newline (a raw `\r\r\n`).
+                    let kept: u64 = if whitequark {
+                        if value.ends_with(b"\n") { value.len() - 1 } else { value.len() }
+                    } else {
+                        rn.tokens.values.chomp(value).len()
+                    }
+                    if kept != value.len() {
+                        text = .Slice(start, start + kept.to_u32())
+                        to = stop - 1
+                    }
+                }
+            }
+            rn.tokens.Kind.tNL => {
+                // The lexer resumes after the bodies of the line's heredocs.
+                if (index < length && lexed[index].t == rn.tokens.prism_types.COMMENT)
+                    || (whitequark && comment_after_blank_lines(src, (if stop > last_heredoc_end { stop } else { last_heredoc_end }).to_u64())) {
+                    comment_newline = true
+                    comment_newline_from = from
+                    comment_newline_to = to
+                    continue
+                }
+                text = .Nil
+                // Parser's lexer looks past the heredoc bodies for a leading
+                // `.` after a bare word, and reports the newline there.
+                if whitequark && last_heredoc_end > start && src[last_heredoc_end.to_u64() - 1] == '\n' && out.tokens.len() > 0 {
+                    let last = out.tokens[out.tokens.len() - 1]
+                    let bare = match last.kind {
+                        rn.tokens.Kind.tCONSTANT | rn.tokens.Kind.tFID => true
+                        rn.tokens.Kind.tIDENTIFIER => rs.seq.binary_search(lvar_reads, last.begin.to_u32()).is_err()
+                        _ => false
+                    }
+                    if bare {
+                        from = last_heredoc_end - 1
+                        to = last_heredoc_end
+                    }
+                }
+            }
+            rn.tokens.Kind.tFLOAT | rn.tokens.Kind.tIMAGINARY | rn.tokens.Kind.tRATIONAL => {
+                // Parser's lexer splits a leading `+` off every number.
+                if whitequark && value.len() > 0 && value[0] == '+' {
+                    push(mut out, .tUNARY_NUM, .Slice(start, start + 1), start, start + 1)
+                    from = start + 1
+                }
+                let shown = match kind {
+                    rn.tokens.Kind.tFLOAT => rn.tokens.values.float_text(value)
+                    rn.tokens.Kind.tIMAGINARY => rn.tokens.values.imaginary_text(value)
+                    _ => rn.tokens.values.rational_text(value)
+                }
+                text = owned(mut out.pool, shown)
+            }
+            rn.tokens.Kind.tUPLUS => {
+                // `+ 1`: Parser's lexer reads a unary plus before a number as
+                // part of the number.
+                if whitequark && index < length && number_type(lexed[index].t) { kind = .tUNARY_NUM }
+            }
+            rn.tokens.Kind.tINTEGER => {
+                if value.len() > 0 && value[0] == '+' {
+                    push(mut out, .tUNARY_NUM, .Slice(start, start + 1), start, start + 1)
+                    from = start + 1
+                }
+                text = integer(mut out.pool, src, start, stop)
+            }
+            rn.tokens.Kind.tLABEL | rn.tokens.Kind.tLABEL_END => {
+                if value.len() > 0 && value[value.len() - 1] == ':' { text = .Slice(start, stop - 1) }
+            }
+            rn.tokens.Kind.tNTH_REF => {
+                let skip = if value.len() > 0 && value[0] == '$' { 1u32 } else { 0u32 }
+                text = integer(mut out.pool, src, start + skip, stop)
+            }
+            rn.tokens.Kind.tOP_ASGN => {
+                if value.len() > 0 && value[value.len() - 1] == '=' { text = .Slice(start, stop - 1) }
+            }
+            rn.tokens.Kind.tSPACE => {
+                to = start + rn.tokens.values.percent_array_leading_whitespace(value).to_u32()
+                text = .Nil
+            }
+            rn.tokens.Kind.tSTRING_BEG => {
+                let basic_quotes = value == b"\"" || value == b"'"
+                if basic_quotes && index < length && lexed[index].t == rn.tokens.prism_types.STRING_END {
+                    kind = .tSTRING
+                    text = .Slice(start, start)
+                    to = lexed[index].end
+                    index += 1
+                } else if value.len() > 0 && (value[0] == '\'' || value[0] == '"' || value[0] == '%') {
+                    if index + 1 < length && lexed[index].t == rn.tokens.prism_types.STRING_CONTENT && lexed[index + 1].t == rn.tokens.prism_types.STRING_END {
+                        let n = lexed[index]
+                        let string_value = src[n.start.to_u64()..n.end.to_u64()]
+                        if rn.tokens.values.simplify_string(string_value, value) {
+                            let v: rn.tokens.Text = if rn.tokens.values.percent_array(value) {
+                                let unescaped_value = rn.tokens.values.percent_array_unescape(string_value)
+                                owned(mut out.pool, unescaped_value)
+                            } else {
+                                unescaped(mut out.pool, src, n.start, n.end, value)
+                            }
+                            let string_end = lexed[index + 1].end
+                            index += 2
+                            push(mut out, .tSTRING, v, start, string_end)
+                            continue
+                        }
+                    }
+                    quote_stack.push(value)
+                } else if token.t == rn.tokens.prism_types.HEREDOC_START {
+                    let dash = value.len() > 2 && (value[2] == '-' || value[2] == '~')
+                    let at: u64 = if dash { 3 } else { 2 }
+                    let quote: u8 = if value.len() > at { value[at] } else { 0 }
+                    let squiggly = dash && value[2] == '~'
+                    let a: u64 = if value.len() < 2 { value.len() } else { 2 }
+                    let b = value.len()
+                    if a < b && (value[a] == '-' || value[a] == '~') { a += 1 }
+                    if a < b && is_quote_mark(value[a]) { a += 1 }
+                    if a < b && is_quote_mark(value[b - 1]) { b -= 1 }
+                    let common: u64 = 0
+                    if quote == '`' { kind = .tXSTRING_BEG }
+                    if squiggly { common = calculate_heredoc_whitespace(src, lexed, index) }
+                    let opener: [u8] = if quote == '\'' { b"<<'" } else if quote == '`' { b"<<`" } else { b"<<\"" }
+                    text = owned(mut out.pool, opener)
+                    heredoc_stack.push(Heredoc { from: start + a.to_u32(), to: start + b.to_u32(), common_whitespace: common })
+                    quote_stack.push(opener)
+                }
+            }
+            rn.tokens.Kind.tSTRING_CONTENT => {
+                let quote: [u8] = if quote_stack.len() > 0 { quote_stack[quote_stack.len() - 1] } else { b"" }
+                let is_percent_array = rn.tokens.values.percent_array(quote)
+                let first_newline = rn.tokens.values.line_end(value, 0)
+                if value.len() > 0 && first_newline + 1 >= value.len() {
+                    // One line.
+                    let current_from = out.pool.len()
+                    let current_length = 0u32
+                    let part = token
+                    // `value` keeps its last assignment between iterations,
+                    // as in the original.
+                    let cur_from = start.to_u64()
+                    let cur_to = stop.to_u64()
+                    let joined = false
+                    while part.t == rn.tokens.prism_types.STRING_CONTENT {
+                        let tv = src[part.start.to_u64()..part.end.to_u64()]
+                        current_length += part.end - part.start
+                        if !is_percent_array && heredoc_stack.len() == 1 && heredoc_stack[0].common_whitespace > 0
+                            && index >= 2 && !same_line(src, part.start, lexed[index - 2].start) {
+                            cur_from = part.start.to_u64() + rn.tokens.values.heredoc_whitespace_length(tv, heredoc_stack[0].common_whitespace)
+                            cur_to = part.end.to_u64()
+                        }
+                        let relevant_backslash_count: u64 = if quote.starts_with(b"%W") || quote.starts_with(b"%I") {
+                            0
+                        } else {
+                            first_backslash_run_before_newline(tv)
+                        }
+                        let done = relevant_backslash_count % 2 == 0 || !rn.tokens.values.interpolation(quote)
+                        if done && !joined && !is_percent_array {
+                            let shared = unescaped(mut out.pool, src, cur_from.to_u32(), cur_to.to_u32(), quote)
+                            push(mut out, .tSTRING_CONTENT, shared, start, start + current_length)
+                            break
+                        }
+                        joined = true
+                        if is_percent_array {
+                            let plain = rn.tokens.values.percent_array_unescape(tv)
+                            rn.tokens.values.unescape_into(mut out.pool, plain, quote)
+                        } else {
+                            rn.tokens.values.unescape_into(mut out.pool, src[cur_from..cur_to], quote)
+                        }
+                        if done {
+                            let whole = pooled(out.pool, current_from)
+                            push(mut out, .tSTRING_CONTENT, whole, start, start + current_length)
+                            break
+                        }
+                        if index >= length { break }
+                        part = lexed[index]
+                        index += 1
+                    }
+                } else {
+                    let current_line: Vec<u8> = []
+                    let adjustment = 0u32
+                    let start_offset = start
+                    let is_interpolation = rn.tokens.values.interpolation(quote)
+                    let line_from: u64 = 0
+                    while line_from < value.len() {
+                        let newline = rn.tokens.values.line_end(value, line_from)
+                        let line_to = if newline < value.len() { newline + 1 } else { newline }
+                        let line = value[line_from..line_to]
+                        let last_line = line_to == value.len()
+                        let chomped = rn.tokens.values.chomp(line)
+                        let continued = rn.tokens.values.trailing_backslashes(chomped) % 2 == 1 && (is_interpolation || is_percent_array)
+                        if !continued && current_line.is_empty() {
+                            let end_offset = start_offset + line.len().to_u32() + adjustment
+                            let shared = unescaped(mut out.pool, src, start + line_from.to_u32(), start + line_to.to_u32(), quote)
+                            push(mut out, .tSTRING_CONTENT, shared, start_offset, end_offset)
+                            start_offset = end_offset
+                            adjustment = 0
+                        } else {
+                            let emit = true
+                            if continued {
+                                if is_percent_array {
+                                    let plain = rn.tokens.values.percent_array_unescape(line)
+                                    current_line.push_bytes(plain)
+                                    adjustment += 1
+                                } else {
+                                    current_line.push_bytes(chomped[..chomped.len() - 1])
+                                    adjustment += 2
+                                }
+                                emit = last_line
+                            } else {
+                                current_line.push_bytes(line)
+                            }
+                            if emit {
+                                let end_offset = start_offset + current_line.len().to_u32() + adjustment
+                                let at = out.pool.len()
+                                rn.tokens.values.unescape_into(mut out.pool, current_line, quote)
+                                let whole = pooled(out.pool, at)
+                                push(mut out, .tSTRING_CONTENT, whole, start_offset, end_offset)
+                                start_offset = end_offset
+                                current_line.clear()
+                                adjustment = 0
+                            }
+                        }
+                        line_from = line_to
+                    }
+                }
+                continue
+            }
+            rn.tokens.Kind.tSTRING_DVAR => { text = .Nil }
+            rn.tokens.Kind.tSTRING_END => {
+                if token.t == rn.tokens.prism_types.HEREDOC_END && value.ends_with(b"\n") {
+                    let newline_length: u32 = if value.ends_with(b"\r\n") { 2 } else { 1 }
+                    if heredoc_stack.len() > 0 {
+                        let h = heredoc_stack[heredoc_stack.len() - 1]
+                        text = .Slice(h.from, h.to)
+                        heredoc_stack.truncate(heredoc_stack.len() - 1)
+                    }
+                    to = stop - newline_length
+                } else if token.t == rn.tokens.prism_types.REGEXP_END {
+                    text = .Slice(start, start + first_char_len(value).to_u32())
+                    to = start + 1
+                }
+                if quote_stack.len() > 0 { quote_stack.truncate(quote_stack.len() - 1) }
+            }
+            rn.tokens.Kind.tSYMBEG => {
+                let plain = false
+                if index < length {
+                    let t = lexed[index].t
+                    plain = t != rn.tokens.prism_types.STRING_CONTENT && t != rn.tokens.prism_types.EMBEXPR_BEGIN
+                        && t != rn.tokens.prism_types.EMBVAR && t != rn.tokens.prism_types.STRING_END
+                }
+                if plain {
+                    let n = lexed[index]
+                    kind = .tSYMBOL
+                    let name = src[n.start.to_u64()..n.end.to_u64()]
+                    // `~@` and `!@` name `~` and `!`.
+                    text = if name == b"~@" || name == b"!@" { .Slice(n.start, n.start + 1) } else { .Slice(n.start, n.end) }
+                    to = n.end
+                    index += 1
+                } else {
+                    quote_stack.push(value)
+                }
+            }
+            rn.tokens.Kind.tFID => {
+                if out.tokens.len() > 0 && out.tokens[out.tokens.len() - 1].kind == .kDEF { kind = .tIDENTIFIER }
+            }
+            rn.tokens.Kind.tXSTRING_BEG | rn.tokens.Kind.tREGEXP_BEG => { quote_stack.push(value) }
+            rn.tokens.Kind.tSYMBOLS_BEG | rn.tokens.Kind.tQSYMBOLS_BEG | rn.tokens.Kind.tWORDS_BEG | rn.tokens.Kind.tQWORDS_BEG => {
+                if index < length && (lexed[index].t == rn.tokens.prism_types.WORDS_SEP || lexed[index].t == rn.tokens.prism_types.WORDS_SEP_IMPLICIT) {
+                    index += 1
+                }
+                quote_stack.push(value)
+            }
+            _ => {}
+        }
+
+        push(mut out, kind, text, from, to)
+
+        if token.t == rn.tokens.prism_types.REGEXP_END {
+            let options_end = if stop > start + 1 { stop } else { start + 1 }
+            push(mut out, .tREGEXP_OPT, .Slice(start + 1, options_end), start + 1, options_end)
+        }
+    }
+
+    if comment_newline { push(mut out, .tNL, .Nil, comment_newline_from, comment_newline_to) }
+    move out
+}
+
+/// Whether the lines after a newline ending at `p` are whitespace-only (not
+/// empty) up to one that starts with a comment: Parser's lexer then emits the
+/// newline after that comment, as it does for a comment on the next line.
+priv fn comment_after_blank_lines(src: [u8], p: u64) -> bool {
+    let at = p
+    while true {
+        let line_end = rn.tokens.values.line_end(src, at)
+        if line_end == at { return false }
+        let i = at
+        while i < line_end && (src[i] == ' ' || src[i] == '\t' || src[i] == 0x0b || src[i] == 0x0c || src[i] == '\r') { i += 1 }
+        if i < line_end { return src[i] == '#' }
+        if line_end == src.len() { return false }
+        at = line_end + 1
+    }
+    false
+}
+
+/// Length of the first character of `s` (`value[0]`).
+priv fn first_char_len(s: [u8]) -> u64 {
+    if s.len() == 0 { return 0 }
+    if s[0] < 0x80 { return 1 }
+    let n: u64 = 1
+    while n < 4 && n < s.len() && (s[n] & 0xC0) == 0x80 { n += 1 }
+    n
+}
+
+/// `token.value[/(\\{1,})\n/, 1]&.length || 0`.
+priv fn first_backslash_run_before_newline(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            let n: u64 = 1
+            while i + n < s.len() && s[i + n] == '\\' { n += 1 }
+            if i + n < s.len() && s[i + n] == '\n' { return n }
+            i += n
+        } else {
+            i += 1
+        }
+    }
+    0
+}
+
+/// `calculate_heredoc_whitespace(heredoc_token_index)`. `std.u64.MAX` stands
+/// for `Float::MAX` (no content line).
+priv fn calculate_heredoc_whitespace(src: [u8], lexed: [PTok], start: u64) -> u64 {
+    let i = start
+    let nesting_level: i64 = 0
+    // The start of the line that last lowered the result.
+    let has_previous = false
+    let previous = 0u32
+    let result = std.u64.MAX
+    while i < lexed.len() {
+        let next_token = lexed[i]
+        i += 1
+        let t = next_token.t
+        if t == rn.tokens.prism_types.HEREDOC_START || t == rn.tokens.prism_types.EMBEXPR_BEGIN {
+            if nesting_level == 0 && at_column_zero(src, next_token.start) { result = 0 }
+            nesting_level += 1
+        } else if t == rn.tokens.prism_types.HEREDOC_END || t == rn.tokens.prism_types.EMBEXPR_END {
+            nesting_level -= 1
+            if nesting_level == -1 { break }
+        } else if t == rn.tokens.prism_types.STRING_CONTENT && nesting_level == 0 && at_column_zero(src, next_token.start) {
+            let v = src[next_token.start.to_u64()..next_token.end.to_u64()]
+            let common_whitespace: u64 = 0
+            for c in v {
+                if !rn.tokens.values.is_space(c) { break }
+                if c == '\t' {
+                    common_whitespace = (common_whitespace / 8 + 1) * 8
+                } else {
+                    common_whitespace += 1
+                }
+            }
+            if common_whitespace >= result { continue }
+            if has_previous && same_line(src, previous, next_token.start) { continue }
+            let char_len: u64 = 0
+            for b in v { if (b & 0xC0) != 0x80 { char_len += 1 } }
+            let whitespace_only = common_whitespace == char_len
+                && !(i < lexed.len() && same_line(src, next_token.start, lexed[i].start))
+            if !whitespace_only {
+                result = common_whitespace
+                has_previous = true
+                previous = next_token.start
+            }
+        }
+    }
+    result
+}

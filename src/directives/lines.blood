@@ -1,0 +1,358 @@
+//! Line facts `CommentConfig` and `RedundantCopDisableDirective` need about
+//! a source: Parser's line list, which lines hold a non-comment token, and
+//! the statement extent `disable-next` directives scope to.
+namespace rn.directives.lines
+
+/// Lines are 1-based here, as upstream counts them.
+pub struct SourceLines {
+    /// Byte offset where each line starts (0-based index).
+    line_starts: Vec<u64>
+    len: u64
+    /// `buffer.source_lines.size`: one more than the number of newlines,
+    /// zero for an empty source.
+    buffer_line_count: u64
+    /// `processed_source.lines.size`: the buffer's lines up to a `__END__`.
+    lines_count_: u64
+    /// `token_line[l]`: line `l` holds a non-comment token.
+    token_line: Vec<bool>
+    /// `blank_line[i]`: buffer line `i` (0-based) is whitespace only.
+    blank_line: Vec<bool>
+}
+
+/// The number of line starts at or before `byte`: its 1-based line.
+priv fn line_number(line_starts: [u64], byte: u64) -> u64 {
+    std.slice.partition_point(line_starts, { start => start <= byte })
+}
+
+pub fn SourceLines.new(src: [u8], comments: [rn.directives.comments.Comment], data_start: Option<u64>) -> SourceLines {
+    let line_starts: Vec<u64> = [0]
+    for i in 0..src.len() {
+        if src[i] == '\n' { line_starts.push(i + 1) }
+    }
+    let buffer_line_count = if src.len() == 0 { 0 } else { line_starts.len() }
+    let lines_count_ = match data_start {
+        .Some(pos) => line_number(line_starts, pos) - 1
+        .None => buffer_line_count
+    }
+
+    // A line has a token when it has a byte that is neither whitespace nor
+    // part of a comment, before any data section. Parser's lexer emits a
+    // token for every line of a multi-line string, so string contents count.
+    let code_end = data_start ?? src.len()
+    let token_line: Vec<bool> = Vec.filled(line_starts.len() + 2, false)
+    let pos: u64 = if src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { 3 } else { 0 }
+    let ci: u64 = 0
+    // The line holding `pos`, 0-based, advanced as `pos` grows.
+    let line: u64 = 0
+    while pos < code_end {
+        if ci < comments.len() && pos >= comments[ci].begin {
+            pos = std.num.max(pos, comments[ci].end)
+            ci += 1
+            continue
+        }
+        let next_comment = if ci < comments.len() { std.num.min(comments[ci].begin, code_end) } else { code_end }
+        while pos < next_comment {
+            if !rn.directives.directive.is_space(src[pos]) {
+                while line + 1 < line_starts.len() && line_starts[line + 1] <= pos { line += 1 }
+                token_line[line + 1] = true
+                // Skip to the end of this line (or the next comment).
+                let line_end = if line + 1 < line_starts.len() { line_starts[line + 1] } else { src.len() }
+                pos = std.num.min(line_end, next_comment)
+            } else {
+                pos += 1
+            }
+        }
+    }
+    let blank_line: Vec<bool> = Vec.with_capacity(buffer_line_count)
+    for i in 0..buffer_line_count {
+        let end = if i + 1 < line_starts.len() { line_starts[i + 1] - 1 } else { src.len() }
+        let all = true
+        for j in line_starts[i]..end {
+            if !rn.directives.directive.is_space(src[j]) && src[j] != 0 {
+                all = false
+                break
+            }
+        }
+        blank_line.push(all)
+    }
+    SourceLines {
+        line_starts: move line_starts, len: src.len(), buffer_line_count, lines_count_,
+        token_line: move token_line, blank_line: move blank_line,
+    }
+}
+
+/// `processed_source.lines.size`
+pub fn SourceLines.lines_count(self_: SourceLines) -> i64 { self_.lines_count_.to_i64() }
+
+/// 1-based line of a byte offset (`Parser::Source::Buffer#line_for_position`).
+pub fn SourceLines.line_of(self_: SourceLines, byte: u64) -> i64 {
+    line_number(self_.line_starts, byte).to_i64()
+}
+
+pub fn SourceLines.line_start(self_: SourceLines, line: i64) -> u64 { self_.line_starts[(line - 1).to_u64()] }
+
+/// `comment_only_line?`: no non-comment token on the line.
+pub fn SourceLines.comment_only_line(self_: SourceLines, line: i64) -> bool {
+    if line < 1 { return true }
+    let l = line.to_u64()
+    !(l < self_.token_line.len() && self_.token_line[l])
+}
+
+/// The 0-based index `Array#fetch` reads for `line`, where line 0 is the
+/// last line.
+priv fn SourceLines.index_of(self_: SourceLines, line: i64) -> Option<u64> {
+    let count = self_.buffer_line_count.to_i64()
+    let idx = if line < 1 { count + line - 1 } else { line - 1 }
+    if idx < 0 || idx >= count { .None } else { .Some(idx.to_u64()) }
+}
+
+/// The text of `buffer.source_line(line)` as a byte range (without the
+/// newline). Like `Array#fetch`, line 0 is the last line.
+pub fn SourceLines.source_line(self_: SourceLines, line: i64) -> Option<(u64, u64)> {
+    let .Some(idx) = self_.index_of(line) else { return .None }
+    let end = if idx + 1 < self_.line_starts.len() { self_.line_starts[idx + 1] - 1 } else { self_.len }
+    .Some((self_.line_starts[idx], end))
+}
+
+/// `source_line(line).blank?` (a CRLF line's `\r` counts as blank).
+/// Like `source_line`, line 0 is the last line.
+pub fn SourceLines.blank(self_: SourceLines, line: i64) -> bool {
+    match self_.index_of(line) {
+        .Some(idx) => self_.blank_line[idx]
+        .None => false
+    }
+}
+
+/// The node line extents `CommentConfig#statement_bounds_at` looks at,
+/// reconstructed from Prism's tree in the shape of the Parser AST that
+/// upstream walks (see `NodeLines`).
+pub struct StatementIndex {
+    nodes: Vec<NodeLines>
+    /// line -> index of the node starting there with the greatest last line
+    /// (the first in pre-order on ties, as `max_by` picks).
+    best: Vec<Option<u64>>
+}
+
+/// One Parser-AST node: first and last line of its expression, and the
+/// greatest line its subtree reaches (a heredoc reaches its terminator).
+@derive(Copy)
+pub struct NodeLines {
+    first: i64
+    last: i64
+    sub_end: i64
+}
+
+/// An open node: `close` is the number of the first node past its extent.
+@derive(Copy)
+priv struct Frame {
+    close: u32
+    node: u64
+    max_end: i64
+}
+
+priv struct Builder {
+    nodes: Vec<NodeLines>
+    best: Vec<Option<u64>>
+    frames: Vec<Frame>
+}
+
+priv fn Builder.push_node(mut b: Builder, close: u32, first: i64, last: i64, reach: i64) {
+    let idx = b.nodes.len()
+    b.nodes.push(NodeLines { first, last, sub_end: last })
+    if first >= 0 {
+        let f = first.to_u64()
+        while b.best.len() <= f { b.best.push(.None) }
+        let replace = match b.best[f] {
+            .Some(other) => b.nodes[other].last < last
+            .None => true
+        }
+        if replace { b.best[f] = .Some(idx) }
+    }
+    b.frames.push(Frame { close, node: idx, max_end: std.num.max(last, reach) })
+}
+
+priv fn Builder.pop(mut b: Builder) {
+    let n = b.frames.len()
+    if n == 0 { return }
+    let frame = b.frames[n - 1]
+    b.frames.truncate(n - 1)
+    b.nodes[frame.node].sub_end = frame.max_end
+    if n > 1 { b.frames[n - 2].max_end = std.num.max(b.frames[n - 2].max_end, frame.max_end) }
+}
+
+/// One pass over the nodes in preorder, which is the order Prism's visitor
+/// takes. Nodes the visitor reaches through a typed field have no Parser node
+/// of their own, except `begin`, `rescue` and block arguments.
+pub fn StatementIndex.new(parse: prism.Tree) -> StatementIndex {
+    let walk = rn.cops.nodes.NodeIndex.of_tree(parse)
+    let b = Builder { nodes: [], best: [], frames: [] }
+    for i in 0..walk.len() {
+        let id = i.to_u32()
+        while !b.frames.is_empty() && b.frames[b.frames.len() - 1].close <= id { b.pop() }
+        enter(mut b, parse, walk.node(id), walk.end(id), walk.entered(id))
+    }
+    while !b.frames.is_empty() { b.pop() }
+    let nodes = std.mem.take(mut b.nodes)
+    let best = std.mem.take(mut b.best)
+    StatementIndex { nodes: move nodes, best: move best }
+}
+
+/// `statement_bounds_at(line)`.
+pub fn StatementIndex.bounds_at(self_: StatementIndex, line: i64) -> (i64, i64) {
+    if line >= 0 && line.to_u64() < self_.best.len() {
+        if self_.best[line.to_u64()] is .Some(i) { return (line, self_.nodes[i].sub_end) }
+    }
+    (line, line)
+}
+
+/// Prism's line of a byte offset.
+priv fn line_at(t: prism.Tree, byte: u64) -> i64 {
+    std.slice.partition_point(t.line_offsets.view_of(), { start => start.to_u64() <= byte }).to_i64()
+}
+
+priv fn start_line(t: prism.Tree, loc: prism.Location) -> i64 { line_at(t, loc.start()) }
+
+priv fn end_line(t: prism.Tree, loc: prism.Location) -> i64 { line_at(t, loc.end()) }
+
+priv fn enter(mut b: Builder, t: prism.Tree, node: prism.Node, close: u32, entered: bool) {
+    let loc = node.location()
+    match node.kind() {
+        // No Parser node, or Parser's `begin` (sequences, parentheses,
+        // interpolation), which `statement_start_line?` skips; or a Prism
+        // node standing for Parser children (`else`/`ensure` bodies, the
+        // `do ... end` of a block, whose Parser node is the call's).
+        .ProgramNode | .StatementsNode | .ArgumentsNode | .ParenthesesNode | .EmbeddedStatementsNode => {}
+        .BlockNode | .ElseNode | .EnsureNode | .ParametersNode | .NumberedParametersNode | .ItParametersNode => {}
+        .BeginNode => {
+            let .Some(begin) = node.as_begin_node() else { return }
+            // A body with `rescue`/`ensure` but no `begin` has only the
+            // `rescue`/`ensure` nodes added by `enter_clauses`.
+            if entered && begin.begin_keyword_loc().is_some() {
+                b.push_node(close, start_line(t, loc), end_line(t, loc), std.i64.MIN)
+            }
+            enter_clauses(mut b, t, begin, close)
+        }
+        .RescueNode => {
+            let .Some(r) = node.as_rescue_node() else { return }
+            let lines = resbody_lines(t, r)
+            let until = match r.subsequent() {
+                .Some(next) => next.as_node().index()
+                .None => close
+            }
+            b.push_node(until, lines.0, lines.1, std.i64.MIN)
+        }
+        .BlockArgumentNode => b.push_node(close, start_line(t, loc), end_line(t, loc), std.i64.MIN)
+        .IfNode => {
+            if !entered { return }
+            let .Some(n) = node.as_if_node() else { return }
+            let elsif = match n.if_keyword_loc() {
+                .Some(k) => std.text.from_utf8_lossy(k.as_slice()) == "elsif"
+                .None => false
+            }
+            let last = if elsif { elsif_last_line(t, n) } else { end_line(t, loc) }
+            b.push_node(close, start_line(t, loc), last, std.i64.MIN)
+        }
+        _ => {
+            if !entered { return }
+            let reach = heredoc_end_line(t, node) ?? std.i64.MIN
+            b.push_node(close, start_line(t, loc), end_line(t, loc), reach)
+        }
+    }
+}
+
+/// The `ensure` and `rescue` nodes Parser wraps a body in.
+priv fn enter_clauses(mut b: Builder, t: prism.Tree, begin: prism.BeginNode, close: u32) {
+    let body = body_lines(t, begin.statements())
+    let rescue_lines: Option<(i64, i64)> = .None
+    if begin.rescue_clause() is .Some(r) {
+        let first = match body {
+            .Some(l) => l.0
+            .None => start_line(t, r.keyword_loc())
+        }
+        let last = match begin.else_clause() {
+            .Some(e) => match body_lines(t, e.statements()) {
+                .Some(l) => l.1
+                .None => start_line(t, e.else_keyword_loc())
+            }
+            .None => last_resbody_end(t, r)
+        }
+        rescue_lines = .Some((first, last))
+    }
+    let ensure_at = close
+    if begin.ensure_clause() is .Some(e) {
+        ensure_at = e.as_node().index()
+        let keyword = start_line(t, e.ensure_keyword_loc())
+        let first = match rescue_lines {
+            .Some(l) => l.0
+            .None => match body {
+                .Some(l) => l.0
+                .None => keyword
+            }
+        }
+        let last = match body_lines(t, e.statements()) {
+            .Some(l) => l.1
+            .None => keyword
+        }
+        b.push_node(close, first, last, std.i64.MIN)
+    }
+    if rescue_lines is .Some(l) { b.push_node(ensure_at, l.0, l.1, std.i64.MIN) }
+}
+
+/// Parser's `last_line` of an `elsif` node, which ends with its last branch
+/// (Prism's runs to the outer `end`).
+priv fn elsif_last_line(t: prism.Tree, n: prism.IfNode) -> i64 {
+    if n.subsequent() is .Some(sub) {
+        if sub.as_else_node() is .Some(e) {
+            return match e.statements() {
+                .Some(s) => end_line(t, s.location())
+                .None => start_line(t, e.else_keyword_loc())
+            }
+        }
+        if sub.as_if_node() is .Some(i) { return elsif_last_line(t, i) }
+    }
+    if n.statements() is .Some(s) { return end_line(t, s.location()) }
+    if n.then_keyword_loc() is .Some(k) { return end_line(t, k) }
+    end_line(t, n.predicate().location())
+}
+
+/// The heredoc terminator's line, when the node is a heredoc.
+priv fn heredoc_end_line(t: prism.Tree, node: prism.Node) -> Option<i64> {
+    if node.as_string_node() is .Some(n) { return heredoc_terminator(t, n.opening_loc(), n.closing_loc()) }
+    if node.as_interpolated_string_node() is .Some(n) { return heredoc_terminator(t, n.opening_loc(), n.closing_loc()) }
+    if node.as_x_string_node() is .Some(n) { return heredoc_terminator(t, .Some(n.opening_loc()), .Some(n.closing_loc())) }
+    if node.as_interpolated_x_string_node() is .Some(n) { return heredoc_terminator(t, .Some(n.opening_loc()), .Some(n.closing_loc())) }
+    .None
+}
+
+priv fn heredoc_terminator(t: prism.Tree, opening: Option<prism.Location>, closing: Option<prism.Location>) -> Option<i64> {
+    let .Some(open) = opening else { return .None }
+    let text = open.as_slice()
+    if !(text.len() >= 2 && text[0] == '<' && text[1] == '<') { return .None }
+    let .Some(close) = closing else { return .None }
+    .Some(start_line(t, close))
+}
+
+/// Parser's `resbody` extent: the `rescue` keyword through the body, or
+/// the last thing present before it.
+priv fn resbody_lines(t: prism.Tree, r: prism.RescueNode) -> (i64, i64) {
+    let first = start_line(t, r.keyword_loc())
+    if r.statements() is .Some(s) { return (first, end_line(t, s.location())) }
+    if r.then_keyword_loc() is .Some(k) { return (first, end_line(t, k)) }
+    if r.reference() is .Some(v) { return (first, end_line(t, v.location())) }
+    if r.exceptions().last() is .Some(e) { return (first, end_line(t, e.location())) }
+    (first, end_line(t, r.keyword_loc()))
+}
+
+priv fn last_resbody_end(t: prism.Tree, r: prism.RescueNode) -> i64 {
+    match r.subsequent() {
+        .Some(next) => last_resbody_end(t, next)
+        .None => resbody_lines(t, r).1
+    }
+}
+
+/// The first and last lines of a statements body, when it has statements.
+priv fn body_lines(t: prism.Tree, s: Option<prism.StatementsNode>) -> Option<(i64, i64)> {
+    let .Some(n) = s else { return .None }
+    if n.body().is_empty() { return .None }
+    .Some((start_line(t, n.location()), end_line(t, n.location())))
+}

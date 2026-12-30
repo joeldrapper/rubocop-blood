@@ -1,0 +1,217 @@
+namespace rn.cops.style_multiline_method_signature
+
+pub const COP_NAME: str = "Style/MultilineMethodSignature"
+
+pub const MSG: str = "Avoid multi-line method signatures."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineMethodSignature), notes: "Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending)." }
+
+@derive(Copy)
+pub struct MultilineMethodSignature {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `max_line_length`: `nil` when `Layout/LineLength` is disabled.
+    max_line_length: Option<f64>
+}
+
+pub fn MultilineMethodSignature.name(self_: MultilineMethodSignature) -> str from {} { COP_NAME }
+
+pub fn MultilineMethodSignature.configure(self_: MultilineMethodSignature, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let max_line_length = Option<f64>.None
+    if config.cop_enabled_in_config("Layout/LineLength") {
+        let ll = config.for_cop_owned("Layout/LineLength")
+        max_line_length = Option.Some(match ll.get("Max") {
+            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 120.0
+            .Some(rn.config.value.Value.Int(i)) => i.to_f64()
+            .Some(rn.config.value.Value.Float(f)) if f.is_finite() => f
+            .Some(other) => {
+                return .Err("unsupported Layout/LineLength Max ${other.inspect()}")
+            }
+        })
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleMultilineMethodSignature(Box.new(Configured { max_line_length })))
+}
+
+pub fn MultilineMethodSignature.native_autocorrect(self_: MultilineMethodSignature) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Visitor { max_line_length: self_.max_line_length, offenses: Vec.new() }, VisitorCx { source: file.source })
+    for (_, node) in file.nodes().of(prism.Kind.DefNode) { v.check(v_cx, rs.opt.unwrap(node.as_def_node())) }
+    v.offenses
+}
+
+/// What [Visitor] reads but never changes.
+@derive(Copy)
+pub struct VisitorCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Visitor {
+    max_line_length: Option<f64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Ruby's `String#strip` (whitespace and NUL at both ends).
+pub fn ruby_strip(s: str) -> view str { rs.text.trim_matches_by(s, { x0_ => ruby_strip_ws(x0_) }) }
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// The Parser `args` children of a def's parameters, in source order.
+pub fn parameter_ranges(params: prism.ParametersNode) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    rs.seq.extend(mut out, ({
+        let o1_: Vec<(u64, u64)> = []
+        for n in params.requireds().iter() {
+            let x2_ = range(n)
+            o1_.push(x2_)
+        }
+        o1_
+    }))
+    rs.seq.extend(mut out, ({
+        let o3_: Vec<(u64, u64)> = []
+        for n in params.optionals().iter() {
+            let x4_ = range(n)
+            o3_.push(x4_)
+        }
+        o3_
+    }))
+    if params.rest() is .Some(n) { out.push(range(n)) }
+    rs.seq.extend(mut out, ({
+        let o5_: Vec<(u64, u64)> = []
+        for n in params.posts().iter() {
+            let x6_ = range(n)
+            o5_.push(x6_)
+        }
+        o5_
+    }))
+    rs.seq.extend(mut out, ({
+        let o7_: Vec<(u64, u64)> = []
+        for n in params.keywords().iter() {
+            let x8_ = range(n)
+            o7_.push(x8_)
+        }
+        o7_
+    }))
+    if params.keyword_rest() is .Some(n) { out.push(range(n)) }
+    if params.block() is .Some(n) {
+        let l = n.location()
+        out.push((l.start(), l.end()))
+    }
+    out.sort()
+    out
+}
+
+pub fn Visitor.line0(self_: Visitor, self__cx: VisitorCx, byte: u64) -> u64 { self__cx.source.line_index().line_of(byte) }
+
+pub fn Visitor.check(mut self_: Visitor, self__cx: VisitorCx, node: prism.DefNode) {
+    let .Some(params) = node.parameters() else { return }
+    let args = parameter_ranges(params)
+    if args.is_empty() { return }
+    let (.Some(lparen), .Some(rparen)) = (node.lparen_loc(), node.rparen_loc()) else { return }
+    let (lp_b, lp_e) = (lparen.start(), lparen.end())
+    let (rp_b, rp_e) = (rparen.start(), rparen.end())
+    let loc = node.location()
+    let (def_b, def_e) = (loc.start(), loc.end())
+    let opening_line = self_.line0(self__cx, def_b)
+    let closing_line = self_.line0(self__cx, rp_e)
+    if opening_line == closing_line { return }
+    if args.any({ p11_ =>
+        let (b, e) = p11_
+        self_.line0(self__cx, b) != self_.line0(self__cx, e)
+    }) { return }
+    if self_.correction_exceeds_max_line_length(self__cx, def_b, rp_e) { return }
+    let corrector = self_.autocorrect(self__cx, node, args, (lp_b, lp_e), (rp_b, rp_e), opening_line)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: def_b, end: def_e, correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn Visitor.correction_exceeds_max_line_length(self_: Visitor, self__cx: VisitorCx, def_b: u64, args_e: u64) -> bool {
+    let .Some(max) = self_.max_line_length else { return false }
+    let column = self__cx.source.line_index().line_col(def_b).1
+    let signature = self__cx.source.text(def_b, args_e)
+    // `gsub(/\s+/, ' ').length`
+    let width: u64 = 0
+    let in_ws: bool = false
+    for c in rs.text.chars(signature) {
+        let ws = match c {
+            ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+            _ => false
+        }
+        if !(ws && in_ws) { width += 1 }
+        in_ws = ws
+    }
+    (column + width).to_f64() > max
+}
+
+pub fn Visitor.autocorrect(self_: Visitor, self__cx: VisitorCx, node: prism.DefNode, args: [(u64, u64)], lparen: (u64, u64), rparen: (u64, u64), opening_line: u64) -> Option<rn.corrector.Corrector> {
+    let raw = self__cx.source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let joined = rs.seq.join(({
+        let o13_: Vec<str> = []
+        for (b, e) in args {
+            let x12_ = self__cx.source.text(b, e).clone()
+            o13_.push(x12_)
+        }
+        o13_
+    }), ", ")
+    let last_line0 = self_.line0(self__cx, rparen.1)
+    let last_line_text = self__cx.source.line_text(last_line0)
+    let last_line_source = ruby_strip(last_line_text)
+    if last_line_source.starts_with(")") {
+        joined.push(last_line_source)
+        let (b, e) = self_.whole_line_with_newline(self__cx, self_.line0(self__cx, rparen.0))
+        (match rs.res.ok(corrector.remove(b, e)) { .Some(t14_) => t14_, .None => return .None })
+    }
+    // range_with_surrounding_space(arguments_range, side: :left)
+    let begin = args[0].0
+    while begin > 0 && match (raw[begin - 1]) {
+        ' ' | '\t' => true
+        _ => false
+    } { begin -= 1 }
+    while begin > 0 && raw[begin - 1] == '\n' {
+        begin -= 1
+        // The CR of a CRLF is not a character of the buffer.
+        if begin > 0 && raw[begin - 1] == '\r' { begin -= 1 }
+    }
+    let end = args[args.len() - 1].1
+    if self_.line0(self__cx, begin) != opening_line {
+        let kw_e = node.def_keyword_loc().end()
+        let prefix = self__cx.source.text(kw_e, lparen.0)
+        let text = " ${ruby_strip(prefix)}"
+        (match rs.res.ok(corrector.replace(kw_e, lparen.0, text)) { .Some(t15_) => t15_, .None => return .None })
+    }
+    (match rs.res.ok(corrector.remove(begin, end)) { .Some(t16_) => t16_, .None => return .None })
+    (match rs.res.ok(corrector.insert_after(lparen.0, lparen.1, joined)) { .Some(t17_) => t17_, .None => return .None })
+    .Some(move corrector)
+}
+
+/// `range_by_whole_lines(range, include_final_newline: true)` for a
+/// range on the 0-based line `line0`, in raw bytes: the line as
+/// `Buffer#source_line` has it, plus one buffer character.
+pub fn Visitor.whole_line_with_newline(self_: Visitor, self__cx: VisitorCx, line0: u64) -> (u64, u64) {
+    let raw = self__cx.source.raw
+    let idx = self__cx.source.line_index()
+    let start = idx.line_start(line0)
+    // The buffer turns CRLF into LF, so only the CR of the final CRLF
+    // leaves the line; a lone CR stays in it.
+    let end = if line0 + 1 < idx.line_count() {
+        let e = idx.line_start(line0 + 1) - 1
+        if e > start && raw[e - 1] == '\r' { e -= 1 }
+        e
+    } else { raw.len() }
+    // One more character, clipped to the buffer.
+    let next = if rs.seq.get(raw, end) == Option.Some('\r') && rs.seq.get(raw, end + 1) == Option.Some('\n') { end + 2 } else { end + 1 }
+    (start, std.num.min(next, raw.len()))
+}
+
+pub fn ruby_strip_ws(c: u32) -> bool {
+    match c {
+        '\0' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' => true
+        _ => false
+    }
+}

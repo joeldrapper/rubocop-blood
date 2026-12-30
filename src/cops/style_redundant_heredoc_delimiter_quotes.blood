@@ -1,0 +1,148 @@
+namespace rn.cops.style_redundant_heredoc_delimiter_quotes
+
+pub const COP_NAME: str = "Style/RedundantHeredocDelimiterQuotes"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantHeredocDelimiterQuotes), notes: "0 diffs: spec corpus, copdiff default/src repos (90 offenses), repo difftest, full spec suite (67), autocorrect -a/-A on repos and mini spec corpus; edge cases (CRLF, Shift_JIS, binary, nested, adjacent heredocs)" }
+
+@derive(Copy)
+pub struct RedundantHeredocDelimiterQuotes {
+
+}
+
+pub fn RedundantHeredocDelimiterQuotes.name(self_: RedundantHeredocDelimiterQuotes) -> str from {} { COP_NAME }
+
+pub fn RedundantHeredocDelimiterQuotes.configure(self_: RedundantHeredocDelimiterQuotes, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantHeredocDelimiterQuotesCfg(Box.new(Cfg {})))
+}
+
+pub fn RedundantHeredocDelimiterQuotes.native_autocorrect(self_: RedundantHeredocDelimiterQuotes) -> bool { true }
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if !({
+        let o1_ = false
+        for x0_ in rs.bytes.windows(file.source.raw, 2) {
+            let w = x0_
+            if (w == b"<<") {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    }) { return [] }
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode]) { w.on_node(w_cx, nodes.node(id)) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Ruby's `String#strip`: `\0` and whitespace off both ends.
+pub fn ruby_strip(s: str) -> view str {
+    rs.text.trim_matches_by(s, { c => match c {
+        '\0' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    } })
+}
+
+/// `STRING_INTERPOLATION_OR_ESCAPED_CHARACTER_PATTERN`: `/#(\{|@|\$)|\\/`.
+pub fn interpolation_or_escape(body: str) -> bool {
+    let b = rs.text.bytes(body)
+    rs.seq.contains(b, '\\') || ({
+        let o3_ = false
+        for x2_ in rs.bytes.windows(b, 2) {
+            let w = x2_
+            if (w[0] == '#' && match (w[1]) {
+                '{' | '@' | '$' => true
+                _ => false
+            }) {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    })
+}
+
+pub fn Walker.on_heredoc(mut self_: Walker, self__cx: WalkerCx, opening: prism.Location, closing: Option<prism.Location>, first: u64) {
+    let open = opening.as_slice()
+    // `heredoc_type`: `<<` plus an optional `~`/`-`.
+    let type_len = if match (rs.seq.get(open, 2)) {
+        .Some('~' | '-') => true
+        _ => false
+    } { 3 } else { 2 }
+    let quote = match rs.seq.get(open, type_len) {
+        .Some(q) if (q is '\'' | '"') => q
+        _ => return
+    }
+    let .Some(closing) = closing else { return }
+    let raw = self__cx.src.raw
+    let end_begin = closing.start()
+    let end_end = closing.end()
+    if end_end > end_begin && raw[end_end - 1] == '\n' {
+        end_end -= 1
+        if end_end > end_begin && raw[end_end - 1] == '\r' { end_end -= 1 }
+    }
+    let end_source = self__cx.src.text(end_begin, end_end)
+    let delimiter = ruby_strip(end_source)
+    if !({
+        let o5_ = true
+        for x4_ in rs.text.bytes(delimiter) {
+            let c = x4_
+            if !(rs.byte.is_ascii_alphanumeric(c) || c == '_') {
+                o5_ = false
+                break
+            }
+        }
+        o5_
+    }) { return }
+    if quote == '\'' {
+        let body_begin = rn.cops.util.line_start_of(self__cx.src, std.num.min(first, end_begin))
+        if interpolation_or_escape(self__cx.src.text(body_begin, end_begin)) { return }
+    }
+    // `delimiter_string`: the opener's word between the quotes.
+    let word = open[type_len + 1..std.num.max(rs.num.saturating_sub(open.len(), 1), type_len + 1)]
+    let replacement = open[..type_len].to_vec()
+    rs.bytes.extend(mut replacement, word)
+    let replacement = std.text.from_utf8_lossy(replacement).clone()
+    let message = "Remove the redundant heredoc delimiter quotes, use `${replacement}` instead."
+    let (begin, end) = (opening.start(), opening.end())
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+pub fn heredoc_opening(opening: Option<prism.Location>) -> Option<prism.Location> {
+    (match opening { .Some(x6_) if (match x6_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x6_), _ => Option<prism.Location>.None })
+}
+
+/// Where the first of `parts` starts (the closing's start when there are
+/// none, i.e. an empty body).
+pub fn first_part_start(parts: prism.NodeList, closing: Option<prism.Location>) -> u64 {
+    ((match (match parts.first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None }) { .Some(x7_) => Option.Some(x7_), .None => (match closing { .Some(c) => Option.Some(c.start()), .None => Option<u64>.None }) }) ?? 0)
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, n: prism.Node) {
+    if n.as_string_node() is .Some(node) {
+        if heredoc_opening(node.opening_loc()) is .Some(opening) {
+            self_.on_heredoc(self__cx, opening, node.closing_loc(), node.content_loc().start())
+        }
+    } else if n.as_interpolated_string_node() is .Some(node) && heredoc_opening(node.opening_loc()) is .Some(opening) {
+        let closing = node.closing_loc()
+        let first = first_part_start(node.parts(), closing)
+        self_.on_heredoc(self__cx, opening, closing, first)
+    }
+}

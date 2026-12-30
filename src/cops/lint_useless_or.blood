@@ -1,0 +1,100 @@
+namespace rn.cops.lint_useless_or
+
+pub const COP_NAME: str = "Lint/UselessOr"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessOr), notes: "spec corpus (70), 5 repos own/default config and with the cop enabled (46/23 offenses), -a/-A autocorrect on rails, mastodon, discourse all 0 diffs" }
+
+pub const TRUTHY_RETURN_VALUE_METHODS: [[u8]; 14] = [b"to_a", b"to_c", b"to_d", b"to_i", b"to_f", b"to_h", b"to_r", b"to_s", b"to_sym", b"intern", b"inspect", b"hash", b"object_id", b"__id__"]
+
+@derive(Copy)
+pub struct UselessOr {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn UselessOr.name(self_: UselessOr) -> str from {} { COP_NAME }
+
+pub fn UselessOr.configure(self_: UselessOr, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUselessOrCfg(Box.new(Cfg {})))
+}
+
+pub fn UselessOr.native_autocorrect(self_: UselessOr) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source })
+    for (_, node) in file.nodes().of(prism.Kind.OrNode) { w.on_or(w_cx, rs.opt.unwrap(node.as_or_node())) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `truthy_return_value_method?`: `(send _ %TRUTHY_RETURN_VALUE_METHODS)`.
+pub fn truthy_return_value_method(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none() && rs.seq.contains(TRUTHY_RETURN_VALUE_METHODS, call.name().as_slice())
+}
+
+/// The `or` nodes whose Parser parent (after skipping one `begin`) is the
+/// `or` owning `child`.
+pub fn child_ors(child: prism.Node, mut out: Vec<prism.OrNode>) {
+    if child.as_or_node() is .Some(or) { out.push(or) } else if child.as_parentheses_node() is .Some(parens) && parens.body() is .Some(body) {
+        match body.as_statements_node() {
+            .Some(stmts) => rs.seq.extend(mut out, ({
+                let o0_: Vec<prism.OrNode> = []
+                for s in stmts.body().iter() {
+                    let .Some(x1_) = s.as_or_node() else { continue }
+                    o0_.push(x1_)
+                }
+                o0_
+            }))
+            .None => rs.seq.extend_opt(mut out, body.as_or_node())
+        }
+    }
+}
+
+pub fn Walker.range(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+pub fn Walker.report_offense(mut self_: Walker, self__cx: WalkerCx, or_node: prism.OrNode, truthy_node: prism.Node) {
+    let begin = or_node.operator_loc().start()
+    let rhs = or_node.right()
+    let (_, end) = Walker.range(rhs)
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let (tb, te) = Walker.range(truthy_node)
+    let (rb, re) = Walker.range(rhs)
+    let message = "`${self__cx.src.text(rb, re)}` will never evaluate because `${self__cx.src.text(tb, te)}` always returns a truthy value."
+    let (lb, le) = Walker.range(or_node.left())
+    let replacement: Vec<u8> = []
+    self__cx.src.buffer_bytes(lb, le, mut replacement)
+    let loc = or_node.location()
+    let edit = rn.offense.Edit { begin: loc.start(), end: loc.end(), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+/// `on_or` for `node` itself, then the second branch of `on_or` for each
+/// `or` whose parent is `node`, in traversal order.
+pub fn Walker.on_or(mut self_: Walker, self__cx: WalkerCx, node: prism.OrNode) {
+    let lhs = node.left()
+    if truthy_return_value_method(lhs) { self_.report_offense(self__cx, node, lhs) }
+    let children: Vec<prism.OrNode> = []
+    child_ors(node.left(), mut children)
+    child_ors(node.right(), mut children)
+    for child in children {
+        let rhs = child.right()
+        if !truthy_return_value_method(child.left()) && truthy_return_value_method(rhs) { self_.report_offense(self__cx, node, rhs) }
+    }
+}

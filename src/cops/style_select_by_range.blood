@@ -1,0 +1,229 @@
+namespace rn.cops.style_select_by_range
+
+pub const COP_NAME: str = "Style/SelectByRange"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSelectByRange), status: rn.cops.Status.Verified, notes: "0 diffs (re-verified 2026-12-05): spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), edge cases (block/numblock/itblock, csend, hash receivers, negations, CRLF, UTF-8, heredocs, nested clobbering) under Ruby 2.6/2.7/3.3/3.4 targets; `between?` accepts any two Parser arguments (splats, block passes, keyword hashes), whose sources build the corrected range, as upstream; `it` blocks are itblocks only for Ruby >= 3.4 under parser_prism (Parser reads `it` as a call); the correction keeps a binary file's bytes" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SelectByRange {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// `it` blocks are `itblock`s only for Ruby >= 3.4 under Prism; the
+    /// Parser gem reads `it` as a method call, so the block is a plain one
+    /// without arguments.
+    itblock: bool
+}
+
+pub fn SelectByRange.name(self_: SelectByRange) -> str from {} { COP_NAME }
+
+pub fn SelectByRange.configure(self_: SelectByRange, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleSelectByRange(Box.new(Configured { ruby, itblock: config.it_block() })))
+}
+
+pub fn SelectByRange.native_autocorrect(self_: SelectByRange) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { cfg: self_, file })
+    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const SELECT_METHODS: [[u8]; 3] = [b"select", b"filter", b"find_all"]
+
+pub const FIND_METHODS: [[u8]; 2] = [b"find", b"detect"]
+
+/// The range check found in a block body.
+@derive(Copy)
+pub struct RangeCheck {
+    negated: bool
+    /// The `between?` or `cover?`/`include?` send (negation unwrapped).
+    inner: prism.CallNode
+}
+
+/// A Parser `send` (not `csend`, not wrapped in a literal block).
+pub fn plain_send(node: prism.Node) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    (if (!c.is_safe_navigation() && rn.cops.util.shapes.literal_block(c).is_none()) { Option.Some(c) } else { Option<prism.CallNode>.None })
+}
+
+/// The single child of a Parser `begin` for parentheses: `(expr)`.
+pub fn paren_single(node: prism.Node) -> Option<prism.Node> {
+    let p = (match node.as_parentheses_node() { .Some(t1_) => t1_, .None => return .None })
+    let body = (match p.body() { .Some(t2_) => t2_, .None => return .None })
+    match body.as_statements_node() {
+        .Some(s) => {
+            let list = s.body()
+            if list.len() != 1 { return .None }
+            list.first()
+        }
+        .None => .Some(body)
+    }
+}
+
+/// `(lvar name)`: the name of a local variable read (`it` in an itblock is
+/// `(lvar :it)` in the Parser AST upstream builds for Ruby >= 3.4).
+pub fn lvar_name(node: prism.Node) -> Option<Vec<u8>> {
+    if node.as_local_variable_read_node() is .Some(l) { return .Some(l.name().as_slice().to_vec()) }
+    (match node.as_it_local_variable_read_node() { .Some(_) => Option<Vec<u8>>.Some(b"it".to_vec()), .None => Option<Vec<u8>>.None })
+}
+
+pub fn is_range(node: prism.Node) -> bool { node.as_range_node().is_some() }
+
+/// `(send (lvar name) :between? _ _)` or
+/// `(send {range (begin range)} {:cover? :include?} (lvar name))`.
+pub fn range_check_call(node: prism.Node, name: [u8]) -> Option<prism.CallNode> {
+    let c = (match plain_send(node) { .Some(t3_) => t3_, .None => return .None })
+    let recv = (match c.receiver() { .Some(t4_) => t4_, .None => return .None })
+    let args = rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())
+    match c.name().as_slice() {
+        k5_ if k5_ == b"between?" => {
+            (if (args.len() == 2 && (match lvar_name(recv) { .Some(n) => n == name, .None => false })) { Option.Some(c) } else { Option<prism.CallNode>.None })
+        }
+        k6_ if (k6_ == b"cover?" || k6_ == b"include?") => {
+            let range_recv = is_range(recv) || (match paren_single(recv) { .Some(n) => is_range(n), .None => false })
+            (if (range_recv && args.len() == 1 && (match lvar_name(args[0]) { .Some(n) => n == name, .None => false })) { Option.Some(c) } else { Option<prism.CallNode>.None })
+        }
+        _ => .None
+    }
+}
+
+/// The range check in `body`, possibly negated: `(send X :!)` with `X` the
+/// check or `(begin check)`.
+pub fn range_check(body: prism.Node, name: [u8]) -> Option<RangeCheck> {
+    if range_check_call(body, name) is .Some(inner) { return .Some(RangeCheck { negated: false, inner }) }
+    let not = (match plain_send(body) { .Some(t7_) => t7_, .None => return .None })
+    if not.name().as_slice() != b"!" || !rn.cops.util.parser_eq.parser_args(not.arguments(), not.block()).is_empty() { return .None }
+    let recv = (match not.receiver() { .Some(t8_) => t8_, .None => return .None })
+    let operand = if recv.as_parentheses_node().is_some() {
+        (match paren_single(recv) { .Some(t9_) => t9_, .None => return .None })
+    } else { recv }
+    .Some(RangeCheck { negated: true, inner: (match range_check_call(operand, name) { .Some(t10_) => t10_, .None => return .None }) })
+}
+
+pub fn Checker.kind(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> rn.cops.util.shapes.BlockKind {
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Numblock if self__cx.cfg.ruby >= 2.7 => rn.cops.util.shapes.BlockKind.Numblock
+        rn.cops.util.shapes.BlockKind.Itblock if self__cx.cfg.itblock => rn.cops.util.shapes.BlockKind.Itblock
+        _ => rn.cops.util.shapes.BlockKind.Block
+    }
+}
+
+/// `node.source` as the bytes upstream writes back: UTF-8 re-encoded,
+/// CRLF as LF, and a binary file's bytes as they are.
+pub fn Checker.source_bytes(self_: Checker, self__cx: CheckerCx, node: prism.Node, mut out: Vec<u8>) {
+    let l = node.location()
+    self__cx.file.source.buffer_bytes(l.start(), l.end(), mut out)
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    let method = node.name().as_slice()
+    let is_select = rs.seq.contains(SELECT_METHODS, method)
+    let is_find = rs.seq.contains(FIND_METHODS, method)
+    if !is_select && !is_find && method != b"reject" { return }
+    let .Some(sel) = node.message_loc() else { return }
+    let .Some(block) = rn.cops.util.shapes.literal_block(node) else { return }
+    if node.receiver() is .Some(recv) && self_.receiver_allowed(self__cx, recv) { return }
+    let .Some(check) = self_.extract_check(self__cx, block) else { return }
+    let negated = check.negated
+    let (grep, suffix) = match (is_select, is_find) {
+        (true, _) => (if negated { "grep_v" } else { "grep" }, "")
+        (_, true) => (if negated { "grep_v" } else { "grep" }, ".first")
+        _ => (if negated { "grep" } else { "grep_v" }, "")
+    }
+    let replacement = if suffix.is_empty() { grep.clone() } else { "${grep}(...)${suffix}" }
+    let message = "Prefer `${replacement}` to `${std.text.from_utf8_lossy(method)}` with a range check."
+    let corrected = std.bytes.of_str("${grep}(")
+    self_.find_range(self__cx, check.inner, mut corrected)
+    rs.bytes.extend(mut corrected, ")${suffix}")
+    let begin = node.location().start()
+    let end = node.location().end()
+    let edit = rn.offense.Edit { begin: sel.start(), end: block.location().end(), replacement: corrected, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+/// `receiver_allowed?`: `hash_type? || creates_hash? || env_const?`.
+pub fn Checker.receiver_allowed(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    if node.as_hash_node().is_some() { return true }
+    if rn.cops.util.shapes.is_global_const(node, [b"ENV"]) { return true }
+    let .Some(c) = node.as_call_node() else { return false }
+    match rn.cops.util.shapes.literal_block(c) {
+        .None => match c.name().as_slice() {
+            k11_ if (k11_ == b"new" || k11_ == b"[]") => receiver_allowed_hash_const(c)
+            k12_ if (k12_ == b"to_h" || k12_ == b"to_hash") => true
+            _ => false
+        }
+        .Some(b) => {
+            self_.kind(self__cx, b) == rn.cops.util.shapes.BlockKind.Block && c.name().as_slice() == b"new" && receiver_allowed_hash_const(c)
+        }
+    }
+}
+
+/// `extract_send_node`: the block's argument and its range check on it.
+pub fn Checker.extract_check(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> Option<RangeCheck> {
+    // A body that is a Parser `begin` (several statements or `(expr)`)
+    // never matches; `rescue`/`ensure` bodies are a `BeginNode`.
+    let stmts = (match (match block.body() { .Some(t14_) => t14_, .None => return .None }).as_statements_node() { .Some(t13_) => t13_, .None => return .None })
+    let list = stmts.body()
+    if list.len() != 1 { return .None }
+    let body = (match list.first() { .Some(t15_) => t15_, .None => return .None })
+    let name: Vec<u8> = match self_.kind(self__cx, block) {
+        rn.cops.util.shapes.BlockKind.Numblock => {
+            let n = (match (match block.parameters() { .Some(t17_) => t17_, .None => return .None }).as_numbered_parameters_node() { .Some(t16_) => t16_, .None => return .None })
+            if n.maximum() != 1 { return .None }
+            b"_1".to_vec()
+        }
+        rn.cops.util.shapes.BlockKind.Itblock => b"it".to_vec()
+        rn.cops.util.shapes.BlockKind.Block => (match self_.single_arg(self__cx, block) { .Some(t18_) => t18_, .None => return .None })
+    }
+    range_check(body, name)
+}
+
+/// `(args (arg $_))`: exactly one plain argument (`|x|` or `|x,|`).
+pub fn Checker.single_arg(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> Option<Vec<u8>> {
+    let bp = (match (match block.parameters() { .Some(t20_) => t20_, .None => return .None }).as_block_parameters_node() { .Some(t19_) => t19_, .None => return .None })
+    if !bp.locals().is_empty() { return .None }
+    let p = (match bp.parameters() { .Some(t21_) => t21_, .None => return .None })
+    if !p.optionals().is_empty() || !p.posts().is_empty() || !p.keywords().is_empty() || p.keyword_rest().is_some() || p.block().is_some() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) || p.requireds().len() != 1 { return .None }
+    let req = (match p.requireds().first() { .Some(t22_) => t22_, .None => return .None })
+    .Some((match req.as_required_parameter_node() { .Some(t23_) => t23_, .None => return .None }).name().as_slice().to_vec())
+}
+
+/// `find_range`: `min..max` from `between?`'s arguments, or the range
+/// receiver's source (parentheses unwrapped).
+pub fn Checker.find_range(self_: Checker, self__cx: CheckerCx, inner: prism.CallNode, mut out: Vec<u8>) {
+    if inner.name().as_slice() == b"between?" {
+        let args = rn.cops.util.parser_eq.parser_args(inner.arguments(), inner.block())
+        self_.source_bytes(self__cx, args[0], mut out)
+        rs.bytes.extend(mut out, b"..")
+        self_.source_bytes(self__cx, args[1], mut out)
+        return
+    }
+    let recv = rs.opt.unwrap(inner.receiver())
+    let range = (paren_single(recv) ?? recv)
+    self_.source_bytes(self__cx, range, mut out)
+}
+
+/// `(const _ :Hash)`: a `Hash` constant under any scope.
+pub fn is_hash_const(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Hash" }
+    (match node.as_constant_path_node() { .Some(p) => (match p.name() { .Some(n) => n.as_slice() == b"Hash", .None => false }), .None => false })
+}
+
+pub fn receiver_allowed_hash_const(c: prism.CallNode) -> bool { (match c.receiver() { .Some(r) => is_hash_const(r), .None => false }) }

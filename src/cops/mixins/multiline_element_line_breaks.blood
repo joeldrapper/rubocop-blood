@@ -1,0 +1,134 @@
+/// Upstream's `MultilineElementLineBreaks` mixin
+/// (`lib/rubocop/cop/mixin/multiline_element_line_breaks.rb`), shared by
+/// `Layout/MultilineArrayLineBreaks`, `Layout/MultilineHashKeyLineBreaks`,
+/// `Layout/MultilineMethodArgumentLineBreaks` and
+/// `Layout/MultilineMethodParameterLineBreaks`.
+///
+/// # API
+///
+/// A cop builds one [`ElementLineBreaks`] per file with its name and
+/// message, calls [`ElementLineBreaks::check_line_breaks`] once for every
+/// node upstream's callback passes to `check_line_breaks`, and returns
+/// [`ElementLineBreaks::into_offenses`]. The cop only supplies the element
+/// list: `children` must be the Prism nodes whose ranges are the Parser
+/// children upstream passes (`node.children`, `node.pairs`,
+/// `node.arguments`, ...), in source order. Each element is used for its
+/// location (first and last line, offense range) and its subtree (heredocs
+/// opened in it).
+///
+/// Every offense is the element's range, with upstream's correction
+/// `EmptyLineCorrector.insert_before(corrector, child)`: a `"\n"` inserted
+/// before the element (a [`Corrector`] `insert_before`, not a replacement,
+/// so it combines with other cops' insertions at the same position).
+///
+/// # Lines
+///
+/// `first_line`/`last_line` are the lines of the element's start and end
+/// offsets (Parser's `Range#last_line` is the line of `end_pos`), and a
+/// heredoc's line is the line of its opener (`<<~X`), which is the whole
+/// location of a heredoc in both Parser and Prism.
+namespace rn.cops.mixins.multiline_element_line_breaks
+
+@derive(Copy)
+pub struct ElementLineBreaksCx {
+    cop_name: view str
+    message: view str
+    src: view rn.source.SourceFile
+}
+
+/// The mixin's state for one cop and one file.
+pub struct ElementLineBreaks {
+    offenses: Vec<rn.offense.Offense>
+    /// `Cop::Base#add_offense` drops a second offense at a reported range.
+    seen: Set<(u64, u64)>
+}
+
+pub fn ElementLineBreaks.new(cop_name: str, message: str, src: rn.source.SourceFile) -> (ElementLineBreaks, ElementLineBreaksCx) {
+    (ElementLineBreaks { offenses: [], seen: Set.new() }, ElementLineBreaksCx { cop_name, message, src })
+}
+
+/// The offenses added so far.
+pub fn ElementLineBreaks.into_offenses(move self_: ElementLineBreaks, self__cx: ElementLineBreaksCx) -> Vec<rn.offense.Offense> { self_.offenses }
+
+/// `check_line_breaks(_node, children, ignore_last:)`.
+pub fn ElementLineBreaks.check_line_breaks(mut self_: ElementLineBreaks, self__cx: ElementLineBreaksCx, children: [prism.Node], ignore_last: bool) {
+    if all_on_same_line(self__cx, children, ignore_last) { return }
+    // Lines on which a heredoc opens in `children[..heredocs_upto]`,
+    // gathered only once an element needs `heredoc_opened_before?`.
+    let heredoc_lines: Set<u64> = Set.new()
+    let heredocs_upto: u64 = 0
+    let last_seen_line: Option<u64> = .None
+    for index in 0..children.len() {
+        let child = children[index]
+        let first_line = line_of(self__cx, child.location().start())
+        let seen = match last_seen_line {
+            .Some(l) => l >= first_line
+            .None => false
+        }
+        if seen {
+            // heredoc_opened_before?(children.first(index), child)
+            for i in heredocs_upto..index { heredocs(self__cx, children[i], mut heredoc_lines) }
+            heredocs_upto = index
+            if heredoc_lines.contains(first_line) { continue }
+            add_offense(mut self_, self__cx, child)
+        } else {
+            last_seen_line = .Some(line_of(self__cx, child.location().end()))
+        }
+    }
+}
+
+/// `all_on_same_line?(nodes, ignore_last:)`.
+fn all_on_same_line(cx: ElementLineBreaksCx, nodes: [prism.Node], ignore_last: bool) -> bool {
+    if nodes.is_empty() { return true }
+    let first = line_of(cx, nodes[0].location().start())
+    let last = nodes[nodes.len() - 1].location()
+    // same_line?(nodes.first, nodes.last) with `ignore_last`.
+    first == line_of(cx, if ignore_last { last.start() } else { last.end() })
+}
+
+/// `add_offense(child) { |corrector| EmptyLineCorrector.insert_before(corrector, child) }`.
+fn add_offense(mut self_: ElementLineBreaks, cx: ElementLineBreaksCx, child: prism.Node) {
+    let l = child.location()
+    let begin = l.start()
+    let end = l.end()
+    if self_.seen.contains((begin, end)) { return }
+    let _ = self_.seen.insert((begin, end))
+    let corrector = rn.corrector.Corrector.new(cx.src.raw.len())
+    // A node's range is always within the source.
+    let _ = corrector.insert_before(begin, end, b"\n")
+    self_.offenses.push(rn.offense.Offense {
+        cop_name: cx.cop_name.to_owned(),
+        message: cx.message.to_owned(),
+        begin,
+        end,
+        correctable: true,
+        corrector: .Some(move corrector),
+        ..rn.offense.Offense.default()
+    })
+}
+
+/// The 0-based line of byte `byte`.
+fn line_of(cx: ElementLineBreaksCx, byte: u64) -> u64 { rn.cops.util.line0(cx.src, byte) }
+
+/// `previous.each_node(:any_str).any? { |str| str.heredoc? && ... }`: the
+/// lines of every heredoc (`str`, `dstr` or `xstr` with a heredoc map) in a
+/// subtree, the subtree's root included.
+fn heredocs(cx: ElementLineBreaksCx, root: prism.Node, mut lines: Set<u64>) {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(root.t)
+    let at = root.index()
+    let end = nodes.end(at)
+    while at < end {
+        let node = nodes.node(at)
+        let opening: Option<prism.Location> = match node.kind() {
+            .StringNode => rs.opt.unwrap(node.as_string_node()).opening_loc()
+            .InterpolatedStringNode => rs.opt.unwrap(node.as_interpolated_string_node()).opening_loc()
+            .XStringNode => .Some(rs.opt.unwrap(node.as_x_string_node()).opening_loc())
+            .InterpolatedXStringNode => .Some(rs.opt.unwrap(node.as_interpolated_x_string_node()).opening_loc())
+            _ => .None
+        }
+        if opening is .Some(o) {
+            if o.as_slice().starts_with(b"<<") { let _ = lines.insert(line_of(cx, node.location().start())) }
+        }
+        at += 1
+    }
+}

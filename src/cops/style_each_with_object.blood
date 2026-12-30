@@ -1,0 +1,460 @@
+namespace rn.cops.style_each_with_object
+
+pub const COP_NAME: str = "Style/EachWithObject"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEachWithObject), notes: "No config options. 0 diffs (offenses and -a/-A) on the spec corpus, 5 repos src+default, difftest -a/-A, and an edge dir (block param shapes, numblock/itblock, comments, heredocs, CRLF, disable comments, Latin-1 params and literals) at TargetRubyVersion 2.7 and 3.4; swapped params are copied in buffer form (UTF-8, LF)." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct EachWithObject {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Ruby >= 2.7: `_1` makes a `numblock`.
+    numblock: bool
+}
+
+pub fn EachWithObject.name(self_: EachWithObject) -> str from {} { COP_NAME }
+
+pub fn EachWithObject.configure(self_: EachWithObject, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleEachWithObjectCfg(Box.new(Cfg { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+pub fn EachWithObject.native_autocorrect(self_: EachWithObject) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let (c, c_cx) = (Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: false, numblock: true }, numblock: self_.numblock, offenses: [] }, CheckerCx { file: file.source, src: file.source.raw })
+    for (_, call) in file.nodes().calls() { c.on_call(c_cx, call) }
+    c.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.source.SourceFile
+    src: [u8]
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    numblock: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A Parser `args` child of a block's parameters: its range and name.
+pub struct Param {
+    begin: u64
+    end: u64
+    /// The symbol `*arg` gives (`None` for `*`, `**`, `&`, an `mlhs`).
+    name: Option<Vec<u8>>
+}
+
+pub fn param(node: prism.Node) -> Option<Param> {
+    // An implicit rest (`|a,|`) is no Parser node.
+    if node.as_implicit_rest_node().is_some() { return .None }
+    let l = node.location()
+    let name = if node.as_required_parameter_node() is .Some(n) { Option.Some(n.name()) } else if node.as_optional_parameter_node() is .Some(n) { Option.Some(n.name()) } else if node.as_rest_parameter_node() is .Some(n) { n.name() } else if node.as_required_keyword_parameter_node() is .Some(n) { Option.Some(n.name()) } else if node.as_optional_keyword_parameter_node() is .Some(n) { Option.Some(n.name()) } else if node.as_keyword_rest_parameter_node() is .Some(n) { n.name() } else if node.as_block_parameter_node() is .Some(n) { n.name() } else {
+        // `mlhs` and `**nil` have no name.
+        (match node.as_block_local_variable_node() { .Some(n) => Option.Some(n.name()), .None => Option<prism.ConstantId>.None })
+    }
+    .Some(Param { begin: l.start(), end: l.end(), name: (match name { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None }) })
+}
+
+/// The children of the block's Parser `args` node.
+pub fn block_params(block: prism.BlockNode) -> Vec<Param> {
+    let out: Vec<Param> = []
+    let .Some(p) = block.parameters() else { return out }
+    let .Some(bp) = p.as_block_parameters_node() else { return out }
+    if bp.parameters() is .Some(ps) {
+        for n in ps.requireds().iter() { rs.seq.extend_opt(mut out, param(n)) }
+        for n in ps.optionals().iter() { rs.seq.extend_opt(mut out, param(n)) }
+        if ps.rest() is .Some(n) { rs.seq.extend_opt(mut out, param(n)) }
+        for n in ps.posts().iter() { rs.seq.extend_opt(mut out, param(n)) }
+        for n in ps.keywords().iter() { rs.seq.extend_opt(mut out, param(n)) }
+        if ps.keyword_rest() is .Some(n) { rs.seq.extend_opt(mut out, param(n)) }
+        if ps.block() is .Some(n) { rs.seq.extend_opt(mut out, param(n)) }
+    }
+    for n in bp.locals().iter() { rs.seq.extend_opt(mut out, param(n)) }
+    out
+}
+
+/// `return_value(body)`: the last statement of the Parser body (the body
+/// itself unless it is a `begin`), when it is an `lvar`.
+pub fn return_value(body: Option<prism.Node>) -> Option<prism.LocalVariableReadNode> {
+    let stmts = (match (match body { .Some(t1_) => t1_, .None => return .None }).as_statements_node() { .Some(t0_) => t0_, .None => return .None })
+    let list: Vec<prism.Node> = ({
+        let o3_: Vec<prism.Node> = []
+        for x2_ in stmts.body().iter() { o3_.push(x2_) }
+        o3_
+    })
+    let last = (match list.try_pop() { .Some(t4_) => t4_, .None => return .None })
+    if !list.is_empty() { return last.as_local_variable_read_node() }
+    // A lone parenthesized statement is a `(begin ...)`: its last child.
+    let .Some(p) = last.as_parentheses_node() else { return last.as_local_variable_read_node() }
+    let b = (match p.body() { .Some(t5_) => t5_, .None => return .None })
+    match b.as_statements_node() {
+        .Some(s) => (match ({
+            let o8_: Option<prism.Node> = .None
+            for x7_ in s.body().iter() { o8_ = .Some(x7_) }
+            o8_
+        }) { .Some(t6_) => t6_, .None => return .None }).as_local_variable_read_node()
+        .None => b.as_local_variable_read_node()
+    }
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { std.sys.Env } {
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+    let method = call.name().as_slice()
+    if method != b"inject" && method != b"reduce" { return }
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), Option<prism.Node>.None)
+    if args.len() != 1 { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let selector = (selector.start(), selector.end())
+    let numbered = (match block.parameters() { .Some(p) => p.as_numbered_parameters_node(), .None => Option<prism.NumberedParametersNode>.None })
+    let is_it = (match block.parameters() { .Some(p) => p.as_it_parameters_node().is_some(), .None => false })
+    if is_it { return }
+    if numbered is .Some(num) {
+        if self_.numblock {
+            if num.maximum() != 2 || self_.simple_method_arg(self__cx, args[0]) { return }
+            let .Some(ret) = return_value(block.body()) else { return }
+            if ret.name().as_slice() != b"_1" { return }
+            let corrector = self_.numblock_corrector(self__cx, selector, block)
+            self_.add(self__cx, method, selector, move corrector)
+            return
+        }
+        // Before Ruby 2.7, `_1` is a method call and the block has no
+        // parameters, so no `(args _ _)`.
+        return
+    }
+    let params = block_params(block)
+    if params.len() != 2 || self_.simple_method_arg(self__cx, args[0]) { return }
+    let .Some(ret) = return_value(block.body()) else { return }
+    let .Some(acc) = params[0].name else { return }
+    if ret.name().as_slice() != acc { return }
+    if block.body() is .Some(body) {
+        let (f, f_cx) = (AssignFinder { in_pattern: false, found: false }, AssignFinderCx { name: acc })
+        f.visit(f_cx, body)
+        if f.found { return }
+    }
+    let corrector = self_.block_corrector(self__cx, selector, params, ret.as_node())
+    self_.add(self__cx, method, selector, move corrector)
+}
+
+/// `basic_literal?` on the initial value.
+pub fn Checker.simple_method_arg(self_: Checker, self__cx: CheckerCx, arg: prism.Node) -> bool needs { std.sys.Env } {
+    if arg.as_symbol_node() is .Some(s) { return !multiline_symbol(s) }
+    let sexp = self_.eq.sexp(arg)
+    let tag_end = (({
+        let o10_: Option<u64> = .None
+        let i11_: u64 = 0
+        for x9_ in sexp {
+            let b = x9_
+            if (b == ' ' || b == ')') {
+                o10_ = .Some(i11_)
+                break
+            }
+            i11_ += 1
+        }
+        o10_
+    }) ?? sexp.len())
+    match (sexp[std.num.min(1, tag_end)..tag_end]) {
+        k12_ if (k12_ == b"str" || k12_ == b"int" || k12_ == b"float" || k12_ == b"sym" || k12_ == b"true" || k12_ == b"false" || k12_ == b"nil" || k12_ == b"complex" || k12_ == b"rational") => true
+        _ => false
+    }
+}
+
+pub fn Checker.block_corrector(self_: Checker, self__cx: CheckerCx, selector: (u64, u64), params: [Param], ret: prism.Node) -> Option<rn.corrector.Corrector> {
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    (match rs.res.ok(c.replace(selector.0, selector.1, b"each_with_object".to_vec())) { .Some(t13_) => t13_, .None => return .None })
+    (match self_.swap(self__cx, mut c, (params[0].begin, params[0].end), (params[1].begin, params[1].end)) { .Some(t14_) => t14_, .None => return .None })
+    let l = ret.location()
+    let (b, e) = (l.start(), l.end())
+    if self_.occupies_whole_line(self__cx, b, e) {
+        let r = rn.cops.util.shapes.whole_lines_removal(self__cx.src, b, e)
+        (match rs.res.ok(c.remove(r.begin, r.end)) { .Some(t15_) => t15_, .None => return .None })
+    } else {
+        (match rs.res.ok(c.remove(b, e)) { .Some(t16_) => t16_, .None => return .None })
+    }
+    .Some(move c)
+}
+
+/// `Corrector#swap`, with each range's text as the buffer holds it
+/// (UTF-8, LF), not the raw bytes of a non-UTF-8 or CRLF file.
+pub fn Checker.swap(self_: Checker, self__cx: CheckerCx, mut c: rn.corrector.Corrector, r1: (u64, u64), r2: (u64, u64)) -> Option<()> {
+    let (t1, t2) = (swap_text(self__cx, self_, r1), swap_text(self__cx, self_, r2))
+    if r1.1 == r2.0 {
+        (match rs.res.ok(c.insert_before(r1.0, r1.1, t2)) { .Some(t17_) => t17_, .None => return .None })
+        rs.res.ok(c.remove(r2.0, r2.1))
+    } else if r2.1 == r1.0 {
+        (match rs.res.ok(c.insert_before(r2.0, r2.1, t1)) { .Some(t18_) => t18_, .None => return .None })
+        rs.res.ok(c.remove(r1.0, r1.1))
+    } else {
+        (match rs.res.ok(c.replace(r1.0, r1.1, t2)) { .Some(t19_) => t19_, .None => return .None })
+        rs.res.ok(c.replace(r2.0, r2.1, t1))
+    }
+}
+
+/// `whole_line_expression(node).source.strip == node.source`.
+pub fn Checker.occupies_whole_line(self_: Checker, self__cx: CheckerCx, b: u64, e: u64) -> bool {
+    let start = (match rs.seq.rposition(self__cx.src[..b], { c => c == '\n' }) { .Some(i) => i + 1, .None => 0 })
+    let stop = (match ({
+        let o23_: Option<u64> = .None
+        let i24_: u64 = 0
+        for x22_ in self__cx.src[e..] {
+            let c = x22_
+            if (c == '\n') {
+                o23_ = .Some(i24_)
+                break
+            }
+            i24_ += 1
+        }
+        o23_
+    }) { .Some(i) => e + i, .None => self__cx.src.len() })
+    ({
+        let o26_ = true
+        for x25_ in self__cx.src[start..b] {
+            let x27_ = x25_
+            if !(occupies_whole_line_ws(x27_)) {
+                o26_ = false
+                break
+            }
+        }
+        o26_
+    }) && ({
+        let o29_ = true
+        for x28_ in self__cx.src[e..stop] {
+            let x30_ = x28_
+            if !(occupies_whole_line_ws(x30_)) {
+                o29_ = false
+                break
+            }
+        }
+        o29_
+    })
+}
+
+pub fn Checker.numblock_corrector(self_: Checker, self__cx: CheckerCx, selector: (u64, u64), block: prism.BlockNode) -> Option<rn.corrector.Corrector> {
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    (match rs.res.ok(c.replace(selector.0, selector.1, b"each_with_object".to_vec())) { .Some(t31_) => t31_, .None => return .None })
+    let f = NumberedReads { reads: [] }
+    if block.body() is .Some(body) { f.visit(body) }
+    for (b, e, first) in f.reads {
+        (match rs.res.ok(c.replace(b, e, if first { b"_2".to_vec() } else { b"_1".to_vec() })) { .Some(t32_) => t32_, .None => return .None })
+    }
+    .Some(move c)
+}
+
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, method: [u8], selector: (u64, u64), move corrector: Option<rn.corrector.Corrector>) {
+    let method = std.text.from_utf8_lossy(method)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use `each_with_object` instead of `${method}`.", begin: selector.0, end: selector.1, correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+/// A symbol literal Parser splits into a `dsym`: one with content after a
+/// newline (a line continuation in `:"..."` does not split it).
+pub fn multiline_symbol(s: prism.SymbolNode) -> bool {
+    let v = s.location().as_slice()
+    let interp = v.starts_with(b":\"")
+    ({
+        let o34_ = false
+        let i40_: u64 = 0
+        for x41_ in v {
+            let x33_ = (i40_, x41_)
+            i40_ += 1
+            let (i, b) = x33_
+            if (rs.run({ () -> bool =>
+                // A newline right before the closing delimiter does not split.
+                if b != '\n' || i + 2 >= v.len() { return false }
+                if !interp { return true }
+                // Count the backslashes before the newline (`\r\n` too).
+                let j = i
+                if j > 0 && v[j - 1] == '\r' { j -= 1 }
+                let n = ({
+                    let o36_: u64 = 0
+                    let v39_ = v[..j]
+                    for i38_ in 0..v39_.len() {
+                        let q37_ = v39_[v39_.len() - 1 - i38_]
+                        let c = q37_
+                        if !(c == '\\') { break }
+                        let x35_ = q37_
+                        o36_ += 1
+                    }
+                    o36_
+                })
+                n % 2 == 0
+            })) {
+                o34_ = true
+                break
+            }
+        }
+        o34_
+    })
+}
+
+/// What [AssignFinder] reads but never changes.
+@derive(Copy)
+pub struct AssignFinderCx {
+    name: [u8]
+}
+
+/// Whether an `lvasgn` of `name` occurs below a node.
+pub struct AssignFinder {
+    in_pattern: bool
+    found: bool
+}
+
+pub fn AssignFinder.hit(mut self_: AssignFinder, self__cx: AssignFinderCx, name: [u8]) { if name == self__cx.name { self_.found = true } }
+
+pub fn AssignFinder.visit_pattern(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.Node) {
+    let saved = self_.in_pattern
+    self_.in_pattern = true
+    self_.visit(self__cx, node)
+    self_.in_pattern = saved
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn AssignFinder.visit(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn AssignFinder.visit_direct(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
+        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
+        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn AssignFinder.visit_below(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn AssignFinder.visit_local_variable_write_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.LocalVariableWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn AssignFinder.visit_local_variable_operator_write_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.LocalVariableOperatorWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn AssignFinder.visit_local_variable_or_write_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.LocalVariableOrWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn AssignFinder.visit_local_variable_and_write_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.LocalVariableAndWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn AssignFinder.visit_local_variable_target_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.LocalVariableTargetNode) {
+    // In a pattern it is a `match_var`.
+    if !self_.in_pattern { self_.hit(self__cx, node.name().as_slice()) }
+}
+
+pub fn AssignFinder.visit_match_write_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.MatchWriteNode) {
+    // `match_with_lvasgn`: the captures are no `lvasgn` nodes.
+    self_.visit_direct(self__cx, node.call().as_node())
+}
+
+pub fn AssignFinder.visit_in_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.InNode) {
+    let pattern = node.pattern()
+    // A guard (`in pat if cond`) is an `if`/`unless` around the pattern.
+    if pattern.as_if_node() is .Some(g) {
+        self_.visit(self__cx, g.predicate())
+        if g.statements() is .Some(s) {
+            for p in s.body().iter() { self_.visit_pattern(self__cx, p) }
+        }
+    } else if pattern.as_unless_node() is .Some(g) {
+        self_.visit(self__cx, g.predicate())
+        if g.statements() is .Some(s) {
+            for p in s.body().iter() { self_.visit_pattern(self__cx, p) }
+        }
+    } else { self_.visit_pattern(self__cx, pattern) }
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+}
+
+pub fn AssignFinder.visit_match_predicate_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.MatchPredicateNode) {
+    self_.visit(self__cx, node.value())
+    self_.visit_pattern(self__cx, node.pattern())
+}
+
+pub fn AssignFinder.visit_match_required_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.MatchRequiredNode) {
+    self_.visit(self__cx, node.value())
+    self_.visit_pattern(self__cx, node.pattern())
+}
+
+pub fn AssignFinder.visit_pinned_expression_node(mut self_: AssignFinder, self__cx: AssignFinderCx, node: prism.PinnedExpressionNode) {
+    let saved = self_.in_pattern
+    self_.in_pattern = false
+    self_.visit(self__cx, node.expression())
+    self_.in_pattern = saved
+}
+
+/// The `_1`/`_2` reads below a numblock's body: `(begin, end, is _1)`.
+pub struct NumberedReads {
+    reads: Vec<(u64, u64, bool)>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn NumberedReads.visit(mut self_: NumberedReads, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn NumberedReads.visit_direct(mut self_: NumberedReads, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(rs.opt.unwrap(node.as_local_variable_read_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn NumberedReads.visit_below(mut self_: NumberedReads, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn NumberedReads.visit_local_variable_read_node(mut self_: NumberedReads, node: prism.LocalVariableReadNode) {
+    let l = node.location()
+    match l.as_slice() {
+        k42_ if k42_ == b"_1" => self_.reads.push((l.start(), l.end(), true))
+        k43_ if k43_ == b"_2" => self_.reads.push((l.start(), l.end(), false))
+        _ => {}
+    }
+}
+
+pub fn swap_text(self__cx: CheckerCx, self_: Checker, r: (u64, u64)) -> Vec<u8> {
+    let out: Vec<u8> = []
+    self__cx.file.buffer_bytes(r.0, r.1, mut out)
+    out
+}
+
+pub fn occupies_whole_line_ws(c: u8) -> bool {
+    match c {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0' => true
+        _ => false
+    }
+}

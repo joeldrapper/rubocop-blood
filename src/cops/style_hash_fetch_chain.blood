@@ -1,0 +1,123 @@
+namespace rn.cops.style_hash_fetch_chain
+
+pub const COP_NAME: str = "Style/HashFetchChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleHashFetchChain), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A: spec corpus (29 offenses), 5 repos src+default (discourse 1), edge files (67 offenses) at TargetRubyVersion 2.2 (cop off), 2.7, 3.3 and 3.4: csend chains, numblock/itblock and do-blocks on links, block-pass/splat/kwsplat/`**{}`/`k: v` defaults, Hash.new/::Hash.new/Hash::new/Foo::Hash.new/Hash&.new/Hash.new {}, parenthesized nil/receivers, receiverless and super receivers, multi-line chains with comments, heredoc args, CRLF, multibyte, Latin-1/Shift_JIS, nested chains in arguments. No config options. Fixed: a chain nested in another chain's arguments clobbers under -A; the cop error now names the visited send's start, as upstream. Binary file: offenses and -A output match; upstream's formatters crash on the invalid-UTF-8 message, native prints it lossily." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct HashFetchChain {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn HashFetchChain.name(self_: HashFetchChain) -> str from {} { COP_NAME }
+
+pub fn HashFetchChain.configure(self_: HashFetchChain, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleHashFetchChain(Box.new(Configured {})))
+}
+
+pub fn HashFetchChain.native_autocorrect(self_: HashFetchChain) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { ignored: Set.new(), offenses: [] }, CheckerCx { src: file.source.raw, source: Option.Some(file.source) })
+    v.walk(v_cx, file.nodes())
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+    /// The file, for `Node#source` as Parser's buffer holds it (UTF-8, LF).
+    source: Option<view rn.source.SourceFile>
+}
+
+pub struct Checker {
+    /// Selector starts of the ignored `fetch` calls (`ignore_node`).
+    ignored: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The call's Parser arguments: Prism's arguments plus a block-pass.
+pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o1_: Vec<prism.Node> = []
+        for x0_ in a.arguments().iter() { o1_.push(x0_) }
+        o1_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    rs.seq.extend_opt(mut args, (match call.block() { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None }))
+    args
+}
+
+/// `(send (const {nil? cbase} :Hash) :new)`.
+pub fn is_hash_new(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    !call.is_safe_navigation() && call.name().as_slice() == b"new" && call.arguments().is_none() && call.block().is_none() && (match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"Hash"]), .None => false })
+}
+
+/// `diggable?`: the captured first argument of a matching link.
+pub fn diggable(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() != b"fetch" { return .None }
+    let args = parser_args(call)
+    if args.len() != 2 { return .None }
+    let default = (match args.try_pop() { .Some(t3_) => t3_, .None => return .None })
+    let ok = default.as_nil_node().is_some() || (match default.as_hash_node() { .Some(h) => h.elements().first().is_none(), .None => false }) || is_hash_new(default)
+    rs.opt.flatten((if ok { Option.Some(args.try_pop()) } else { Option<Option<prism.Node>>.None }))
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    let .Some(sel) = node.message_loc() else { return }
+    if self_.ignored.contains((sel.start())) { return }
+    // last_fetch_non_nil?
+    if !(match rs.seq.last(parser_args(node)) { .Some(a) => a.as_nil_node().is_some(), .None => false }) { return }
+    // inspect_chain
+    let arguments: Vec<prism.Node> = []
+    let last_selector = Option<u64>.None
+    let cur = node.as_node().as_call_node()
+    while cur is .Some(call) {
+        let .Some(arg) = diggable(call) else { break }
+        let s = (match call.message_loc() { .Some(m) => Option.Some(m.start()), .None => Option<u64>.None })
+        if s is .Some(s) { let _ = self_.ignored.insert(s) }
+        last_selector = s
+        arguments.push(arg)
+        // A receiver with a literal block is a Parser `block`: no link.
+        cur = (match (match call.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) { .Some(x4_) if (match x4_ { r => rn.cops.util.shapes.literal_block(r).is_none() }) => Option.Some(x4_), _ => Option<prism.CallNode>.None })
+    }
+    let .Some(begin) = last_selector else { return }
+    if arguments.len() < 2 { return }
+    arguments.reverse()
+    // `Node#source`: the buffer text (transcoded to UTF-8, CRLF as LF),
+    // which is also what the corrected file is written in.
+    let replacement = b"dig(".to_vec()
+    let i5_: u64 = 0
+    for x6_ in arguments {
+        let (i, a) = (i5_, x6_)
+        i5_ += 1
+        if i > 0 { rs.bytes.extend(mut replacement, b", ") }
+        let (b, e) = (a.location().start(), a.location().end())
+        match self__cx.source {
+            .Some(src) => src.buffer_bytes(b, e, mut replacement)
+            .None => rs.bytes.extend(mut replacement, self__cx.src[b..e])
+        }
+    }
+    replacement.push(')')
+    let shown = std.text.from_utf8_lossy(replacement).clone()
+    let end = rn.cops.util.shapes.send_range(node).1
+    let offense = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `${shown}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]))
+    // A chain inside another chain's arguments clobbers its correction:
+    // upstream's `add_offense` raises in `on_send(node)`, and the error
+    // names the visited send's position (its receiver's start).
+    offense.visited_at = Option.Some(node.location().start())
+    self_.offenses.push(move offense)
+}
+
+pub fn Checker.walk(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) {
+    for (_, node) in nodes.calls() {
+        if node.name().as_slice() == b"fetch" { self_.on_send(self__cx, node) }
+    }
+}

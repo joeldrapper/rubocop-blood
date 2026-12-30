@@ -1,0 +1,143 @@
+namespace prism
+
+/// A node as any node.
+pub fn Node.as_node(n: Node) -> Node { n }
+
+/// Whether nodes of its kind can have no children (Prism's visitor calls them
+/// leaves).
+pub fn Node.is_leaf(n: Node) -> bool { LEAVES[n.t.word(n.id, 0).to_u64()] }
+
+/// Whether Prism's visitor reaches the node through a generic field, calling
+/// its enter hooks, rather than through a typed one.
+pub fn Node.entered(n: Node) -> bool { n.t.parents[n.index().to_u64()] & ENTERED != 0 }
+
+/// Where the source text of two locations together lies; `None` when the
+/// second starts before the first.
+pub fn Location.join(l: Location, other: Location) -> Option<Location> {
+    if other.from < l.from { return .None }
+    .Some(Location { t: l.t, from: l.from, len: other.from + other.len - l.from })
+}
+
+/// The location without its last byte.
+pub fn Location.chop(l: Location) -> Location {
+    Location { t: l.t, from: l.from, len: if l.len == 0 { 0 } else { l.len - 1 } }
+}
+
+/// The 1-based line of a byte offset.
+priv fn Tree.line_at(t: Tree, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.line_offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.line_offsets[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Location.start_line(l: Location) -> u64 { l.t.line_at(l.from) }
+pub fn Location.end_line(l: Location) -> u64 { l.t.line_at(l.from + l.len) }
+pub fn Location.start_column(l: Location) -> u32 { l.from - l.t.line_offsets[l.start_line() - 1] }
+pub fn Location.end_column(l: Location) -> u32 { l.from + l.len - l.t.line_offsets[l.end_line() - 1] }
+
+@derive(Copy)
+pub struct Comment { t: view Tree, record: CommentRecord }
+
+pub fn Comment.location(c: Comment) -> Location { Location { t: c.t, from: c.record.start, len: c.record.len } }
+pub fn Comment.text(c: Comment) -> [u8] { c.location().as_slice() }
+pub fn Comment.type_(c: Comment) -> CommentType { c.record.kind }
+
+pub fn Tree.comments(t: Tree) -> Vec<Comment> {
+    let out: Vec<Comment> = Vec.with_capacity(t.comment_list.len())
+    for r in t.comment_list { out.push(Comment { t, record: r }) }
+    move out
+}
+
+@derive(Copy)
+pub struct MagicComment { t: view Tree, record: MagicRecord }
+
+pub fn MagicComment.key(m: MagicComment) -> [u8] {
+    m.t.src[m.record.key.to_u64()..m.record.key.to_u64() + m.record.key_len.to_u64()]
+}
+pub fn MagicComment.value(m: MagicComment) -> [u8] {
+    m.t.src[m.record.value.to_u64()..m.record.value.to_u64() + m.record.value_len.to_u64()]
+}
+
+pub fn Tree.magic_comments(t: Tree) -> Vec<MagicComment> {
+    let out: Vec<MagicComment> = Vec.with_capacity(t.magic_list.len())
+    for r in t.magic_list { out.push(MagicComment { t, record: r }) }
+    move out
+}
+
+/// An error or warning.
+@derive(Copy)
+pub struct Diagnostic { t: view Tree, record: view DiagnosticRecord }
+
+pub fn Diagnostic.message(d: Diagnostic) -> view str { d.record.message }
+pub fn Diagnostic.location(d: Diagnostic) -> Location { Location { t: d.t, from: d.record.start, len: d.record.len } }
+
+pub fn Tree.errors(t: Tree) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for i in 0..t.error_list.len() { out.push(Diagnostic { t, record: t.error_list[i] }) }
+    move out
+}
+pub fn Tree.warnings(t: Tree) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for i in 0..t.warning_list.len() { out.push(Diagnostic { t, record: t.warning_list[i] }) }
+    move out
+}
+
+/// The text from `__END__` on.
+pub fn Tree.data_loc(t: Tree) -> Option<Location> {
+    match t.data {
+        .Some(d) => .Some(Location { t, from: d.start, len: d.len })
+        .None => .None
+    }
+}
+
+pub fn ConstantList.iter(l: ConstantList) -> Vec<ConstantId> {
+    let out: Vec<ConstantId> = Vec.with_capacity(l.len())
+    for i in 0..l.len() { out.push(l.at(i)) }
+    move out
+}
+
+/// Whether it is negative, and its digits (base 2^32, least significant first).
+pub fn Integer.to_u32_digits(i: Integer) -> (bool, [u32]) { (i.negative, i.digits()) }
+
+/// How to parse a piece of source again.
+pub struct Options { version: Version, encoding: str, encoding_locked: bool, partial_script: bool }
+
+pub fn Options.default() -> Options {
+    Options { version: .Latest, encoding: "", encoding_locked: false, partial_script: false }
+}
+pub fn Options.version(move o: Options, version: Version) -> Options { Options { version, ..move o } }
+pub fn Options.encoding(move o: Options, encoding: str) -> Options { Options { encoding: encoding.clone(), ..move o } }
+pub fn Options.encoding_locked(move o: Options, locked: bool) -> Options { Options { encoding_locked: locked, ..move o } }
+pub fn Options.partial_script(move o: Options, partial: bool) -> Options { Options { partial_script: partial, ..move o } }
+
+/// The options in the layout pm_options_read takes.
+pub struct ParseOptions { data: Vec<u8> }
+
+pub fn Options.build(move o: Options) -> ParseOptions {
+    let plain = options(o.version)
+    let out: Vec<u8> = []
+    out.push_bytes(plain[0..8])
+    let n = o.encoding.len()
+    out.push((n & 255).to_u8())
+    for _ in 0..3 { out.push(0) }
+    out.push_bytes(o.encoding)
+    out.push_bytes(plain[12..])
+    if o.encoding_locked { out[15 + n] = 1 }
+    if o.partial_script { out[17 + n] = 1 }
+    ParseOptions { data: move out }
+}
+
+pub fn parse_with_options(src: [u8], options: ParseOptions) -> Tree needs { C } { parse_raw(src, options.data) }
+
+/// One past the index of the last node below this one.
+pub fn Node.end(n: Node) -> u32 { n.t.ends[n.index().to_u64()] }
+
+/// The node with this index.
+pub fn Tree.at(t: Tree, index: u32) -> Node { Node { t, id: t.records[index.to_u64()] } }
+
+/// Parses as the newest Ruby.
+pub fn parse_latest(src: [u8]) -> Tree needs { C } { parse(src, Version.Latest) }

@@ -1,0 +1,129 @@
+namespace rn.cops.style_nested_file_dirname
+
+pub const COP_NAME: str = "Style/NestedFileDirname"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNestedFileDirname), notes: "0 diffs on the spec corpus, 5 default-config trees, 3 trees at TargetRubyVersion 3.0/3.1/3.4 and adversarial inputs (non-File receivers, &., blocks, block-pass, heredocs, CRLF/BOM, nil first argument error); autocorrect -a/-A 0 diffs" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct NestedFileDirname {
+
+}
+
+pub fn NestedFileDirname.name(self_: NestedFileDirname) -> str from {} { COP_NAME }
+
+pub fn NestedFileDirname.configure(self_: NestedFileDirname, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No options of its own; `Severity` and `AutoCorrect` are applied by
+    // the runner, `minimum_target_ruby_version` too.
+    .Ok(rn.cops.ConfiguredCop.StyleNestedFileDirname(Box.new(Configured {})))
+}
+
+pub fn NestedFileDirname.native_autocorrect(self_: NestedFileDirname) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (v, v_cx) = (Checker { skip: Set.new(), offenses: [] }, CheckerCx { source: file.source, file: Option.Some(file) })
+    v.walk(v_cx, file.nodes())
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    file: Option<view rn.cops.FileContext>
+}
+
+pub struct Checker {
+    /// Ranges of the direct Parser children of `file_dirname?` sends.
+    skip: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `file_dirname?`: a Parser `send` (no `&.`, no literal block wrapping it)
+/// of `dirname` on `File`/`::File`.
+pub fn file_dirname(node: prism.Node) -> Option<prism.CallNode> {
+    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    (if (rn.cops.util.shapes.literal_block(call).is_none() && is_file_dirname_send(call)) { Option.Some(call) } else { Option<prism.CallNode>.None })
+}
+
+/// The `(send (const {cbase nil?} :File) :dirname ...)` shape of the call
+/// itself. A literal block wraps the `send` in a `block` but leaves it the
+/// parent of its arguments, so `file_dirname?(node.parent)` still holds.
+pub fn is_file_dirname_send(call: prism.CallNode) -> bool {
+    !call.is_safe_navigation() && call.name().as_slice() == b"dirname" && (match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"File"]), .None => false })
+}
+
+/// `node.first_argument` of a call's Parser `send`.
+pub fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
+    ({
+        let o2_: Option<prism.Node> = .None
+        for x1_ in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+            o2_ = .Some(x1_)
+            break
+        }
+        o2_
+    })
+}
+
+pub fn Checker.walk(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) needs { rn.cops.Report } {
+    for (_, node) in nodes.calls() {
+        // Record which direct Parser children have this send as parent.
+        if is_file_dirname_send(node) {
+            for arg in rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()) {
+                let loc = arg.location()
+                let _ = self_.skip.insert((loc.start(), loc.end()))
+            }
+        }
+        if node.name().as_slice() == b"dirname" && !node.is_safe_navigation() { self_.on_send(self__cx, node) }
+    }
+}
+
+/// `on_send`.
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rn.cops.Report } {
+    // `file_dirname?(node.parent)`: a send with a literal block has the
+    // `block` as parent.
+    let loc = node.location()
+    let start = loc.start()
+    if rn.cops.util.shapes.literal_block(node).is_none() && self_.skip.contains((start, loc.end())) { return }
+    let .Some(first) = (match first_argument(node) { .Some(a) => file_dirname(a), .None => Option<prism.CallNode>.None }) else { return }
+    // `path_with_dir_level(node, 1)`.
+    let level: i32 = 2
+    let current = first
+    let path = loop {
+        match first_argument(current) {
+            .Some(arg) => match file_dirname(arg) {
+                .Some(inner) => {
+                    level += 1
+                    current = inner
+                }
+                .None => break arg
+            }
+            .None => {
+                self_.no_method_error(self__cx, start)
+                return
+            }
+        }
+    }
+    let loc = path.location()
+    let path = self__cx.source.text(loc.start(), loc.end()).clone()
+    // `offense_range`: the selector through the end of the send.
+    let .Some(selector) = node.message_loc() else { return }
+    let begin = selector.start()
+    let end = rn.cops.util.shapes.send_range(node).1
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str("dirname(${path}, ${level})"), replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `dirname(${path}, ${level})` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+/// `nil.source` in `path_with_dir_level`, raised in the outer send's
+/// `on_send`.
+pub fn Checker.no_method_error(self_: Checker, self__cx: CheckerCx, begin: u64) needs { rn.cops.Report } {
+    let .Some(file) = self__cx.file else { return }
+    let src = self__cx.source
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, begin) + 1), column: Option.Some(rn.cops.util.column(src, begin)), class: "NoMethodError", message: "undefined method `source' for nil" })
+}

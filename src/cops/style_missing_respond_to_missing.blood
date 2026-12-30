@@ -1,0 +1,225 @@
+namespace rn.cops.style_missing_respond_to_missing
+
+pub const COP_NAME: str = "Style/MissingRespondToMissing"
+
+pub const MSG: str = "When using `method_missing`, define `respond_to_missing?`."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMissingRespondToMissing), notes: "file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MissingRespondToMissing {
+
+}
+
+pub fn MissingRespondToMissing.name(self_: MissingRespondToMissing) -> str from {} { COP_NAME }
+
+pub fn MissingRespondToMissing.configure(self_: MissingRespondToMissing, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // With the project index, upstream also consults other definitions
+    // of the class (`respond_to_missing_elsewhere?`): leave that to the
+    // bridge.
+    if (match config.all_cops("UseProjectIndex") { .Some(x0_) => x0_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
+    .Ok(rn.cops.ConfiguredCop.StyleMissingRespondToMissing(Box.new(Configured {})))
+}
+
+/// The cop (it has no options).
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes()) }
+
+/// Runs the cop over one file's node index.
+pub fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let v = Checker { stack: [], offenses: [] }
+    for (id, node) in nodes.of(prism.Kind.DefNode) {
+        // The old walk ran `on_def` from `visit_branch_node_enter`.
+        if !nodes.entered(id) { continue }
+        let def = rs.opt.unwrap(node.as_def_node())
+        if def.name().as_slice() != b"method_missing" { continue }
+        v.stack = old_stack(nodes, id)
+        v.on_def(def)
+    }
+    v.offenses
+}
+
+/// Prism's generated visitor reaches a field of a fixed node type (a
+/// body's `StatementsNode`, a `RescueNode`, an `ElseNode`, ...) through its
+/// typed `visit_*` method, without `visit_branch_node_enter`; the old
+/// walk pushed nodes of these types on its stack all the same.
+pub const TYPED_FIELDS: [prism.Kind; 12] = [prism.Kind.ArgumentsNode, prism.Kind.BlockArgumentNode, prism.Kind.BlockNode, prism.Kind.CallNode, prism.Kind.ConstantPathNode, prism.Kind.ElseNode, prism.Kind.EnsureNode, prism.Kind.LocalVariableTargetNode, prism.Kind.ParametersNode, prism.Kind.RescueNode, prism.Kind.SplatNode, prism.Kind.StatementsNode]
+
+/// The old walk's stack at node `id`: the ancestors its enter hook saw,
+/// plus those of the [`TYPED_FIELDS`] types, outermost first.
+pub fn old_stack(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<prism.Node> {
+    let stack: Vec<prism.Node> = ({
+        let o2_: Vec<prism.Node> = []
+        for q3_ in nodes.ancestors(id) {
+            let a = q3_
+            if !(nodes.entered(a) || rs.seq.contains(TYPED_FIELDS, nodes.kind(a))) { continue }
+            let a = q3_
+            let x1_ = nodes.node(a)
+            o2_.push(x1_)
+        }
+        o2_
+    })
+    stack.reverse()
+    stack
+}
+
+pub struct Checker {
+    /// The branch nodes enclosing the current node, outermost first.
+    stack: Vec<prism.Node>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn is_scope(node: prism.Node) -> bool {
+    node.as_class_node().is_some() || node.as_module_node().is_some() || node.as_singleton_class_node().is_some()
+}
+
+/// Where upstream's `each_descendant` looks.
+pub enum Region {
+    /// The subtree of this node, without the node itself.
+    Below(prism.Node)
+    /// These nodes and their subtrees.
+    Parts(Vec<prism.Node>)
+}
+
+pub fn Checker.on_def(mut self_: Checker, def: prism.DefNode) {
+    if def.name().as_slice() != b"method_missing" { return }
+    let defs = def.receiver().is_some()
+    if self_.implements_respond_to_missing(defs) { return }
+    let loc = def.location()
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+}
+
+pub fn Checker.implements_respond_to_missing(self_: Checker, defs: bool) -> bool {
+    let region_ = match ({
+        let o5_: Option<prism.Node> = .None
+        let v7_ = self_.stack
+        for i6_ in 0..v7_.len() {
+            let x4_ = v7_[v7_.len() - 1 - i6_]
+            let n = x4_
+            if (is_scope(n)) {
+                o5_ = .Some(x4_)
+                break
+            }
+        }
+        o5_
+    }) {
+        .Some(scope_) => Region.Below(scope_)
+        .None => match self_.parser_parent() {
+            .Some(r) => r
+            .None => return false
+        }
+    }
+    let s = Search { defs, root_pending: false, found: false }
+    match region_ {
+        Region.Below(node) => {
+            // Only an overridden `visit_*` takes the flag, so set it
+            // only when the root is visited by one of them.
+            s.root_pending = node.as_def_node().is_some() || is_scope(node)
+            s.visit(node)
+        }
+        Region.Parts(parts) => { for part in parts { s.visit(part) } }
+    }
+    s.found
+}
+
+/// The Parser parent of the def being entered (the top of the stack is
+/// its Prism parent), at the top level; `None` at the root.
+pub fn Checker.parser_parent(self_: Checker) -> Option<Region> {
+    let i = (match rs.num.checked_sub(self_.stack.len(), 1) { .Some(t8_) => t8_, .None => return .None })
+    loop {
+        let node = self_.stack[i]
+        if node.as_statements_node() is .Some(s) {
+            if ({
+                let o10_: u64 = 0
+                for x9_ in s.body().iter() { o10_ += 1 }
+                o10_
+            }) >= 2 { return .Some(Region.Below(node)) }
+        } else if node.as_program_node().is_some() { return .None } else if node.as_begin_node() is .Some(b) {
+            // Reached from its statements.
+            if b.rescue_clause().is_some() { return .Some(Region.Parts(rescue_parts(b))) }
+            return .Some(Region.Below(node))
+        } else if node.as_else_node().is_some() {
+            let owner = self_.stack[(match rs.num.checked_sub(i, 1) { .Some(t11_) => t11_, .None => return .None })]
+            if owner.as_begin_node() is .Some(b) { return .Some(Region.Parts(rescue_parts(b))) }
+            return .Some(Region.Below(owner))
+        } else if node.as_ensure_node().is_some() {
+            return .Some(Region.Below(self_.stack[(match rs.num.checked_sub(i, 1) { .Some(t12_) => t12_, .None => return .None })]))
+        } else if node.as_rescue_node() is .Some(r) {
+            let parts: Vec<prism.Node> = ({
+                let o14_: Vec<prism.Node> = []
+                for x13_ in r.exceptions().iter() { o14_.push(x13_) }
+                o14_
+            })
+            rs.seq.extend_opt(mut parts, r.reference())
+            rs.seq.extend_opt(mut parts, (match r.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+            return .Some(Region.Parts(move parts))
+        } else if node.as_block_node().is_some() || node.as_arguments_node().is_some() {
+            return .Some(Region.Below(self_.stack[(match rs.num.checked_sub(i, 1) { .Some(t15_) => t15_, .None => return .None })]))
+        } else { return .Some(Region.Below(node)) }
+        i = (match rs.num.checked_sub(i, 1) { .Some(t16_) => t16_, .None => return .None })
+    }
+}
+
+/// Parser's `(rescue body resbody... else)`.
+pub fn rescue_parts(b: prism.BeginNode) -> Vec<prism.Node> {
+    let parts: Vec<prism.Node> = []
+    rs.seq.extend_opt(mut parts, (match b.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    rs.seq.extend_opt(mut parts, (match b.rescue_clause() { .Some(r) => Option.Some(r.as_node()), .None => Option<prism.Node>.None }))
+    rs.seq.extend_opt(mut parts, (match b.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))
+    parts
+}
+
+/// Looks for a same-type `respond_to_missing?` def whose enclosing scope is
+/// the searched one: nested scopes are not entered.
+@derive(Copy)
+pub struct Search {
+    defs: bool
+    /// The next def or scope visited is the search root (not a candidate).
+    root_pending: bool
+    found: bool
+}
+
+pub fn Search.scope_root(mut self_: Search) -> bool { std.mem.take(mut self_.root_pending) }
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Search.visit(mut self_: Search, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Search.visit_direct(mut self_: Search, node: prism.Node) {
+    match node.kind() {
+        .DefNode => self_.visit_def_node(rs.opt.unwrap(node.as_def_node()))
+        .ClassNode => self_.visit_class_node(rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(rs.opt.unwrap(node.as_singleton_class_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Search.visit_below(mut self_: Search, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Search.visit_def_node(mut self_: Search, node: prism.DefNode) {
+    let root = self_.scope_root()
+    if !root && node.name().as_slice() == b"respond_to_missing?" && node.receiver().is_some() == self_.defs { self_.found = true }
+    if !self_.found { self_.visit_below(node.as_node()) }
+}
+
+pub fn Search.visit_class_node(mut self_: Search, node: prism.ClassNode) { if self_.scope_root() { self_.visit_below(node.as_node()) } }
+
+pub fn Search.visit_module_node(mut self_: Search, node: prism.ModuleNode) { if self_.scope_root() { self_.visit_below(node.as_node()) } }
+
+pub fn Search.visit_singleton_class_node(mut self_: Search, node: prism.SingletonClassNode) { if self_.scope_root() { self_.visit_below(node.as_node()) } }

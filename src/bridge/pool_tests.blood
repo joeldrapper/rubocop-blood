@@ -1,0 +1,336 @@
+namespace rn.bridge.pool
+
+test "workers_keep_their_most_recently_used_configs" {
+    let configs: Vec<u64> = []
+    let sets: Set<(u64, u64)> = Set.new()
+    for id in 1..4 {
+        assert make_room(mut configs, mut sets, 3).len() == 0
+        configs.push(id)
+        let _ = sets.insert((id, 10 + id))
+    }
+    assert touch(mut configs, 1)
+    assert !touch(mut configs, 4)
+    assert make_room(mut configs, mut sets, 3) == [2]
+    assert configs == [3, 1]
+    assert sets.len() == 2
+    assert sets.contains((1, 11))
+    assert sets.contains((3, 13))
+}
+
+priv fn doc(text: str) -> std.json.Doc {
+    match try std.json.Doc.parse(text) {
+        .Ok(d) => d
+        .Err(_) => rs.panic("not JSON")
+    }
+}
+
+test "edit_bytes_prefers_exact_base64_bytes" {
+    let e = doc("[0, 1, \"\u{fffd}\", \"/w==\"]")
+    assert edit_bytes(e.root()) == [0xff]
+    let e = doc("[0, 1, \"ok\"]")
+    assert edit_bytes(e.root()) == rs.text.into_bytes("ok")
+    assert base64_decode("aGVsbG8=") == .Some(rs.text.into_bytes("hello"))
+    assert base64_decode("aGk=") == .Some(rs.text.into_bytes("hi"))
+}
+
+test "nodes_keep_the_class_of_an_object_replacement" {
+    let v = doc(r#"[
+        [0, 6, "", {"class": "Symbol", "text": "$stdout"}, ""],
+        [7, 8, "(", "x", ")", [[7, 8, "", {"class": "Array", "b64": "/w=="}, ""]]]
+    ]"#)
+    let n = nodes(.Some(v.root()))
+    assert n[0].replacement == .Some(rs.text.into_bytes("$$stdout"))
+    assert n[0].replacement_class == .Some("Symbol")
+    assert n[1].replacement == .Some(rs.text.into_bytes("x"))
+    assert n[1].replacement_class == .None
+    assert n[1].insert_before == rs.text.into_bytes("(")
+    assert n[1].children[0].replacement == .Some([0xff])
+    assert n[1].children[0].replacement_class == .Some("Array")
+}
+
+test "paths_are_made_absolute_without_the_file_system" {
+    let cwd: Option<str> = .Some("/w/d")
+    assert absolute_in(cwd, "a.rb") == "/w/d/a.rb"
+    assert absolute_in(cwd, "./a//b/./c.rb") == "/w/d/a/b/c.rb"
+    assert absolute_in(cwd, "../a.rb") == "/w/d/../a.rb"
+    assert absolute_in(cwd, "a/") == "/w/d/a/"
+    assert absolute_in(cwd, "/x/../y//z") == "/x/../y/z"
+    assert absolute_in(cwd, "//x/y") == "//x/y"
+    assert absolute_in(cwd, "///x/y") == "/x/y"
+    assert absolute_in(cwd, "/") == "/"
+    assert absolute_in(.Some("/"), "a") == "/a"
+    assert absolute_in(.None, "a") == "a"
+}
+
+test "the_timeout_is_read_as_seconds" {
+    assert bridge_timeout(.None).ns == 300_000_000_000
+    assert bridge_timeout(.Some("x")).ns == 300_000_000_000
+    assert bridge_timeout(.Some("1.5")).ns == 1_500_000_000
+    assert bridge_timeout(.Some("1e12")).ns == std.i64.MAX
+}
+
+/// A worker that logs every request header to `$POOL_TEST_LOG`, one line
+/// each, and answers `inspect` as the file's name says.
+const STUB: str = r##"
+require 'json'
+$stdout.sync = true
+log = ->(s) { File.open(ENV.fetch('POOL_TEST_LOG'), 'a') { |f| f.write("#{s}\n") } }
+log.("boot #{Process.pid}")
+puts JSON.generate(op: 'hello', protocol: 8, boot_us: 1)
+while (line = $stdin.gets)
+  h = JSON.parse(line)
+  payload = h['len'] ? $stdin.read(h['len']) : nil
+  log.("#{Process.pid} #{line.chomp}")
+  base = { seq: h['seq'], ok: true }
+  case h['op']
+  when 'shutdown' then puts JSON.generate(base); exit! 0
+  when 'cops' then puts JSON.generate(base.merge(unknown: h['names'].grep(/Nope/)))
+  when 'inspect'
+    case File.basename(h['path'])
+    when /crash/ then exit! 9
+    when /hang/ then sleep 60
+    when /slow/ then sleep 0.05; puts JSON.generate(base.merge(offenses: [{ cop: 'A/B', msg: payload, b: 0, e: payload.bytesize }]))
+    when /raise/ then puts JSON.generate(seq: h['seq'], ok: false, crash: true, error: { class: 'E', message: 'boom', backtrace: %w[a b] })
+    when /invalid/ then puts JSON.generate(seq: h['seq'], ok: false, crash: true, rubocop_error: true, error: { class: 'E', message: 'boom', backtrace: %w[a b] })
+    when /refuse/ then puts JSON.generate(seq: h['seq'], ok: false, error: { class: 'KeyError', message: 'no' })
+    else puts JSON.generate(base.merge(offenses: [{ cop: 'A/B', sev: 'error', msg: payload, b: 0, e: payload.bytesize, safe: false }], valid: true, t: { parse_us: 1, cops_us: 2, convert_us: 3 }))
+    end
+  else puts JSON.generate(base)
+  end
+end
+"##
+
+priv fn temp_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } {
+    match move (try std.test.TempDir.new()) {
+        .Ok(d) => d
+        .Err(_) => rs.panic("no temporary directory")
+    }
+}
+
+priv fn env_patch(vars: [(str, str)]) -> std.sys.EnvPatch {
+    let patch = std.sys.EnvPatch.new()
+    for (k, v) in vars {
+        patch = match try std.sys.EnvPatch.set(patch.clone(), k, v) {
+            .Ok(p) => p
+            .Err(_) => rs.panic("bad variable")
+        }
+    }
+    patch
+}
+
+/// A pool made with `vars` in the environment.
+priv fn pool_with(vars: [(str, str)], max: u64, timeout: Option<std.time.Duration>) -> Pool needs { std.sys.Env, std.sys.Fs } {
+    let patch = env_patch(vars)
+    provide { std.sys.Env.Overlay(move patch) } {
+        Pool.new(PoolOptions { max_workers: max, cwd: .None, timeout })
+    }
+}
+
+/// Runs `body` with a pool of `max` stub workers; returns the stats and the
+/// workers' log.
+priv fn with_stub(max: u64, timeout_ms: i64, body: Pool -> ()) -> (Stats, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let dir = temp_dir()
+    let script = rs.text.join(dir.path(), "stub.rb")
+    let log = rs.text.join(dir.path(), "log")
+    let _ = try std.sys.write_text(script, STUB)
+    let timeout = std.time.Duration { ns: timeout_ms * 1_000_000 }
+    let pool = pool_with([("RUBOCOP_NATIVE_WORKER", script), ("POOL_TEST_LOG", log.clone()), ("RUBOCOP_NATIVE_WORKER_CONFIGS", "2")], max, .Some(timeout))
+    body(pool)
+    let stats = Pool.shutdown(move pool)
+    let text = (try std.sys.Fs.read_text(log)).ok() ?? ""
+    std.test.TempDir.close_quiet(move dir)
+    (stats, text)
+}
+
+priv fn config(id: u64) -> ConfigDoc { ConfigDoc { id, bytes: rs.text.into_bytes("{}") } }
+
+priv fn cop_set(id: u64) -> CopSet { CopSet { id, names: ["A/B", "Nope/C"], autocorrect: .None, stdin: false } }
+
+priv fn ask(pool: Pool, path: str, config_id: u64) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    pool.inspect(path, "src", config(config_id), cop_set(1), .None, false)
+}
+
+/// The log's requests without the process ids that start them.
+priv fn requests(log: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in rs.text.lines(log) {
+        if line.starts_with("boot ") { continue }
+        if rs.text.split_once(line, " ") is .Some((_, rest)) { out.push(rest.to_owned()) }
+    }
+    out
+}
+
+test "each_worker_learns_configs_and_cops_once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let unknown: Vec<u64> = []
+        let ids: Vec<u64> = [1, 1, 2, 1, 3, 2]
+        let (stats, log) = with_stub(4, 20_000, { pool =>
+            for id in ids {
+                let r = ask(pool, "/x/a.rb", id)
+                assert r.failure == .None
+                unknown.push(r.unknown_cops.len())
+            }
+        })
+        // One caller at a time never needs a second worker.
+        assert stats.workers_started == 1
+        assert stats.requests == 6
+        assert stats.parse_us == 6
+        assert stats.cops_us == 12
+        assert stats.convert_us == 18
+        assert unknown == [1, 0, 1, 0, 1, 1]
+        let cops = r#""names":["A/B","Nope/C"],"op":"cops","#
+        let inspect = r#""len":3,"op":"inspect","path":"/x/a.rb","#
+        let want: Vec<str> = [
+            r#"{"config":1,"len":2,"op":"config","seq":1}"#
+            "{\"config\":1,${cops}\"seq\":2,\"set\":1}"
+            "{\"config\":1,\"cops\":1,${inspect}\"seq\":3}"
+            "{\"config\":1,\"cops\":1,${inspect}\"seq\":4}"
+            r#"{"config":2,"len":2,"op":"config","seq":5}"#
+            "{\"config\":2,${cops}\"seq\":6,\"set\":1}"
+            "{\"config\":2,\"cops\":1,${inspect}\"seq\":7}"
+            "{\"config\":1,\"cops\":1,${inspect}\"seq\":8}"
+            r#"{"config":3,"evict":[2],"len":2,"op":"config","seq":9}"#
+            "{\"config\":3,${cops}\"seq\":10,\"set\":1}"
+            "{\"config\":3,\"cops\":1,${inspect}\"seq\":11}"
+            r#"{"config":2,"evict":[1],"len":2,"op":"config","seq":12}"#
+            "{\"config\":2,${cops}\"seq\":13,\"set\":1}"
+            "{\"config\":2,\"cops\":1,${inspect}\"seq\":14}"
+            r#"{"op":"shutdown","seq":15}"#
+        ]
+        assert requests(log) == want
+    }
+}
+
+test "options_reach_the_worker" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (_, log) = with_stub(1, 20_000, { pool =>
+            let set = cop_set(7)
+            set.autocorrect = (try std.json.Value.parse(r#"{"b":1,"a":2}"#)).ok()
+            set.stdin = true
+            let disabled = (try std.json.Value.parse(r#"{"B":[[1,2]],"A":[[3,null]]}"#)).ok()
+            let r = pool.inspect("/x/a.rb", "", config(1), set, disabled, true)
+            assert r.failure == .None
+        })
+        let got = requests(log)
+        assert got.len() == 4
+        assert got[1] == r#"{"autocorrect":{"a":2,"b":1},"config":1,"names":["A/B","Nope/C"],"op":"cops","seq":2,"set":7,"stdin":true}"#
+        assert got[2] == r#"{"config":1,"cops":7,"disabled":{"A":[[3,null]],"B":[[1,2]]},"len":0,"op":"inspect","others":"skip","path":"/x/a.rb","seq":3}"#
+    }
+}
+
+test "a_failed_worker_costs_one_file" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let failures: Vec<Option<str>> = []
+        let paths: Vec<str> = ["/x/a.rb", "/x/crash.rb", "/x/b.rb", "/x/hang.rb", "/x/c.rb", "/x/refuse.rb", "/x/d.rb"]
+        let (stats, _) = with_stub(2, 1500, { pool =>
+            for path in paths { failures.push(ask(pool, path, 1).failure.clone()) }
+        })
+        let want: Vec<Option<str>> = [
+            .None
+            .Some("worker exited (exit status: 9)")
+            .None
+            .Some("worker did not answer within 2 s")
+            .None
+            .Some("KeyError: no")
+            .None
+        ]
+        assert failures == want
+        // A refusal doesn't cost the worker.
+        assert stats.workers_started == 3
+    }
+}
+
+test "a_crash_of_upstreams_is_reported_as_its_output" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let _ = with_stub(1, 20_000, { pool =>
+            let r = ask(pool, "/x/raise.rb", 1)
+            assert r.crash == .Some("boom\na\nb")
+            assert !r.crash_rubocop_error
+            let r = ask(pool, "/x/invalid.rb", 1)
+            assert r.crash == .Some("boom")
+            assert r.crash_rubocop_error
+            let r = ask(pool, "/x/a.rb", 1)
+            assert r.crash == .None
+            assert r.valid == .Some(true)
+            assert r.offenses.len() == 1
+            assert r.offenses[0].offense.message == "src"
+            assert r.offenses[0].offense.severity == rn.offense.Severity.Error
+            assert r.offenses[0].offense.end == 3
+            assert r.offenses[0].safe == .Some(false)
+            assert !r.offenses[0].offense.correction_safe
+        })
+    }
+}
+
+test "nothing_starts_until_a_file_needs_ruby" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (stats, log) = with_stub(4, 20_000, { pool => assert !pool.idle_now() })
+        assert stats.workers_started == 0
+        assert log == ""
+    }
+}
+
+test "prewarmed_workers_are_shared_by_every_caller" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let bad: Atomic<u64> = Atomic.new(0)
+        let (stats, log) = with_stub(3, 20_000, { pool =>
+            pool.prewarm(8)
+            std.tasks.parallel_for(8, { n =>
+                for i in 0..10 {
+                    let src = "source ${n}.${i}"
+                    let r = pool.inspect("/x/slow.rb", src, config(1), cop_set(1), .None, false)
+                    let right = r.offenses.len() == 1 && r.offenses[0].offense.message == src
+                    if !right { let _ = bad.fetch_add(1, .Relaxed) }
+                }
+            })
+            assert pool.idle_now()
+        })
+        assert bad.load(.Relaxed) == 0
+        assert stats.workers_started == 3
+        assert stats.requests == 80
+        let shutdowns: u64 = 0
+        for r in requests(log) { if r.contains("shutdown") { shutdowns += 1 } }
+        assert shutdowns == 3
+    }
+}
+
+test "files_put_back_start_a_worker_in_the_background" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (stats, _) = with_stub(4, 20_000, { pool =>
+            pool.note_deferred()
+            pool.note_deferred()
+            for _ in 0..2000 {
+                if pool.idle_now() { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            }
+            assert pool.idle_now()
+            pool.retry_deferred()
+            assert ask(pool, "/x/a.rb", 1).failure == .None
+        })
+        assert stats.workers_started == 1
+    }
+}
+
+test "a_pool_can_shut_down_while_its_workers_boot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t0 = std.sys.Clock.now()
+        // `sleep 3` never says hello.
+        let pool = pool_with([("RUBOCOP_NATIVE_RUBY", "/bin/sleep"), ("RUBOCOP_NATIVE_WORKER", "3")], 2, .None)
+        pool.prewarm(2)
+        let stats = Pool.shutdown(move pool)
+        assert stats.workers_started == 0
+        assert std.sys.Clock.now() - t0 < 2_000_000_000
+    }
+}
+
+test "every_caller_hears_that_ruby_cannot_start" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let pool = pool_with([("RUBOCOP_NATIVE_RUBY", "/usr/bin/false")], 2, .None)
+        let right: Atomic<u64> = Atomic.new(0)
+        std.tasks.parallel_for(6, { _ =>
+            if ask(pool, "/x/a.rb", 1).failure == .Some("cannot start Ruby worker: worker exited (exit status: 1)") { let _ = right.fetch_add(1, .Relaxed) }
+        })
+        let _ = Pool.shutdown(move pool)
+        assert right.load(.Relaxed) == 6
+    }
+}

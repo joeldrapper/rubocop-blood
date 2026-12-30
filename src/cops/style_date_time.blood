@@ -1,0 +1,154 @@
+namespace rn.cops.style_date_time
+
+pub const COP_NAME: str = "Style/DateTime"
+
+pub const CLASS_MSG: str = "Prefer `Time` over `DateTime`."
+
+pub const COERCION_MSG: str = "Do not use `#to_datetime`."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDateTime), notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/\"no\" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument)" }
+
+@derive(Copy)
+pub struct DateTime {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    disallow_coercion: bool
+}
+
+pub fn DateTime.name(self_: DateTime) -> str from {} { COP_NAME }
+
+pub fn DateTime.configure(self_: DateTime, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `!cop_config['AllowCoercion']`: Ruby truthiness.
+    let allow = (match cop_config.get("AllowCoercion") { .Some(v) => v.truthy(), .None => false })
+    .Ok(rn.cops.ConfiguredCop.StyleDateTime(Box.new(Configured { disallow_coercion: !allow })))
+}
+
+pub fn DateTime.native_autocorrect(self_: DateTime) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(self_.disallow_coercion, file.nodes()) }
+
+pub fn check(disallow_coercion: bool, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let v = Checker { disallow_coercion, offenses: [] }
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.CallTargetNode, prism.Kind.IndexTargetNode]) { v.on_node(nodes.node(id)) }
+    v.offenses
+}
+
+pub struct Checker {
+    disallow_coercion: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The parts of a Parser `send`/`csend` the matchers read.
+@derive(Copy)
+pub struct Send {
+    receiver: Option<prism.Node>
+    name: [u8]
+    args: Option<prism.ArgumentsNode>
+    block_arg: Option<prism.BlockArgumentNode>
+    begin: u64
+    end: u64
+}
+
+pub fn Send.parser_arg_count(self_: Send) -> u64 {
+    (match self_.args { .Some(a) => a.arguments().len(), .None => 0 }) + (if self_.block_arg.is_some() { 1u64 } else { 0u64 })
+}
+
+/// `(call !nil? :to_datetime)`.
+pub fn Send.to_datetime(self_: Send) -> bool {
+    self_.receiver.is_some() && self_.name == b"to_datetime" && self_.parser_arg_count() == 0
+}
+
+/// `(call (const {nil? (cbase)} :DateTime) ...)`.
+pub fn Send.date_time(self_: Send) -> bool {
+    (match self_.receiver { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"DateTime"]), .None => false })
+}
+
+/// `(call _ _ _ (const (const {nil? (cbase)} :Date) _))`.
+pub fn Send.historic_date(self_: Send) -> bool {
+    if self_.block_arg.is_some() { return false }
+    let .Some(args) = self_.args else { return false }
+    let list = args.arguments()
+    if list.len() != 2 { return false }
+    let .Some(second) = rs.seq.nth(list.iter(), 1) else { return false }
+    (match (match second.as_constant_path_node() { .Some(p) => p.parent(), .None => Option<prism.Node>.None }) { .Some(parent) => rn.cops.util.shapes.is_global_const(parent, [b"Date"]), .None => false })
+}
+
+pub fn block_arg(call: prism.CallNode) -> Option<prism.BlockArgumentNode> {
+    (match call.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None })
+}
+
+/// The receiver's start (Prism's write/target nodes start there too).
+pub fn start(receiver: Option<prism.Node>, fallback: u64) -> u64 {
+    (match receiver { .Some(r) => r.location().start(), .None => fallback })
+}
+
+pub fn Checker.on_send(mut self_: Checker, move send: Send) {
+    if !(send.date_time() || (send.to_datetime() && self_.disallow_coercion)) { return }
+    if send.historic_date() { return }
+    let coercion = send.to_datetime()
+    let edits = if coercion { Option<Vec<rn.offense.Edit>>.None } else {
+        // `node.receiver.loc.name`: the constant's name, after any `::`.
+        let recv = rs.opt.unwrap(send.receiver)
+        let loc = match recv.as_constant_path_node() {
+            .Some(p) => p.name_loc()
+            .None => recv.location()
+        }
+        Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: loc.start(), end: loc.end(), replacement: b"Time".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])
+    }
+    if self_.offenses.any({ o => o.begin == send.begin && o.end == send.end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, if coercion { COERCION_MSG } else { CLASS_MSG }.clone(), send.begin, send.end, move edits))
+}
+
+/// The reader `send` of `recv.name op= value`.
+pub fn Checker.on_call_write(mut self_: Checker, receiver: Option<prism.Node>, name: [u8], message_end: Option<u64>, whole: u64) {
+    let begin = start(receiver, whole)
+    let end = (message_end ?? begin)
+    self_.on_send(Send { receiver, name, args: Option<prism.ArgumentsNode>.None, block_arg: Option<prism.BlockArgumentNode>.None, begin, end })
+}
+
+/// The reader `send :[]` of `recv[args] op= value`.
+pub fn Checker.on_index_write(mut self_: Checker, receiver: Option<prism.Node>, args: Option<prism.ArgumentsNode>, block_arg: Option<prism.BlockArgumentNode>, closing_end: u64, whole: u64) {
+    let begin = start(receiver, whole)
+    self_.on_send(Send { receiver, name: b"[]", args, block_arg, begin, end: closing_end })
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Checker.on_node(mut self_: Checker, n: prism.Node) {
+    if n.as_call_node() is .Some(node) {
+        let node = node
+        let (begin, end) = rn.cops.util.shapes.send_range(node)
+        self_.on_send(Send { receiver: node.receiver(), name: node.name().as_slice(), args: node.arguments(), block_arg: block_arg(node), begin, end })
+    } else if n.as_call_operator_write_node() is .Some(node) {
+        let node = node
+        self_.on_call_write(node.receiver(), node.read_name().as_slice(), (match node.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }), node.location().start())
+    } else if n.as_call_or_write_node() is .Some(node) {
+        let node = node
+        self_.on_call_write(node.receiver(), node.read_name().as_slice(), (match node.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }), node.location().start())
+    } else if n.as_call_and_write_node() is .Some(node) {
+        let node = node
+        self_.on_call_write(node.receiver(), node.read_name().as_slice(), (match node.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }), node.location().start())
+    } else if n.as_index_operator_write_node() is .Some(node) {
+        let node = node
+        self_.on_index_write(node.receiver(), node.arguments(), node.block(), node.closing_loc().end(), node.location().start())
+    } else if n.as_index_or_write_node() is .Some(node) {
+        let node = node
+        self_.on_index_write(node.receiver(), node.arguments(), node.block(), node.closing_loc().end(), node.location().start())
+    } else if n.as_index_and_write_node() is .Some(node) {
+        let node = node
+        self_.on_index_write(node.receiver(), node.arguments(), node.block(), node.closing_loc().end(), node.location().start())
+    } else if n.as_call_target_node() is .Some(node) {
+        let node = node
+        let receiver = node.receiver()
+        let begin = receiver.location().start()
+        self_.on_send(Send { receiver: Option.Some(receiver), name: node.name().as_slice(), args: Option<prism.ArgumentsNode>.None, block_arg: Option<prism.BlockArgumentNode>.None, begin, end: node.message_loc().end() })
+    } else if n.as_index_target_node() is .Some(node) {
+        let node = node
+        let receiver = node.receiver()
+        let begin = receiver.location().start()
+        self_.on_send(Send { receiver: Option.Some(receiver), name: b"[]=", args: node.arguments(), block_arg: node.block(), begin, end: node.closing_loc().end() })
+    }
+}

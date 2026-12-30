@@ -1,0 +1,181 @@
+namespace rn.cops.layout_empty_lines_around_arguments
+
+pub const COP_NAME: str = "Layout/EmptyLinesAroundArguments"
+
+pub const MSG: str = "Empty line detected around arguments."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAroundArguments), notes: "Verified, 0 diffs: spec corpus (13 offenses, also at 3.4/Prism), corpus src+default with own configs (8), src under stress (Severity: warning), Ruby 2.7 and 3.4/Prism configs (4 each), adversarial set (62: CRLF, multibyte, binary encoding, heredocs, comments, &., numbered/it blocks, index writes, directives, odd whitespace) at default/2.7/3.0/3.3/3.4-Prism; -a/-A identical on specs, adversarial and two repos. No options; nothing goes to the bridge." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct EmptyLinesAroundArguments {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+
+}
+
+pub fn EmptyLinesAroundArguments.name(self_: EmptyLinesAroundArguments) -> str from {} { COP_NAME }
+
+pub fn EmptyLinesAroundArguments.configure(self_: EmptyLinesAroundArguments, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.LayoutEmptyLinesAroundArgumentsSettings(Box.new(Settings {})))
+}
+
+pub fn EmptyLinesAroundArguments.native_autocorrect(self_: EmptyLinesAroundArguments) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { src: file.source })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.CallNode => v.on_call(v_cx, rs.opt.unwrap(node.as_call_node()), (match nodes.parent_node(id) { .Some(p) => p.as_match_write_node().is_some(), .None => false }))
+            prism.Kind.IndexOperatorWriteNode => {
+                v.on_index_operator_write(v_cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+            }
+            prism.Kind.IndexOrWriteNode => {
+                v.on_index_or_write(v_cx, rs.opt.unwrap(node.as_index_or_write_node()))
+            }
+            prism.Kind.IndexAndWriteNode => {
+                v.on_index_and_write(v_cx, rs.opt.unwrap(node.as_index_and_write_node()))
+            }
+            _ => v.on_index_target(v_cx, rs.opt.unwrap(node.as_index_target_node()))
+        }
+    }
+    v.offenses
+}
+
+/// One Parser send, as the cop looks at it.
+pub struct Send {
+    /// `node.source_range` (begin, end).
+    expr: (u64, u64)
+    /// `node.receiver`'s end offset.
+    receiver_end: Option<u64>
+    /// `node.loc.selector`'s begin offset.
+    selector: Option<u64>
+    /// Each argument's begin offset, in Parser's order.
+    args: Vec<u64>
+    /// `node.loc.end`'s begin offset.
+    end: Option<u64>
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+    /// `Cop::Base#add_offense` drops a second offense at a reported range.
+    seen: Set<(u64, u64)>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub fn arg_starts(args: Option<prism.ArgumentsNode>, block_arg: Option<prism.Location>) -> Vec<u64> {
+    let out: Vec<u64> = ((match args { .Some(a) => Option<Vec<u64>>.Some(({
+        ({
+            let o1_: Vec<u64> = []
+            for n in a.arguments().iter() {
+                let x0_ = n.location().start()
+                o1_.push(x0_)
+            }
+            o1_
+        })
+    })), .None => Option<Vec<u64>>.None }) ?? [])
+    if block_arg is .Some(b) { out.push(b.start()) }
+    out
+}
+
+/// Ruby's `/\s/`.
+pub fn is_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    }
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.src.line_index().line_of(byte) }
+
+/// `on_send`.
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, move send: Send) {
+    if self_.line(self__cx, send.expr.0) == self_.line(self__cx, send.expr.1) || send.args.is_empty() { return }
+    // `receiver_and_method_call_on_different_lines?`
+    if send.receiver_end is .Some(recv_end) && (match send.selector { .Some(s) => Option.Some(self_.line(self__cx, s)), .None => Option<u64>.None }) != Option.Some(self_.line(self__cx, recv_end)) { return }
+    for start in send.args { self_.empty_range_for_starting_point(self__cx, start) }
+    if send.end is .Some(end) { self_.empty_range_for_starting_point(self__cx, end) }
+}
+
+pub fn Checker.empty_range_for_starting_point(mut self_: Checker, self__cx: CheckerCx, start: u64) {
+    // `range_with_surrounding_space(start, whitespace: true, side:
+    // :left)`: spaces/tabs, then newlines, then any `\s`, which together
+    // is any `\s` (a CRLF's CR is one too, so raw bytes give the same
+    // begin as the LF-normalised buffer).
+    let raw = self__cx.src.raw
+    let begin = start
+    while begin > 0 && is_space(raw[begin - 1]) { begin -= 1 }
+    let first = self_.line(self__cx, begin)
+    let last = self_.line(self__cx, start)
+    if last - first <= 1 { return }
+    // `line_range(last_line - 1).adjust(end_pos: 1)`: that whole line
+    // with its line break (the CRLF in the raw source).
+    let idx = self__cx.src.line_index()
+    let r = (idx.line_start(last - 1), idx.line_start(last))
+    if !self_.seen.insert(r) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: r.0, end: r.1, correctable: true, edits: [(rn.offense.Edit { begin: r.0, end: r.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// An `a[i]` send of an index write or target: receiver to `]`, the
+/// brackets as selector, no `loc.end`.
+pub fn Checker.check_index(mut self_: Checker, self__cx: CheckerCx, receiver: Option<prism.Node>, opening: prism.Location, closing: prism.Location, args: Option<prism.ArgumentsNode>, block: Option<prism.Location>) {
+    let receiver_end = (match receiver { .Some(r) => Option.Some(r.location().end()), .None => Option<u64>.None })
+    let begin = (match receiver { .Some(r) => r.location().start(), .None => opening.start() })
+    self_.check(self__cx, Send { expr: (begin, closing.end()), receiver_end, selector: Option.Some(opening.start()), args: arg_starts(args, block), end: Option<u64>.None })
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode, in_match_write: bool) {
+    let loc = range(node.location())
+    if !in_match_write {
+        let block = node.block()
+        let block_arg = (match (match block { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None })
+        let literal_block = (match block { .Some(b) => b.as_block_node().is_some(), .None => false })
+        let receiver = node.receiver()
+        let receiver_end = (match receiver { .Some(r) => Option.Some(r.location().end()), .None => Option<u64>.None })
+        let opening = node.opening_loc()
+        let paren = (match opening { .Some(o) => o.as_slice() == b"(", .None => false })
+        let end = if literal_block {
+            // Parser's send stops before the block.
+            (rs.seq.max(({
+                let o4_: Vec<u64> = []
+                for y6_ in [receiver_end, (match node.message_loc() { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None }), (match node.arguments() { .Some(a) => Option.Some(a.location().end()), .None => Option<u64>.None }), (match block_arg { .Some(b) => Option.Some(b.end()), .None => Option<u64>.None }), (match node.closing_loc() { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None })] {
+                    if y6_ is .Some(x5_) { o4_.push(x5_) }
+                }
+                o4_
+            })) ?? loc.0)
+        } else { loc.1 }
+        self_.check(self__cx, Send { expr: (loc.0, end), receiver_end, selector: (match node.message_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }), args: arg_starts(node.arguments(), block_arg), end: if paren {
+            (match node.closing_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None })
+        } else { Option<u64>.None } })
+    }
+}
+
+pub fn Checker.on_index_operator_write(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOperatorWriteNode) {
+    self_.check_index(self__cx, node.receiver(), node.opening_loc(), node.closing_loc(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None }))
+}
+
+pub fn Checker.on_index_or_write(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOrWriteNode) {
+    self_.check_index(self__cx, node.receiver(), node.opening_loc(), node.closing_loc(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None }))
+}
+
+pub fn Checker.on_index_and_write(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexAndWriteNode) {
+    self_.check_index(self__cx, node.receiver(), node.opening_loc(), node.closing_loc(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None }))
+}
+
+pub fn Checker.on_index_target(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexTargetNode) {
+    self_.check_index(self__cx, Option.Some(node.receiver()), node.opening_loc(), node.closing_loc(), node.arguments(), (match node.block() { .Some(b) => Option.Some(b.location()), .None => Option<prism.Location>.None }))
+}

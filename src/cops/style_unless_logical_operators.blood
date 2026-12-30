@@ -1,0 +1,153 @@
+namespace rn.cops.style_unless_logical_operators
+
+pub const COP_NAME: str = "Style/UnlessLogicalOperators"
+
+pub const FORBID_MIXED_LOGICAL_OPERATORS: str = "Do not use mixed logical operators in an `unless`."
+
+pub const FORBID_LOGICAL_OPERATORS: str = "Do not use any logical operator in an `unless`."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleUnlessLogicalOperators), notes: "0 diffs (no autocorrect upstream): copdiff spec+default+src, difftest real-world+spec, both EnforcedStyles on default repos and edge file (CRLF, heredoc, multibyte, &., numblock/itblock, guards) at 2.7 and 3.4 parser_prism; parenthesized whole condition missed as upstream" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct UnlessLogicalOperators {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    ForbidMixed
+    ForbidAny
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn UnlessLogicalOperators.name(self_: UnlessLogicalOperators) -> str from {} { COP_NAME }
+
+pub fn UnlessLogicalOperators.configure(self_: UnlessLogicalOperators, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises unless the style is one
+    // of `SupportedStyles`; leave anything unusual to the bridge.
+    let name = (match rs.opt.ok_or((match cop_config.get("EnforcedStyle") { .Some(x1_) => x1_.as_str(), .None => Option<view str>.None }), "unsupported EnforcedStyle") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let style = match name {
+        "forbid_mixed_logical_operators" => Style.ForbidMixed
+        "forbid_logical_operators" => Style.ForbidAny
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let supported = ((match cop_config.get("SupportedStyles") { .Some(x2_) => Option<Vec<rn.config.value.Value>>.Some(x2_.to_array()), .None => Option<Vec<rn.config.value.Value>>.None }) ?? [])
+    if !supported.any({ v => v.as_str() == Option.Some(name) }) { return .Err("EnforcedStyle not in SupportedStyles") }
+    .Ok(rn.cops.ConfiguredCop.StyleUnlessLogicalOperators(Box.new(Configured { style })))
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), self_.style) }
+
+pub fn check(nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    let v = Checker { style, offenses: [] }
+    for (id, node) in nodes.of(prism.Kind.UnlessNode) {
+        // A guard (`in x unless y`, the `InNode`'s pattern) is Parser's
+        // `unless_guard`, not an `if` node.
+        if (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.InNode, .None => false }) { continue }
+        v.check(rs.opt.unwrap(node.as_unless_node()))
+    }
+    v.offenses
+}
+
+pub struct Checker {
+    style: Style
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The `and`/`or` nodes of a condition, with their operators.
+@derive(Default)
+pub struct Operators {
+    /// `and` nodes: whether each is spelled `&&` (else `and`).
+    ands: Vec<bool>
+    /// `or` nodes: whether each is spelled `||` (else `or`).
+    ors: Vec<bool>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Operators.visit(mut self_: Operators, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Operators.visit_direct(mut self_: Operators, node: prism.Node) {
+    match node.kind() {
+        .AndNode => self_.visit_and_node(rs.opt.unwrap(node.as_and_node()))
+        .OrNode => self_.visit_or_node(rs.opt.unwrap(node.as_or_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Operators.visit_below(mut self_: Operators, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Operators.visit_and_node(mut self_: Operators, node: prism.AndNode) {
+    self_.ands.push(node.operator_loc().as_slice() == b"&&")
+    self_.visit_below(node.as_node())
+}
+
+pub fn Operators.visit_or_node(mut self_: Operators, node: prism.OrNode) {
+    self_.ors.push(node.operator_loc().as_slice() == b"||")
+    self_.visit_below(node.as_node())
+}
+
+/// Neither all of one spelling nor all of the other (empty is fine).
+pub fn mixed(spellings: [bool]) -> bool {
+    !(({
+        let o6_ = true
+        for x5_ in spellings {
+            let s = x5_
+            if !(s) {
+                o6_ = false
+                break
+            }
+        }
+        o6_
+    }) || ({
+        let o8_ = true
+        for x7_ in spellings {
+            let s = x7_
+            if !(!s) {
+                o8_ = false
+                break
+            }
+        }
+        o8_
+    }))
+}
+
+/// `on_if` for an `unless` node.
+pub fn Checker.check(mut self_: Checker, node: prism.UnlessNode) {
+    let cond = node.predicate()
+    let message = match self_.style {
+        Style.ForbidMixed => {
+            // The condition itself counts once in each list, as
+            // `each_descendant(...) << node.condition` does.
+            let ops = Operators.default()
+            ops.visit(cond)
+            let is_and = cond.as_and_node().is_some()
+            let is_or = cond.as_or_node().is_some()
+            // `(or <`and ...>)`: an `and` below the `or` (the `or` is
+            // not one); likewise for `and`.
+            let or_with_and = is_or && !ops.ands.is_empty()
+            let and_with_or = is_and && !ops.ors.is_empty()
+            if or_with_and || and_with_or || mixed(ops.ands) || mixed(ops.ors) { FORBID_MIXED_LOGICAL_OPERATORS } else { return }
+        }
+        Style.ForbidAny => {
+            if cond.as_and_node().is_some() || cond.as_or_node().is_some() { FORBID_LOGICAL_OPERATORS } else { return }
+        }
+    }
+    let loc = node.location()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin: loc.start(), end: loc.end(), ..rn.offense.Offense.default() })
+}

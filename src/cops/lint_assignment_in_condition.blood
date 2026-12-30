@@ -1,0 +1,217 @@
+namespace rn.cops.lint_assignment_in_condition
+
+pub const COP_NAME: str = "Lint/AssignmentInCondition"
+
+pub const MSG_WITH_SAFE: str = "Use `==` if you meant to do a comparison or wrap the expression in parentheses to indicate you meant to assign in a condition."
+
+pub const MSG_WITHOUT_SAFE: str = "Use `==` if you meant to do a comparison or move the assignment up out of the condition."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintAssignmentInCondition), notes: "0 diffs: spec corpus, 5 repos own + default config, AllowSafeAssignment: false on default repos, adversarial edge files (2.7 and 3.4, both option values); autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop specs" }
+
+@derive(Copy)
+pub struct AssignmentInCondition {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    safe_allowed: bool
+}
+
+pub fn AssignmentInCondition.name(self_: AssignmentInCondition) -> str from {} { COP_NAME }
+
+pub fn AssignmentInCondition.configure(self_: AssignmentInCondition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintAssignmentInConditionCfg(Box.new(Cfg { safe_allowed: (match cop_config.get("AllowSafeAssignment") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+}
+
+pub fn AssignmentInCondition.native_autocorrect(self_: AssignmentInCondition) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let finder: Finder = Finder { safe_allowed: self_.safe_allowed, len: file.source.raw.len(), seen: Set.new(), offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode]) {
+        let n = nodes.node(id)
+        // A guard is Parser's `if_guard`/`unless_guard`, not an `if`:
+        // an `IfNode`/`UnlessNode` whose parent is an `InNode` is its
+        // pattern (the other child is a `StatementsNode`).
+        if (match nodes.parent_node(id) { .Some(p) => p.as_in_node().is_some(), .None => false }) { continue }
+        if n.as_if_node() is .Some(n) { finder.visit_if_node(n) } else if n.as_unless_node() is .Some(n) { finder.visit_unless_node(n) } else if n.as_while_node() is .Some(n) { finder.visit_while_node(n) } else if n.as_until_node() is .Some(n) { finder.visit_until_node(n) }
+    }
+    finder.offenses
+}
+
+/// Finds the conditions (`on_if`/`on_while`/`on_until`).
+pub struct Finder {
+    safe_allowed: bool
+    len: u64
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Finder.check(mut self_: Finder, condition: prism.Node) {
+    let t: Traverse = Traverse { safe_allowed: self_.safe_allowed, kwbegin_direct: false, discarded: Set.new(), found: [] }
+    t.visit(condition)
+    for (op, node) in t.found {
+        if !self_.seen.insert(op) { continue }
+        let corrector = (if self_.safe_allowed { Option.Some(({
+            let c = rn.corrector.Corrector.new(self_.len)
+            let _ = c.wrap(node.0, node.1, "(", ")")
+            c
+        })) } else { Option<rn.corrector.Corrector>.None })
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: if self_.safe_allowed { MSG_WITH_SAFE } else { MSG_WITHOUT_SAFE }.clone(), begin: op.0, end: op.1, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    }
+}
+
+pub fn Finder.visit_if_node(mut self_: Finder, node: prism.IfNode) { self_.check(node.predicate()) }
+
+pub fn Finder.visit_unless_node(mut self_: Finder, node: prism.UnlessNode) { self_.check(node.predicate()) }
+
+pub fn Finder.visit_while_node(mut self_: Finder, node: prism.WhileNode) {
+    if !node.is_begin_modifier() { self_.check(node.predicate()) }
+}
+
+pub fn Finder.visit_until_node(mut self_: Finder, node: prism.UntilNode) {
+    if !node.is_begin_modifier() { self_.check(node.predicate()) }
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// rubocop-ast `assignment_method?`.
+pub fn assignment_method(name: [u8]) -> bool {
+    name.ends_with(b"=") && !match name {
+        k1_ if (k1_ == b"==" || k1_ == b"===" || k1_ == b"!=" || k1_ == b"<=" || k1_ == b">=") => true
+        _ => false
+    }
+}
+
+/// `equals_asgn?` or `setter_method?` (a call with an operator).
+pub fn safe_target(node: prism.Node) -> bool {
+    node.as_local_variable_write_node().is_some() || node.as_instance_variable_write_node().is_some() || node.as_class_variable_write_node().is_some() || node.as_global_variable_write_node().is_some() || node.as_constant_write_node().is_some() || node.as_constant_path_write_node().is_some() || node.as_multi_write_node().is_some() || (match node.as_call_node() { .Some(c) => c.equal_loc().is_some(), .None => false })
+}
+
+/// `traverse_node` over one condition.
+pub struct Traverse {
+    safe_allowed: bool
+    /// The next `StatementsNode` is a `kwbegin`'s own children.
+    kwbegin_direct: bool
+    /// Ranges of the statements of multi-statement Parser `begin`s.
+    discarded: Set<(u64, u64)>
+    /// (operator range, assignment range) of each offense.
+    found: Vec<((u64, u64), (u64, u64))>
+}
+
+pub fn Traverse.assignment(mut self_: Traverse, node: (u64, u64), op: Option<prism.Location>) {
+    if op is .Some(op) && !self_.discarded.contains(node) { self_.found.push((range(op), node)) }
+}
+
+/// Whether a Parser `begin` with these children skips its subtree.
+pub fn Traverse.skip_begin(self_: Traverse, children: [prism.Node]) -> bool {
+    match children {
+        s2_ if s2_.len() == 0 => true
+        s3_ if s3_.len() == 1 => {
+            let one = s3_[0]
+            self_.safe_allowed && safe_target(one)
+        }
+        _ => false
+    }
+}
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Traverse.visit(mut self_: Traverse, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Traverse.visit_direct(mut self_: Traverse, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .DefinedNode => self_.visit_defined_node(rs.opt.unwrap(node.as_defined_node()))
+        .MatchWriteNode => self_.visit_match_write_node(rs.opt.unwrap(node.as_match_write_node()))
+        .ParenthesesNode => self_.visit_parentheses_node(rs.opt.unwrap(node.as_parentheses_node()))
+        .EmbeddedStatementsNode => self_.visit_embedded_statements_node(rs.opt.unwrap(node.as_embedded_statements_node()))
+        .BeginNode => self_.visit_begin_node(rs.opt.unwrap(node.as_begin_node()))
+        .StatementsNode => self_.visit_statements_node(rs.opt.unwrap(node.as_statements_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Traverse.visit_below(mut self_: Traverse, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Traverse.visit_call_node(mut self_: Traverse, node: prism.CallNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !assignment_method(node.name().as_slice()) { return }
+    self_.assignment(range(node.location()), node.equal_loc())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Traverse.visit_super_node(mut self_: Traverse, node: prism.SuperNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Traverse.visit_forwarding_super_node(mut self_: Traverse, _node: prism.ForwardingSuperNode) {}
+
+pub fn Traverse.visit_lambda_node(mut self_: Traverse, _node: prism.LambdaNode) {}
+
+pub fn Traverse.visit_defined_node(mut self_: Traverse, _node: prism.DefinedNode) {}
+
+pub fn Traverse.visit_match_write_node(mut self_: Traverse, node: prism.MatchWriteNode) {
+    let call = node.call()
+    if call.receiver() is .Some(r) { self_.visit(r) }
+    if call.arguments() is .Some(a) { self_.visit_direct(a.as_node()) }
+}
+
+pub fn Traverse.visit_parentheses_node(mut self_: Traverse, node: prism.ParenthesesNode) {
+    let children: Vec<prism.Node> = match node.body() {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o5_: Vec<prism.Node> = []
+                for x4_ in s.body().iter() { o5_.push(x4_) }
+                o5_
+            })
+            .None => [b]
+        }
+    }
+    if !self_.skip_begin(children) { self_.visit_below(node.as_node()) }
+}
+
+pub fn Traverse.visit_embedded_statements_node(mut self_: Traverse, node: prism.EmbeddedStatementsNode) {
+    let children: Vec<prism.Node> = ((match node.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+        let o7_: Vec<prism.Node> = []
+        for x6_ in s.body().iter() { o7_.push(x6_) }
+        o7_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if !self_.skip_begin(children) { self_.visit_below(node.as_node()) }
+}
+
+pub fn Traverse.visit_begin_node(mut self_: Traverse, node: prism.BeginNode) {
+    self_.kwbegin_direct = node.statements().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none()
+    self_.visit_below(node.as_node())
+}
+
+pub fn Traverse.visit_statements_node(mut self_: Traverse, node: prism.StatementsNode) {
+    let kwbegin_direct = std.mem.take(mut self_.kwbegin_direct)
+    let body = node.body()
+    if ({
+        let o9_: u64 = 0
+        for x8_ in body.iter() { o9_ += 1 }
+        o9_
+    }) >= 2 && !kwbegin_direct {
+        for child in body.iter() { let _ = self_.discarded.insert(range(child.location())) }
+    }
+    self_.visit_below(node.as_node())
+}

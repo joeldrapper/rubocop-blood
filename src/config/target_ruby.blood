@@ -1,0 +1,242 @@
+/// `RuboCop::TargetRuby`: where the target Ruby version comes from, in
+/// upstream's order (environment, `TargetRubyVersion`, gemspec
+/// `required_ruby_version`, `.ruby-version`, `mise.toml`, `.tool-versions`,
+/// the lockfile's `RUBY VERSION`, default 2.7).
+///
+/// The gemspec is matched on Prism's AST. Divergence: upstream parses it
+/// with the Parser gem (Ruby 2.7 grammar) unless `ParserEngine` is
+/// `parser_prism`, so a gemspec only one of the two grammars accepts is
+/// read differently.
+namespace rn.config.target_ruby
+
+pub const KNOWN_RUBIES: [f64; 15] = [2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 3.0, 3.1, 3.2, 3.3, 3.4, 4.0, 4.1]
+pub const DEFAULT_VERSION: f64 = 2.7
+
+/// The last RuboCop version with a dropped Ruby version.
+priv fn dropped_after(version: f64) -> Option<str> {
+    let rubies: [f64; 8] = [1.9, 2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6]
+    let last: [str; 8] = ["0.41", "0.50", "0.57", "0.68", "0.81", "1.12", "1.28", "1.50"]
+    for i in 0..8 {
+        if rubies[i] == version { return .Some(last[i].clone()) }
+    }
+    .None
+}
+
+pub struct TargetRuby {
+    version: f64
+    /// The source's name, as upstream's messages print it.
+    source: str
+}
+
+pub fn TargetRuby.supported(self_: TargetRuby) -> bool {
+    for r in KNOWN_RUBIES {
+        if r == self_.version { return true }
+    }
+    false
+}
+
+/// `ConfigValidator#check_target_ruby`'s message, or `None` when the
+/// version is supported.
+pub fn TargetRuby.unsupported_message(self_: TargetRuby) -> Option<str> {
+    if self_.supported() { return .None }
+    let v = rn.config.value.ruby_float_to_s(self_.version)
+    let msg = match dropped_after(self_.version) {
+        .Some(last) => "RuboCop found unsupported Ruby version ${v} in ${self_.source}. ${v}-compatible analysis was dropped after version ${last}."
+        .None => "RuboCop found unknown Ruby version ${v} in ${self_.source}."
+    }
+    let supported = std.text.join([rn.config.value.ruby_float_to_s(r) for r in KNOWN_RUBIES], ", ")
+    .Some("${msg}\nSupported versions: ${supported}")
+}
+
+/// Finds the target Ruby version for a configuration's `AllCops`, loaded
+/// path and base directory.
+pub fn find(mut ctx: rn.config.context.Ctx, all_cops: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    if ctx.opts.target_ruby_version_env is .Some(env) {
+        return .Ok(TargetRuby { version: rn.config.config.string_to_f(env), source: "`RUBOCOP_TARGET_RUBY_VERSION` environment variable" })
+    }
+    let set: Option<view rn.config.value.Value> = match all_cops {
+        .Some(h) => rn.config.value.hget(h, "TargetRubyVersion")
+        .None => .None
+    }
+    if set is .Some(v) && !v.is_nil() {
+        if !(v is .Float(_) | .Int(_) | .Str(_)) {
+            return .Err(rn.config.error.ConfigError.other("NoMethodError", "undefined method `to_f' for ${v.inspect()}"))
+        }
+        let path: str = match loaded_path {
+            .Some(p) => ctx.tables.env.smart_path(p)
+            .None => ""
+        }
+        return .Ok(TargetRuby { version: rn.config.config.value_to_f(v), source: "`TargetRubyVersion` parameter (in ${path})" })
+    }
+    let memo = "${base_dir}\u{0}${loaded_path ?? "\u{0}"}"
+    if ctx.target_rubies.get_view(memo) is .Some(found) { return found.to_owned() }
+    let found = find_in_files(mut ctx, loaded_path, base_dir)
+    ctx.target_rubies.insert(move memo, found.clone())
+    found
+}
+
+priv fn find_in_files(mut ctx: rn.config.context.Ctx, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    match gemspec_version(mut ctx, base_dir) {
+        .Err(e) => return .Err(e.clone())
+        .Ok(.Some((version, path))) => return .Ok(TargetRuby { version, source: "`required_ruby_version` parameter (in ${path})" })
+        .Ok(.None) => {}
+    }
+    let files: [(str, str); 3] = [
+        (".ruby-version", r"\A(?:ruby-)?(?<version>\d+\.\d+)")
+        ("mise.toml", r#"^ruby = ["'](?<version>\d+\.\d+)"#)
+        (".tool-versions", r"^(?:ruby )(?<version>\d+\.\d+)")
+    ]
+    for (name, pattern) in files {
+        let .Some(file) = ctx.find_file_upwards(name, base_dir, .None) else { continue }
+        if !rn.config.context.is_file(file) { continue }
+        let .Some(text) = rn.config.context.read_lossy(file) else { continue }
+        if first_group(rx.ruby(pattern, 0), text) is .Some(v) {
+            return .Ok(TargetRuby { version: rn.config.config.string_to_f(v), source: "`${name}`" })
+        }
+    }
+    if rn.config.config.bundler_lock_file_path(ctx, loaded_path, base_dir) is .Some(lock) {
+        if rn.config.context.read_lossy(lock) is .Some(text) {
+            let section = rx.ruby(r"^\s*RUBY\s*VERSION\s*$", 0)
+            let line_re = rx.ruby(r"^\s*ruby\s+(\d+\.\d+)[p.\d]*\s*$", 0)
+            let in_section = false
+            for line in rs.text.split_inclusive(text, '\n') {
+                in_section = in_section || section.is_match(line)
+                if !in_section { continue }
+                if first_group(line_re, line) is .Some(v) {
+                    return .Ok(TargetRuby { version: rn.config.config.string_to_f(v), source: "`${lock}`" })
+                }
+            }
+        }
+    }
+    .Ok(TargetRuby { version: DEFAULT_VERSION, source: "default" })
+}
+
+/// The first group of a pattern's first match.
+priv fn first_group(re: rx.Regex, text: str) -> Option<str> needs { rx.Cache } {
+    let .Some(c) = re.captures(text) else { return .None }
+    let .Some((from, to)) = c.pos(1) else { return .None }
+    .Some(text[from..to].clone())
+}
+
+/// `GemspecFile`: the only `*.gemspec` in the base directory or the
+/// nearest parent up to the project root.
+priv fn gemspec_version(mut ctx: rn.config.context.Ctx, base_dir: str) -> Result<Option<(f64, str)>, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    let gemspec: Option<str> = .None
+    let root = ctx.project_root()
+    for dir in ctx.ascend(base_dir, root) {
+        let candidates = rn.config.fnmatch.glob("${dir}/*.gemspec", 0)
+        if candidates.len() == 1 {
+            gemspec = .Some(candidates[0].clone())
+            break
+        }
+    }
+    let .Some(file) = gemspec else { return .Ok(.None) }
+    if !rn.config.context.is_file(file) { return .Ok(.None) }
+    let read: Option<Vec<u8>> = (try std.sys.Fs.read_os(rn.rstring.fs_path(file))).ok()
+    let .Some(source) = read else { return .Ok(.None) }
+    let .Some(versions) = required_ruby_version(source) else { return .Ok(.None) }
+    match rn.config.version.GemRequirement.new(versions) {
+        .Err(m) => .Err(rn.config.error.ConfigError.other("Gem::Requirement::BadRequirementError", m))
+        .Ok(req) => {
+            for v in KNOWN_RUBIES {
+                let candidate = rs.opt.unwrap(rn.config.version.GemVersion.new("${rn.config.value.ruby_float_to_s(v)}.99"))
+                if req.satisfied_by(candidate) { return .Ok(.Some((v, file))) }
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+/// The requirement strings of the first `x.required_ruby_version = ...`
+/// whose right-hand side upstream understands; `None` when there is none or
+/// the gemspec has syntax errors.
+priv fn required_ruby_version(source: [u8]) -> Option<Vec<str>> needs { prism.C } {
+    let tree = prism.parse(source, .Latest)
+    if tree.is_failure() { return .None }
+    // The records are in the order a visitor meets the nodes.
+    for id in tree.records {
+        let .Some(call) = (prism.Node { t: tree, id }).as_call_node() else { continue }
+        if !name_is(call.name(), "required_ruby_version=") || call.is_safe_navigation() || call.block().is_some() { continue }
+        let .Some(args) = call.arguments() else { continue }
+        if args.arguments().len() == 1 { return version_from_rhs(args.arguments().at(0)) }
+    }
+    .None
+}
+
+priv fn name_is(name: prism.ConstantId, text: str) -> bool { std.bytes.eq(name.as_slice(), text) }
+
+priv fn str_value(node: prism.Node) -> Option<str> {
+    match node.as_string_node() {
+        .Some(s) => .Some(std.text.from_utf8_lossy(s.unescaped()))
+        .None => .None
+    }
+}
+
+/// `(send $str :freeze)`.
+priv fn frozen_str_value(node: prism.Node) -> Option<str> {
+    let .Some(call) = node.as_call_node() else { return .None }
+    if !name_is(call.name(), "freeze") || call.arguments().is_some() || call.block().is_some() || call.is_safe_navigation() { return .None }
+    let .Some(receiver) = call.receiver() else { return .None }
+    str_value(receiver)
+}
+
+/// Every node's string, plain or frozen; `None` unless all have one.
+priv fn all_of(nodes: prism.NodeList, frozen: bool) -> Option<Vec<str>> {
+    if nodes.len() == 0 { return .None }
+    let out: Vec<str> = []
+    for i in 0..nodes.len() {
+        let node = nodes.at(i)
+        let .Some(s) = (if frozen { frozen_str_value(node) } else { str_value(node) }) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// `(const (const _ :Gem) :Requirement)`.
+priv fn is_gem_requirement(node: prism.Node) -> bool {
+    let .Some(path) = node.as_constant_path_node() else { return false }
+    if !path_name_is(path, "Requirement") { return false }
+    let .Some(parent) = path.parent() else { return false }
+    if parent.as_constant_read_node() is .Some(read) { return name_is(read.name(), "Gem") }
+    if parent.as_constant_path_node() is .Some(p) { return path_name_is(p, "Gem") }
+    false
+}
+
+priv fn path_name_is(path: prism.ConstantPathNode, text: str) -> bool {
+    match path.name() {
+        .Some(n) => name_is(n, text)
+        .None => false
+    }
+}
+
+priv fn version_from_rhs(node: prism.Node) -> Option<Vec<str>> {
+    if node.as_array_node() is .Some(array) {
+        if array.elements().len() == 0 { return .Some([]) }
+        if all_of(array.elements(), false) is .Some(v) { return .Some(v) }
+    }
+    if node.as_call_node() is .Some(call) {
+        if requirement_args(call) is .Some(list) {
+            if all_of(list, false) is .Some(v) { return .Some(v) }
+            if all_of(list, true) is .Some(v) { return .Some(v) }
+            if list.len() == 1 && list.at(0).as_array_node() is .Some(array) {
+                if all_of(array.elements(), false) is .Some(v) { return .Some(v) }
+                if all_of(array.elements(), true) is .Some(v) { return .Some(v) }
+            }
+        }
+    }
+    match str_value(node) {
+        .Some(s) => .Some([s])
+        .None => .None
+    }
+}
+
+/// The arguments of `Gem::Requirement.new(...)`.
+priv fn requirement_args(call: prism.CallNode) -> Option<prism.NodeList> {
+    if !name_is(call.name(), "new") || call.is_safe_navigation() || call.block().is_some() { return .None }
+    let .Some(receiver) = call.receiver() else { return .None }
+    if !is_gem_requirement(receiver) { return .None }
+    match call.arguments() {
+        .Some(args) => .Some(args.arguments())
+        .None => .None
+    }
+}
