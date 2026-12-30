@@ -10,7 +10,7 @@ test "distinct invalid arguments stay distinct" {
 
 priv fn test_env() -> ParseEnv {
     // No `.rubocop` or `.rubocop_todo.yml` here.
-    ParseEnv { rubocop_opts: .None, cwd: "/nonexistent-rubocop-native-cwd", posixly_correct: false, color: false, utf8_locale: false }
+    ParseEnv { rubocop_opts: .None, cwd: "/nonexistent-rubocop-native-cwd", posixly_correct: false, color: false, external: .Ascii }
 }
 
 priv fn bytes_of(args: [str]) -> Vec<Vec<u8>> { [std.bytes.of_str(arg) for arg in args] }
@@ -116,6 +116,28 @@ test "server prepass" {
     }
 }
 
+/// Ruby dies of these before `CLI#run`, unless the server's pre-pass does not
+/// read the default arguments.
+test "errors in the default arguments" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("rubocop-native-cli-opts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let env = test_env()
+        env.cwd = dir.path().clone()
+        env.external = .Utf8
+        std.sys.Fs.write("${env.cwd}/.rubocop", b"--format \xff\n".to_vec())?
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8 (ArgumentError)\n", status: 1 })
+        assert parse_with(bytes_of(["--no-server"]), env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
+        env.external = .Ascii
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in US-ASCII (ArgumentError)\n", status: 1 })
+        std.sys.Fs.write("${env.cwd}/.rubocop", b"-v '".to_vec())?
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "Unmatched quote: \"-v '\" (ArgumentError)\n", status: 1 })
+        env.external = .Utf8
+        env.rubocop_opts = .Some(rn.rstring.os_text(b"\xff"))
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8 (ArgumentError)\n", status: 1 })
+    }
+}
+
 test "regenerate todo merges recorded command" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("rubocop-native-cli-regen")?
@@ -141,7 +163,7 @@ test "non UTF-8 paths keep their bytes" {
         assert options.config == .Some(text.clone())
         // In a UTF-8 locale OptionParser raises on it (not after `--`).
         let utf8 = test_env()
-        utf8.utf8_locale = true
+        utf8.external = .Utf8
         assert parse_with([raw.clone()], utf8).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
         assert parse_with([std.bytes.of_str("--"), raw.clone()], utf8).is_ok()
     }
