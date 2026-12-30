@@ -65,7 +65,7 @@ pub fn hash_key_eq(a: Val, b: Val) -> bool {
 // Parsing: `Integer`, `Float`, `String#to_r` and `Complex`.
 
 priv fn skip_spaces(s: [u8], mut i: u64) {
-    while i < s.len() && rn.cops.util.is_space(s[i]) { i += 1 }
+    i = rn.cops.util.skip_space(s, i)
 }
 
 /// A sign at `i`, taken; whether it is `-`.
@@ -426,7 +426,7 @@ priv fn complex_parts(s: [u8]) -> Option<(Num, Num)> {
 /// `int + complex` sends.
 pub fn kernel_complex(s: [u8]) -> Result<Val, Crash> {
     if complex_parts(s) is .Some((re, im)) { return .Ok(.Complex(re.clone(), im.clone())) }
-    .Err(Crash.new("ArgumentError", "invalid value for convert(): ${std.text.from_utf8_lossy(inspect_string(s))}"))
+    .Err(Crash.new("ArgumentError", "invalid value for convert(): ${std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(s, .Utf8, true))}"))
 }
 
 // `to_s` and `inspect`.
@@ -434,7 +434,7 @@ pub fn kernel_complex(s: [u8]) -> Result<Val, Crash> {
 priv fn num_to_s(n: Num) -> str {
     match n {
         .Int(i) => i.to_str()
-        .Float(f) => float_to_s(f)
+        .Float(f) => rn.config.value.ruby_float_to_s(f)
     }
 }
 
@@ -451,255 +451,23 @@ priv fn complex_to_s(re: Num, im: Num) -> str {
         }
         .Float(f) => {
             negative = is_sign_negative(f)
-            magnitude = float_to_s(f.abs())
+            magnitude = rn.config.value.ruby_float_to_s(f.abs())
             if !f.is_finite() { suffix = "*" }
         }
     }
     "${num_to_s(re)}${if negative { "-" } else { "+" }}${magnitude}${suffix}i"
 }
 
-/// The digits and decimal point position of `BSD__dtoa(d, 0, ...)` (Gay's
-/// shortest round-trip mode, exact arithmetic) for a positive finite `d`.
-/// Where two shortest candidates are equally close it takes the even last
-/// digit, but where the next digit up lands exactly on the (inclusive) upper
-/// bound it keeps the lower one unconditionally.
-priv fn shortest_digits(d: f64) -> (Vec<u8>, i64) {
-    let bits = d.to_bits()
-    let biased = ((bits >> 52) & 0x7ff).to_i64()
-    let fraction = bits & 0x000f_ffff_ffff_ffff
-    let (mantissa, e) = if biased == 0 { (fraction, -1074i64) } else { (fraction | 1u64 << 52, biased - 1075) }
-    let even = mantissa & 1 == 0
-    // A normalized power of two has a closer neighbour below.
-    let uneven = fraction == 0 && biased > 1
-    // value = b * 2**shift; the half gaps above and below are high and low.
-    let shift = if uneven { e - 2 } else { e - 1 }
-    let b = std.bigint.BigInt.from_u64(mantissa << (if uneven { 2 } else { 1 }))
-    let high = std.bigint.BigInt.from_u64(if uneven { 2 } else { 1 })
-    let low = std.bigint.BigInt.from_u64(1)
-    let s = std.bigint.BigInt.from_u64(1)
-    let ten = std.bigint.BigInt.from_u64(10)
-    if shift >= 0 {
-        let two = power_of_two_integer(shift.to_u64())
-        b = b.mul(two)
-        high = high.mul(two)
-        low = low.mul(two)
-    } else {
-        s = power_of_two_integer((-shift).to_u64())
-    }
-    let k = d.log10().floor().to_i64()
-    if k >= 0 {
-        s = s.mul(power_of_ten(k.to_u64()))
-    } else {
-        let scale = power_of_ten((-k).to_u64())
-        b = b.mul(scale)
-        high = high.mul(scale)
-        low = low.mul(scale)
-    }
-    // Fix the estimate so that 1 <= b / s < 10.
-    loop {
-        let next = s.mul(ten)
-        if b.cmp(next) != .Less {
-            s = move next
-            k += 1
-        } else if b.cmp(s) == .Less {
-            b = b.mul(ten)
-            high = high.mul(ten)
-            low = low.mul(ten)
-            k -= 1
-        } else {
-            break
-        }
-    }
-    let out: Vec<u8> = []
-    let round_up = false
-    loop {
-        let digit: u8 = '0'
-        while b.cmp(s) != .Less {
-            b = b.sub(s)
-            digit += 1
-        }
-        let below = b.cmp(low)
-        let above: Ordering = if high.cmp(s) == .Greater { .Greater } else { b.cmp(s.sub(high)) }
-        if above == .Equal && even {
-            if digit == '9' {
-                round_up = true
-                break
-            }
-            if below == .Greater { digit += 1 }
-            out.push(digit)
-            break
-        }
-        if below == .Less || (below == .Equal && even) {
-            if !b.is_zero() && above == .Greater {
-                let half = b.add(b).cmp(s)
-                if half == .Greater || (half == .Equal && digit & 1 == 1) {
-                    if digit == '9' {
-                        round_up = true
-                        break
-                    }
-                    digit += 1
-                }
-            }
-            out.push(digit)
-            break
-        }
-        if above == .Greater {
-            if digit == '9' {
-                round_up = true
-                break
-            }
-            out.push(digit + 1)
-            break
-        }
-        out.push(digit)
-        b = b.mul(ten)
-        high = high.mul(ten)
-        low = low.mul(ten)
-    }
-    if round_up {
-        // `roundoff`: drop the trailing nines and bump the digit before.
-        while !out.is_empty() && out[out.len() - 1] == '9' { let _ = out.try_pop() }
-        if out.is_empty() {
-            k += 1
-            out.push('1')
-        } else {
-            out[out.len() - 1] += 1
-        }
-    }
-    while out.len() > 1 && out[out.len() - 1] == '0' { let _ = out.try_pop() }
-    (move out, k + 1)
-}
-
 priv fn power_of_two_integer(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(1).shl(n) }
 
 priv fn zeros(n: u64) -> str { "0".repeat(n) }
-
-/// `Float#to_s`.
-priv fn float_to_s(f: f64) -> str {
-    if f.is_nan() { return "NaN" }
-    if f.is_infinite() { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
-    if f == 0.0 { return if is_sign_negative(f) { "-0.0" } else { "0.0" } }
-    let (bytes, point) = shortest_digits(f.abs())
-    let digits = std.text.from_utf8_lossy(bytes)
-    let count = digits.len().to_i64()
-    let out: str = if f < 0.0 { "-" } else { "" }
-    // Ruby's flo_to_s: fixed notation when the point is <= DBL_DIG + 1 and
-    // the digits run past it, or when it is <= DBL_DIG (pad with zeros).
-    if point > 0 && (point <= 15 || (point == 16 && count > point)) {
-        if count <= point {
-            out.push(digits)
-            out.push(zeros((point - count).to_u64()))
-            out.push(".0")
-        } else {
-            out.push(digits[..point.to_u64()])
-            out.push_scalar('.')
-            out.push(digits[point.to_u64()..])
-        }
-    } else if point <= 0 && point > -4 {
-        out.push("0.")
-        out.push(zeros((-point).to_u64()))
-        out.push(digits)
-    } else {
-        out.push(digits[..1])
-        out.push_scalar('.')
-        out.push(if count > 1 { digits[1..] } else { "0" })
-        let power = point - 1
-        out.push(if power < 0 { "e-" } else { "e+" })
-        std.text.push_u64_pad_start(mut out, power.abs().to_u64(), 2, std.text.Char('0'))
-    }
-    move out
-}
-
-/// Appends `\` and `letter`, then `code` as `width` upper case hex digits.
-pub fn push_hex_escape(mut out: Vec<u8>, letter: u8, code: u8, width: u64) {
-    let digits: [u8] = b"0123456789ABCDEF"
-    out.push('\\')
-    out.push(letter)
-    if width == 4 { out.push_str("00") }
-    out.push(digits[(code >> 4).to_u64()])
-    out.push(digits[(code & 15).to_u64()])
-}
-
-/// The letter of Ruby's short escape for a control character.
-pub fn control_letter(b: u8) -> Option<u8> {
-    match b {
-        0x07 => .Some('a')
-        0x08 => .Some('b')
-        0x09 => .Some('t')
-        0x0a => .Some('n')
-        0x0b => .Some('v')
-        0x0c => .Some('f')
-        0x0d => .Some('r')
-        0x1b => .Some('e')
-        _ => .None
-    }
-}
-
-/// Whether `s` holds the UTF-8 form of a C1 control character at `i`.
-pub fn is_c1_at(s: [u8], i: u64) -> bool { s[i] == 0xc2 && i + 1 < s.len() && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f }
-
-/// `String#inspect` of a UTF-8 string.
-priv fn inspect_string(s: [u8]) -> Vec<u8> {
-    let text = std.text.from_utf8_lossy(s)
-    let bytes = std.bytes.of_str(text)
-    let out: Vec<u8> = ['"']
-    let i: u64 = 0
-    while i < bytes.len() {
-        let b = bytes[i]
-        if b == '"' || b == '\\' {
-            out.push('\\')
-            out.push(b)
-        } else if control_letter(b) is .Some(letter) {
-            out.push('\\')
-            out.push(letter)
-        } else if b == '#' && i + 1 < bytes.len() && (bytes[i + 1] == '{' || bytes[i + 1] == '$' || bytes[i + 1] == '@') {
-            out.push_str("\\#")
-        } else if b < 0x20 || b == 0x7f {
-            push_hex_escape(mut out, 'u', b, 4)
-        } else if is_c1_at(bytes, i) {
-            // The second byte of its UTF-8 form is the code point.
-            i += 1
-            push_hex_escape(mut out, 'u', bytes[i], 4)
-        } else {
-            out.push(b)
-        }
-        i += 1
-    }
-    out.push('"')
-    move out
-}
-
-priv const OPERATORS: [str; 28] = ["+", "-", "*", "/", "%", "**", "==", "===", "<=>", "<", "<=", ">", ">=", "!", "!=", "=~", "!~", "<<", ">>", "&", "|", "^", "~", "+@", "-@", "[]", "[]=", "`"]
-
-priv fn is_identifier_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
-
-/// Whether a symbol inspects without quotes.
-priv fn is_plain_symbol(s: [u8]) -> bool {
-    if s.is_empty() { return false }
-    if (s[0] >= '0' && s[0] <= '9') || !is_identifier_byte(s[0]) {
-        for operator in OPERATORS {
-            if std.bytes.of_str(operator) == s { return true }
-        }
-        return false
-    }
-    let end = s.len()
-    if end > 1 && (s[end - 1] == '?' || s[end - 1] == '!' || s[end - 1] == '=') { end -= 1 }
-    for i in 1..end {
-        if !is_identifier_byte(s[i]) { return false }
-    }
-    true
-}
 
 /// `#inspect`.
 priv fn inspect(v: Val) -> Result<Vec<u8>, FmtErr> {
     .Ok(match v {
         .Nil => b"nil".to_vec()
-        .Str(s) | .UStr(s) => inspect_string(s)
-        .Sym(s) | .USym(s) => {
-            let out: Vec<u8> = [':']
-            if is_plain_symbol(s) { out.push_bytes(s) } else { out.push_bytes(inspect_string(s)) }
-            move out
-        }
+        .Str(s) | .UStr(s) => rn.cops.util.ruby_inspect.quoted(s, .Utf8, true)
+        .Sym(s) | .USym(s) => rn.cops.util.ruby_inspect.symbol(s, .Utf8, true)
         .Rational(n, d) => std.bytes.of_str("(${n.to_str()}/${d.to_str()})")
         .Complex(re, im) => std.bytes.of_str("(${complex_to_s(re, im)})")
         .Hash(pairs) => {
@@ -725,7 +493,7 @@ priv fn to_s(v: Val) -> Result<Vec<u8>, FmtErr> {
         .False => b"false".to_vec()
         .Str(s) | .Sym(s) | .UStr(s) | .USym(s) => s.clone()
         .Int(i) => std.bytes.of_str(i.to_str())
-        .Float(f) => std.bytes.of_str(float_to_s(f))
+        .Float(f) => std.bytes.of_str(rn.config.value.ruby_float_to_s(f))
         .Rational(n, d) => std.bytes.of_str("${n.to_str()}/${d.to_str()}")
         .Complex(re, im) => std.bytes.of_str(complex_to_s(re, im))
         .Hash(_) => inspect(v)?
@@ -772,7 +540,7 @@ priv fn truncate(f: f64) -> std.bigint.BigInt {
 }
 
 priv fn float_to_int(f: f64) -> Result<std.bigint.BigInt, FmtErr> {
-    if f.is_finite() { .Ok(truncate(f)) } else { raise("FloatDomainError", float_to_s(f)) }
+    if f.is_finite() { .Ok(truncate(f)) } else { raise("FloatDomainError", rn.config.value.ruby_float_to_s(f)) }
 }
 
 /// `rb_Integer` as `%d` and `Integer(v, exception: false)` see it.
@@ -832,7 +600,7 @@ priv fn num2int(v: Val) -> Result<i64, FmtErr> {
         .Int(i) => i.clone()
         .Float(f) => {
             if !f.is_finite() || f.abs() >= 2147483648.0 {
-                return raise("RangeError", "float ${float_to_s(f)} out of range of integer")
+                return raise("RangeError", "float ${rn.config.value.ruby_float_to_s(f)} out of range of integer")
             }
             truncate(f)
         }

@@ -1,56 +1,145 @@
-/// Ruby's `String#inspect` and `Symbol#inspect`, for corrections that write
-/// a literal's value back as code. A non-ASCII character is escaped unless
+/// Ruby's `String#inspect` and `Symbol#inspect`, for corrections and messages
+/// that write a literal's value as code. A non-ASCII character is escaped unless
 /// `Encoding.default_external` is UTF-8.
 namespace rn.cops.util.ruby_inspect
 
-/// `value.inspect` for the value of a `str`.
-pub fn str_inspect(value: [u8], encoding: rn.cops.style_string_literals.ValueEncoding) -> Vec<u8> needs { std.sys.Env } {
-    quoted(value, encoding, utf8_external())
+/// What Ruby's string for the value of a `str` is, given the source's encoding.
+/// RuboCop re-encodes a source to UTF-8 before parsing, except a binary
+/// (ASCII-8BIT) one, whose strings keep their bytes.
+@derive(Copy)
+pub enum ValueEncoding {
+    Utf8
+    Binary
+    /// Another encoding: values are this source's text, decoded.
+    Transcoded(view rn.source.SourceFile)
 }
 
-/// `value.inspect` for the value of a `sym`: `:name` or `:"..."`.
-pub fn sym_inspect(name: [u8], encoding: rn.cops.style_string_literals.ValueEncoding) -> Vec<u8> needs { std.sys.Env } {
-    symbol(name, encoding, utf8_external())
+pub fn ValueEncoding.of(source: rn.source.SourceFile) -> ValueEncoding {
+    let encoding = source.encoding()
+    if encoding.is_binary() { return .Binary }
+    if encoding.name == "UTF-8" { .Utf8 } else { .Transcoded(source) }
 }
 
-/// [sym_inspect] with a given `Encoding.default_external`.
-pub fn symbol(name: [u8], encoding: rn.cops.style_string_literals.ValueEncoding, utf8_external: bool) -> Vec<u8> {
-    let out: Vec<u8> = [':']
-    if is_printable(name, encoding, utf8_external) && is_symbol_name(name) {
-        out.push_bytes(name)
-    } else if std.bytes.is_ascii(name) {
-        // Ruby makes such a symbol US-ASCII, which escapes in hexadecimal.
-        out.push_bytes(quoted(name, .Binary, utf8_external))
-    } else {
-        out.push_bytes(quoted(name, encoding, utf8_external))
-    }
-    move out
-}
-
-/// Whether `Encoding.default_external` is UTF-8.
+/// Whether `Encoding.default_external` (the locale's) is UTF-8; otherwise it is
+/// US-ASCII.
 pub fn utf8_external() -> bool needs { std.sys.Env } {
     rn.source.encodings.Encoding.find("external") is .Ok(.Some(encoding)) && encoding.name == "UTF-8"
 }
 
-/// `value.inspect` with a given `Encoding.default_external`.
-pub fn quoted(value: [u8], encoding: rn.cops.style_string_literals.ValueEncoding, utf8_external: bool) -> Vec<u8> {
+/// `value.inspect` for the value of a `str`.
+pub fn str_inspect(value: [u8], encoding: ValueEncoding) -> Vec<u8> needs { std.sys.Env } { quoted(value, encoding, utf8_external()) }
+
+/// `value.inspect` for the value of a `sym`: `:name` or `:"..."`.
+pub fn sym_inspect(name: [u8], encoding: ValueEncoding) -> Vec<u8> needs { std.sys.Env } { symbol(name, encoding, utf8_external()) }
+
+/// `str_inspect` with a given `Encoding.default_external`.
+pub fn quoted(value: [u8], encoding: ValueEncoding, utf8_external: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(value.len() + 2)
     out.push('"')
     match encoding {
-        .Binary => rn.cops.style_string_concatenation.ruby_inspect.binary(value, mut out)
-        _ => rn.cops.style_string_concatenation.ruby_inspect.utf8(value, utf8_external, mut out)
+        .Binary => push_binary(mut out, value)
+        _ => push_utf8(mut out, value, utf8_external)
     }
     out.push('"')
     move out
 }
 
-/// `sym_printable`.
-priv fn is_printable(name: [u8], encoding: rn.cops.style_string_literals.ValueEncoding, utf8_external: bool) -> bool {
-    if encoding is .Binary { return std.slice.all(name, { b => b >= 0x20 && b <= 0x7e }) }
+/// `sym_inspect` with a given `Encoding.default_external`.
+pub fn symbol(name: [u8], encoding: ValueEncoding, utf8_external: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len() + 3)
+    out.push(':')
+    if is_printable(name, encoding, utf8_external) && is_symbol_name(name) {
+        out.push_bytes(name)
+    } else {
+        // An ASCII name makes a US-ASCII symbol, which escapes in hexadecimal.
+        out.push_bytes(quoted(name, if std.bytes.is_ascii(name) { .Binary } else { encoding }, utf8_external))
+    }
+    move out
+}
+
+/// What `inspect` has between the quotes for a UTF-8 string, which may hold
+/// invalid bytes.
+pub fn push_utf8(mut out: Vec<u8>, value: [u8], utf8_external: bool) {
+    let at: u64 = 0
+    while at < value.len() {
+        if value[at] < 0x80 {
+            if !push_ascii(mut out, value, at) { push_hex_escape(mut out, 'u', value[at].to_u32(), 4) }
+            at += 1
+            continue
+        }
+        let .Ok(decoded) = (try std.bytes.decode_utf8_at(value, at)) else {
+            push_hex_escape(mut out, 'x', value[at].to_u32(), 2)
+            at += 1
+            continue
+        }
+        let scalar = decoded.c + 0u32
+        if utf8_external && rn.unicode.is_print(scalar) {
+            out.push_bytes(value[at..at + decoded.len])
+        } else if scalar < 0x10000 {
+            push_hex_escape(mut out, 'u', scalar, 4)
+        } else {
+            out.push_str("\\u{${std.text.fmt_hex_u64_upper(scalar.to_u64(), 1)}}")
+        }
+        at += decoded.len
+    }
+}
+
+/// What `inspect` has between the quotes for an ASCII-8BIT string.
+pub fn push_binary(mut out: Vec<u8>, value: [u8]) {
+    for at in 0..value.len() {
+        if value[at] >= 0x80 || !push_ascii(mut out, value, at) { push_hex_escape(mut out, 'x', value[at].to_u32(), 2) }
+    }
+}
+
+/// Writes the ASCII byte at `at` as `inspect` does in either encoding, unless
+/// it is a control character without a name.
+priv fn push_ascii(mut out: Vec<u8>, bytes: [u8], at: u64) -> bool {
+    let byte = bytes[at]
+    if control_letter(byte) is .Some(letter) {
+        out.push('\\')
+        out.push(letter)
+        return true
+    }
+    if byte < ' ' || byte > '~' { return false }
+    // `#` is escaped where it would start an interpolation.
+    let interpolates = byte == '#' && at + 1 < bytes.len() && (bytes[at + 1] == '$' || bytes[at + 1] == '@' || bytes[at + 1] == '{')
+    if byte == '"' || byte == '\\' || interpolates { out.push('\\') }
+    out.push(byte)
+    true
+}
+
+/// The letter of Ruby's short escape for a control character.
+pub fn control_letter(byte: u8) -> Option<u8> {
+    match byte {
+        0x07 => .Some('a')
+        0x08 => .Some('b')
+        '\t' => .Some('t')
+        '\n' => .Some('n')
+        0x0b => .Some('v')
+        0x0c => .Some('f')
+        '\r' => .Some('r')
+        0x1b => .Some('e')
+        _ => .None
+    }
+}
+
+/// Writes `\` and `letter`, then `code` as `width` upper case hex digits.
+pub fn push_hex_escape(mut out: Vec<u8>, letter: u8, code: u32, width: u64) {
+    let digits = ""
+    std.text.push_hex_u64_upper(mut digits, code.to_u64(), width)
+    out.push('\\')
+    out.push(letter)
+    out.push_str(digits)
+}
+
+/// `sym_printable`. It takes U+0085, which `String#inspect` escapes.
+priv fn is_printable(name: [u8], encoding: ValueEncoding, utf8_external: bool) -> bool {
+    if std.bytes.is_ascii(name) { return std.slice.all(name, { b => b >= ' ' && b <= '~' }) }
+    if encoding is .Binary || !utf8_external { return false }
     let .Ok(text) = (try std.bytes.to_str(name)) else { return false }
     for c in text.chars() {
         let scalar = c + 0u32
-        if (scalar >= 0x80 && !utf8_external) || !rn.unicode.is_print(scalar) { return false }
+        if !rn.unicode.is_print(scalar) && scalar != 0x85 { return false }
     }
     true
 }
