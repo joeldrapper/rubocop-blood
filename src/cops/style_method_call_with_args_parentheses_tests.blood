@@ -1,46 +1,44 @@
 namespace rn.cops.style_method_call_with_args_parentheses
 
-/// The config file for the cop's own indented keys; `ALLCOPS---\nCOP` gives
-/// the `AllCops` keys too.
-priv fn cop_yml(cop_yaml: str) -> str {
-    match rs.text.split_once(cop_yaml, "---\n") {
-        .Some((all_, cop)) => "AllCops:\n${all_}${COP_NAME}:\n  Enabled: true\n${cop}"
-        .None => "AllCops:\n  TargetRubyVersion: 3.4\n${COP_NAME}:\n  Enabled: true\n${cop_yaml}"
-    }
+priv const OMIT: str = "  EnforcedStyle: omit_parentheses\n"
+
+/// A configuration with these keys for the cop, and with those for `AllCops`.
+priv fn config(options: str) -> str { config_with("  TargetRubyVersion: 3.4\n", options) }
+
+priv fn config_with(all_cops: str, options: str) -> str { "AllCops:\n${all_cops}${COP_NAME}:\n  Enabled: true\n${options}" }
+
+/// The range, message and correctability of each offense, in source order.
+priv fn run(src: str, options: str) -> Vec<(u64, u64, str, bool)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run_config(src, config(options)) }
+
+priv fn run_config(src: str, yml: str) -> Vec<(u64, u64, str, bool)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let found = rn.testing.run_cop(yml, COP_NAME, src)
+    rn.offense.sort(mut found.offenses)
+    [(o.begin, o.end, o.message.clone(), o.correctable) for o in found.offenses]
 }
 
-/// (begin, end, message, correctable) per offense, in source order.
-priv fn run(src: str, cop_yaml: str) -> Vec<(u64, u64, str, bool)> needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let found = rn.testing.run_cop(cop_yml(cop_yaml), COP_NAME, rs.text.bytes(src))
-    let out: Vec<(u64, u64, str, bool)> = []
-    for o in found.offenses { out.push((o.begin, o.end, "${o.message}", o.correctable)) }
-    rs.seq.sort_by_key(mut out, { o => o.0 })
-    out
-}
+priv fn require(begin: u64, end: u64) -> (u64, u64, str, bool) { (begin, end, REQUIRE_MSG.clone(), true) }
 
-priv fn req(b: u64, e: u64) -> (u64, u64, str, bool) { (b, e, "${REQUIRE_MSG}", true) }
-
-priv fn omit(b: u64, e: u64) -> (u64, u64, str, bool) { (b, e, "${OMIT_MSG}", true) }
+priv fn omit(begin: u64, end: u64) -> (u64, u64, str, bool) { (begin, end, OMIT_MSG.clone(), true) }
 
 // The expected ranges are upstream 1.92.3's, from its JSON output.
 test "require parentheses" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         let src: str = "def m\n  foo 1, 2\n  a&.bar x\n  yield 1\n  x.y = 2\n  attr_reader :a\nend\nputs 1\n"
-        assert (run(src, "")) == ([req(8, 16), req(19, 27), req(30, 37), req(50, 64)])
+        assert run(src, "") == [require(8, 16), require(19, 27), require(30, 37), require(50, 64)]
         // `IgnoreMacros: false` adds the top-level `puts 1`.
-        assert (run(src, "  IgnoreMacros: false\n").len()) == 5
-        assert (run(src, "  AllowedMethods: [foo, bar]\n").len()) == 2
-        assert (run(src, "  AllowedPatterns: ['\\Ay']\n").len()) == 3
+        assert run(src, "  IgnoreMacros: false\n").len() == 5
+        assert run(src, "  AllowedMethods: [foo, bar]\n").len() == 2
+        assert run(src, "  AllowedPatterns: ['\\Ay']\n").len() == 3
     }
 }
 
 test "a condition equal to a branch is in macro scope" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         for src in ["if puts 1 then puts 1 else puts 1 end\n", "if puts 1 then a else puts  1 end\n", "unless puts 1 then puts(1) end\n", "puts 1 if puts 1\n", "if yield 1 then yield 1 end\n", "if (puts 1; foo 2) then puts 1; foo 2 end\n", "if foo { puts 1 } then foo { puts 1 } end\n"] {
-            assert (run(src, "").is_empty())
+            assert run(src, "").is_empty()
         }
         for src in ["if puts 1 then puts 2 end\n", "if puts 1 then puts 1; a end\n", "if puts 1 then a elsif puts 1 then b end\n", "while puts 1 do puts 1 end\n"] {
-            assert (!run(src, "").is_empty())
+            assert !run(src, "").is_empty()
         }
     }
 }
@@ -48,10 +46,9 @@ test "a condition equal to a branch is in macro scope" {
 test "omit parentheses" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         let src: str = "foo(1, 2)\nx = bar(1)\n[baz(1)]\nqux(1).y\nfoo(\n  1\n)\n\"#{foo(1)}\"\n"
-        let style: str = "  EnforcedStyle: omit_parentheses\n"
-        assert (run(src, style)) == ([omit(3, 9), omit(17, 20), omit(42, 49), omit(56, 59)])
-        let allow = "${style}  AllowParenthesesInMultilineCall: true\n  AllowParenthesesInStringInterpolation: true\n"
-        assert (run(src, allow)) == ([omit(3, 9), omit(17, 20)])
+        assert run(src, OMIT) == [omit(3, 9), omit(17, 20), omit(42, 49), omit(56, 59)]
+        let allow = "${OMIT}  AllowParenthesesInMultilineCall: true\n  AllowParenthesesInStringInterpolation: true\n"
+        assert run(src, allow) == [omit(3, 9), omit(17, 20)]
     }
 }
 
@@ -59,20 +56,27 @@ test "it reads are sends without it blocks" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         // `hash_literal_in_arguments?`: `(send nil :it)` is a send argument.
         let src: str = "[1].each { foo(it, [{ a: 1 }]) }\n"
-        let style: str = "  EnforcedStyle: omit_parentheses\n"
-        assert (run(src, style)) == ([omit(14, 30)])
-        for all in ["  TargetRubyVersion: 3.3\n", "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n", "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n"] {
-            assert (run(src, "${all}---\n${style}").is_empty())
+        assert run(src, OMIT) == [omit(14, 30)]
+        for all_cops in ["  TargetRubyVersion: 3.3\n", "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n", "  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n"] {
+            assert run_config(src, config_with(all_cops, OMIT)).is_empty()
         }
-        assert (run(src, "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n---\n${style}")) == ([omit(14, 30)])
+        assert run_config(src, config_with("  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n", OMIT)) == [omit(14, 30)]
     }
 }
 
 test "unsupported config goes to the bridge" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
-        for yaml in ["  IncludedMacros: foo\n", "  IncludedMacros: [1]\n", "  IncludedMacroPatterns: ['(']\n", "  IncludedMacroPatterns: '^foo'\n", "  AllowedPatterns: ['(']\n"] {
-            let found = rn.testing.try_named(cop_yml(yaml), COP_NAME, "t.rb", b"")
-            assert (found.bridged.is_some())
+        for options in ["  IncludedMacros: foo\n", "  IncludedMacros: [1]\n", "  IncludedMacroPatterns: ['(']\n", "  IncludedMacroPatterns: '^foo'\n", "  AllowedPatterns: ['(']\n"] {
+            let found = rn.testing.try_named(config(options), COP_NAME, "t.rb", b"")
+            assert found.bridged.is_some()
         }
+    }
+}
+
+test "calls that a class constructor or a loop's body is next to" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert run("Class.new(foo 1)\nClass.new(foo 1) { bar 1 }\n", "").is_empty()
+        assert run("(foo 1).bar\n", "") == [require(1, 6)]
+        assert run("begin\n  1\nend while foo(a:)\n", OMIT).is_empty()
     }
 }
