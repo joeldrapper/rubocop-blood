@@ -1,0 +1,447 @@
+/// A walk of a method's body in the order of Parser's tree, for the scores of
+/// [rn.cops.mixins.method_complexity].
+///
+/// RuboCop scores Parser's nodes: the cyclomatic cops count them in a
+/// pre-order `each_node`, `AbcSizeCalculator` in a post-order walk. Counts
+/// only depend on which Parser nodes exist, but two pieces of state depend on
+/// the order they are seen in: the repeated-`&.` discount (reset by a local
+/// variable assignment) and AbcSize's repeated-attribute discount. So
+/// [Walker] walks Prism's tree in Parser's order and tells the score what
+/// Parser would have there. Where the two trees differ:
+///
+/// * `foo(a) { |x| b }` is `(block (send nil :foo a) (args (arg :x)) b)`: the
+///   send is complete before the block's parameters and body. A block whose
+///   parameters are numbered is a `numblock`, an `it` block an `itblock`
+///   (from Ruby 3.4; before that `it` is `(send nil :it)` and its block a
+///   plain `block`). Only `block` nodes count. A lambda (`->`) is a `block`
+///   around `(send nil :lambda)`.
+/// * `unless c then a else b end` is `(if c b a)`: the else branch first.
+/// * `a.b += 1` is `(op_asgn (send (send nil :a) :b) :+ (int 1))` and
+///   `x ||= 1` is `(or_asgn (lvasgn :x) (int 1))`: the target is a node of
+///   its own, visited before the value.
+/// * `a.b, c = 1, 2` has `(send (send nil :a) :b=)` and `(lvasgn :c)`
+///   targets; those sends have no operator, so they are not setters.
+/// * A pattern guard (`in x if y`) is `(in_pattern x (if_guard y) body)`, not
+///   an `if`. Variables bound by patterns (`match_var`) and by
+///   `/(?<x>.)/ =~ s` (`match_with_lvasgn`) are not `lvasgn` nodes, and the
+///   latter's `=~` is not a send.
+/// * `/re/ =~ s` is `match_with_lvasgn` for any regexp literal without
+///   interpolation, named captures or not (Prism only has a `MatchWriteNode`
+///   with captures). Under the Parser gem (target Ruby below 3.3)
+///   interpolations of string literals still count as static, and a unary
+///   sign joins a numeric literal across whitespace: `- 1.second` is
+///   `(send (int -1) :second)`, not a `-@` send.
+/// * `begin ... end while c` is `while_post`, which does not count.
+/// * A `rescue` (one per `begin` or body, however many clauses) and a rescue
+///   modifier are `rescue` nodes.
+namespace rn.cops.mixins.complexity_walk
+
+/// What a walk sees.
+@derive(Copy)
+pub enum Event {
+    /// `if` (also `elsif`, `unless`, ternaries and modifiers), with its
+    /// PerceivedComplexity score and whether `loc.else` is an `else`.
+    If { perceived: u32, has_else: bool }
+    /// `case` with its PerceivedComplexity score.
+    Case { perceived: u32 }
+    /// `when` or `in`.
+    Branch
+    For
+    /// What every score counts as one condition: `while` and `until`,
+    /// `rescue`, `and` and `or`, and a block or block-pass given to an
+    /// iterating method.
+    Condition
+    Yield
+    /// `lvasgn`, `ivasgn`, `cvasgn` or `gvasgn`.
+    Variable { scope: rn.cops.util.variable_assignment.Scope, name: [u8] }
+    /// This many of AbcSize's other assignments: a constant's, a parameter,
+    /// or the attributes a multiple assignment sets.
+    Assignments(u32)
+    Shorthand(Shorthand)
+    Send(Send)
+}
+
+/// `op_asgn`, `or_asgn` or `and_asgn`.
+@derive(Copy)
+pub struct Shorthand {
+    /// `||=` or `&&=`.
+    conditional: bool
+    /// The children AbcSize takes for assignments, as they respond to
+    /// `setter_method?` without being setters.
+    miscounted: u32
+    /// The attribute it updates: a receiver (`None` for an absent one) and a
+    /// name.
+    attribute: Option<(Option<prism.Node>, [u8])>
+}
+
+/// `send` or `csend`.
+@derive(Copy)
+pub struct Send {
+    safe_navigation: bool
+    receiver: Option<prism.Node>
+    name: [u8]
+    /// Any argument, a block-pass included.
+    has_arguments: bool
+    /// `setter_method?`: `a.b = 1` or `a[i] = 1`.
+    setter: bool
+}
+
+pub struct Walker {
+    score: rn.cops.mixins.complexity_score.Score
+    rules: rn.cops.util.ParserRules
+    /// In a pattern, where variables are `match_var`s.
+    in_pattern: bool = false
+}
+
+pub fn Walker.visit(mut walker: Walker, node: prism.Node) {
+    match node.kind() {
+        .CallNode => if node.as_call_node() is .Some(call) { walker.visit_call(node, call) }
+        .LambdaNode => {
+            walker.leaf(.Send(Send { safe_navigation: false, receiver: .None, name: b"lambda", has_arguments: false, setter: false }))
+            walker.visit_children_as(node, false)
+        }
+        .ItLocalVariableReadNode => if !walker.rules.it_block {
+            walker.leaf(.Send(Send { safe_navigation: false, receiver: .None, name: b"it", has_arguments: false, setter: false }))
+        }
+        .YieldNode => walker.count(.Yield, node)
+        .MatchWriteNode => if node.as_match_write_node() is .Some(match_) { walker.visit_children(match_.call().as_node()) }
+
+        .IfNode => if node.as_if_node() is .Some(conditional) { walker.count(if_event(conditional), node) }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) { walker.visit_unless(conditional) }
+        .WhileNode => {
+            if node.as_while_node() is .Some(loop_) && !loop_.is_begin_modifier() { walker.leaf(.Condition) }
+            walker.visit_children(node)
+        }
+        .UntilNode => {
+            if node.as_until_node() is .Some(loop_) && !loop_.is_begin_modifier() { walker.leaf(.Condition) }
+            walker.visit_children(node)
+        }
+        .BeginNode => {
+            if node.as_begin_node() is .Some(begin) && begin.rescue_clause().is_some() { walker.leaf(.Condition) }
+            walker.visit_children(node)
+        }
+        .AndNode | .OrNode | .RescueModifierNode => walker.count(.Condition, node)
+        .ForNode => walker.count(.For, node)
+        .CaseNode => if node.as_case_node() is .Some(case) { walker.count(.Case { perceived: case_score(case) }, node) }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) { walker.count(.Case { perceived: case_match_score(case) }, node) }
+        .WhenNode => walker.count(.Branch, node)
+        .InNode => if node.as_in_node() is .Some(branch) { walker.visit_in(branch) }
+        .MatchPredicateNode => if node.as_match_predicate_node() is .Some(match_) {
+            walker.visit(match_.value())
+            walker.visit_pattern(match_.pattern())
+        }
+        .MatchRequiredNode => if node.as_match_required_node() is .Some(match_) {
+            walker.visit(match_.value())
+            walker.visit_pattern(match_.pattern())
+        }
+        .PinnedExpressionNode | .PinnedVariableNode => walker.visit_children_as(node, false)
+
+        .LocalVariableTargetNode if walker.in_pattern => {}
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode
+        | .LocalVariableTargetNode | .InstanceVariableTargetNode | .ClassVariableTargetNode | .GlobalVariableTargetNode => {
+            if variable_event(node) is .Some(event) { walker.around(event, node) }
+        }
+        .ConstantWriteNode | .ConstantTargetNode | .ConstantPathWriteNode | .ConstantPathTargetNode => walker.count(.Assignments(1), node)
+        .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode
+        | .GlobalVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode
+        | .CallOperatorWriteNode | .IndexOperatorWriteNode => walker.visit_shorthand(node, false)
+        .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode
+        | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .CallOrWriteNode | .IndexOrWriteNode
+        | .LocalVariableAndWriteNode | .InstanceVariableAndWriteNode | .ClassVariableAndWriteNode
+        | .GlobalVariableAndWriteNode | .ConstantAndWriteNode | .ConstantPathAndWriteNode | .CallAndWriteNode
+        | .IndexAndWriteNode => walker.visit_shorthand(node, true)
+        .MultiWriteNode => walker.count(.Assignments(attribute_targets(node)), node)
+        .CallTargetNode | .IndexTargetNode => {
+            if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) { walker.around(send_event(target), node) }
+        }
+
+        .RequiredParameterNode | .OptionalParameterNode | .RequiredKeywordParameterNode | .OptionalKeywordParameterNode
+        | .BlockLocalVariableNode | .RestParameterNode | .KeywordRestParameterNode | .BlockParameterNode => {
+            if is_capturing(node) { walker.leaf(.Assignments(1)) }
+            walker.visit_children(node)
+        }
+        _ => walker.visit_children(node)
+    }
+}
+
+priv fn Walker.visit_children(mut walker: Walker, node: prism.Node) {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        walker.visit(child)
+        at = child.end()
+    }
+}
+
+priv fn Walker.visit_children_as(mut walker: Walker, node: prism.Node, in_pattern: bool) {
+    let outer = walker.in_pattern
+    walker.in_pattern = in_pattern
+    walker.visit_children(node)
+    walker.in_pattern = outer
+}
+
+priv fn Walker.visit_pattern(mut walker: Walker, node: prism.Node) {
+    let outer = walker.in_pattern
+    walker.in_pattern = true
+    walker.visit(node)
+    walker.in_pattern = outer
+}
+
+priv fn Walker.leaf(mut walker: Walker, move event: Event) {
+    walker.score.enter(event)
+    walker.score.leave(event)
+}
+
+/// Reports an event that only adds to a score, then visits the children.
+priv fn Walker.count(mut walker: Walker, move event: Event, node: prism.Node) {
+    walker.leaf(event)
+    walker.visit_children(node)
+}
+
+/// Reports an event whose place before or after the children matters.
+priv fn Walker.around(mut walker: Walker, move event: Event, node: prism.Node) {
+    walker.score.enter(event)
+    walker.visit_children(node)
+    walker.score.leave(event)
+}
+
+priv fn Walker.visit_call(mut walker: Walker, node: prism.Node, call: prism.CallNode) {
+    if walker.rules.is_match_with_lvasgn(call) { return walker.visit_children(node) }
+    if walker.folded_sign(call) is .Some(operand) { return walker.visit(operand) }
+    let name = call.name().as_slice()
+    let block = call.block()
+    if block is .Some(given) && walker.counts_block(given) && is_iterating(name) { walker.leaf(.Condition) }
+
+    let send = Event.Send(Send {
+        safe_navigation: call.is_safe_navigation(),
+        receiver: call.receiver(),
+        name,
+        has_arguments: rn.shapes.has_parser_args(call),
+        setter: call.is_attribute_write(),
+    })
+    walker.score.enter(send)
+    if call.receiver() is .Some(receiver) { walker.visit(receiver) }
+    if call.arguments() is .Some(arguments) { walker.visit_children(arguments.as_node()) }
+    if block is .Some(pass) && pass.kind() == .BlockArgumentNode { walker.visit_children(pass) }
+    walker.score.leave(send)
+    if block is .Some(literal) && literal.kind() == .BlockNode { walker.visit_children(literal) }
+}
+
+/// What the Parser gem has in place of a unary sign that it folds into the
+/// numeric literal after it.
+priv fn Walker.folded_sign(walker: Walker, call: prism.CallNode) -> Option<prism.Node> {
+    if walker.rules.prism { return .None }
+    .Some(rn.cops.util.parser_eq.signed_numeric_operand(call)?.0)
+}
+
+/// Whether `block` is a `block` or a `block_pass`, not a `numblock` or an
+/// `itblock`.
+priv fn Walker.counts_block(walker: Walker, block: prism.Node) -> bool {
+    let .Some(literal) = block.as_block_node() else { return true }
+    match rn.shapes.block_kind(literal) {
+        .Block => true
+        .Numblock => false
+        .Itblock => !walker.rules.it_block
+    }
+}
+
+priv fn Walker.visit_unless(mut walker: Walker, conditional: prism.UnlessNode) {
+    let has_else = conditional.else_clause().is_some()
+    walker.leaf(.If { perceived: if has_else { 2 } else { 1 }, has_else })
+    walker.visit(conditional.predicate())
+    if conditional.else_clause() is .Some(clause) { walker.visit_children(clause.as_node()) }
+    if conditional.statements() is .Some(statements) { walker.visit_children(statements.as_node()) }
+}
+
+priv fn Walker.visit_in(mut walker: Walker, branch: prism.InNode) {
+    walker.leaf(.Branch)
+    let pattern = branch.pattern()
+    if pattern.as_if_node() is .Some(guard) {
+        if guard.statements() is .Some(guarded) { walker.visit_pattern(guarded.as_node()) }
+        walker.visit(guard.predicate())
+    } else if pattern.as_unless_node() is .Some(guard) {
+        if guard.statements() is .Some(guarded) { walker.visit_pattern(guarded.as_node()) }
+        walker.visit(guard.predicate())
+    } else {
+        walker.visit_pattern(pattern)
+    }
+    if branch.statements() is .Some(statements) { walker.visit_children(statements.as_node()) }
+}
+
+/// The target, then the value.
+priv fn Walker.visit_shorthand(mut walker: Walker, node: prism.Node, conditional: bool) {
+    let .Some(value) = last_child(node) else { return }
+    let miscounted: u32 = if walker.is_dispatch(value) { 1 } else { 0 }
+    if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) {
+        let event = Event.Shorthand(Shorthand { conditional, miscounted: miscounted + 1, attribute: .Some((target.receiver, target.name)) })
+        let send = send_event(target)
+        walker.score.enter(event)
+        walker.score.enter(send)
+        if target.receiver is .Some(receiver) { walker.visit(receiver) }
+        if target.arguments is .Some(arguments) { walker.visit_children(arguments.as_node()) }
+        if target.block is .Some(pass) { walker.visit_children(pass.as_node()) }
+        walker.score.leave(send)
+        walker.visit(value)
+        walker.score.leave(event)
+        return
+    }
+    let event = Event.Shorthand(Shorthand { conditional, miscounted, attribute: constant_attribute(node) })
+    walker.score.enter(event)
+    walker.leaf(variable_event(node) ?? .Assignments(1))
+    walker.visit_children(node)
+    walker.score.leave(event)
+}
+
+/// Whether a value responds to `setter_method?` without being a setter
+/// (`MethodDispatchNode`: `send`, `csend`, `super`, `zsuper`, `yield`,
+/// `defined?`).
+priv fn Walker.is_dispatch(walker: Walker, value: prism.Node) -> bool {
+    match value.kind() {
+        .CallNode => {
+            let .Some(call) = value.as_call_node() else { return false }
+            let folded = !walker.rules.prism && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+            !call.is_attribute_write() && rn.shapes.literal_block(call).is_none() && !folded && !walker.rules.is_match_with_lvasgn(call)
+        }
+        .SuperNode => !(value.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode)
+        .ForwardingSuperNode => value.as_forwarding_super_node() is .Some(call) && call.block().is_none()
+        .YieldNode | .DefinedNode => true
+        .ItLocalVariableReadNode => !walker.rules.it_block
+        _ => false
+    }
+}
+
+priv fn last_child(node: prism.Node) -> Option<prism.Node> {
+    let last: Option<prism.Node> = .None
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        last = .Some(child)
+        at = child.end()
+    }
+    last
+}
+
+priv fn variable_event(node: prism.Node) -> Option<Event> {
+    let variable = rn.cops.util.variable_assignment.of(node)?
+    .Some(.Variable { scope: variable.scope, name: variable.name })
+}
+
+priv fn send_event(move target: rn.cops.util.attribute_target.AttributeTarget) -> Event {
+    .Send(Send {
+        safe_navigation: target.safe_navigation,
+        receiver: target.receiver,
+        name: target.name,
+        has_arguments: target.arguments.is_some() || target.block.is_some(),
+        setter: false,
+    })
+}
+
+/// The attribute a shorthand assignment to a constant seems to update. `::X`
+/// has none, as its `cbase` is not a root of attributes.
+priv fn constant_attribute(node: prism.Node) -> Option<(Option<prism.Node>, [u8])> {
+    let path = match node.kind() {
+        .ConstantOperatorWriteNode => return .Some((.None, node.as_constant_operator_write_node()?.name().as_slice()))
+        .ConstantOrWriteNode => return .Some((.None, node.as_constant_or_write_node()?.name().as_slice()))
+        .ConstantAndWriteNode => return .Some((.None, node.as_constant_and_write_node()?.name().as_slice()))
+        .ConstantPathOperatorWriteNode => node.as_constant_path_operator_write_node()?.target()
+        .ConstantPathOrWriteNode => node.as_constant_path_or_write_node()?.target()
+        .ConstantPathAndWriteNode => node.as_constant_path_and_write_node()?.target()
+        _ => return .None
+    }
+    let parent = path.parent()?
+    .Some((.Some(parent), path.name()?.as_slice()))
+}
+
+/// How many of a multiple assignment's targets are attributes or elements,
+/// nested ones included.
+priv fn attribute_targets(node: prism.Node) -> u32 {
+    let count: u32 = 0
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        let target = if child.as_splat_node() is .Some(splat) { splat.expression() ?? child } else { child }
+        count += match target.kind() {
+            .CallTargetNode | .IndexTargetNode => 1
+            .MultiTargetNode if target.index() == at => attribute_targets(target)
+            _ => 0
+        }
+        at = child.end()
+    }
+    count
+}
+
+/// `capturing_variable?` of a parameter: it has a name, which does not start
+/// with an underscore.
+priv fn is_capturing(parameter: prism.Node) -> bool {
+    let name: Option<prism.ConstantId> = match parameter.kind() {
+        .RestParameterNode => if parameter.as_rest_parameter_node() is .Some(rest) { rest.name() } else { .None }
+        .KeywordRestParameterNode => if parameter.as_keyword_rest_parameter_node() is .Some(rest) { rest.name() } else { .None }
+        .BlockParameterNode => if parameter.as_block_parameter_node() is .Some(block) { block.name() } else { .None }
+        // The others start with their name.
+        _ => return !parameter.location().as_slice().starts_with(b"_")
+    }
+    name is .Some(given) && !given.as_slice().starts_with(b"_")
+}
+
+priv fn if_event(conditional: prism.IfNode) -> Event {
+    // A ternary has no keyword.
+    let is_if = conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() != b"elsif"
+    let has_else = conditional.subsequent() is .Some(next)
+        && next.as_else_node() is .Some(clause)
+        && clause.else_keyword_loc().as_slice() == b"else"
+    .If { perceived: if is_if && conditional.subsequent().is_some() { 2 } else { 1 }, has_else }
+}
+
+/// PerceivedComplexity's score of a `case`: `0.8 + 0.2 * branches`, or the
+/// number of branches when it has no subject.
+priv fn case_score(case: prism.CaseNode) -> u32 {
+    let branches = case.conditions().len().to_u32()
+    if case.else_clause() is .Some(clause) && clause.statements().is_some() { branches += 1 }
+    if case.predicate().is_none() { branches } else { (branches.to_f64() * 0.2 + 0.8).round().to_u32() }
+}
+
+/// PerceivedComplexity's score of a `case ... in`: 0.2 for a simple `in`, 1
+/// for another and 0.2 for any `else` (an empty one is an `empty_else` node,
+/// which counts), rounded. In tenths the total is even, so never a tie.
+priv fn case_match_score(case: prism.CaseMatchNode) -> u32 {
+    let tenths: u32 = if case.else_clause().is_some() { 2 } else { 0 }
+    let conditions = case.conditions()
+    for i in 0..conditions.len() {
+        tenths += if conditions.at(i).as_in_node() is .Some(branch) && is_simple_pattern(branch.pattern()) { 2 } else { 10 }
+    }
+    (tenths + 5) / 10
+}
+
+/// `simple_in_pattern?`: no guard, and the pattern is a literal or a
+/// constant.
+priv fn is_simple_pattern(pattern: prism.Node) -> bool {
+    match pattern.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode
+        | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .IntegerNode
+        | .FloatNode | .RationalNode | .ImaginaryNode | .ArrayNode | .HashNode | .RangeNode | .TrueNode | .FalseNode
+        | .NilNode | .SourceFileNode | .SourceLineNode => true
+        // Parser has `__ENCODING__` as `(const (const nil :Encoding) :UTF_8)`.
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode => true
+        _ => false
+    }
+}
+
+/// `Utils::IteratingBlock::KNOWN_ITERATING_METHODS`.
+priv const ITERATING: [[u8]; 86] = [
+    b"all?", b"any?", b"chain", b"chunk", b"chunk_while", b"collect", b"collect_concat", b"count", b"cycle", b"detect",
+    b"drop", b"drop_while", b"each", b"each_cons", b"each_entry", b"each_slice", b"each_with_index", b"each_with_object",
+    b"entries", b"filter", b"filter_map", b"find", b"find_all", b"find_index", b"flat_map", b"grep", b"grep_v",
+    b"group_by", b"inject", b"lazy", b"map", b"max", b"max_by", b"min", b"min_by", b"minmax", b"minmax_by", b"none?",
+    b"one?", b"partition", b"reduce", b"reject", b"reverse_each", b"select", b"slice_after", b"slice_before",
+    b"slice_when", b"sort", b"sort_by", b"sum", b"take", b"take_while", b"tally", b"to_h", b"uniq", b"zip",
+    b"with_index", b"with_object",
+    b"bsearch", b"bsearch_index", b"collect!", b"combination", b"d_permutation", b"delete_if", b"each_index", b"keep_if",
+    b"map!", b"permutation", b"product", b"reject!", b"repeat", b"repeated_combination", b"select!", b"sort!",
+    b"each_key", b"each_pair", b"each_value", b"fetch", b"fetch_values", b"has_key?", b"merge", b"merge!",
+    b"transform_keys", b"transform_keys!", b"transform_values", b"transform_values!",
+]
+
+priv fn is_iterating(name: [u8]) -> bool {
+    // Comparing the first bytes saves nearly every call to compare slices.
+    std.slice.any(ITERATING, { method => method[0] == name[0] && method == name })
+}

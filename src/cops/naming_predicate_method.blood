@@ -4,18 +4,35 @@ pub const COP_NAME: str = "Naming/PredicateMethod"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingPredicateMethod), notes: "0 diffs: spec corpus (508), 5 repos with own and default config (2512), default repos with Mode aggressive, AllowedMethods [] and a custom list, AllowedPatterns strings, AllowBangMethods true; an edge-case file (returns, elsif/unless/case/in branches, while_post, super/zsuper, not(), literals) under conservative, aggressive and AllowBangMethods/WaywardPredicates/AllowedPatterns variants; default repos with WaywardPredicates [], a custom list, a combined Mode aggressive/regexp AllowedPatterns variant, and symbol Mode with IgnoredMethods and scalar WaywardPredicates. Non-string Mode goes to the bridge" }
 
-pub const MSG_PREDICATE: str = "Predicate method names should end with `?`."
+priv const MSG_PREDICATE: str = "Predicate method names should end with `?`."
+priv const MSG_NON_PREDICATE: str = "Non-predicate method names should not end with `?`."
 
-pub const MSG_NON_PREDICATE: str = "Non-predicate method names should not end with `?`."
-
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
-
-@derive(Copy)
-pub struct PredicateMethod {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // `cop_config.fetch('Mode', :conservative).to_sym` raises for anything but
+    // a string or a symbol.
+    let conservative = match options.get("Mode") {
+        .None => true
+        .Some(.Str(mode)) => mode == "conservative"
+        .Some(.Sym(mode)) => mode == "conservative"
+        .Some(other) => return .Err("Mode: ${other.inspect()}")
+    }
+    let wayward_predicates: Vec<str> = []
+    if options.get("WaywardPredicates") is .Some(listed) {
+        // `include?(name.to_s)`: only strings can match.
+        for value in listed.to_array() {
+            if value is .Str(name) { wayward_predicates.push(name.clone()) }
+        }
+    }
+    .Ok(.NamingPredicateMethod(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        conservative,
+        allow_bang_methods: options.get("AllowBangMethods") is .Some(value) && value.truthy(),
+        wayward_predicates,
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
 }
 
-pub struct Cfg {
+pub struct Configured {
     allowed: rn.cops.mixins.allowed_methods.AllowedMethods
     conservative: bool
     allow_bang_methods: bool
@@ -23,443 +40,228 @@ pub struct Cfg {
     /// parser_whitequark: a spaced sign folds into the numeric literal
     /// below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
     /// (int -1) :abs)`), where Prism has a `-@`/`+@` call around the operand
-    /// (`util.signed_numeric_operand`).
+    /// (`util.parser_eq.signed_numeric_operand`).
     whitequark: bool
 }
 
-pub fn PredicateMethod.name(self_: PredicateMethod) -> str from {} { COP_NAME }
-
-pub fn PredicateMethod.configure(self_: PredicateMethod, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let allowed = (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    // `cop_config.fetch('Mode', :conservative).to_sym`: anything but a
-    // string or symbol raises upstream.
-    let conservative = match cop_config.get("Mode") {
-        .None => true
-        .Some(rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s)) => s == "conservative"
-        .Some(other) => return .Err("Mode: ${other.inspect()}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for (_, node) in nodes.of(.DefNode) {
+        if node.as_def_node() is .Some(def) && cop.check(def, nodes) is .Some(offense) { offenses.push(move offense) }
     }
-    let allow_bang_methods = (match cop_config.get("AllowBangMethods") { .Some(x1_) => x1_.truthy(), .None => false })
-    // `Array(...).include?(name.to_s)`: only strings can match.
-    let listed: Vec<rn.config.value.Value> = ((match cop_config.get("WaywardPredicates") { .Some(v) => Option<Vec<rn.config.value.Value>>.Some(v.to_array()), .None => Option<Vec<rn.config.value.Value>>.None }) ?? [])
-    let wayward_predicates: Vec<str> = []
-    for v in listed {
-        if v is rn.config.value.Value.Str(s) { wayward_predicates.push(s.clone()) }
-    }
-    .Ok(rn.cops.ConfiguredCop.NamingPredicateMethodCfg(Box.new(Cfg { allowed, conservative, allow_bang_methods, wayward_predicates, whitequark: config.parser_engine() == "parser_whitequark" })))
+    move offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_ })
-    for (_, node) in file.nodes().of(prism.Kind.DefNode) { w.on_def(w_cx, rs.opt.unwrap(node.as_def_node())) }
-    w.offenses
+/// `on_def`.
+priv fn Configured.check(cop: Configured, def: prism.DefNode, nodes: rn.cops.nodes.NodeIndex) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let body = def.body()?
+    let name = def.name().as_slice()
+    if cop.is_allowed(name) { return .None }
+    let values = cop.return_values(body, nodes)
+    if cop.conservative && (values.other_call || values.super_call) { return .None }
+
+    let message = if name.ends_with(b"?") {
+        // `potential_non_predicate?`
+        if !values.literal || (cop.conservative && values.boolean) { return .None }
+        MSG_NON_PREDICATE
+    } else {
+        // `all_return_values_boolean?`, which skips `super`.
+        if !values.boolean || values.literal || values.other_call || values.other { return .None }
+        MSG_PREDICATE
+    }
+    let selector = def.name_loc()
+    .Some(rn.offense.Offense.new(COP_NAME, message, selector.start(), selector.end()))
 }
 
-/// What [Walker] reads but never changes.
+/// `allowed?`.
+priv fn Configured.is_allowed(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    name == b"initialize"
+        || (cop.allow_bang_methods && name.ends_with(b"!"))
+        || rn.cops.util.nil_methods.operator_method(name)
+        || cop.allowed.allowed(std.text.from_utf8_lossy(name))
+}
+
+/// Which kinds of value a method returns.
 @derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
+struct ReturnValues {
+    /// `true`, `false` or a call of a method that returns one.
+    boolean: bool = false
+    /// Any other literal, `nil` included.
+    literal: bool = false
+    /// Any other call.
+    other_call: bool = false
+    super_call: bool = false
+    other: bool = false
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A Parser node as the cop sees it.
-pub enum PNode {
-    /// `s(:nil)`, made by the cop.
-    Nil
-    /// `s(:array)`, made by the cop.
-    Array
-    /// A Parser `begin` and its children.
-    Begin(Vec<prism.Node>)
-    /// A Prism node that is a Parser node of its own.
-    Node(prism.Node)
-}
-
-/// A processed return value.
-pub enum Kind {
-    Boolean
-    /// A literal other than `true`/`false` (`nil` included).
-    Literal
-    Call { name: Vec<u8>, receiver: bool }
-    /// `super` / `zsuper`.
-    Super
-    Other
-}
-
-/// The Parser node a Prism node stands for (a `ParenthesesNode` is a
-/// `begin`).
-pub fn pnode(move node: prism.Node) -> PNode {
-    if node.as_parentheses_node() is .Some(p) {
-        let children = match p.body() {
-            .None => []
-            .Some(b) => match b.as_statements_node() {
-                .Some(s) => ({
-                    let o6_: Vec<prism.Node> = []
-                    for x5_ in s.body().iter() { o6_.push(x5_) }
-                    o6_
-                })
-                .None => {
-                    let one: Vec<prism.Node> = [b]
-                    one
-                }
-            }
-        }
-        return PNode.Begin(move children)
+/// `return_values(node.body)`: those of every `return` below (nested methods
+/// included), and the last expression's.
+priv fn Configured.return_values(cop: Configured, body: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> ReturnValues {
+    let values = ReturnValues {}
+    let returns = nodes.ids_of(.ReturnNode)
+    let at = std.slice.partition_point(returns, { id => id < body.index() })
+    while at < returns.len() && returns[at] < body.end() {
+        if nodes.node(returns[at]).as_return_node() is .Some(returned) { cop.add_return(mut values, returned) }
+        at += 1
     }
-    PNode.Node(node)
-}
-
-/// The Parser node of a statement list (`nil` when empty).
-pub fn pnode_stmts(stmts: Option<prism.StatementsNode>) -> Option<PNode> {
-    let body: Vec<prism.Node> = (match (match stmts { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o9_: Vec<prism.Node> = []
-        for x8_ in s.body().iter() { o9_.push(x8_) }
-        o9_
-    })), .None => Option<Vec<prism.Node>>.None }) { .Some(t7_) => t7_, .None => return .None })
-    match body.len() {
-        0 => .None
-        1 => (match body.try_pop() { .Some(only) => Option.Some(pnode(only)), .None => Option<PNode>.None })
-        _ => .Some(PNode.Begin(move body))
-    }
-}
-
-/// The Parser node of a def body.
-pub fn pnode_body(move body: prism.Node) -> Option<PNode> {
     match body.as_statements_node() {
-        .Some(s) => pnode_stmts(Option.Some(s))
-        .None => .Some(pnode(body))
+        .Some(statements) => cop.add_last(mut values, .Some(statements))
+        .None => cop.add(mut values, body)
     }
+    values
 }
 
-pub fn as_return(p: PNode) -> Option<prism.ReturnNode> {
-    match p {
-        PNode.Node(n) => n.as_return_node()
-        _ => .None
+/// `extract_return_value` on a `return`. In `WrappedArguments#arguments` a
+/// `begin` first child stands for its children, and the others are dropped.
+priv fn Configured.add_return(cop: Configured, mut values: ReturnValues, returned: prism.ReturnNode) {
+    let .Some(arguments) = returned.arguments() else {
+        values.literal = true
+        return
     }
-}
-
-/// `extract_return_value` on a `return`.
-pub fn return_value(ret: prism.ReturnNode) -> PNode {
-    let args: Vec<prism.Node> = ((match ret.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o13_: Vec<prism.Node> = []
-        for x12_ in a.arguments().iter() { o13_.push(x12_) }
-        o13_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    // `WrappedArguments#arguments`: a `begin` first child stands for its
-    // children, and the other children are dropped.
-    if (match rs.seq.first(args) { .Some(a) => a.as_parentheses_node().is_some(), .None => false }) && pnode(rs.seq.swap_remove(mut args, 0)) is PNode.Begin(children) { args = children }
-    match args.len() {
-        0 => PNode.Nil
-        1 => (match args.try_pop() { .Some(only) => pnode(only), .None => PNode.Nil })
-        _ => PNode.Array
-    }
-}
-
-/// `extract_return_value`.
-pub fn extract_return_value(move p: PNode) -> PNode {
-    match as_return(p) {
-        .Some(r) => return_value(r)
-        .None => p
-    }
-}
-
-/// `last_value`.
-pub fn last_value(move p: PNode) -> PNode {
-    let value = match p {
-        PNode.Begin(children) => {
-            let children = children
-            (match children.try_pop() { .Some(x16_) => pnode(x16_), .None => PNode.Nil })
+    let list = arguments.arguments()
+    if list.first() is .Some(first) && first.as_parentheses_node() is .Some(parentheses) {
+        match parentheses.body() {
+            .None => { values.literal = true }
+            .Some(body) => match body.as_statements_node() {
+                .Some(statements) => cop.add_only(mut values, statements.body())
+                .None => cop.add(mut values, body)
+            }
         }
-        other => other
+        return
     }
-    extract_return_value(move value)
+    cop.add_only(mut values, list)
 }
 
-/// `branch ? last_value(branch) : s(:nil)`.
-pub fn branch_value(move branch: Option<PNode>) -> PNode {
-    (match branch { .Some(x17_) => last_value(x17_), .None => PNode.Nil })
+/// The value of `return` with these arguments: `nil` for none, an array for
+/// several.
+priv fn Configured.add_only(cop: Configured, mut values: ReturnValues, list: prism.NodeList) {
+    if list.len() == 1 { cop.add(mut values, list.at(0)) } else { values.literal = true }
 }
 
-/// The values of `node.each_descendant(:return)`.
-@derive(Default)
-pub struct Returns {
-    values: Vec<PNode>
+/// `last_value` of a branch, `nil` when it is empty. A branch of several
+/// statements, or of one in parentheses, is a Parser `begin`.
+priv fn Configured.add_last(cop: Configured, mut values: ReturnValues, statements: Option<prism.StatementsNode>) {
+    let .Some(last) = last_expression(statements) else {
+        values.literal = true
+        return
+    }
+    match last.as_return_node() {
+        .Some(returned) => cop.add_return(mut values, returned)
+        .None => cop.add(mut values, last)
+    }
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Returns.visit(mut self_: Returns, node: prism.Node) {
-    self_.visit_direct(node)
+priv fn last_expression(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let list = statements?.body()
+    let last = list.last()?
+    if list.len() > 1 { return .Some(last) }
+    let .Some(parentheses) = last.as_parentheses_node() else { return .Some(last) }
+    let body = parentheses.body()?
+    match body.as_statements_node() {
+        .Some(inner) => inner.body().last()
+        .None => .Some(body)
+    }
 }
 
-pub fn Returns.visit_direct(mut self_: Returns, node: prism.Node) {
+/// `process_return_values`: takes conditionals, `and` and `or` apart.
+priv fn Configured.add(cop: Configured, mut values: ReturnValues, node: prism.Node) {
     match node.kind() {
-        .ReturnNode => self_.visit_return_node(rs.opt.unwrap(node.as_return_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn Returns.visit_below(mut self_: Returns, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn Returns.visit_return_node(mut self_: Returns, node: prism.ReturnNode) {
-    self_.values.push(return_value(node))
-    self_.visit_below(node.as_node())
-}
-
-/// rubocop-ast's `IfNode#branches` for an `if`/`elsif`/ternary.
-pub fn if_branches(node: prism.IfNode) -> Vec<Option<PNode>> {
-    let if_branch = pnode_stmts(node.statements())
-    let .Some(sub) = node.subsequent() else { return [if_branch] }
-    let branches: Vec<Option<PNode>> = [if_branch]
-    if sub.as_if_node() is .Some(elsif) { rs.seq.extend(mut branches, if_branches(elsif)) } else if sub.as_else_node() is .Some(e) { branches.push(pnode_stmts(e.statements())) }
-    branches
-}
-
-pub fn Cfg.allowed(self_: Cfg, node: prism.DefNode, name: [u8]) -> bool needs { rx.Cache } {
-    let name_str = std.text.from_utf8_lossy(name)
-    name == b"initialize" || self_.allowed.allowed_method(name_str) || self_.allowed.matches_allowed_pattern(name_str) || (self_.allow_bang_methods && name.ends_with(b"!")) || rn.cops.util.nil_methods.operator_method(name) || (match node.body() { .Some(x18_) => pnode_body(x18_), .None => Option<PNode>.None }).is_none()
-}
-
-/// `return_values(node.body)`.
-pub fn Cfg.return_values(self_: Cfg, move body: prism.Node) -> Vec<Kind> {
-    let returns = Returns.default()
-    returns.visit(body)
-    let .Some(p) = pnode_body(body) else { return [] }
-    // Upstream also adds `extract_return_value(body)` for a body that is
-    // not a `begin`: that is `last_value(body)` again.
-    let values = returns.values
-    values.push(last_value(move p))
-    let out: Vec<Kind> = []
-    process_return_values(move values, self_.whitequark, mut out)
-    out
-}
-
-pub fn Cfg.method_returning_boolean(self_: Cfg, value: Kind) -> bool {
-    let Kind.Call { name, receiver } = value else { return false }
-    if self_.wayward_predicates.any({ w => rs.text.bytes(w) == name }) { return false }
-    rs.seq.contains(COMPARISON_OPERATORS, name) || name[..].ends_with(b"?") || (receiver && name == b"!")
-}
-
-pub fn Cfg.boolean_return(self_: Cfg, value: Kind) -> bool {
-    match value {
-        Kind.Boolean => true
-        _ => false
-    } || self_.method_returning_boolean(value)
-}
-
-pub fn Cfg.acceptable(self_: Cfg, values: [Kind]) -> bool {
-    self_.conservative && ({
-        let o22_ = false
-        for x21_ in values {
-            let v = x21_
-            if (({
-                match v {
-                    Kind.Super => true
-                    _ => false
-                } || (match v {
-                    Kind.Call { .. } => true
-                    _ => false
-                } && !self_.method_returning_boolean(v))
-            })) {
-                o22_ = true
-                break
-            }
+        .AndNode => if node.as_and_node() is .Some(clauses) {
+            cop.add(mut values, clauses.left())
+            cop.add(mut values, clauses.right())
         }
-        o22_
-    })
-}
-
-pub fn Cfg.potential_non_predicate(self_: Cfg, values: [Kind]) -> bool {
-    if self_.conservative && ({
-        let o24_ = false
-        for x23_ in values {
-            let v = x23_
-            if (self_.boolean_return(v)) {
-                o24_ = true
-                break
-            }
+        .OrNode => if node.as_or_node() is .Some(clauses) {
+            cop.add(mut values, clauses.left())
+            cop.add(mut values, clauses.right())
         }
-        o24_
-    }) { return false }
-    ({
-        let o26_ = false
-        for x25_ in values {
-            let v = x25_
-            if (match v {
-                Kind.Literal => true
-                _ => false
-            }) {
-                o26_ = true
-                break
-            }
+        .IfNode => if node.as_if_node() is .Some(conditional) { cop.add_if(mut values, conditional) }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) {
+            cop.add_last(mut values, conditional.statements())
+            cop.add_else(mut values, conditional.else_clause())
         }
-        o26_
-    })
-}
-
-pub fn Cfg.all_return_values_boolean(self_: Cfg, values: [Kind]) -> bool {
-    let any: bool = false
-    for v in values {
-        if v is .Super { continue }
-        any = true
-        if !self_.boolean_return(v) { return false }
-    }
-    any
-}
-
-/// `process_return_values`, flattened into the kinds the cop asks about.
-pub fn process_return_values(move values: Vec<PNode>, whitequark: bool, mut out: Vec<Kind>) {
-    for value in values {
-        let node = match value {
-            PNode.Nil | PNode.Array => {
-                out.push(Kind.Literal)
-                continue
-            }
-            PNode.Begin(_) => {
-                out.push(Kind.Other)
-                continue
-            }
-            PNode.Node(n) => n
+        // `begin ... end while x` is not `conditional?`.
+        .WhileNode => if node.as_while_node() is .Some(loop_) {
+            if loop_.is_begin_modifier() { values.other = true } else { cop.add_last(mut values, loop_.statements()) }
         }
-        if conditional_branches(node) is .Some(branches) { process_return_values(move branches, whitequark, mut out) } else if node.as_and_node().is_some() || node.as_or_node().is_some() {
-            let clauses = and_or_clauses(node)
-            process_return_values(move clauses, whitequark, mut out)
-        } else { out.push(classify(node, whitequark)) }
+        .UntilNode => if node.as_until_node() is .Some(loop_) {
+            if loop_.is_begin_modifier() { values.other = true } else { cop.add_last(mut values, loop_.statements()) }
+        }
+        .CaseNode => if node.as_case_node() is .Some(case) {
+            let conditions = case.conditions()
+            for i in 0..conditions.len() {
+                if conditions.at(i).as_when_node() is .Some(branch) { cop.add_last(mut values, branch.statements()) }
+            }
+            cop.add_else(mut values, case.else_clause())
+        }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) {
+            let conditions = case.conditions()
+            for i in 0..conditions.len() {
+                if conditions.at(i).as_in_node() is .Some(branch) { cop.add_last(mut values, branch.statements()) }
+            }
+            cop.add_else(mut values, case.else_clause())
+        }
+        _ => cop.add_simple(mut values, node)
     }
 }
 
-/// `extract_conditional_branches` when the node is `conditional?`.
-pub fn conditional_branches(node: prism.Node) -> Option<Vec<PNode>> {
-    if node.as_while_node() is .Some(w) {
-        if w.is_begin_modifier() { return .None }
-        return .Some([(branch_value(pnode_stmts(w.statements())))])
-    }
-    if node.as_until_node() is .Some(u) {
-        if u.is_begin_modifier() { return .None }
-        return .Some([(branch_value(pnode_stmts(u.statements())))])
-    }
-    if node.as_if_node() is .Some(i) {
-        // The outermost node's else-branch: the `elsif` node, or the else
-        // body; a ternary always has one.
-        let else_branch_nil = match i.subsequent() {
-            .None => true
-            .Some(sub) => match sub.as_else_node() {
-                .Some(e) => pnode_stmts(e.statements()).is_none()
-                .None => false
-            }
-        }
-        let branches: Vec<PNode> = ({
-            let o36_: Vec<PNode> = []
-            let found = if_branches(i)
-            for x37_ in move found {
-                let x35_ = branch_value(x37_)
-                o36_.push(x35_)
-            }
-            o36_
-        })
-        if else_branch_nil { branches.push(PNode.Nil) }
-        return .Some(move branches)
-    }
-    if node.as_unless_node() is .Some(u) {
-        let branches: Vec<PNode> = [(branch_value(pnode_stmts(u.statements())))]
-        let else_branch = (match u.else_clause() { .Some(e) => pnode_stmts(e.statements()), .None => Option<PNode>.None })
-        let else_nil = else_branch.is_none()
-        if u.else_clause().is_some() { branches.push(branch_value(move else_branch)) }
-        if else_nil { branches.push(PNode.Nil) }
-        return .Some(move branches)
-    }
-    if node.as_case_node() is .Some(c) {
-        let branches: Vec<PNode> = ({
-            let o39_: Vec<PNode> = []
-            for w in c.conditions().iter() {
-                let x38_ = branch_value((match w.as_when_node() { .Some(w) => pnode_stmts(w.statements()), .None => Option<PNode>.None }))
-                o39_.push(x38_)
-            }
-            o39_
-        })
-        let else_branch = (match c.else_clause() { .Some(e) => pnode_stmts(e.statements()), .None => Option<PNode>.None })
-        let else_nil = else_branch.is_none()
-        if c.else_clause().is_some() { branches.push(branch_value(move else_branch)) }
-        if else_nil { branches.push(PNode.Nil) }
-        return .Some(move branches)
-    }
-    if node.as_case_match_node() is .Some(c) {
-        // An empty `else` is `empty_else` (truthy), whose branch is nil;
-        // either way the values hold a `nil`.
-        let branches: Vec<PNode> = ({
-            let o41_: Vec<PNode> = []
-            for w in c.conditions().iter() {
-                let x40_ = branch_value((match w.as_in_node() { .Some(w) => pnode_stmts(w.statements()), .None => Option<PNode>.None }))
-                o41_.push(x40_)
-            }
-            o41_
-        })
-        let else_branch = (match c.else_clause() { .Some(e) => pnode_stmts(e.statements()), .None => Option<PNode>.None })
-        branches.push(branch_value(move else_branch))
-        return .Some(move branches)
-    }
-    .None
-}
-
-/// `extract_and_or_clauses`.
-pub fn and_or_clauses(node: prism.Node) -> Vec<PNode> {
-    let out: Vec<PNode> = []
-    // Depth first, left to right.
-    let pending: Vec<u32> = [node.index()]
-    while pending.try_pop() is .Some(i) {
-        let n = node.t.at(i)
-        if n.as_and_node() is .Some(a) {
-            pending.push(a.right().index())
-            pending.push(a.left().index())
-        } else if n.as_or_node() is .Some(o) {
-            pending.push(o.right().index())
-            pending.push(o.left().index())
-        } else { out.push(pnode(n)) }
-    }
-    out
-}
-
-pub fn classify(node: prism.Node, whitequark: bool) -> Kind {
-    if whitequark && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric_operand(c), .None => Option<(prism.Node, prism.Node)>.None }) is .Some((operand, _)) { return classify(operand, whitequark) }
-    match node {
-        k42_ if (k42_.kind() == prism.Kind.TrueNode || k42_.kind() == prism.Kind.FalseNode) => Kind.Boolean
-        k43_ if (k43_.kind() == prism.Kind.NilNode || k43_.kind() == prism.Kind.StringNode || k43_.kind() == prism.Kind.InterpolatedStringNode || k43_.kind() == prism.Kind.XStringNode || k43_.kind() == prism.Kind.InterpolatedXStringNode || k43_.kind() == prism.Kind.SourceFileNode || k43_.kind() == prism.Kind.SourceLineNode || k43_.kind() == prism.Kind.IntegerNode || k43_.kind() == prism.Kind.FloatNode || k43_.kind() == prism.Kind.RationalNode || k43_.kind() == prism.Kind.ImaginaryNode || k43_.kind() == prism.Kind.SymbolNode || k43_.kind() == prism.Kind.InterpolatedSymbolNode || k43_.kind() == prism.Kind.ArrayNode || k43_.kind() == prism.Kind.HashNode || k43_.kind() == prism.Kind.KeywordHashNode || k43_.kind() == prism.Kind.RegularExpressionNode || k43_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k43_.kind() == prism.Kind.RangeNode) => Kind.Literal
-        k44_ if k44_.kind() == prism.Kind.CallNode => {
-            let call = rs.opt.unwrap(node.as_call_node())
-            if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return Kind.Other }
-            Kind.Call { name: call.name().as_slice().to_vec(), receiver: call.receiver().is_some() }
-        }
-        k45_ if k45_.kind() == prism.Kind.SuperNode => {
-            let sup = rs.opt.unwrap(node.as_super_node())
-            if (match sup.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { Kind.Other } else { Kind.Super }
-        }
-        k46_ if k46_.kind() == prism.Kind.ForwardingSuperNode => {
-            if rs.opt.unwrap(node.as_forwarding_super_node()).block().is_some() { Kind.Other } else { Kind.Super }
-        }
-        _ => Kind.Other
+/// An `if` without `else` can return `nil`, but rubocop-ast's
+/// `IfNode#branches` has no branch for the missing `else` of an `elsif`.
+priv fn Configured.add_if(cop: Configured, mut values: ReturnValues, conditional: prism.IfNode) {
+    if conditional.subsequent().is_none() { values.literal = true }
+    let branch = conditional
+    loop {
+        cop.add_last(mut values, branch.statements())
+        let .Some(next) = branch.subsequent() else { return }
+        let .Some(elsif) = next.as_if_node() else { return cop.add_else(mut values, next.as_else_node()) }
+        branch = elsif
     }
 }
 
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } {
-    let cfg = self__cx.cfg
-    let name = node.name()
-    let name = name.as_slice()
-    if cfg.allowed(node, name) { return }
-    let .Some(body) = node.body() else { return }
-    let values = cfg.return_values(body)
-    if cfg.acceptable(values) { return }
-    let predicate = name.ends_with(b"?")
-    let message = if predicate && cfg.potential_non_predicate(values) { MSG_NON_PREDICATE } else if !predicate && cfg.all_return_values_boolean(values) { MSG_PREDICATE } else { return }
-    let loc = node.name_loc()
-    let (begin, end) = (loc.start(), loc.end())
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+priv fn Configured.add_else(cop: Configured, mut values: ReturnValues, clause: Option<prism.ElseNode>) {
+    cop.add_last(mut values, if clause is .Some(else_) { else_.statements() } else { .None })
+}
+
+/// A value that is neither a conditional nor `and` or `or`.
+priv fn Configured.add_simple(cop: Configured, mut values: ReturnValues, node: prism.Node) {
+    match node.kind() {
+        .TrueNode | .FalseNode => { values.boolean = true }
+        .NilNode | .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode
+        | .SourceLineNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SymbolNode
+        | .InterpolatedSymbolNode | .ArrayNode | .HashNode | .KeywordHashNode | .RegularExpressionNode
+        | .InterpolatedRegularExpressionNode | .RangeNode => { values.literal = true }
+        .CallNode => if node.as_call_node() is .Some(call) { cop.add_call(mut values, call) }
+        .SuperNode => {
+            if node.as_super_node() is .Some(call) && !is_literal_block(call.block()) { values.super_call = true } else { values.other = true }
+        }
+        .ForwardingSuperNode => {
+            if node.as_forwarding_super_node() is .Some(call) && call.block().is_none() { values.super_call = true } else { values.other = true }
+        }
+        _ => { values.other = true }
+    }
+}
+
+/// `method_returning_boolean?`, and what other calls are.
+priv fn Configured.add_call(cop: Configured, mut values: ReturnValues, call: prism.CallNode) {
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+        return cop.add_simple(mut values, operand)
+    }
+    if is_literal_block(call.block()) {
+        values.other = true
+        return
+    }
+    let name = call.name().as_slice()
+    let boolean = name.ends_with(b"?") || is_comparison(name) || (name == b"!" && call.receiver().is_some())
+    if boolean && !cop.wayward_predicates.any({ wayward => wayward == std.text.from_utf8_lossy(name) }) {
+        values.boolean = true
+    } else {
+        values.other_call = true
+    }
+}
+
+priv fn is_literal_block(block: Option<prism.Node>) -> bool { block is .Some(node) && node.kind() == .BlockNode }
+
+/// `comparison_method?`.
+priv fn is_comparison(name: [u8]) -> bool {
+    name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">=" || name == b">" || name == b"<"
 }

@@ -4,88 +4,51 @@ pub const COP_NAME: str = "Style/RedundantEach"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantEach), notes: "0 diffs: copdiff/difftest spec suite + real repos, -a/-A (repos + minicorpus); no options; edge file (&., numblock/itblock, heredoc, CRLF, multibyte, op-asgn/masgn, dot-less each NoMethodError) at 2.7/3.3/3.4, prism vs whitequark, Enabled-only config." }
 
-@derive(Copy)
-pub struct RedundantEach {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantEach(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let .Some(send) = send_of(nodes, id) else { continue }
+        if check(file, send) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn RedundantEach.name(self_: RedundantEach) -> str from {} { COP_NAME }
-
-pub fn RedundantEach.configure(self_: RedundantEach, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantEachCfg(Box.new(Cfg {})))
-}
-
-pub fn RedundantEach.native_autocorrect(self_: RedundantEach) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, stack: [], offenses: [] }, WalkerCx { file })
-    w.run(w_cx, file.nodes())
-    w.offenses
-}
-
+/// The methods `on_send` looks for.
 @derive(Copy, Eq)
-pub enum Meth {
+priv enum Method {
     Each
     EachWithIndex
     EachWithObject
     ReverseEach
 }
 
-pub fn meth(name: [u8]) -> Option<Meth> {
-    match name {
-        k0_ if k0_ == b"each" => .Some(Meth.Each)
-        k1_ if k1_ == b"each_with_index" => .Some(Meth.EachWithIndex)
-        k2_ if k2_ == b"each_with_object" => .Some(Meth.EachWithObject)
-        k3_ if k3_ == b"reverse_each" => .Some(Meth.ReverseEach)
-        _ => .None
-    }
+priv fn method_of(name: [u8]) -> Option<Method> {
+    if !name.starts_with(b"each") && !name.starts_with(b"reverse") { return .None }
+    if name == b"each" { return .Some(.Each) }
+    if name == b"each_with_index" { return .Some(.EachWithIndex) }
+    if name == b"each_with_object" { return .Some(.EachWithObject) }
+    if name == b"reverse_each" { return .Some(.ReverseEach) }
+    .None
 }
 
-/// A Parser `send`/`csend` ancestor named like `meth` (the only ones step 1
-/// can pick).
+/// One Parser send `on_send` may flag: a call, or the send of an operator
+/// assignment.
 @derive(Copy)
-pub struct Frame {
-    meth: Meth
-    /// Node index.
-    receiver: Option<u32>
-    selector: (u64, u64)
-}
-
-/// What the Parser parent of the node at `loc` is.
-@derive(Copy)
-pub enum Parent {
-    Block
-    /// A send/csend with the node as its receiver; the end of its dot.
-    Recv(Option<u64>)
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// The Parser `send` ancestors that can matter (`frames`).
-    stack: Vec<Frame>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// One Parser send, as `on_send` sees it.
-@derive(Copy)
-pub struct Send {
-    start: u64
-    name: [u8]
+priv struct Send {
+    /// Prism's call or operator write.
+    id: u32
+    method: Method
     receiver: Option<prism.Node>
-    block_pass: bool
     selector: (u64, u64)
     /// Where the dot starts.
     dot: Option<u64>
@@ -94,196 +57,240 @@ pub struct Send {
     parent_dot_end: Option<u64>
 }
 
-pub fn range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-pub fn same(a: prism.Node, b: prism.Node) -> bool {
-    let (la, lb) = (a.location(), b.location())
-    la.start().to_u32() == lb.start().to_u32() && la.end().to_u32() == lb.end().to_u32()
-}
-
-/// Whether `name` is one `on_send` can flag, as a cheap filter before
-/// looking at ancestors.
-pub fn flaggable(name: [u8]) -> bool {
-    (match meth(name) { .Some(m) => m != Meth.ReverseEach, .None => false })
-}
-
-/// The Parser parent of the `CallNode` `id`, as far as this cop looks at it:
-/// a `send`/`csend` (or op-assign or target send) whose receiver it is, or
-/// the block or lambda whose lone body statement it is.
-pub fn parent_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Parent> {
-    let me = nodes.node(id)
-    let p = (match nodes.parent(id) { .Some(t4_) => t4_, .None => return .None })
-    let pn = nodes.node(p)
-    if pn.as_call_node() is .Some(c) {
-        return parent_of_recv(me, c.receiver(), c.call_operator_loc())
-    }
-    if pn.as_call_target_node() is .Some(c) {
-        return parent_of_recv(me, Option.Some(c.receiver()), Option.Some(c.call_operator_loc()))
-    }
-    if pn.as_call_operator_write_node() is .Some(c) {
-        return parent_of_recv(me, c.receiver(), c.call_operator_loc())
-    }
-    if pn.as_call_or_write_node() is .Some(c) {
-        return parent_of_recv(me, c.receiver(), c.call_operator_loc())
-    }
-    if pn.as_call_and_write_node() is .Some(c) {
-        return parent_of_recv(me, c.receiver(), c.call_operator_loc())
-    }
-    let stmts = (match pn.as_statements_node() { .Some(t5_) => t5_, .None => return .None })
-    if stmts.body().len() != 1 { return .None }
-    let g = (match nodes.parent_node(p) { .Some(t6_) => t6_, .None => return .None })
-    (if (g.as_block_node().is_some() || g.as_lambda_node().is_some()) { Option.Some(Parent.Block) } else { Option<Parent>.None })
-}
-
-/// The old walk's ancestor stack at `id`, outermost first: the calls named
-/// like a `Meth` (with a selector) when `id` is not in their literal block,
-/// target sends, and op-assign sends when `id` is in their receiver.
-pub fn frames(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<Frame> {
-    let out: Vec<Frame> = []
-    let child = id
-    for a in nodes.ancestors(id) {
-        let n = nodes.node(a)
-        let c = nodes.node(child)
-        let f = if n.as_call_node() is .Some(n) {
-            if (match rn.shapes.literal_block(n) { .Some(b) => same(b.as_node(), c), .None => false }) { Option<Frame>.None } else {
-                frames_frame(n.name().as_slice(), match n.receiver() { .Some(r) => Option<u32>.Some(r.index()), .None => Option<u32>.None }, n.message_loc())
+priv fn send_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Send> {
+    let node = nodes.node(id)
+    if node.as_call_node() is .Some(call) {
+        let method = method_of(call.name().as_slice())?
+        if method == .ReverseEach { return .None }
+        if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+        let selector = call.message_loc()?
+        let parent_is_block = rn.shapes.literal_block(call).is_some()
+        let parent_dot_end: Option<u64> = .None
+        if !parent_is_block {
+            match parent_of(nodes, id) {
+                .Block => parent_is_block = true
+                .Receiver(dot_end) => parent_dot_end = dot_end
+                .Other => {}
             }
-        } else if n.as_call_target_node() is .Some(n) {
-            frames_frame(n.name().as_slice(), Option<u32>.Some(n.receiver().index()), Option.Some(n.message_loc()))
-        } else if n.as_call_operator_write_node() is .Some(n) {
-            let r = n.receiver()
-            if (match r { .Some(r) => same(r, c), .None => false }) { frames_frame(n.read_name().as_slice(), Option<u32>.Some(c.index()), n.message_loc()) } else { Option<Frame>.None }
-        } else if n.as_call_or_write_node() is .Some(n) {
-            let r = n.receiver()
-            if (match r { .Some(r) => same(r, c), .None => false }) { frames_frame(n.read_name().as_slice(), Option<u32>.Some(c.index()), n.message_loc()) } else { Option<Frame>.None }
-        } else if n.as_call_and_write_node() is .Some(n) {
-            let r = n.receiver()
-            if (match r { .Some(r) => same(r, c), .None => false }) { frames_frame(n.read_name().as_slice(), Option<u32>.Some(c.index()), n.message_loc()) } else { Option<Frame>.None }
-        } else { Option<Frame>.None }
-        rs.seq.extend_opt(mut out, f)
-        child = a
+        }
+        return .Some(Send {
+            id, method, receiver: call.receiver(), selector: (selector.start(), selector.end()),
+            dot: start_of(call.call_operator_loc()), parent_is_block, parent_dot_end,
+        })
     }
-    out.reverse()
-    out
+    let (name, receiver, selector, dot) = if node.as_call_operator_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc(), write.call_operator_loc())
+    } else if node.as_call_or_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc(), write.call_operator_loc())
+    } else {
+        let write = node.as_call_and_write_node()?
+        (write.read_name(), write.receiver(), write.message_loc(), write.call_operator_loc())
+    }
+    let method = method_of(name.as_slice())?
+    if method == .ReverseEach { return .None }
+    let selector = selector?
+    .Some(Send {
+        id, method, receiver, selector: (selector.start(), selector.end()), dot: start_of(dot),
+        parent_is_block: false, parent_dot_end: .None,
+    })
 }
 
-pub fn Walker.run(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) needs { rn.cops.Report, std.sys.Env } {
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
-        let n = nodes.node(id)
-        if n.as_call_node() is .Some(node) {
-            let .Some(sel) = node.message_loc() else { continue }
-            if !flaggable(node.name().as_slice()) { continue }
-            self_.stack = frames(nodes, id)
-            let loc = range(node.location())
-            let block = rn.shapes.literal_block(node)
-            let parent = parent_of(nodes, id)
-            let parent_dot_end = match parent {
-                .Some(Parent.Recv(d)) if block.is_none() => d
-                _ => Option<u64>.None
-            }
-            self_.on_send(self__cx, Send { start: loc.0, name: node.name().as_slice(), receiver: node.receiver(), block_pass: (match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }), selector: range(sel), dot: (match node.call_operator_loc() { .Some(d) => Option<u64>.Some(d.start()), .None => Option<u64>.None }), parent_is_block: block.is_some() || match parent {
-                .Some(Parent.Block) => true
-                _ => false
-            }, parent_dot_end }, { eq => eq.sexp(node.as_node()) })
-        } else if n.as_call_operator_write_node() is .Some(node) {
-            if !flaggable(node.read_name().as_slice()) { continue }
-            self_.stack = frames(nodes, id)
-            self_.op_asgn(self__cx, node.location().start(), node.read_name().as_slice(), { => node.receiver() }, node.message_loc(), node.call_operator_loc(), node.is_safe_navigation())
-        } else if n.as_call_or_write_node() is .Some(node) {
-            if !flaggable(node.read_name().as_slice()) { continue }
-            self_.stack = frames(nodes, id)
-            self_.op_asgn(self__cx, node.location().start(), node.read_name().as_slice(), { => node.receiver() }, node.message_loc(), node.call_operator_loc(), node.is_safe_navigation())
-        } else if n.as_call_and_write_node() is .Some(node) {
-            if !flaggable(node.read_name().as_slice()) { continue }
-            self_.stack = frames(nodes, id)
-            self_.op_asgn(self__cx, node.location().start(), node.read_name().as_slice(), { => node.receiver() }, node.message_loc(), node.call_operator_loc(), node.is_safe_navigation())
+priv fn start_of(location: Option<prism.Location>) -> Option<u64> { .Some(location?.start()) }
+
+/// What the Parser parent of a call is, as far as this cop looks at it.
+@derive(Copy)
+priv enum Parent {
+    /// The block or lambda whose lone body statement it is.
+    Block
+    /// A send/csend (or op-assign or target send) with the node as its
+    /// receiver; the end of its dot.
+    Receiver(Option<u64>)
+    Other
+}
+
+priv fn parent_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let .Some(parent_id) = nodes.parent(id) else { return .Other }
+    let parent = nodes.node(parent_id)
+    let receiver: Option<prism.Node> = .None
+    let dot: Option<prism.Location> = .None
+    if parent.as_call_node() is .Some(call) {
+        receiver = call.receiver()
+        dot = call.call_operator_loc()
+    } else if parent.as_call_target_node() is .Some(target) {
+        receiver = .Some(target.receiver())
+        dot = .Some(target.call_operator_loc())
+    } else if parent.as_call_operator_write_node() is .Some(write) {
+        receiver = write.receiver()
+        dot = write.call_operator_loc()
+    } else if parent.as_call_or_write_node() is .Some(write) {
+        receiver = write.receiver()
+        dot = write.call_operator_loc()
+    } else if parent.as_call_and_write_node() is .Some(write) {
+        receiver = write.receiver()
+        dot = write.call_operator_loc()
+    } else {
+        let .Some(statements) = parent.as_statements_node() else { return .Other }
+        if statements.body().len() != 1 { return .Other }
+        let .Some(owner) = nodes.parent_node(parent_id) else { return .Other }
+        return match owner.kind() {
+            .BlockNode | .LambdaNode => .Block
+            _ => .Other
         }
     }
+    let .Some(receiver) = receiver else { return .Other }
+    if receiver.index() != id { return .Other }
+    let dot_end: Option<u64> = .None
+    if dot is .Some(location) { dot_end = .Some(location.end()) }
+    .Receiver(dot_end)
 }
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, move s: Send, sexp: (rn.cops.util.parser_eq.ParserEq) -> Vec<u8>) needs { rn.cops.Report, std.sys.Env } {
-    let .Some(m) = (match meth(s.name) { .Some(x9_) if (match x9_ { m => m != Meth.ReverseEach }) => Option.Some(x9_), _ => Option<Meth>.None }) else { return }
-    if s.block_pass { return }
-    let .Some(redundant) = self_.redundant(self__cx, s, m, sexp) else { return }
-    let sel = s.selector
-    let (begin, end) = if m != Meth.Each { sel } else if s.parent_dot_end is .Some(dot_end) { (sel.0, dot_end) } else if s.dot is .Some(dot) { (dot, sel.1) } else {
+/// The node `redundant_each_method` picks: its method, when it is one of
+/// ours, and its selector.
+@derive(Copy)
+priv struct Redundant {
+    method: Option<Method>
+    selector: (u64, u64)
+}
+
+priv fn check(file: rn.cops.FileContext, send: Send) -> Option<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let redundant = redundant_each(file, send)?
+    let (begin, end) = if send.method != .Each {
+        send.selector
+    } else if send.parent_dot_end is .Some(dot_end) {
+        (send.selector.0, dot_end)
+    } else if send.dot is .Some(dot) {
+        (dot, send.selector.1)
+    } else {
         // `nil.join(node.selector)`
-        let src = self__cx.file.source
-        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, s.start) + 1), column: Option.Some(rn.cops.util.column(src, s.start)), class: "NoMethodError", message: "undefined method `join' for nil" })
-        return
+        let start = file.nodes().node(send.id).location().start()
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(file.source, start) + 1), column: .Some(rn.cops.util.column(file.source, start)), class: "NoMethodError", message: "undefined method `join' for nil" })
+        return .None
     }
-    let message = match m {
-        Meth.EachWithIndex => "Use `with_index` to remove redundant `each`."
-        Meth.EachWithObject => "Use `with_object` to remove redundant `each`."
+    let message = match send.method {
+        .EachWithIndex => "Use `with_index` to remove redundant `each`."
+        .EachWithObject => "Use `with_object` to remove redundant `each`."
         _ => "Remove redundant `each`."
     }
-    let edits = match m {
-        Meth.Each => {
-            let v: Vec<rn.offense.Edit> = [(on_send_edit(begin, end, b""))]
-            let (rm, (rb, re)) = redundant
-            match rm {
-                .Some(Meth.EachWithIndex) => v.push(on_send_edit(rb, re, b"each.with_index"))
-                .Some(Meth.EachWithObject) => v.push(on_send_edit(rb, re, b"each.with_object"))
-                _ => {}
+    let edits: Vec<rn.offense.Edit> = []
+    match send.method {
+        .Each => {
+            edits.push(rn.offense.Edit.remove(begin, end))
+            let (from, to) = redundant.selector
+            if redundant.method is .Some(method) {
+                if method == .EachWithIndex { edits.push(rn.offense.Edit.replace(from, to, b"each.with_index".to_vec())) }
+                if method == .EachWithObject { edits.push(rn.offense.Edit.replace(from, to, b"each.with_object".to_vec())) }
             }
-            v
         }
-        other => {
-            let v: Vec<rn.offense.Edit> = []
-            v.push(on_send_edit(begin, end, if other == Meth.EachWithIndex { b"with_index".to_vec() } else { b"with_object".to_vec() }[..]))
-            v
-        }
+        .EachWithIndex => edits.push(rn.offense.Edit.replace(begin, end, b"with_index".to_vec()))
+        _ => edits.push(rn.offense.Edit.replace(begin, end, b"with_object".to_vec()))
     }
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by(move edits))
 }
 
-/// `redundant_each_method`: the redundant node's method and selector.
-pub fn Walker.redundant(self_: Walker, self__cx: WalkerCx, s: Send, m: Meth, sexp: (rn.cops.util.parser_eq.ParserEq) -> Vec<u8>) -> Option<(Option<Meth>, (u64, u64))> needs { std.sys.Env } {
-    if m == Meth.Each && !s.parent_is_block && !self_.stack.is_empty() {
-        let me = sexp(self_.eq)
-        for i in 0..self_.stack.len() {
-            let f = self_.stack[self_.stack.len() - 1 - i]
-            let .Some(at) = f.receiver else { continue }
-            let r = self__cx.file.parse.at(at)
-            if self_.eq.sexp(r) == me { return .Some((Option.Some(f.meth), f.selector)) }
+/// `redundant_each_method`.
+priv fn redundant_each(file: rn.cops.FileContext, send: Send) -> Option<Redundant> needs { std.sys.Env } {
+    if send.method == .Each && !send.parent_is_block && repeated_in_ancestor(file, send) is .Some(found) { return .Some(found) }
+    let previous = send.receiver?.as_call_node()?
+    if previous.block().is_some() { return .None }
+    let name = previous.name().as_slice()
+    let detected = send.method != .Each && name.starts_with(b"each_")
+    if !detected && name != b"reverse_each" { return .None }
+    let selector = previous.message_loc()?
+    .Some(Redundant { method: method_of(name), selector: (selector.start(), selector.end()) })
+}
+
+/// The nearest ancestor send whose receiver equals this `each`. Only another
+/// `each` can, so nothing is serialized until one turns up.
+priv fn repeated_in_ancestor(file: rn.cops.FileContext, send: Send) -> Option<Redundant> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let eq: Option<rn.cops.util.parser_eq.ParserEq> = .None
+    let own: Vec<u8> = []
+    let child = send.id
+    let above = nodes.parent(child)
+    while above is .Some(id) {
+        if frame(nodes.node(id), child) is .Some(found) && found.receiver.as_call_node() is .Some(receiver)
+            && receiver.name().as_slice() == b"each" {
+            if eq.is_none() {
+                let comparer = comparer(file)
+                own = send_sexp(comparer, nodes.node(send.id), send)
+                eq = .Some(comparer)
+            }
+            if eq is .Some(comparer) && comparer.sexp(found.receiver).view_of() == own.view_of() {
+                return .Some(found.redundant)
+            }
         }
-    }
-    let prev = (match (match s.receiver { .Some(t15_) => t15_, .None => return .None }).as_call_node() { .Some(t14_) => t14_, .None => return .None })
-    if rn.shapes.literal_block(prev).is_some() || (match prev.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return .None }
-    let name = prev.name().as_slice()
-    let detected = m != Meth.Each && name.starts_with(b"each_")
-    if detected || name == b"reverse_each" {
-        return .Some((meth(name), range((match prev.message_loc() { .Some(t16_) => t16_, .None => return .None }))))
+        child = id
+        above = nodes.parent(id)
     }
     .None
 }
 
-pub fn Walker.op_asgn(mut self_: Walker, self__cx: WalkerCx, start: u64, name: [u8], receiver: () -> Option<prism.Node>, selector: Option<prism.Location>, dot: Option<prism.Location>, safe: bool) needs { rn.cops.Report, std.sys.Env } {
-    if selector is .Some(sel) {
-        self_.on_send(self__cx, Send { start, name, receiver: receiver(), block_pass: false, selector: range(sel), dot: (match dot { .Some(d) => Option<u64>.Some(d.start()), .None => Option<u64>.None }), parent_is_block: false, parent_dot_end: Option<u64>.None }, { eq => ({
-            let out = if safe { b"(csend".to_vec() } else { b"(send".to_vec() }
-            match receiver() {
-                .Some(r) => {
-                    out.push(' ')
-                    rs.bytes.extend(mut out, eq.sexp(r))
-                }
-                .None => rs.bytes.extend(mut out, b" nil")
-            }
-            rs.bytes.extend(mut out, " ${name.len()}:")
-            rs.bytes.extend(mut out, name)
-            out.push(')')
-            out
-        }) })
+/// A Parser send above the node that `redundant_each_method` can pick.
+@derive(Copy)
+priv struct Frame {
+    receiver: prism.Node
+    redundant: Redundant
+}
+
+/// `ancestor` as a send named like a [Method]: a call when `child` is not its
+/// literal block, a target, or an operator assignment when `child` is its
+/// receiver.
+priv fn frame(ancestor: prism.Node, child: u32) -> Option<Frame> {
+    if ancestor.as_call_node() is .Some(call) {
+        if rn.shapes.literal_block(call) is .Some(block) && block.as_node().index() == child { return .None }
+        return frame_of(call.name().as_slice(), call.receiver(), call.message_loc())
     }
+    if ancestor.as_call_target_node() is .Some(target) {
+        return frame_of(target.name().as_slice(), .Some(target.receiver()), .Some(target.message_loc()))
+    }
+    let (name, receiver, selector) = if ancestor.as_call_operator_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc())
+    } else if ancestor.as_call_or_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc())
+    } else if ancestor.as_call_and_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc())
+    } else {
+        return .None
+    }
+    if receiver?.index() != child { return .None }
+    frame_of(name.as_slice(), receiver, selector)
 }
 
-pub fn parent_of_recv(me: prism.Node, r: Option<prism.Node>, dot: Option<prism.Location>) -> Option<Parent> {
-    (if (match r { .Some(r) => same(r, me), .None => false }) { Option.Some(Parent.Recv((match dot { .Some(d) => Option.Some(d.end()), .None => Option<u64>.None }))) } else { Option<Parent>.None })
+priv fn frame_of(name: [u8], receiver: Option<prism.Node>, selector: Option<prism.Location>) -> Option<Frame> {
+    let method = method_of(name)?
+    let selector = selector?
+    .Some(Frame { receiver: receiver?, redundant: Redundant { method: .Some(method), selector: (selector.start(), selector.end()) } })
 }
 
-pub fn frames_frame(name: [u8], receiver: Option<u32>, sel: Option<prism.Location>) -> Option<Frame> {
-    Option.Some(Frame { meth: (match meth(name) { .Some(t7_) => t7_, .None => return .None }), receiver, selector: range((match sel { .Some(t8_) => t8_, .None => return .None })) })
+priv fn comparer(file: rn.cops.FileContext) -> rn.cops.util.parser_eq.ParserEq {
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.legacy_static_regexp = false
+    eq.numblock = true
+    eq
 }
 
-pub fn on_send_edit(b: u64, e: u64, r: [u8]) -> rn.offense.Edit { rn.offense.Edit { begin: b, end: e, replacement: r.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None } }
+/// The send's Parser node, serialized. An operator assignment's send has no
+/// Prism node of its own.
+priv fn send_sexp(eq: rn.cops.util.parser_eq.ParserEq, node: prism.Node, send: Send) -> Vec<u8> needs { std.sys.Env } {
+    if node.kind() == .CallNode { return eq.sexp(node) }
+    let safe = if node.as_call_operator_write_node() is .Some(write) {
+        write.is_safe_navigation()
+    } else if node.as_call_or_write_node() is .Some(write) {
+        write.is_safe_navigation()
+    } else if node.as_call_and_write_node() is .Some(write) {
+        write.is_safe_navigation()
+    } else {
+        false
+    }
+    let out: Vec<u8> = []
+    out.push_str(if safe { "(csend" } else { "(send" })
+    if send.receiver is .Some(receiver) {
+        out.push(' ')
+        out.push_bytes(eq.sexp(receiver))
+    } else {
+        out.push_str(" nil")
+    }
+    // The name of an `each`.
+    out.push_str(" 4:each)")
+    move out
+}

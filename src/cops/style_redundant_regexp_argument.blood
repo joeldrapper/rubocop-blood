@@ -4,12 +4,19 @@ pub const COP_NAME: str = "Style/RedundantRegexpArgument"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantRegexpArgument), status: rn.cops.Status.Verified, notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos (own and default config), Style/StringLiterals double_quotes (enabled and disabled), TargetRubyVersion 2.7-3.4 (regexp content per Parser lexer: control escapes raw <=3.0, control/meta escapes emulated 3.1/3.2 incl. `\\M-\\xHH` masking quirk, Prism unescaped 3.3+, reparsed with LF when the literal has CRLF); binary, ISO-8859-1, Shift_JIS and UTF-8 edge files, LF and CRLF, binary messages byte-exact (default, JSON and parallel formatters crash as upstream); native autocorrect. Binary files Prism rejects but Parser accepts (`/\\M-\\M-a/` at 3.1/3.2) run in the bridge." }
 
-@derive(Copy)
-pub struct RedundantRegexpArgument {
+pub const AUTOCORRECTS: bool = true
 
+/// `RESTRICT_ON_SEND`
+priv const METHODS: [[u8]; 11] = [b"byteindex", b"byterindex", b"gsub", b"gsub!", b"partition", b"rpartition", b"scan", b"split", b"start_with?", b"sub", b"sub!"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `config.for_enabled_cop('Style/StringLiterals')['EnforcedStyle']`
+    let literals = config.for_cop_owned("Style/StringLiterals")
+    let double_quotes = literals.enabled().truthy() && literals.get("EnforcedStyle") is .Some(style) && style.as_str() == .Some("double_quotes")
+    let ruby = config.target_ruby_version()
+    let lexer: Lexer = if ruby < 3.1 { .Raw } else if ruby < 3.3 { .Control } else { .Prism }
+    .Ok(.StyleRedundantRegexpArgument(Box.new(Configured { double_quotes, lexer })))
 }
-
-pub const METHODS: [[u8]; 11] = [b"byteindex", b"byterindex", b"gsub", b"gsub!", b"partition", b"rpartition", b"scan", b"split", b"start_with?", b"sub", b"sub!"]
 
 @derive(Copy)
 pub struct Configured {
@@ -28,7 +35,7 @@ pub enum Lexer {
     /// a multi-byte character are kept as written.
     Raw
     /// Ruby 3.1 and 3.2: control and meta escapes become the character
-    /// itself ([`meta_ctrl_escape`]); a backslash before a multi-byte
+    /// itself ([`control_escape`]); a backslash before a multi-byte
     /// character is kept.
     Control
     /// Ruby 3.3+: Prism's `unescaped` (control escapes as `\xNN` text,
@@ -36,98 +43,74 @@ pub enum Lexer {
     Prism
 }
 
-pub fn RedundantRegexpArgument.name(self_: RedundantRegexpArgument) -> str from {} { COP_NAME }
-
-pub fn RedundantRegexpArgument.configure(self_: RedundantRegexpArgument, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `config.for_enabled_cop('Style/StringLiterals')['EnforcedStyle']`.
-    let sl = config.for_cop_owned("Style/StringLiterals")
-    let double_quotes = sl.enabled().truthy() && (match sl.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) == Option.Some("double_quotes")
-    let v = config.target_ruby_version()
-    let lexer = if v < 3.1 { Lexer.Raw } else if v < 3.3 { Lexer.Control } else { Lexer.Prism }
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantRegexpArgument(Box.new(Configured { double_quotes, lexer })))
-}
-
-pub fn RedundantRegexpArgument.native_autocorrect(self_: RedundantRegexpArgument) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
-    let (v, v_cx) = (Finder { double_quotes: self_.double_quotes, lexer: self_.lexer, offenses: [] }, FinderCx { file })
-    for (_, node) in file.nodes().calls() { v.check(v_cx, node) }
-    v.offenses
-}
-
-/// What [Finder] reads but never changes.
-@derive(Copy)
-pub struct FinderCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Finder {
-    double_quotes: bool
-    lexer: Lexer
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, node: prism.CallNode) needs { prism.C, rx.Cache } {
-    if !rs.seq.contains(METHODS, node.name().as_slice()) { return }
-    let .Some(args) = node.arguments() else { return }
-    let .Some(first) = args.arguments().first() else { return }
-    let .Some(re) = first.as_regular_expression_node() else { return }
-    // `regopt.children.empty?`: nothing after the closing delimiter.
-    if re.closing_loc().as_slice().len() > 1 { return }
-    let source = self__cx.file.source
-    // A binary source's characters are its bytes (as Latin-1 here, and
-    // back to bytes in the correction).
-    let binary = source.encoding().is_binary()
-    let content = match self_.lexer {
-        Lexer.Prism => {
-            let loc = re.location()
-            let raw = source.raw[loc.start()..loc.end()]
-            match lf_unescaped(raw, source.encoding().name) {
-                .Some(bytes) => check_decode(binary, source, bytes)
-                .None => rs.text.replace(check_decode(binary, source, re.unescaped()), "\r\n", "\n")
-            }
-        }
-        lexer => {
-            let open = re.opening_loc()
-            let (cb, ce) = (open.end(), re.closing_loc().start())
-            let raw = check_decode(binary, source, source.raw[cb..ce])
-            let term = (rs.seq.first(re.closing_loc().as_slice()) ?? '/')
-            old_lexer_content(raw, term.to_u32(), lexer, binary)
-        }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    if content == " " { return }
-    let loc = re.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let src = if binary {
-        rs.text.replace(check_decode(binary, source, source.raw[begin..end]), "\r\n", "\n")
-    } else { source.text(begin, end).clone() }
-    if !deterministic(src) { return }
-    let prefer = preferred_argument(content, self_.double_quotes)
-    let message = "Use string `${prefer}` as argument instead of regexp `${src}`."
-    // `format(MSG, prefer:, current: regexp_node.source)`: in a binary
-    // source both are binary strings, and `format` of one with
-    // non-ASCII bytes returns a binary string flagged 7-bit.
-    let (message, message_state) = if binary && !rs.text.is_ascii(message) {
-        let bytes: Vec<u8> = ({
-            let o3_: Vec<u8> = []
-            for c in rs.text.chars(message) {
-                let x2_ = c.to_u8()
-                o3_.push(x2_)
-            }
-            o3_
-        })
-        (rn.rstring.spell(bytes), Option.Some(rn.rstring.State.FORMATTED_BINARY))
-    } else { (message, Option<rn.rstring.State>.None) }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, message_state, begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: if binary {
-        ({
-            let o5_: Vec<u8> = []
-            for c in rs.text.chars(prefer) {
-                let x4_ = c.to_u8()
-                o5_.push(x4_)
-            }
-            o5_
-        })
-    } else { std.bytes.of_str(prefer) }, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+    move offenses
+}
+
+/// All the text here is Parser's buffer's: UTF-8, or the bytes of a binary
+/// source, whose characters are its bytes.
+priv fn Configured.check(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C } {
+    let argument = call.arguments()?.arguments().first()?
+    if argument.kind() != .RegularExpressionNode { return .None }
+    let name = call.name().as_slice()
+    if !std.slice.any(METHODS, { method => method == name }) { return .None }
+    let regexp = argument.as_regular_expression_node()?
+    // `regopt.children.empty?`: nothing after the closing delimiter.
+    if regexp.closing_loc().as_slice().len() > 1 { return .None }
+
+    let binary = source.encoding().is_binary()
+    let (begin, end) = (argument.location().start(), argument.location().end())
+    let current: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut current)
+    if !deterministic(current, binary) { return .None }
+    let content = cop.content(regexp, source)
+    if content == b" " { return .None }
+    let preferred = preferred_argument(content, cop.double_quotes)
+    // `format(MSG, prefer:, current: regexp_node.source)`
+    let message = "Use string `${rn.source.Quote.of_bytes(preferred, binary).text}` as argument instead of regexp `${rn.source.Quote.of_bytes(current, binary).text}`."
+    let state = source.formatted_state(message)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state).corrected_by([rn.offense.Edit.replace(begin, end, move preferred)]))
+}
+
+/// `DETERMINISTIC_REGEX.match?(source)`:
+/// `\A(?:[\w\s\-,"'!#%&<>=;:`~/]|\\[^AbBdDgGhHkpPRwWXsSzZ0-9])+\Z`, where
+/// `\w` and `\s` are ASCII (`[a-zA-Z0-9_]`, `[ \t\n\v\f\r]`).
+priv fn deterministic(source: [u8], binary: bool) -> bool {
+    // `\Z` also matches before a final newline.
+    let end = if source.ends_with(b"\n") { source.len() - 1 } else { source.len() }
+    let at: u64 = 0
+    while at < end {
+        if source[at] != '\\' {
+            if !is_plain(source[at]) { return false }
+            at += 1
+            continue
+        }
+        at += 1
+        if at == end || std.text.is_ascii_digit(source[at]) || std.bytes.find_byte_opt(b"AbBdDgGhHkpPRwWXsSzZ", source[at]).is_some() { return false }
+        at += if binary { 1 } else { rn.cops.style_redundant_regexp_escape.regexp_tree.utf8_len(source, at) ?? 1 }
+    }
+    end > 0
+}
+
+priv fn is_plain(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || std.bytes.is_space(byte) || std.bytes.find_byte_opt(b"_-,\"'!#%&<>=;:`~/", byte).is_some()
+}
+
+/// `regexp_node.content`
+priv fn Configured.content(cop: Configured, regexp: prism.RegularExpressionNode, source: rn.source.SourceFile) -> Vec<u8> needs { prism.C } {
+    let binary = source.encoding().is_binary()
+    if cop.lexer == .Prism {
+        let value = lf_value(regexp.location().as_slice(), source.encoding().name) ?? without_cr(regexp.unescaped())
+        return if binary { value } else { std.bytes.of_str(source.decode_bytes(value)) }
+    }
+    let written: Vec<u8> = []
+    source.buffer_bytes(regexp.opening_loc().end(), regexp.closing_loc().start(), mut written)
+    let closing = regexp.closing_loc().as_slice()
+    old_lexer_content(written, if closing.is_empty() { '/' } else { closing[0] }, cop.lexer, binary)
 }
 
 /// Prism's `unescaped` for a regexp literal whose source holds a CRLF, as
@@ -135,118 +118,75 @@ pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, node: prism.CallNode)
 /// changes escapes such as `\C-\<CRLF>` (a control LF, not CR). `None`
 /// when there is no CRLF (the node's own `unescaped` is right then) or the
 /// LF source does not reparse as one regexp.
-pub fn lf_unescaped(raw: [u8], encoding: str) -> Option<Vec<u8>> needs { prism.C } {
-    if !rs.bytes.contains(raw, b"\r\n") { return .None }
-    let lf = Vec.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < raw.len() {
-        if raw[i] == '\r' && rs.seq.get(raw, i + 1) == Option.Some('\n') {
-            i += 1
-            continue
-        }
-        lf.push(raw[i])
-        i += 1
-    }
-    let opts = prism.Options.default().encoding(encoding).encoding_locked(true).partial_script(true).build()
-    let result = prism.parse_with_options(lf, opts)
+priv fn lf_value(literal: [u8], encoding: str) -> Option<Vec<u8>> needs { prism.C } {
+    if std.bytes.find(literal, 0, literal.len(), b"\r\n") == literal.len() { return .None }
+    let options = prism.Options.default().encoding(encoding).encoding_locked(true).partial_script(true).build()
+    let lf = without_cr(literal)
+    let result = prism.parse_with_options(lf, options)
     if !result.errors().is_empty() { return .None }
-    let program = result.node()
-    let program = (match program.as_program_node() { .Some(t8_) => t8_, .None => return .None })
+    let root = result.node()
+    let program = root.as_program_node()?
     let body = program.statements().body()
     if body.len() != 1 { return .None }
-    let node = body.at(0)
-    let re = (match node.as_regular_expression_node() { .Some(t10_) => t10_, .None => return .None })
-    .Some(re.unescaped().to_vec())
+    let statement = body.at(0)
+    let regexp = statement.as_regular_expression_node()?
+    .Some(regexp.unescaped().to_vec())
 }
 
-/// `DETERMINISTIC_REGEX.match?(source)`:
-/// `\A(?:[\w\s\-,"'!#%&<>=;:`~/]|\\[^AbBdDgGhHkpPRwWXsSzZ0-9])+\Z`, where
-/// `\w` and `\s` are ASCII (`[a-zA-Z0-9_]`, `[ \t\n\v\f\r]`).
-pub fn deterministic(source: str) -> bool {
-    // `\Z` also matches before a final newline.
-    let s = (rs.text.strip_suffix(source, "\n") ?? source)
-    let chars = rs.iter(({
-        let o11_: Vec<u32> = []
-        for x12_ in rs.text.chars(s) { o11_.push(x12_) }
-        o11_
-    }))
-    let any: bool = false
-    while chars.next() is .Some(c) {
-        any = true
-        let plain = rs.char.is_ascii_alphanumeric(c) || match c {
-            '_' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '-' | ',' | '"' | '\'' | '!' | '#' | '%' | '&' | '<' | '>' | '=' | ';' | ':' | '`' | '~' | '/' => true
-            _ => false
-        }
-        if plain { continue }
-        if c != '\\' { return false }
-        // The backslash alternative (`\\` itself is not in the class, so a
-        // backslash always starts an escape).
-        match chars.next() {
-            .Some(e) => {
-                if rs.char.is_ascii_digit(e) || "AbBdDgGhHkpPRwWXsSzZ".contains(std.text.from_scalar(e)) { return false }
-            }
-            .None => return false
-        }
-    }
-    any
+/// Every CRLF as LF.
+priv fn without_cr(text: [u8]) -> Vec<u8> {
+    [text[i] for i in 0..text.len() if text[i] != '\r' || i + 1 == text.len() || text[i + 1] != '\n']
 }
 
 /// A regexp's `content` as the Parser gem's lexer for Ruby < 3.3 builds it
-/// from the source between the delimiters (`term` is the closing one):
+/// from the source between the delimiters (`terminator` is the closing one):
 /// line continuations dropped, an escaped terminator unescaped unless it is
 /// one of `$()*+.<>?[\]^{|}`, control and meta escapes per `lexer` (their
 /// whole token, which may hold an escaped terminator, kept as written less
-/// escaped newlines up to 3.0), every other escape kept. A `binary`
-/// source's characters are its bytes.
-pub fn old_lexer_content(raw: str, term: u32, lexer: Lexer, binary: bool) -> str {
-    let raw = rs.text.replace(raw, "\r\n", "\n")
-    let chars: Vec<u32> = ({
-        let o14_: Vec<u32> = []
-        for x13_ in rs.text.chars(raw) { o14_.push(x13_) }
-        o14_
-    })
-    let out = std.text.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < chars.len() {
-        let c = chars[i]
-        if c != '\\' || i + 1 >= chars.len() {
-            out.push_scalar(c)
-            i += 1
+/// escaped newlines up to 3.0), every other escape kept.
+priv fn old_lexer_content(source: [u8], terminator: u8, lexer: Lexer, binary: bool) -> Vec<u8> {
+    let content: Vec<u8> = Vec.with_capacity(source.len())
+    let unescapes_terminator = std.bytes.find_byte_opt(b"$()*+.<>?[\\]^{|}", terminator).is_none()
+    let at: u64 = 0
+    while at < source.len() {
+        if source[at] != '\\' || at + 1 == source.len() {
+            content.push(source[at])
+            at += 1
             continue
         }
-        let e = chars[i + 1]
-        if e == '\n' {
-            i += 2
+        let escaped = source[at + 1]
+        if escaped == '\n' {
+            at += 2
             continue
         }
-        if e == term && !"$$()*+.<>?[\\]^{|}".contains(std.text.from_scalar(e)) {
-            out.push_scalar(e)
-            i += 2
+        if escaped == terminator && unescapes_terminator {
+            content.push(escaped)
+            at += 2
             continue
         }
-        if lexer == Lexer.Control {
-            if meta_ctrl_escape(chars, i + 1, binary) is .Some((cp, next)) {
-                out.push_scalar(rs.opt.unwrap(rs.char.from_u32(cp)))
-                i = next
-                continue
-            }
-        } else if meta_ctrl_escape(chars, i + 1, true) is .Some((_, next)) {
-            // The escape's token as written, less escaped newlines (it may
-            // hold an escaped terminator, which stays escaped).
-            let tok: str = ({
-                let o16_ = ""
-                for x15_ in chars[i..next] { o16_.push_scalar(x15_) }
-                o16_
-            })
-            out.push(rs.text.replace(tok, "\\\n", ""))
-            i = next
+        // As written, bytes that Parser rejects make no difference.
+        if control_escape(source, at + 1, binary || lexer == .Raw) is .Some((value, next)) {
+            if lexer == .Control { content.push(value) } else { push_joined(mut content, source[at..next]) }
+            at = next
             continue
         }
-        out.push_scalar(c)
-        out.push_scalar(e)
-        i += 2
+        content.push_bytes(source[at..at + 2])
+        at += 2
     }
-    out
+    move content
+}
+
+/// Appends an escape's token less its escaped newlines.
+priv fn push_joined(mut content: Vec<u8>, token: [u8]) {
+    let at: u64 = 0
+    while at < token.len() {
+        if token[at..].starts_with(b"\\\n") {
+            at += 2
+            continue
+        }
+        content.push(token[at])
+        at += 1
+    }
 }
 
 /// The Ruby 3.1/3.2 lexer's value for a control or meta escape whose
@@ -262,82 +202,79 @@ pub fn old_lexer_content(raw: str, term: u32, lexer: Lexer, binary: bool) -> str
 /// `maybe_escaped_ctrl_char` is `?` (0x7f) or a [`maybe_escaped_char`]
 /// masked with 0x9f. `None` for what Parser rejects (`\C` or `\M` without
 /// `-`, `\M-\C` or `\C-\M` without `-`, `\u`, a raw control character, the
-/// end of the literal) and, unless the source is `binary` (characters are
-/// bytes then), for a non-ASCII character or result, which Parser rejects
-/// too (an invalid multibyte character in the regexp); the runner reports
-/// those as `Lint/Syntax`.
-pub fn meta_ctrl_escape(chars: [u32], at: u64, binary: bool) -> Option<(u32, u64)> {
-    // `escaped_nl?`
-    // `( 'C-' | 'c' )` at `j`: the index after it.
-    let (value, next) = match (match rs.seq.get(chars, at) { .Some(t26_) => t26_, .None => return .None }) {
-        'm' => return .Some(('m' + 0u32, at + 1))
-        'c' | 'C' => {
-            let j = meta_ctrl_escape_nl(chars, (match meta_ctrl_escape_ctrl_prefix(chars, at) { .Some(t21_) => t21_, .None => return .None }))
-            if meta_ctrl_escape_at_str(chars, j, "\\M-") {
-                let (v, next) = (match ctrl_char(chars, meta_ctrl_escape_nl(chars, j + 3), binary) { .Some(t22_) => t22_, .None => return .None })
-                (v | 0x80, next)
-            } else if chars[at] == 'C' && meta_ctrl_escape_at_str(chars, j, "\\M") { return .None } else {
-                (match ctrl_char(chars, j, binary) { .Some(t23_) => t23_, .None => return .None })
-            }
-        }
-        'M' if rs.seq.get(chars, at + 1) == Option.Some('-') => {
-            let j = at + 2
-            let compound = if rs.seq.get(chars, j) == Option.Some('\\') {
-                meta_ctrl_escape_ctrl_prefix(chars, meta_ctrl_escape_nl(chars, j + 1))
-            } else { Option<u64>.None }
-            if compound is .Some(k) {
-                let (v, next) = (match ctrl_char(chars, meta_ctrl_escape_nl(chars, k), binary) { .Some(t24_) => t24_, .None => return .None })
-                (v | 0x80, next)
-            } else if meta_ctrl_escape_at_str(chars, j, "\\C") { return .None } else {
-                let (v, hex, next) = (match maybe_escaped_char(chars, meta_ctrl_escape_nl(chars, j), binary) { .Some(t25_) => t25_, .None => return .None })
-                // Upstream quirk: the hex form is also masked as a control
-                // character (`\M-\x41` is "\x81").
-                let v = if hex { v & 0x9f } else { v }
-                (v | 0x80, next)
-            }
-        }
-        _ => return .None
-    }
+/// end of the literal) and, unless the source is `binary`, for a non-ASCII
+/// character or result, which Parser rejects too (an invalid multibyte
+/// character in the regexp); the runner reports those as `Lint/Syntax`.
+priv fn control_escape(source: [u8], at: u64, binary: bool) -> Option<(u8, u64)> {
+    if starts_at(source, at, b"m") { return .Some(('m', at + 1)) }
+    let (value, next) = if starts_at(source, at, b"M-") { meta_char(source, at + 2, binary)? } else { control_char(source, at, binary)? }
     if !binary && value >= 0x80 { return .None }
     .Some((value, next))
 }
 
-/// `maybe_escaped_ctrl_char` at `j`: `?` is 0x7f, anything else a
-/// [`maybe_escaped_char`] masked with 0x9f.
-pub fn ctrl_char(chars: [u32], j: u64, binary: bool) -> Option<(u32, u64)> {
-    if rs.seq.get(chars, j) == Option.Some('?') { return .Some((0x7f, j + 1)) }
-    let (v, _, next) = (match maybe_escaped_char(chars, j, binary) { .Some(t27_) => t27_, .None => return .None })
-    .Some((v & 0x9f, next))
+/// What follows `\M-`.
+priv fn meta_char(source: [u8], at: u64, binary: bool) -> Option<(u8, u64)> {
+    if starts_at(source, at, b"\\") && after_control(source, after_newline(source, at + 1)) is .Some(char) {
+        let (value, next) = maybe_escaped_control_char(source, after_newline(source, char), binary)?
+        return .Some((value | 0x80, next))
+    }
+    if starts_at(source, at, b"\\C") { return .None }
+    let char = after_newline(source, at)
+    let (value, next) = maybe_escaped_char(source, char, binary)?
+    // Upstream quirk: the hex form is also masked as a control character
+    // (`\M-\x41` is "\x81").
+    if is_hex_escape(source, char) { value = value & 0x9f }
+    .Some((value | 0x80, next))
 }
 
-/// `maybe_escaped_char` at `j`: `\x` with one or two hex digits
-/// (`encode_escaped_char` reads the token's last two characters, so a
-/// single digit gives `"x4".to_i(16)`, 0), `\` and any character (through
-/// `ESCAPES`; `\u` is an error), or any other character (a control
-/// character other than tab, LF, VT, FF and CR is an error). The value,
-/// whether it was the hex form, and the index after it.
-pub fn maybe_escaped_char(chars: [u32], j: u64, binary: bool) -> Option<(u32, bool, u64)> {
-    let x = (match rs.seq.get(chars, j) { .Some(t28_) => t28_, .None => return .None })
-    if x != '\\' {
-        let v = (match maybe_escaped_char_byte(binary, x) { .Some(t29_) => t29_, .None => return .None })
-        if match v {
-            k30_ if ((k30_ >= 0 && k30_ <= 8) || (k30_ >= 14 && k30_ <= 31)) => true
-            _ => false
-        } { return .None }
-        return .Some((v, false, j + 1))
+/// `\c` or `\C-` and what follows it.
+priv fn control_char(source: [u8], at: u64, binary: bool) -> Option<(u8, u64)> {
+    let char = after_newline(source, after_control(source, at)?)
+    if starts_at(source, char, b"\\M-") {
+        let (value, next) = maybe_escaped_control_char(source, after_newline(source, char + 3), binary)?
+        return .Some((value | 0x80, next))
     }
-    let y = (match rs.seq.get(chars, j + 1) { .Some(t31_) => t31_, .None => return .None })
-    if y == 'x' && maybe_escaped_char_hex(chars, j + 2) {
-        return .Some(if maybe_escaped_char_hex(chars, j + 3) {
-            let digits: str = ({
-                let o33_ = ""
-                for x32_ in chars[j + 2..j + 4] { o33_.push_scalar(x32_) }
-                o33_
-            })
-            ((match rs.num.parse_radix_u32(digits, 16) { .Some(t34_) => t34_, .None => return .None }), true, j + 4)
-        } else { (0, true, j + 3) })
+    if source[at] == 'C' && starts_at(source, char, b"\\M") { return .None }
+    maybe_escaped_control_char(source, char, binary)
+}
+
+priv fn starts_at(source: [u8], at: u64, word: [u8]) -> bool { at <= source.len() && source[at..].starts_with(word) }
+
+/// `escaped_nl?`
+priv fn after_newline(source: [u8], at: u64) -> u64 { if starts_at(source, at, b"\\\n") { at + 2 } else { at } }
+
+/// `( 'C-' | 'c' )`
+priv fn after_control(source: [u8], at: u64) -> Option<u64> {
+    if starts_at(source, at, b"c") { return .Some(at + 1) }
+    if starts_at(source, at, b"C-") { .Some(at + 2) } else { .None }
+}
+
+/// `maybe_escaped_ctrl_char`: `?` is 0x7f, anything else a
+/// [`maybe_escaped_char`] masked with 0x9f.
+priv fn maybe_escaped_control_char(source: [u8], at: u64, binary: bool) -> Option<(u8, u64)> {
+    if starts_at(source, at, b"?") { return .Some((0x7f, at + 1)) }
+    let (value, next) = maybe_escaped_char(source, at, binary)?
+    .Some((value & 0x9f, next))
+}
+
+/// `maybe_escaped_char`: `\x` with one or two hex digits, `\` and any character
+/// (through `ESCAPES`; `\u` is an error), or any other character (a control
+/// character other than tab, LF, VT, FF and CR is an error).
+priv fn maybe_escaped_char(source: [u8], at: u64, binary: bool) -> Option<(u8, u64)> {
+    if at >= source.len() { return .None }
+    let byte = source[at]
+    if byte != '\\' {
+        if (byte < ' ' && !std.bytes.is_space(byte)) || (byte >= 0x80 && !binary) { return .None }
+        return .Some((byte, at + 1))
     }
-    let v = match y {
+    if is_hex_escape(source, at) {
+        // `encode_escaped_char` reads the token's last two characters, so a
+        // single digit gives `"x4".to_i(16)`, 0.
+        if at + 3 == source.len() || !std.text.is_ascii_hexdigit(source[at + 3]) { return .Some((0, at + 3)) }
+        return .Some((hex_digit(source[at + 2]) * 16 + hex_digit(source[at + 3]), at + 4))
+    }
+    if at + 1 == source.len() { return .None }
+    let value: u8 = match source[at + 1] {
         'u' | 'U' => return .None
         'a' => 0x07
         'b' => 0x08
@@ -348,119 +285,88 @@ pub fn maybe_escaped_char(chars: [u32], j: u64, binary: bool) -> Option<(u32, bo
         's' => 0x20
         't' => 0x09
         'v' => 0x0b
-        y => (match maybe_escaped_char_byte(binary, y) { .Some(t35_) => t35_, .None => return .None })
+        other => other
     }
-    .Some((v, false, j + 2))
+    if value >= 0x80 && !binary { return .None }
+    .Some((value, at + 2))
 }
 
-/// `STR_SPECIAL_CHARS`: the escapes `replacement` keeps.
-pub fn special_escape(c: u32) -> bool {
-    match c {
-        k36_ if (k36_ == 'a' || k36_ == 'c' || k36_ == 'C' || k36_ == 'e' || k36_ == 'f' || k36_ == 'M' || k36_ == 'n' || k36_ == '"' || k36_ == '\'' || k36_ == '\\' || k36_ == 't' || k36_ == 'b' || k36_ == 'r' || k36_ == 'u' || k36_ == 'v' || k36_ == 'x' || (k36_ >= '0' && k36_ <= '7')) => true
-        _ => false
-    }
+priv fn is_hex_escape(source: [u8], at: u64) -> bool {
+    starts_at(source, at, b"\\x") && at + 2 < source.len() && std.text.is_ascii_hexdigit(source[at + 2])
 }
 
-/// `replacement(regexp_node)`: pairs each backslash with the next
-/// character and drops the backslash unless the pair is a string escape;
-/// a trailing lone backslash is lost.
-pub fn replacement(content: str) -> str {
-    let out = std.text.with_capacity(content.len())
-    let pending: bool = false
-    for c in rs.text.chars(content) {
-        if !pending && c == '\\' { pending = true } else if pending {
-            pending = false
-            if special_escape(c) { out.push_scalar('\\') }
-            out.push_scalar(c)
-        } else { out.push_scalar(c) }
-    }
-    out
-}
+priv fn hex_digit(byte: u8) -> u8 { if byte <= '9' { byte - '0' } else { (byte | 0x20) - 'a' + 10 } }
 
 /// `preferred_argument(regexp_node)`: the string literal, quotes included.
-pub fn preferred_argument(content: str, enforce_double_quotes: bool) -> str {
-    let arg = replacement(content)
-    let quote: str = "'"
-    if arg.contains("\"") {
-        arg = rs.text.replace(rs.text.replace(arg, "'", "\\'"), "\\\"", "\"")
-    } else if arg.contains("\\'") {
-        arg = escape_unescaped_single_quotes(arg)
-    } else if arg.contains("'") {
-        arg = rs.text.replace(arg, "'", "\\'")
-    } else if arg.contains("\\") { quote = "\"" } else if enforce_double_quotes { quote = "\"" }
-    if quote == "\"" {
-        // `escape_interpolation_like_text`: `#(?=[{$@])` becomes `\#`.
-        let chars: Vec<u32> = []
-        for c in rs.text.chars(arg) { chars.push(c) }
-        let escaped = std.text.with_capacity(arg.len())
-        for i in 0..chars.len() {
-            let c = chars[i]
-            if c == '#' && i + 1 < chars.len() && match (chars[i + 1]) {
-                '{' | '$' | '@' => true
-                _ => false
-            } { escaped.push_scalar('\\') }
-            escaped.push_scalar(c)
-        }
-        arg = escaped
+priv fn preferred_argument(content: [u8], enforce_double_quotes: bool) -> Vec<u8> {
+    let argument = replacement(content)
+    let has_single = std.bytes.find_byte_opt(argument, '\'').is_some()
+    if std.bytes.find_byte_opt(argument, '"').is_none() {
+        if has_single && std.bytes.find(argument, 0, argument.len(), b"\\'") < argument.len() { return single_quoted(escape_unescaped_single_quotes(argument)) }
+        if !has_single && (enforce_double_quotes || std.bytes.find_byte_opt(argument, '\\').is_some()) { return double_quoted(argument) }
     }
-    "${quote}${arg}${quote}"
+    single_quoted(swap_escaped_quotes(argument))
+}
+
+/// `replacement(regexp_node)`: pairs each backslash with the next character and
+/// drops the backslash unless the pair is a string escape; a trailing lone
+/// backslash is lost.
+priv fn replacement(content: [u8]) -> Vec<u8> {
+    let kept: Vec<u8> = Vec.with_capacity(content.len())
+    let at: u64 = 0
+    while at < content.len() {
+        if content[at] == '\\' {
+            at += 1
+            if at == content.len() { break }
+            if is_string_escape(content[at]) { kept.push('\\') }
+        }
+        kept.push(content[at])
+        at += 1
+    }
+    move kept
+}
+
+/// `STR_SPECIAL_CHARS`
+priv fn is_string_escape(byte: u8) -> bool { std.bytes.find_byte_opt(b"acCefMn\"'\\tbruvx01234567", byte).is_some() }
+
+priv fn single_quoted(text: [u8]) -> Vec<u8> {
+    let quoted: Vec<u8> = ['\'']
+    quoted.push_bytes(text)
+    quoted.push('\'')
+    move quoted
+}
+
+/// `escape_interpolation_like_text`: `#(?=[{$@])` becomes `\#`.
+priv fn double_quoted(text: [u8]) -> Vec<u8> {
+    let quoted: Vec<u8> = ['"']
+    for i in 0..text.len() {
+        if text[i] == '#' && i + 1 < text.len() && (text[i + 1] is '{' | '$' | '@') { quoted.push('\\') }
+        quoted.push(text[i])
+    }
+    quoted.push('"')
+    move quoted
+}
+
+/// `gsub("'", "\\'").gsub('\"', '"')`
+priv fn swap_escaped_quotes(text: [u8]) -> Vec<u8> {
+    let swapped: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0..text.len() {
+        if text[i] == '\\' && i + 1 < text.len() && text[i + 1] == '"' { continue }
+        if text[i] == '\'' { swapped.push('\\') }
+        swapped.push(text[i])
+    }
+    move swapped
 }
 
 /// `gsub(/(?<!\\)((?:\\\\)*)'/) { "#{$1}\\'" }`: a quote preceded by an
 /// even number of backslashes (itself not preceded by one) gets one more.
-pub fn escape_unescaped_single_quotes(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
+priv fn escape_unescaped_single_quotes(text: [u8]) -> Vec<u8> {
+    let escaped: Vec<u8> = Vec.with_capacity(text.len())
     let backslashes: u64 = 0
-    for c in rs.text.chars(s) {
-        if c == '\'' && backslashes % 2 == 0 { out.push_scalar('\\') }
-        if c == '\\' { backslashes += 1 } else { backslashes = 0 }
-        out.push_scalar(c)
+    for byte in text {
+        if byte == '\'' && backslashes % 2 == 0 { escaped.push('\\') }
+        backslashes = if byte == '\\' { backslashes + 1 } else { 0 }
+        escaped.push(byte)
     }
-    out
+    move escaped
 }
-
-pub fn check_decode(binary: bool, source: rn.source.SourceFile, bytes: [u8]) -> str {
-    if binary {
-        ({
-            let o1_ = ""
-            for b in bytes {
-                let x0_ = b.to_u32()
-                o1_.push_scalar(x0_)
-            }
-            o1_
-        })
-    } else { source.decode_bytes(bytes).clone() }
-}
-
-pub fn meta_ctrl_escape_at_str(chars: [u32], j: u64, s: str) -> bool {
-    ({
-        let o18_ = true
-        let i19_: u64 = 0
-        for x20_ in rs.text.chars(s) {
-            let x17_ = (i19_, x20_)
-            i19_ += 1
-            let (k, c) = x17_
-            if !(rs.seq.get(chars, j + k) == Option.Some(c)) {
-                o18_ = false
-                break
-            }
-        }
-        o18_
-    })
-}
-
-pub fn meta_ctrl_escape_nl(chars: [u32], j: u64) -> u64 { if meta_ctrl_escape_at_str(chars, j, "\\\n") { j + 2 } else { j } }
-
-pub fn meta_ctrl_escape_ctrl_prefix(chars: [u32], j: u64) -> Option<u64> {
-    match rs.seq.get(chars, j) {
-        .Some('c') => Option.Some(j + 1)
-        .Some('C') if rs.seq.get(chars, j + 1) == Option.Some('-') => Option.Some(j + 2)
-        _ => Option<u64>.None
-    }
-}
-
-pub fn maybe_escaped_char_byte(binary: bool, c: u32) -> Option<u32> {
-    (if (c < 0x80 || (binary && c <= 0xff)) { Option.Some(c) } else { Option<u32>.None })
-}
-
-pub fn maybe_escaped_char_hex(chars: [u32], k: u64) -> bool { (match rs.seq.get(chars, k) { .Some(c) => rs.char.is_ascii_hexdigit(c), .None => false }) }

@@ -1,0 +1,113 @@
+/// Strings as Prism's translation for the Parser gem cuts them up
+/// (`Prism::Translation::Parser` of Prism 2.1.0).
+namespace rn.cops.style_document_dynamic_eval_definition
+
+/// A child that a heredoc may still drop or join to the one before.
+struct Piece {
+    child: Child
+    /// A `str`'s value.
+    value: Option<Vec<u8>>
+}
+
+priv fn Piece.str(begin: u64, end: u64, value: [u8]) -> Piece {
+    Piece { child: Child { begin, end }, value: .Some(value.to_vec()) }
+}
+
+fn translated(node: prism.InterpolatedStringNode) -> Literal {
+    let heredoc = is_heredoc(node.opening_loc())
+    let pieces: Vec<Piece> = []
+    for part in node.parts().iter() {
+        for piece in move pieces_of(part) { if heredoc { add_to_heredoc(mut pieces, move piece) } else { pieces.push(move piece) } }
+    }
+    let children = [piece.child for piece in pieces]
+    let body: Option<(u64, u64)> = .None
+    if heredoc && !children.is_empty() { body = .Some((children[0].begin, children[children.len() - 1].end)) }
+    Literal { children: move children, heredoc_body: body }
+}
+
+fn is_heredoc(opening: Option<prism.Location>) -> bool { opening is .Some(opening) && opening.as_slice().starts_with(b"<<") }
+
+/// `visit_heredoc` drops an empty `str`, and joins one to a `str` that does not
+/// end its line.
+priv fn add_to_heredoc(mut pieces: Vec<Piece>, move piece: Piece) {
+    if piece.value is .Some(value) {
+        if value.is_empty() { return }
+        let last = pieces.len()
+        if last > 0 && pieces[last - 1].value is .Some(before) && !before.view_of().ends_with(b"\n") {
+            let joined = before.clone()
+            joined.push_bytes(value)
+            let child = pieces[last - 1].child
+            child.begin = std.num.min(child.begin, piece.child.begin)
+            child.end = std.num.max(child.end, piece.child.end)
+            pieces[last - 1] = Piece { child, value: .Some(move joined) }
+            return
+        }
+    }
+    pieces.push(move piece)
+}
+
+/// What a part of the string becomes: a `begin` for `#{}`, the variable of
+/// `#@a`, a `str` per line of text, or the node that it is.
+priv fn pieces_of(part: prism.Node) -> Vec<Piece> {
+    if interpolation(part) is .Some(interpolation) { return [Piece { child: interpolation.child, value: .None }] }
+    if part.as_string_node() is .Some(string) && string.opening_loc().is_none() {
+        let content = string.content_loc()
+        if std.bytes.find_byte_opt(content.as_slice(), '\n').is_some() { return line_continuation_strs(string.unescaped(), content.as_slice(), content.start()) }
+        return [Piece.str(content.start(), content.end(), string.unescaped())]
+    }
+    let location = part.location()
+    [Piece { child: Child { begin: location.start(), end: location.end() }, value: .None }]
+}
+
+/// `string_nodes_from_line_continuations`: a `str` for each line of the source,
+/// lines that a `\` joins being one, with the lines of the value it stands for.
+/// `escaped` starts at byte `start` of the file.
+fn line_continuation_strs(unescaped: [u8], escaped: [u8], start: u64) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let (read, taken) = (0u64, 0u64)
+    while read < escaped.len() {
+        let begin = read
+        // The value has a line more for each `\n` in these lines.
+        let value_lines: u64 = 1
+        let continued = true
+        while continued && read < escaped.len() {
+            let line = escaped[read..next_line(escaped, read)]
+            read += line.len()
+            value_lines += newline_escapes(line)
+            continued = continues(line)
+        }
+
+        let value_begin = taken
+        for _ in 0..value_lines {
+            if taken == unescaped.len() { return move pieces }
+            taken = next_line(unescaped, taken)
+        }
+        pieces.push(Piece.str(start + begin, start + read, unescaped[value_begin..taken]))
+    }
+    move pieces
+}
+
+/// Where the line after the one at `at` starts.
+priv fn next_line(text: [u8], at: u64) -> u64 { std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len()) }
+
+/// `line[/(\\*)\r?\n$/, 1]&.length&.odd?`.
+priv fn continues(line: [u8]) -> bool {
+    if !line.ends_with(b"\n") { return false }
+    let end = line.len() - 1
+    if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    is_escaped(line, end)
+}
+
+/// Whether an odd number of backslashes comes before `at`.
+priv fn is_escaped(line: [u8], at: u64) -> bool {
+    let from = at
+    while from > 0 && line[from - 1] == '\\' { from -= 1 }
+    (at - from) % 2 == 1
+}
+
+/// How many `\n` escapes the translation counts in a line: not one that ends it.
+fn newline_escapes(line: [u8]) -> u64 {
+    let count: u64 = 0
+    for at in 1..line.len() { if line[at - 1] == 'n' && is_escaped(line, at - 1) { count += 1 } }
+    count
+}
