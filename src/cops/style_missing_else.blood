@@ -4,223 +4,171 @@ pub const COP_NAME: str = "Style/MissingElse"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMissingElse), notes: "0 diffs: spec corpus, 5 repos, EnforcedStyle if/case/both and Style/EmptyElse empty/nil, UnlessElse/GuardClause off/pending, Preview, Ruby 2.7/3.4 variants, -a/-A acdiff and edge files (CRLF, BOM, elsif `then`/`;`); other ParserEngines bridge" }
 
-@derive(Copy)
-pub struct MissingElse {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    if engine != "parser_prism" && engine != "parser_whitequark" { return .Err("unsupported ParserEngine") }
+    let style = match options.str("EnforcedStyle") {
+        .Some("if") => Style.If
+        .Some("case") => Style.Case
+        .Some("both") => Style.Both
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let empty_else = match config.for_cop_owned("Style/EmptyElse").get("EnforcedStyle") {
+        .Some(.Str("empty") | .Sym("empty")) => EmptyElse.Empty
+        .Some(.Str("nil") | .Sym("nil")) => EmptyElse.Nil
+        .Some(.Str(_) | .Sym(_)) => EmptyElse.Other
+        .None => EmptyElse.Other
+        .Some(_) => return .Err("unsupported Style/EmptyElse EnforcedStyle")
+    }
+    .Ok(.StyleMissingElse(Box.new(Configured {
+        style,
+        skip_unless: config.for_cop_owned("Style/UnlessElse").enabled().truthy(),
+        guard_clause: config.cop_enabled_in_config("Style/GuardClause"),
+        empty_else,
+        prism: engine == "parser_prism",
+    })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
+enum Style {
     If
     Case
     Both
 }
 
+/// `empty_else_style`: what `Style/EmptyElse` forbids.
 @derive(Copy, Eq)
-pub enum EmptyElse {
+enum EmptyElse {
     Empty
     Nil
     Other
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {
     style: Style
-    /// `unless_else_cop_enabled?`.
+    /// `unless_else_cop_enabled?`
     skip_unless: bool
-    /// `@config.cop_enabled?('Style/GuardClause')`.
+    /// `@config.cop_enabled?('Style/GuardClause')`
     guard_clause: bool
     empty_else: EmptyElse
+    /// `ParserEngine: parser_prism`
     prism: bool
 }
 
-pub fn MissingElse.name(self_: MissingElse) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.nodes(), file.source.raw) }
 
-pub fn MissingElse.configure(self_: MissingElse, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let engine = config.parser_engine()
-    if engine != "parser_prism" && engine != "parser_whitequark" { return .Err("unsupported ParserEngine") }
-    let style = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s)) => match s {
-            "if" => Style.If
-            "case" => Style.Case
-            "both" => Style.Both
-            _ => return .Err("unsupported EnforcedStyle")
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, raw: [u8]) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode]) {
+        if cop.missing(nodes.node(id), raw) is .Some(missing) { offenses.push(cop.offense(missing, raw)) }
+    }
+    move offenses
+}
+
+/// A conditional without an `else`.
+struct Missing {
+    keyword: str
+    begin: u64
+    end: u64
+    /// Its `end` keyword, which the correction goes before.
+    closing: Option<prism.Location>
+}
+
+priv fn Configured.missing(cop: Configured, node: prism.Node, raw: [u8]) -> Option<Missing> {
+    match node.kind() {
+        .CaseNode => {
+            let case = node.as_case_node()?
+            if cop.style == .If || case.else_clause().is_some() { return .None }
+            .Some(Missing { keyword: "case", begin: node.location().start(), end: node.location().end(), closing: .Some(case.end_keyword_loc()) })
         }
-        _ => return .Err("unsupported EnforcedStyle")
-    }
-    // `empty_else_style`: nil without the key, else `to_sym`.
-    let ee = config.for_cop_owned("Style/EmptyElse")
-    let empty_else = match ee.get("EnforcedStyle") {
-        .None => EmptyElse.Other
-        .Some(rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s)) => match s {
-            "empty" => EmptyElse.Empty
-            "nil" => EmptyElse.Nil
-            _ => EmptyElse.Other
+        .UnlessNode => {
+            let conditional = node.as_unless_node()?
+            if cop.style == .Case || cop.skip_unless || conditional.else_clause().is_some() { return .None }
+            // A modifier starts with its body.
+            if conditional.unless_keyword_loc().start() != node.location().start() || cop.is_guard_clause(conditional.statements()) { return .None }
+            .Some(Missing { keyword: "if", begin: node.location().start(), end: node.location().end(), closing: conditional.end_keyword_loc() })
         }
-        .Some(_) => return .Err("unsupported Style/EmptyElse EnforcedStyle")
-    }
-    let unless_else = config.for_cop_owned("Style/UnlessElse")
-    .Ok(rn.cops.ConfiguredCop.StyleMissingElseSettings(Box.new(Settings { style, skip_unless: unless_else.enabled().truthy(), guard_clause: config.cop_enabled_in_config("Style/GuardClause"), empty_else, prism: engine == "parser_prism" })))
-}
-
-pub fn MissingElse.native_autocorrect(self_: MissingElse) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { seen: Set.new(), out: [] }, WalkerCx { cfg: self_, src: file.source.raw })
-    w.walk(w_cx, file.nodes())
-    w.out
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Settings
-    src: [u8]
-}
-
-pub struct Walker {
-    seen: Set<(u64, u64)>
-    out: Vec<rn.offense.Offense>
-}
-
-pub fn stmts(s: Option<prism.StatementsNode>) -> Vec<prism.Node> {
-    ((match s { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in s.body().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-}
-
-/// `guard_clause?` of a Parser branch (one statement; a `begin` of two or
-/// more never matches).
-pub fn guard_clause(move body: Vec<prism.Node>) -> bool {
-    let .Ok(s3_) = rs.seq.exactly(move body, 1) else { return false }
-    if !(s3_.len() == 1) { return false }
-    let n = s3_[0]
-    let target = if n.as_and_node() is .Some(a) { a.right() } else if n.as_or_node() is .Some(o) { o.right() } else { n }
-    let matched = target.as_return_node().is_some() || target.as_break_node().is_some() || target.as_next_node().is_some() || (match target.as_call_node() { .Some(c) => ({
-        c.receiver().is_none() && match (c.name().as_slice()) {
-            k4_ if (k4_ == b"raise" || k4_ == b"fail") => true
-            _ => false
-        } && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    }), .None => false })
-    // `single_line?`.
-    matched && !rs.seq.contains(target.location().as_slice(), '\n')
-}
-
-pub fn Walker.message(self_: Walker, self__cx: WalkerCx, ty: str) -> str {
-    match self__cx.cfg.empty_else {
-        EmptyElse.Empty => {
-            "`${ty}` condition requires an `else`-clause with `nil` in it."
-        }
-        EmptyElse.Nil => "`${ty}` condition requires an empty `else`-clause."
-        EmptyElse.Other => "`${ty}` condition requires an `else`-clause."
+        _ => if cop.style == .Case { .None } else { cop.missing_from_if(node.as_if_node()?, raw) }
     }
 }
 
-/// `add_offense(node)` with the `autocorrect` block inserting before the
-/// `end` keyword at `end_kw`.
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, ty: str, range: (u64, u64), end_kw: Option<(u64, u64)>) {
-    if !self_.seen.insert(range) { return }
-    let text: Option<str> = match self__cx.cfg.empty_else {
-        EmptyElse.Empty => Option.Some("else; nil; ")
-        EmptyElse.Nil => Option.Some("else; ")
-        EmptyElse.Other => .None
-    }
-    let corrector = match (text, end_kw) {
-        (.Some(t), .Some((b, e))) => {
-            let c = rn.corrector.Corrector.new(self__cx.src.len())
-            (match rs.res.ok(c.insert_before(b, e, t)) { .Some(_) => Option.Some(c), .None => Option<rn.corrector.Corrector>.None })
-        }
-        _ => Option<rn.corrector.Corrector>.None
-    }
-    self_.out.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: self_.message(self__cx, ty), begin: range.0, end: range.1, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+priv fn Configured.missing_from_if(cop: Configured, node: prism.IfNode, raw: [u8]) -> Option<Missing> {
+    let keyword = node.if_keyword_loc()?
+    // Neither a modifier nor an `elsif`, which its `if` looks after.
+    if keyword.start() != node.location().start() || keyword.as_slice() != b"if" { return .None }
+    // Only the last link of an `elsif` chain can lack the `else`.
+    let last = node
+    while last.subsequent() is .Some(next) { last = next.as_if_node()? }
+    if cop.is_guard_clause(last.statements()) { return .None }
+    if node.subsequent().is_none() { return .Some(Missing { keyword: "if", begin: node.location().start(), end: node.location().end(), closing: node.end_keyword_loc() }) }
+    .Some(Missing { keyword: "if", begin: last.if_keyword_loc()?.start(), end: cop.elsif_end(last, raw), closing: node.end_keyword_loc() })
 }
 
-pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    let .Some(kw) = node.if_keyword_loc() else { return }
-    if kw.start().to_u32() != node.location().start().to_u32() || kw.as_slice() != b"if" { return }
-    if self__cx.cfg.style == Style.Case { return }
-    let end_kw = (match node.end_keyword_loc() { .Some(l) => Option.Some((l.start(), l.end())), .None => Option<(u64, u64)>.None })
-    if node.subsequent().is_none() {
-        if !(self__cx.cfg.guard_clause && guard_clause(stmts(node.statements()))) {
-            let l = node.location()
-            self_.add(self__cx, "if", (l.start(), l.end()), end_kw)
-        }
-        return
+/// Whether `Style/GuardClause` would want the branch as it is: `guard_clause?` of
+/// its only statement.
+priv fn Configured.is_guard_clause(cop: Configured, statements: Option<prism.StatementsNode>) -> bool {
+    let .Some(statements) = statements else { return false }
+    if !cop.guard_clause || statements.body().len() != 1 { return false }
+    let node = statements.body().at(0)
+    if node.as_and_node() is .Some(both) { node = both.right() } else if node.as_or_node() is .Some(either) { node = either.right() }
+    let leaves = match node.kind() {
+        .ReturnNode | .BreakNode | .NextNode => true
+        .CallNode => raises(node)
+        _ => false
     }
-    // The `elsif` chain: only its last link can lack `loc.else`.
-    let cur = node.subsequent()
-    while cur is .Some(sub) {
-        let .Some(e) = sub.as_if_node() else { return }
-        if e.subsequent().is_none() {
-            let body = stmts(e.statements())
-            let range = self_.elsif_range(self__cx, e, body)
-            if !(self__cx.cfg.guard_clause && guard_clause(move body)) { self_.add(self__cx, "if", range, end_kw) }
-            return
-        }
-        cur = e.subsequent()
-    }
+    leaves && std.bytes.find_byte_opt(node.location().as_slice(), '\n').is_none()
 }
 
-/// An `elsif` (without an else part) node's Parser expression.
-pub fn Walker.elsif_range(self_: Walker, self__cx: WalkerCx, e: prism.IfNode, body: [prism.Node]) -> (u64, u64) {
-    let kw = rs.opt.unwrap(e.if_keyword_loc())
-    let (ks, ke) = (kw.start(), kw.end())
-    let end_l = if rs.seq.first(body) is .Some(first) && rs.seq.last(body) is .Some(last) { (first.location().start(), last.location().end()) } else {
-        let pred = e.predicate().location()
-        let pred = (pred.start(), pred.end())
-        (self_.parser_begin(self__cx, e, pred) ?? pred)
+/// `(send nil? {:raise :fail} ...)`
+priv fn raises(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    (method == b"raise" || method == b"fail") && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+}
+
+/// The end of an `elsif` without an else part: of its body, or else of its
+/// `loc.begin` (the `then`, or a `;` after the condition), or else of the condition.
+priv fn Configured.elsif_end(cop: Configured, node: prism.IfNode, raw: [u8]) -> u64 {
+    if node.statements() is .Some(statements) && statements.body().last() is .Some(last) { return last.location().end() }
+    let predicate_end = node.predicate().location().end()
+    if node.then_keyword_loc() is .Some(then) && (cop.prism || then.start() >= predicate_end) { return then.end() }
+    let limit = match node.end_keyword_loc() {
+        .Some(closing) => closing.start()
+        .None => node.location().end()
     }
-    (std.num.min(ks, end_l.0), std.num.max(ke, end_l.1))
+    let at = if cop.prism { skip_spaces(raw, predicate_end, limit) } else { skip_blanks(raw, predicate_end) }
+    if at < limit && raw[at] == ';' { at + 1 } else { predicate_end }
 }
 
-/// `loc.begin` of an `elsif` without a body: the `then` token, or a `;`
-/// ending the condition.
-pub fn Walker.parser_begin(self_: Walker, self__cx: WalkerCx, e: prism.IfNode, pred: (u64, u64)) -> Option<(u64, u64)> {
-    let pred_end = pred.1
-    if e.then_keyword_loc() is .Some(t) && (self__cx.cfg.prism || t.start() >= pred_end) { return .Some((t.start(), t.end())) }
-    let limit = ((match (match (match e.statements() { .Some(s) => Option.Some(s.location().start().to_u32()), .None => Option<u32>.None }) { .Some(x6_) => Option.Some(x6_), .None => (match e.subsequent() { .Some(s) => Option.Some(s.location().start().to_u32()), .None => Option<u32>.None }) }) { .Some(x5_) => Option.Some(x5_), .None => (match e.end_keyword_loc() { .Some(l) => Option.Some(l.start().to_u32()), .None => Option<u32>.None }) }) ?? e.location().end().to_u32()).to_u64()
-    let src = self__cx.src
-    let i = pred_end
-    if self__cx.cfg.prism {
-        // `srange_semicolon`: `\A\s*;` before the body.
-        while i < limit && rn.cops.util.is_space(src[i]) { i += 1 }
-    } else {
-        loop {
-            match rs.seq.get(src, i) {
-                .Some(' ' | '\t' | '\x0b' | '\x0c' | '\r') => { i += 1 }
-                .Some('\\') if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-                .Some('\\') if src[i + 1..].starts_with(b"\r\n") => { i += 3 }
-                _ => break
-            }
-        }
+/// `srange_semicolon`: past `\A\s*`.
+priv fn skip_spaces(raw: [u8], from: u64, limit: u64) -> u64 {
+    let at = from
+    while at < limit && rn.cops.util.is_space(raw[at]) { at += 1 }
+    at
+}
+
+/// Past what the Parser gem's lexer skips within a line, continued ones included.
+priv fn skip_blanks(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at < raw.len() {
+        if raw[at..].starts_with(b"\\\n") { at += 2 } else if raw[at..].starts_with(b"\\\r\n") { at += 3 } else if raw[at] != '\n' && rn.cops.util.is_space(raw[at]) { at += 1 } else { break }
     }
-    (if (i < limit && rs.seq.get(src, i) == Option.Some(';')) { Option.Some((i, i + 1)) } else { Option<(u64, u64)>.None })
+    at
 }
 
-pub fn Walker.on_unless(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    let kw = node.unless_keyword_loc()
-    if kw.start().to_u32() != node.location().start().to_u32() { return }
-    if self__cx.cfg.style == Style.Case || self__cx.cfg.skip_unless { return }
-    if node.else_clause().is_some() { return }
-    // Parser's `unless` body is its `else_branch`.
-    if self__cx.cfg.guard_clause && guard_clause(stmts(node.statements())) { return }
-    let end_kw = (match node.end_keyword_loc() { .Some(l) => Option.Some((l.start(), l.end())), .None => Option<(u64, u64)>.None })
-    let l = node.location()
-    self_.add(self__cx, "if", (l.start(), l.end()), end_kw)
-}
-
-pub fn Walker.on_case(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) {
-    if self__cx.cfg.style == Style.If || node.else_clause().is_some() { return }
-    let e = node.end_keyword_loc()
-    let l = node.location()
-    self_.add(self__cx, "case", (l.start(), l.end()), Option.Some((e.start(), e.end())))
-}
-
-pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) {
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.CaseNode]) {
-        let node = nodes.node(id)
-        if node.as_if_node() is .Some(node) { self_.on_if(self__cx, node) } else if node.as_unless_node() is .Some(node) { self_.on_unless(self__cx, node) } else if node.as_case_node() is .Some(node) { self_.on_case(self__cx, node) }
+priv fn Configured.offense(cop: Configured, missing: Missing, raw: [u8]) -> rn.offense.Offense {
+    let (clause, correction) = match cop.empty_else {
+        .Empty => ("an `else`-clause with `nil` in it", "else; nil; ")
+        .Nil => ("an empty `else`-clause", "else; ")
+        .Other => ("an `else`-clause", "")
     }
+    let offense = rn.offense.Offense.new(COP_NAME, "`${missing.keyword}` condition requires ${clause}.", missing.begin, missing.end)
+    if cop.empty_else == .Other { return move offense }
+    let .Some(closing) = missing.closing else { return move offense }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let _ = corrector.insert_before(closing.start(), closing.end(), correction)
+    (move offense).corrected_with(move corrector)
 }
