@@ -89,7 +89,7 @@ priv fn Verifier.original(verifier: Verifier, scope: Option<(u64, u64)>, file: O
     for id in nodes.ids_of_any([.DefNode, .ClassNode, .ModuleNode, .SingletonClassNode]) {
         let node = nodes.node(id)
         let found = node.location()
-        if found.start() == begin && found.end() == end { return .Some(Builder.of(parsed, text, verifier.parser).tree_of_root(node)) }
+        if found.start() == begin && found.end() == end { return .Some(Builder.of(parsed, text).tree_of_root(node)) }
     }
     .None
 }
@@ -182,7 +182,7 @@ priv fn is_binary_value(node: prism.Node, whitequark: bool) -> bool {
 
 /// How upstream's parsers read a fragment, where a top-level `yield` is no error.
 priv fn options(parser: rn.cops.mixins.reparsed_equivalence.Parser, magic: bool) -> prism.ParseOptions {
-    let options = prism.Options.default().version(parser.version).partial_script(true)
+    let options = prism.Options.default().version(parser.version).partial_script(true).like_parser(parser.whitequark)
     if magic { options.build() } else { options.encoding("UTF-8").encoding_locked(true).build() }
 }
 
@@ -209,7 +209,7 @@ pub struct Tree {
 pub fn tree(text: [u8], parser: rn.cops.mixins.reparsed_equivalence.Parser, single: bool, magic: bool) -> Option<Tree> needs { prism.C } {
     let parsed = prism.parse_with_options(text, options(parser, magic))
     if !parsed.errors().is_empty() { return .None }
-    let builder = Builder.of(parsed, text, parser)
+    let builder = Builder.of(parsed, text)
     if !single { return .Some(builder.tree_of_root(parsed.node())) }
     let statements = parsed.node().as_program_node()?.statements().body()
     if statements.len() == 1 { .Some(builder.tree_of_root(statements.at(0))) } else { .None }
@@ -218,10 +218,9 @@ pub fn tree(text: [u8], parser: rn.cops.mixins.reparsed_equivalence.Parser, sing
 struct Builder {
     text: [u8]
     comments: Vec<(u64, u64)>
-    whitequark: bool
 }
 
-priv fn Builder.of(parsed: prism.Tree, text: [u8], parser: rn.cops.mixins.reparsed_equivalence.Parser) -> Builder from { text } { Builder { text, comments: comment_ranges(parsed), whitequark: parser.whitequark } }
+priv fn Builder.of(parsed: prism.Tree, text: [u8]) -> Builder from { text } { Builder { text, comments: comment_ranges(parsed) } }
 
 priv fn Builder.tree_of_root(builder: Builder, root: prism.Node) -> Tree {
     let covered: Vec<(u64, u64)> = []
@@ -266,8 +265,6 @@ priv fn Builder.tree_of(builder: Builder, node: prism.Node, mut outer: Vec<(u64,
     outer.push(range)
     for part in covered { if part.0 < range.0 || part.1 > range.1 { outer.push(part) } }
 
-    let depth = if builder.whitequark && node.as_call_node() is .Some(call) { folded_depth(call) } else { 0 }
-    if depth > 0 && children.try_pop() is .Some(operand) { return sink_sign(hash, move operand, depth) }
     normalize(Tree { kind, hash, children })
 }
 
@@ -329,32 +326,4 @@ priv fn rotate_same_operator(move tree: Tree) -> Tree {
     let (.Some(last), .Some(middle)) = (right.children.try_pop(), right.children.try_pop()) else { return left }
     let first = rotate_same_operator(Tree { kind, hash: 0, children: [left, middle] })
     rotate_same_operator(Tree { kind, hash: 0, children: [first, last] })
-}
-
-/// The Parser gem reads `- 1` as one literal, also with calls after it:
-/// `- 1.abs` is `(send (int -1) :abs)`, where Prism has `-(1.abs)`. This is the
-/// number of calls between such a sign and its number, or 0.
-priv fn folded_depth(sign: prism.CallNode) -> u64 {
-    let name = sign.name().as_slice()
-    if name != b"-@" && name != b"+@" { return 0 }
-    if sign.call_operator_loc().is_some() || sign.arguments().is_some() || sign.block().is_some() { return 0 }
-    let .Some(operand) = sign.receiver() else { return 0 }
-    let depth: u64 = 0
-    while operand.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) {
-        let is_index = call.name().as_slice() == b"[]" && call.opening_loc() is .Some(opening) && opening.as_slice() == b"["
-        if call.call_operator_loc().is_none() && !is_index { return 0 }
-        depth += 1
-        operand = receiver
-    }
-    let is_number = operand.kind() is .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode
-    if is_number && std.text.is_ascii_digit(operand.location().as_slice()[0]) { depth } else { 0 }
-}
-
-/// Puts a sign call with this `hash` right around the number that is `depth`
-/// receivers down in `operand`. A receiver is the first child.
-priv fn sink_sign(hash: u64, move operand: Tree, depth: u64) -> Tree {
-    if depth == 0 || operand.children.is_empty() { return Tree { kind: .CallNode, hash, children: [operand] } }
-    let receiver = std.mem.replace(mut operand.children[0], Tree { kind: .CallNode, hash: 0, children: [] })
-    operand.children[0] = sink_sign(hash, move receiver, depth - 1)
-    operand
 }
