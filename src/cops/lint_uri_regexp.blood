@@ -4,84 +4,56 @@ pub const COP_NAME: str = "Lint/UriRegexp"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUriRegexp), notes: "spec corpus, 5 repos (own and default config), TargetRubyVersion 3.3/3.4, -a/-A autocorrect" }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUriRegexp(Box.new(Configured { rfc2396_parser: config.target_ruby_version() >= 3.4 })))
+}
+
 @derive(Copy)
-pub struct UriRegexp {
-
+pub struct Configured {
+    /// Whether `URI::DEFAULT_PARSER` is no longer the RFC 2396 one.
+    rfc2396_parser: bool
 }
 
-pub struct Cfg {
-    parser: str
-}
-
-pub fn UriRegexp.name(self_: UriRegexp) -> str from {} { COP_NAME }
-
-pub fn UriRegexp.configure(self_: UriRegexp, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let parser = if config.target_ruby_version() >= 3.4 { "RFC2396_PARSER" } else { "DEFAULT_PARSER" }
-    .Ok(rn.cops.ConfiguredCop.LintUriRegexpCfg(Box.new(Cfg { parser })))
-}
-
-pub fn UriRegexp.native_autocorrect(self_: UriRegexp) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file, parser: self_.parser })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-    parser: view str
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_send` for a send `begin..end` with receiver `recv`, selector
-/// `selector` and first argument `arg`.
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, recv: Option<prism.Node>, selector: prism.Location, arg: Option<prism.Node>, a0_: (u64, u64)) {
-    let (begin, end) = a0_
-    let .Some(recv) = recv else { return }
-    if !rn.shapes.is_global_const(recv, [b"URI"]) { return }
-    let src = self__cx.file.source
-    let argument: str = (match arg { .Some(a) => "(${on_send_text(src, a.location())})", .None => "" })
-    let preferred = "${on_send_text(src, recv.location())}::${self__cx.parser}.make_regexp${argument}"
-    let current = src.text(begin, end)
-    let message = "`${current}` is obsolete and should not be used. Instead, use `${preferred}`."
-    let (sb, se) = (selector.start(), selector.end())
-    if self_.offenses.any({ o => o.begin == sb && o.end == se }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, sb, se, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(preferred), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// The Parser `send` of an operator assignment's target.
-pub fn Walker.on_write_target(mut self_: Walker, self__cx: WalkerCx, recv: Option<prism.Node>, safe_nav: bool, read_name: [u8], message: Option<prism.Location>) {
-    if safe_nav || read_name != b"regexp" { return }
-    let (.Some(r), .Some(m)) = (recv, message) else { return }
-    let range = (r.location().start(), m.end())
-    self_.on_send(self__cx, recv, m, Option<prism.Node>.None, range)
-}
-
-pub fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
-    if call.arguments() is .Some(a) && a.arguments().first() is .Some(first) { return .Some(first) }
-    if call.block() is .Some(block) && block.as_block_argument_node().is_some() { return .Some(block) }
-    .None
-}
-
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    if node.as_call_node() is .Some(node) {
-        if node.name().as_slice() == b"regexp" && !node.is_safe_navigation() && node.message_loc() is .Some(selector) {
-            self_.on_send(self__cx, node.receiver(), selector, first_argument(node), rn.shapes.send_range(node))
-        }
-    } else if node.as_call_operator_write_node() is .Some(node) {
-        self_.on_write_target(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
-    } else if node.as_call_or_write_node() is .Some(node) {
-        self_.on_write_target(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
-    } else if node.as_call_and_write_node() is .Some(node) {
-        self_.on_write_target(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        if call.name().as_slice() != b"regexp" || call.is_safe_navigation() { continue }
+        let (.Some(receiver), .Some(selector)) = (call.receiver(), call.message_loc()) else { continue }
+        if !rn.shapes.is_global_const(receiver, [b"URI"]) { continue }
+        let (_, end) = rn.shapes.send_range(call)
+        offenses.push(cop.offense(file.source, receiver, selector, first_argument(call), end))
     }
+    for id in nodes.ids_of_any(rn.cops.util.attribute_write.KINDS) {
+        let .Some(target) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+        if target.name != b"regexp" || !rn.shapes.is_global_const(target.receiver, [b"URI"]) { continue }
+        offenses.push(cop.offense(file.source, target.receiver, target.selector, .None, target.selector.end()))
+    }
+    move offenses
 }
 
-pub fn on_send_text(src: rn.source.SourceFile, l: prism.Location) -> str { src.text(l.start(), l.end()).clone() }
+/// The offense of the `send` from `receiver` to `end`.
+priv fn Configured.offense(cop: Configured, source: rn.source.SourceFile, receiver: prism.Node, selector: prism.Location, argument: Option<prism.Node>, end: u64) -> rn.offense.Offense {
+    let begin = receiver.location().start()
+    let parser = if cop.rfc2396_parser { "RFC2396_PARSER" } else { "DEFAULT_PARSER" }
+    let preferred = "${text(source, receiver)}::${parser}.make_regexp"
+    if argument is .Some(argument) { preferred.push("(${text(source, argument)})") }
+    let message = "`${source.text(begin, end)}` is obsolete and should not be used. Instead, use `${preferred}`."
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(preferred))
+    let offense = rn.offense.Offense { severity: .Warning, ..rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()) }
+    offense.corrected_by([move edit])
+}
+
+/// `node.first_argument`, which may be a block pass.
+priv fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
+    if call.arguments() is .Some(arguments) && arguments.arguments().first() is .Some(first) { return .Some(first) }
+    let block = call.block()?
+    if block.kind() == .BlockArgumentNode { .Some(block) } else { .None }
+}
+
+priv fn text(source: rn.source.SourceFile, node: prism.Node) -> str {
+    let range = node.location()
+    source.text(range.start(), range.end())
+}
