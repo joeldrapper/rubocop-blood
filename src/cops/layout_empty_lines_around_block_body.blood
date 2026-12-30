@@ -2,107 +2,36 @@ namespace rn.cops.layout_empty_lines_around_block_body
 
 pub const COP_NAME: str = "Layout/EmptyLinesAroundBlockBody"
 
-/// `KIND`.
-pub const KIND: str = "block"
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAroundBlockBody), status: rn.cops.Status.Verified, notes: "Through the shared `EmptyLinesAroundBody` mixin port. 0 diffs incl. -a/-A: spec corpus, 5 repos src/default, rubocop spec suite and minicorpus; both EnforcedStyles (no_empty_lines, empty_lines) on the default repos at Ruby 2.7 and 3.4 (-A bytes for empty_lines); edge dirs under both styles at 2.7 and 3.4 incl. -a/-A bytes (do/end and braces, multi-line and empty `||` params, block-locals, numblock, `it` blocks, `->`/`lambda`, super/zsuper, `&.`, rescue/ensure bodies, comments, heredocs, whitespace-only lines, CRLF, BOM, Latin-1, Shift_JIS, binary, `__END__`, directives). Reproduces upstream's NoMethodError for a block past a heredoc `__END__` line that cuts `processed_source.lines`." }
 
-@derive(Copy)
-pub struct EmptyLinesAroundBlockBody {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLinesAroundBlockBody(Box.new(Configured { style: rn.cops.mixins.empty_lines_around_body.Style.from_config(options)? })))
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {
     style: rn.cops.mixins.empty_lines_around_body.Style
 }
 
-pub fn EmptyLinesAroundBlockBody.name(self_: EmptyLinesAroundBlockBody) -> str from {} { COP_NAME }
-
-pub fn EmptyLinesAroundBlockBody.configure(self_: EmptyLinesAroundBlockBody, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `SupportedStyles: [empty_lines, no_empty_lines]`.
-    let style = (match rn.cops.mixins.empty_lines_around_body.Style.from_config(cop_config, [rn.cops.mixins.empty_lines_around_body.Style.NoEmptyLines, rn.cops.mixins.empty_lines_around_body.Style.EmptyLines]) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    .Ok(rn.cops.ConfiguredCop.LayoutEmptyLinesAroundBlockBodySettings(Box.new(Settings { style })))
-}
-
-pub fn EmptyLinesAroundBlockBody.native_autocorrect(self_: EmptyLinesAroundBlockBody) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (checker, checker_cx) = rn.cops.mixins.empty_lines_around_body.Checker.new(file, COP_NAME, KIND, self_.style)
-    let lines_len = rn.cops.mixins.empty_lines_around_body.lines_len(file)
-    let (v, v_cx) = (Visitor { checker: checker.with_lines_len(checker_cx, lines_len), checker_cx, block_starts: Map.new() }, VisitorCx { file, src: file.source })
+/// `on_block`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let checker = rn.cops.mixins.empty_lines_around_body.BodyChecker.new(file, COP_NAME, "block", cop.style)
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.BlockNode, prism.Kind.LambdaNode]) { v.on_node(v_cx, nodes.node(id)) }
-    v.checker.into_offenses(v.checker_cx)
-}
-
-/// What [Visitor] reads but never changes.
-@derive(Copy)
-pub struct VisitorCx {
-    file: view rn.cops.FileContext
-    src: view rn.source.SourceFile
-}
-
-pub struct Visitor {
-    checker_cx: rn.cops.mixins.empty_lines_around_body.CheckerCx
-    checker: rn.cops.mixins.empty_lines_around_body.Checker
-    /// A `BlockNode`'s start offset -> its Parser `block` node's start (the
-    /// call's, `super`'s or `zsuper`'s).
-    block_starts: Map<u64, u64>
-}
-
-/// `on_block(node)`.
-pub fn Visitor.on_block(mut self_: Visitor, self__cx: VisitorCx, start: u64, opening: prism.Location, closing: prism.Location, params: Option<prism.Node>, body: Option<prism.Node>) needs { rn.cops.Report } {
-    let src = self__cx.src
-    let begin_line = rn.cops.mixins.empty_lines_around_body.first_line(src, opening)
-    let end_line = rn.cops.mixins.empty_lines_around_body.first_line(src, closing)
-    let target = rn.cops.mixins.empty_lines_around_body.Target { first_line: begin_line, last_line: rn.cops.mixins.empty_lines_around_body.last_line(src, closing), single_line: begin_line == end_line }
-    let body = rn.cops.mixins.empty_lines_around_body.Body.from_prism(src, body)
-    let adjusted = body_start_line(src, begin_line, params)
-    match body {
-        .Some(b) => self_.checker.check(self_.checker_cx, target, Option.Some(b), Option.Some(adjusted))
-        .None => self_.checker.check(self_.checker_cx, target, Option<view rn.cops.mixins.empty_lines_around_body.Body>.None, Option.Some(adjusted))
+    for id in nodes.ids_of_any([.BlockNode, .LambdaNode]) {
+        let node = nodes.node(id)
+        if node.as_block_node() is .Some(block) {
+            // Parser's block begins where the call does.
+            let begin = nodes.parent_node(id) ?? node
+            check(mut checker, file.source, begin.location().start(), block.opening_loc(), block.closing_loc(), block.parameters(), block.body())
+        } else if node.as_lambda_node() is .Some(lambda) {
+            check(mut checker, file.source, node.location().start(), lambda.opening_loc(), lambda.closing_loc(), lambda.parameters(), lambda.body())
+        }
     }
-    if self_.checker.take_raised(self_.checker_cx) {
-        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(src.line_index().line_of(start) + 1), column: Option.Some(rn.cops.util.column(src, start)), class: "NoMethodError", message: "undefined method `empty?' for nil" })
-    }
+    checker.offenses
 }
 
-/// Records `block`'s Parser start, `parent`'s.
-pub fn Visitor.note_block(mut self_: Visitor, self__cx: VisitorCx, parent: prism.Location, block: Option<prism.Node>) {
-    if (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
-        let _ = self_.block_starts.insert(b.location().start(), parent.start())
-    }
-}
-
-/// `body_start_line(node)`: `[loc.begin.line, arguments.last_line].max`
-/// when the block has arguments.
-pub fn body_start_line(src: rn.source.SourceFile, begin_line: u64, params: Option<prism.Node>) -> u64 {
-    let .Some(p) = (match params { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return begin_line }
-    let has_args = p.locals().first().is_some() || (match p.parameters() { .Some(ps) => ({
-        ps.requireds().first().is_some() || ps.optionals().first().is_some() || ps.rest().is_some() || ps.posts().first().is_some() || ps.keywords().first().is_some() || ps.keyword_rest().is_some() || ps.block().is_some()
-    }), .None => false })
-    if !has_args { return begin_line }
-    std.num.max(begin_line, rn.cops.mixins.empty_lines_around_body.last_line(src, p.location()))
-}
-
-pub fn Visitor.on_node(mut self_: Visitor, self__cx: VisitorCx, node: prism.Node) needs { rn.cops.Report } {
-    if node.as_call_node() is .Some(node) {
-        let node = node
-        self_.note_block(self__cx, node.location(), node.block())
-    } else if node.as_super_node() is .Some(node) {
-        let node = node
-        self_.note_block(self__cx, node.location(), node.block())
-    } else if node.as_forwarding_super_node() is .Some(node) {
-        let node = node
-        self_.note_block(self__cx, node.location(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-    } else if node.as_block_node() is .Some(node) {
-        let node = node
-        let own = node.location().start()
-        let start = (self_.block_starts.get_cloned(own) ?? own)
-        self_.on_block(self__cx, start, node.opening_loc(), node.closing_loc(), node.parameters(), node.body())
-    } else if node.as_lambda_node() is .Some(node) {
-        let node = node
-        self_.on_block(self__cx, node.location().start(), node.opening_loc(), node.closing_loc(), node.parameters(), node.body())
-    }
+priv fn check(mut checker: rn.cops.mixins.empty_lines_around_body.BodyChecker, source: rn.source.SourceFile, begin: u64, opening: prism.Location, closing: prism.Location, parameters: Option<prism.Node>, body: Option<prism.Node>) needs { rn.cops.Report } {
+    checker.check(begin, rn.cops.mixins.empty_lines_around_body.block_start_line(source, opening, parameters), rn.cops.mixins.empty_lines_around_body.line_at(source, closing.end()), body)
 }
